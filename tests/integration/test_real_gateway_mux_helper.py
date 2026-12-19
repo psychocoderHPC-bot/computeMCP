@@ -46,7 +46,9 @@ from compute_mcp.gateway import Gateway
 from compute_mcp.ssh_backend import MuxLimits, RouteMuxTransport
 
 SLOW_PREPARE_SECONDS = 17.0
-PROVISION_TIMEOUT_SECONDS = 20.0
+# SUBMIT reserves the sbatch share (10 s) out of timeout_s, so prepare gets
+# timeout_s - 10 s; 28 s leaves 18 s for the 17 s slow prepare.
+PROVISION_TIMEOUT_SECONDS = 28.0
 
 
 class _LocalMuxProcess:
@@ -215,9 +217,10 @@ async def test_combined_gateway_mux_helper_slow_prepare_real_rows_and_recovery(
     try:
         async with H.running_client(env.gw) as client:
             # 1) Slow prepare (>15 s) through HTTP -> gateway -> real mux ->
-            # real ops helper -> provision stub.  With provision_timeout=20 the
-            # helper allows 17 s and the mux allows timeout_s+5=25 s; the old
-            # fixed 15 s mux timeout would have failed this request.
+            # real ops helper -> provision stub.  With provision_timeout=28 the
+            # helper reserves 10 s for sbatch and allows 18 s for prepare, and
+            # the mux allows timeout_s+5=33 s; the old fixed 15 s mux timeout
+            # would have failed this request.
             started = time.monotonic()
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",

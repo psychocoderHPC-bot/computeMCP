@@ -221,6 +221,21 @@ case "$RUNTIME" in
     "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
+if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
+    # provision.sh exports the resolved per-job home into the settings file;
+    # direct v2 invocations without it must not fall back to a home beneath
+    # the storage root (the container mounts it read-write).
+    _V2_HOME_BASE="${COMPUTEMCP_HOME_BASE:-$ENVIRONMENT_DIR/home}"
+    case "$JOB_KIND" in
+        shared) HOST_HOME="$_V2_HOME_BASE/shared" ;;
+        private)
+            if [ -n "$CLIENT_ID" ]; then
+                HOST_HOME="$_V2_HOME_BASE/agents/$CLIENT_ID"
+            fi
+            ;;
+    esac
+    unset _V2_HOME_BASE
+fi
 if [ "$V2_ENV" = 1 ]; then
     python3 - "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
         "$RECIPE_BUILD_REVISION" "$STORAGE_ROOT" "$ENVIRONMENT_DIR" \
@@ -352,11 +367,30 @@ elif clean_image or image_digest:
 elif not image:
     fail("fakeroot root mode requires an image")
 safe_path(host_home, "home")
+
+
+def contains(base, path):
+    if base == "/":
+        return path.startswith("/")
+    return path == base or path.startswith(base + "/")
+
+
+def overlaps(first, second):
+    return contains(first, second) or contains(second, first)
+
+
 # container.sh receives the already-resolved per-client/shared host home.
-# Reject any overlap with the image or writable sandbox tree.
-for forbidden in (image_dir, "%s/writable/%s" % (environment_dir, generation)):
-    if host_home == forbidden or host_home.startswith(forbidden + "/"):
-        fail("home overlaps image or writable paths")
+# Reject any ancestor/descendant overlap with the storage root, environment
+# deployment, image or writable sandbox tree: the container mounts the home
+# read-write, so state/settings under any overlapping tree become writable.
+for forbidden in (
+    storage_root,
+    environment_dir,
+    image_dir,
+    "%s/writable/%s" % (environment_dir, generation),
+):
+    if overlaps(host_home, forbidden):
+        fail("home overlaps storage, environment, image or writable paths")
 if build_location not in ("login", "compute"):
     fail("invalid build location")
 if runtime not in ("apptainer", "docker"):

@@ -1036,6 +1036,8 @@ def _helper_bundle(tmp_path: Path):
                 printf '# computeMCP per-job settings for job %s (slurm none)\\n' "$JOB_ID"
                 printf 'export COMPUTEMCP_JOB_ID=%q\\n' "$JOB_ID"
                 printf 'export COMPUTEMCP_STATE_DIR=%q\\n' "$STATE"
+                printf 'export COMPUTEMCP_PROVISION_ENV=%q\\n' "${{COMPUTEMCP_PROVISION_ENV:-}}"
+                printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\\n' "${{COMPUTEMCP_COMPUTE_PROVISION_ENV:-}}"
               }} > "$SETTINGS.tmp"
               chmod 600 "$SETTINGS.tmp"
               mv -- "$SETTINGS.tmp" "$SETTINGS"
@@ -1141,9 +1143,17 @@ def _submit_request(
         "--gres=gpu:1",
         "--cpus-per-task=24",
         "--mem=64000M",
+        f"--job-name=computemcp-{job_id}",
         "--parsable",
         f"--comment={correlation_token}",
     ]
+    request_settings = dict(settings)
+    request_settings["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+        arg
+        for arg in argv
+        if arg.split("=", 1)[0]
+        not in ("--job-name", "--comment", "--parsable")
+    )
     return {
         "protocol_version": 1,
         "request_id": "req-submit",
@@ -1158,7 +1168,7 @@ def _submit_request(
         "sbatch_script": base64.b64encode(
             _bound_script(bundle_dir, settings_path)
         ).decode("ascii"),
-        "settings": dict(settings),
+        "settings": request_settings,
         "settings_path": settings_path,
         "timeout_s": 30,
     }

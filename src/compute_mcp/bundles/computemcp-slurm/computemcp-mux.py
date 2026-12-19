@@ -37,6 +37,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import struct
 import sys
 
@@ -284,6 +285,26 @@ def build_helper_environment():
         ):
             raise ValueError(
                 "%s must be one absolute directory" % HELPER_TOOLS_DIR_ENV
+            )
+        try:
+            st = os.stat(tools_dir)
+        except OSError:
+            raise ValueError(
+                "%s must be an existing directory" % HELPER_TOOLS_DIR_ENV
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "%s must be a directory" % HELPER_TOOLS_DIR_ENV
+            )
+        if st.st_uid not in (0, os.getuid()):
+            raise ValueError(
+                "%s must be owned by the current user or root"
+                % HELPER_TOOLS_DIR_ENV
+            )
+        if st.st_mode & 0o022:
+            raise ValueError(
+                "%s must not be group or world writable"
+                % HELPER_TOOLS_DIR_ENV
             )
         env[HELPER_TOOLS_DIR_ENV] = tools_dir
     site_path = os.environ.get(HELPER_PATH_ENV)

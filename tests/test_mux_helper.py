@@ -747,6 +747,46 @@ async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
     finally:
         await stop_helper(proc, mux)
 
+    for mode in (0o775, 0o777):
+        insecure = tmp_path / ("insecure-tools-%o" % mode)
+        insecure.mkdir()
+        insecure.chmod(mode)
+        bad_env = dict(os.environ)
+        bad_env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(insecure)
+        proc, mux = await spawn_helper(helper, env=bad_env)
+        try:
+            raw = await mux.typed_request(
+                "INSPECT",
+                "req-insecure-tools-%o" % mode,
+                stub_payload("INSPECT", "req-insecure-tools-%o" % mode),
+                timeout=TIMEOUT,
+            )
+            result = json.loads(raw)
+            assert result["status"] == "unavailable"
+            assert result["code"] == "operator_action_required"
+            assert len(read_stub_calls(root)) == 2
+            await mux.ping(TIMEOUT)
+        finally:
+            await stop_helper(proc, mux)
+
+    missing_env = dict(os.environ)
+    missing_env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tmp_path / "missing-tools")
+    proc, mux = await spawn_helper(helper, env=missing_env)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "req-missing-tools",
+            stub_payload("INSPECT", "req-missing-tools"),
+            timeout=TIMEOUT,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "unavailable"
+        assert result["code"] == "operator_action_required"
+        assert len(read_stub_calls(root)) == 2
+        await mux.ping(TIMEOUT)
+    finally:
+        await stop_helper(proc, mux)
+
 
 async def test_v3_raw_open_errors_are_isolated_and_keep_link(tmp_path):
     bundle, helper, root = make_stub_bundle(tmp_path, "raw-open")

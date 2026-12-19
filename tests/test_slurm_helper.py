@@ -28,6 +28,7 @@ import os
 import pwd
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -204,7 +205,6 @@ if [ -e __FAIL__ ]; then
 fi
 if [ -e __PREPARE_SLEEP__ ]; then
   sleep "$(cat __PREPARE_SLEEP__)"
-  exit 7
 fi
 if [ -e __PREPARE_TRUNC__ ]; then
   head -c 300000 /dev/zero | tr '\0' 'x' >&2
@@ -220,6 +220,9 @@ if [ "$ACTION" = prepare ]; then
     printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
     printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
     printf 'export COMPUTEMCP_STATE_DIR=%q\n' "$STATE"
+    printf 'export COMPUTEMCP_CPUS_PER_NODE=%q\n' "${COMPUTEMCP_CPUS_PER_NODE:-}"
+    printf 'export COMPUTEMCP_PROVISION_ENV=%q\n' "${COMPUTEMCP_PROVISION_ENV:-}"
+    printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
   } > "$SETTINGS.tmp"
   chmod 600 "$SETTINGS.tmp"
   mv -- "$SETTINGS.tmp" "$SETTINGS"
@@ -331,12 +334,24 @@ exit 0
                 "COMPUTEMCP_BUILD_SETUP_DIGEST": setup_digest,
                 "COMPUTEMCP_BUILD_HELPER_REVISION": helper_revision,
                 "COMPUTEMCP_NODES": "1",
+                "COMPUTEMCP_MAX_NODES": "1",
                 "COMPUTEMCP_CPUS_PER_NODE": "24",
                 "COMPUTEMCP_GPUS_PER_NODE": "1",
                 "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
-                "COMPUTEMCP_SBATCH_ARGS": "",
+                "COMPUTEMCP_EXCLUSIVE": "false",
+                "COMPUTEMCP_MODE": "gpu-proportional",
                 "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
             }
+            allocation_args = [
+                arg
+                for arg in (request.get("sbatch_argv") or [])
+                if arg.startswith("--")
+                and arg[2:].split("=", 1)[0]
+                not in ("job-name", "comment", "parsable")
+            ]
+            request["settings"]["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+                allocation_args
+            )
         if request.get("settings_path") is None:
             settings = request["settings"]
             request["settings_path"] = (
@@ -4341,3 +4356,508 @@ def test_inspect_own_associations_normalizes_blank_unlimited_max_nodes(
         assert by_account[account]["max_nodes_unlimited"] is True
     assert by_account["proj4"]["max_nodes"] == 0
     assert by_account["proj4"]["max_nodes_unlimited"] is False
+
+
+# ---------------------------------------------------------------------------
+# R23 helper hardening regressions
+# ---------------------------------------------------------------------------
+
+
+def _allocation_args(argv):
+    return [
+        arg
+        for arg in argv
+        if arg.startswith("--")
+        and arg[2:].split("=", 1)[0]
+        not in ("job-name", "comment", "parsable")
+    ]
+
+
+def _submit_with_argv(scheduler, mutate, *, mutate_settings=None):
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["sbatch_argv"] = mutate(list(request["sbatch_argv"]))
+    request["settings"]["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+        _allocation_args(request["sbatch_argv"])
+    )
+    if mutate_settings is not None:
+        mutate_settings(request["settings"])
+    return request
+
+
+def test_job15_submit_reserves_sbatch_budget_inside_timeout(scheduler):
+    (scheduler.root / "prepare_sleep").write_text("11", encoding="utf-8")
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+    started = time.monotonic()
+    _proc, result = scheduler.call(
+        submit_request(timeout_s=12), timeout=30
+    )
+    elapsed = time.monotonic() - started
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["status"] == "timeout"
+    assert elapsed < 8.0, elapsed
+    assert scheduler.invocations("sbatch") == []
+    (scheduler.root / "prepare_sleep").unlink()
+
+    # A slow-but-successful prepare still leaves the reserved sbatch share;
+    # the overall helper wall clock stays within timeout_s plus kill grace.
+    (scheduler.root / "prepare_sleep").write_text("1.5", encoding="utf-8")
+    scheduler.set_behavior("sbatch", delay=10.5, exit_code=0)
+    started = time.monotonic()
+    _proc, result = scheduler.call(
+        submit_request(timeout_s=12), timeout=30
+    )
+    elapsed = time.monotonic() - started
+    assert result["status"] == "timeout", result
+    assert result["code"] == "timeout"
+    assert elapsed < 17.0, elapsed
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_pol9_submit_compares_partition_and_frozen_render_args(scheduler):
+    partition_mismatch = submit_request(partition="other-partition")
+    _proc, result = scheduler.call(partition_mismatch)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    missing_render = submit_request()
+    scheduler._managed_defaults(missing_render)
+    missing_render["settings"]["COMPUTEMCP_SBATCH_ARGS"] = ""
+    _proc, result = scheduler.call(missing_render)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    for old, new in (
+        ("--account=proj", "--account=other"),
+        ("--partition=gpu-long", "--partition=other"),
+        ("--qos=normal", "--qos=other"),
+    ):
+        scheduler.reset_log()
+        request = submit_request()
+        scheduler._managed_defaults(request)
+        expected = request["settings"]["COMPUTEMCP_SBATCH_ARGS"]
+        assert old in expected
+        request["settings"]["COMPUTEMCP_SBATCH_ARGS"] = expected.replace(
+            old, new
+        )
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (old, result)
+        assert result["code"] == "constraint_mismatch", (old, result)
+        assert scheduler.invocations("sbatch") == []
+
+
+def test_pol9_submit_binds_multiplying_options_and_resources(scheduler):
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+
+    # ntasks-per-node multiplies cpus-per-task: 32 * 24 != 24.
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "ntasks-per-node", "--ntasks-per-node=32"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    # Compensating cpus-per-task * ntasks-per-node equals the plan CPUs.
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            _replace_option(argv, "ntasks-per-node", "--ntasks-per-node=2"),
+            "cpus-per-task",
+            "--cpus-per-task=12",
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+
+    # --exclusive must match COMPUTEMCP_EXCLUSIVE.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--exclusive"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: argv + ["--exclusive"],
+        mutate_settings=lambda settings: settings.__setitem__(
+            "COMPUTEMCP_EXCLUSIVE", "true"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+
+    # --mincpus raises the effective CPU request above the plan.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--mincpus=64"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+
+    # --cpus-per-gpu is multiplied by GPUs per node, not treated as CPUs/node.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "cpus-per-task", "--cpus-per-gpu=12"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "cpus-per-task", "--cpus-per-gpu=24"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+
+    # --mem-per-cpu multiplies by effective CPUs per node.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(argv, "mem", "--mem-per-cpu=2000M"),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+
+    # threads-per-core is bound to frozen render args and validated as an int.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--threads-per-core=2"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--threads-per-core=abc"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+
+
+def test_nit7_submit_requires_canonical_job_name(scheduler):
+    missing = submit_request()
+    scheduler._managed_defaults(missing)
+    missing["sbatch_argv"] = _replace_option(
+        missing["sbatch_argv"], "job-name", None
+    )
+    missing["settings"]["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+        _allocation_args(missing["sbatch_argv"])
+    )
+    _proc, result = scheduler.call(missing)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    wrong = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "job-name", "--job-name=computemcp-other"
+        ),
+    )
+    _proc, result = scheduler.call(wrong)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_pol14_attach_detach_verify_frozen_settings_and_reject_hooks(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["settings"]["COMPUTEMCP_PROVISION_ENV"] = (
+        "source /etc/profile.d/modules.sh\nmodule load apptainer"
+    )
+    request["settings"]["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = (
+        "module load openmpi/4.1\nmodule load apptainer"
+    )
+    request["settings"]["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    setup_digest = "sha256:" + hashlib.sha256(
+        json.dumps(
+            {
+                "stage": "login",
+                "hooks": request["settings"][
+                    "COMPUTEMCP_PROVISION_ENV"
+                ].split("\n"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    request["settings"]["COMPUTEMCP_BUILD_SETUP_DIGEST"] = setup_digest
+    manifest_path = (
+        Path(request["settings"]["COMPUTEMCP_IMAGE_DIR"]) / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["build_setup_digest"] = setup_digest
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    settings = request["settings"]
+
+    def attach(settings_obj, request_id):
+        return scheduler.call(
+            {
+                "protocol_version": 1,
+                "request_id": request_id,
+                "op": "ATTACH",
+                "plan_digest": PLAN_DIGEST,
+                "managed_job_id": "job-1",
+                "scheduler_id": "9001",
+                "correlation_token": "tok-abc123",
+                "rounded_walltime_minutes": None,
+                "settings": settings_obj,
+                "settings_path": request["settings_path"],
+                "timeout_s": 10,
+            }
+        )
+
+    def detach(settings_obj, request_id):
+        return scheduler.call(
+            {
+                "protocol_version": 1,
+                "request_id": request_id,
+                "op": "DETACH",
+                "plan_digest": PLAN_DIGEST,
+                "managed_job_id": "job-1",
+                "scheduler_id": "9001",
+                "correlation_token": "tok-abc123",
+                "rounded_walltime_minutes": None,
+                "settings": settings_obj,
+                "settings_path": request["settings_path"],
+                "timeout_s": 10,
+            }
+        )
+
+    _proc, result = attach(copy.deepcopy(settings), "attach-ok")
+    assert result["status"] == "ok", result
+    assert result["code"] == "attached"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_PROVISION_ENV"] = "touch /tmp/forged-hook"
+    _proc, result = attach(forged, "attach-forged-login-hook")
+    assert result["status"] == "rejected", result
+    assert result["code"] == "invalid_settings"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = "touch /tmp/forged-hook"
+    _proc, result = attach(forged, "attach-forged-hook")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_CPUS_PER_NODE"] = "8"
+    _proc, result = attach(forged, "attach-forged-field")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+
+    _proc, result = detach(copy.deepcopy(settings), "detach-ok")
+    assert result["status"] == "ok", result
+    assert result["code"] == "detached"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+        "detach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = "touch /tmp/forged-compute"
+    _proc, result = detach(forged, "detach-forged-hook")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+        "detach",
+    ]
+
+    # Tampering with the on-disk frozen file is also rejected on DETACH.
+    settings_file = Path(request["settings_path"])
+    original = settings_file.read_text(encoding="utf-8")
+    tampered = original.replace(
+        "COMPUTEMCP_PROVISION_ENV=$'source /etc/profile.d/modules.sh\\nmodule load apptainer'",
+        "COMPUTEMCP_PROVISION_ENV=$'touch /tmp/tampered'",
+    )
+    assert tampered != original
+    settings_file.write_text(tampered, encoding="utf-8")
+    settings_file.chmod(0o600)
+    _proc, result = detach(copy.deepcopy(settings), "detach-tampered")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+        "detach",
+    ]
+
+
+def test_slm11_tools_dir_owner_and_write_bits_fail_closed(
+    scheduler, tmp_path, monkeypatch
+):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT, exit_code=0)
+    for mode in (0o775, 0o777):
+        insecure = tmp_path / ("tools-%o" % mode)
+        insecure.mkdir()
+        insecure.chmod(mode)
+        _proc, result = scheduler.call(
+            inspect_request("partitions", {"partition": "gpu-long"}),
+            env_extra={"COMPUTEMCP_SLURM_TOOLS_DIR": str(insecure)},
+        )
+        assert result["status"] == "unavailable", (mode, result)
+        assert result["code"] == "tool_path_invalid", (mode, result)
+        assert scheduler.invocations("sinfo") == []
+
+    module = _load_helper_module()
+    tools = tmp_path / "foreign-tools"
+    tools.mkdir()
+    original_stat = module.os.stat
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o700
+        st_uid = os.getuid() + 12345
+
+    def fake_stat(path, *args, **kwargs):
+        if str(path) == str(tools):
+            return FakeStat()
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "stat", fake_stat)
+    monkeypatch.setenv(module.TOOLS_DIR_ENV, str(tools))
+    with pytest.raises(module.ToolPathError):
+        module._configured_tools_dir()
+
+
+def test_ins11_sanitizer_rejects_c1_bidi_and_zero_width(scheduler):
+    module = _load_helper_module()
+    for bad in (
+        "job\u009bname",
+        "job\u202ename",
+        "zero\u200bwidth",
+        "zero\u200djoiner",
+        "bom\ufeffname",
+        "bidi\u2066isolate",
+    ):
+        with pytest.raises(module.ParserError):
+            module._sanitize_text_field(bad, "job name")
+
+
+def test_script_filter_rejects_pbs_and_bsub_directives(scheduler):
+    module = _load_helper_module()
+    for script in (
+        b"#!/bin/bash\n#PBS -l nodes=1\n",
+        b"#!/bin/bash\n#pbs -N name\n",
+        b"#!/bin/bash\n  #BSUB -n 2\n",
+        b"#!/bin/bash\n\t#bsub -q queue\n",
+        b"#!/bin/bash\n #SBATCH --wrap=x\n",
+    ):
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._decode_base64_script(base64.b64encode(script).decode())
+        assert excinfo.value.code == "prohibited_script_directive"
+
+    request = make_test_only_request(
+        script=b"#!/bin/bash\n#PBS -l select=1\n"
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prohibited_script_directive"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_slm12_submit_rejects_conflicting_sbatch_cluster_ack(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;foreigncluster\n", exit_code=0
+    )
+    request = submit_request(cluster="testcluster")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "cluster_mismatch"
+    assert len(scheduler.invocations("sbatch")) == 1
+    assert not (
+        Path(request["settings"]["COMPUTEMCP_STATE_DIR"]) / "jobid"
+    ).exists()
+
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+    _proc, result = scheduler.call(submit_request(cluster="testcluster"))
+    assert result["status"] == "ok", result
+    assert result["records"][0]["cluster"] == "testcluster"
+
+
+def test_slm6_duplicate_allocation_options_rejected(scheduler):
+    module = _load_helper_module()
+    assert module.REPEATABLE_SBATCH_OPTIONS == frozenset()
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module.parse_sbatch_options(
+            ["--constraint=a", "--constraint=b"],
+            module.SUBMIT_SBATCH_OPTIONS,
+            mode="submit",
+        )
+    assert excinfo.value.code == "duplicate_option"
+
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["sbatch_argv"].append("--constraint=gpu")
+    request["sbatch_argv"].append("--constraint=debug")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "duplicate_option"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_pol8_helper_rejects_forbidden_srun_settings(scheduler):
+    for directive in (
+        "--chdir=/tmp",
+        "--export-file=/tmp/env",
+        "--uid=0",
+        "--gid=0",
+        "--container=evil",
+        "--bb=/tmp",
+        "--clusters=other",
+        "--begin=now",
+        "--wrap=evil",
+        "--unlisted=1",
+        "-n2",
+    ):
+        scheduler.reset_log()
+        request = submit_request()
+        scheduler._managed_defaults(request)
+        request["settings"]["COMPUTEMCP_SRUN_ARGS"] = directive
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (directive, result)
+        assert result["code"] == "forbidden_option", (directive, result)
+        assert scheduler.invocations("sbatch") == []

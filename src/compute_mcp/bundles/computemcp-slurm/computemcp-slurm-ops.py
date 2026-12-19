@@ -62,6 +62,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
@@ -307,6 +308,29 @@ IDENTIFIER_SBATCH_OPTIONS = frozenset({"account", "partition", "qos"})
 GPU_SBATCH_OPTIONS = frozenset({"gres", "gpus", "gpus-per-node", "gpus-per-task"})
 CPU_SBATCH_OPTIONS = frozenset({"cpus-per-task", "cpus-per-gpu"})
 MEMORY_SBATCH_OPTIONS = frozenset({"mem", "mem-per-cpu", "mem-per-gpu"})
+# Allocation options are single-valued in Slurm and by design never repeat; the
+# managed config loader must reject array values for them (the renderer would
+# otherwise emit duplicate --option= lines, which parse_sbatch_options rejects
+# fail-closed).
+REPEATABLE_SBATCH_OPTIONS = frozenset()
+SUBMIT_BINDING_OPTIONS = frozenset({"job-name", "comment", "parsable"})
+FORBIDDEN_SRUN_OPTIONS = FORBIDDEN_SBATCH_OPTIONS | frozenset(
+    {
+        "begin",
+        "bb",
+        "chdir",
+        "cluster",
+        "clusters",
+        "container",
+        "export-file",
+        "gid",
+        "uid",
+    }
+)
+# Reserve a portion of the SUBMIT lifecycle budget for the scheduler call so
+# prepare + sbatch never exceed the request timeout.
+MIN_SUBMIT_PREPARE_SECONDS = 1
+MIN_SUBMIT_SBATCH_SECONDS = 1
 
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -730,6 +754,14 @@ class RequestRejected(Exception):
         self.code = code
 
 
+class SubmitAckMismatch(Exception):
+    """An exited sbatch returned a scheduler cluster that disagrees with the request."""
+
+    def __init__(self, code):
+        Exception.__init__(self, code)
+        self.code = code
+
+
 class Unsupported(Exception):
     """The request is valid protocol, but this helper does not support it."""
 
@@ -1012,8 +1044,12 @@ def _decode_base64_script(value):
     except UnicodeDecodeError:
         raise RequestRejected("invalid_sbatch_script")
     for line in text.splitlines():
-        stripped = line.lstrip(" \t")
-        if stripped[:7].upper() == "#SBATCH":
+        stripped = line.lstrip(" \t").upper()
+        if (
+            stripped.startswith("#SBATCH")
+            or stripped.startswith("#PBS")
+            or stripped.startswith("#BSUB")
+        ):
             raise RequestRejected("prohibited_script_directive")
     return decoded
 
@@ -1627,8 +1663,14 @@ def _sanitize_text_field(value, field):
         raise ParserError("%s must be string" % field)
     if len(value) > 256:
         raise ParserError("%s too long" % field)
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise ParserError("control character in %s" % field)
+    for ch in value:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or code == 0x7F
+            or unicodedata.category(ch) in ("Cc", "Cf")
+        ):
+            raise ParserError("control character in %s" % field)
     return value
 
 
@@ -2233,6 +2275,20 @@ def _configured_tools_dir():
         raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
     if not os.path.isdir(tools_dir):
         raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
+    try:
+        st = os.stat(tools_dir)
+    except OSError:
+        raise ToolPathError("%s cannot be inspected" % TOOLS_DIR_ENV)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
+    if st.st_uid not in (0, os.getuid()):
+        raise ToolPathError(
+            "%s must be owned by the current user or root" % TOOLS_DIR_ENV
+        )
+    if st.st_mode & 0o022:
+        raise ToolPathError(
+            "%s must not be group or world writable" % TOOLS_DIR_ENV
+        )
     return tools_dir
 
 
@@ -3029,7 +3085,7 @@ def parse_sbatch_options(argv, allowed, *, mode):
             raise RequestRejected("test_only_not_allowed")
         if name not in allowed:
             raise RequestRejected("forbidden_option")
-        if name in options:
+        if name in options and name not in REPEATABLE_SBATCH_OPTIONS:
             raise RequestRejected("duplicate_option")
         if name in FLAG_SBATCH_OPTIONS:
             if has_value:
@@ -3239,7 +3295,7 @@ def _validate_submit_argv(options, request):
         raise RequestRejected("parsable_required")
     site_account = request.get("use_site_account", False)
     site_qos = request.get("use_site_qos", False)
-    required = ["partition", "time", "nodes", "comment"]
+    required = ["partition", "time", "nodes", "comment", "job-name"]
     if not site_account:
         required.append("account")
     for required_name in required:
@@ -3256,6 +3312,40 @@ def _validate_submit_argv(options, request):
     expected_comment = request["correlation_token"]
     if options.get("comment") != expected_comment:
         raise RequestRejected("correlation_mismatch")
+    expected_job_name = _binding_expected_job_name(request["managed_job_id"])
+    if options.get("job-name") != expected_job_name:
+        raise RequestRejected("constraint_mismatch")
+    expected_partition = request.get("partition")
+    if expected_partition is not None and (
+        options.get("partition") != expected_partition
+    ):
+        raise RequestRejected("constraint_mismatch")
+
+
+def _validate_submit_render_args(argv, settings):
+    """Bind the submitted allocation argv to the frozen rendered settings.
+
+    ``COMPUTEMCP_SBATCH_ARGS`` is produced from the plan renderer independently
+    of the submitted argv.  It must be present and match every non-binding
+    allocation option in argv in the renderer's deterministic order, which binds
+    partition, account, QoS and manual multiplier options such as ntasks-per-
+    node/mincpus/threads-per-core.
+    """
+    expected_text = settings.get("COMPUTEMCP_SBATCH_ARGS")
+    if not isinstance(expected_text, str) or not expected_text:
+        raise RequestRejected("constraint_mismatch")
+    expected = expected_text.split("\n")
+    if any(not line for line in expected):
+        raise RequestRejected("constraint_mismatch")
+    actual = []
+    for arg in argv:
+        body = arg[2:]
+        name = body.split("=", 1)[0]
+        if name in SUBMIT_BINDING_OPTIONS:
+            continue
+        actual.append(arg)
+    if actual != expected:
+        raise RequestRejected("constraint_mismatch")
 
 
 _TEST_ONLY_START_RE = re.compile(
@@ -3887,6 +3977,37 @@ def _verify_environment_manifest(settings, *, require_exists):
     return None
 
 
+def _validate_srun_args_text(value):
+    """Defense-in-depth check for frozen srun stage arguments.
+
+    The policy renderer owns the managed srun allowlist; the helper never runs
+    srun directly.  Reject dangerous directives here so a renderer defect
+    cannot persist them into the per-job settings used by later steps.
+    """
+    if not isinstance(value, str):
+        raise RequestRejected("invalid_settings")
+    if value == "":
+        return
+    for line in value.split("\n"):
+        if not line:
+            raise RequestRejected("invalid_settings")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise RequestRejected("invalid_settings")
+        if line == "--":
+            raise RequestRejected("invalid_settings")
+        if not line.startswith("--") or len(line) <= 2:
+            raise RequestRejected("forbidden_option")
+        body = line[2:]
+        name = body.split("=", 1)[0]
+        if (
+            name in FORBIDDEN_SRUN_OPTIONS
+            or name not in ALLOCATION_SBATCH_OPTIONS
+            or "plugin" in name
+            or name.startswith("spank")
+        ):
+            raise RequestRejected("forbidden_option")
+
+
 def _validate_managed_settings(raw, *, managed_job_id, settings_path, round_tuple):
     if not isinstance(raw, dict) or not raw:
         raise RequestRejected("invalid_settings")
@@ -3958,7 +4079,39 @@ def _validate_managed_settings(raw, *, managed_job_id, settings_path, round_tupl
         if correlation_token is not None and token and token != correlation_token:
             raise RequestRejected("correlation_mismatch")
     _validate_v2_settings(result)
+    if "COMPUTEMCP_SRUN_ARGS" in result:
+        _validate_srun_args_text(result["COMPUTEMCP_SRUN_ARGS"])
     return result
+
+
+def _submit_tasks_per_node(options, nodes):
+    """Return effective (tasks_per_node, total_tasks) for sbatch options."""
+    tpn_present = "ntasks-per-node" in options
+    ntasks_present = "ntasks" in options
+    tpn = None
+    ntasks = None
+    if tpn_present:
+        tpn = _require_option_int(options, "ntasks-per-node")
+        if tpn < 1:
+            raise RequestRejected("constraint_mismatch")
+    if ntasks_present:
+        ntasks = _require_option_int(options, "ntasks")
+        if ntasks < 1:
+            raise RequestRejected("constraint_mismatch")
+    if tpn_present and ntasks_present:
+        if ntasks != tpn * nodes:
+            raise RequestRejected("constraint_mismatch")
+        return tpn, ntasks
+    if tpn_present:
+        return tpn, tpn * nodes
+    if ntasks_present:
+        if ntasks % nodes != 0:
+            raise RequestRejected("constraint_mismatch")
+        derived = ntasks // nodes
+        if derived < 1:
+            raise RequestRejected("constraint_mismatch")
+        return derived, ntasks
+    return 1, nodes
 
 
 def _validate_submit_settings_match(options, settings, fields):
@@ -3969,25 +4122,24 @@ def _validate_submit_settings_match(options, settings, fields):
         return int(value)
 
     nodes = _require_option_int(options, "nodes")
+    if nodes < 1:
+        raise RequestRejected("constraint_mismatch")
     if _expected_int("COMPUTEMCP_NODES") != nodes:
         raise RequestRejected("constraint_mismatch")
     if "COMPUTEMCP_MAX_NODES" in settings:
         if nodes > _expected_int("COMPUTEMCP_MAX_NODES"):
             raise RequestRejected("constraint_mismatch")
+    tasks_per_node, total_tasks = _submit_tasks_per_node(options, nodes)
+
+    expected_cpus = _expected_int("COMPUTEMCP_CPUS_PER_NODE")
     cpu_names = [name for name in CPU_SBATCH_OPTIONS if name in options]
     if len(cpu_names) != 1:
         raise RequestRejected("constraint_mismatch")
-    cpus = _require_option_int(options, cpu_names[0])
-    if _expected_int("COMPUTEMCP_CPUS_PER_NODE") != cpus:
+    cpu_name = cpu_names[0]
+    cpu_value = _require_option_int(options, cpu_name)
+    if cpu_value < 1:
         raise RequestRejected("constraint_mismatch")
-    if "mem" not in options:
-        raise RequestRejected("constraint_mismatch")
-    try:
-        memory = parse_memory_mib(options["mem"])
-    except ParserError:
-        raise RequestRejected("constraint_mismatch")
-    if memory != fractions.Fraction(_expected_int("COMPUTEMCP_MEMORY_PER_NODE_MIB"), 1):
-        raise RequestRejected("constraint_mismatch")
+
     gpu_text = settings.get("COMPUTEMCP_GPUS_PER_NODE")
     if gpu_text == "":
         expected_gpus = 0
@@ -3997,12 +4149,80 @@ def _validate_submit_settings_match(options, settings, fields):
     if expected_gpus == 0:
         if gpu_names:
             raise RequestRejected("constraint_mismatch")
+    elif len(gpu_names) == 1:
+        gpu_name = gpu_names[0]
+        if gpu_name in ("gpus", "gpus-per-node", "gpus-per-task"):
+            count = _require_option_int(options, gpu_name)
+            if count < 1:
+                raise RequestRejected("constraint_mismatch")
+        else:
+            count = _gpu_option_count(gpu_name, options[gpu_name])
+        expected_total_gpus = expected_gpus * nodes
+        if gpu_name == "gpus":
+            actual_total = count
+        elif gpu_name == "gpus-per-task":
+            actual_total = count * total_tasks
+        else:
+            actual_total = count * nodes
+        if actual_total != expected_total_gpus:
+            raise RequestRejected("constraint_mismatch")
     else:
-        if len(gpu_names) != 1:
+        raise RequestRejected("constraint_mismatch")
+
+    if cpu_name == "cpus-per-task":
+        cpus_per_node = cpu_value * tasks_per_node
+    else:
+        # --cpus-per-gpu allocates CPUs per requested GPU, not per node.
+        if expected_gpus < 1:
             raise RequestRejected("constraint_mismatch")
-        count = _gpu_option_count(gpu_names[0], options[gpu_names[0]])
-        if count != expected_gpus:
+        cpus_per_node = cpu_value * expected_gpus
+    if "mincpus" in options:
+        mincpus = _require_option_int(options, "mincpus")
+        if mincpus < 1:
             raise RequestRejected("constraint_mismatch")
+        cpus_per_node = max(cpus_per_node, mincpus)
+    if cpus_per_node != expected_cpus:
+        raise RequestRejected("constraint_mismatch")
+    for option_name in ("threads-per-core", "ntasks-per-core"):
+        if option_name in options:
+            value = _require_option_int(options, option_name)
+            if value < 1:
+                raise RequestRejected("constraint_mismatch")
+
+    expected_memory = fractions.Fraction(
+        _expected_int("COMPUTEMCP_MEMORY_PER_NODE_MIB"), 1
+    )
+    memory_names = [name for name in MEMORY_SBATCH_OPTIONS if name in options]
+    if len(memory_names) != 1:
+        raise RequestRejected("constraint_mismatch")
+    memory_name = memory_names[0]
+    try:
+        memory_value = parse_memory_mib(options[memory_name])
+    except ParserError:
+        raise RequestRejected("constraint_mismatch")
+    if memory_name == "mem":
+        memory_per_node = memory_value
+    elif memory_name == "mem-per-cpu":
+        memory_per_node = memory_value * cpus_per_node
+    else:
+        if expected_gpus < 1:
+            raise RequestRejected("constraint_mismatch")
+        memory_per_node = memory_value * expected_gpus
+    if memory_per_node != expected_memory:
+        raise RequestRejected("constraint_mismatch")
+
+    if "COMPUTEMCP_EXCLUSIVE" in settings:
+        exclusive_value = settings.get("COMPUTEMCP_EXCLUSIVE")
+        if exclusive_value not in ("true", "false"):
+            raise RequestRejected("constraint_mismatch")
+        if ("exclusive" in options) != (exclusive_value == "true"):
+            raise RequestRejected("constraint_mismatch")
+    elif "COMPUTEMCP_MODE" in settings:
+        if settings.get("COMPUTEMCP_MODE") == "exclusive" and (
+            "exclusive" not in options
+        ):
+            raise RequestRejected("constraint_mismatch")
+
     token = settings.get("COMPUTEMCP_CORRELATION_TOKEN")
     if token and token != fields["correlation_token"]:
         raise RequestRejected("correlation_mismatch")
@@ -4082,7 +4302,142 @@ def _write_state_file(state_dir, name, data):
         raise RequestRejected("state_write_failed")
 
 
-def _verify_settings_file(settings_path, managed_job_id):
+def _unquote_bash_printf_q(encoded):
+    """Decode one bash ``printf %q`` word as written by provision.sh."""
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("empty quoted word")
+    if encoded == "''":
+        return ""
+    if encoded.startswith("$'") and encoded.endswith("'"):
+        body = encoded[2:-1]
+        output = bytearray()
+        index = 0
+        simple = {
+            "\\": "\\",
+            "'": "'",
+            '"': '"',
+            "a": "\a",
+            "b": "\b",
+            "e": "\x1b",
+            "E": "\x1b",
+            "f": "\f",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "v": "\v",
+            "?": "?",
+        }
+        while index < len(body):
+            ch = body[index]
+            if ch != "\\":
+                output.extend(ch.encode("utf-8"))
+                index += 1
+                continue
+            index += 1
+            if index >= len(body):
+                raise ValueError("trailing backslash")
+            esc = body[index]
+            index += 1
+            if esc in simple:
+                output.extend(simple[esc].encode("latin1"))
+                continue
+            if esc in ("x", "u", "U"):
+                width = {"x": 2, "u": 4, "U": 8}[esc]
+                digits = body[index : index + width]
+                if len(digits) != width or any(
+                    c not in "0123456789abcdefABCDEF" for c in digits
+                ):
+                    raise ValueError("invalid hex escape")
+                index += width
+                value = int(digits, 16)
+                if esc == "x":
+                    output.append(value & 0xFF)
+                else:
+                    output.extend(chr(value).encode("utf-8"))
+                continue
+            if esc in "01234567":
+                digits = esc
+                while (
+                    len(digits) < 3
+                    and index < len(body)
+                    and body[index] in "01234567"
+                ):
+                    digits += body[index]
+                    index += 1
+                output.append(int(digits, 8) & 0xFF)
+                continue
+            output.extend(esc.encode("utf-8"))
+        try:
+            return output.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("invalid utf-8 in quoted word")
+    result = []
+    index = 0
+    while index < len(encoded):
+        ch = encoded[index]
+        if ch == "\\":
+            index += 1
+            if index >= len(encoded):
+                raise ValueError("trailing backslash")
+            result.append(encoded[index])
+            index += 1
+        elif ch.isspace() or ch in ("'", '"'):
+            raise ValueError("unescaped shell character")
+        else:
+            result.append(ch)
+            index += 1
+    return "".join(result)
+
+
+def _parse_frozen_settings_text(text, managed_job_id):
+    lines = text.splitlines()
+    first = lines[0] if lines else ""
+    if not first.startswith(
+        "# computeMCP per-job settings for job %s (" % managed_job_id
+    ):
+        raise RequestRejected("settings_invalid")
+    frozen = {}
+    for line in lines[1:]:
+        if not line:
+            continue
+        if line.startswith("#"):
+            continue
+        match = re.match(r"^export ([A-Za-z0-9_]+)=(.*)$", line)
+        if not match:
+            raise RequestRejected("settings_invalid")
+        key, encoded = match.group(1), match.group(2)
+        if key not in MANAGED_SETTINGS_KEYS or key in frozen:
+            raise RequestRejected("settings_invalid")
+        try:
+            value = _unquote_bash_printf_q(encoded)
+        except ValueError:
+            raise RequestRejected("settings_invalid")
+        if "\x00" in value or "\r" in value:
+            raise RequestRejected("settings_invalid")
+        if "\n" in value and key not in MANAGED_SETTINGS_MULTILINE:
+            raise RequestRejected("settings_invalid")
+        frozen[key] = value
+    if frozen.get("COMPUTEMCP_JOB_ID") != managed_job_id:
+        raise RequestRejected("settings_invalid")
+    if "COMPUTEMCP_STATE_DIR" not in frozen:
+        raise RequestRejected("settings_invalid")
+    return frozen
+
+
+def _compare_frozen_settings(frozen, expected_settings):
+    for key in ("COMPUTEMCP_PROVISION_ENV", "COMPUTEMCP_COMPUTE_PROVISION_ENV"):
+        if frozen.get(key, "") != expected_settings.get(key, ""):
+            raise RequestRejected("settings_mismatch")
+    for key, value in frozen.items():
+        # HOST_HOME is resolved per job by provision.sh from HOME_BASE and the
+        # private/shared layout, so the request may carry the target default.
+        if key == "COMPUTEMCP_HOST_HOME":
+            continue
+        if key in expected_settings and expected_settings[key] != value:
+            raise RequestRejected("settings_mismatch")
+
+
+def _verify_settings_file(settings_path, managed_job_id, expected_settings=None):
     path = _validate_managed_path(settings_path, "invalid_settings_path")
     try:
         st = os.lstat(path)
@@ -4107,19 +4462,17 @@ def _verify_settings_file(settings_path, managed_job_id):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise RequestRejected("settings_invalid")
-    first = text.splitlines()[0] if text else ""
-    if not first.startswith(
-        "# computeMCP per-job settings for job %s (" % managed_job_id
-    ):
-        raise RequestRejected("settings_invalid")
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+    frozen = _parse_frozen_settings_text(text, managed_job_id)
+    if expected_settings is not None:
+        _compare_frozen_settings(frozen, expected_settings)
+    return "sha256:" + hashlib.sha256(data).hexdigest(), frozen
 
 
 def _provision_path_for_child():
     return _configured_scheduler_path()
 
 
-def _provision_environment(settings, *, action, timeout_s):
+def _provision_environment(settings, *, action, timeout_s, frozen_settings=None):
     env = {
         "PATH": _provision_path_for_child(),
         "LANG": "C",
@@ -4136,6 +4489,10 @@ def _provision_environment(settings, *, action, timeout_s):
         env["USER"] = entry.pw_name
         env["LOGNAME"] = entry.pw_name
     env.update(settings)
+    if frozen_settings is not None:
+        # The on-disk frozen settings are authoritative for ATTACH/DETACH
+        # (including hook lines and the resolved host home).
+        env.update(frozen_settings)
     slurm_conf = _configured_slurm_conf()
     if slurm_conf is not None:
         env["SLURM_CONF"] = slurm_conf
@@ -4161,7 +4518,9 @@ def _validate_attach_state_file(path, pattern, code):
     return text
 
 
-def _run_bundle_provision(action, job_id, settings, *, timeout_s):
+def _run_bundle_provision(
+    action, job_id, settings, *, timeout_s, frozen_settings=None
+):
     if action not in ("prepare", "attach", "detach"):
         raise RequestRejected("invalid_action")
     bundle = _bundle_dir()
@@ -4172,7 +4531,10 @@ def _run_bundle_provision(action, job_id, settings, *, timeout_s):
         return CommandOutcome("exec_error", "provision_unavailable")
     try:
         env = _provision_environment(
-            settings, action=action, timeout_s=timeout_s
+            settings,
+            action=action,
+            timeout_s=timeout_s,
+            frozen_settings=frozen_settings,
         )
     except ToolPathError:
         return CommandOutcome("exec_error", "tool_path_invalid")
@@ -4359,6 +4721,7 @@ def _handle_submit(obj, fields):
     if fields["scheduler_id"] is not None:
         raise RequestRejected("invalid_scheduler_id")
     timeout_s = _validate_lifecycle_timeout(obj)
+    submit_deadline = time.monotonic() + timeout_s
     use_site_account = obj.get("use_site_account", False)
     use_site_qos = obj.get("use_site_qos", False)
     if type(use_site_account) is not bool or type(use_site_qos) is not bool:
@@ -4386,6 +4749,7 @@ def _handle_submit(obj, fields):
             fields["correlation_token"],
         ),
     )
+    _validate_submit_render_args(argv, settings)
     _validate_submit_settings_match(options, settings, fields)
     try:
         expected = _expected_bound_script(settings_path)
@@ -4413,11 +4777,18 @@ def _handle_submit(obj, fields):
             parser_version="computemcp-provision-prepare-v1",
             remote_cost=1,
         )
+    sbatch_reserve = min(
+        DEFAULT_TIMEOUT_SECONDS,
+        max(0, timeout_s - MIN_SUBMIT_PREPARE_SECONDS),
+    )
+    prepare_timeout_s = timeout_s - sbatch_reserve
+    if prepare_timeout_s < 1:
+        prepare_timeout_s = timeout_s
     outcome = _run_bundle_provision(
         "prepare",
         fields["managed_job_id"],
         settings,
-        timeout_s=timeout_s,
+        timeout_s=prepare_timeout_s,
     )
     if outcome.status == "ok" and outcome.returncode == 0:
         pass
@@ -4457,8 +4828,8 @@ def _handle_submit(obj, fields):
             remote_cost=1,
         )
     try:
-        settings_digest = _verify_settings_file(
-            settings_path, fields["managed_job_id"]
+        settings_digest, _frozen_settings = _verify_settings_file(
+            settings_path, fields["managed_job_id"], settings
         )
     except RequestRejected as exc:
         return make_result(
@@ -4467,10 +4838,15 @@ def _handle_submit(obj, fields):
             parser_version="computemcp-provision-prepare-v1",
             remote_cost=1,
         )
+    remaining = submit_deadline - time.monotonic()
+    sbatch_timeout_s = min(
+        DEFAULT_TIMEOUT_SECONDS,
+        max(MIN_SUBMIT_SBATCH_SECONDS, remaining),
+    )
     outcome = run_fixed_command(
         "sbatch",
         list(argv),
-        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        timeout_s=sbatch_timeout_s,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
         stdin_data=script,
     )
@@ -4484,9 +4860,17 @@ def _handle_submit(obj, fields):
         )
         if not match:
             raise ParserError("malformed sbatch acknowledgment")
+        ack_cluster = match.group(2)
+        expected_cluster = fields["cluster"]
+        if (
+            expected_cluster is not None
+            and ack_cluster is not None
+            and ack_cluster != expected_cluster
+        ):
+            raise SubmitAckMismatch("cluster_mismatch")
         record = {
             "scheduler_id": match.group(1),
-            "cluster": match.group(2),
+            "cluster": ack_cluster,
             "managed_job_id": fields["managed_job_id"],
             "plan_digest": fields["plan_digest"],
             "settings_path": settings_path,
@@ -4502,6 +4886,16 @@ def _handle_submit(obj, fields):
             renderer_revision=RENDERER_REVISION,
             mode="submit",
             success_records=_success_records,
+        )
+    except SubmitAckMismatch as exc:
+        # sbatch exited 0 but returned a different scheduler cluster: the job
+        # may exist outside the expected cluster, so keep the reservation
+        # uncertain instead of reporting a definitive rejection.
+        return make_result(
+            "inconclusive",
+            exc.code,
+            parser_version=SBATCH_PARSER,
+            remote_cost=1,
         )
     except ParserError:
         # sbatch exited 0 but did not return a parsable binding: the
@@ -4584,7 +4978,9 @@ def _handle_attach(obj, fields):
             remote_cost=1,
         )
     try:
-        _verify_settings_file(settings_path, fields["managed_job_id"])
+        _settings_digest, frozen_settings = _verify_settings_file(
+            settings_path, fields["managed_job_id"], settings
+        )
     except RequestRejected as exc:
         return make_result(
             "unavailable",
@@ -4612,6 +5008,7 @@ def _handle_attach(obj, fields):
         fields["managed_job_id"],
         settings,
         timeout_s=timeout_s,
+        frozen_settings=frozen_settings,
     )
     if outcome.status != "ok" or outcome.returncode != 0:
         return _provision_failure_result(
@@ -4719,11 +5116,23 @@ def _handle_detach(obj, fields):
         settings_path=settings_path,
         round_tuple=(None, fields["correlation_token"]),
     )
+    try:
+        _settings_digest, frozen_settings = _verify_settings_file(
+            settings_path, fields["managed_job_id"], settings
+        )
+    except RequestRejected as exc:
+        return make_result(
+            "unavailable",
+            exc.code,
+            parser_version=PROVISION_DETACH_PARSER,
+            remote_cost=1,
+        )
     outcome = _run_bundle_provision(
         "detach",
         fields["managed_job_id"],
         settings,
         timeout_s=timeout_s,
+        frozen_settings=frozen_settings,
     )
     if outcome.status != "ok" or outcome.returncode != 0:
         return _provision_failure_result(

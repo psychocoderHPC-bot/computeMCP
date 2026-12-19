@@ -5709,3 +5709,85 @@ def test_job_sh_recovers_home_user_before_compute_hook(tmp_path):
     assert marker.read_text(encoding="utf-8").splitlines() == [
         f"{entry.pw_dir}|{entry.pw_name}|load apptainer"
     ]
+
+
+def test_pol15_container_rejects_home_overlapping_storage_root(tmp_path):
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = (
+        environment_dir / "writable" / generation / "shared" / "sandbox"
+    )
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_STATE_DIR": str(storage / "site" / "state" / "jobs" / "job-1"),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+    }
+    for label, host_home in (
+        ("home-under-storage", storage / "site" / "home"),
+        ("storage-under-home", None),
+        ("home-equals-environment", environment_dir),
+    ):
+        env = dict(base_env)
+        if label == "storage-under-home":
+            env["COMPUTEMCP_STORAGE_ROOT"] = str(tmp_path / "nested" / "storage")
+            env["COMPUTEMCP_ENVIRONMENT_DIR"] = str(
+                tmp_path / "nested" / "storage" / deployment_id
+            )
+            env["COMPUTEMCP_IMAGE_DIR"] = str(
+                tmp_path / "nested" / "storage"
+                / deployment_id
+                / "images"
+                / generation
+            )
+            env["COMPUTEMCP_SANDBOX_DIR"] = str(
+                Path(env["COMPUTEMCP_IMAGE_DIR"]) / "sandbox"
+            )
+            env["COMPUTEMCP_WRITABLE_SANDBOX_DIR"] = str(
+                tmp_path / "nested" / "storage"
+                / deployment_id
+                / "writable"
+                / generation
+                / "shared"
+                / "sandbox"
+            )
+            env["COMPUTEMCP_STATE_DIR"] = str(
+                tmp_path / "nested" / "storage" / "site" / "state" / "jobs" / "job-1"
+            )
+            env["COMPUTEMCP_HOST_HOME"] = str(tmp_path)
+        else:
+            env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "endpoint"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 2, (label, result.stdout, result.stderr)
+        assert "overlap" in result.stderr, (label, result.stderr)
