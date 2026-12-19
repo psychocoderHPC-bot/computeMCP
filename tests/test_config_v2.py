@@ -1397,10 +1397,26 @@ def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_pat
         parse_config(raw)
     # A valid copy of the fixture still loads after every rejected attempt.
     assert parse_config(_v2_raw()).policy_snapshot.config_version == 2
-    # The legacy policy-less example is rejected without config-version = 2.
-    legacy_example = Path(__file__).resolve().parents[1] / "config.example.toml"
+    # A versionless legacy fixture is rejected without config-version = 2.
+    legacy_path = tmp_path / "legacy.toml"
+    legacy_path.write_text(
+        """
+[clients.admin]
+token = "admin-token"
+targets = ["hal"]
+admin = true
+
+[targets.hal]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 9
+user = "agent"
+host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+""",
+        encoding="utf-8",
+    )
     with pytest.raises(ConfigError, match="config-version = 2"):
-        load_config(legacy_example)
+        load_config(legacy_path)
 
 
 # -- Config/API additions ---------------------------------------------------

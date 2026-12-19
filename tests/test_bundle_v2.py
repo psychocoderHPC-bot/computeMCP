@@ -1001,3 +1001,19 @@ def test_running_job_resolves_original_generation_after_rebuild(tmp_path):
     old_wire, _ = _validated_settings(old_settings, job_id="job-old")
     assert old_wire["COMPUTEMCP_IMAGE_DIR"] == old_layout.image_dir
     assert new_settings["COMPUTEMCP_IMAGE_DIR"] != old_layout.image_dir
+
+
+def test_environment_layout_rejects_removed_compute_node_build_location_alias(
+    tmp_path,
+):
+    _path, _config, target = _load(tmp_path)
+    for recipe in (
+        {"build_location": "compute-node"},
+        {"build-location": "compute-node"},
+    ):
+        with pytest.raises(
+            bundle_module.DeploymentLayoutError, match="build_location"
+        ):
+            environment_deployment_layout(
+                target, "q1", "dev", recipe=recipe
+            )

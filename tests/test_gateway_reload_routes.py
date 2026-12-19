@@ -1,0 +1,327 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Regression coverage for reload/removal target route+job cache invalidation."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+
+import pytest
+
+from compute_mcp import jobs as jobcore
+from compute_mcp.gateway import Gateway
+from compute_mcp.config import parse_config
+
+import test_gateway_v2 as v2
+
+
+class _FakeConn:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _TrackedTunnel:
+    def __init__(self, target, route: str, local_port: int) -> None:
+        self.target = target
+        self.route = route
+        self.local_port = local_port
+        self.connection = _FakeConn()
+        self.provisioned_endpoint = None
+        self.mux = None
+        self.stopped = False
+        self._alive = True
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+    async def stop(self, *, close_connection: bool = True) -> None:
+        self.stopped = True
+        self._alive = False
+        if close_connection:
+            self.connection.close()
+
+
+def _target_value(target, field: str):
+    if field in ("remote_host", "remote_port", "ssh_targets"):
+        return getattr(target.transport, field)
+    return getattr(target, field)
+
+
+async def _managed_env(tmp_path, monkeypatch, *, raw=None):
+    cfg = parse_config(copy.deepcopy(raw if raw is not None else v2.gateway_raw()))
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=v2.FakeTransport(),
+    )
+    tunnels: list[_TrackedTunnel] = []
+
+    async def opener(target, route, factor):
+        tunnel = _TrackedTunnel(target, route, 32000 + len(tunnels))
+        tunnels.append(tunnel)
+        return tunnel
+
+    gw.route_opener = opener
+    await gw.open_target("rosi")
+    runtime = gw.runtimes["rosi"]
+    old_target = gw.config.targets["rosi"]
+    dialed: list[tuple[object, _FakeConn, str, int]] = []
+
+    async def fake_dial(
+        target, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeConn()
+        dialed.append((target, conn, host, port))
+        return conn
+
+    monkeypatch.setattr(gw.backend, "_dial", fake_dial)
+    route_conn = await gw.backend.connection(
+        old_target, "127.0.0.1", runtime.local_port
+    )
+    record = jobcore.JobRecord(
+        job_id="job-" + "a" * 32,
+        request_id="reload-old",
+        owner_client_id="alpaka",
+        target="rosi",
+        kind="private",
+        state=jobcore.READY,
+        container_endpoint="127.0.0.1:2222",
+    )
+    gw.job_store.save_record(record)
+    job_conn = await gw.backend.job_connection(
+        old_target, record.job_id, "127.0.0.1", 2222, generation=1
+    )
+    gw.backend._sftp_sem(route_conn, 2)
+    gw.backend._sftp_open_lock(job_conn)
+    closed_targets: list[tuple[str, str]] = []
+    original_close = gw.sessions.close_for_target
+
+    async def spy_close(name: str, reason: str = "tunnel lost"):
+        closed_targets.append((name, reason))
+        await original_close(name, reason=reason)
+
+    monkeypatch.setattr(gw.sessions, "close_for_target", spy_close)
+    return {
+        "gw": gw,
+        "tunnels": tunnels,
+        "old_tunnel": tunnels[0],
+        "runtime": runtime,
+        "old_target": old_target,
+        "record": record,
+        "route_conn": route_conn,
+        "job_conn": job_conn,
+        "dialed": dialed,
+        "closed_targets": closed_targets,
+    }
+
+
+@pytest.mark.parametrize(
+    "field,new_value",
+    [
+        ("user", "operator2"),
+        ("client_key", "/tmp/other-key"),
+        ("ssh_targets", ["rosi2"]),
+        ("remote_host", "127.0.0.9"),
+        ("remote_port", 2201),
+        ("route_host_key_sha256", v2.PIN_B),
+        ("known_hosts", "/tmp/other-known-hosts"),
+    ],
+)
+async def test_reload_changed_tunnel_target_closes_route_jobs_and_redials(
+    tmp_path, monkeypatch, field, new_value
+):
+    env = await _managed_env(tmp_path, monkeypatch)
+    gw = env["gw"]
+    try:
+        edited = v2.gateway_raw()
+        edited["targets"]["rosi"][field] = new_value
+        report = await gw.apply_config(parse_config(edited))
+        assert report["changed"] == ["rosi"], report
+        assert report["unchanged"] == []
+        old_tunnel = env["old_tunnel"]
+        assert old_tunnel.stopped is True
+        assert old_tunnel.connection.closed is True
+        assert env["route_conn"].closed is True
+        assert env["job_conn"].closed is True
+        assert id(env["route_conn"]) not in gw.backend._sftp_sems
+        assert (env["record"].job_id, 1) not in gw.backend._sftp_locks
+        assert gw.backend.known_targets() == []
+        assert gw.backend.known_jobs() == []
+        runtime = gw.runtimes["rosi"]
+        assert runtime.tunnel is None
+        assert runtime.state == "disconnected"
+        assert runtime.needs_refresh is True
+        expected_value = (
+            tuple(new_value) if field == "ssh_targets" else new_value
+        )
+        assert _target_value(runtime.applied_target, field) == expected_value
+        assert env["closed_targets"] and env["closed_targets"][-1][0] == "rosi"
+
+        # The next request opens a fresh route with the new target config.
+        await gw.open_target("rosi")
+        assert len(env["tunnels"]) == 2
+        new_tunnel = env["tunnels"][-1]
+        assert new_tunnel is not old_tunnel
+        assert new_tunnel.is_alive() is True
+        assert _target_value(new_tunnel.target, field) == expected_value
+        assert runtime.tunnel is new_tunnel
+        assert runtime.state == "connected"
+
+        # Container and job dials use the reloaded target, not the old cache.
+        await gw._open_container_conn(
+            "rosi", queue="q-v100", environment="development"
+        )
+        dialed_target, dialed_conn, _host, _port = env["dialed"][-1]
+        assert _target_value(dialed_target, field) == expected_value
+        assert dialed_conn.closed is False
+        new_target = gw.config.targets["rosi"]
+        job_conn = await gw.backend.job_connection(
+            new_target,
+            env["record"].job_id,
+            "127.0.0.1",
+            2222,
+            generation=2,
+        )
+        job_target, job_conn, _host, _port = env["dialed"][-1]
+        assert _target_value(job_target, field) == expected_value
+        assert job_conn.closed is False
+    finally:
+        await gw.stop()
+
+
+async def test_reload_unchanged_preserves_route_connections_and_pty(
+    tmp_path, monkeypatch
+):
+    env = await _managed_env(tmp_path, monkeypatch)
+    gw = env["gw"]
+    try:
+        report = await gw.apply_config(parse_config(v2.gateway_raw()))
+        assert report["unchanged"] == ["rosi"], report
+        assert report["changed"] == []
+        old_tunnel = env["old_tunnel"]
+        assert old_tunnel.stopped is False
+        assert old_tunnel.connection.closed is False
+        assert env["route_conn"].closed is False
+        assert env["job_conn"].closed is False
+        assert gw.runtimes["rosi"].tunnel is old_tunnel
+        assert gw.runtimes["rosi"].state == "connected"
+        assert "rosi" in gw.backend.known_targets()
+        assert (env["record"].job_id, 1) in gw.backend.known_jobs()
+        assert env["closed_targets"] == []
+    finally:
+        await gw.stop()
+
+
+async def test_reload_removal_closes_target_jobs_and_sftp(
+    tmp_path, monkeypatch
+):
+    env = await _managed_env(tmp_path, monkeypatch)
+    gw = env["gw"]
+    try:
+        removed_raw = v2.gateway_raw()
+        removed_raw["targets"] = {}
+        for client in removed_raw["clients"].values():
+            if isinstance(client, dict):
+                client["access"] = {}
+        report = await gw.apply_config(parse_config(removed_raw))
+        assert report["removed"] == ["rosi"], report
+        assert "rosi" not in gw.runtimes
+        assert env["old_tunnel"].stopped is True
+        assert env["route_conn"].closed is True
+        assert env["job_conn"].closed is True
+        assert id(env["route_conn"]) not in gw.backend._sftp_sems
+        assert (env["record"].job_id, 1) not in gw.backend._sftp_locks
+        assert "rosi" not in gw.backend.known_targets()
+        assert (env["record"].job_id, 1) not in gw.backend.known_jobs()
+        assert env["closed_targets"] and env["closed_targets"][-1][0] == "rosi"
+    finally:
+        await gw.stop()
+
+
+async def test_inflight_container_dial_racing_reload_cannot_cache_old_config(
+    tmp_path, monkeypatch
+):
+    raw = {
+        "config-version": 2,
+        "clients": {
+            "admin": {
+                "token": "admin-token",
+                "access": {"hal": {}},
+                "admin": True,
+            }
+        },
+        "targets": {
+            "hal": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "container_user": "agent",
+                "client_key": "/tmp/key-a",
+                "host_key_sha256": "SHA256:" + "a" * 43,
+                "native_access": True,
+            }
+        },
+    }
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    gw.runtimes["hal"].state = "connected"
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[tuple[object, _FakeConn]] = []
+
+    async def fake_dial(
+        target, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeConn()
+        calls.append((target, conn))
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        return conn
+
+    monkeypatch.setattr(gw.backend, "_dial", fake_dial)
+    try:
+        request_task = asyncio.create_task(gw._open_container_conn("hal"))
+        await asyncio.wait_for(started.wait(), 2.0)
+        changed = copy.deepcopy(raw)
+        changed["targets"]["hal"]["client_key"] = "/tmp/key-b"
+        changed["targets"]["hal"]["remote_host"] = "127.0.0.2"
+        reload_task = asyncio.create_task(
+            gw.apply_config(parse_config(changed))
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+        _target, conn = await asyncio.wait_for(request_task, 5.0)
+        report = await asyncio.wait_for(reload_task, 5.0)
+        assert report["changed"] == ["hal"]
+        assert len(calls) == 2
+        old_target, old_conn = calls[0]
+        new_target, new_conn = calls[1]
+        assert old_target.client_key == "/tmp/key-a"
+        assert old_target.transport.remote_host == "127.0.0.1"
+        assert new_target.client_key == "/tmp/key-b"
+        assert new_target.transport.remote_host == "127.0.0.2"
+        assert old_conn.closed is True
+        assert conn is new_conn
+        assert conn.closed is False
+        assert gw.backend._connections["hal"][0] is new_conn
+        # A subsequent request reuses the newly cached generation, never the
+        # old connection/config.
+        await gw._open_container_conn("hal")
+        assert len(calls) == 2
+    finally:
+        await gw.backend.close_all()
+        await gw.stop()

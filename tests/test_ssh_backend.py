@@ -1440,3 +1440,88 @@ async def test_t03_run_helper_channel_refusal_is_unavailable_without_redial():
     # No redial/discard/close and no second attempt.
     assert conn.closed is False
     assert len(conn.commands) == 1
+
+
+def test_slurm_transport_env_rejects_removed_helper_path_alias():
+    from compute_mcp.ssh_backend import HelperUnavailable, slurm_transport_env
+
+    with pytest.raises(HelperUnavailable, match="COMPUTEMCP_SLURM_HELPER_PATH"):
+        slurm_transport_env(
+            {"COMPUTEMCP_SLURM_HELPER_PATH": "/opt/site/bin"}
+        )
+    with pytest.raises(HelperUnavailable, match="COMPUTEMCP_SLURM_HELPER_PATH"):
+        slurm_transport_env(
+            {
+                "COMPUTEMCP_SLURM_PATH": "/opt/site/bin",
+                "COMPUTEMCP_SLURM_HELPER_PATH": "/opt/other",
+            }
+        )
+    tools, extra = slurm_transport_env(
+        {"COMPUTEMCP_SLURM_PATH": "/opt/site/bin"}
+    )
+    assert tools is None
+    assert extra == {"COMPUTEMCP_SLURM_PATH": "/opt/site/bin"}
+
+
+async def test_disconnect_clears_target_job_connections_and_sftp(monkeypatch):
+    target = _tunnel_target_for_cache()
+    backend, _dialed, _conns = _job_cache_backend(monkeypatch)
+    conn = await backend.job_connection(
+        target, "A", "127.0.0.1", 2222, generation=1
+    )
+    backend._sftp_sem(conn, 4)
+    backend._sftp_open_lock(conn)
+    assert ("A", 1) in backend._sftp_locks
+    await backend.disconnect(target.name)
+    assert conn.is_closed() is True
+    assert backend.known_jobs() == []
+    assert ("A", 1) not in backend._sftp_locks
+    assert ("A", 1) not in backend._sftp_sems
+
+
+async def test_inflight_job_dial_racing_disconnect_cannot_cache_stale(monkeypatch):
+    from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
+
+    target = _tunnel_target_for_cache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    conns = []
+    dialed = []
+
+    async def fake_dial(
+        self, tgt, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeSessionConn()
+        conns.append(conn)
+        dialed.append((host, port))
+        if len(conns) == 1:
+            started.set()
+            await release.wait()
+        return conn
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    backend = SSHBackend()
+    dial_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await started.wait()
+    disconnect_task = asyncio.create_task(backend.disconnect(target.name))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(StaleConnectionError):
+        await dial_task
+    await disconnect_task
+    assert conns[0].is_closed() is True
+    assert backend.known_jobs() == []
+    # A fresh request after the invalidation redials and caches the new
+    # connection, with no stale generation resurrected.
+    fresh = await backend.job_connection(
+        target, "A", "127.0.0.1", 2222, generation=1
+    )
+    assert fresh is conns[1]
+    assert fresh.is_closed() is False
+    assert backend.known_jobs() == [("A", 1)]
+    assert dialed == [("127.0.0.1", 2222), ("127.0.0.1", 2222)]

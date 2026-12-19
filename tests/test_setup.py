@@ -4528,3 +4528,18 @@ def test_add_target_dotted_v2_names_append_pool_and_preserve_hints(tmp_path):
     assert set(cfg.resource_pools) == {"pool.a"}
     assert set(cfg.policy_snapshot.targets["site.a"].queues) == {"q.a"}
     assert cfg.targets["site.a"].slurm_policy.resource_pool == "pool.a"
+
+
+def test_v2_environment_build_location_rejects_removed_compute_node_alias():
+    from compute_mcp.setup import (
+        QueueEnvironmentAnswers,
+        render_v2_environment_recipe_block,
+    )
+
+    with pytest.raises(ConfigError, match="build-location"):
+        render_v2_environment_recipe_block(
+            "rosi",
+            QueueEnvironmentAnswers(
+                name="dev", build_location="compute-node"
+            ),
+        )

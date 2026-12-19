@@ -56,6 +56,10 @@ class HostKeyError(SSHError):
     pass
 
 
+class StaleConnectionError(SSHError):
+    """A dial raced a target invalidation and must not be cached/returned."""
+
+
 class HelperError(SSHError):
     """A fixed helper invocation failed before a protocol response arrived."""
 
@@ -397,18 +401,22 @@ def slurm_transport_env(environ=None) -> tuple[str | None, dict[str, str]]:
 
     Returns ``(tools_dir, extra_env)``.  Only explicit ``COMPUTEMCP_SLURM_*``
     variables are considered; inherited ``SLURM_*`` variables stay stripped.
-    ``COMPUTEMCP_SLURM_HELPER_PATH`` is accepted as an alias for
+    The removed ``COMPUTEMCP_SLURM_HELPER_PATH`` alias is rejected fail-closed
+    instead of being silently ignored or used as a fallback for
     ``COMPUTEMCP_SLURM_PATH``.  Values are validated by
     :func:`helper_environment` when a helper is launched, so an invalid
     setting fails closed as unavailable instead of reaching a shell.
     """
     source = os.environ if environ is None else environ
+    if "COMPUTEMCP_SLURM_HELPER_PATH" in source:
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_HELPER_PATH has been removed; "
+            "use COMPUTEMCP_SLURM_PATH"
+        )
     tools_dir = source.get("COMPUTEMCP_SLURM_TOOLS_DIR")
     extra = {}
-    for key in ("COMPUTEMCP_SLURM_PATH", "COMPUTEMCP_SLURM_HELPER_PATH"):
-        if key in source:
-            extra["COMPUTEMCP_SLURM_PATH"] = str(source[key])
-            break
+    if "COMPUTEMCP_SLURM_PATH" in source:
+        extra["COMPUTEMCP_SLURM_PATH"] = str(source["COMPUTEMCP_SLURM_PATH"])
     if "COMPUTEMCP_SLURM_CONF" in source:
         extra["COMPUTEMCP_SLURM_CONF"] = str(source["COMPUTEMCP_SLURM_CONF"])
     return tools_dir, extra
@@ -1143,10 +1151,51 @@ class _JobConnection:
     pump_writer: object | None = None
     pump_tasks: tuple[asyncio.Task, ...] = ()
     transport: object | None = None
+    target_name: str = ""
+    target_generation: int = 0
+    target_signature: tuple = ()
 
     @property
     def key(self) -> tuple[str, int]:
         return (self.job_id, self.generation)
+
+
+def _target_dial_signature(target: TargetConfig) -> tuple:
+    """Fields that determine the container SSH connection for *target*.
+
+    A cache entry is only reusable for the exact target configuration that
+    dialed it: endpoint-only reuse can hand out a connection authenticated with
+    old credentials/account/host-key policy after a config reload.
+    """
+    return (
+        target.name,
+        target.user,
+        target.transport.kind,
+        target.transport.remote_host,
+        target.transport.remote_port,
+        target.transport.ssh_targets,
+        target.transport.proxy_jump,
+        target.container_user,
+        target.client_key,
+        target.client_public_key,
+        target.agent_path,
+        target.known_hosts,
+        target.host_key_sha256,
+        target.route_host_key_sha256,
+        target.host_key_algorithms,
+        target.host_key_check,
+        target.connect_mode,
+        target.job_transport,
+        target.interactive_auth,
+        target.login,
+        target.native_access,
+        target.provision_command,
+        target.connect_command,
+        target.connect_command_mode,
+        target.close_command,
+        repr(target.container),
+        repr(target.bundle),
+    )
 
 
 class SSHBackend:
@@ -1167,6 +1216,14 @@ class SSHBackend:
         # the job-keyed cache below instead.
         self._connections: dict[str, tuple[asyncssh.SSHClientConnection, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # Monotonic per-target generation, bumped synchronously when a target
+        # config is invalidated/removed.  Dials capture it and refuse to
+        # publish a connection when the generation changed while they ran.
+        self._target_generations: dict[str, int] = {}
+        # Metadata for the legacy/direct cache entry, kept out of the tuple to
+        # preserve the existing (connection, endpoint) shape.
+        self._connection_generations: dict[str, int] = {}
+        self._connection_signatures: dict[str, tuple] = {}
         # Slurm/mux path: maps (job_id, endpoint_generation) -> JobConnection.
         # The generation fences a stale endpoint: a newer generation evicts and
         # closes older entries for the same job, and a stopped job only ever
@@ -1204,14 +1261,60 @@ class SSHBackend:
     def _job_lock(self, key: tuple[str, int]) -> asyncio.Lock:
         return self._job_locks.setdefault(key, asyncio.Lock())
 
-    async def disconnect(self, target: str) -> None:
-        entry = self._connections.pop(target, None)
-        if entry is not None:
-            conn = entry[0]
-            self._release_sftp_state(conn)
-            conn.close()
-            with contextlib.suppress(Exception):
-                await conn.wait_closed()
+    def target_generation(self, target: str) -> int:
+        """Return the current invalidation generation for *target*."""
+        return self._target_generations.get(target, 0)
+
+    def invalidate_target(self, target: str) -> int:
+        """Synchronously fence target state before awaiting cleanup.
+
+        In-flight dials capture the generation before connecting and check it
+        again before publishing; bumping here makes an old-config dial unable
+        to repopulate either cache after a reload/removal.
+        """
+        previous = self._target_generations.get(target, 0)
+        self._target_generations[target] = previous + 1
+        return previous
+
+    async def _drop_jobs_for_target(
+        self, target: str, *, generation: int, reason: str
+    ) -> None:
+        entries = [
+            entry
+            for entry in list(self._job_connections.values())
+            if entry.target_name == target
+            and entry.target_generation < generation
+        ]
+        for entry in entries:
+            await self._drop_job_key_if_entry(entry, reason=reason)
+
+    async def disconnect(self, target: str, *, include_jobs: bool = True) -> None:
+        """Drop route and job-keyed cached connections for one target.
+
+        The generation bump happens before any await so an in-flight dial
+        started with the old target/config cannot publish a stale connection
+        after this disconnect starts.  Only entries older than the new
+        generation are removed; a connection created for the new generation
+        while cleanup waits is preserved.
+        """
+        self.invalidate_target(target)
+        generation = self.target_generation(target)
+        async with self._lock(target):
+            entry = self._connections.get(target)
+            entry_generation = self._connection_generations.get(target, 0)
+            if entry is not None and entry_generation < generation:
+                self._connections.pop(target, None)
+                self._connection_generations.pop(target, None)
+                self._connection_signatures.pop(target, None)
+                conn = entry[0]
+                self._release_sftp_state(conn)
+                conn.close()
+                with contextlib.suppress(Exception):
+                    await conn.wait_closed()
+        if include_jobs:
+            await self._drop_jobs_for_target(
+                target, generation=generation, reason="target disconnected"
+            )
 
     async def discard_connection(
         self, name_or_conn: str | asyncssh.SSHClientConnection
@@ -1255,7 +1358,12 @@ class SSHBackend:
         return self._conn_job_keys.get(id(conn))
 
     async def close_all(self) -> None:
-        for name in list(self._connections):
+        targets = list(self._connections) + [
+            entry.target_name
+            for entry in list(self._job_connections.values())
+            if entry.target_name
+        ]
+        for name in dict.fromkeys(targets):
             await self.disconnect(name)
         for key in list(self._job_connections):
             await self._drop_job_key(key, reason="shutdown")
@@ -1263,7 +1371,9 @@ class SSHBackend:
     def has_connection(self, target: str) -> bool:
         """Whether an open container connection is cached for ``target``."""
         cached = self._connections.get(target)
-        return cached is not None and not cached[0].is_closed()
+        if cached is None or cached[0].is_closed():
+            return False
+        return self._connection_generations.get(target, 0) == self.target_generation(target)
 
     def known_targets(self) -> list[str]:
         return list(self._connections)
@@ -1278,21 +1388,43 @@ class SSHBackend:
         port: int,
         prompter: _Prompter | None = None,
     ) -> asyncssh.SSHClientConnection:
-        async with self._lock(target.name):
-            existing = self._connections.get(target.name)
+        name = target.name
+        async with self._lock(name):
+            epoch = self.target_generation(name)
+            existing = self._connections.get(name)
             key = self._endpoint_key(host, port)
+            signature = _target_dial_signature(target)
+            cached_epoch = self._connection_generations.get(name, 0)
+            cached_signature = self._connection_signatures.get(name)
+            # Legacy/externally injected entries may have no metadata; treat
+            # them as belonging to the current generation/signature so tests
+            # and callers that seed the old two-tuple keep working.
+            same_generation = cached_epoch == epoch
+            same_signature = (
+                cached_signature is None or cached_signature == signature
+            )
             if (
                 existing is not None
                 and existing[1] == key  # same endpoint a refresh did not change
                 and not existing[0].is_closed()
+                and same_generation
+                and same_signature
             ):
                 return existing[0]
 
-            # No cached connection, it is dead, or it was dialed to a different
-            # (stale) endpoint.  Keep the old cached connection in place until
-            # the replacement is established: a failed redial must not destroy
-            # a still-usable connection and turn an exec into a 502.
             old = existing
+            stale = existing is not None and not (
+                same_generation and same_signature
+            )
+            if stale:
+                # Never keep a cached connection from an old target config or
+                # invalidated generation: drop it before redialing.
+                self._connections.pop(name, None)
+                self._connection_generations.pop(name, None)
+                self._connection_signatures.pop(name, None)
+                self._release_sftp_state(old[0])
+                await self.close_connection(old[0])
+                old = None
             if old is not None and not old[0].is_closed():
                 log.info(
                     "target %s: redialing container connection from %s to %s; "
@@ -1300,6 +1432,10 @@ class SSHBackend:
                     target.name,
                     old[1],
                     key,
+                )
+            if self.target_generation(name) != epoch:
+                raise StaleConnectionError(
+                    f"target {name!r}: config changed during SSH dial"
                 )
             try:
                 conn = await self._dial(target, host, port, prompter)
@@ -1314,10 +1450,28 @@ class SSHBackend:
                             old[1],
                         )
                     else:
-                        self._connections.pop(target.name, None)
+                        self._connections.pop(name, None)
+                        self._connection_generations.pop(name, None)
+                        self._connection_signatures.pop(name, None)
                         self._release_sftp_state(old[0])
                 raise
-            self._connections[target.name] = (conn, key)
+            if self.target_generation(name) != epoch:
+                # The target was invalidated/reloaded while this dial ran.
+                # Close the stale connection and refuse to publish it.
+                await self.close_connection(conn)
+                current = self._connections.get(name)
+                if current is not None and old is not None and current[0] is old[0]:
+                    self._connections.pop(name, None)
+                    self._connection_generations.pop(name, None)
+                    self._connection_signatures.pop(name, None)
+                    self._release_sftp_state(old[0])
+                    await self.close_connection(old[0])
+                raise StaleConnectionError(
+                    f"target {name!r}: config changed during SSH dial"
+                )
+            self._connections[name] = (conn, key)
+            self._connection_generations[name] = epoch
+            self._connection_signatures[name] = signature
             if old is not None and old[0] is not conn:
                 self._release_sftp_state(old[0])
                 await self.close_connection(old[0])
@@ -1353,6 +1507,8 @@ class SSHBackend:
         generation = int(generation)
         key = (job_id, generation)
         async with self._job_lock(key):
+            target_epoch = self.target_generation(target.name)
+            target_signature = _target_dial_signature(target)
             highest = self._job_generations.get(job_id)
             if highest is not None and generation < highest:
                 raise SSHError(
@@ -1364,14 +1520,28 @@ class SSHBackend:
             await self._fence_older_generations(job_id, generation)
             existing = self._job_connections.get(key)
             endpoint = self._endpoint_key(host, port)
+            same_target = (
+                existing is not None
+                and existing.target_name == target.name
+                and existing.target_generation == target_epoch
+                and existing.target_signature == target_signature
+            )
             if (
                 existing is not None
+                and same_target
                 and existing.endpoint_key == endpoint
                 and not existing.conn.is_closed()
             ):
                 return existing.conn
             if existing is not None:
-                await self._drop_job_entry(existing, reason="redial")
+                await self._drop_job_entry(
+                    existing,
+                    reason="target config changed" if not same_target else "redial",
+                )
+            if self.target_generation(target.name) != target_epoch:
+                raise StaleConnectionError(
+                    f"target {target.name!r}: config changed during job SSH dial"
+                )
             if transport is None:
                 conn = await self._dial(target, host, port, prompter)
                 entry = _JobConnection(
@@ -1379,6 +1549,9 @@ class SSHBackend:
                     generation=generation,
                     endpoint_key=endpoint,
                     conn=conn,
+                    target_name=target.name,
+                    target_generation=target_epoch,
+                    target_signature=target_signature,
                 )
             else:
                 entry = await self._dial_job_over_mux(
@@ -1390,6 +1563,16 @@ class SSHBackend:
                     endpoint,
                     transport,
                     prompter,
+                )
+                entry.target_name = target.name
+                entry.target_generation = target_epoch
+                entry.target_signature = target_signature
+            if self.target_generation(target.name) != target_epoch:
+                await self._dispose_job_entry(
+                    entry, reason="target config changed"
+                )
+                raise StaleConnectionError(
+                    f"target {target.name!r}: config changed during job SSH dial"
                 )
             self._job_connections[key] = entry
             self._conn_job_keys[id(entry.conn)] = key
@@ -1524,12 +1707,9 @@ class SSHBackend:
                 )
                 await self._drop_job_entry(entry, reason="generation fenced")
 
-    async def _drop_job_entry(self, entry: _JobConnection, *, reason: str) -> None:
-        self._job_connections.pop(entry.key, None)
-        # Release the job-keyed SFTP state before dropping the reverse
-        # mapping, which is what resolves the key.
-        self._release_sftp_state(entry.conn)
-        self._conn_job_keys.pop(id(entry.conn), None)
+    async def _dispose_job_entry(
+        self, entry: _JobConnection, *, reason: str
+    ) -> None:
         for task in entry.pump_tasks:
             if not task.done():
                 task.cancel()
@@ -1553,12 +1733,30 @@ class SSHBackend:
                     3.0,
                 )
 
+    async def _drop_job_entry(self, entry: _JobConnection, *, reason: str) -> None:
+        if self._job_connections.get(entry.key) is entry:
+            self._job_connections.pop(entry.key, None)
+        # Release the job-keyed SFTP state before dropping the reverse
+        # mapping, which is what resolves the key.
+        self._release_sftp_state(entry.conn)
+        if self._conn_job_keys.get(id(entry.conn)) == entry.key:
+            self._conn_job_keys.pop(id(entry.conn), None)
+        await self._dispose_job_entry(entry, reason=reason)
+
     async def _drop_job_key(
         self, key: tuple[str, int], *, reason: str
     ) -> None:
         async with self._job_lock(key):
             entry = self._job_connections.get(key)
             if entry is not None:
+                await self._drop_job_entry(entry, reason=reason)
+
+    async def _drop_job_key_if_entry(
+        self, entry: _JobConnection, *, reason: str
+    ) -> None:
+        async with self._job_lock(entry.key):
+            current = self._job_connections.get(entry.key)
+            if current is entry:
                 await self._drop_job_entry(entry, reason=reason)
 
     async def disconnect_job(
@@ -1585,7 +1783,14 @@ class SSHBackend:
         its own transport and is not bounded by the remote sshd's
         ``MaxSessions`` limit on a single connection.  The caller must close it.
         """
-        return await self._dial(target, host, port, prompter)
+        epoch = self.target_generation(target.name)
+        conn = await self._dial(target, host, port, prompter)
+        if self.target_generation(target.name) != epoch:
+            await self.close_connection(conn)
+            raise StaleConnectionError(
+                f"target {target.name!r}: config changed during SSH dial"
+            )
+        return conn
 
     @staticmethod
     async def close_connection(conn: asyncssh.SSHClientConnection | None) -> None:

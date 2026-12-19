@@ -1541,8 +1541,6 @@ def _v2_environment_lines(
         active.add("sandbox")
     if env.build_location is not None:
         location = env.build_location
-        if location == "compute-node":
-            location = "compute"
         if location not in ("login", "compute"):
             raise ConfigError(f"{where}: build-location must be login or compute")
         lines.append(f"build-location = {_toml_str(location)}")

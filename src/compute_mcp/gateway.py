@@ -136,6 +136,7 @@ from .ssh_backend import (
     HostKeyError,
     SSHError,
     SSHBackend,
+    StaleConnectionError,
     helper_environment,
     slurm_transport_env,
 )
@@ -1033,6 +1034,11 @@ class TargetRuntime:
     # with.  Reload compares this against the new target so credential,
     # account and endpoint edits are detected even for direct targets.
     applied_target: TargetConfig | None = field(default=None, repr=False)
+    # Set when a config reload changed this target's connection settings and
+    # the old route/connections were dropped.  A route-only refresh may dial a
+    # replacement route only when this flag is set; ordinary refresh refuses
+    # to create a new login.
+    route_invalidated_by_reload: bool = False
 
     def public(self, clients: int = 0) -> dict:
         return {
@@ -1053,6 +1059,39 @@ class TargetRuntime:
             "resolved_plan": self.resolved_plan,
             "resolved_overrides": dict(self.resolved_overrides),
         }
+
+
+class _ReentrantTargetLock(asyncio.Lock):
+    """Per-target lock that tolerates same-task re-entry.
+
+    Host-key pin write-back calls ``apply_config`` while already holding the
+    target lock; reload cleanup also needs the lock to block concurrent target
+    operations during teardown/publication.  Re-entry is scoped to the exact
+    owning task so other tasks still serialize normally.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._owner: asyncio.Task | None = None
+        self._depth = 0
+
+    async def acquire(self) -> bool:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            return True
+        await super().acquire()
+        self._owner = task
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        if self._depth > 1:
+            self._depth -= 1
+            return
+        self._owner = None
+        self._depth = 0
+        super().release()
 
 
 # ---------------------------------------------------------------------------
@@ -3965,7 +4004,7 @@ class Gateway:
         return target
 
     def _lock(self, name: str) -> asyncio.Lock:
-        return self._locks.setdefault(name, asyncio.Lock())
+        return self._locks.setdefault(name, _ReentrantTargetLock())
 
     def _shared_lock(self, name: str) -> asyncio.Lock:
         return self._shared_locks.setdefault(name, asyncio.Lock())
@@ -4540,43 +4579,70 @@ class Gateway:
             # Fail closed: never dial a managed endpoint whose frozen
             # settings/binding is missing or incomplete.
             raise JobNotReady(record.job_id, "incomplete_binding")
-        target = await self._job_dial_target(record)
-        tunnel = await self._job_route_tunnel(record.target)
-        mux = getattr(tunnel, "mux", None) if tunnel is not None else None
-        if mux is not None:
-            host, port = self._job_endpoint(record, over_mux=True)
-            transport = mux
-        elif tunnel is not None and hasattr(tunnel, "forward_job"):
-            # A direct-mode route tunnel is authoritative for its own mode,
-            # even if a config reload changed job_transport and the route has
-            # not been refreshed yet; the reload marks the target for refresh.
-            host, port = self._job_endpoint(record, over_mux=True)
-            host, port = await tunnel.forward_job(
-                record.job_id,
-                host,
-                port,
-                generation=record.generation,
-            )
-            transport = None
-        else:
-            host, port = self._job_endpoint(record, over_mux=False)
-            transport = None
-        conn = await self.backend.job_connection(
-            target,
-            record.job_id,
-            host,
-            port,
-            generation=record.generation,
-            transport=transport,
+        last_stale: StaleConnectionError | None = None
+        for attempt_no in range(2):
+            async with self._lock(record.target):
+                target = await self._job_dial_target(record)
+                backend_epoch = self.backend.target_generation(record.target)
+                tunnel = await self._job_route_tunnel(record.target)
+                mux = getattr(tunnel, "mux", None) if tunnel is not None else None
+                if mux is not None:
+                    host, port = self._job_endpoint(record, over_mux=True)
+                    transport = mux
+                elif tunnel is not None and hasattr(tunnel, "forward_job"):
+                    # A direct-mode route tunnel is authoritative for its own
+                    # mode, even if a config reload changed job_transport; the
+                    # reload invalidates this generation and the retry reuses
+                    # the fresh tunnel config.
+                    host, port = self._job_endpoint(record, over_mux=True)
+                    host, port = await tunnel.forward_job(
+                        record.job_id,
+                        host,
+                        port,
+                        generation=record.generation,
+                    )
+                    transport = None
+                else:
+                    host, port = self._job_endpoint(record, over_mux=False)
+                    transport = None
+                try:
+                    conn = await self.backend.job_connection(
+                        target,
+                        record.job_id,
+                        host,
+                        port,
+                        generation=record.generation,
+                        transport=transport,
+                    )
+                except StaleConnectionError as exc:
+                    last_stale = exc
+                    conn = None
+                if conn is not None and (
+                    self.backend.target_generation(record.target) != backend_epoch
+                ):
+                    await self.backend.discard_connection(conn)
+                    await self.backend.close_connection(conn)
+                    conn = None
+                    last_stale = StaleConnectionError(
+                        f"target {record.target!r}: config changed during job dial"
+                    )
+                if conn is not None:
+                    if self._record_is_managed(record):
+                        # A successful verified dial is the authenticated-ready
+                        # phase; the CAS rejects marking a stopped/terminal/
+                        # stale-generation record.
+                        with contextlib.suppress(Exception):
+                            await self._ensure_jobs().mark_authenticated(
+                                record.job_id, generation=record.generation
+                            )
+                    return conn
+            if attempt_no == 0:
+                continue
+        if last_stale is not None:
+            raise last_stale
+        raise StaleConnectionError(
+            f"target {record.target!r}: config changed during job connection"
         )
-        if self._record_is_managed(record):
-            # A successful verified dial is the authenticated-ready phase; the
-            # CAS rejects marking a stopped/terminal/stale-generation record.
-            with contextlib.suppress(Exception):
-                await self._ensure_jobs().mark_authenticated(
-                    record.job_id, generation=record.generation
-                )
-        return conn
 
     async def _reattach_ready_jobs(self, name: str) -> None:
         """Recover active jobs after their route connection was re-established.
@@ -4977,8 +5043,10 @@ class Gateway:
         await self._disconnect_jobs_for_target(name)
         await self.sessions.close_for_target(name, reason="detached")
 
-    async def _disconnect_jobs_for_target(self, name: str) -> None:
-        """Drop job-keyed connections for one target; never touches another."""
+    async def _disconnect_jobs_for_target(
+        self, name: str, *, reason: str = "target changed"
+    ) -> None:
+        """Drop job-scoped SSH/SFTP/PTY/forward state for one target only."""
         if self.job_store is None:
             return
         try:
@@ -4986,11 +5054,63 @@ class Gateway:
         except Exception:  # noqa: BLE001 - teardown must not be blocked by disk
             return
         for record in records:
-            if record.target == name:
-                with contextlib.suppress(Exception):
-                    await self._close_job_forward(record.job_id)
-                with contextlib.suppress(Exception):
-                    await self.backend.disconnect_job(record.job_id)
+            if record.target != name:
+                continue
+            job_id = record.job_id
+            with contextlib.suppress(Exception):
+                await self._close_job_forward(job_id)
+            with contextlib.suppress(Exception):
+                await self.backend.disconnect_job(job_id)
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(job_id, reason=reason)
+            with contextlib.suppress(Exception):
+                await self.files.close_job(job_id)
+
+    @staticmethod
+    def _clear_runtime_route(runtime: TargetRuntime) -> None:
+        """Clear route-specific runtime fields without awaiting."""
+        runtime.tunnel = None
+        runtime.active_route = None
+        runtime.local_port = None
+        runtime.provisioned_endpoint = None
+        runtime.connected_since = None
+        runtime.awaiting_factor = False
+        runtime.restore = False
+        runtime.silent_since = None
+
+    async def _teardown_target_connection(
+        self,
+        name: str,
+        runtime: TargetRuntime,
+        old_tunnel: Any | None,
+        *,
+        reason: str,
+    ) -> None:
+        """Close an old route/container/job generation under the target lock.
+
+        Sync invalidation has already detached ``runtime`` and advanced its
+        epoch/backend generation.  This method only performs the awaited
+        teardown, so no new target operation can publish into the old state.
+        """
+        task = runtime.recovery_task
+        runtime.recovery_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if old_tunnel is not None:
+            with contextlib.suppress(Exception):
+                await old_tunnel.stop()
+            with contextlib.suppress(Exception):
+                self._release_tunnel(old_tunnel)
+        # Closes both the legacy target cache and target-owned job connections
+        # (including their SFTP state); gateway cleanup below also retires
+        # pinned job forwards/PTYs/files.
+        with contextlib.suppress(Exception):
+            await self.backend.disconnect(name)
+        await self._disconnect_jobs_for_target(name, reason=reason)
+        with contextlib.suppress(Exception):
+            await self.sessions.close_for_target(name, reason=reason)
 
     # -- background job monitor -------------------------------------------
     def _wake_job_monitor(self) -> None:
@@ -5286,42 +5406,48 @@ class Gateway:
 
     # -- state machine -----------------------------------------------------
     async def ensure_connected(self, name: str) -> TargetRuntime:
-        target = self._target(name)
-        if self._is_multijob(target):
-            # Recovery for the durable job path is route-open only.  It must
-            # never run the legacy provision command (which can submit outside
-            # the registry/quota) and must never scancel an existing job.
+        multijob = False
+        reopened = False
+        async with self._lock(name):
+            target = self._target(name)
             runtime = self.runtimes[name]
-            reopened = False
-            async with self._lock(name):
+            if self._is_multijob(target):
+                # Recovery for the durable job path is route-open only.  It
+                # must never run the legacy provision command (which can submit
+                # outside the registry/quota) and must never scancel an existing
+                # job.
+                multijob = True
                 was_live = self._target_connected_live(target, runtime)
                 await self._open_slurm_route_locked(target, runtime, None)
                 reopened = not was_live and self._target_connected_live(
                     target, runtime
                 )
+            else:
+                if runtime.state == "connected":
+                    # A live target is by definition no longer awaiting a
+                    # factor, so clear a flag left over from a failed
+                    # interactive attempt or a previous loss.  Otherwise the
+                    # stale flag could mask a real dial failure.
+                    if target.transport.kind == "direct":
+                        runtime.awaiting_factor = False
+                        return runtime
+                    if runtime.tunnel and runtime.tunnel.is_alive():
+                        runtime.awaiting_factor = False
+                        return runtime
+                    self._mark_lost(runtime, "tunnel connection closed")
+                # Recovery/automatic reconnect must retain the resolved settings
+                # instead of silently reverting to the configured defaults.
+                return await self._connect_locked(
+                    target,
+                    runtime,
+                    overrides=(runtime.resolved_overrides or None),
+                )
+        if multijob:
             self._ensure_jobs()
             if reopened:
                 await self._reattach_ready_jobs(name)
             return runtime
-        async with self._lock(name):
-            runtime = self.runtimes[name]
-            if runtime.state == "connected":
-                # A live target is by definition no longer awaiting a factor, so
-                # clear a flag left over from a failed interactive attempt or a
-                # previous loss.  Otherwise the stale flag could mask a real dial
-                # failure.
-                if target.transport.kind == "direct":
-                    runtime.awaiting_factor = False
-                    return runtime
-                if runtime.tunnel and runtime.tunnel.is_alive():
-                    runtime.awaiting_factor = False
-                    return runtime
-                self._mark_lost(runtime, "tunnel connection closed")
-            # Recovery/automatic reconnect must retain the resolved settings
-            # instead of silently reverting to the configured defaults.
-            return await self._connect_locked(
-                target, runtime, overrides=(runtime.resolved_overrides or None)
-            )
+        raise AssertionError("unreachable")
 
     async def _connect_locked(
         self,
@@ -5344,6 +5470,7 @@ class Gateway:
             raise InteractiveAuthRequired(target.name)
         # Invalidate any container dial that already passed ensure_connected.
         runtime.route_epoch += 1
+        epoch = runtime.route_epoch
         runtime.state = "connecting"
         runtime.last_error = None
         provision_env: dict[str, str] | None = None
@@ -5374,6 +5501,15 @@ class Gateway:
             runtime.active_route = None
             runtime.local_port = None
             raise
+        if (
+            runtime.route_epoch != epoch
+            or self.runtimes.get(target.name) is not runtime
+        ):
+            with contextlib.suppress(Exception):
+                await tunnel.stop()
+            raise _RouteChangedDuringDial(
+                f"target {target.name!r} config changed during connect"
+            )
         replaced = runtime.tunnel
         runtime.tunnel = tunnel
         if replaced is not None:
@@ -5411,6 +5547,7 @@ class Gateway:
             )
         runtime.state = "connected"
         runtime.applied_target = target
+        runtime.route_invalidated_by_reload = False
         # A successful connect resolves any outstanding factor: the invariant
         # after this point is ``state == "connected"`` and
         # ``awaiting_factor is False`` together.
@@ -5499,6 +5636,9 @@ class Gateway:
                 mode="preview",
             )
         async with self._lock(name):
+            # Re-read under the lock so a concurrent config publication cannot
+            # leave this request dialing the previous target definition.
+            target = self._target(name)
             runtime = self.runtimes[name]
             if runtime.state == "connected":
                 if overrides:
@@ -5591,15 +5731,42 @@ class Gateway:
                 # Route-only refresh: keep the existing authenticated route and
                 # reattach ready jobs.  It never scancels, so private and shared
                 # jobs survive.  Replacing a shared job is a separate explicit
-                # operator action.
+                # operator action.  A route/config change closes the stale
+                # tunnel and redials the new target instead of reusing it.
                 if self._is_multijob(target):
                     self._ensure_jobs()
-                try:
-                    self._require_live_route(name, "refresh")
-                except TunnelError as exc:
-                    if self._policy_enabled_target(name):
-                        raise PolicyError("route_closed", str(exc)) from exc
-                    raise
+                runtime = self.runtimes[name]
+                stale_tunnel = (
+                    runtime.tunnel
+                    if runtime.tunnel is not None
+                    and not self._tunnel_matches_target(runtime.tunnel, target)
+                    else None
+                )
+                if stale_tunnel is not None:
+                    runtime.route_epoch += 1
+                    self.backend.invalidate_target(name)
+                    self._clear_runtime_route(runtime)
+                    runtime.state = "disconnected"
+                    runtime.route_invalidated_by_reload = True
+                    await self._teardown_target_connection(
+                        name,
+                        runtime,
+                        stale_tunnel,
+                        reason="target config changed",
+                    )
+                needs_redial = stale_tunnel is not None or (
+                    runtime.route_invalidated_by_reload
+                    and not self._target_connected_live(target, runtime)
+                )
+                if needs_redial and not self._needs_factor(target, None):
+                    await self._open_slurm_route_locked(target, runtime, None)
+                else:
+                    try:
+                        self._require_live_route(name, "refresh")
+                    except TunnelError as exc:
+                        if self._policy_enabled_target(name):
+                            raise PolicyError("route_closed", str(exc)) from exc
+                        raise
                 if self._is_multijob(target):
                     await self._reattach_ready_jobs(name)
                 result = self.public_status(name, client=client)
@@ -5637,6 +5804,27 @@ class Gateway:
 
             direct = target.transport.kind == "direct"
             live = self._target_connected_live(target, runtime)
+            stale_tunnel = (
+                runtime.tunnel
+                if live
+                and not direct
+                and runtime.tunnel is not None
+                and not self._tunnel_matches_target(runtime.tunnel, target)
+                else None
+            )
+            if stale_tunnel is not None:
+                runtime.route_epoch += 1
+                self.backend.invalidate_target(name)
+                self._clear_runtime_route(runtime)
+                runtime.state = "disconnected"
+                runtime.route_invalidated_by_reload = True
+                await self._teardown_target_connection(
+                    name,
+                    runtime,
+                    stale_tunnel,
+                    reason="target config changed",
+                )
+                live = False
             retained = (
                 live
                 and not direct
@@ -5662,6 +5850,18 @@ class Gateway:
                 await self._stop_locked(name)
                 await self.backend.disconnect(name)
                 await self.sessions.close_for_target(name, reason="refresh")
+                await self._connect_locked(
+                    target, runtime, factor=None, overrides=effective
+                )
+            elif (
+                not direct
+                and runtime.route_invalidated_by_reload
+                and not self._needs_factor(target, None)
+            ):
+                # The reload dropped the old route; explicit refresh may
+                # re-establish it with the new target config.
+                runtime.route_epoch += 1
+                self._clear_runtime_route(runtime)
                 await self._connect_locked(
                     target, runtime, factor=None, overrides=effective
                 )
@@ -5704,6 +5904,7 @@ class Gateway:
         local_port = self.tunnels.reserve_local_port(old_tunnel.local_port)
         runtime.state = "refreshing"
         runtime.route_epoch += 1
+        epoch = runtime.route_epoch
         stage = "fence"
         new_tunnel: RouteTunnel | None = None
         try:
@@ -5728,6 +5929,8 @@ class Gateway:
             except ForwardError:
                 stage = "forward"
                 raise
+            if runtime.route_epoch != epoch:
+                raise TunnelError("target config changed during refresh")
             stage = "adopt"
             runtime.tunnel = new_tunnel
             runtime.active_route = new_tunnel.route
@@ -5751,6 +5954,7 @@ class Gateway:
             runtime.last_error = None
             runtime.state = "connected"
             runtime.applied_target = target
+            runtime.route_invalidated_by_reload = False
             runtime.awaiting_factor = False
             runtime.route_epoch += 1
         except Exception as exc:  # noqa: BLE001 - classified and re-raised below
@@ -6374,6 +6578,7 @@ class Gateway:
         runtime.awaiting_factor = False
         runtime.restore = False
         runtime.silent_since = None
+        runtime.route_invalidated_by_reload = False
 
     # -- environments ------------------------------------------------------
     @contextlib.contextmanager
@@ -7227,6 +7432,9 @@ class Gateway:
             if self._factor_outstanding(target, self.runtimes[name]):
                 raise InteractiveAuthRequired(name) from None
             raise
+        # Re-read after ensure_connected released the target lock: a reload
+        # may have published a new target/config while this request waited.
+        target = self._target(name)
         runtime = self.runtimes[name]
         # Pre-dial gate: while the target is not connected at all a factor is
         # genuinely outstanding, so refuse before dialing.  A target that claims
@@ -7247,23 +7455,32 @@ class Gateway:
         if target.bundle is not None:
             connect_kwargs["provision_env"] = self._target_provision_env(target)
 
-        async def attempt(host: str, port: int):
+        async def attempt(dial_target, host: str, port: int):
             if dedicated:
-                return await self.backend.open_connection(target, host, port)
-            return await self.backend.connection(target, host, port)
+                return await self.backend.open_connection(
+                    dial_target, host, port
+                )
+            return await self.backend.connection(dial_target, host, port)
 
-        async def dial():
+        async def resolve_target():
             nonlocal target
+            current = self._target(name)
             if self._is_canonical_v2_target(name):
-                target = await self._accept_new_host_key(
+                current = await self._accept_new_host_key(
                     name,
                     queue=queue,
                     environment=environment,
                     client=client,
                 )
-            elif target.needs_host_key:
-                target = await self._accept_new_host_key(name)
-            return await self._dial_container_guarded(name, target, dedicated, attempt)
+            elif current.needs_host_key:
+                current = await self._accept_new_host_key(name)
+            target = current
+            return current
+
+        async def dial():
+            return await self._dial_container_guarded(
+                name, dedicated, attempt, resolve_target
+            )
 
         # "always": run the trusted recovery command before every open.  It must
         # be a no-op when the container already runs.
@@ -7333,38 +7550,63 @@ class Gateway:
     async def _dial_container_guarded(
         self,
         name: str,
-        target: TargetConfig,
         dedicated: bool,
         attempt,
+        resolve_target,
     ):
-        """Dial once, then re-check the route epoch/state.
+        """Dial once, then re-check route/config generations.
 
-        A request can pass ``ensure_connected`` while a refresh is about to
-        fence the old forward.  The epoch advances before disruption and again
-        after adoption, so a connection opened on the old forward/stale
-        endpoint is discarded.  One retry waits for the refresh lock, then
-        dials the new route; if the route is still moving (or the refresh
-        failed) the request fails rather than reopening a second allocation.
+        A request can pass ``ensure_connected`` while a refresh/reload is about
+        to fence the old forward or replace the target config.  The route
+        epoch, backend generation and resolved target are captured together
+        (no await between reads); a connection opened on an old forward/config
+        is discarded and one retry re-resolves the current target after the
+        target lock settles.
         """
-        runtime = self.runtimes[name]
-        epoch = runtime.route_epoch
-        host, port = self._endpoint(runtime)
-        conn = await attempt(host, port)
-        if self._route_current(runtime, epoch, host, port):
-            return conn
-        await self._discard_dialed_conn(name, conn, dedicated)
+        async def snapshot():
+            target = await resolve_target()
+            runtime = self.runtimes[name]
+            epoch = runtime.route_epoch
+            backend_epoch = self.backend.target_generation(name)
+            host, port = self._endpoint(runtime)
+            return target, runtime, epoch, backend_epoch, host, port
+
+        def current(runtime, epoch, backend_epoch, host, port) -> bool:
+            return (
+                self.runtimes.get(name) is runtime
+                and self._route_current(runtime, epoch, host, port)
+                and self.backend.target_generation(name) == backend_epoch
+            )
+
+        target, runtime, epoch, backend_epoch, host, port = await snapshot()
+        try:
+            conn = await attempt(target, host, port)
+        except StaleConnectionError:
+            conn = None
+        if conn is not None:
+            if current(runtime, epoch, backend_epoch, host, port):
+                return conn
+            await self._discard_dialed_conn(name, conn, dedicated)
 
         async with self._lock(name):
-            current = self.runtimes[name]
-            if not self._target_connected_live(target, current):
+            current_target = self._target(name)
+            current_runtime = self.runtimes.get(name)
+            if current_runtime is None or not self._target_connected_live(
+                current_target, current_runtime
+            ):
                 raise _RouteChangedDuringDial(
                     f"target {name!r} route changed during container "
                     "connection attempt"
                 )
-            epoch = current.route_epoch
-            host, port = self._endpoint(current)
-        conn = await attempt(host, port)
-        if self._route_current(self.runtimes[name], epoch, host, port):
+            target, runtime, epoch, backend_epoch, host, port = await snapshot()
+        try:
+            conn = await attempt(target, host, port)
+        except StaleConnectionError as exc:
+            raise _RouteChangedDuringDial(
+                f"target {name!r} config changed during container "
+                "connection attempt"
+            ) from exc
+        if current(runtime, epoch, backend_epoch, host, port):
             return conn
         await self._discard_dialed_conn(name, conn, dedicated)
         raise _RouteChangedDuringDial(
@@ -7499,12 +7741,12 @@ class Gateway:
 
         The new configuration is fully parsed and validated by the caller
         before this runs, so a malformed file never reaches here.  Unchanged
-        connected targets keep their tunnels; removed targets are stopped;
-        changed targets are marked for refresh (and refreshed if connected).
-
-        Allocation conflicts are re-checked here, before any state changes, so
-        a reload that would introduce an inconsistent mapping is rejected and
-        the active configuration is retained.
+        targets keep their tunnels/connections and PTYs.  Removed and changed
+        targets are invalidated before publication and their old route/job
+        connections, SFTP/PTY state and forwards are closed under the target
+        locks; their next request redials with the published configuration.
+        Allocation conflicts are re-checked before any state changes so a
+        rejected reload leaves the active configuration untouched.
         """
         validate_config_allocations(new_config)
         if not new_config.clients:
@@ -7513,50 +7755,140 @@ class Gateway:
         prepared = self._config_with_transport_override(new_config)
         snapshot = self._snapshot_for(prepared)
         previous_targets = dict(self.config.targets)
-        # Publish the validated config, snapshot and credential/grant table in
-        # one uninterrupted block.  Any failure above leaves the old active
-        # config, grants and policy snapshot untouched.
-        self.config = prepared
-        self.policy_snapshot = snapshot
-        self.auth.replace_clients(self.config.clients)
-        if self.rate_limiter is not None:
-            self.rate_limiter.set_snapshot(snapshot)
-        elif self.job_store is not None:
-            self.job_store.rate_limiter.set_snapshot(snapshot)
-        if self.inspection_service is not None:
-            self.inspection_service.invalidate(None)
-        if self.draft_service is not None:
-            draft_invalidate = getattr(self.draft_service, "invalidate", None)
-            if callable(draft_invalidate):
-                draft_invalidate()
-        if self.quota is not None:
-            # Lowering a limit preserves existing jobs (the counts come from
-            # durable records) and blocks only new submissions above the limit.
-            self.quota.set_limits({})
-        if any(
-            self._is_multijob(target) for target in self.config.targets.values()
-        ):
-            self._ensure_jobs()
-            self._start_job_monitor()
-
+        preliminary_removed = [
+            name for name in self.runtimes if name not in prepared.targets
+        ]
+        preliminary_changed = [
+            name
+            for name, target in prepared.targets.items()
+            if name in self.runtimes
+            and self._target_config_changed(
+                self.runtimes[name], target, previous_targets.get(name)
+            )
+        ]
+        locks_needed = sorted(
+            set(preliminary_removed) | set(preliminary_changed)
+        )
         report = {"added": [], "removed": [], "changed": [], "unchanged": []}
 
-        for name in list(self.runtimes):
-            if name not in self.config.targets:
-                async with self._lock(name):
-                    await self._stop_locked(name)
-                await self.backend.disconnect(name)
-                await self.sessions.close_for_target(name, reason="target removed")
-                del self.runtimes[name]
-                self._locks.pop(name, None)
+        async with contextlib.AsyncExitStack() as stack:
+            for name in locks_needed:
+                await stack.enter_async_context(self._lock(name))
+
+            removed_names = [
+                name for name in list(self.runtimes) if name not in prepared.targets
+            ]
+            added_names = [
+                name for name in prepared.targets if name not in self.runtimes
+            ]
+            changed_names: list[str] = []
+            unchanged_names: list[str] = []
+            for name, target in prepared.targets.items():
+                if name not in self.runtimes:
+                    continue
+                if self._target_config_changed(
+                    self.runtimes[name], target, previous_targets.get(name)
+                ):
+                    changed_names.append(name)
+                else:
+                    unchanged_names.append(name)
+
+            cleanup: list[tuple[str, TargetRuntime, Any | None, str]] = []
+            removed_runtimes: dict[str, TargetRuntime] = {}
+
+            # Publish the validated config, snapshot, credential/grant table,
+            # runtime invalidation and backend generations in ONE synchronous
+            # block: no request can observe new config with an old live route,
+            # and no in-flight dial can publish after the generation bump.
+            self.config = prepared
+            self.policy_snapshot = snapshot
+            self.auth.replace_clients(self.config.clients)
+            if self.rate_limiter is not None:
+                self.rate_limiter.set_snapshot(snapshot)
+            elif self.job_store is not None:
+                self.job_store.rate_limiter.set_snapshot(snapshot)
+            if self.inspection_service is not None:
+                self.inspection_service.invalidate(None)
+            if self.draft_service is not None:
+                draft_invalidate = getattr(self.draft_service, "invalidate", None)
+                if callable(draft_invalidate):
+                    draft_invalidate()
+            if self.quota is not None:
+                # Lowering a limit preserves existing jobs (the counts come
+                # from durable records) and blocks only new submissions above
+                # the limit.
+                self.quota.set_limits({})
+
+            for name in removed_names:
+                runtime = self.runtimes.pop(name)
+                removed_runtimes[name] = runtime
+                runtime.route_epoch += 1
+                self.backend.invalidate_target(name)
+                old_tunnel = runtime.tunnel
+                self._clear_runtime_route(runtime)
+                runtime.state = "disconnected"
+                runtime.needs_refresh = False
+                runtime.route_invalidated_by_reload = False
+                cleanup.append((name, runtime, old_tunnel, "target removed"))
                 report["removed"].append(name)
 
-        for name, target in self.config.targets.items():
-            if name not in self.runtimes:
+            for name in changed_names:
+                runtime = self.runtimes[name]
+                target = prepared.targets[name]
+                previous = runtime.applied_target or previous_targets.get(name)
+                route_changed = (
+                    previous is None
+                    or self._target_route_signature(previous)
+                    != self._target_route_signature(target)
+                )
+                runtime.route_epoch += 1
+                self.backend.invalidate_target(name)
+                old_tunnel = runtime.tunnel
+                tunnel_to_close = old_tunnel
+                if target.transport.kind == "direct":
+                    # Direct targets have no route login to re-provision: drop
+                    # the old container cache/jobs/SFTP/PTY state and keep a
+                    # connected runtime connected so the next request redials.
+                    if old_tunnel is not None:
+                        self._clear_runtime_route(runtime)
+                    tunnel_to_close = old_tunnel
+                elif route_changed:
+                    self._clear_runtime_route(runtime)
+                    runtime.state = "disconnected"
+                    runtime.route_invalidated_by_reload = True
+                else:
+                    # Only container/deployment settings changed: the login
+                    # route remains valid, while cached container/job state is
+                    # invalidated below.
+                    tunnel_to_close = None
+                    runtime.route_invalidated_by_reload = False
+                runtime.needs_refresh = True
+                cleanup.append(
+                    (name, runtime, tunnel_to_close, "target config changed")
+                )
+                report["changed"].append(name)
+
+            for name in added_names:
+                target = prepared.targets[name]
                 self.runtimes[name] = TargetRuntime(
                     name=name, applied_target=target
                 )
                 report["added"].append(name)
+
+            for name in unchanged_names:
+                # Preserve the live tunnel, cached container/job connections,
+                # SFTP state and PTYs; only refresh the applied target marker.
+                self.runtimes[name].applied_target = prepared.targets[name]
+                report["unchanged"].append(name)
+
+            if any(
+                self._is_multijob(target) for target in self.config.targets.values()
+            ):
+                self._ensure_jobs()
+                self._start_job_monitor()
+
+            for name in added_names:
+                target = prepared.targets[name]
                 if target.auto_connect and not target.interactive_auth:
                     asyncio.create_task(self._safe_connect(name))
                 elif target.auto_connect:
@@ -7565,29 +7897,21 @@ class Gateway:
                         "requires a second factor)",
                         name,
                     )
-                continue
-            runtime = self.runtimes[name]
-            previous = previous_targets.get(name)
-            if self._target_changed(runtime, target, previous):
-                runtime.applied_target = target
-                runtime.needs_refresh = True
-                report["changed"].append(name)
-                if runtime.state == "connected":
-                    # Drop any connection established with the previous
-                    # credentials/account/host before scheduling a refresh.
-                    await self.backend.disconnect(name)
-                    if target.transport.kind == "direct":
-                        # A direct target has no route login to re-provision:
-                        # close stale sessions and keep the runtime connected so
-                        # the next request redials with the new target config.
-                        await self.sessions.close_for_target(
-                            name, reason="target config changed"
-                        )
-                    else:
-                        asyncio.create_task(self._safe_refresh(name))
-            else:
-                runtime.applied_target = target
-                report["unchanged"].append(name)
+
+            # Teardown runs under the affected target locks, so no new
+            # connection for the published config can be created and then
+            # destroyed by this cleanup.  Old in-flight dials are rejected by
+            # the epoch/generation bump above.
+            for name, runtime, old_tunnel, reason in cleanup:
+                await self._teardown_target_connection(
+                    name, runtime, old_tunnel, reason=reason
+                )
+                if name in removed_runtimes:
+                    self._locks.pop(name, None)
+                else:
+                    runtime.applied_target = prepared.targets[name]
+                    runtime.needs_refresh = True
+
         return report
 
     @staticmethod
@@ -7622,14 +7946,58 @@ class Gateway:
             target.bundle,
         )
 
+    @staticmethod
+    def _target_route_signature(target: TargetConfig) -> tuple:
+        """Fields that determine the login/route connection and job transport.
+
+        Container-only/deployment settings (storage root, image, home base)
+        invalidate cached job/container state but do not require dropping an
+        otherwise healthy login route.
+        """
+        return (
+            target.user,
+            target.transport.kind,
+            target.transport.remote_host,
+            target.transport.remote_port,
+            target.transport.ssh_targets,
+            target.transport.proxy_jump,
+            target.client_key,
+            target.client_public_key,
+            target.agent_path,
+            target.known_hosts,
+            target.host_key_sha256,
+            target.route_host_key_sha256,
+            target.host_key_algorithms,
+            target.host_key_check,
+            target.job_transport,
+            target.interactive_auth,
+            target.login,
+            repr(target.bundle),
+        )
+
+    def _target_config_changed(
+        self,
+        runtime: TargetRuntime,
+        target: TargetConfig,
+        previous_target: TargetConfig | None = None,
+    ) -> bool:
+        """Whether the configured connection/account/endpoint fields changed.
+
+        Reload uses this pure config comparison; live tunnel/mode mismatch is
+        handled separately by ``_target_changed`` and route freshness checks so
+        a policy-only reload cannot tear down a healthy route.
+        """
+        previous = runtime.applied_target or previous_target
+        return previous is not None and self._target_connection_signature(
+            previous
+        ) != self._target_connection_signature(target)
+
     def _target_changed(
         self,
         runtime: TargetRuntime,
         target: TargetConfig,
         previous_target: TargetConfig | None = None,
     ) -> bool:
-        if runtime.state != "connected":
-            return False
         previous = runtime.applied_target or previous_target
         if previous is not None and self._target_connection_signature(
             previous
@@ -7643,8 +8011,24 @@ class Gateway:
                     return True
                 if target.job_transport == "direct" and mux is not None:
                     return True
-            return runtime.active_route not in target.transport.ssh_targets
+                route = getattr(tunnel, "route", runtime.active_route)
+                if route is not None and route not in target.transport.ssh_targets:
+                    return True
+            elif runtime.state == "connected":
+                return runtime.active_route not in target.transport.ssh_targets
         return False
+
+    def _tunnel_matches_target(
+        self, tunnel: Any | None, target: TargetConfig
+    ) -> bool:
+        if tunnel is None:
+            return False
+        tunnel_target = getattr(tunnel, "target", None)
+        if tunnel_target is None:
+            return True
+        return self._target_route_signature(
+            tunnel_target
+        ) == self._target_route_signature(target)
 
     async def _safe_refresh(self, name: str) -> None:
         target = self.config.targets.get(name)
@@ -7701,9 +8085,23 @@ class Gateway:
         factor: str | None,
     ) -> None:
         if runtime.state == "connected" and runtime.tunnel is not None:
-            if runtime.tunnel.is_alive():
+            if runtime.tunnel.is_alive() and self._tunnel_matches_target(
+                runtime.tunnel, target
+            ):
                 return
-            self._mark_lost(runtime, "route connection closed")
+            stale_tunnel = runtime.tunnel
+            reason = (
+                "route connection closed"
+                if not stale_tunnel.is_alive()
+                else "target config changed"
+            )
+            runtime.route_epoch += 1
+            self.backend.invalidate_target(target.name)
+            self._clear_runtime_route(runtime)
+            runtime.state = "disconnected"
+            await self._teardown_target_connection(
+                target.name, runtime, stale_tunnel, reason=reason
+            )
         if self._needs_factor(target, factor):
             # Fail closed before dialing: a factorless login is a guaranteed
             # site-side authentication failure.
@@ -7718,6 +8116,7 @@ class Gateway:
             # before any container exists.
             runtime.state = "connected"
             runtime.applied_target = target
+            runtime.route_invalidated_by_reload = False
             runtime.last_error = None
             runtime.awaiting_factor = False
             runtime.connected_since = datetime.now(timezone.utc)
@@ -7730,14 +8129,28 @@ class Gateway:
         runtime.state = "connecting"
         runtime.last_error = None
         runtime.route_epoch += 1
+        epoch = runtime.route_epoch
         try:
             tunnel = await self._open_route_transport(
-                target, route, factor, generation=runtime.route_epoch
+                target, route, factor, generation=epoch
             )
         except Exception as exc:
             runtime.state = "failed"
             runtime.last_error = str(exc)
             raise
+        current_target = self.config.targets.get(target.name)
+        if (
+            runtime.route_epoch != epoch
+            or self.runtimes.get(target.name) is not runtime
+            or current_target is None
+            or self._target_route_signature(current_target)
+            != self._target_route_signature(target)
+        ):
+            with contextlib.suppress(Exception):
+                await tunnel.stop()
+            raise _RouteChangedDuringDial(
+                f"target {target.name!r} config changed during route open"
+            )
         runtime.tunnel = tunnel
         runtime.active_route = getattr(tunnel, "route", route)
         runtime.local_port = getattr(tunnel, "local_port", None)
@@ -7747,6 +8160,7 @@ class Gateway:
         runtime.backoff = 0.0
         runtime.state = "connected"
         runtime.applied_target = target
+        runtime.route_invalidated_by_reload = False
         runtime.last_error = None
         runtime.awaiting_factor = False
         self._restore_siblings(target)
@@ -7776,11 +8190,16 @@ class Gateway:
             runtime = self.runtimes[name]
             reopened = False
             async with self._lock(name):
-                was_live = self._target_connected_live(target, runtime)
-                await self._open_slurm_route_locked(target, runtime, factor)
-                reopened = not was_live and self._target_connected_live(
-                    target, runtime
-                )
+                target = self._target(name)
+                runtime = self.runtimes[name]
+                if self._route_only_slurm_target(target):
+                    was_live = self._target_connected_live(target, runtime)
+                    await self._open_slurm_route_locked(target, runtime, factor)
+                    reopened = not was_live and self._target_connected_live(
+                        target, runtime
+                    )
+            if not self._route_only_slurm_target(target):
+                return self.public_status(name, client=client)
             self._ensure_jobs()
             with contextlib.suppress(Exception):
                 await self.jobs.ensure_reconciled()  # type: ignore[union-attr]
@@ -10439,54 +10858,64 @@ class Gateway:
         token_path = self.config.token_file or str(Path(path).parent / "tokens.toml")
         config_path = Path(path)
         token_file = Path(token_path)
-        config_snapshot = _snapshot_file(config_path)
-        token_snapshot = _snapshot_file(token_file)
         reloaded = False
         try:
             async with self._enrollment_lock:
-                # Write the hash first: append_client re-validates the whole
-                # config, and a client with neither an inline token nor a
-                # token-file entry would be rejected.  Snapshot both files so
-                # any failure restores their exact prior bytes/mode.
-                append_token_hash(token_path, pending.client_id, token)
-                append_client(
-                    path,
-                    pending.client_id,
-                    label=pending.label,
-                    access=grants["access"],
-                    resource_limits=grants.get("resource_limits"),
-                )
-                await self.reload()
-                reloaded = True
-                self.enrollments.approve(
-                    request_id,
-                    access=grants["access"],
-                    resource_limits=grants.get("resource_limits"),
-                )
-        except Exception:
-            # Compensating rollback: restore the exact token file and config
-            # snapshot.  Restoring config first and token second is safe: both
-            # writes use atomic replace and any reload failure left the active
-            # config untouched.  If reload succeeded but a later step failed,
-            # best-effort reload the restored files back into active state.
-            try:
-                _restore_file_snapshot(config_path, config_snapshot)
-            except Exception:  # noqa: BLE001
-                log.exception(
-                    "rollback of config for enrollment %s failed", request_id
-                )
-            try:
-                _restore_file_snapshot(token_file, token_snapshot)
-            except Exception:  # noqa: BLE001
-                log.exception(
-                    "rollback of token for enrollment %s failed", request_id
-                )
-            if reloaded or pending.client_id in self.config.clients:
-                # The active config was published (or the reload wrapper
-                # failed after publishing); reload the restored files back.
-                with contextlib.suppress(Exception):
+                # Snapshot inside the serialization lock: two approvals must
+                # not both capture pre-approval files and let the second
+                # rollback resurrect a stale snapshot over the first one.
+                config_snapshot = _snapshot_file(config_path)
+                token_snapshot = _snapshot_file(token_file)
+                try:
+                    # Write the hash first: append_client re-validates the
+                    # whole config, and a client with neither an inline token
+                    # nor a token-file entry would be rejected.  Snapshot both
+                    # files so any failure restores their exact prior
+                    # bytes/mode.
+                    append_token_hash(token_path, pending.client_id, token)
+                    append_client(
+                        path,
+                        pending.client_id,
+                        label=pending.label,
+                        access=grants["access"],
+                        resource_limits=grants.get("resource_limits"),
+                    )
                     await self.reload()
-            raise
+                    reloaded = True
+                    self.enrollments.approve(
+                        request_id,
+                        access=grants["access"],
+                        resource_limits=grants.get("resource_limits"),
+                    )
+                except Exception:
+                    # Compensating rollback under the same lock: restore the
+                    # exact token file and config snapshot.  Restoring config
+                    # first and token second is safe: both writes use atomic
+                    # replace and any reload failure left the active config
+                    # untouched.  If reload succeeded but a later step failed,
+                    # best-effort reload the restored files back into active
+                    # state before another approval can observe them.
+                    try:
+                        _restore_file_snapshot(config_path, config_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of config for enrollment %s failed",
+                            request_id,
+                        )
+                    try:
+                        _restore_file_snapshot(token_file, token_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of token for enrollment %s failed",
+                            request_id,
+                        )
+                    if reloaded or pending.client_id in self.config.clients:
+                        # The active config was published (or the reload
+                        # wrapper failed after publishing); reload the restored
+                        # files back while still serialized.
+                        with contextlib.suppress(Exception):
+                            await self.reload()
+                    raise
         finally:
             # On success approve() cleared the claim; on failure release it so
             # the request returns to a clean pending state.
@@ -11572,22 +12001,48 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
 
     The plaintext is printed once for the operator to inject into the matching
     Terok project's credential store.  The gateway TOML keeps only hashes, so a
-    leaked config file does not reveal usable tokens.
+    leaked config file does not reveal usable tokens.  Configuration is
+    validated through the config-v2 loader (including entries from ``include``)
+    before any token is minted; versionless/v1 files are rejected.
     """
-    import tomllib
+    import tempfile
 
     from .auth import hash_token, new_token
-    from .config import ConfigError
+    from .config import ConfigError, _atomic_write, _load_toml_files
 
     try:
-        with Path(config_path).open("rb") as handle:
-            raw = tomllib.load(handle)
+        # Discover client ids across the include graph so the temporary
+        # validation token file satisfies every client; load_config below then
+        # performs the real v2 schema/include validation.
+        merged, _ordered, _sources = _load_toml_files(Path(config_path))
+        raw_clients = merged.get("clients", {})
+        client_names = (
+            list(raw_clients.keys()) if isinstance(raw_clients, Mapping) else []
+        )
+        if not client_names:
+            raise ConfigError(
+                "no [clients.*] configured; nothing to generate"
+            )
+        with tempfile.TemporaryDirectory(prefix="computemcp-token-validate-") as td:
+            placeholder = Path(td) / "tokens.toml"
+            placeholder_lines = ["[tokens]"]
+            for client_id in sorted(str(name) for name in client_names):
+                placeholder_lines.append(
+                    f"{json.dumps(client_id)} = "
+                    f'"{hash_token(new_token())}"'
+                )
+            placeholder.write_text("\n".join(placeholder_lines) + "\n")
+            validated = load_config(config_path, token_file=str(placeholder))
     except FileNotFoundError as exc:
         raise ConfigError(f"configuration file not found: {config_path}") from exc
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"malformed TOML in {config_path}: {exc}") from exc
+    except ConfigError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, OSError):
+            raise ConfigError(f"could not read configuration {config_path}: {exc}") from exc
+        raise
 
-    client_ids = list(raw.get("clients", {}))
+    client_ids = sorted(validated.clients)
     if not client_ids:
         raise ConfigError("no [clients.*] configured; nothing to generate")
 
@@ -11600,15 +12055,11 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
         "[tokens]",
     ]
     printed = []
-    for client_id in sorted(client_ids):
+    for client_id in client_ids:
         token = new_token()
         lines.append(f'"{client_id}" = "{hash_token(token)}"')
         printed.append((client_id, token))
-    token_path.write_text("\n".join(lines) + "\n")
-    try:
-        token_path.chmod(0o600)
-    except OSError:
-        pass
+    _atomic_write(token_path, "\n".join(lines) + "\n", mode=0o600)
     print(f"Wrote hashed tokens for {len(printed)} client(s) to {token_path}")
     print("Inject these plaintext tokens into the matching Terok projects:")
     for client_id, token in printed:
@@ -11757,8 +12208,8 @@ def main(argv: list[str] | None = None) -> int:
                 target_path = Path(args.config_dir) / Path(default_config_path()).name
             else:
                 target_path = Path(config_arg)
-            wizard = Wizard(terminal=False if args.non_interactive else None)
             try:
+                wizard = Wizard(terminal=False if args.non_interactive else None)
                 return run_bootstrap(
                     target_path,
                     force=args.force,

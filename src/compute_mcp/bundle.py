@@ -362,8 +362,6 @@ def _effective_recipe_values(
     if not isinstance(build_location, str):
         raise DeploymentLayoutError("environment build_location must be a string")
     build_location = build_location.strip().lower()
-    if build_location == "compute-node":
-        build_location = "compute"
     if build_location not in ("login", "compute"):
         raise DeploymentLayoutError(
             f"invalid environment build_location {build_location!r}"

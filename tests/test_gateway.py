@@ -1874,6 +1874,82 @@ async def test_generate_tokens_writes_hashes_and_authenticates(tmp_path):
     assert (out.stat().st_mode & 0o077) == 0
 
 
+async def test_generate_tokens_validates_v2_includes_and_rejects_legacy(tmp_path):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import generate_tokens
+    import contextlib
+    import io
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "clients.toml").write_text(
+        """
+[clients.alpha]
+access = { "hal" = {} }
+
+[clients.beta]
+access = { "hal" = {} }
+"""
+    )
+    (cfg_dir / "targets.toml").write_text(
+        """
+[targets.hal]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 9
+user = "agent"
+host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+native_access = true
+"""
+    )
+    entry = cfg_dir / "config.toml"
+    entry.write_text(
+        """
+include = ["clients.toml", "targets.toml"]
+config-version = 2
+
+[clients.admin]
+access = { "hal" = {} }
+admin = true
+"""
+    )
+    out = tmp_path / "tokens.toml"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert generate_tokens(str(entry), str(out), None) == 0
+    text = out.read_text()
+    for client_id in ("admin", "alpha", "beta"):
+        assert f'"{client_id}" = "sha256:' in text
+        assert f"{client_id}:" in buf.getvalue()
+    assert (out.stat().st_mode & 0o077) == 0
+
+    # Versionless and explicit v1 files are rejected before any output is
+    # written, even though a raw tomllib scan would see their clients.
+    for name, header in (("versionless", ""), ("v1", "config-version = 1\n")):
+        legacy = tmp_path / f"{name}.toml"
+        legacy.write_text(
+            header
+            + """
+[clients.old]
+token = "old-token"
+targets = ["hal"]
+admin = true
+
+[targets.hal]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 9
+user = "agent"
+host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+native_access = true
+"""
+        )
+        bad_out = tmp_path / f"{name}-tokens.toml"
+        with pytest.raises(ConfigError, match="config-version"):
+            generate_tokens(str(legacy), str(bad_out), None)
+        assert not bad_out.exists()
+
+
 async def test_upload_requires_target_acl(monkeypatch):
     gw = make_gateway()
     client = await make_client(gw)
@@ -2377,6 +2453,93 @@ async def test_approve_failure_restores_noncanonical_token_file(
     assert cfg.read_text() == original_config
     assert pending.status == "pending"
     assert pending.request_id not in gw.enrollments._claimed
+
+
+async def test_two_concurrent_enroll_approvals_rollback_preserves_first(
+    tmp_path, monkeypatch
+):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+
+    cfg = tmp_path / "config.toml"
+    tokens = tmp_path / "tokens.toml"
+    cfg.write_text(
+        """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg))
+    first, _ = gw.enrollments.create("first-ci", ("hal",), None, None)
+    second, _ = gw.enrollments.create("second-ci", ("hal",), None, None)
+    original_reload = gw.reload
+    first_reload_started = asyncio.Event()
+    release_first = asyncio.Event()
+    reload_calls = 0
+
+    async def controlled_reload():
+        nonlocal reload_calls
+        reload_calls += 1
+        if reload_calls == 1:
+            first_reload_started.set()
+            await release_first.wait()
+            return await original_reload()
+        raise RuntimeError("forced second approval reload failure")
+
+    monkeypatch.setattr(gw, "reload", controlled_reload)
+    task1 = asyncio.create_task(
+        gw.approve_enrollment(first.request_id, access={"hal": {}})
+    )
+    await first_reload_started.wait()
+    task2 = asyncio.create_task(
+        gw.approve_enrollment(second.request_id, access={"hal": {}})
+    )
+    for _ in range(100):
+        if second.request_id in gw.enrollments._claimed:
+            break
+        await asyncio.sleep(0.01)
+    assert second.request_id in gw.enrollments._claimed
+    release_first.set()
+    approved_first = await task1
+    assert approved_first.status == "approved"
+    with pytest.raises(RuntimeError, match="forced second approval"):
+        await task2
+
+    # The failed second approval must roll back only its own writes; the first
+    # approval's client and token hash survive in files and active auth.
+    assert "first-ci" in load_config(cfg).clients
+    assert "second-ci" not in load_config(cfg).clients
+    token_text = tokens.read_text()
+    assert 'first-ci' in token_text
+    assert 'second-ci' not in token_text
+    assert "first-ci" in gw.config.clients
+    assert "second-ci" not in gw.config.clients
+    assert (
+        gw.auth.authenticate_bearer(
+            f"Bearer {approved_first.token}"
+        ).client_id
+        == "first-ci"
+    )
+    assert first.status == "approved"
+    assert second.status == "pending"
+    assert second.token is None
+    assert second.request_id not in gw.enrollments._claimed
+
+    monkeypatch.undo()
+    retried = await gw.approve_enrollment(second.request_id, access={"hal": {}})
+    assert retried.status == "approved"
+    assert {"first-ci", "second-ci"} <= set(load_config(cfg).clients)
 
 
 async def test_concurrent_deny_while_approve_claimed_is_rejected(
@@ -4545,6 +4708,32 @@ def test_bootstrap_config_version_2_generates_loadable_v2_config(
     assert cfg.config_version == 2
 
 
+def test_bootstrap_malformed_answers_file_returns_2_without_writes(
+    monkeypatch, tmp_path, capsys
+):
+    import compute_mcp.gateway as gateway_mod
+    import compute_mcp.setup as setup_mod
+
+    bad = tmp_path / "bad-answers.json"
+    bad.write_text('{"answers": [', encoding="utf-8")
+    monkeypatch.setenv(setup_mod.SETUP_ANSWERS_ENV, str(bad))
+    out_dir = tmp_path / "out"
+    rc = gateway_mod.main(
+        [
+            "--bootstrap",
+            "--config-dir",
+            str(out_dir),
+            "--non-interactive",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "bootstrap:" in captured.err
+    assert "not valid JSON" in captured.err
+    assert not (out_dir / "config.toml").exists()
+    assert not (out_dir / "tokens.toml").exists()
+
+
 # ============================================================================
 # Bundle target provisioning idempotency ("setup if needed / start if not
 # running / connect")
@@ -6106,6 +6295,15 @@ def test_gateway_without_slurm_helper_env_keeps_default_transport_env(
     assert transport._tools_dir is None
     assert transport._helper_env is None
     assert gw._slurm_tunnel_helper_env() is None
+
+
+def test_gateway_rejects_removed_slurm_helper_path_alias(monkeypatch):
+    from compute_mcp.ssh_backend import HelperUnavailable
+
+    monkeypatch.setenv("COMPUTEMCP_SLURM_HELPER_PATH", "/opt/site/bin")
+    gw = make_gateway()
+    with pytest.raises(HelperUnavailable, match="COMPUTEMCP_SLURM_HELPER_PATH"):
+        gw._slurm_transport()
 
 
 async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
