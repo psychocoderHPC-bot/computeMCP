@@ -725,6 +725,56 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
     assert len(array_page.rows) == 1
 
 
+async def test_helper_unknown_state_class_matches_gateway_inspection(tmp_path):
+    helper = _helper_module()
+    env = await _service_with_rows(tmp_path / "unknown-state", [])
+    rec = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="500",
+        partition="gpu",
+        queue="long",
+        request_id="inspect-unknown-state",
+    )
+    line = "\x1f".join(
+        (
+            "500",
+            "FUTURE_STATE",
+            "gpu",
+            "computemcp-" + rec.job_id,
+            "agent",
+            "1",
+            "1",
+            "0:00",
+            "None",
+            "",
+            "N/A",
+            rec.correlation_token,
+        )
+    )
+    rows = helper.parse_squeue_rows(line)
+    assert len(rows) == 1
+    assert rows[0]["normalized_state"] == "FUTURE_STATE"
+    assert rows[0]["state_class"] == "unknown"
+    assert scheduler_state_class("FUTURE_STATE") == "unknown"
+
+    service_env = await _service_with_rows(
+        tmp_path / "unknown-state-service", rows
+    )
+    service_env.store.save_record(rec)
+    page = await service_env.service.inspect(
+        service_env.snapshot,
+        "A",
+        "rosi",
+        "jobs",
+        now=EPOCH,
+    )
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+    assert page.rows[0]["managed_job_id"] == rec.job_id
+    assert page.rows[0]["state"] == "FUTURE_STATE"
+
+
 # ---------------------------------------------------------------------------
 # 04: real hostlists, array isolation and projection parser alignment
 # ---------------------------------------------------------------------------

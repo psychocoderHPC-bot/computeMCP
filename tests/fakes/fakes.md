@@ -425,13 +425,14 @@ accounting-disabled stderr; malformed/truncated modes emit raw garbage.
 ## RecordingSlurmHelper
 
 Fake typed helper implementing the v3 JSON request/response protocol
-(`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`) while recording every
-request and exact invocation.
+(`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`)
+while recording every request and exact invocation.
 
 ```python
 helper = RecordingSlurmHelper(
     *, protocol=3,
-    capabilities=("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"),
+    capabilities=("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL",
+                  "ATTACH", "DETACH"),
     root=None,       # optional state dir; temp dir auto-cleaned if omitted
     clock=None,
 )

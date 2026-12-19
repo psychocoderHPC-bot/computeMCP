@@ -671,7 +671,15 @@ class NodeSpec:
 # RecordingSlurmHelper
 # ---------------------------------------------------------------------------
 
-_DEFAULT_CAPABILITIES = ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL")
+_DEFAULT_CAPABILITIES = (
+    "INSPECT",
+    "TEST_ONLY",
+    "SUBMIT",
+    "OBSERVE",
+    "CANCEL",
+    "ATTACH",
+    "DETACH",
+)
 
 _HELPER_SCRIPT = r'''#!/usr/bin/env python3
 # Auto-generated fake computeMCP Slurm operations helper for tests only.
@@ -839,7 +847,7 @@ def main():
     executed_submission = False
     raw_output = None
     process_exit = 0
-    typed = ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL")
+    typed = ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL", "ATTACH", "DETACH")
     supported = parsed_ok and protocol >= 3 and op in capabilities and op in typed
     if not parsed_ok:
         response["status"] = "rejected"
@@ -1442,7 +1450,15 @@ class RecordingSlurmHelper:
 # Mux / direct / PTY transport harness
 # ---------------------------------------------------------------------------
 
-_TYPED_OPS = ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL")
+_TYPED_OPS = (
+    "INSPECT",
+    "TEST_ONLY",
+    "SUBMIT",
+    "OBSERVE",
+    "CANCEL",
+    "ATTACH",
+    "DETACH",
+)
 _MIN_MUX_PROTOCOL = 2
 
 

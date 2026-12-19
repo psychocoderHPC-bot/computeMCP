@@ -31,6 +31,7 @@ if str(_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(_TEST_DIR))
 
 from fakes.conftest import fake_slurm_ctl, fake_slurm_env  # noqa: E402,F401
+from fakes.slurm_ops import RecordingSlurmHelper  # noqa: E402
 
 
 def _script(tmp_path: Path, name: str = "job.sh", body: str = "#!/bin/bash\necho job\n"):
@@ -808,3 +809,22 @@ def test_sacctmgr_clusters_plural_normalizes_to_cluster_filter(fake_slurm_env):
     )
     assert by_where.returncode == 0, by_where.stderr
     assert by_where.stdout.splitlines() == ["proj|c2"]
+
+
+def test_recording_helper_supports_attach_detach_capabilities(tmp_path):
+    helper = RecordingSlurmHelper(root=tmp_path / "helper")
+    assert {"ATTACH", "DETACH"} <= set(helper.capabilities)
+    for op in ("ATTACH", "DETACH"):
+        helper.set_result(op, records=[{"op": op.lower()}])
+        request = {"request_id": "req-" + op.lower(), "op": op}
+        response = helper.handle_json(request)
+        assert response["status"] == "ok", response
+        assert response["records"] == [{"op": op.lower()}]
+        assert response["parser_version"] == (
+            "computemcp-provision-" + op.lower() + "-v1"
+        )
+        proc = helper.run(
+            {"request_id": "proc-" + op.lower(), "op": op}
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout.decode("utf-8"))["status"] == "ok"

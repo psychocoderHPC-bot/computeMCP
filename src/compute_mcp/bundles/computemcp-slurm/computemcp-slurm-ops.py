@@ -370,6 +370,22 @@ SCHEDULER_TERMINAL_STATES = frozenset(
 )
 SCHEDULER_PENDING_STATES = frozenset({"PENDING", "CONFIGURING"})
 SCHEDULER_RUNNING_STATES = frozenset({"RUNNING", "COMPLETING"})
+SCHEDULER_OTHER_STATES = frozenset(
+    {
+        "REQUEUED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        "SUSPENDED",
+        "STOPPED",
+        "RESIZING",
+        "SIGNALING",
+        "STAGE_OUT",
+        "SPECIAL_EXIT",
+        "POWER_UP_NODE",
+        "RESV_DEL_HOLD",
+        "CANCELLING",
+    }
+)
 _SCHEDULER_STATE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 
@@ -417,7 +433,9 @@ def scheduler_state_class(state):
         return "pending"
     if normalized in SCHEDULER_RUNNING_STATES:
         return "running"
-    return "other"
+    if normalized in SCHEDULER_OTHER_STATES:
+        return "other"
+    return "unknown"
 
 
 _UNKNOWN_TIME_VALUES = frozenset(
@@ -1756,7 +1774,48 @@ def parse_squeue_rows(text, *, warnings=None, protected_scheduler_id=None):
     return rows
 
 
-def parse_sacct_rows(text):
+def _sacct_row_mentions_managed(
+    line,
+    fields,
+    *,
+    managed_job_id=None,
+    protected_scheduler_id=None,
+    correlation_token=None,
+):
+    """Whether a parsed sacct row claims the managed binding identity."""
+    jobid_field = fields[0].strip()
+    job_name = fields[10].strip()
+    comment = fields[11].strip()
+    if protected_scheduler_id and (
+        jobid_field == protected_scheduler_id
+        or any(
+            jobid_field.startswith(protected_scheduler_id + sep)
+            for sep in ("_", ".", "[")
+        )
+    ):
+        return True
+    if BINDING_JOB_NAME_PREFIX in line:
+        return True
+    if managed_job_id and (
+        job_name == managed_job_id or comment == managed_job_id
+    ):
+        return True
+    if correlation_token and correlation_token in (
+        jobid_field,
+        job_name,
+        comment,
+    ):
+        return True
+    return False
+
+
+def parse_sacct_rows(
+    text,
+    *,
+    managed_job_id=None,
+    protected_scheduler_id=None,
+    correlation_token=None,
+):
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
@@ -1783,6 +1842,16 @@ def parse_sacct_rows(text):
             jobid_raw, field="sacct job id"
         )
         if not is_plain:
+            if _sacct_row_mentions_managed(
+                line,
+                fields,
+                managed_job_id=managed_job_id,
+                protected_scheduler_id=protected_scheduler_id,
+                correlation_token=correlation_token,
+            ):
+                raise ParserError(
+                    "managed sacct row has non-numeric scheduler id"
+                )
             continue
         state, normalized_state, state_class = _parse_state_token(
             state_raw.strip(), "sacct state"
@@ -2891,7 +2960,15 @@ def handle_inspect(obj):
                 user,
             )
         elif kind == "accounting":
-            rows = _filter_sacct_rows(parse_sacct_rows(text), filters, user)
+            rows = _filter_sacct_rows(
+                parse_sacct_rows(
+                    text,
+                    managed_job_id=filters["managed_job_id"],
+                    protected_scheduler_id=filters["scheduler_id"],
+                ),
+                filters,
+                user,
+            )
         else:
             rows = _filter_association_rows(
                 parse_sacctmgr_rows(text), filters, user

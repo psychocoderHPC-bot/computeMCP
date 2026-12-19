@@ -1228,6 +1228,69 @@ def test_inspect_accounting_cluster_filter_scopes_sacct_and_filters_rows(
     assert "Cluster" in " ".join(invocation["argv"])
 
 
+def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
+    scheduler,
+):
+    plain = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "computemcp-job-1|tok-abc123|testcluster"
+    ).format(user=USER)
+    unrelated_array = (
+        "99999_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "unrelated-step|cmcp-other|testcluster"
+    ).format(user=USER)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=unrelated_array + "\n" + plain + "\n",
+        exit_code=0,
+    )
+    filters = {"managed_job_id": "job-1", "scheduler_id": "12345"}
+    _proc, result = scheduler.call(inspect_request("accounting", filters))
+    assert result["status"] == "ok", result
+    assert [row["scheduler_id"] for row in result["records"]] == ["12345"]
+
+    # An array/step row claiming the canonical managed name, protected id or
+    # durable token must fail closed before the gateway can accept evidence.
+    for bad_line in (
+        (
+            "12345_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+            "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+            "2026-12-17T11:59:00|other-name|cmcp-other|testcluster"
+        ).format(user=USER),
+        (
+            "99999_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+            "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+            "2026-12-17T11:59:00|computemcp-job-1|cmcp-other|testcluster"
+        ).format(user=USER),
+    ):
+        scheduler.reset_log()
+        scheduler.set_behavior("sacct", stdout=bad_line + "\n", exit_code=0)
+        _proc, result = scheduler.call(
+            inspect_request("accounting", filters)
+        )
+        assert result["status"] == "inconclusive", bad_line
+        assert result["code"] == "parser_error", bad_line
+        assert result["records"] == []
+
+    module = _load_helper_module()
+    assert module.parse_sacct_rows(
+        unrelated_array,
+        managed_job_id="job-1",
+        protected_scheduler_id="12345",
+    ) == []
+    with pytest.raises(module.ParserError):
+        module.parse_sacct_rows(
+            (
+                "99999_1|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+                "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+                "2026-12-17T11:59:00|unrelated-step|tok-abc123|testcluster"
+            ).format(user=USER),
+            correlation_token="tok-abc123",
+        )
+
+
 def test_inspect_jobs_diagnose_partitions_and_associations_thread_cluster_filter(
     scheduler,
 ):
@@ -3127,9 +3190,24 @@ def test_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(
     assert module.normalize_scheduler_state("  revoked  ") == "REVOKED"
     assert module.scheduler_state_is_terminal("Revoked by 1000") is True
     assert module.scheduler_state_is_terminal("CANCELLED by 1000") is True
-    for nonterminal in ("REQUEUED", "REQUEUE_HOLD", "SUSPENDED", "STOPPED"):
+    for nonterminal in (
+        "REQUEUED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        "SUSPENDED",
+        "STOPPED",
+        "RESIZING",
+        "SIGNALING",
+        "STAGE_OUT",
+        "SPECIAL_EXIT",
+        "POWER_UP_NODE",
+        "RESV_DEL_HOLD",
+        "CANCELLING",
+    ):
         assert module.scheduler_state_is_terminal(nonterminal) is False
         assert module.scheduler_state_class(nonterminal) == "other"
+    assert module.scheduler_state_class("SOMETHING_NEW") == "unknown"
+    assert module.scheduler_state_is_terminal("SOMETHING_NEW") is False
     assert module.normalize_scheduler_state("") is None
     assert module.scheduler_state_class(None) == "unknown"
 
