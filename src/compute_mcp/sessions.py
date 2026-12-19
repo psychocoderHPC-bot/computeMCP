@@ -263,12 +263,16 @@ class SessionManager:
             process = await self.backend.create_session(conn, cwd, columns, rows)
             # Revalidate target and job/queue authorization after the awaits
             # and before publishing the session.  A config reload may revoke
-            # the client while the backend is creating the PTY.
+            # the client while the backend is creating the PTY.  Run the job
+            # check first and the caller's live-state recheck LAST: recheck
+            # resolves the current live client/config atomically, and there is
+            # no await between its return and the synchronous session insert,
+            # so a reload's synchronous detach/publication cannot interleave.
             try:
-                if recheck is not None:
-                    await recheck()
                 if job_id is not None:
                     await self._authorize_job(target.name, job_id)
+                if recheck is not None:
+                    await recheck()
             except BaseException:
                 await self._discard_process(process)
                 process = None

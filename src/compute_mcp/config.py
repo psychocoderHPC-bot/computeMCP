@@ -4490,16 +4490,19 @@ def _normalize_layout_compare_path(path: str) -> str:
     return normalized
 
 
-def _layout_paths_overlap(first: str, second: str) -> bool:
-    a = _normalize_layout_compare_path(first)
-    b = _normalize_layout_compare_path(second)
-    if a == b:
-        return True
+def _layout_path_contains(ancestor: str, path: str) -> bool:
+    """Whether *ancestor* is equal to or contains *path* canonically."""
+    a = _normalize_layout_compare_path(ancestor)
+    b = _normalize_layout_compare_path(path)
     if a == "/":
         return b.startswith("/")
-    if b == "/":
-        return a.startswith("/")
-    return a.startswith(b + "/") or b.startswith(a + "/")
+    return b == a or b.startswith(a + "/")
+
+
+def _layout_paths_overlap(first: str, second: str) -> bool:
+    return _layout_path_contains(first, second) or _layout_path_contains(
+        second, first
+    )
 
 
 def _derived_default_home_base(storage_root: str, *, target: str) -> str:
@@ -4541,35 +4544,48 @@ def _validate_canonical_layout_separation(
     The container bind-mounts the resolved per-job home read-write, so homes
     must stay disjoint (equal, ancestor or descendant) from the target storage
     root, the queue-local environment tree (image and writable sandboxes
-    included), the target state tree and the bundle deploy directory.  The
-    runtime container helper enforces the same rule; validating it at config
-    load keeps preview and start layouts in agreement.
+    included), the target state tree and the bundle deploy directory.  This
+    applies to every v2 container/bundle target, Slurm or non-Slurm; the
+    runtime helpers enforce the same rule.
     """
-    if container is None or not container.storage_root:
-        return
-    storage_root = container.storage_root
-    root_prefix = "" if storage_root == "/" else storage_root
-    state_root = f"{root_prefix}/{name}/state"
-    base_protected: list[tuple[str, str]] = [("state", state_root)]
+    storage_root = container.storage_root if container is not None else None
+    root_prefix = "" if storage_root in (None, "/") else storage_root
+    state_root = (
+        f"{root_prefix}/{name}/state" if storage_root is not None else None
+    )
+    base_protected: list[tuple[str, str]] = []
+    if state_root is not None:
+        base_protected.append(("state", state_root))
     if bundle is not None:
-        deploy_dir = bundle.deploy_dir or f"{root_prefix}/bundle"
-        try:
-            canonical_deploy = _normalize_layout_compare_path(deploy_dir)
-        except ConfigError as exc:
-            raise ConfigError(f"target {name!r}: {exc}") from exc
-        if canonical_deploy == "/":
-            raise ConfigError(
-                f"target {name!r}: bundle deploy-dir must not be the filesystem root"
-            )
-        if _layout_paths_overlap(state_root, deploy_dir):
-            raise ConfigError(
-                f"target {name!r}: deploy path {deploy_dir!r} overlaps the "
-                f"state path {state_root!r}; keep job state and the deploy "
-                "directory separate"
-            )
-        base_protected.append(("deploy", deploy_dir))
-    base_protected.append(("storage-root", storage_root))
-    host_home = container.host_home
+        if bundle.deploy_dir:
+            deploy_dir: str | None = bundle.deploy_dir
+        elif storage_root is not None:
+            deploy_dir = f"{root_prefix}/bundle"
+        else:
+            deploy_dir = None
+        if deploy_dir is not None:
+            try:
+                canonical_deploy = _normalize_layout_compare_path(deploy_dir)
+            except ConfigError as exc:
+                raise ConfigError(f"target {name!r}: {exc}") from exc
+            if canonical_deploy == "/":
+                raise ConfigError(
+                    f"target {name!r}: bundle deploy-dir must not be the filesystem root"
+                )
+            if state_root is not None and _layout_paths_overlap(
+                state_root, deploy_dir
+            ):
+                raise ConfigError(
+                    f"target {name!r}: deploy path {deploy_dir!r} overlaps the "
+                    f"state path {state_root!r}; keep job state and the deploy "
+                    "directory separate"
+                )
+            base_protected.append(("deploy", deploy_dir))
+    if storage_root is not None:
+        base_protected.append(("storage-root", storage_root))
+    if not base_protected:
+        return
+    host_home = container.host_home if container is not None else None
     if host_home is not None:
         try:
             _normalize_layout_compare_path(host_home)
@@ -4583,15 +4599,24 @@ def _validate_canonical_layout_separation(
                     f"the {label} path {protected_path!r}; keep job state, the "
                     "storage root and the deploy directory outside mounted homes"
                 )
-    if home_base is None:
+    if home_base is not None:
+        try:
+            _normalize_layout_compare_path(home_base)
+        except ConfigError as exc:
+            raise ConfigError(f"target {name!r}: {exc}") from exc
+    elif storage_root is not None:
         home_base = _derived_default_home_base(storage_root, target=name)
+    if home_base is None:
+        return
     from .slurm_policy import QueueProfile
 
     base_prefix = "" if home_base == "/" else home_base
+    checked_environment = False
     for queue_name, queue in sorted(queues.items()):
         if not isinstance(queue, QueueProfile):
             continue
         for environment_name in sorted(queue.environments):
+            checked_environment = True
             env_home = (
                 f"{base_prefix}/{name}/queues/{queue_name}/environments/"
                 f"{environment_name}"
@@ -4618,6 +4643,17 @@ def _validate_canonical_layout_separation(
                         "state, the environment and the deploy directory "
                         "outside mounted homes"
                     )
+    if not checked_environment:
+        # Non-Slurm v2 container/bundle targets (and Slurm targets without
+        # runnable queue-local environments) still protect the resolved base
+        # home from the state, deploy and storage trees.
+        for label, protected_path in base_protected:
+            if _layout_paths_overlap(home_base, protected_path):
+                raise ConfigError(
+                    f"target {name!r}: resolved home_base {home_base!r} overlaps "
+                    f"the {label} path {protected_path!r}; keep job state, the "
+                    "storage root and the deploy directory outside mounted homes"
+                )
 
 
 _STRICT_V2_TARGET_KEYS = frozenset(set(_STRICT_TARGET_KEYS) | {"queues"})
@@ -4802,6 +4838,46 @@ def _v2_configured_names(raw: dict) -> list[str]:
     return names
 
 
+def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> None:
+    """Validate v2 non-Slurm container/bundle layout separation without changing
+    the legacy non-Slurm field spellings (environments keep their historical
+    expansion semantics)."""
+    container = target.container
+    normalized_container = container
+    if container is not None:
+        storage_root = container.storage_root
+        if storage_root is not None:
+            storage_root = _validate_canonical_deployment_path(
+                storage_root,
+                f"targets.{name}.container storage-root",
+            )
+        host_home = container.host_home
+        if host_home is not None:
+            host_home = _validate_canonical_host_home(
+                host_home,
+                f"targets.{name}.container.host_home",
+            )
+        if (
+            storage_root != container.storage_root
+            or host_home != container.host_home
+        ):
+            normalized_container = replace(
+                container, storage_root=storage_root, host_home=host_home
+            )
+    home_base = target.home_base
+    if home_base is not None:
+        home_base = _validate_canonical_deployment_path(
+            home_base, f"targets.{name}.home_base"
+        )
+    _validate_canonical_layout_separation(
+        name,
+        normalized_container,
+        home_base,
+        target.bundle,
+        {},
+    )
+
+
 def _load_targets_v2(
     raw: dict,
     ssh: SSHConfig,
@@ -4844,15 +4920,19 @@ def _load_targets_v2(
                 f"target {name!r} environments require a [targets.{name}.container] "
                 f"and a [targets.{name}.bundle] block"
             )
-        targets[name] = (
+        base_target = (
             replace(target, login=name, idle_stop=0.0)
             if environments
             else target
         )
+        targets[name] = base_target
+        _validate_v2_non_slurm_layout(name, base_target)
         for full_name, table in environments.items():
-            targets[full_name] = _load_environment(
-                full_name, table, target, value, ssh
+            env_target = _load_environment(
+                full_name, table, base_target, value, ssh
             )
+            targets[full_name] = env_target
+            _validate_v2_non_slurm_layout(full_name, env_target)
     _validate_pool_memberships(targets)
     _validate_pool_partitions(targets, pools)
     return targets

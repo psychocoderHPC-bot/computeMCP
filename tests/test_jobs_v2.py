@@ -2991,6 +2991,124 @@ def test_rate_limiter_waiting_boundary_concurrency(tmp_path):
     ) <= 2
 
 
+def test_rate_limiter_unservable_cost_never_enqueues_or_blocks_servable_cost(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(1)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    # Cost 2 can never run with a limit of 1.  It must not enter the waiting
+    # set, refresh a TTL, or reserve the only unit from a servable cost-1
+    # principal across retries/window boundaries.
+    for when in (100.0, 160.0, 220.0):
+        denied = limiter.consume(
+            "pool", "B", "inspections", 2, now=when
+        )
+        assert denied.allowed is False
+        assert denied.retry_after == limiter.window_seconds
+        state = json.loads(
+            limiter.state_path("pool").read_text(encoding="utf-8")
+        )
+        assert [
+            entry
+            for entry in state.get("waiting", [])
+            if entry["bucket"] == "inspections"
+        ] == []
+        allowed = limiter.consume(
+            "pool", "A", "inspections", 1, now=when
+        )
+        assert allowed.allowed is True
+
+
+def test_rate_limiter_unservable_retry_preserves_legitimate_waiter(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=100.0
+        ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 1, now=100.0
+    ).allowed
+    before = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )["waiting"]
+    # C's cost exceeds the effective pool limit: it is denied without being
+    # enqueued or evicting/refreshing B's legitimate waiting entry.
+    assert not limiter.consume(
+        "pool", "C", "inspections", 5, now=100.0
+    ).allowed
+    after = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )["waiting"]
+    assert after == before
+    assert len(after) == 1
+    assert after[0]["principal"] == "B"
+    assert after[0]["cost"] == 1
+
+
+def test_rate_limiter_dynamic_limit_prunes_unservable_waiter(tmp_path):
+    snapshot = _fair_snapshot(4)
+    root = tmp_path / "state"
+    limiter = jobs.RateLimiter(root, snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=100.0
+        ).allowed
+    denied = limiter.consume("pool", "B", "inspections", 2, now=100.0)
+    assert denied.allowed is False
+    waiting = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )["waiting"]
+    assert [(entry["principal"], entry["cost"]) for entry in waiting] == [
+        ("B", 2)
+    ]
+    # A reload lowers the effective limit to 1; B's pending cost 2 is now
+    # unservable and must not keep reserving the budget from A's cost 1.
+    lowered = jobs.RateLimiter(root, _fair_snapshot(1))
+    allowed = lowered.consume("pool", "A", "inspections", 1, now=160.0)
+    assert allowed.allowed is True
+    state = json.loads(
+        lowered.state_path("pool").read_text(encoding="utf-8")
+    )
+    assert [
+        entry
+        for entry in state.get("waiting", [])
+        if entry["bucket"] == "inspections"
+    ] == []
+
+
+def test_rate_limiter_waiting_bounds_and_order_with_servable_costs(tmp_path):
+    snapshot = _fair_snapshot(300)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    assert limiter.consume(
+        "pool", "A", "inspections", 300, now=100.0
+    ).allowed
+    total = jobs.RATE_WAITING_MAX_PER_BUCKET + 20
+    for index in range(total):
+        principal = f"P{index:04d}"
+        denied = limiter.consume(
+            "pool", principal, "inspections", 1, now=100.0
+        )
+        assert denied.allowed is False
+    state = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )
+    waiting = [
+        entry
+        for entry in state.get("waiting", [])
+        if entry["bucket"] == "inspections"
+    ]
+    assert len(waiting) == jobs.RATE_WAITING_MAX_PER_BUCKET
+    assert all(entry["cost"] == 1 for entry in waiting)
+    # The newest servable denial is retained while the oldest excess entries
+    # are evicted in bounded order.
+    assert any(
+        entry["principal"] == f"P{total - 1:04d}" for entry in waiting
+    )
+
+
 def test_corrupt_store_scope_uses_surviving_target_and_pool(tmp_path):
     _, snapshot = snapshot_for(v2_raw())
     store = JobStore(tmp_path / "state")

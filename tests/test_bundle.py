@@ -215,6 +215,25 @@ def test_resolve_deploy_dir_prefers_explicit_then_storage_root(tmp_path):
     assert resolve_deploy_dir(derived) == "/scratch/agent/computemcp/bundle"
 
 
+def test_resolve_deploy_dir_rejects_deploy_and_host_home_overlap(tmp_path):
+    from dataclasses import replace
+
+    state_path = "/scratch/agent/computemcp/rosi/state"
+    for bad_deploy in (state_path, state_path + "/bundle"):
+        target = _bundle_target(tmp_path, deploy_dir=bad_deploy)
+        with pytest.raises(BundleError, match="overlaps the state path"):
+            resolve_deploy_dir(target)
+    target = _bundle_target(tmp_path)
+    bad_host = replace(
+        target,
+        container=replace(
+            target.container, host_home=state_path + "/agent"
+        ),
+    )
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        resolve_deploy_dir(bad_host)
+
+
 def test_provision_argv_prefers_explicit_command(tmp_path):
     target = _bundle_target(tmp_path)
     assert provision_argv(target, "provision") == (

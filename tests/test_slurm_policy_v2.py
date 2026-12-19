@@ -1962,6 +1962,51 @@ def test_alias_isolation_wildcards_revision_and_deployment_identity():
     # Explicit home_base replaces D/home once (no legacy dotted suffix).
     assert not identity["home_base"].endswith("/development/development")
 
+    # Fallback path (resolver unavailable) mirrors the sibling home base and
+    # never nests the home inside the environment tree.
+    from compute_mcp import bundle as bundle_module
+    from compute_mcp import slurm_policy as slurm_policy_module
+
+    original_resolver = bundle_module.resolved_home_base
+    try:
+        bundle_module.resolved_home_base = None
+        no_home = _make_target(
+            container=dataclasses.replace(
+                CONTAINER, storage_root="/scratch/operator/computemcp"
+            ),
+            home_base=None,
+        )
+        fallback_home = slurm_policy_module._resolve_home_base(
+            no_home, "gpu-v100", "development"
+        )
+        assert fallback_home == (
+            "/scratch/operator/computemcp-homes/rosi/queues/"
+            "gpu-v100/environments/development"
+        )
+        environment_dir = (
+            "/scratch/operator/computemcp/rosi/queues/"
+            "gpu-v100/environments/development"
+        )
+        assert fallback_home != environment_dir + "/home"
+        assert not fallback_home.startswith(environment_dir + "/")
+        assert not environment_dir.startswith(fallback_home + "/")
+        assert slurm_policy_module._resolve_home_base(
+            target, "gpu-v100", "development"
+        ) == (
+            "/scratch/operator/homes/rosi/queues/gpu-v100/environments/"
+            "development"
+        )
+        root_target = _make_target(
+            container=dataclasses.replace(CONTAINER, storage_root="/"),
+            home_base=None,
+        )
+        with pytest.raises(PlanInvalid, match="explicit home_base"):
+            slurm_policy_module._resolve_home_base(
+                root_target, "gpu-v100", "development"
+            )
+    finally:
+        bundle_module.resolved_home_base = original_resolver
+
     # Policy revision deterministic, sensitive to pins/grants/recipes, excludes
     # client token hashes and never embeds a secret.
     _cfg2, snapshot2, _ = _fixture()

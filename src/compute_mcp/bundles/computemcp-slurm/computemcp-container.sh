@@ -250,7 +250,7 @@ if [ "$V2_ENV" = 1 ]; then
         "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
         "$SSH_USER" "$CLEAN_IMAGE" "$IMAGE_DIGEST" "$ARCHITECTURE" \
         "$JOB_KIND" "$CLIENT_ID" "$HOST_HOME" "$IMAGE" "$BUILD_LOCATION" \
-        "$RUNTIME" <<'PYLAYOUT'
+        "$RUNTIME" "$STATE" "${COMPUTEMCP_HOME_BASE:-}" <<'PYLAYOUT'
 import re
 import sys
 
@@ -282,7 +282,9 @@ def fail(message):
     image,
     build_location,
     runtime,
-) = sys.argv[1:22]
+    state_dir,
+    home_base,
+) = sys.argv[1:24]
 
 COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
@@ -389,16 +391,56 @@ def overlaps(first, second):
 
 # container.sh receives the already-resolved per-client/shared host home.
 # Reject any ancestor/descendant overlap with the storage root, environment
-# deployment, image or writable sandbox tree: the container mounts the home
-# read-write, so state/settings under any overlapping tree become writable.
-for forbidden in (
-    storage_root,
-    environment_dir,
-    image_dir,
-    "%s/writable/%s" % (environment_dir, generation),
-):
+# deployment, image or writable sandbox tree, state tree and default deploy
+# tree: the container mounts the home read-write, so state/settings under any
+# overlapping tree become writable.  The explicit COMPUTEMCP_STATE_DIR (not
+# only the default state path) is validated against every protected path.
+writable_path = "%s/writable/%s" % (environment_dir, generation)
+default_state_dir = "%s/%s/state" % (storage_root, system)
+deploy_dir = "%s/bundle" % storage_root
+safe_path(state_dir, "state dir")
+if home_base:
+    safe_path(home_base, "home base")
+home_protected = (
+    ("storage-root", storage_root),
+    ("environment", environment_dir),
+    ("image", image_dir),
+    ("writable", writable_path),
+    ("state", state_dir),
+    ("state-default", default_state_dir),
+    ("deploy", deploy_dir),
+)
+for label, forbidden in home_protected:
     if overlaps(host_home, forbidden):
-        fail("home overlaps storage, environment, image or writable paths")
+        fail(
+            "home overlaps storage, environment, image or writable paths "
+            "(%s)" % label
+        )
+if home_base:
+    for label, forbidden in (
+        ("storage-root", storage_root),
+        ("deploy", deploy_dir),
+        ("environment", environment_dir),
+        ("image", image_dir),
+        ("writable", writable_path),
+        ("state", state_dir),
+        ("state-default", default_state_dir),
+    ):
+        if overlaps(home_base, forbidden):
+            fail("home base overlaps the %s path" % label)
+for label, forbidden in (
+    ("deploy", deploy_dir),
+    ("environment", environment_dir),
+    ("image", image_dir),
+    ("writable", writable_path),
+    ("home", host_home),
+):
+    if overlaps(state_dir, forbidden):
+        fail("state dir overlaps the %s path" % label)
+if home_base and overlaps(state_dir, home_base):
+    fail("state dir overlaps the home base path")
+if contains(state_dir, storage_root):
+    fail("state dir overlaps the storage-root path")
 if build_location not in ("login", "compute"):
     fail("invalid build location")
 if runtime not in ("apptainer", "docker"):

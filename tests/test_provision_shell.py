@@ -5874,3 +5874,139 @@ def test_v2_provision_direct_safe_home_fallback_and_overlap_rejection(
     rejected_root = _run_provision(root_env, workdir, "prepare", "bad-root")
     assert rejected_root.returncode == 2
     assert "cannot derive a default home_base" in rejected_root.stderr
+
+
+def test_container_rejects_explicit_state_dir_overlapping_protected_paths(
+    tmp_path,
+):
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = (
+        environment_dir / "writable" / generation / "shared" / "sandbox"
+    )
+    home = tmp_path / "safe-home"
+    home_base = tmp_path / "base-homes"
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+        "COMPUTEMCP_HOST_HOME": str(home),
+        "COMPUTEMCP_HOME_BASE": str(home_base),
+    }
+    for label, bad_state in (
+        ("home", str(home)),
+        ("home-child", str(home / "state")),
+        ("home-base", str(home_base)),
+        ("storage-root", str(storage)),
+        ("deploy", str(storage / "bundle")),
+        ("environment", str(environment_dir)),
+        ("image", str(image_dir)),
+        ("writable", str(writable)),
+        ("storage-ancestor", str(storage.parent)),
+    ):
+        env = dict(base_env)
+        env["COMPUTEMCP_STATE_DIR"] = bad_state
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "endpoint"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 2, (
+            label,
+            result.stdout,
+            result.stderr,
+        )
+        assert "overlap" in result.stderr, (label, result.stderr)
+
+
+def test_v2_provision_rejects_explicit_state_dir_and_host_home_overlaps(
+    tmp_path, stubs, fake_slurm_env
+):
+    system = "v2state"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2state"
+    )
+    generation = "e" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable_root = environment_dir / "writable" / generation
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                writable_root / "shared" / "sandbox"
+            ),
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+        }
+    )
+    env.pop("COMPUTEMCP_HOME_BASE", None)
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+    env.pop("COMPUTEMCP_STATE_DIR", None)
+    expected_base = Path(f"{storage}-homes/{deployment_id}")
+    bad_states = (
+        ("home", expected_base / "shared"),
+        ("storage-root", storage),
+        ("deploy", storage / "bundle"),
+        ("environment", environment_dir),
+        ("image", image_dir),
+        ("writable", writable_root),
+        ("storage-ancestor", storage.parent),
+    )
+    for label, bad_state in bad_states:
+        bad_env = dict(env)
+        bad_env["COMPUTEMCP_STATE_DIR"] = str(bad_state)
+        rejected = _run_provision(
+            bad_env, workdir, "prepare", f"bad-state-{label}"
+        )
+        assert rejected.returncode == 2, (
+            label,
+            rejected.returncode,
+            rejected.stderr,
+        )
+        assert "overlap" in rejected.stderr, (label, rejected.stderr)
+
+    bad_host = dict(env)
+    bad_host["COMPUTEMCP_HOST_HOME"] = str(environment_dir)
+    rejected_host = _run_provision(
+        bad_host, workdir, "prepare", "bad-explicit-host-home"
+    )
+    assert rejected_host.returncode == 2, rejected_host.stderr
+    assert "overlap" in rejected_host.stderr, rejected_host.stderr

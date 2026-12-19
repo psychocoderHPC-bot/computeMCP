@@ -1234,6 +1234,36 @@ def test_bundle_layout_rejects_homes_overlapping_storage_and_environment(
         _validated_settings(forged_host)
 
 
+def test_bundle_settings_reject_explicit_state_dir_overlaps(tmp_path):
+    _path, config, target = _load(tmp_path)
+    storage = target.container.storage_root
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    settings = environment_settings_for_plan(
+        target, _plan(config, queue="q1"), principal="alpaka", kind="private"
+    )
+    base, _parsed = _validated_settings(settings)
+    bad_states = (
+        storage,
+        f"{storage}/bundle",
+        layout.environment_dir,
+        layout.image_dir,
+        layout.writable_root,
+        settings["COMPUTEMCP_HOME_BASE"] + "/state",
+    )
+    for bad_state in bad_states:
+        forged = dict(base)
+        forged["COMPUTEMCP_STATE_DIR"] = bad_state
+        with pytest.raises(bundle_module._RequestRejected) as rejected:
+            bundle_module._validate_v2_settings_dict(forged)
+        assert rejected.value.code == "invalid_settings"
+    # A custom state directory disjoint from every protected tree stays valid.
+    valid = dict(base)
+    valid["COMPUTEMCP_STATE_DIR"] = "/scratch/operator/custom-state/job-1"
+    bundle_module._validate_v2_settings_dict(valid)
+
+
 def test_shipped_slurm_gpu_apptainer_example_layout_is_start_safe(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     tokens = tmp_path / "tokens.toml"

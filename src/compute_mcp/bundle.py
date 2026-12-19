@@ -1301,15 +1301,20 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
     home_base = _validate_managed_path_bundle(home_base, "invalid_settings")
     from .config import (
         ConfigError,
+        _layout_path_contains,
         _layout_paths_overlap,
         _validate_canonical_host_home,
     )
 
+    default_state_dir = f"{storage_root}/{system}/state"
+    default_deploy_dir = f"{storage_root}/bundle"
     for forbidden in (
         storage_root,
         environment_dir,
         image_dir,
         f"{environment_dir}/writable/{generation}",
+        default_deploy_dir,
+        default_state_dir,
     ):
         if _layout_paths_overlap(home_base, forbidden):
             raise _RequestRejected("invalid_settings")
@@ -1317,8 +1322,20 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
     if state_dir:
         state_dir = _validate_managed_path_bundle(state_dir, "invalid_settings")
         if _layout_paths_overlap(home_base, state_dir) or _layout_paths_overlap(
-            home_base, f"{storage_root}/{system}/state"
+            home_base, default_state_dir
         ):
+            raise _RequestRejected("invalid_settings")
+        for forbidden in (
+            environment_dir,
+            image_dir,
+            f"{environment_dir}/writable/{generation}",
+            default_deploy_dir,
+        ):
+            if _layout_paths_overlap(state_dir, forbidden):
+                raise _RequestRejected("invalid_settings")
+        # An explicit state directory may live under storage-root (the default
+        # layout), but it must not contain the storage root itself.
+        if _layout_path_contains(state_dir, storage_root):
             raise _RequestRejected("invalid_settings")
     host_home = settings.get("COMPUTEMCP_HOST_HOME", "")
     if host_home:
@@ -1333,12 +1350,14 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
             environment_dir,
             image_dir,
             f"{environment_dir}/writable/{generation}",
+            default_deploy_dir,
+            default_state_dir,
         ):
             if _layout_paths_overlap(host_home, forbidden):
                 raise _RequestRejected("invalid_settings")
         if state_dir and _layout_paths_overlap(host_home, state_dir):
             raise _RequestRejected("invalid_settings")
-        if _layout_paths_overlap(host_home, f"{storage_root}/{system}/state"):
+        if _layout_paths_overlap(host_home, default_state_dir):
             raise _RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
@@ -1830,16 +1849,42 @@ def marker_name(digest: str) -> str:
     return f"{MARKER_PREFIX}{digest}"
 
 
+def _validate_target_deploy_layout(target: TargetConfig) -> None:
+    """Fail closed on a deploy path overlapping target state or mounted homes.
+
+    Config loading validates v2 targets, but bundle resolution is also used on
+    programmatically assembled targets (and non-Slurm targets share this
+    path).  Re-run the shared layout separation here so a custom deploy-dir
+    inside the state tree or over a host-home can never reach remote deploy.
+    """
+    from .config import ConfigError, _validate_canonical_layout_separation
+
+    policy = getattr(target, "slurm_policy", None)
+    queues = getattr(policy, "queues", None) or {}
+    try:
+        _validate_canonical_layout_separation(
+            target.name,
+            target.container,
+            target.home_base,
+            target.bundle,
+            queues,
+        )
+    except ConfigError as exc:
+        raise DeploymentLayoutError(str(exc)) from exc
+
+
 def resolve_deploy_dir(target: TargetConfig) -> str:
     """Absolute remote directory for the target's bundle.
 
     An explicit ``bundle.deploy-dir`` wins; otherwise the container
     ``storage-root`` with ``/bundle`` appended.  Load-time validation guarantees
-    one of the two is present.
+    one of the two is present and the deploy path stays disjoint from state and
+    mounted homes; the same rule is rechecked here fail-closed.
     """
     bundle = target.bundle
     if bundle is None:
         raise BundleError(f"target {target.name!r} has no bundle configured")
+    _validate_target_deploy_layout(target)
     if bundle.deploy_dir:
         return bundle.deploy_dir
     root = target.container.storage_root if target.container else None

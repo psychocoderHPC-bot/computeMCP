@@ -1758,6 +1758,15 @@ _SOURCE_TEST_REVIEW_PATTERNS = (
     r"\bQE\d{2}\b",
     r"\bR[0-9]+\b",
     r"\bCR[12]\b",
+    # Lowercase round labels such as r23/r29/r30/r32.  Two digits plus
+    # non-alphanumeric boundaries keep r1/r2 request ids and build revisions
+    # (and coordinate-like tokens) out of the guard.
+    r"(?<![A-Za-z0-9])r(?:2[0-9]|3[0-9])(?![A-Za-z0-9])",
+)
+_SOURCE_TEST_FILENAME_REVIEW_PATTERNS = (
+    r"(?<![A-Za-z0-9])R[0-9]+(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])CR[12](?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])r(?:2[0-9]|3[0-9])(?![A-Za-z0-9])",
 )
 
 
@@ -1773,6 +1782,11 @@ def test_no_review_round_labels_in_source_and_tests():
     for path in paths:
         if path.resolve() == self_path:
             continue
+        for pattern in _SOURCE_TEST_FILENAME_REVIEW_PATTERNS:
+            assert not re.search(pattern, path.name), (
+                f"{path.relative_to(REPO)}: review-round label in filename "
+                f"matching {pattern!r}"
+            )
         text = path.read_text(encoding="utf-8")
         for line_no, line in enumerate(text.splitlines(), 1):
             for pattern in _SOURCE_TEST_REVIEW_PATTERNS:

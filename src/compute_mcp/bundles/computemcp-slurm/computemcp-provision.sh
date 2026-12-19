@@ -328,7 +328,8 @@ if [ "$V2_ENV" = 1 ]; then
         "${COMPUTEMCP_SSH_USER:-ubuntu}" "$CLEAN_IMAGE" "$IMAGE_DIGEST" \
         "$ARCHITECTURE" "$JOB_KIND" "$CLIENT_ID" "$COMPUTEMCP_HOME_BASE" \
         "$IMAGE" "$BUILD_LOCATION" "$RUNTIME" \
-        "$BUILD_REVISION" "$BUILD_SETUP_DIGEST" "$BUILD_HELPER_REVISION" <<'PYLAYOUT'
+        "$BUILD_REVISION" "$BUILD_SETUP_DIGEST" "$BUILD_HELPER_REVISION" \
+        "$STATE_ROOT" "${COMPUTEMCP_HOST_HOME:-}" <<'PYLAYOUT'
 import re
 import sys
 
@@ -363,7 +364,9 @@ def fail(message):
     build_revision,
     build_setup_digest,
     build_helper_revision,
-) = sys.argv[1:25]
+    state_root,
+    host_home_explicit,
+) = sys.argv[1:27]
 
 COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
@@ -470,20 +473,57 @@ def overlaps(first, second):
 
 # The container mounts the resolved per-job home read-write.  Reject any
 # ancestor/descendant overlap with the storage root, the environment tree, its
-# image or writable sandbox, the target state tree and the default bundle
-# deploy directory; container.sh enforces the same runtime rule.
-state_dir = "%s/%s/state" % (storage_root, system)
+# image or writable sandbox, the target state tree (including an explicit
+# COMPUTEMCP_STATE_DIR) and the default bundle deploy directory; container.sh
+# enforces the same runtime rule.
+writable_path = "%s/writable/%s" % (environment_dir, generation)
+default_state_dir = "%s/%s/state" % (storage_root, system)
+safe_path(state_root, "state root")
+state_dir = state_root
+safe_path(state_dir, "state dir")
 deploy_dir = "%s/bundle" % storage_root
-for label, forbidden in (
+home_forbidden = [
     ("storage-root", storage_root),
     ("environment", environment_dir),
     ("image", image_dir),
-    ("writable", "%s/writable/%s" % (environment_dir, generation)),
-    ("state", state_dir),
+    ("writable", writable_path),
+    ("state", default_state_dir),
     ("deploy", deploy_dir),
-):
+]
+if state_dir != default_state_dir:
+    home_forbidden.append(("state", state_dir))
+for label, forbidden in home_forbidden:
     if overlaps(home_base, forbidden):
         fail("home base overlaps the %s path" % label)
+if host_home_explicit:
+    safe_path(host_home_explicit, "host home")
+    for label, forbidden in (
+        ("storage-root", storage_root),
+        ("environment", environment_dir),
+        ("image", image_dir),
+        ("writable", writable_path),
+        ("deploy", deploy_dir),
+        ("state", default_state_dir),
+    ):
+        if overlaps(host_home_explicit, forbidden):
+            fail("host home overlaps the %s path" % label)
+# An explicit/custom state directory must stay disjoint from mounted homes,
+# deploy and environment trees.  It may live under storage-root (the canonical
+# state tree), but must not contain storage-root itself.
+for label, forbidden in (
+    ("deploy", deploy_dir),
+    ("environment", environment_dir),
+    ("image", image_dir),
+    ("writable", writable_path),
+):
+    if overlaps(state_dir, forbidden):
+        fail("state dir overlaps the %s path" % label)
+if overlaps(state_dir, home_base):
+    fail("state dir overlaps the home base path")
+if host_home_explicit and overlaps(state_dir, host_home_explicit):
+    fail("state dir overlaps the host home path")
+if contains(state_dir, storage_root):
+    fail("state dir overlaps the storage-root path")
 if build_location not in ("login", "compute"):
     fail("invalid build location")
 if runtime not in ("apptainer", "docker"):

@@ -6299,6 +6299,7 @@ class RateLimiter:
                 raise _CorruptRateState()
             until = entry.get("until")
             since = entry.get("since", 0.0)
+            cost = entry.get("cost", 1)
             principal = entry.get("principal")
             bucket = entry.get("bucket")
             if (
@@ -6313,6 +6314,8 @@ class RateLimiter:
                 or not math.isfinite(float(since))
             ):
                 raise _CorruptRateState()
+            if isinstance(cost, bool) or not isinstance(cost, int) or cost < 1:
+                raise _CorruptRateState()
             if not isinstance(principal, str) or not principal:
                 raise _CorruptRateState()
             if bucket not in RATE_BUCKETS:
@@ -6323,6 +6326,7 @@ class RateLimiter:
                     "bucket": bucket,
                     "until": float(until),
                     "since": float(since),
+                    "cost": cost,
                 }
             )
         return parsed, waiting
@@ -6354,6 +6358,19 @@ class RateLimiter:
     ) -> None:
         self._save_state(pool_id, path, events, [])
 
+    @staticmethod
+    def _remove_waiting(
+        waiting: list[dict[str, Any]], principal: str, bucket: str
+    ) -> list[dict[str, Any]]:
+        return [
+            entry
+            for entry in waiting
+            if not (
+                entry["principal"] == principal
+                and entry["bucket"] == bucket
+            )
+        ]
+
     def _update_waiting(
         self,
         waiting: list[dict[str, Any]],
@@ -6362,6 +6379,7 @@ class RateLimiter:
         now: float,
         *,
         served: bool,
+        cost: int = 1,
     ) -> list[dict[str, Any]]:
         existing_since = None
         filtered = []
@@ -6381,6 +6399,7 @@ class RateLimiter:
                     "bucket": bucket,
                     "until": float(now) + float(self.waiting_seconds),
                     "since": since,
+                    "cost": int(cost),
                 }
             )
             bucket_entries = [
@@ -6464,14 +6483,27 @@ class RateLimiter:
                 clamped = True
         cutoff = now_value - self.window_seconds
         retained = [entry for entry in events if entry["t"] > cutoff]
+        waiting_before = waiting
         waiting = [entry for entry in waiting if entry["until"] > now_value]
-        if clamped:
+        policy_snapshot = self._resolve_snapshot(snapshot)
+        limit = self._limit_for(pool_id, bucket, policy_snapshot)
+        if limit is not None:
+            # A waiting entry whose pending cost exceeds the current effective
+            # pool limit can never be served (for example after a reload
+            # lowered the limit).  Drop it instead of letting it reserve fair
+            # share or refresh its TTL forever.
+            waiting = [
+                entry
+                for entry in waiting
+                if operator_principal_allowed(policy_snapshot, entry["principal"])
+                or entry.get("cost", 1) <= limit
+            ]
+        waiting_changed = waiting != waiting_before
+        if clamped or waiting_changed:
             try:
                 self._save_state(pool_id, path, retained, waiting)
             except OSError:
                 return RateDecision(False, None, bucket, cost)
-        policy_snapshot = self._resolve_snapshot(snapshot)
-        limit = self._limit_for(pool_id, bucket, policy_snapshot)
         if operator_principal_allowed(policy_snapshot, principal):
             operator_events = [
                 entry
@@ -6567,11 +6599,19 @@ class RateLimiter:
                 capacity_for_current = max(0, limit - len(older_waiters))
                 principal_limit = min(base_limit, capacity_for_current)
         else:
-            waiting_others = waiting_principals - {principal}
-            if waiting_others:
-                # Reserve one unit for every waiting principal when the
+            # A fresh denial would take ``since = now``.  Only principals
+            # already waiting strictly earlier are ahead of it; simultaneous
+            # denials share the oldest tier (matching the waiter branch above)
+            # instead of reserving capacity against each other.
+            older_waiters = {
+                name
+                for name, since in waiting_since.items()
+                if since < now_value
+            }
+            if older_waiters:
+                # Reserve one unit for every older waiting principal when the
                 # configured budget is too small to split evenly.
-                capacity_for_current = max(0, limit - len(waiting_others))
+                capacity_for_current = max(0, limit - len(older_waiters))
                 principal_limit = min(base_limit, capacity_for_current)
             else:
                 principal_limit = base_limit
@@ -6583,13 +6623,23 @@ class RateLimiter:
         ]
         retries = [value for value in retry_values if value is not None]
         if retries:
-            waiting = self._update_waiting(
-                waiting,
-                principal,
-                bucket,
-                now_value,
-                served=False,
-            )
+            unservable = cost > limit or cost > principal_limit
+            if unservable:
+                # Never enqueue or refresh a waiter the effective limits or
+                # fair-share reservation can never serve: it would reserve
+                # capacity forever and starve servable principals.  Also drop
+                # any stale entry this principal previously held so it cannot
+                # keep holding capacity for an impossible request.
+                waiting = self._remove_waiting(waiting, principal, bucket)
+            else:
+                waiting = self._update_waiting(
+                    waiting,
+                    principal,
+                    bucket,
+                    now_value,
+                    served=False,
+                    cost=cost,
+                )
             try:
                 self._save_state(pool_id, path, retained, waiting)
             except OSError:

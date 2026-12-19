@@ -1084,6 +1084,78 @@ def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == PIN_A
 
 
+def test_v2_non_slurm_layout_rejects_deploy_state_and_home_overlaps():
+    def fixture():
+        return {
+            CONFIG_VERSION_KEY: CONFIG_VERSION_V2,
+            "targets": {
+                "host": {
+                    "ssh_targets": ["host"],
+                    "user": "me",
+                    "client_key": "/tmp/key",
+                    "host_key_check": "off",
+                    "container": {
+                        "runtime": "docker",
+                        "storage-root": "/srv/computemcp",
+                        "image": "ubuntu:24.04",
+                    },
+                    "bundle": {
+                        "source": "computemcp-container",
+                        "deploy-dir": "/srv/bundle",
+                    },
+                }
+            },
+            "clients": {
+                "one": {
+                    "token": "one",
+                    "access": {"host": {"max-jobs": 1}},
+                }
+            },
+        }
+
+    # Valid non-Slurm v2 container/bundle target loads.
+    raw = fixture()
+    cfg = parse_config(raw)
+    assert cfg.targets["host"].container.storage_root == "/srv/computemcp"
+    assert cfg.targets["host"].bundle.deploy_dir == "/srv/bundle"
+
+    # A non-Slurm deploy-dir inside its container storage state tree rejects.
+    raw = fixture()
+    raw["targets"]["host"]["bundle"]["deploy-dir"] = (
+        "/srv/computemcp/host/state/bundle"
+    )
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    # A non-Slurm host-home overlapping the state tree or storage root rejects.
+    raw = fixture()
+    raw["targets"]["host"]["container"]["host-home"] = (
+        "/srv/computemcp/host/state/agent"
+    )
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+    raw = fixture()
+    raw["targets"]["host"]["container"]["host-home"] = "/srv/computemcp/home"
+    with pytest.raises(ConfigError, match="overlaps the storage-root path"):
+        parse_config(raw)
+
+    # A non-Slurm base home_base under storage-root rejects too.
+    raw = fixture()
+    raw["targets"]["host"]["home_base"] = "/srv/computemcp/homes"
+    with pytest.raises(ConfigError, match="storage-root"):
+        parse_config(raw)
+
+    # Dotted non-Slurm environment targets get the same layout separation.
+    raw = fixture()
+    raw["targets"]["host"]["environments"] = {"a": {}}
+    raw["targets"]["host"]["bundle"]["deploy-dir"] = (
+        "/srv/computemcp/host.a/state/bundle"
+    )
+    raw["clients"]["one"]["access"] = {"host.a": {"max-jobs": 1}}
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+
 # -- Split includes, credentials, wildcards, aliases and mixed ACLs ------
 
 

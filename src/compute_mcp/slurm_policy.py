@@ -3525,10 +3525,26 @@ def _resolve_home_base(
         _validate_safe_absolute_path(
             root, what="container storage-root", error_cls=PlanInvalid
         )
-        prefix = "" if root == "/" else root
+        if root == "/":
+            raise PlanInvalid(
+                "environment home_base requires an explicit home_base when "
+                "container storage-root is /"
+            )
+        try:
+            fallback_base = _validate_safe_absolute_path(
+                root + "-homes",
+                what="derived home_base",
+                error_cls=PlanInvalid,
+            )
+        except PlanInvalid as exc:
+            raise PlanInvalid(
+                "environment home_base cannot be derived from container "
+                f"storage-root {root!r}: {exc}"
+            ) from exc
+        prefix = "" if fallback_base == "/" else fallback_base
         result = (
             f"{prefix}/{target_config.name}/queues/{queue}/environments/"
-            f"{environment}/home"
+            f"{environment}"
         )
     return _validate_safe_absolute_path(
         result, what="environment home base", error_cls=PlanInvalid

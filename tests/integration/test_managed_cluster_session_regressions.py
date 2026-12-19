@@ -137,13 +137,13 @@ async def test_real_helper_mismatch_generic_cancel_keeps_charged_binding(
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=H.auth(H.A_TOKEN),
-                json={"queue": "short", "request_id": "r32-visible-mismatch"},
+                json={"queue": "short", "request_id": "visible-mismatch"},
             )
             assert resp.status == 503, await resp.text()
             records = [
                 rec
                 for rec in env.gw.job_store.scan()
-                if rec.request_id == "r32-visible-mismatch"
+                if rec.request_id == "visible-mismatch"
             ]
             assert len(records) == 1
             record = records[0]
@@ -225,7 +225,7 @@ async def test_stub_transport_forwards_cluster_and_accounting_lookback(
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=H.auth(H.A_TOKEN),
-                json={"queue": "short", "request_id": "r32-stub-cluster"},
+                json={"queue": "short", "request_id": "stub-transport-cluster"},
             )
             assert resp.status == 200, await resp.text()
         lines = [
@@ -269,3 +269,230 @@ async def test_stub_transport_forwards_cluster_and_accounting_lookback(
         )
     finally:
         await gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# Session creation revocation during a paused non-multijob backend PTY create
+# ---------------------------------------------------------------------------
+
+
+class _PausedSessionProcess:
+    def __init__(self) -> None:
+        self._closed = asyncio.Event()
+        self.terminated = 0
+        self.written: list[bytes] = []
+        self.sizes: list[tuple[int, int]] = []
+        self.exit_status = None
+
+    @property
+    def stdout(self):
+        return self
+
+    async def read(self, size=-1):
+        await self._closed.wait()
+        return b""
+
+    @property
+    def stdin(self):
+        return self
+
+    def write(self, data):
+        self.written.append(bytes(data))
+
+    @property
+    def channel(self):
+        return self
+
+    def change_terminal_size(self, columns, rows):
+        self.sizes.append((columns, rows))
+
+    def terminate(self):
+        self.terminated += 1
+        self._closed.set()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+
+def _direct_session_raw() -> dict:
+    return {
+        "config-version": 2,
+        "targets": {
+            "local": {
+                "transport": "direct",
+                "user": "agent",
+                "native_access": True,
+            }
+        },
+        "clients": {
+            "A": {
+                "token": H.A_TOKEN,
+                "access": {"local": {"max-jobs": 1}},
+            },
+            "B": {
+                "token": H.B_TOKEN,
+                "access": {"local": {"max-jobs": 1}},
+            },
+        },
+    }
+
+
+async def _paused_non_multijob_session_create(
+    tmp_path,
+    *,
+    mutate_revoked,
+    regrant_before_release: bool = False,
+):
+    raw = _direct_session_raw()
+    env = await H.open_managed(
+        tmp_path,
+        raw=raw,
+        target_name="local",
+        open_route=False,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    processes: list[_PausedSessionProcess] = []
+
+    async def fake_create_session(conn, cwd, columns, rows):
+        process = _PausedSessionProcess()
+        processes.append(process)
+        entered.set()
+        await release.wait()
+        return process
+
+    async def fake_provider(name):
+        assert name == "local"
+        return env.gw.config.targets[name], object()
+
+    env.gw.backend.create_session = fake_create_session
+    env.gw.sessions.provider = fake_provider
+    try:
+        async with H.running_client(env.gw) as client:
+            create_task = asyncio.create_task(
+                client.post(
+                    "/v1/sessions",
+                    headers=H.auth(H.A_TOKEN),
+                    json={"target": "local"},
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            revoked = mutate_revoked(raw)
+            await env.gw.apply_config(parse_config(revoked))
+            if regrant_before_release:
+                await env.gw.apply_config(parse_config(raw))
+            release.set()
+            resp = await asyncio.wait_for(create_task, timeout=5)
+            assert resp.status == 404, await resp.text()
+            assert len(processes) == 1
+            assert processes[0].terminated >= 1
+            assert env.gw.sessions._sessions == {}
+            assert env.gw.sessions._readers == {}
+
+            # Regranting later must not resurrect the discarded PTY/session.
+            await env.gw.apply_config(parse_config(raw))
+            listed = await client.get(
+                "/v1/sessions", headers=H.auth(H.A_TOKEN)
+            )
+            assert listed.status == 200, await listed.text()
+            assert (await listed.json())["sessions"] == []
+            assert env.gw.sessions._sessions == {}
+            assert env.gw.sessions.count_for_client("A") == 0
+    finally:
+        release.set()
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_paused_create_target_acl_removal_discards_session_and_regrant_no_resurrect(
+    tmp_path,
+):
+    def remove_target_access(raw):
+        modified = json.loads(json.dumps(raw))
+        modified["clients"]["A"]["access"].pop("local")
+        return modified
+
+    await _paused_non_multijob_session_create(
+        tmp_path, mutate_revoked=remove_target_access
+    )
+
+
+async def test_paused_create_client_removal_discards_session_and_regrant_no_resurrect(
+    tmp_path,
+):
+    def remove_client(raw):
+        modified = json.loads(json.dumps(raw))
+        modified["clients"].pop("A")
+        return modified
+
+    await _paused_non_multijob_session_create(
+        tmp_path, mutate_revoked=remove_client
+    )
+
+
+async def test_paused_create_revocation_then_regrant_before_release_still_discards(
+    tmp_path,
+):
+    def remove_target_access(raw):
+        modified = json.loads(json.dumps(raw))
+        modified["clients"]["A"]["access"].pop("local")
+        return modified
+
+    await _paused_non_multijob_session_create(
+        tmp_path,
+        mutate_revoked=remove_target_access,
+        regrant_before_release=True,
+    )
+
+
+async def test_http_unservable_cost_two_denial_does_not_block_cost_one(
+    tmp_path, monkeypatch, fake_clock
+):
+    monkeypatch.setattr("time.time", fake_clock.now)
+    raw = H.managed_raw(tmp_path / "storage")
+    raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
+    # Ensure B may use cost-two discovery and short queues.
+    raw["clients"]["B"]["access"]["rosi"]["queues"]["short"][
+        "associations"
+    ] = True
+    env = await H.open_managed(tmp_path, raw=raw)
+    try:
+        async with H.running_client(env.gw) as client:
+            headers_b = H.auth(H.B_TOKEN)
+            headers_a = H.auth(H.A_TOKEN)
+            # B's cost-2 operation exceeds the limit of 1 and must never join
+            # the waiting set.
+            denied = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=headers_b,
+                json={"operation": "discover_partitions"},
+            )
+            assert denied.status == 429, await denied.text()
+            state = json.loads(
+                env.gw.rate_limiter.state_path("rosi-pool").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert all(
+                entry["principal"] != "B"
+                for entry in state.get("waiting", [])
+                if entry["bucket"] == "inspections"
+            )
+            fake_clock.advance(60)
+            retry = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=headers_b,
+                json={"operation": "discover_partitions"},
+            )
+            assert retry.status == 429, await retry.text()
+            # B's impossible waiter must not reserve capacity from A's cost-1
+            # inspection, even immediately after the retry.
+            allowed = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=headers_a,
+                json={"operation": "partitions", "queue": "short"},
+            )
+            assert allowed.status == 200, await allowed.text()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()

@@ -1557,6 +1557,11 @@ class Gateway:
         self.draft_service: SlurmDraftService | None = None
         self._managed_plans: dict[tuple[str, ...], Any] = {}
         self.auth = Authenticator(config.clients)
+        # Monotonic per-client revocation counters.  A session create/operation
+        # recheck captures the counter when the request starts and rejects the
+        # operation if a reload revoked that client meanwhile (even if a later
+        # reload re-added the same client id before the backend await resumed).
+        self._client_grant_epochs: dict[str, int] = {}
         self.backend = SSHBackend()
         self.tunnels = TunnelManager(
             config.ssh,
@@ -5513,6 +5518,27 @@ class Gateway:
                 text="'job_id' does not match this session's job"
             )
 
+    def _current_session_client(self, client_id: str) -> Client | None:
+        """Resolve the live principal for *client_id* from the active config.
+
+        Session rechecks must never rely on the frozen ``Client`` captured when
+        the request authenticated: a config reload can remove the client or
+        narrow its target/queue grants while a backend PTY creation awaits.
+        Token rotation alone keeps the principal and its current grants.
+        """
+        cfg = self.config.clients.get(client_id)
+        if cfg is None:
+            return None
+        return Client(
+            client_id=cfg.client_id,
+            allow_all=bool(cfg.allow_all),
+            targets=frozenset(cfg.targets),
+            label=cfg.label,
+            slurm_policy=cfg.slurm_policy,
+            config_version=getattr(cfg, "config_version", 2),
+            admin=bool(getattr(cfg, "admin", False)),
+        )
+
     def _session_access_recheck(
         self,
         client: Client,
@@ -5521,15 +5547,25 @@ class Gateway:
         *,
         admin: bool = False,
     ):
+        expected_epoch = self._client_grant_epochs.get(client.client_id, 0)
+
         async def check() -> None:
             if (
-                target not in self.config.targets
-                or not self._client_may_access_target(client, target)
+                self._client_grant_epochs.get(client.client_id, 0)
+                != expected_epoch
             ):
                 raise JobAccessError()
-            if job_id is not None and not (admin and client.is_admin):
+            live_client = self._current_session_client(client.client_id)
+            if live_client is None:
+                raise JobAccessError()
+            if (
+                target not in self.config.targets
+                or not self._client_may_access_target(live_client, target)
+            ):
+                raise JobAccessError()
+            if job_id is not None and not (admin and live_client.is_admin):
                 try:
-                    record = self._authorized_job(client, job_id)
+                    record = self._authorized_job(live_client, job_id)
                 except web.HTTPNotFound as exc:
                     raise JobAccessError() from exc
                 if record.target != target:
@@ -8657,6 +8693,10 @@ class Gateway:
             self.config = prepared
             self.policy_snapshot = snapshot
             self.auth.replace_clients(self.config.clients)
+            for revoked_client in revoked_clients:
+                self._client_grant_epochs[revoked_client] = (
+                    self._client_grant_epochs.get(revoked_client, 0) + 1
+                )
             # Detach every session of a revoked/changed client synchronously
             # before any await: a sequential teardown must not leave another
             # revoked client able to read/write its still-mapped PTY.

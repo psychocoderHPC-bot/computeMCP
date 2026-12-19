@@ -220,7 +220,7 @@ def test_environments_get_separate_home_bases():
             "host": {
                 "ssh_targets": ["host"],
                 "client_key": "key",
-                "home_base": "/srv/homes/",
+                "home_base": "/srv-homes/",
                 "container": {"runtime": "docker", "storage-root": "/srv"},
                 "bundle": {"source": "computemcp-container"},
                 "environments": {"a": {}},
@@ -234,8 +234,8 @@ def test_environments_get_separate_home_bases():
         },
     }
     targets = parse_config(raw).targets
-    assert targets["host"].home_base == "/srv/homes/"
-    assert targets["host.a"].home_base == "/srv/homes/host.a"
+    assert targets["host"].home_base == "/srv-homes/"
+    assert targets["host.a"].home_base == "/srv-homes/host.a"
 
 
 # -- the machine -----------------------------------------------------------
