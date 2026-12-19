@@ -68,6 +68,7 @@ from .jobs import (
     managed_binding_expectation,
     normalize_scheduler_state,
     parse_scheduler_timestamp,
+    preset_job_record_authorized,
     scheduler_state_class,
     scheduler_state_is_terminal,
     target_config_cluster_id,
@@ -836,6 +837,50 @@ def _target_policy(snapshot: PolicySnapshot, target: str) -> TargetSlurmPolicy:
     if policy is not None:
         return policy
     return TargetSlurmPolicy()
+
+
+def _record_has_preset_identity(record: JobRecord) -> bool:
+    """Whether a record carries schema-4 preset provenance."""
+    if getattr(record, "preset_alias", None) is not None:
+        return True
+    if getattr(record, "selector", None) is not None:
+        return True
+    try:
+        return int(getattr(record, "schema_version", 0)) >= 4
+    except Exception:  # noqa: BLE001 - malformed schema fails closed
+        return True
+
+
+def _active_preset_grant_visible(
+    snapshot: PolicySnapshot, principal: str, record: JobRecord
+) -> bool:
+    """Whether ``principal`` currently holds the job's stored alias grant."""
+    alias = getattr(record, "preset_alias", None)
+    if not isinstance(alias, str) or not alias:
+        return False
+    selector = getattr(record, "selector", None)
+    if selector != alias:
+        return False
+    policy = getattr(snapshot, "presets", None)
+    if policy is None:
+        return False
+    definitions = getattr(policy, "definitions", {}) or {}
+    try:
+        if alias not in definitions:
+            return False
+    except TypeError:
+        return False
+    getter = getattr(policy, "get_grant", None)
+    if callable(getter):
+        grant = getter(principal, alias)
+    else:
+        grant = (getattr(policy, "grants", {}) or {}).get((principal, alias))
+    if grant is None:
+        return False
+    try:
+        return int(getattr(grant, "max_jobs", 0)) > 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _visible_queues(
@@ -3989,7 +4034,40 @@ class SlurmInspectionService:
                 environment_filter,
                 base=visible,
             )
-        if not _record_visible(
+        environment_matches = True
+        if environment_filter is not None:
+            record_env = _record_environment(record)
+            if record_env is not None and record_env != environment_filter:
+                environment_matches = False
+        if _record_has_preset_identity(record):
+            # Schema-4 alias jobs authorize ownership from stored provenance
+            # (never sibling masquerading), matching the gateway job routes.
+            if not preset_job_record_authorized(
+                snapshot,
+                record,
+                principal=principal,
+                admin_control=operator_request,
+                operation="use",
+            ):
+                raise _not_found()
+            if not operator_request:
+                if not environment_matches:
+                    raise _not_found()
+                direct_visible = _record_visible(
+                    target_policy,
+                    client_policy,
+                    target,
+                    record,
+                    operator=operator_request,
+                    snapshot=snapshot,
+                    principal=principal,
+                    environment_filter=environment_filter,
+                )
+                if not direct_visible and not _active_preset_grant_visible(
+                    snapshot, principal, record
+                ):
+                    raise _not_found()
+        elif not environment_matches or not _record_visible(
             target_policy,
             client_policy,
             target,
@@ -4080,6 +4158,7 @@ class SlurmInspectionService:
                         state, matched["reason"]
                     ),
                     "unavailable": False,
+                    "stale": False,
                 }
                 if v2:
                     mapping["queue"] = record.queue
@@ -4110,6 +4189,7 @@ class SlurmInspectionService:
                     "automatically."
                 ),
                 "unavailable": False,
+                "stale": False,
             }
             if v2:
                 mapping["queue"] = record.queue

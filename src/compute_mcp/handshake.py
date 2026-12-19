@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import aiohttp
@@ -140,6 +142,41 @@ def _render_env_file(url: str, token: str) -> str:
     )
 
 
+def _write_env_file(path: Path, content: str) -> None:
+    """Atomically write the token env file with mode 0600, failing closed.
+
+    A fresh temporary file is created in the destination directory, its
+    descriptor mode is forced to 0600 (failing closed if that is not possible),
+    then it replaces the target.  An existing broad-mode file is never
+    truncated or reused and no secret is written before the mode is secure.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+    except OSError as exc:
+        raise HandshakeError(
+            f"cannot write 0600 env file {path}: {exc}"
+        ) from exc
+
+
 def _update_bashrc(bashrc: Path, *, source_file: Path | None, url: str, token: str) -> None:
     """Idempotently write the exports (or a source line) between markers."""
     if source_file is not None:
@@ -252,12 +289,7 @@ async def _run(args: argparse.Namespace) -> int:
     if not args.no_write:
         if args.env_file is not None:
             source_file = args.env_file
-            source_file.parent.mkdir(parents=True, exist_ok=True)
-            source_file.write_text(_render_env_file(base, token))
-            try:
-                source_file.chmod(0o600)
-            except OSError:
-                pass
+            _write_env_file(source_file, _render_env_file(base, token))
         _update_bashrc(args.bashrc, source_file=source_file, url=base, token=token)
         print(f"Updated {args.bashrc}" + (f" (sourcing {source_file})" if source_file else ""))
 

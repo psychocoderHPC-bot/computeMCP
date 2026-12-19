@@ -1271,14 +1271,70 @@ async def test_qe04_jobs_accounting_diagnose_environment_scope_and_hidden_no_dis
     assert diag.unavailable is False
     assert diag.rows[0]["environment"] == "benchmark"
     assert diag.rows[0]["queue"] == "q-v100"
+    assert diag.rows[0]["stale"] is False
     public_diag = await env.service.diagnose(
         env.snapshot, rec_bench, now=clock.now()
     )
     assert public_diag["environment"] == "benchmark"
     assert public_diag["queue"] == "q-v100"
+    assert public_diag["stale"] is False
     assert all(
         call.request.kind in INSPECT_OPERATIONS for call in transport.calls
     )
+
+
+async def test_diagnose_accepts_helper_known_other_and_unknown_states(tmp_path):
+    snap = snapshot_for()
+    cases = (
+        ("REQUEUE_FED", "REQUEUE_FED", "other"),
+        ("STAGE_OUT", "STAGE_OUT", "other"),
+        ("FUTURE_STATE", "FUTURE_STATE", "unknown"),
+    )
+    for raw_state, normalized, state_class in cases:
+        rec = make_job_record(
+            "alpaka",
+            request_id=f"future-{raw_state}",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="development",
+            sid="503",
+        )
+        row = managed_job(
+            rec,
+            scheduler_id="503",
+            state=raw_state,
+            normalized_state=normalized,
+            state_class=state_class,
+            reason=None,
+            estimated_start=None,
+        )
+        transport = StubTransport(lambda target, request, row=row: result([row]))
+        env = make_service(
+            tmp_path / f"state-{raw_state}",
+            snapshot=snap,
+            store=MemoryStore([rec]),
+            transport=transport,
+        )
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "diagnose",
+            job_id=rec.job_id,
+            now=1_700_000_000.0,
+        )
+        assert page.unavailable is False
+        assert len(page.rows) == 1
+        assert page.rows[0]["state"] == normalized
+        assert page.rows[0]["stale"] is False
+        assert "do not resubmit automatically" in page.rows[0]["suggestion"].lower()
+        assert "terminal state" not in page.rows[0]["suggestion"].lower()
+        diag = await env.service.diagnose(
+            env.snapshot, rec, now=1_700_000_000.0
+        )
+        assert diag["unavailable"] is False
+        assert diag["state"] == normalized
+        assert diag["stale"] is False
 
 
 # ---------------------------------------------------------------------------

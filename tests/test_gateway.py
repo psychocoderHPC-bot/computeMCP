@@ -1707,6 +1707,17 @@ async def test_enroll_rejects_existing_client_and_unknown_target(tmp_path, monke
             "/v1/enroll", json={"client_id": "newci", "targets": ["nope"]}
         )
         assert resp.status == 400
+        body = await resp.text()
+        assert body.strip() == "unknown target"
+        assert "hal" not in body
+        # A mixed known/unknown list returns the same uniform error without
+        # naming the configured targets or the requested selector.
+        mixed = await client.post(
+            "/v1/enroll",
+            json={"client_id": "newci2", "targets": ["hal", "nope"]},
+        )
+        assert mixed.status == 400
+        assert (await mixed.text()).strip() == "unknown target"
     finally:
         await client.close()
 
@@ -5585,6 +5596,9 @@ async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_p
                 json=body,
             )
             assert resp.status == 403, (method, path, resp.status, await resp.text())
+            payload = await resp.json()
+            assert payload["code"] == "operation_denied", (method, path, payload)
+            assert payload["message"] == "forbidden", (method, path, payload)
 
         # Explicit admin keeps administration, and wildcard is reported as
         # non-admin while target access stays all.

@@ -6358,7 +6358,13 @@ class Gateway:
                 and client is not None
                 and not getattr(client, "is_admin", False)
             ):
-                raise web.HTTPForbidden(text="forbidden")
+                # Route-only stop/refresh is administrator-only and must not
+                # reveal the target to a non-admin: return the same hidden
+                # not_found answer as an absent target (also under the lock
+                # after a concurrent reload promotes the target).
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
             if self._route_only_slurm_target(target):
                 if overrides and self._policy_enabled_target(name):
                     raise PolicyError(
@@ -6992,7 +6998,13 @@ class Gateway:
                 and client is not None
                 and not getattr(client, "is_admin", False)
             ):
-                raise web.HTTPForbidden(text="forbidden")
+                # Route-only stop/refresh is administrator-only and must not
+                # reveal the target to a non-admin: return the same hidden
+                # not_found answer as an absent target (also under the lock
+                # after a concurrent reload promotes the target).
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
             multijob = self._is_multijob(target)
             if multijob:
                 # Slurm teardown detaches the route; cancellation is a job
@@ -7592,6 +7604,98 @@ class Gateway:
                 name, queue, environment, fingerprint.strip()
             )
 
+    def _queue_environment_pin_file(
+        self, name: str, queue: str, environment: str
+    ) -> Path | None:
+        """Resolve the single TOML file declaring one queue-local environment."""
+        config_path = self.config.config_path
+        if not config_path:
+            return None
+        try:
+            from .config import _load_toml_files
+
+            _raw, _order, sources = _load_toml_files(Path(config_path))
+        except Exception:  # noqa: BLE001 - the pin writer fails closed first
+            return None
+        keys = ("targets", name, "queues", queue, "environments", environment)
+        files = {
+            source.resolve()
+            for leaf, source in sources.items()
+            if leaf[: len(keys)] == keys
+        }
+        if len(files) != 1:
+            return None
+        return files.pop()
+
+    @staticmethod
+    def _restore_queue_environment_pin_file(
+        pin_file: Path | None,
+        keys: tuple[str, ...],
+        fingerprint: str,
+        original_bytes: bytes | None,
+        post_bytes: bytes | None,
+    ) -> None:
+        """Remove a just-committed first pin without clobbering other edits."""
+        if pin_file is None or original_bytes is None:
+            return
+        from .config import _atomic_write, _config_file_lock
+
+        with _config_file_lock(pin_file):
+            current = pin_file.read_bytes()
+            if current == original_bytes:
+                return
+            if post_bytes is not None and current == post_bytes:
+                _atomic_write(
+                    pin_file,
+                    original_bytes.decode("utf-8"),
+                    mode=pin_file.stat().st_mode & 0o777,
+                )
+                return
+            # A concurrent edit changed the file beyond our pin.  Remove only
+            # the exact key we added so other configuration is preserved.
+            import tomllib
+
+            import tomlkit
+
+            document = tomlkit.parse(current.decode("utf-8"))
+            section: object = document
+            for key in keys:
+                if not isinstance(section, dict) and not hasattr(
+                    section, "__getitem__"
+                ):
+                    raise ValueError("environment table missing")
+                section = section[key]  # type: ignore[index]
+            if getattr(section, "get", lambda _k: None)(
+                "host_key_sha256"
+            ) == fingerprint:
+                del section["host_key_sha256"]  # type: ignore[index]
+            updated = document.as_string()
+            tomllib.loads(updated)
+            _atomic_write(
+                pin_file,
+                updated,
+                mode=pin_file.stat().st_mode & 0o777,
+            )
+
+    async def _restore_host_key_rollback_config(
+        self, name: str, previous_config: GatewayConfig
+    ) -> None:
+        """Publish the pre-adoption configuration after a failed record bind."""
+        if self.config is previous_config:
+            return
+        try:
+            await self.apply_config(previous_config)
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "target %s: failed to reload configuration after host-key rollback",
+                name,
+            )
+            self.config = previous_config
+            snapshot = previous_config.policy_snapshot
+            if snapshot is not None:
+                self.policy_snapshot = snapshot
+            self.auth.replace_clients(previous_config.clients)
+
     async def adopt_pending_job_host_key(
         self,
         name: str,
@@ -7696,10 +7800,74 @@ class Gateway:
                 expected_identity=expected_identity,
                 expected_cluster=route_cluster,
             )
+            # Commit the config pin and the record CAS bind as one guarded
+            # transition.  The prechecks above already validated the frozen
+            # identity/state; if the CAS bind still fails (for example a
+            # concurrent poll moved the record terminal/stopping), restore the
+            # queue-local pin and the active configuration before raising so no
+            # pin outlives a failed binding.  No await occurs between publishing
+            # the pin and the record CAS, so an in-process reload cannot
+            # interleave; the file rollback also handles external failures.
+            previous_config = self.config
+            pin_file: Path | None = None
+            original_pin_bytes: bytes | None = None
+            post_pin_bytes: bytes | None = None
+            pin_keys = (
+                "targets",
+                name,
+                "queues",
+                queue,
+                "environments",
+                environment,
+            )
             if config_pin is None:
-                await self._commit_environment_host_pin_locked(
-                    name, queue, environment, normalized
+                pin_file = self._queue_environment_pin_file(
+                    name, queue, environment
                 )
+                if pin_file is not None:
+                    original_pin_bytes = pin_file.read_bytes()
+                try:
+                    pinned_config = _pin_queue_environment_host_key(
+                        self.config, name, queue, environment, normalized
+                    )
+                except (ConfigError, ValueError, OSError) as exc:
+                    if pin_file is not None:
+                        current = (
+                            pin_file.read_bytes()
+                            if pin_file.exists()
+                            else None
+                        )
+                        with contextlib.suppress(Exception):
+                            self._restore_queue_environment_pin_file(
+                                pin_file,
+                                pin_keys,
+                                normalized,
+                                original_pin_bytes,
+                                current,
+                            )
+                    raise HostKeyError(
+                        f"target {name!r}: cannot pin queue-local host key: {exc}"
+                    ) from exc
+                if pin_file is not None:
+                    post_pin_bytes = pin_file.read_bytes()
+                try:
+                    await self.apply_config(pinned_config)
+                except Exception as exc:
+                    if pin_file is not None:
+                        with contextlib.suppress(Exception):
+                            self._restore_queue_environment_pin_file(
+                                pin_file,
+                                pin_keys,
+                                normalized,
+                                original_pin_bytes,
+                                post_pin_bytes,
+                            )
+                    await self._restore_host_key_rollback_config(
+                        name, previous_config
+                    )
+                    raise HostKeyError(
+                        f"target {name!r}: cannot pin queue-local host key: {exc}"
+                    ) from exc
             try:
                 updated = await manager.bind_pending_host_key(
                     job_id,
@@ -7707,8 +7875,33 @@ class Gateway:
                     expected_identity=expected_identity,
                     expected_cluster=route_cluster,
                 )
-            except jobcore.ManagedBindingError:
+            except BaseException:
+                if config_pin is None:
+                    if pin_file is not None:
+                        with contextlib.suppress(Exception):
+                            self._restore_queue_environment_pin_file(
+                                pin_file,
+                                pin_keys,
+                                normalized,
+                                original_pin_bytes,
+                                post_pin_bytes,
+                            )
+                    await self._restore_host_key_rollback_config(
+                        name, previous_config
+                    )
                 raise
+            if config_pin is None:
+                log.info(
+                    "target %s: saved first SSH host key %s for queue %s "
+                    "environment %s",
+                    name,
+                    normalized,
+                    queue,
+                    environment,
+                )
+                # Never reuse a connection cached under a previous trust policy
+                # after the new pin and durable binding are both committed.
+                await self.backend.disconnect(name)
             # Drop only this job's cached connection/forwards/sessions/files;
             # never touch another job, the route pin, or the scheduler.
             with contextlib.suppress(Exception):
@@ -9565,8 +9758,11 @@ class Gateway:
         target_cfg = self.config.targets.get(name)
         if self._operator_only_route_target(target_cfg) and not client.is_admin:
             # A destructive route refresh (and any future shared-job replace)
-            # is operator-only.
-            raise web.HTTPForbidden(text="forbidden")
+            # is operator-only; non-admin callers receive the hidden-target
+            # not_found rather than an admin-only disclosure.
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
         managed = target_cfg is not None and self._policy_enabled_target(name)
         if managed:
             self._begin_audit(request, client, name, "refresh")
@@ -9709,7 +9905,9 @@ class Gateway:
         self._require_http_target_access(client, name)
         target_cfg = self.config.targets.get(name)
         if self._operator_only_route_target(target_cfg) and not client.is_admin:
-            raise web.HTTPForbidden(text="forbidden")
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
         return web.json_response(await self.stop_target(name, client=client))
 
     # -- route/job HTTP endpoints -----------------------------------------
@@ -10418,15 +10616,22 @@ class Gateway:
         request["audit_context"]["job_id"] = record.job_id
         inspection, _draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
-        mapping = await self._with_remote_audit(
-            request,
-            lambda: inspection.diagnose(
-                snapshot,
-                record,
-                principal=client.client_id,
-                admin=client.is_admin,
-            ),
-        )
+        try:
+            mapping = await self._with_remote_audit(
+                request,
+                lambda: inspection.diagnose(
+                    snapshot,
+                    record,
+                    principal=client.client_id,
+                    admin=client.is_admin,
+                ),
+            )
+        except PolicyError as exc:
+            if exc.code == "not_found":
+                # A revoked/no-longer-authorized owner must get the identical
+                # hidden-job answer as an unknown/foreign job id.
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT) from None
+            raise
         self._ensure_snapshot_current(snapshot)
         if mapping.get("unavailable"):
             outcome, code = "unavailable", "unavailable"
@@ -10973,10 +11178,11 @@ class Gateway:
         known = set(self.config.targets)
         for target in targets:
             if target != "*" and target not in known:
-                raise web.HTTPBadRequest(
-                    text=f"unknown target {target!r}; known: "
-                    f"{', '.join(sorted(known)) or '(none)'}"
-                )
+                # The enrollment endpoint is unauthenticated: reject an
+                # unknown/unavailable target with one uniform response that
+                # never echoes the caller's selector or enumerates configured
+                # target names.
+                raise web.HTTPBadRequest(text="unknown target")
 
     async def h_enroll_create(self, request: web.Request) -> web.Response:
         """Unauthenticated: queue an enrollment request for operator approval."""
@@ -12137,9 +12343,17 @@ async def _error_middleware(request: web.Request, handler):
         _audit_error("unauthorized", 401)
         raise _with_header(web.HTTPUnauthorized(text=str(exc))) from exc
     except ForbiddenTarget:
-        # Do not leak whether an unauthorized target exists.
+        # Do not leak whether an unauthorized target exists.  Administrator
+        # and target ACL denials use the same structured new-interface error
+        # body (`operation_denied`, 403) as every other policy denial.
+        response = _structured_error(
+            code="operation_denied",
+            message="forbidden",
+            status=403,
+            correlation_id=correlation_id,
+        )
         _audit_error("operation_denied", 403)
-        raise _with_header(web.HTTPForbidden(text="forbidden")) from None
+        return response
     except InteractiveAuthRequired as exc:
         _audit_error("unavailable", 503)
         raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc

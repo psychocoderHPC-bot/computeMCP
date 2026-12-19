@@ -2874,6 +2874,9 @@ async def test_v2_explicit_admin_client_http_operator_routes_and_no_grant_wideni
         assert by_name["operator"]["targets"] == []
         denied = await client.get("/v1/clients", headers=auth("tok-alpaka"))
         assert denied.status == 403
+        denied_body = await denied.json()
+        assert denied_body["code"] == "operation_denied"
+        assert denied_body["message"] == "forbidden"
         # Target access still comes only from the access tree: empty access
         # hides the target and never widens preview/submit rights.
         hidden = await client.post(
@@ -2943,6 +2946,9 @@ async def test_v2_explicit_admin_client_http_operator_routes_and_no_grant_wideni
                 route, headers=auth("tok-alpaka"), json={}
             )
             assert forbidden.status == 403
+            forbidden_body = await forbidden.json()
+            assert forbidden_body["code"] == "operation_denied"
+            assert forbidden_body["message"] == "forbidden"
     finally:
         await client.close()
         await env.gw.stop()
@@ -3168,6 +3174,119 @@ async def test_operator_named_pending_host_key_binding_requires_explicit_admin(
     assert invalid.value.code == "invalid_fingerprint"
 
 
+async def test_adopt_pending_job_host_key_rolls_back_pin_on_bind_race(
+    tmp_path, monkeypatch
+):
+    """A concurrent terminal transition after the config pin rolls it back."""
+    from compute_mcp.auth import Client
+    from compute_mcp.gateway import Gateway
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    for queue in ("q-v100", "q-h100"):
+        for env_table in (
+            raw["targets"]["rosi"]["queues"][queue]["environments"].values()
+        ):
+            env_table.pop("host_key_sha256", None)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    try:
+        policy = cfg.policy_snapshot.targets["rosi"]
+        profile = policy.queues["q-v100"]
+        identity = dict(
+            deployment_identity_for(
+                cfg.targets["rosi"], profile, "development"
+            )
+        )
+        assert identity["host_key_sha256"] is None
+        record = jobcore.JobRecord(
+            job_id=jobcore.new_job_id(),
+            request_id="pending-rollback",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            pool_id="rosi-site",
+            partition=profile.partition,
+            queue="q-v100",
+            environment="development",
+            deployment_id=str(identity["deployment_id"]),
+            deployment_identity=identity,
+            recipe_build_revision=str(identity["recipe_build_revision"]),
+            plan_digest="sha256:" + "1" * 64,
+            policy_revision=str(cfg.policy_snapshot.revision),
+            correlation_token="cmcp-pending-rollback",
+            slurm_job_id="42",
+            state=jobcore.PENDING,
+            created_at=1.0,
+            updated_at=1.0,
+        )
+        jobcore.JobStore(tmp_path / "state").save_record(record)
+        before_bytes = config_path.read_bytes()
+        fingerprint = "SHA256:" + "E" * 43
+        original_bind = jobcore.JobManager.bind_pending_host_key
+
+        async def racing_bind(manager, job_id, **kwargs):
+            def terminal(current):
+                current.state = jobcore.TERMINAL
+                return current
+
+            manager.store.mutate_record(
+                job_id, expected_revision=None, mutate=terminal
+            )
+            return await original_bind(manager, job_id, **kwargs)
+
+        monkeypatch.setattr(
+            jobcore.JobManager, "bind_pending_host_key", racing_bind
+        )
+        admin = Client(
+            client_id=jobcore.OPERATOR_PRINCIPAL,
+            allow_all=True,
+            targets=frozenset({"rosi"}),
+            admin=True,
+        )
+        with pytest.raises(jobcore.ManagedBindingError) as excinfo:
+            await gw.adopt_pending_job_host_key(
+                "rosi",
+                "q-v100",
+                "development",
+                record.job_id,
+                fingerprint,
+                client=admin,
+            )
+        assert excinfo.value.code == "not_pending"
+        assert fingerprint not in config_path.read_text(encoding="utf-8")
+        assert config_path.read_bytes() == before_bytes
+        reloaded = load_config(config_path)
+        assert (
+            reloaded.policy_snapshot.targets["rosi"]
+            .queues["q-v100"].environments["development"].host_key_sha256
+            is None
+        )
+        assert (
+            gw.policy_snapshot.targets["rosi"]
+            .queues["q-v100"].environments["development"].host_key_sha256
+            is None
+        )
+        current = gw.job_store.load_record(record.job_id)
+        assert current.state == jobcore.TERMINAL
+        assert current.deployment_identity["host_key_sha256"] is None
+        assert current.host_key_adopted_fingerprint is None
+    finally:
+        await gw.stop()
+
+
 async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path):
     from compute_mcp.gateway import Gateway
 
@@ -3258,14 +3377,31 @@ async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path
                 headers=auth("ci-token"),
                 json={},
             )
-            assert denied.status == 403, await denied.text()
+            # A target-authorized non-admin receives the same hidden-target
+            # not_found as an outsider/absent target; admin-only status is
+            # never disclosed.
+            assert denied.status == 404, await denied.text()
+            denied_body = await denied.json()
+            assert denied_body["code"] == "not_found"
             hidden = await client.post(
                 f"/v1/targets/site/{path}",
                 headers=auth("outsider-token"),
                 json={},
             )
             assert hidden.status == 404, await hidden.text()
-            assert (await hidden.json())["code"] == "not_found"
+            hidden_body = await hidden.json()
+            assert hidden_body["code"] == "not_found"
+            assert denied_body["message"] == hidden_body["message"]
+            assert called == []
+        # Direct locked paths enforce the same hidden not_found answer.
+        ci = gw.auth.authenticate_bearer("Bearer ci-token")
+        with pytest.raises(PolicyError) as locked_stop:
+            await Gateway.stop_target(gw, "site", client=ci)
+        assert locked_stop.value.code == "not_found"
+        with pytest.raises(PolicyError) as locked_refresh:
+            await Gateway.refresh_target(gw, "site", client=ci)
+        assert locked_refresh.value.code == "not_found"
+        assert called == []
         allowed_stop = await client.post(
             "/v1/targets/site/stop",
             headers=auth("admin-token"),
@@ -3592,7 +3728,8 @@ async def test_gateway_v2_refresh_stop_revalidate_operator_gate_after_reload(
             await gw.apply_config(parse_config(copy.deepcopy(raw_b)))
             lock.release()
             response = await task
-            assert response.status == 403, (action, await response.text())
+            assert response.status == 404, (action, await response.text())
+            assert (await response.json())["code"] == "not_found"
             assert touched == []
         finally:
             if lock.locked():

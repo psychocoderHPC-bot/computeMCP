@@ -647,6 +647,68 @@ async def test_alias_job_visibility_job_scoped_access_and_quota_slots(
         await env.gw.stop()
 
 
+async def test_alias_only_owner_diagnosis_active_grant_and_revoked(tmp_path):
+    from compute_mcp import jobs as jobcore
+
+    raw = gateway_raw()
+    raw["clients"]["aliasonly"] = {
+        "token": "tok-alias-only",
+        "label": "Alias only",
+        "access": {"rosi": {"max-jobs": 1}},
+    }
+    env = await open_gateway(
+        tmp_path, raw=raw, state_name="state-alias-diagnose"
+    )
+    policy = install_presets(env.gw, grants={("aliasonly", "rosi-short"): 1})
+    record = _synthetic_preset_record(
+        job_id="job-" + "d" * 32, owner="aliasonly"
+    )
+    manager = env.gw._ensure_jobs()
+    manager.store.save_record(record)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # Alias-only owner (no direct queue grant) is authorized through its
+        # stored schema-4 identity plus the active preset grant.
+        resp = await client.post(
+            f"/v1/jobs/{record.job_id}/diagnose",
+            headers=auth("tok-alias-only"),
+            json={},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["job_id"] == record.job_id
+        assert body["stale"] is False
+
+        # Revoking both direct visibility and the active preset grant hides
+        # the job again identically to an unknown/foreign job.
+        snapshot = env.gw._policy_snapshot()
+        revoked_policy = presets.ResolvedPresetPolicy(
+            definitions=policy.definitions,
+            grants={},
+            revision="",
+        )
+        object.__setattr__(snapshot, "presets", revoked_policy)
+        denied = await client.post(
+            f"/v1/jobs/{record.job_id}/diagnose",
+            headers=auth("tok-alias-only"),
+            json={},
+        )
+        missing = await client.post(
+            "/v1/jobs/job-" + "0" * 32 + "/diagnose",
+            headers=auth("tok-alias-only"),
+            json={},
+        )
+        assert denied.status == 404
+        assert missing.status == 404
+        denied_text = (await denied.text()).strip()
+        missing_text = (await missing.text()).strip()
+        assert denied_text == missing_text
+        assert record.job_id not in denied_text
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 async def test_alias_submit_preset_quota_exceeded_maps_409(tmp_path):
     class DenyManager:
         async def submit_managed(self, *args, **kwargs):

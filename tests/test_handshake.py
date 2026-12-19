@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: ISC
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from compute_mcp.handshake import (
     _parse_system,
     _render_env_file,
     _update_bashrc,
+    _write_env_file,
     _validate_system_targets,
 )
 
@@ -52,6 +54,70 @@ def test_mcp_snippet_is_valid_json_fragment():
     snippet = "{" + _mcp_snippet("http://gw:2223", "tok") + "}"
     parsed = json.loads(snippet)
     assert parsed["compute"]["environment"]["COMPUTEMCP_TOKEN"] == "tok"
+
+
+def test_env_file_creation_is_0600_and_replaces_broad_mode(tmp_path, monkeypatch):
+    import compute_mcp.handshake as handshake_mod
+
+    env = tmp_path / "nested" / "env"
+    env.parent.mkdir(parents=True)
+    env.write_text("old-secret\n")
+    env.chmod(0o644)
+    old_umask = os.umask(0)
+    try:
+        _write_env_file(env, _render_env_file("http://gw:2223", "new-token"))
+    finally:
+        os.umask(old_umask)
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert "new-token" in env.read_text()
+    assert "old-secret" not in env.read_text()
+    leftovers = [
+        item.name
+        for item in env.parent.iterdir()
+        if item.name != env.name
+    ]
+    assert leftovers == []
+
+    # A failed mode hardening must fail closed before any token is written.
+    before = env.read_bytes()
+    mode_before = env.stat().st_mode & 0o777
+
+    def deny_fchmod(*args, **kwargs):
+        raise PermissionError("fchmod denied")
+
+    monkeypatch.setattr(handshake_mod.os, "fchmod", deny_fchmod)
+    with pytest.raises(HandshakeError):
+        _write_env_file(env, _render_env_file("http://gw:2223", "leaked-token"))
+    assert env.read_bytes() == before
+    assert env.stat().st_mode & 0o777 == mode_before
+    assert [
+        item.name for item in env.parent.iterdir() if item.name != env.name
+    ] == []
+
+
+async def test_run_env_file_writes_0600_and_sources_from_bashrc(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    env = tmp_path / "private" / "env"
+    rc = tmp_path / ".bashrc"
+    args = handshake_mod.build_parser().parse_args(
+        ["--env-file", str(env), "--bashrc", str(rc), "--json", "ci"]
+    )
+    assert await handshake_mod._run(args) == 0
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert "tok-secret" in env.read_text()
+    assert f'. "{env}"' in rc.read_text()
+    assert "tok-secret" not in rc.read_text()
 
 
 async def test_handshake_end_to_end(tmp_path):
