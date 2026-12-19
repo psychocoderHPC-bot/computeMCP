@@ -111,8 +111,21 @@ environment, nested queue `[limits]` tables, commented optional keys with
 short docs hints, and comments for the protected fakeroot host-identity
 boundary, pending-trust operator adoption and readiness fields. Login hooks run
 once at helper startup before Slurm/prerequisite detection and for
-`attach`/`shell`; managed `sbatch` keys are limited to the provisioning helper
-allowlist and a total `ntasks` must divide evenly by the node count. Optional
+`attach`/`shell`; managed `sbatch` and `srun` keys share the provisioning
+helper allowlist (scalar values only, `n` maps to `ntasks`, no submission-only
+or unlisted options) and a total `ntasks` must divide evenly by the node count;
+`#SBATCH`/`#PBS`/`#BSUB` directives are rejected. Test-policy associations use
+only the literal `@site-default` sentinel for site defaults (concrete names
+never widen; sentinels skipped in draft candidate expansion); inspection
+timeout/max-output and `pagination.max <= 500` are enforced at load; duration
+text is bounded and memory parsing is exact rational; target `login` key,
+`provision_command` on canonical Slurm targets, `exclusive` queue node-shape
+mismatch, and state/deploy overlap with configured homes/environments are
+rejected. Client-proposed draft associations stay provisional until an admin
+confirms them (clients cannot self-confirm; export/installer blocked until
+confirmed; legacy drafts fail `stale_draft`); installer shares `<config>.lock`,
+preserves/checks config owner UID/GID and retains referenced fragments/backups
+on failed rollback. Optional
 Slurm helper wiring (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` or
 `COMPUTEMCP_SLURM_HELPER_PATH`, `COMPUTEMCP_SLURM_CONF`) is gateway process
 environment only, not TOML. All shipped TOML examples set explicit target provisioning

@@ -219,9 +219,24 @@ Operation filters are strict: `partitions`/`jobs` accept an authorized queue
 alias; `accounting`/`diagnose` require an owned `job_id` and reject queue or
 partition filters; `discover_partitions`/`own_associations` use a physical
 partition and reject queue/job filters. `cursor` continues a paginated result
-and is bound to you, the filter and the policy revision. Inspect
-`unavailable`, `stale` and `zero_capacity` flags. Hidden and absent objects
+and is bound to you, the filter, the policy revision and the observed row set
+(observed_at/row digest). Inspect
+`unavailable`, `stale` and `zero_capacity` flags; a closed route reports
+`route_not_connected`, while missing manifests/tools report
+`operator_action_required`. Hidden and absent objects
 return the same not-found error.
+
+The read-only `computeMCP-slurm` shim is a convenience wrapper over the same
+authenticated inspection route/grants (`sinfo`, `squeue`, `sacct`):
+
+```sh
+computeMCP-slurm --target rosi sinfo --environment development
+computeMCP-slurm --target rosi squeue --queue short --environment development
+computeMCP-slurm --target rosi sacct --job-id job-example --environment development
+```
+
+The shim rejects native `sbatch`, `srun`, `salloc`, `scancel`, `scontrol` and
+`sacctmgr`; never run raw scheduler commands or arbitrary format strings.
 
 Preview and start on managed targets:
 
@@ -252,8 +267,10 @@ computeMCP_job_start(target, kind="private", queue="long", walltime="01:00:00",
   default environment. Attach/use needs `shared-use` plus the named environment
   grant; creation additionally needs `shared-create = true` and positive
   target/queue allowances. Overrides, different environment, root/home changes
-  and queue switching are rejected. Do not try to create shared work implicitly
-  through exec, connect or refresh.
+  and queue/walltime switching are rejected (`queue` and `walltime` are
+  rejected locally by `computeMCP_job_start(kind="shared")` and by the HTTP
+  `/shared` route). Do not try to create shared work implicitly through exec,
+  connect or refresh.
 
 Offline target discovery and draft:
 
@@ -275,6 +292,19 @@ computeMCP_target_draft(source_target="rosi", partition="gpu-long", name="rosi-l
   incomplete output is not deployable. There is no MCP tool for unredacted
   export or installation. The operator runs the local export and installer
   workflow separately.
+- A client-proposed `association` is provisional
+  (`association_source=client-proposed` with
+  `association_operator_confirmation_required`); it cannot be tested or
+  exported/installed (`unresolved_artifact`) until an administrator confirms it
+  through the admin-only draft confirm route or `association_confirmed` create
+  field. You cannot self-confirm or approve it; ask the operator. Non-current or
+  legacy drafts fail confirmation closed (`stale_draft`). Test policies may
+  authorize a site-default dimension only through the literal `@site-default`
+  sentinel; a concrete pair never widens to site default.
+- Draft attempts roll across drafts/revisions (creating a new draft never resets
+  the budget); effective limits inherit global `[drafts]` defaults when queue
+  test-policy limits are omitted. Corrupt attempt state fails
+  `rate_state_unavailable`; path-collision markers omit foreign target names.
 
 Scheduler TEST_ONLY validation:
 
@@ -321,19 +351,15 @@ computeMCP-gatewayctl target-sbatch-test rosi --draft-id draft-aaaaaaaaaaaaaaaaa
 computeMCP-gatewayctl target-sbatch-test rosi --queue short --environment development --walltime 00:10:00
 computeMCP-gatewayctl target-sbatch rosi --queue short --environment development --dry-run
 computeMCP-gatewayctl job-diagnose job-example --environment development
-computeMCP-slurm --target rosi sinfo --environment development
-computeMCP-slurm --target rosi squeue --queue short --environment development
-computeMCP-slurm --target rosi sacct --job-id job-example --environment development
 ```
 
 Use only the real commands listed in
 [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md#71-computemcp-gatewayctl):
 `computeMCP-gatewayctl slurm-inspect`, `target-draft`, `target-sbatch-test`,
 `target-sbatch --queue/--walltime`, `job-diagnose`, `draft-export`,
-`installer-preview`, `installer-apply`, and the read-only `computeMCP-slurm`
-shim (`sinfo`, `squeue`, `sacct`). The shim rejects native `sbatch`, `srun`,
-`salloc`, `scancel`, `scontrol` and `sacctmgr`; never run raw scheduler
-commands or arbitrary format strings.
+`installer-preview` and `installer-apply`; the read-only inspection shim
+(`computeMCP-slurm`) is documented with the inspection tools above and is not
+an operator substitute.
 
 Safety rules for managed Slurm:
 
@@ -458,6 +484,14 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   allocation or submission right; promotion of a stub to a runnable queue does
   not grant you submission. Physical partition selectors matching multiple
   logical aliases are rejected as ambiguous - use the logical queue alias.
+  Test-policy associations authorize a site-default dimension only through the
+  literal `@site-default` sentinel; concrete pairs never widen to site default,
+  and sentinels are skipped in draft candidate expansion. Config load enforces
+  inspection timeout/max-output bounds and `pagination.max <= 500`, exact
+  rational memory, bounded durations, full-string identifiers, no target
+  `login` key, no `provision_command` on canonical Slurm targets, exclusive
+  queue node-shape equality, and no state/deploy overlap with configured homes
+  or environments.
 - Drafts on v2 targets return a canonical local config fragment plus a separate
   proposed grant patch. Pending trust is explicitly marked and host pins, hooks,
   secrets and protected paths are omitted; drafts never install or grant
@@ -512,10 +546,15 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   `slurm-inspect`, `job-diagnose` and the shim `sinfo`/`squeue`/`sacct`
   (`--environment`). There is no `--preset` flag: a granted preset alias uses
   the existing `target` selector for private preview/submit, and raw preset
-  markers are rejected before dispatch. MCP closed schemas have no `preset` and
-  reject it locally. Non-Slurm targets reject `environment` explicitly; never
-  fall back or coerce a target into accepting it. There is no migration command
-  or tool; operators write config v2 fresh.
+  markers are rejected before dispatch. MCP closed schemas (`additionalProperties: false`) have no `preset`, carry
+  explicit read-only/destructive annotations, and reject unknown fields
+  locally; identifiers are validated as single safe path segments and quoted.
+  Structured CLI/MCP/HTTP errors carry safe `code`/`message` and additive
+  `correlation_id` (supplied or generated) and hidden/unknown objects keep
+  identical status/code/message. Non-Slurm targets reject `environment`
+  explicitly; never fall back or coerce a target into accepting it. There is no
+  migration command or tool; operators write config v2 fresh; `--config-version`
+  accepts only 2.
 - Host-key trust: a canonical environment's pin lives only on its local queue
   environment. `accept-new` writes only there under operator control; missing
   pins fail closed, and explicit operator pin enrollment (including one-time
@@ -585,14 +624,17 @@ Rules:
 
 - The target route must already be open before `computeMCP_job_start`.
   Starting a job never opens a connection and never accepts a second factor.
-  If a call fails with `requires a live route connection`, ask the operator to
-  run `target-open <target>` (with `--2fa` when required), then retry.
+  If a call fails with `requires a live route connection` or
+  `route_not_connected`, ask the operator to run `target-open <target>` (with
+  `--2fa` when required), then retry.
 - `kind="shared"` gets or creates the target's one shared job. It requires the
   pinned `shared-queue` default environment, `shared-use` plus the named
   environment grant, and for creation `shared-create = true` plus positive
-  target/queue allowances; overrides are rejected. If the active shared job has different settings, the result carries
+  target/queue allowances; overrides and queue/walltime fields are rejected
+  locally. If the active shared job has different settings (including a changed
+  rendered argv fingerprint/association/stage after reload), the result carries
   `settings_conflict` and the existing `job_id`; the gateway does not replace
-  it.
+  it and reports `shared_profile_conflict` on creation attempts.
 - `kind="private"` submits a private Slurm job owned by your client and
   consumes one quota slot. It is rejected on a non-Slurm Docker target.
 - `clean_home` selects the private job's home. Your value wins over the
@@ -601,6 +643,13 @@ Rules:
 - A successful submit can return `pending`. Keep the `job_id` and call
   `computeMCP_job_wait` with the same id. Do not submit again because the job
   is queued.
+- A detached ready job reports `detached: true` while its state remains
+  `ready`; the next exec/file/PTY use reattaches through typed ATTACH and
+  clears `detached`. A closed route reports `route_not_connected` (ask the
+  operator to `target-open`); missing manifests/tools report
+  `operator_action_required`. `settings_mismatch`, `constraint_mismatch` and
+  `cluster_mismatch` are fail-closed helper/gateway bindings—do not hand-edit
+  settings or retry around them.
 - A `job_wait` timeout is not a failure. The Slurm job stays intact; wait
   again.
 - Omit `job_id` on `computeMCP_exec`, `computeMCP_session_*`, and every

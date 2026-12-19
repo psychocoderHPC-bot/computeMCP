@@ -543,10 +543,40 @@ computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 --environment developm
 computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 --environment development --request-id bench-17
 computeMCP-gatewayctl job-diagnose job-example --environment development
 computeMCP-gatewayctl --config /etc/computemcp/config.toml draft-export \
-  draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1 --owner alpaka --output-dir ./artifacts
+  draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1 --owner alpaka \
+  --state-dir /var/lib/computemcp/state --output-dir ./rosi-long-artifacts
+# installer-preview prints config_revision_before and fragment_digest;
+# pass those as --expected-revision and --expected-digest (preview) or
+# --confirm-digest (apply). Use the exported fragment path, not systems/.
 computeMCP-gatewayctl --config /etc/computemcp/config.toml installer-preview \
-  --fragment systems/rosi-long.toml --target rosi-long --expected-revision sha256:example
+  --fragment ./rosi-long-artifacts/rosi-long.toml --target rosi-long \
+  --expected-revision sha256:REPLACE_WITH_CONFIG_REVISION_BEFORE \
+  --expected-digest sha256:REPLACE_WITH_FRAGMENT_DIGEST
+computeMCP-gatewayctl --config /etc/computemcp/config.toml installer-apply \
+  --fragment ./rosi-long-artifacts/rosi-long.toml --target rosi-long \
+  --expected-revision sha256:REPLACE_WITH_CONFIG_REVISION_BEFORE \
+  --confirm-digest sha256:REPLACE_WITH_FRAGMENT_DIGEST
 ```
+
+`draft-export` writes `rosi-long.toml` (candidate fragment),
+`acl-patch.toml`, `report.txt`, optional `queue-profile-alternative.toml` and
+`configure-rosi-long.sh` when complete/non-redacted, with 0600 modes (script
+0700), no symlink/overwrite, and an explicit state root. The fragment carries
+`# draft source target:` / `# draft source revision:` bindings; draft export and
+validation recheck the current source revision and fail 409 `stale_policy` if
+it changed, while installer preview/apply recheck the fragment source binding
+and fail 409 `stale_revision`.
+Installer apply requires non-empty `expected_revision`
+(`expected_revision_required` when missing), shares the persistent
+`<config>.lock`, validates/preserves config owner UID/GID, inserts includes
+TOML-aware, and retains referenced fragments/backups on failed rollback.
+Client-proposed draft associations are provisional/provenance
+`client-proposed` with `association_operator_confirmation_required`; export and
+installer preview/apply reject them as 409 `unresolved_artifact` until an
+administrator confirms through the admin-gated
+`POST /v1/targets/{target}/drafts/{draft_id}/confirm` route (or admin-only
+`association_confirmed` create field; clients cannot self-confirm, legacy
+drafts fail `stale_draft`).
 
 MCP tools: `computeMCP_slurm`, `computeMCP_job_preview`,
 `computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`,
@@ -792,13 +822,92 @@ partition.
   never imply admin, bootstrap creates the operator with `admin = true`,
   enrollment cannot elevate admin, and admin never widens target/queue/
   environment access or limits.
-- Managed config v2 `sbatch` stages accept only the provisioning helper
-  allocation allowlist; submission-only `comment`, `job-name`, `output` and
-  `error` are renderer-owned and rejected at load/preview/render/bind, and
-  unsupported names such as `requeue`, `mail-type` and `chdir` fail load,
-  preview and plan. A total `ntasks` is divided by the allocated node count and
-  must divide evenly to one task per node; `ntasks-per-node` is a per-node
-  count.
+- Managed config v2 `sbatch` and `srun` stages share the expanded allocation
+  allowlist and accept only scalar values; submission-only `comment`,
+  `job-name`, `output` and `error` are renderer-owned and rejected at
+  load/preview/render/bind, and unlisted/prohibited names such as `requeue`,
+  `mail-type`, `chdir`, `uid`, `gid` and `bind` fail load/preview/plan. A total
+  `ntasks` is divided by the allocated node count and must divide evenly to one
+  task per node; `ntasks-per-node` is a per-node count; short `n` maps to
+  `ntasks`. Stage option order changes rendered argv and the order-sensitive
+  plan digest while the policy revision compares semantic key-sorted JSON.
+  `#SBATCH`/`#PBS`/`#BSUB` script directives are rejected by policy/helper/
+  bundle. A target-level `login` key is rejected; `exclusive` allocation
+  requires a queue-local node shape matching the base physical node.
+- Config load enforces inspection timeout 1..120 s and max-output
+  1..1048576 bytes, `pagination.max <= 500`, exact rational whole-MiB memory,
+  bounded duration length (huge walltime is invalid/400, not a conversion
+  error), and full-string identifier/key matching (trailing newline rejected).
+  JSON bodies reject duplicate keys and non-finite/overflow numbers
+  (400 `invalid_request`). Test-policy pairs/accounts/qos accept only the
+  literal `@site-default` sentinel for a site default; concrete pairs never
+  widen to site defaults, legacy `@site-account`/`@site-qos` authorize nothing,
+  and sentinels are skipped when expanding draft candidates.
+- Drafts use a per-principal index and 3600 s prune grace, a cross-draft
+  rolling attempt ledger keyed per principal/target/partition (effective
+  limits inherit global `[drafts]` defaults when queue limits are omitted;
+  history retained up to the effective limit), an explicit state root,
+  fail-closed corrupt attempts (`rate_state_unavailable`), and exact
+  `process-kill-grace-seconds = 0`. `own_associations` pagination is read
+  completely and fails closed on unavailable/incomplete/repeated cursors;
+  path-collision markers omit foreign target names.
+- State/deploy paths must not equal or overlap configured environment homes
+  (`home_base`, `host_home`) or environment paths; config load, bundle layout
+  and the shell container/provision helpers also reject home overlap with
+  storage, environment, image and writable paths. Same-UID isolation relies on that separation plus
+  0600/0700 modes. Canonical Slurm targets (including stubs) reject
+  `provision_command` and are route-open only.
+- Managed `sbatch`/`srun` SUBMIT and ATTACH/DETACH bind partition, account, QoS,
+  rendered argv, resource vector and the canonical `computemcp-<job_id>` job
+  name to the authoritative frozen settings file (`settings_mismatch` on
+  tamper/mismatch). Closed direct/mux routes report `route_not_connected`;
+  missing manifests/tools/deploy layout report `operator_action_required`.
+  Helper projection rejects C1/bidi/zero-width text; `COMPUTEMCP_SLURM_TOOLS_DIR`
+  must be owned by the current helper user or root, with no group/world write bits; the
+  gateway decoder tolerates leading helper startup lines but rejects trailing
+  content, control characters, duplicate keys and non-finite JSON.
+  `cluster_id` is passed as expected cluster at submit: ok-ack mismatch is
+  best-effort cancelled and 409 `cluster_mismatch`; real-helper inconclusive
+  `cluster_mismatch` writes no `jobid` state and stays uncertain; managed
+  submit records `uncertainty_code = cluster_mismatch`.
+- Shared-job reuse compares rendered sbatch/srun argv fingerprints (association,
+  stage options/mapping) plus deployment identity and recipe build revision
+  (policy revision itself is not compared), queue/environment/partition/
+  walltime/resources, so association/stage rotation reports
+  `settings_conflict`/`shared_profile_conflict`; the shared profile lease
+  auto-renews during remote submit and releases on exit. `/shared` and shared
+  MCP `job_start` reject `queue`/`walltime` fields (400/local error).
+- Detached ready jobs expose `detached: true` while state stays `ready` and
+  reattach via typed ATTACH on next exec/file/PTY use (new endpoint
+  generation); shutdown/target-stop detach concurrently under 5 s. Rate limits
+  clamp future-dated events after wall-clock step-back and give each active
+  principal a dynamic fair share while retaining the aggregate cap (a lone
+  principal can use the full limit). Corrupt state is scoped by surviving
+  target/pool metadata, stale `.tmp-*` job dirs older than 1 h are pruned, and
+  parsed inspection records are bounded to 8 MiB/50000 rows separately from raw
+  helper output; identical inspection queries coalesce single-flight, cache
+  entries are bounded globally 256/per-principal 64, and cache hits consume
+  rate budget. Inspection cursor binding includes observed_at and row-set
+  digest.
+- Reload advances per-target generations and closes old route/job/SFTP/PTY/
+  forward state for changed targets (next request redials with new config),
+  preserves unchanged targets, and closes sessions for clients whose access
+  was revoked (token-only rotation keeps sessions). Denying an approved but
+  uncollected enrollment removes the appended client block and token hash
+  atomically. Structured `slurm_audit` JSON records cover preview/submit/shared/
+  inspection/draft/test/diagnose/connect/open/refresh/cancel/detach/
+  job-release/exec/sessions/files/reload with validated/generated correlation
+  ID, duration_ms, resource vector where available and sanitized fields; the
+  gateway keeps no audit archive (retention is operator logging configuration).
+  Config writers share persistent `<config>.lock` (`<token>.lock` for tokens);
+  failed writes restore bytes and keep the lock file. `--generate-tokens`
+  validates the full v2/include graph with placeholder tokens and writes
+  atomically 0600 under `<token>.lock`; malformed wizard answers exit 2;
+  bootstrap prints the explicit `--access-json` approval command;
+  `--config-version` accepts only 2. MCP schemas are closed
+  (`additionalProperties: false`), tools carry explicit read-only/destructive
+  annotations, identifiers are validated as safe single segments and quoted,
+  and structured CLI/control errors exit 2 with correlation IDs.
 - Queue limits are `[targets.<T>.queues.<Q>.limits]`: mandatory `nodes` and
   `time`, optional per-node `gpus-per-node`/`cpus-per-node`/`mem-per-node`
   derived independently from node shape when omitted. Omission tracks hardware
@@ -951,6 +1060,8 @@ partition.
   Deterministic JSON/TOML answers files work through `COMPUTEMCP_SETUP_ANSWERS`
   for non-interactive runs, and prompt-time validators cover ports, memory,
   durations, literal names, image references and `default-time <= limits.time`.
+  Malformed answer files/values exit 2, and bootstrap prints the explicit
+  `--access-json` approval command.
   Optional schema keys not emitted active are written as commented
   `# key = <loader default>  # hint` lines in their table (keys active in the
   same table are skipped; grouped features use complete commented blocks, and

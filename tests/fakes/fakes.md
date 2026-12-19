@@ -433,7 +433,16 @@ transport gate (helper JSON protocol 1) and the typed operations `INSPECT`,
 `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`, while recording
 every request and exact invocation. Capability names are exactly these
 operation names; there is no legacy action list, generic `EXEC` operation or
-protocol-2 typed path.
+protocol-2 typed path. This recording fake models the transport/capability
+envelope only; it does not reproduce the real helper's deep per-job
+settings/argv/resource binding (`settings_mismatch`, `constraint_mismatch`,
+canonical job-name, `ntasks`/`n` mapping, `#PBS`/`#BSUB` directive rejection,
+cluster ack mismatch) or tools-directory ownership checks. Tests for those use
+the shipped `computemcp-slurm-ops.py` against the fake scheduler executables,
+and gateway tests configure explicit `RecordingSlurmHelper.set_result(...)`
+responses for status/code paths. Gateway helper-response decoding accepts
+leading shell startup lines but rejects trailing/control/duplicate-key/
+non-finite JSON; fake raw `payload` bytes model malformed/truncated framing.
 
 ```python
 helper = RecordingSlurmHelper(

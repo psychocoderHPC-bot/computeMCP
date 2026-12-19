@@ -70,10 +70,10 @@ Files involved:
 
 | File | Purpose |
 |---|---|
-| `config.toml` | Entry gateway configuration: server, ssh, sessions, auth, clients, targets, and the optional `include` list. |
-| `tokens.toml` | Token store read at load time; may live elsewhere, but by convention it sits next to `config.toml`. `append_token_hash` and `--generate-tokens` write it with mode 0600 (creation and rewrite). |
-| `operator.token` | Plaintext operator bearer used by `computeMCP-gatewayctl` on the gateway host; created by `--bootstrap`, never read by a client. |
-| `systems/<name>.toml` | Per-system configuration split out of the entry file via `include`. The directory name and layout are convention; only the files actually named in `include` are read. |
+| `config.toml` | Operator-owned entry gateway configuration: server, ssh, sessions, auth, clients, targets, and the optional `include` list. Config writers share `<config>.lock`. |
+| `tokens.toml` | Token store read at load time; may live elsewhere, but by convention it sits next to `config.toml`. `append_token_hash` and `--generate-tokens` write it atomically under `<token>.lock` with mode 0600 (creation and rewrite). |
+| `operator.token` | Plaintext operator bearer used by `computeMCP-gatewayctl` on the gateway host; created by `--bootstrap` with mode 0600, never read by a client. |
+| `systems/<name>.toml` | Per-system include fragment split out of the entry file via `include`. The directory name and layout are convention; installers create the destination with the config owner UID/GID and reject untrusted owners/modes/symlinks; only the files actually named in `include` are read. |
 
 ### `include` and merge semantics
 
@@ -146,7 +146,19 @@ arrays without a trailing comma are preserved; a nested table key named
 rewritten text is reparsed and its table compared against the expected result
 before publication; if the text cannot be parsed or the rewritten config does
 not load, the writer restores the original file. Malformed TOML raises a
-configuration error instead of a raw parser error.
+configuration error instead of a raw parser error. Configuration writers
+(append client/include/token, enrollment approval/deny, pin updates, draft
+installer apply and setup/add-target writers) share the persistent sidecar
+`<config>.lock`; token files use `<token>.lock`. A failed writer restores
+original bytes and keeps the lock file inode so flock coordination persists
+across processes. Setup/add-target lock waits are bounded (default 10 s,
+`COMPUTEMCP_LOCK_WAIT_SECONDS` override) and fail closed before writes. `draft-export`/installer artifacts and generated target
+fragments are owned by the config owner on install (UID/GID checked/preserved;
+untrusted include directory/destination owners, group/world write bits and
+symlinks are rejected). Config files are operator-owned; local gateway state
+defaults to `<config-dir>/state` when no `--state-dir`/`COMPUTEMCP_STATE_DIR`
+is set, and draft services require an explicit/inherited state root with no
+temporary fallback.
 
 ## 2. Files and token resolution
 
@@ -748,13 +760,26 @@ Expected values:
   including valid Slurm options such as `requeue`, `mail-type` and `chdir`, fail
   at configuration load and are re-checked by preview/policy plan verification
   with an error naming the option; the helper would otherwise reject them as
-  `forbidden_option`. `slurm.srun` uses the same general manual-option grammar
-  and rejects the same prohibited forms plus the queue-owned reserved fields
-  (`partition`, `account`, `qos`, `time`), but is not restricted to the
-  `slurm.sbatch` allocation allowlist. All managed stages reject the same
+  `forbidden_option`. Both managed `slurm.sbatch` and `slurm.srun` stages
+  reject the queue-owned reserved fields (`partition`, `account`, `qos`,
+  `time`), accept only the expanded allocation allowlist with scalar values
+  (arrays are rejected for managed stages), reject submission-only
+  `comment`/`job-name`/`output`/`error`, and reject unlisted or prohibited
+  options (`chdir`, `uid`, `gid`, `bind`, `export-file`, etc.); the short
+  option `n` canonicalizes to `ntasks`. Stage option insertion order
+  changes rendered argv and the order-sensitive plan digest, while the policy
+  revision compares semantic key-sorted canonical JSON. All managed stages
+  reject the same
   prohibited forms (`export`, `reservation`, range `time`, submission-only
   options) at load, preview, render and bind; there is no permissive submit
-  path.
+  path. Script directives `#SBATCH`, `#PBS` and `#BSUB` (case-insensitive, any
+  leading whitespace) are rejected by policy verification, the helper and the
+  bundle. A target-level `login` key is rejected; an `exclusive` allocation
+  requires a queue-local node shape matching the base physical node; and
+  state/deploy paths may not overlap configured environment homes
+  (`home_base`, `host_home`) or environment paths, while helper/container
+  checks also reject home overlap with storage, environment, image and
+  writable paths (enforced at load, layout and helper/container checks).
 
 Realistic examples (representative, not a Slurm man page; managed `sbatch`
 keys are limited to the allowlist above):
@@ -1061,8 +1086,9 @@ a specific config value or blocks the whole request.
 | `--transport {tunnel,direct}` | optional | per-target inference | Force the transport kind for all targets after load; forces `tunnel` into a target with no `ssh_targets` by setting the target name as the single route entry. |
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
-| `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Generate `sha256:` hashes for all clients, write them to OUT (or the default token path) with mode 0600, print the plaintext tokens once, and exit without binding. |
-| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, and exit. |
+| `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Validate the full v2 config/include graph with temporary placeholder tokens before minting, generate `sha256:` hashes for every configured client (including included files), write them to OUT (or the default token path) atomically under `<token>.lock` with mode 0600, print the plaintext tokens once, and exit without binding. |
+| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, print the explicit `--access-json` approval command, and exit. Malformed answer files/values or aborted prompts exit 2. |
+| `--config-version VERSION` | optional | 2 | With `--bootstrap`, schema version to write; only 2 is accepted (any other value is a parser error). |
 | `--config-version VERSION` | optional | `2` | With `--bootstrap`, the config schema version to write. Only `2` is accepted (`choices=(2,)`); any other value is rejected by argparse (exit 2), and the setup writer also rejects versions other than 2. |
 | `--config-dir DIR` | optional | directory of `--config` | Location to write into when `--bootstrap` runs. |
 | `--force` | optional | false | `--bootstrap`: overwrite an existing configuration. A failed run restores any pre-existing config, token, `operator.token` and target include file contents/modes and removes only files created by that run. |
@@ -1451,11 +1477,22 @@ at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed
 characters, `$HOME` or `~`; the loader normalizes one trailing slash, while the
 setup wizard rejects a trailing slash), and stub-only targets may omit the
 bundle. `bundle.deploy-dir` accepts only an absolute path or exact
-`$HOME`/`$HOME/...`/`~`/`~/...` prefixes and rejects control characters. On a
+`$HOME`/`$HOME/...`/`~`/`~/...` prefixes and rejects control characters. State
+and deploy paths must not equal or overlap (ancestor/descendant) configured
+environment homes (`home_base`, `host_home`) or environment paths at load,
+layout or helper/container checks; canonical Slurm targets (including stubs) reject
+`provision_command`; a target-level `login` key is rejected; managed `sbatch`
+and `srun` stages reject arrays, unlisted options and submission-only options;
+an `exclusive` allocation requires a queue-local node shape matching the base
+physical node. On a
 referenced resource pool, partition caps must name a partition used by a
 canonical queue or stub on that pool; unused caps fail load. TOML types and
 numeric ranges are exact as described above; non-finite TOML numbers (`nan`,
-`inf`, `-inf`) and negative timeouts are rejected.
+`inf`, `-inf`) and negative timeouts are rejected; memory parsing is exact
+rational without rounding and duration input length is bounded (huge walltime
+is `invalid_request`/validation failure, not a conversion error). Identifier
+and TOML key validation uses full-string matching so trailing newlines are
+rejected.
 
 ## 21. Client access trees (config v2 only)
 
@@ -1466,10 +1503,18 @@ Every v2 client requires `access` (it may be empty). Target
 `access.<target>` accepts `max-jobs` (default 1), `shared-create` (default
 `false`), `queues.<alias>` and `environment-limits.<name>`. Queue
 `access.<target>.queues.<alias>` accepts `environments`, `max-jobs` (inherits
-the target cap), `test`, `associations` and `shared-use` (all boolean flags
+the target cap),   `test`, `associations` and `shared-use` (all boolean flags
 default `false`). Missing entries hide targets/queues, empty queue entries
 grant only filtered inventory, and no wildcard or implicit default environment
-exists. `resource_limits.<pool>` narrows pool maxima with the five resource
+exists. Test-policy association pairs/accounts/qos accept only the explicit
+`@site-default` sentinel for a site-default dimension (concrete names never
+widen; legacy aliases reject); sentinels are skipped in draft candidate
+expansion and the draft matcher uses the same policy matcher. Drafts label
+client-proposed associations provisional with
+`association_operator_confirmation_required`, block export/installer
+(`unresolved_artifact`) until an administrator confirms via the admin-only
+confirm route or create field, and fail legacy drafts closed (`stale_draft`);
+clients cannot self-confirm. `resource_limits.<pool>` narrows pool maxima with the five resource
 dimensions; omitted dimensions inherit, a client value above a partition cap
 is accepted and clamps, and values above the pool maximum are rejected.
 `max-total-memory` accepts zero, a positive whole-MiB integer or a quoted
@@ -1489,12 +1534,22 @@ entries or wildcard target access.
 Optional top-level `[drafts]` keys: `lifetime-minutes` (30),
 `max-live-per-principal-per-source` (8), `max-live-total-per-principal` (16),
 `max-revisions` (8), `attempt-budget` (5), `min-interval-seconds` (15),
-`test-only-concurrency-per-route` (1), `process-kill-grace-seconds` (2),
-`max-stale-display-seconds` (300), `response-max-bytes` (1048576),
-`inspect-concurrency-per-route` (4), `inspect-concurrency-per-principal` (2).
-Optional top-level `[pagination]` keys: `default` (100), `max` (500),
-`cursor-ttl-seconds` (600), `cursor-max-offset` (10000). `pagination.max` must
-be at least `pagination.default`. See the frozen defaults table in
+`test-only-concurrency-per-route` (1), `process-kill-grace-seconds` (2;
+zero is honored exactly), `max-stale-display-seconds` (300),
+`response-max-bytes` (1048576), `inspect-concurrency-per-route` (4),
+`inspect-concurrency-per-principal` (2). Omitted queue test-policy
+`max-attempts-per-draft`/`min-interval-seconds` inherit these global defaults
+dynamically; the attempt ledger rolls across drafts/revisions per
+principal/target/partition, and the draft store keeps a per-principal index
+with 3600 s prune grace after expiry/revocation. Optional top-level
+`[pagination]` keys: `default` (100), `max` (500), `cursor-ttl-seconds` (600),
+`cursor-max-offset` (10000). `pagination.max` must be at least
+`pagination.default` and at most 500 (enforced at load). Inspection
+`timeout-seconds` must be 1..120 and `max-output-bytes` 1..1048576 at load.
+Drafts require an explicit state root (no temporary fallback); corrupt attempt
+state fails `rate_state_unavailable`; `@site-default` is the only test-policy
+sentinel for a site-default dimension and concrete names never widen to it.
+See the frozen defaults table in
 [slurm-managed-queues.md](slurm-managed-queues.md#10-limits-and-defaults).
 
 ## 23. Managed Slurm CLI, MCP and shim (config v2 selectors where noted)
@@ -1519,11 +1574,28 @@ configuration writes, ACL application, unredacted export, reload or raw argv.
 
 HTTP API additions include unauthenticated `GET /v1/health`, managed
 `GET /targets/{target}/slurm-capabilities`, `POST /targets/{target}/slurm`,
-`POST /targets/{source}/drafts`, `GET /targets/{target}/drafts/{draft_id}`,
-draft `revoke`/`export`/`installer-preview`/`installer-apply`,
+`POST /targets/{source}/drafts` (admin-only `association_confirmed` field),
+`GET /targets/{target}/drafts/{draft_id}`, draft
+`revoke`/`confirm`/`export`/`installer-preview`/`installer-apply`,
 `POST /targets/{target}/sbatch-test`, `POST /jobs/{job_id}/diagnose`,
 `POST /jobs/{job_id}/release` and `POST /jobs/{job_id}/detach`; existing
-`/preview`, `/sbatch`, `/shared` and `/cancel` accept additive options.
+`/preview`, `/sbatch`, `/shared` and `/cancel` accept additive options
+(`/shared` rejects `queue`/`walltime` with 400). `POST .../confirm` and
+`association_confirmed` are admin-gated; clients cannot self-confirm an
+association, and export/installer reject unresolved artifacts with 409
+`unresolved_artifact`. `installer-apply` requires `expected_revision` (400
+`expected_revision_required` when absent). Closed direct/mux routes report
+`route_not_connected`; missing manifests/tools report
+`operator_action_required`. MCP input schemas are closed
+(`additionalProperties: false`), tools carry readOnly/destructive annotations,
+and shared `computeMCP_job_start` rejects `queue`/`walltime` locally. CLI and
+MCP identifiers are validated as single safe segments and URL-quoted;
+structured errors carry `correlation_id`; enrollment/approval and local
+validation errors exit 2. MCP `computeMCP_job_stop` cancels via the cancel
+endpoint. Reload closes old routes/jobs/SFTP/PTY/
+forwards for changed targets and redials; access revocation closes sessions;
+denying an approved uncollected enrollment atomically removes the appended
+client/token.
 Admin/ACL denial returns structured JSON `operation_denied` with HTTP 403. The
 unauthenticated `/v1/enroll` route returns one uniform unknown-target error and
 no target inventory. New routes return structured JSON errors; rate limits use
@@ -1649,7 +1721,7 @@ require configured route-cluster match with `cluster_mismatch` refusal),
 frozen per-job dial identity/readiness (`scheduler_running`, `endpoint_published`,
 `authenticated_ready`) and serialized revision-CAS transitions, CLI/MCP/HTTP/
 shim delta including additive `multi_node_scope` and unavailable
-`state_corrupt` reporting, writer no-replace/ownership cleanup, rollback,
+`state_corrupt` reporting, writer rollback/ownership preservation, rollback,
 security boundaries, limits, site checklist and unsupported/deferred items are
 in [config-v2.md](config-v2.md). Complete synthetic fixture:
 [examples/config-v2.example.toml](../examples/config-v2.example.toml).

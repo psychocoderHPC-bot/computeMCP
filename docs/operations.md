@@ -199,13 +199,25 @@ computeMCP-gatewayctl reload
 systemctl --user reload computeMCP-gateway     # sends SIGHUP
 ```
 
-A reload replaces the policy snapshot atomically for new work. A pending
+A reload replaces the policy snapshot atomically for new work. Per-target
+connection changes (route/transport/user/credentials/pin/connect_mode/
+job_transport and related connection fields) advance the per-target generation,
+close the old route, job connections, SFTP state, PTY sessions and forwards,
+mark the target disconnected/needs_refresh, and the next request redials with
+the reloaded config; unchanged targets preserve live routes and PTYs, removed
+targets close their resources, and an in-flight container dial racing a reload
+cannot cache the old config. Removing a client grant or client closes open PTY
+sessions for the affected principal at reload; token-only rotation keeps
+existing sessions. A pending
 dispatch rechecks the current snapshot revision, plan/record identity and
 frozen preset binding digests after capability awaits and with no await gap
 immediately before transport submit; a reload that changes policy aborts the
 unsent intent and releases it once instead of redirecting or resubmitting it.
 Already-submitted jobs keep their stored identity and survive reload; lowering
-limits blocks new work only.
+limits blocks new work only. Structured `slurm_audit` records are written to
+the gateway logger (with `correlation_id`/`duration_ms`/resource vector and no
+secret/script/raw output); the gateway keeps no audit archive, so retention is
+controlled by the operator's logging configuration.
 
 ## Operator workflow
 
@@ -247,6 +259,19 @@ synthesizes and appends a default `[resource_pools.<name>]` block to the entry
 config. It then re-validates the whole include graph and rolls back the entry
 file and removes the new target file on failure. It needs no gateway and no
 token. `reload` is what a running gateway then needs to see the new file.
+`--bootstrap` and `--add-target` accept only config v2 (gateway
+`--config-version` accepts only 2), support deterministic JSON/TOML answers via
+`COMPUTEMCP_SETUP_ANSWERS`, exit 2 on malformed answer files/values or an
+aborted wizard, and bootstrap prints the explicit `--access-json` approval
+command. Configuration writers (append client/include/token helpers, enrollment
+approval/deny, pin updates, draft installer apply and the setup/add-target
+writers) share the persistent sidecar `<config>.lock` (token files use
+`<token>.lock`); failed writes restore bytes and keep the lock file so flock
+coordination persists. Setup/add-target lock acquisition is timeout-bounded
+(default 10 s; `COMPUTEMCP_LOCK_WAIT_SECONDS` override) and fails closed before
+writes on timeout/error. `computeMCP-gateway --generate-tokens` validates the
+full v2 config/include graph with placeholder tokens before minting and writes
+the hash file atomically under `<token>.lock` with mode 0600.
 
 The interactive console of a running `computeMCP-gateway` offers the same verbs
 without a separate CLI call.
@@ -690,6 +715,11 @@ computeMCP-gatewayctl target-sbatch rosi --queue short --walltime 00:10:00 \
 # 5. Diagnose an owned managed job without cancelling or resubmitting it.
 computeMCP-gatewayctl job-diagnose job-example
 
+# 5a. An administrator confirms a client-proposed association (the client
+# cannot self-confirm): POST /v1/targets/rosi/drafts/<id>/confirm with
+# {"revision": 1}; export/installer stay 409 unresolved_artifact until then,
+# and legacy drafts without confirmation context fail with stale_draft.
+
 # 6. Operator-only full export and explicitly reviewed local installation.
 # draft-export writes ./rosi-long-artifacts/rosi-long.toml (plus ACL/report
 # and configure-rosi-long.sh when complete). installer-preview prints
@@ -1013,9 +1043,11 @@ the target safety ceiling remains enforced.
   manufactured limits.
 - Writers and rollout: setup and drafts write nested `limits` only. Setup
   preserves explicit pins and the wizard keeps omitted per-node caps omitted to
-  track hardware; drafts write computed caps explicitly (pinned). New config
-  and artifact outputs are staged uniquely with no-replace publication;
-  installer apply backs up an explicit target before replacement. Tightening
+  track hardware; drafts write computed caps explicitly (pinned). Config
+  writers publish via unique temporary files with rollback on validation
+  failure; draft-export creates each artifact with no-replace `O_EXCL`
+  semantics and refuses existing/symlink destinations; installer apply backs
+  up an explicit target before replacement. Tightening
   limits can invalidate a preset
   definition or grant on reload; reject that reload atomically and update the
   preset/grant rather than clamping or repricing existing jobs.
@@ -1154,12 +1186,23 @@ plaintext token in the tokens file).
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
 | `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, requires the admin's target ACL (404 when absent) and runs a fresh binding check |
 | `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match the schema-3 or schema-4 record; an operator/admin with target access may diagnose a revoked owner's job while the revoked owner still receives 404 |
-| `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir` |
-| `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs `--expected-revision` and `--confirm-digest` |
+| `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
+| `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
 | `enrollments` | List live PENDING/APPROVED enrollment requests with a STATUS column plus bounded terminal history (admin) |
 | `approve <request-id>` | Approve an enrollment with an explicit access tree (admin): `--access-json`/`--access` or `--access-*` tree flags plus optional `--resource-limit` (whole-MiB memory strings accepted; unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts rejected); approval requires a human operator and never sets `admin` |
 | `deny <request-id>` | Deny an enrollment (admin) |
+
+On multi-job targets a detached ready job reports `detached: true` while its
+state stays `ready`; the next exec/file/PTY use reattaches through typed
+`ATTACH` and clears `detached` (as does target-open/reconnect). Gateway shutdown
+and target stop detach all managed relays concurrently under a 5 s bound; the
+shared-job creation profile lease auto-renews while remote submit is in flight
+and releases on every exit. Structured `slurm_audit` JSON records cover preview,
+submit/shared, inspection, drafts, tests, diagnose, connect/open/refresh,
+cancel, detach, job-release, exec, sessions, files and reload with
+correlation id, duration, resource vector where available and bounded sanitized
+fields; retention is the operator's logging configuration.
 
 `client*` and the all-clients `sessions` view require an admin token. The
 explicit strict boolean `[clients.<id>] admin = true` authorizes admin routes
@@ -1168,6 +1211,10 @@ access never implies admin. Bootstrap creates the operator token with
 `admin = true`; enrollment and approval cannot set or elevate `admin`. Other
 clients receive structured JSON `operation_denied` with HTTP 403. Token values
 and full hashes are never returned, only a short `sha256:` fingerprint.
+Local CLI validation and enrollment/approval errors print structured JSON
+(`{code,message[,correlation_id]}`) to stderr and exit 2 before contacting the
+gateway; gateway/HTTP errors exit 1. CLI path identifiers are sent as safely
+quoted single segments.
 
 ### Second factor (`--2fa`)
 
@@ -1332,7 +1379,10 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
 - **Config v2 enrollment**: the gateway appends `[clients.<id>]` with the
   normalized access tree (and optional `resource_limits`), writes the token
   hash, reloads atomically and returns the applied access/rights. Removed v1
-  grant fields and `admin` are rejected before any write. TTL expiry moves a
+  grant fields and `admin` are rejected before any write. Denying an approved
+  but uncollected request removes the appended client block and token hash
+  atomically under the enrollment/config lock and reloads, so the token is
+  revoked (401) and no partial client remains. TTL expiry moves a
   live request to EXPIRED and clears its token; no token is delivered after
   expiry or denial. The unauthenticated `/v1/enroll` route returns one uniform
   unknown-target error with no target inventory or selector echo.
@@ -1516,7 +1566,15 @@ shield:
   used once per request and is never persisted or logged.
 - The gateway runs provisioning and recovery commands on the remote machine
   over the authenticated route connection; they are trusted operator TOML and
-  are never taken from a client.
+  are never taken from a client. Canonical Slurm targets are route-open only
+  and reject `provision_command` at load. CLI/MCP path identifiers are sent as
+  safely quoted single segments; hidden/unknown errors keep identical
+  status/code/message with `correlation_id` (safe `X-Correlation-ID` header or
+  generated) and JSON bodies reject duplicate keys/non-finite numbers. Closed
+  direct/mux routes report `route_not_connected`, missing manifests/tools/deploy
+  layouts `operator_action_required`. Managed helper responses tolerate leading
+  startup lines but reject trailing content, control characters, duplicate keys
+  and non-finite numbers; frozen settings mismatches fail `settings_mismatch`.
 - The service runs as a normal user, never root.
 - Enrollment grants nothing on its own: `/v1/enroll` is unauthenticated but
   only queues a bounded, expiring request; access exists only after an explicit
@@ -1572,7 +1630,7 @@ shield:
 - Operator job release is admin-only, audited with operator, reason and
   scheduler evidence, refuses records with a scheduler id, and runs a fresh
   binding check before releasing a confirmed-absent `submission_unknown` record.
-- Config v2 drafts omit host pins, hooks, secrets and protected paths; pending
+- Config v2 drafts omit host pins, hooks, secrets and protected paths; client-proposed associations are provisional until an administrator confirms them (clients cannot self-confirm; export/installer reject unresolved artifacts; legacy drafts fail `stale_draft`); pending
   trust is explicit and unresolved until operator pin enrollment, and an
   already-submitted pinless job requires the operator-only one-time
   `adopt_pending_job_host_key` flow (enrollment alone does not bind it). Clean images
@@ -1583,15 +1641,19 @@ shield:
 - Isolation is site-verified: untrusted containers must not authenticate
   directly to Slurm, reach privileged scheduler sockets, modify trusted helpers
   or host-executed state. A PATH shim is not enforcement. Keep the
-  `<storage-root>` state/jobs/settings tree disjoint (no ancestor/descendant
-  overlap) from every home mounted into the container (`home_base`/`clean_home`
-  and `host_home` on the direct path); 0600 settings do not protect against
-  same-UID container access through a mounted home, and the config loader does
-  not yet reject arbitrary overlap. The local installer checks modes, symlinks
-  and target/include collisions but does not currently verify or preserve
-  UID/GID ownership when run as another user (for example via `sudo`); run it as
-  the gateway account or verify ownership after apply. Sites that cannot
-  enforce isolation keep managed profiles, tests and inspection disabled.
+  `<storage-root>` state/jobs/settings tree disjoint (no equal/ancestor/
+  descendant overlap) from every home mounted into the container
+  (`home_base`/`clean_home`, `host_home` and environment paths); 0600 settings
+  do not protect against same-UID container access through a mounted home.
+  Config load, the deployment layout helper and the shell container/provision
+  helpers reject this state/deploy overlap with configured homes/environments. `COMPUTEMCP_SLURM_TOOLS_DIR` must be owned
+  by the helper account or root and not group/world-writable. The local installer
+  checks modes, symlinks, target/include collisions and UID/GID ownership: it
+  rejects a config not owned by the current non-root user, preserves the config
+  owner UID/GID for fragments/backups/replacements (failing closed if ownership
+  cannot be matched), and rejects untrusted include directory/destination
+  owners. Run it as the gateway account. Sites that cannot enforce isolation
+  keep managed profiles, tests and inspection disabled.
 
 ## HTTP API reference
 
@@ -1608,7 +1670,7 @@ POST   /v1/targets/{target}/open | /shared | /sbatch
 POST   /v1/targets/{target}/connect | /refresh | /stop | /preview
 POST   /v1/targets/{source}/drafts
 GET    /v1/targets/{target}/drafts/{draft_id}
-POST   /v1/targets/{target}/drafts/{draft_id}/revoke | /export
+POST   /v1/targets/{target}/drafts/{draft_id}/revoke | /confirm | /export
 POST   /v1/targets/{target}/drafts/{draft_id}/installer-preview | /installer-apply
 POST   /v1/targets/{target}/sbatch-test
 GET    /v1/jobs ; GET /v1/jobs/{job_id}
@@ -1645,7 +1707,19 @@ The factor is used once, never persisted or logged.
 optional `queue`, `walltime` and config v2 `environment` and returns the
 rendered plan with no connection state change. Config v2 also accepts optional
 `environment` on `/sbatch`, `/shared`, `/slurm`, `/sbatch-test` (queue form),
-`/drafts` and `/jobs/{job_id}/diagnose`. A config v2 locked-preset alias is
+`/drafts` and `/jobs/{job_id}/diagnose`; `/shared` rejects `queue` and
+`walltime` fields with 400 `invalid_request`, and MCP shared starts reject them
+locally. `POST /v1/targets/{source}/drafts` accepts admin-only
+`association_confirmed`; `POST /v1/targets/{target}/drafts/{draft_id}/confirm`
+is admin-only; `POST .../installer-apply` requires `expected_revision` (400
+`expected_revision_required` when absent) and rejects unresolved artifacts.
+Hidden/unknown parity responses carry the same status/code/message but distinct
+per-request `correlation_id` (header `X-Correlation-ID`); a supplied header is
+accepted only when it matches the documented safe pattern, otherwise one is
+generated. Closed direct/mux routes report `route_not_connected`; missing
+manifests/tools/deploy layout report `operator_action_required`. Malformed
+JSON/non-finite/overflow numbers and duplicate keys return 400
+`invalid_request`. A config v2 locked-preset alias is
 passed in the `{target}` path for private preview/submit only; alias preview
 adds `selector`, `physical_target`, `preset`, `preset_locks`,
 `preset_binding_digest`, `preset_lock_digest` and `budgets`/`preset_slots`,

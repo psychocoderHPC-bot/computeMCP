@@ -173,10 +173,19 @@ default-queue = "gpu-v100"
 [targets.rosi.slurm.inspect]
 operations = ["partitions", "jobs", "accounting", "diagnose"]
 fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
-timeout-seconds = 10
-max-output-bytes = 262144
+timeout-seconds = 10  # enforced at load: 1..120
+max-output-bytes = 262144  # enforced at load: 1..1048576
 cache-seconds = 30
 # accounting-lookback-seconds = 86400  # sacct binding-recovery lookback
+# Managed sbatch and srun stages share the allocation allowlist, accept only
+# scalar values, reject submission-only options and unlisted options; script
+# directives (#SBATCH/#PBS/#BSUB) are rejected. Address, account/QoS/partition/
+# time and stage option order: option order changes argv and plan digest, while
+# the policy revision uses semantic key-sorted canonical JSON. A target-level
+# `login` key is rejected; exclusive allocation requires a queue-local node
+# shape matching the base physical node; state/deploy paths must not overlap
+# configured home_base/host_home/storage-root/environment paths; canonical
+# Slurm targets (including stubs) reject provision_command.
 
 [targets.rosi.slurm.sbatch]
 ntasks-per-node = 1
@@ -532,7 +541,12 @@ max-jobs = 1
 # root_mode = "fakeroot"
 # host_key_sha256 = "SHA256:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA"
 #
-# Optional queue-local test policy using accounts with qos instead of pairs:
+# Optional queue-local test policy using accounts with qos instead of pairs.
+# A site-default dimension is authorized only by the literal "@site-default"
+# sentinel (concrete names never widen to site default; legacy @site-account/
+# @site-qos authorize nothing; sentinels are skipped in draft candidate
+# expansion). Omitted max-attempts-per-draft/min-interval-seconds inherit the
+# global [drafts] defaults dynamically.
 # [targets.rosi.queues.gpu-v100.test]
 # accounts = ["project123"]
 # qos = ["normal"]
@@ -564,19 +578,24 @@ max-jobs = 1
 # max-live-per-principal-per-source = 8  # live drafts per principal and source
 # max-live-total-per-principal = 16  # live drafts per principal
 # max-revisions = 8  # revisions kept per draft
-# attempt-budget = 5  # test attempt budget
+# attempt-budget = 5  # rolling test attempt budget across drafts/revisions
 # min-interval-seconds = 15  # minimum seconds between attempts
 # test-only-concurrency-per-route = 1  # concurrent test-only runs per route
-# process-kill-grace-seconds = 2  # grace period before killing a test process
+# process-kill-grace-seconds = 2  # grace period; 0 is honored exactly
 # max-stale-display-seconds = 300  # stale display window
 # response-max-bytes = 1048576  # draft response size cap
 # inspect-concurrency-per-route = 4  # concurrent inspections per route
 # inspect-concurrency-per-principal = 2  # concurrent inspections per principal
+# Drafts use a per-principal index, 3600 s prune grace after expiry/revocation,
+# an explicit state root, and fail closed on corrupt attempt state
+# (rate_state_unavailable). Client-proposed associations stay provisional until
+# an administrator confirms them; clients cannot self-confirm, export/installer
+# block unresolved artifacts, and legacy drafts fail stale_draft.
 #
 # Optional inspection/job pagination defaults (comments only):
 # [pagination]
 # default = 100  # default page size
-# max = 500  # maximum page size
+# max = 500  # maximum page size; enforced <= 500 at load
 # cursor-ttl-seconds = 600  # cursor lifetime seconds
 # cursor-max-offset = 10000  # maximum cursor offset
 #
@@ -635,7 +654,10 @@ max-jobs = 1
 #     hidden and absent names return the same not-found error; drafts omit host
 #     pins, hooks and secrets; fakeroot Dropbear host identity lives outside
 #     writable layers in <image-dir>/identity/dropbear_ed25519_host_key (0700
-#     dir, 0600 key), bound read-only at /computemcp-identity.
+#     dir, 0600 key), bound read-only at /computemcp-identity. Draft installer
+#     preserves/checks config owner UID/GID, shares <config>.lock with other
+#     config writers, inserts includes TOML-aware and retains referenced
+#     fragments/backups on failed rollback; no temporary state root fallback.
 #   * Rollback: freeze new admissions/probes, keep observation/reconciliation/
 #     cancellation active, reconcile/drain schema-3/schema-4 intents, then
 #     restore compatible binaries/config only when surviving records are

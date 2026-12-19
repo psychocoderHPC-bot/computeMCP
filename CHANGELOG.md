@@ -193,6 +193,88 @@ semantic versioning.
   explicit access trees; `--bootstrap` always writes config v2.
 - `cpus` and `memory` in `[targets.X.container]` and environments limit a
   Docker container, with `0` for no limit.
+- Draft provenance and confirmation: client-proposed associations are labeled
+  provisional (`association_source=client-proposed`) with
+  `association_operator_confirmation_required`; the draft stays incomplete,
+  has no installer artifact, and export/installer preview/apply are blocked
+  with 409 `unresolved_artifact`. Only an administrator with target access may
+  confirm through the new admin-gated `POST /v1/targets/{target}/drafts/{draft_id}/confirm`
+  route or the admin-gated `association_confirmed` create field; clients cannot
+  self-confirm (403 `operation_denied`). Confirmation is idempotent for the
+  current revision, switches provenance to `client-proposed-operator-confirmed`
+  and makes export/install work; non-current or legacy drafts without
+  confirmation context fail closed with `stale_draft`.
+- Test-policy association sentinel `@site-default`: pairs/accounts/qos require
+  the explicit sentinel for a site-default dimension; concrete names cannot
+  widen to site default, legacy `@site-account`/`@site-qos` authorize nothing,
+  sentinels are skipped in draft candidate expansion, and drafts use the same
+  policy matcher. `own_associations` pagination is read completely and fails
+  closed on unavailable/incomplete/repeated cursors; draft path-collision
+  markers omit foreign target names.
+- Draft store and attempt ledger: per-principal index files, 3600 s prune grace,
+  cross-draft rolling attempt ledger keyed per principal/target/partition with
+  dynamic global `[drafts]` defaults inherited when queue test-policy limits
+  are omitted, history retained up to the effective limit, per-route TEST_ONLY
+  concurrency semaphore, exact `process-kill-grace-seconds = 0`, explicit state
+  root, and fail-closed corrupt attempts (`rate_state_unavailable`).
+- Managed stage/helper enforcement: expanded shared `sbatch`/`srun` allowlist
+  with scalar-only values and `n` canonicalized to `ntasks`; order-sensitive
+  plan digest versus semantic policy revision; SUBMIT/ATTACH/DETACH bind
+  partition/account/QoS/argv/resources and canonical `computemcp-<job_id>` name
+  to authoritative frozen settings (`settings_mismatch` on mismatch); policy,
+  helper and bundle reject `#SBATCH`/`#PBS`/`#BSUB` script directives.
+- Config load enforcement: inspection timeout 1..120 s, max-output
+  1..1048576 bytes and `pagination.max <= 500` are rejected at load instead of
+  clamped; duration text length is bounded (huge walltime is invalid/400);
+  memory parses exact rational whole MiB; full-string identifier/key matching
+  rejects trailing newlines; target `login` key rejected; `exclusive`
+  allocation requires queue-local node shape equal to the base physical node;
+  state/deploy path overlap with configured homes/environments rejected at load
+  and layout; canonical Slurm targets (including stubs) reject
+  `provision_command` and are route-open only.
+- Draft installer ownership/safety: shares persistent `<config>.lock` with other
+  config writers, preserves/checks config owner UID/GID (new fragments,
+  backups and replacements owned by the config owner; mismatches rejected),
+  validates include directory/destination ownership/modes/symlinks, inserts
+  includes with a TOML-aware rewrite, rechecks `# draft source target/revision`
+  binding (`stale_revision`), requires `expected_revision` (400
+  `expected_revision_required`), and retains referenced fragments/backups on
+  failed rollback.
+- Gateway/jobs/security hardening: shared profile lease auto-renews while remote
+  submit is in flight and releases on exit; detached ready jobs report
+  `detached: true` and reattach via ATTACH on next use; shutdown/target-stop
+  detach concurrently under 5 s; future rate events clamp after clock step-back
+  and each active principal gets a dynamic fair share with the aggregate cap
+  retained; corrupt state is scoped by surviving target/pool; stale `.tmp-*`
+  staging dirs older than 1 h are pruned; parsed inspection records are bounded
+  to 8 MiB/50000 rows separate from raw helper output; inspection single-flight
+  coalescing, per-principal cache bounds and cache-hit rate charging; cursor
+  digest includes observed_at/row set; C1/bidi/zero-width sanitization.
+- Transport/gateway contract: canonical Slurm targets route-open only; shared
+  reuse compares rendered argv fingerprints and deployment identity; closed
+  direct/mux routes report `route_not_connected` while missing manifests/tools
+  stay `operator_action_required`; helper framing tolerates leading startup
+  lines and rejects trailing/control/duplicate/non-finite JSON; tools directory
+  owner/group-world-write checks; expected revision required on HTTP installer
+  apply; structured errors with validated/generated `X-Correlation-ID` and
+  hidden-target parity; shared route/MCP reject queue/walltime; reload closes
+  routes/jobs/SFTP/PTY/forwards for changed targets and redials; access change
+  closes sessions; enrollment deny removes appended client/token atomically;
+  `--generate-tokens` validates v2/include and writes atomically 0600 under lock;
+  malformed wizard answers exit 2; bootstrap prints explicit `--access-json`
+  approval; `--config-version` only 2; lifecycle transport concurrency bounded
+  at 4 (TEST_ONLY 1).
+- Client surfaces: safe single-segment path identifiers validated and quoted;
+  MCP shared `job_start` rejects queue/walltime locally; closed schemas with
+  `additionalProperties: false`; tool read-only/destructive annotations;
+  structured control/enrollment errors exit 2; `computeMCP_job_stop` documented;
+  shim examples moved out of the operator command block in the skill.
+- Structured `slurm_audit` JSON records now cover preview, submit/shared,
+  inspection, drafts/draft-confirm, sbatch-test, diagnose, connect/open/refresh,
+  cancel, detach, job-release, exec, sessions, files and reload with correlation
+  ID, `duration_ms`, resource vector where available and bounded sanitized
+  fields. The gateway keeps no audit archive; retention is operator logging
+  configuration.
 
 ### Changed
 
@@ -609,6 +691,13 @@ semantic versioning.
 
 ### Fixed
 
+- Documented stale clamp/substitution claims were corrected: inspection bounds
+  and `pagination.max <= 500` are enforced at load, `process-kill-grace-seconds
+  = 0` is honored, state/home overlap is rejected at load/layout, and installer
+  ownership is checked/preserved rather than ignored. README fragment examples
+  use the exported `./rosi-long-artifacts/rosi-long.toml` path and
+  revision/digest origin, and audit retention is described as operator logging
+  configuration rather than a gateway-managed archive.
 - `target-sbatch --2fa` forwards the factor to route opening.
 - The preview route reports `root_mode`, `home`, `clean_home`, `shared_reuse`,
   `settings_conflict` and `quota_available`.

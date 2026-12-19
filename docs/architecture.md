@@ -134,7 +134,13 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   deployed manifests without `managed_binding_v1` or parser v4, or with a
   different `renderer_revision` or `inspect_kinds` set, fail closed without
   numeric cancel fallback; capability gates also fail closed with
-  `stale_policy` when a reload removed the target. A configured route/config
+  `stale_policy` when a reload removed the target. Canonical Slurm targets are
+  route-open only and reject `provision_command` at config load; submit passes
+  the configured `cluster_id` as expected cluster, best-effort cancels and
+  returns 409 `cluster_mismatch` on an ok-ack mismatch (real-helper
+  inconclusive `cluster_mismatch` writes no state `jobid` and stays uncertain;
+  managed submit records `uncertainty_code = cluster_mismatch`). A configured
+  route/config
   `cluster_id` scopes `sacct` accounting and `sacctmgr` `own_associations`
   (`--clusters=<cluster>` or `where cluster=<cluster>`), never `sinfo`/`squeue`
   discovery, `partitions` or jobs inventory; `jobs`/diagnose forward a cluster
@@ -200,13 +206,15 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/slurm_cli.py` | `computeMCP-slurm` read-only shim and shared closed-interface helpers |
 | `src/compute_mcp/config.py` | TOML loading, validation, includes, and transport selection |
 | `src/compute_mcp/auth.py` | Constant-time bearer auth and per-client ACLs |
+| `src/compute_mcp/ssh_auth.py` | SSH auth helpers and agent/key selection |
+| `src/compute_mcp/factor.py` | Ephemeral interactive second-factor prompt helpers |
 | `src/compute_mcp/tunnel.py` | asyncio SSH tunnel manager, route failover, and recovery |
 | `src/compute_mcp/ssh_backend.py` | AsyncSSH: exec, PTY sessions, SFTP, and host-key pinning |
 | `src/compute_mcp/sessions.py` | Persistent PTY session manager (bounded buffers, quotas) |
 | `src/compute_mcp/files.py` | SFTP file operations |
 | `src/compute_mcp/gateway.py` | Route state machine, HTTP API, interactive console, job wiring, and the provisioner environment contract |
 | `src/compute_mcp/jobs.py` | Durable job registry, pool admission and rate limits, quota reservations, state graph, and crash reconciliation |
-| `src/compute_mcp/mux.py` | Gateway-side frame codec and stream multiplexer for the single outer channel (protocol v3, minimum v2) |
+| `src/compute_mcp/mux.py` | Gateway-side frame codec and stream multiplexer for the single outer channel (protocol v3, minimum v3) |
 | `src/compute_mcp/enrollment.py` | Unauthenticated request queue and operator approval |
 | `src/compute_mcp/setup.py` | Interactive `--bootstrap` / `--add-target` configuration wizard |
 | `src/compute_mcp/handshake.py` | `computeMCP-handshake`: request access from inside a container |
@@ -414,7 +422,21 @@ parser version `computemcp-slurm-ops-parser-v4` with `parser_versions`,
 (enforcing response `parser_version` where expected) and treats helper
 `--capabilities` as an operator diagnostic; all bundle files, including
 `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in the
-bundle content digest.
+bundle content digest. The gateway-side direct helper decoder tolerates leading
+shell startup lines before one complete trailing JSON object, but rejects
+trailing content, control characters, duplicate JSON keys and non-finite
+numbers. Helper response/record projection rejects C1 controls, bidi
+overrides/isolates and zero-width characters; `COMPUTEMCP_SLURM_TOOLS_DIR` must
+be owned by the helper account or root and not group/world-writable. Managed
+`sbatch`/`srun` stages share the expanded allowlist (scalar values; `n`
+canonicalized to `ntasks`; order-sensitive plan digest versus semantic policy
+revision), reject submission-only options and `#PBS`/`#BSUB`/`#SBATCH` script
+directives, and SUBMIT/ATTACH/DETACH bind partition/account/QoS/argv/resources
+to the authoritative frozen settings with `settings_mismatch` on mismatch.
+Transport concurrency semaphores bound lifecycle and inspect at 4 and
+TEST_ONLY at 1 per session/multiplexer; closed direct/mux routes report
+`route_not_connected` while missing manifests/tools/deploy layout report
+`operator_action_required`.
 
 ## Managed Slurm policy, inspection and validation
 
@@ -429,9 +451,23 @@ performs durable pool admission and rate limiting before any remote call.
 `slurm_inspect.py` authorizes closed read-only inspection, inventory and
 diagnosis operations, applies per-principal cache, signed pagination and
 concurrency bounds, and fails closed on unavailable or malformed data.
-`slurm_draft.py` stores immutable, bounded-lifetime draft revisions, runs the
-dedicated TEST_ONLY path without touching the job manager, and renders
-redacted agent artifacts plus a separate operator export and installer path.
+`slurm_draft.py` stores immutable, bounded-lifetime draft revisions with a
+per-principal index and 3600 s prune grace, runs the dedicated TEST_ONLY path
+with a cross-draft rolling attempt ledger (global `[drafts]` defaults inherited
+when test-policy limits are omitted, dynamic concurrency semaphore, exact zero
+grace) without touching the job manager, and renders redacted agent artifacts
+plus a separate operator export and installer path. Client-proposed
+associations are provisional/provenance `client-proposed` with
+`association_operator_confirmation_required` until an administrator confirms
+them through the admin-gated confirm route/create field (clients cannot
+self-confirm; legacy drafts fail `stale_draft`); export/installer preview/apply
+reject unresolved artifacts. Test-policy matching uses the literal
+`@site-default` sentinel (concrete names never widen; sentinels skipped in
+candidate expansion), `own_associations` pagination is read completely and
+fails closed otherwise, and path-collision markers omit foreign target names.
+The installer shares the persistent `<config>.lock`, inserts includes with a
+TOML-aware rewrite, validates/preserves config owner UID/GID and path safety,
+and retains referenced fragments/backups on failed rollback.
 Dispatch persists a durable lease with a unique `dispatch_owner` while
 scheduler I/O is in flight, rechecks the
 snapshot revision, plan identity and frozen preset binding immediately before
@@ -450,8 +486,25 @@ correlation token/scheduler binding, schema-4 records require stored preset
 target/deployment identity metadata, and capability gates fail closed with
 `stale_policy` when a reload removed the target. Refresh and stop re-read the
 target and re-check the route-only gate under the target lock.
-`control.py`, `mcp_server.py` and `slurm_cli.py` share the same closed request
-builders and HTTP contract. Operator configuration, permissions, workflow,
+Canonical Slurm targets are route-open only and reject `provision_command`
+(config load); shared reuse compares rendered sbatch/srun argv fingerprints,
+deployment identity and recipe build revision (not the policy revision itself)
+so association/stage/identity rotation conflicts instead
+of reusing an old job, with an auto-renewing/released shared profile file
+lease. Detached ready jobs report `detached: true` and reattach via ATTACH on
+next exec/file/PTY use; shutdown/target-stop detach concurrently under 5 s.
+Rate limits clamp future-dated events after clock step-back and divide the
+pool limit dynamically/fairly across active principals while retaining the
+aggregate cap. Corrupt-state scope uses surviving target/pool metadata, stale
+`.tmp-*` job staging dirs are pruned after 1 h, and parsed inspection records
+have an 8 MiB/50000-record bound separate from the raw helper budget;
+inspection single-flight coalescing, per-principal cache bounds and cache-hit
+rate charging apply. `control.py`, `mcp_server.py` and `slurm_cli.py` share
+the same closed request builders and HTTP contract: safe single-segment
+identifiers are validated and URL-quoted; MCP schemas are closed
+(`additionalProperties: false`), tools carry read-only/destructive annotations,
+and shared `computeMCP_job_start` rejects `queue`/`walltime` locally. Operator
+configuration, permissions, workflow,
 threat model, rollback and site limitations are documented in
 [slurm-managed-queues.md](slurm-managed-queues.md).
 
@@ -478,7 +531,25 @@ protected settings last, verifies helper `environment_support`, and freezes the
 identity on schema-3 job records before dispatch. Deployment identity and the
 policy revision include `container.host_home` and target `clean_home`, so
 rotating either yields shared-reuse conflict and prior identities lacking those
-fields fail closed. Generation identity is a
+fields fail closed. State/deploy paths that equal or nest configured
+environment homes (`home_base`, `host_home`) or environment paths are
+rejected at config load, in the layout helper and by shell/container helpers;
+the helpers also reject home overlap with storage, environment, image and
+writable paths. Same-UID protection relies on that separation plus 0600/0700
+modes. Reload advances the
+per-target generation and closes the old route/job/SFTP/PTY/forward state for
+connection-affecting target changes (next request redials with new config),
+preserves unchanged targets, and closes PTYs for revoked clients; canonical
+Slurm targets reject `provision_command` and are route-open only; shared
+creation/profile handles use an auto-renewing/released file lease and compare
+rendered argv fingerprints. Config writers share persistent sidecar locks
+(`<config>.lock`, `<token>.lock`); failed writes restore bytes and keep the
+lock file for cross-process flock; draft installer preserves/checks config
+owner UID/GID and retains referenced fragments/backups on failed rollback.
+Structured `slurm_audit` JSON records cover preview/submit/shared/inspection/
+draft/test/diagnose/connect/open/refresh/cancel/detach/exec/sessions/files/
+reload with correlation id, duration and resource vector; retention belongs to
+operator logging configuration (no gateway archive). Generation identity is a
 versioned build manifest v2 covering selected build-stage setup digest, build
 helper revision, architecture, canonical source identity (mutable OCI tags are
 verified false) and optional recipe/local `build-revision`; `container.gpus`
@@ -498,8 +569,9 @@ container start cleanup on post-start banner failure, fixed system `PATH`
 restoration under minimal scheduler exports, `clean`/`fakeroot` mode
 invariants, and multi-node first-node container/relay wording
 (`multi_node_scope`) before charging several nodes. Drafts and installers consume the same layout helpers without running
-hooks/builds/pins. Config writers use no-replace publication and ownership-only
-cleanup where applicable and validate with the real loader before activation.
+hooks/builds/pins. Config writers publish via unique temporary files/atomic replace, restore
+original bytes on validation failure and preserve ownership where applicable,
+and validate with the real loader before activation.
 Setup renders canonical quoted `"<MiB>M"` pool/partition/queue/test memory,
 positive client `resource_limits` memory as integer MiB, and zero
 pool-partition/client memory as `"0"`, rejects trailing
@@ -530,14 +602,19 @@ A target has at most one active shared job. The shared job uses the
 pinned `shared-queue` and its default environment with a pinned operator plan,
 requires `shared-use = true` plus the named environment grant for use/attach,
 and creation additionally needs `shared-create = true` and positive target and
-queue allowances; overrides, queue/environment switching, root mode changes and
-home changes are rejected. Shared usage is counted once against the resource
+queue allowances; overrides, queue/environment/walltime switching, root mode
+changes and home changes are rejected (the `/shared` route rejects
+`queue`/`walltime` fields and MCP rejects them locally). Shared usage is counted once against the resource
 pool and partition and charged to the creating principal or operator bucket; it
 does not consume a private target, queue, environment or alias slot, and full
 private slots never block shared creation. Only an operator may stop or replace it. A
 request whose settings differ from the active shared job returns the existing
-`job_id` with a settings conflict; the gateway never replaces the job as a side
-effect.
+`job_id` with a settings conflict; reuse additionally requires the rendered
+sbatch/srun argv fingerprint (association, stage options, mapped values) and
+deployment identity to match, so a changed queue account/QoS/stage reports
+`shared_profile_conflict`; shared creation/profile handle leases auto-renew
+while remote submit is in flight and release on exit. The gateway never
+replaces the job as a side effect.
 
 A private job belongs to the authenticated client that submitted it. It
 consumes one quota slot from the moment the gateway reserves the slot, before
@@ -590,8 +667,11 @@ fail closed, and active unmapped history on a pool blocks new admissions until
 reconciled.
 
 Writes are atomic: a temp file, `fsync`, `os.replace`, and a directory `fsync`.
-A crash leaves the previous or the next complete record. Shared-job creation
-serializes get-or-create under a target-level lock. Quota reservations take a
+A crash leaves the previous or the next complete record; stale `.tmp-*`
+staging dirs older than one hour are pruned during snapshots. Shared-job
+creation serializes get-or-create under a target-level lock with an
+auto-renewing file lease and argv/deployment fingerprint comparison. Quota
+reservations take a
 client/target transaction and re-read durable records under a cross-process
 lock, so concurrent reservations cannot both consume the last slot. Managed
 pool admission acquires one pool-wide cross-process guard before narrower locks,
@@ -599,13 +679,24 @@ reloads active records for every participating target and alias under that
 guard, persists intent and charge before remote I/O, and releases the guard
 before waiting on the scheduler. Rate-limit state and immutable draft revisions
 also live under the gateway state root (`<state_root>/rate/` and
-`<state_root>/drafts/`).
+`<state_root>/drafts/`); rate events are clamped against backward clock steps
+and shared fairly per active principal (lone principal gets the full limit,
+aggregate cap retained). Draft store keeps per-principal index files and prunes
+expired/revoked entries after 3600 s; corrupt state is scoped by surviving
+target/pool metadata so unrelated scopes stay usable. Configuration files and
+token files use persistent shared sidecar locks (`<config>.lock`,
+`<token>.lock`) across all writers, and open PTYs are closed when access is
+revoked on reload.
 
 ## Detach versus cancel
 
 Gateway shutdown, route loss, a target stop, and a route refresh detach a Slurm
 target. Detach closes the route, the job-keyed SSH connections, and the PTY
 sessions, and it never sends `scancel`. The jobs keep running or stay queued.
+Detached ready jobs carry `detached: true` (state remains `ready`) and reattach
+through typed ATTACH on their next exec/file/PTY use, publishing a new
+endpoint generation; shutdown and target-stop detaches run concurrently under
+a 5 s bound.
 
 On the multi-job path, only an explicit `job-stop` (or the admin `job-cancel`
 console verb) calls `scancel`. Cancellation accepts pending, starting, and

@@ -310,6 +310,11 @@ walltime = "01:00:00"
 [targets.rosi.queues.next]
 partition = "gpu-next"
 
+# Test-policy pairs/accounts/qos authorize a site default only through the
+# literal "@site-default" sentinel; concrete names never widen to site default,
+# legacy @site-account/@site-qos authorize nothing, and sentinels are skipped
+# in draft candidate expansion. Omitted max-attempts-per-draft and
+# min-interval-seconds inherit the global [drafts] defaults dynamically.
 [targets.rosi.queues.next.test]
 pairs = [{account = "project123", qos = "normal"}]
 max-nodes = 1
@@ -516,10 +521,19 @@ max-jobs = 1
 # max-live-per-principal-per-source = 8  # live drafts per principal and source
 # max-live-total-per-principal = 16  # live drafts per principal
 # max-revisions = 8  # revisions kept per draft
-# attempt-budget = 5  # test attempt budget
+# attempt-budget = 5  # rolling test attempt budget across drafts/revisions
 # min-interval-seconds = 15  # minimum seconds between attempts
 # test-only-concurrency-per-route = 1  # concurrent test-only runs per route
-# process-kill-grace-seconds = 2  # grace period before killing a test process
+# process-kill-grace-seconds = 2  # grace period; 0 is honored exactly
+# Drafts use a per-principal index, 3600 s prune grace, explicit state root,
+# fail-closed corrupt attempts (rate_state_unavailable), and admin-only
+# confirmation for client-proposed associations (export/installer blocked until
+# confirmed; legacy drafts fail stale_draft). Managed sbatch/srun stages share
+# the allowlist, accept scalars only, reject submission-only/unlisted options
+# and #SBATCH/#PBS/#BSUB directives; inspection timeout/max-output and
+# pagination.max are enforced at load; state/deploy paths must not overlap
+# configured homes/environments; canonical Slurm targets reject
+# provision_command.
 # max-stale-display-seconds = 300  # stale display window
 # response-max-bytes = 1048576  # draft response size cap
 # inspect-concurrency-per-route = 4  # concurrent inspections per route
@@ -528,7 +542,7 @@ max-jobs = 1
 # Optional inspection/job pagination defaults (comments only):
 # [pagination]
 # default = 100  # default page size
-# max = 500  # maximum page size
+# max = 500  # maximum page size; enforced <= 500 at load
 # cursor-ttl-seconds = 600  # cursor lifetime seconds
 # cursor-max-offset = 10000  # maximum cursor offset
 #

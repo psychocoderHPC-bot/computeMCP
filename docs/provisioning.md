@@ -97,7 +97,12 @@ them into direct helper launches and the persistent mux helper. Scheduler child
 `/usr/local/bin:/usr/bin:/bin` (deduplicated); `HOME` is derived from the helper
 account's `passwd` entry; `COMPUTEMCP_SLURM_CONF` is exported as `SLURM_CONF`;
 inherited `SLURM_*` variables stay stripped. Invalid or missing configured
-paths fail closed as `tool_path_invalid`. The batch script and container
+paths fail closed as `tool_path_invalid`; `COMPUTEMCP_SLURM_TOOLS_DIR` must be
+an existing absolute directory owned by the helper account or root (foreign owner
+rejected) and must not be group/world-writable. The gateway-side direct helper
+response decoder tolerates leading shell startup lines before one complete
+trailing JSON object but rejects trailing content, control characters,
+duplicate JSON keys and non-finite numbers. The batch script and container
 dispatcher append missing fixed system directories to `PATH` and propagate a
 runtime-tool failure fail closed; the batch script recovers a stripped `HOME`
 from the account database. See
@@ -172,7 +177,15 @@ The bundle ships the fixed helpers (`computemcp-provision.sh`,
 Managed profiles, inspection, drafts and `sbatch --test-only` use the typed
 operations helper through fixed argv or mux protocol version 3 with minimum
 protocol 3 over the same route; see
-[slurm-managed-queues.md](slurm-managed-queues.md). The manifest pins helper
+[slurm-managed-queues.md](slurm-managed-queues.md). Managed `sbatch`/`srun`
+stages use the expanded allocation allowlist with scalar values (`n`
+canonicalized to `ntasks`), reject submission-only options and
+`#SBATCH`/`#PBS`/`#BSUB` script directives, bind partition/account/QoS/argv/
+resources to the frozen settings (`settings_mismatch` on mismatch), require the
+canonical `computemcp-<job_id>` name, and return `inconclusive`
+`cluster_mismatch` without writing `jobid` state on an unexpected cluster ack.
+Closed direct/mux routes report `route_not_connected`; missing manifests,
+tools or deploy layout report `operator_action_required`. The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
 `computemcp-slurm-ops-parser-v4` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
@@ -258,11 +271,13 @@ cluster. Their full semantics are documented in
   nested mappings. In config v2, `partition`, `account`, `qos` and `time` are
   owned by the queue profile (`T.queues.<alias>`) and are rejected in both
   target-level and queue-local stages; `srun` never receives those reserved
-  selectors. Managed `sbatch` stages accept only the provisioning helper
-  allocation allowlist (valid names such as `requeue`, `mail-type` and `chdir`
-  fail load/preview/plan); `srun` uses the general manual-option grammar with
-  the same prohibited/reserved-option rejection but is not restricted to the
-  `sbatch` allowlist. A total `ntasks` is divided by the node count and must
+  selectors. Both managed `sbatch` and `srun` stages accept only the provisioning
+  helper allocation allowlist with scalar values (valid names such as
+  `requeue`, `mail-type`, `chdir`, `uid`, `gid` and `bind` fail
+  load/preview/plan; arrays and submission-only options are rejected; `n`
+  canonicalizes to `ntasks`). `#SBATCH`/`#PBS`/`#BSUB` script directives are
+  rejected by policy/helper/bundle. A total `ntasks` is divided by the node
+  count and must
   divide evenly to one task per node when `cpus-per-node` maps to
   `cpus-per-task`; see
   [configuration.md](configuration.md#11-slurm-stages-sbatch-srun-and-their-maps).
@@ -899,7 +914,12 @@ D/home/shared/                                         default shared home
   the operation, canonical actions fail closed with `unsupported` /
   `unsupported_capability` and no numeric fallback.
 - Queue limits and locked presets are operator config only and require no
-  helper/mux/bundle protocol change. Config v2 is required for every gateway
+  helper/mux/bundle protocol change. Test policies use the literal
+  `@site-default` sentinel only for site-default dimensions (concrete pairs
+  never widen; sentinels skipped in draft candidate expansion); draft/attempt
+  ledgers roll across drafts with global `[drafts]` inheritance, per-principal
+  index/3600 s prune grace, explicit state root and fail-closed corrupt attempts
+  (`rate_state_unavailable`). Config v2 is required for every gateway
   configuration; there is no migration tool, so write config v2 fresh. Setup
   and drafts write nested `[targets.T.queues.Q.limits]` tables only: setup
   preserves explicit pins (the wizard keeps omitted per-node caps omitted) and
@@ -930,7 +950,25 @@ D/home/shared/                                         default shared home
   over-long paths before writing; `--bootstrap` snapshots existing config,
   token, `operator.token` and target include files and restores overwritten
   content/mode on failure, removing only files created by that run, including
-  with `--force` and malformed token files. Every rendered pool/partition/queue/test/node memory quantity is an exact
+  with `--force` and malformed token files. Malformed wizard answers
+  (JSON/TOML/type or aborted prompts) exit 2, and bootstrap prints the explicit
+  `--access-json` approval command. Config writers share the persistent sidecar
+  `<config>.lock` (token files `<token>.lock`); failed writes restore bytes and
+  keep the lock file. `--config-version` accepts only 2; `--generate-tokens`
+  validates the full v2/include graph with placeholder tokens before minting and
+  writes atomically under `<token>.lock` with mode 0600. State/deploy paths may
+  not equal or overlap configured environment homes (`home_base`, `host_home`)
+  or environment paths at load/layout/helper checks (helpers also reject home
+  overlap with storage, environment, image and writable paths); canonical Slurm targets
+  reject `provision_command`; a target-level `login` key is rejected; managed
+  stage arrays/unlisted options and `exclusive` queue node-shape mismatch are
+  rejected; config enforces inspection timeout 1..120, max-output 1..1048576,
+  pagination max <= 500, exact rational memory and bounded durations.
+  Client-proposed draft associations stay provisional until admin confirmation
+  (clients cannot self-confirm; export/installer 409 `unresolved_artifact`,
+  legacy drafts `stale_draft`); the installer checks/preserves config owner
+  UID/GID, shares `<config>.lock`, uses TOML-aware include insertion and
+  retains referenced fragments/backups on failed rollback. Every rendered pool/partition/queue/test/node memory quantity is an exact
   whole-MiB quantity emitted as canonical quoted `"<MiB>M"` (pool/partition,
   queue limits/node, test policy, environment, target node and commented node
   hint); positive client `resource_limits.max-total-memory` renders as integer

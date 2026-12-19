@@ -831,10 +831,30 @@ min-interval-seconds = 15
   key, half-finished runnable queue, or extra field is rejected.
 - Stubs never inherit `T.node`, stages, allocation or an environment default.
   They cannot be selected as `default-queue`, cannot select an environment, and
-  cannot run `shared` or private submissions.
+  cannot run `shared` or private submissions. Canonical Slurm targets
+  (including stubs) reject `provision_command` and are route-open only.
+  Managed `slurm.sbatch` and `slurm.srun` stages share the expanded allocation
+  allowlist, reject submission-only options and array values, and reject
+  unlisted/prohibited options; `n` is canonicalized to `ntasks`; a target-level
+  `login` key is rejected; exclusive allocation requires a queue-local node
+  shape matching the base physical node; stage option order changes rendered
+  argv and the order-sensitive plan digest while the policy revision compares
+  semantic key-sorted canonical JSON.
 - Discovery fields live only in `T.slurm.inspect.fields` (`partition-limits`,
   `node-shapes`, `gpu-types`, `own-associations`). Per-queue test policy lives
-  only in `Q.test`.
+  only in `Q.test`. `Q.test` assoc pairs/accounts/qos support only the literal
+  `@site-default` sentinel for a site-default dimension (full runnable queues
+  only, not stub test tables); concrete names never
+  widen to a site default, legacy `@site-account`/`@site-qos` authorize
+  nothing, and sentinels are skipped in draft candidate expansion. Omitted
+  `max-attempts-per-draft`/`min-interval-seconds` inherit global `[drafts]`
+  defaults dynamically when effective limits are evaluated; explicit queue
+  values override them. The draft matcher delegates to the same policy matcher.
+- Config load enforces inspection `timeout-seconds` 1..120 and
+  `max-output-bytes` 1..1048576, pagination `max <= 500`, exact
+  rational whole-MiB memory parsing, bounded duration text (huge input is a
+  validation/`invalid_request` 400 failure), and full-string identifier/key
+  validation (trailing newlines rejected).
 - Two empty tables have distinct jobs: the target stub registers the physical
   partition; a client `access.<target>.queues.<alias>` entry grants scoped
   discovery. Inspection also requires configured `T.slurm.inspect` and the
@@ -861,6 +881,29 @@ min-interval-seconds = 15
   trust does not by itself block applying a complete fragment, but a canonical
   environment without a pin fails closed at connection/attach until the
   operator enrolls/verifies the pin.
+- A client-proposed association is provisional/provenance
+  `association_source=client-proposed` with unresolved marker
+  `association_operator_confirmation_required`; the draft stays incomplete, has
+  no installer artifact, cannot be tested, and export/installer preview/apply
+  fail 409 `unresolved_artifact`. Only an administrator (`admin = true` with
+  target access) may confirm via `POST /v1/targets/{target}/drafts/{draft_id}/confirm`
+  (`{"revision": N?}`) or the admin-only `association_confirmed` create field;
+  non-admin attempts return 403 `operation_denied` (clients cannot
+  self-confirm). Confirmation is idempotent for the current revision and changes
+  provenance to `client-proposed-operator-confirmed`; non-current or legacy
+  drafts (missing server-side confirmation context) fail closed with
+  `stale_draft`. Draft export/validation checks the current source revision and
+  fails 409 `stale_policy` when the source target config changed; installer
+  preview/apply rechecks the embedded `# draft source target/revision` binding
+  and fails 409 `stale_revision`. Native
+  `association` matching uses the test policy including `@site-default`;
+  `own_associations` pagination is read completely and fails closed on
+  unavailable/incomplete/repeated-cursor pages (policy candidates only, no
+  guessed billing). Drafts use per-principal index files, 3600 s prune grace,
+  a cross-draft rolling attempt ledger keyed per principal/target/partition and
+  an explicit state root; corrupt attempt state fails `rate_state_unavailable`,
+  and `process-kill-grace-seconds = 0` is honored. Path-collision checks avoid
+  revealing foreign target names.
 
 ## 5. Deployment identity, root modes and homes
 
@@ -889,14 +932,26 @@ home nor implies clean root mode. Shared jobs reject `clean_home`.
 
 Per-job settings live under `S/<target>/state/jobs/<job_id>/` (for example
 `srun-<target>.settings`); mode 0600/0700 alone does not isolate a same-UID
-process inside the container. Keep the `storage-root`/state/settings tree
+process inside the container. The `storage-root`/state/deploy tree must stay
 disjoint from every host home path mounted into the container (the resolved
-`home_base`/`clean_home` path, and `host_home` on the direct/non-v2 path):
-neither path may be an ancestor or descendant of the other. The loader
-currently validates each path individually and the helper rejects a home base
-inside image/writable roots; it does not yet reject arbitrary
-state/home overlap, so this layout separation is an operator-enforced rule
-(see the layout protection note in [slurm-managed-queues.md](slurm-managed-queues.md)).
+`home_base`/`clean_home` path, `host_home`, and environment paths): neither
+path may be equal, an ancestor or a descendant of the other. Config load, the
+bundle deployment-layout helper and the shell container/provision helpers reject
+this overlap in both directions, including deploy-dir overlap with homes and
+home overlap with storage/environment/image/writable paths; same-UID isolation
+still relies on that path separation and 0600 modes. Draft installer ownership rules: the
+configuration must be an ordinary non-symlink file not group/world-writable
+and (for a non-root caller) owned by the current user; include directories are
+owned by the config owner or root and not group/world-writable; an existing
+destination fragment must be owned by the config owner; new fragments, backups
+and replacement root files preserve the config owner UID/GID (fchown attempts
+fail closed when ownership cannot be matched); failed rollback retains the
+fragment and backup when the configuration still references the fragment or
+rollback fails. Configuration writers share the persistent sidecar
+`<config>.lock` (token files use `<token>.lock`): append client/include/token,
+enrollment approval/deny, pin updates, draft installer apply and setup/add-target
+writers serialize on it; failed writes restore bytes and keep the lock file so
+flock coordination survives process exits (see [slurm-managed-queues.md](slurm-managed-queues.md)).
 
 Container account (`container_user`) precedence is local environment, then
 same-named recipe, then target `container_user`, then trusted gateway
@@ -1590,13 +1645,33 @@ while a granted alias still exposes `preview` and `submit`.
 `GET /v1/health` is unauthenticated and returns `{"status":"ok","version":...}`.
 The endpoint table also includes `GET /v1/targets/{target}/drafts/{draft_id}`,
 `POST /v1/targets/{target}/drafts/{draft_id}/revoke`,
+`POST /v1/targets/{target}/drafts/{draft_id}/confirm`,
 `POST /v1/targets/{target}/drafts/{draft_id}/export`,
 `POST /v1/targets/{target}/drafts/{draft_id}/installer-preview`,
 `POST /v1/targets/{target}/drafts/{draft_id}/installer-apply` and
-`POST /v1/jobs/{job_id}/detach`. Admin/ACL denial returns structured JSON
-`operation_denied` with HTTP 403. The unauthenticated `POST /v1/enroll` route
-returns one uniform unknown-target error and never echoes a selector or
-enumerates configured targets.
+`POST /v1/jobs/{job_id}/detach`. `POST /v1/targets/{target}/shared` rejects
+`queue` and `walltime` fields with 400 `invalid_request` (MCP also rejects them
+locally for shared starts); it accepts open-route shared use with no
+queue/walltime. Admin/ACL denial returns structured JSON `operation_denied`
+with HTTP 403. The unauthenticated `POST /v1/enroll` route returns one uniform
+unknown-target error and never echoes a selector or enumerates configured
+targets. `POST /v1/targets/{target}/drafts` accepts admin-only
+`association_confirmed`; `installer-apply` requires `expected_revision` (400
+`expected_revision_required` when absent); unresolved artifacts (including
+unconfirmed client-proposed associations) are rejected. Closed status/input
+schemas use `additionalProperties: false`; MCP tools carry explicit
+readOnly/destructive annotations. CLI/MCP structured errors include
+`correlation_id` when available; gateway errors carry `X-Correlation-ID` and a
+caller-supplied id is accepted only when it matches
+`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`, otherwise one is generated. Malformed
+JSON/overflow/non-finite numbers (e.g. `1e400`, NaN/Infinity) and duplicate keys
+are 400 `invalid_request`; hidden and unknown targets return the same status,
+code and message. Closed direct/mux routes report `route_not_connected`;
+missing manifests/tools/deploy layout report `operator_action_required`.
+Reload closes old routes/jobs/SFTP/PTY/forwards for changed targets and redials
+with the new config; granting/removing access closes sessions for revoked
+clients; denying an approved but uncollected enrollment removes the appended
+client block and token hash atomically.
 
 Closed request bodies gain optional `environment` on:
 
@@ -1645,7 +1720,13 @@ V2 error mapping additions: `preset_locked` → 422 with additive safe `path` an
 `planner_mismatch`), `preset_quota_exceeded` → 409,
 `environment_quota_exceeded` → 409, `unsupported_history` → 409,
 `acl_not_in_fragment` → 400; `test_attempts_exhausted` → 409 (not 429 and no
-`Retry-After`), `EnrollmentBusy` → 409; existing `shared_create_denied` (403),
+`Retry-After`), `draft_limit_exceeded`/`draft_revision_limit` → 409,
+`unresolved_artifact`/`stale_draft`/`shared_profile_conflict` → 409,
+`expected_revision_required`/`confirmation_required`/`invalid_fragment`/
+`invalid_include_path`/`symlink_rejected` → 400, `unsafe_permissions` → 403,
+`lock_busy` → 409, `validation_failed` → 422, `apply_failed` → 500,
+`route_closed` → 409, `cluster_mismatch` → 409, `EnrollmentBusy` → 409;
+existing `shared_create_denied` (403),
 `pool_state_unpriced` (503), `not_found` (404, identical for hidden/absent
 objects), `invalid_request` (400), `plan_invalid` (422) and rate-limit
 `Retry-After` behavior remain. Admission and state error codes: 409
@@ -1721,8 +1802,10 @@ There is no migration command or tool; the legacy v1 policy schema is removed.
 Author a config v2 file fresh, starting from
 [examples/config-v2.example.toml](../examples/config-v2.example.toml) or the
 setup wizard with `computeMCP-gateway --bootstrap`. Config
-writers use unique staging, no-replace publication and ownership-only cleanup
-where they write files. Setup and client-appending config writers render
+writers use unique temporary files with atomic publication, validation rollback
+and ownership-preserving cleanup where they write files; draft-export creates
+artifacts with no-replace `O_EXCL` semantics and refuses existing/symlink
+destinations. Setup and client-appending config writers render
 literal dotted identifiers as quoted TOML key components (for example
 `[clients."ci.bot"]`, `[targets."site.a".queues."gpu.a"]`,
 `[resource_pools."pool.a"]` and `[presets."pre.a"]`) so generated files parse
@@ -1919,16 +2002,18 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 | `shared-create` / `shared-use` | `false` by default; creation also requires positive target/queue allowances, `shared-use = true`, named default-environment grant and is validated at load; shared reuse requires a matching frozen deployment identity digest that includes `container.host_home` and target `clean_home`, pin, `home_base` and `storage-root`; prior identities lacking these fields fail closed |
 | `node.memory` and manual Slurm options | `node.memory` is a non-empty memory string at target and queue scope (bare integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail load and render |
 | Preset slot scope | Active preset slot counters count schema-4 records of the same client/alias on the planned physical target only; retargeted jobs remain on their old target and schema-3 records do not count |
-| Inspect timeout / output / cache | Defaults 10 s / 262144 bytes / 30 s (`cache-seconds = 0` disables). Config accepts any positive integer up to the policy count bound, but inspection clamps the effective timeout to 1..120 s and max output to 1..1048576 bytes (values above the maxima are silently clamped today; no warning) |
+| Inspect timeout / output / cache | Defaults 10 s / 262144 bytes / 30 s (`cache-seconds = 0` disables). Config enforces `timeout-seconds` 1..120 and `max-output-bytes` 1..1048576 at load; out-of-range values fail load instead of clamping |
 | Accounting lookback | `targets.<name>.slurm.inspect.accounting-lookback-seconds` integer 1..2592000, default 86400 (`now-1days`); additive OBSERVE field forwarded only when widened |
-| Pagination | Configurable `pagination.default`/`pagination.max` (frozen defaults 100/500; `max >= default`), cursor 600 s, max offset 10000; effective page size is `min(default, max)` and there is no fixed 500 cap beyond the configured max |
+| Pagination | Configurable `pagination.default`/`pagination.max` (defaults 100/500; `max >= default` and `max <= 500` enforced at load), cursor 600 s (bound to observed_at/row digest), max offset 10000; effective page size is `min(default, max)` |
 | Draft lifetime / live drafts / revisions | 30 min / 8 per principal per source, 16 total / 8 |
 | Test attempts / min interval | 5 per draft lifetime / 15 s; rate limits remain per pool/principal |
-| Process kill grace | Default 2 s; config accepts `process-kill-grace-seconds = 0`, but TEST_ONLY currently substitutes 2 s for a zero value (`... or 2`) |
+| Process kill grace | Default 2 s; `process-kill-grace-seconds = 0` is honored exactly (no substitution) |
 | Queue nested limits | `[targets.<T>.queues.<Q>.limits]` requires `nodes` and `time`; optional independent `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted (hardware tracking) and pin when explicit; `default-time` stays on queue table and `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling and mixed forms rejected; `allocation.max-nodes` and request nodes are bounded to 100000 |
 | Queue `default-time` | Required quoted duration string resolving to exact whole minutes (`"00:30:00"`, `"MM:SS"` or minutes such as `"30"`; a bare TOML integer is rejected) on the queue table; `default-time <= limits.time` |
 | Queue allocation defaults | `allocation.default-gpus` and `allocation.default-cpus` are active queue allocation defaults and participate in planning, preview and rendering |
 | Client `resource_limits` | Values at or below the pool maximum are accepted even when above a partition cap; effective per-dimension limit is `min(pool maximum, partition cap, client limit)`; positive memory is stored as integer MiB |
+| Drafts and state | Per-principal index, 3600 s prune grace, cross-draft attempt ledger with dynamic global `[drafts]` defaults, `@site-default` sentinel matching, admin confirmation for client-proposed associations (no client self-confirm; legacy drafts `stale_draft`), explicit state root, corrupt attempts fail `rate_state_unavailable`, failed installer rollback retains fragments/backups, config owner UID/GID preserved/checked; state/deploy overlap with homes rejected at load/layout/helper |
+| Jobs and audit | Shared profile lease auto-renews/releases, detached ready jobs show `detached: true` and reattach via ATTACH on next use, shutdown/target-stop detach concurrently under 5 s, future rate events clamped and dynamic fair per-principal share with aggregate cap, parsed records bounded to 8 MiB separate from raw helper budget, corrupt-state scope uses surviving target/pool, stale `.tmp-*` pruned after 1 h, structured `slurm_audit` records with duration/resource vector and operator-controlled log retention |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Native host access | `native_access` strict boolean default `false`; bare targets without container, bundle or provision_command reject load; requires no container/bundle/provision_command; rejected for all Slurm targets |
 | Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin, `container.host_home` and target `clean_home`; prior identities without those fields fail closed for shared reuse and reconstruction |
