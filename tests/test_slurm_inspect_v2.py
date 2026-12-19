@@ -16,6 +16,7 @@ import asyncio
 import copy
 import dataclasses
 import json
+import threading
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
@@ -2671,3 +2672,308 @@ async def test_accounting_cluster_uses_config_fallback_and_expectation(
     policy = TargetSlurmPolicy()
     assert _record_inspect_cluster(None, policy, rec, expectation) == "expcluster"
     assert _route_inspect_cluster(None, policy) is None
+
+# ---------------------------------------------------------------------------
+# Regression coverage: bounds, route codes, sanitization, cache, cursors
+# ---------------------------------------------------------------------------
+
+
+async def test_large_parsed_node_inventory_not_rejected_by_raw_byte_budget(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rows = [
+        node_record("gpu-v100-int", node=f"n{index}")
+        for index in range(900)
+    ]
+    transport = StubTransport(lambda target, request: result(rows))
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="q-v100",
+        now=EPOCH,
+    )
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+    assert page.rows[0]["partition"] == "gpu-v100-int"
+    assert page.rows[0]["total_nodes"] == 900
+
+
+async def test_unavailable_inspection_propagates_distinct_route_code(tmp_path):
+    snap = snapshot_for()
+    transport = StubTransport(
+        lambda target, request: result(
+            status="unavailable",
+            code="route_not_connected",
+            records=[],
+            observed_at=None,
+        )
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        now=EPOCH,
+    )
+    assert page.unavailable is True
+    assert page.to_dict()["code"] == "route_not_connected"
+
+    noisy = StubTransport(
+        lambda target, request: result(
+            status="unavailable",
+            code="bad code\n",
+            records=[],
+            observed_at=None,
+        )
+    )
+    env_noisy = make_service(
+        tmp_path / "noisy", snapshot=snap, transport=noisy
+    )
+    page_noisy = await env_noisy.service.inspect(
+        env_noisy.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        now=EPOCH,
+    )
+    assert page_noisy.unavailable is True
+    assert "code" not in page_noisy.to_dict()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "job-\x9btext",
+        "job-\u202etext",
+        "job-\u200btext",
+        "job-\u2066text",
+        "job-\u2028text",
+        "job-\x1btext",
+    ],
+)
+def test_inspection_sanitizer_rejects_c1_bidi_zero_width(bad):
+    from compute_mcp.slurm_inspect import _clean_str, _ProjectionError
+
+    with pytest.raises(_ProjectionError):
+        _clean_str(bad, field="job_name")
+    assert _clean_str("computemcp-job-x", field="job_name") == (
+        "computemcp-job-x"
+    )
+
+
+async def test_cursor_rejects_refetched_different_row_set(tmp_path):
+    raw = copy.deepcopy(base_v2_raw())
+    raw["pagination"] = {
+        "default": 1,
+        "max": 2,
+        "cursor-ttl-seconds": 600,
+        "cursor-max-offset": 100,
+    }
+    snap = snapshot_for(raw)
+    calls = {"count": 0}
+
+    def handler(target, request):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return result(
+                partition_rows(partitions=("gpu-v100-int", "gpu-h100"))
+            )
+        return result(
+            partition_rows(partitions=("gpu-h100", "cpu-new")),
+            observed_at="2023-11-14T22:13:21Z",
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+    first = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        now=clock.now(),
+    )
+    assert first.next_cursor is not None
+    with pytest.raises(PolicyError) as excinfo:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            cursor=first.next_cursor,
+            now=clock.now() + 31,
+        )
+    assert excinfo.value.code == "invalid_request"
+    assert calls["count"] == 2
+
+
+async def test_inspection_single_flight_coalesces_identical_requests(tmp_path):
+    snap = snapshot_for()
+    started = {"count": 0}
+
+    class SlowTransport(StubTransport):
+        async def inspect(self, target, request):
+            self.calls.append(SimpleNamespace(target=target, request=request))
+            started["count"] += 1
+            await asyncio.sleep(0.05)
+            return result(partition_rows())
+
+    transport = SlowTransport()
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    pages = await asyncio.gather(
+        env.service.inspect(
+            env.snapshot, "alpaka", "rosi", "partitions", now=EPOCH
+        ),
+        env.service.inspect(
+            env.snapshot, "alpaka", "rosi", "partitions", now=EPOCH
+        ),
+    )
+    assert [page.unavailable for page in pages] == [False, False]
+    assert started["count"] == 1
+    assert len(transport.calls) == 1
+    assert pages[0].rows == pages[1].rows
+
+
+async def test_inspection_cache_bound_is_per_principal(tmp_path):
+    snap = snapshot_for()
+    transport = StubTransport(lambda target, request: result(partition_rows()))
+    env = make_service(
+        tmp_path,
+        snapshot=snap,
+        transport=transport,
+        cache_max_entries=3,
+        cache_max_entries_per_principal=2,
+    )
+    clock = FakeClock()
+    restricted = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "partitions", now=clock.now()
+    )
+    assert restricted.unavailable is False
+    assert len(transport.calls) == 1
+    # Principal alpaka fills its own bound; per-principal eviction must not
+    # evict restricted's cache entry even though the global bound is tiny.
+    for index, environment in enumerate(
+        (None, "development", "benchmark")
+    ):
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            environment=environment,
+            now=clock.now(),
+        )
+        assert page.unavailable is False, index
+    calls_before = len(transport.calls)
+    cached = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "partitions", now=clock.now()
+    )
+    assert cached.unavailable is False
+    assert len(transport.calls) == calls_before
+
+
+class _BlockingJobStore(JobStore):
+    def __init__(self, root):
+        super().__init__(root)
+        self.block_snapshot = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def snapshot(self):
+        if self.block_snapshot:
+            self.entered.set()
+            if not self.release.wait(5.0):
+                raise RuntimeError("blocking snapshot timed out")
+        return super().snapshot()
+
+
+async def test_jobs_inspection_offloads_store_scan_and_charges_cache_hits(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec = make_job_record(
+        "alpaka",
+        request_id="inspect-heartbeat",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="500",
+    )
+    store = _BlockingJobStore(tmp_path / "state")
+    store.save_record(rec)
+    transport = StubTransport(
+        lambda target, request: result([managed_job(rec)])
+    )
+    env = make_service(
+        tmp_path,
+        snapshot=snap,
+        transport=transport,
+        store=store,
+    )
+
+    async def run_blocked():
+        store.block_snapshot = True
+        store.entered.clear()
+        store.release.clear()
+        ticks = 0
+        stop = False
+
+        async def heartbeat():
+            nonlocal ticks
+            while not stop:
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        hb_task = asyncio.create_task(heartbeat())
+        try:
+            task = asyncio.create_task(
+                env.service.inspect(
+                    env.snapshot,
+                    "alpaka",
+                    "rosi",
+                    "jobs",
+                    now=EPOCH,
+                )
+            )
+            for _ in range(1000):
+                if store.entered.is_set():
+                    break
+                await asyncio.sleep(0.002)
+            assert store.entered.is_set()
+            before = ticks
+            await asyncio.sleep(0.05)
+            assert ticks - before >= 3
+            store.release.set()
+            return await asyncio.wait_for(task, 5.0)
+        finally:
+            store.release.set()
+            stop = True
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
+
+    first = await run_blocked()
+    assert first.unavailable is False
+    assert len(first.rows) == 1
+    assert len(transport.calls) == 1
+    second = await run_blocked()
+    assert second.unavailable is False
+    assert second.rows == first.rows
+    assert len(transport.calls) == 1
+    events = json.loads(
+        env.limiter.state_path("rosi-site").read_text(encoding="utf-8")
+    )["events"]
+    charged = [
+        entry
+        for entry in events
+        if entry["principal"] == "alpaka"
+        and entry["bucket"] == "inspections"
+    ]
+    assert len(charged) == 2

@@ -216,7 +216,7 @@ RATE_BUCKETS = ("submissions", "inspections", "tests")
 OPERATOR_PRINCIPAL = RESERVED_OPERATOR_CLIENT_ID
 OPERATOR_BUCKET = RESERVED_OPERATOR_CLIENT_ID
 
-#: Frozen remote cost table from the interface contract.
+#: Frozen remote operation cost table.
 REMOTE_COSTS: Mapping[str, int] = MappingProxyType(
     {
         "partitions": 1,
@@ -1270,7 +1270,7 @@ class JobRecord:
         )
 
 
-# Convenience alias used by the frozen interface contract.
+# Backward-compatible alias for the durable job record type.
 DurableJobRecord = JobRecord
 
 
@@ -2982,6 +2982,9 @@ class _FileLock:
             (stat.st_dev, stat.st_ino) if stat is not None else None
         )
         self._released = False
+        self._state_lock = threading.RLock()
+        self._renew_stop = threading.Event()
+        self._renew_thread: threading.Thread | None = None
 
     def _current_instance_locked(self) -> os.stat_result | None:
         """Return the lock stat only while this exact lock still owns the path."""
@@ -2999,41 +3002,88 @@ class _FileLock:
             return None
         return current_stat
 
+    def start_renewal(
+        self,
+        *,
+        lease_seconds: float = 60.0,
+        interval: float | None = None,
+    ) -> None:
+        """Keep the durable lease alive while a long operation holds the lock."""
+        with self._state_lock:
+            if self._released:
+                raise JobError("cannot renew a released lock")
+            if self._renew_thread is not None:
+                return
+            wait = (
+                max(0.05, float(lease_seconds) / 3.0)
+                if interval is None
+                else max(0.01, float(interval))
+            )
+            stop = self._renew_stop
+
+            def _loop() -> None:
+                while not stop.wait(wait):
+                    try:
+                        self.renew(lease_seconds)
+                    except JobError:
+                        return
+                    except OSError:
+                        continue
+                    except Exception:  # noqa: BLE001 - never crash a daemon
+                        return
+
+            thread = threading.Thread(
+                target=_loop,
+                name="computemcp-lock-renew",
+                daemon=True,
+            )
+            self._renew_thread = thread
+            thread.start()
+
     def renew(self, lease_seconds: float = 60.0) -> None:
-        if self._released:
-            raise JobError("cannot renew a released lock")
-        if not self.path.parent.is_dir():
-            self._released = True
-            raise JobError("lock ownership lost")
-        with _lock_guard(self.path):
-            if self._current_instance_locked() is None:
+        with self._state_lock:
+            if self._released:
+                raise JobError("cannot renew a released lock")
+            if not self.path.parent.is_dir():
                 self._released = True
                 raise JobError("lock ownership lost")
-            owner = dict(self.owner)
-            owner["lease_until"] = time.time() + float(lease_seconds)
-            _atomic_write_bytes(
-                self.path, json.dumps(owner).encode("utf-8")
-            )
-            try:
-                new_stat = os.lstat(self.path)
-            except OSError:
-                self._released = True
-                raise JobError("lock ownership lost") from None
-            self._stat = (new_stat.st_dev, new_stat.st_ino)
-            self.owner = owner
-
-    def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        if not self.path.parent.is_dir():
-            return
-        with contextlib.suppress(OSError):
             with _lock_guard(self.path):
                 if self._current_instance_locked() is None:
-                    return
-                os.unlink(self.path)
-                _fsync_dir(self.path.parent)
+                    self._released = True
+                    raise JobError("lock ownership lost")
+                owner = dict(self.owner)
+                owner["lease_until"] = time.time() + float(lease_seconds)
+                _atomic_write_bytes(
+                    self.path, json.dumps(owner).encode("utf-8")
+                )
+                try:
+                    new_stat = os.lstat(self.path)
+                except OSError:
+                    self._released = True
+                    raise JobError("lock ownership lost") from None
+                self._stat = (new_stat.st_dev, new_stat.st_ino)
+                self.owner = owner
+
+    def release(self) -> None:
+        self._renew_stop.set()
+        with self._state_lock:
+            if self._released:
+                return
+            self._released = True
+            thread = self._renew_thread
+            if not self.path.parent.is_dir():
+                return
+            with contextlib.suppress(OSError):
+                with _lock_guard(self.path):
+                    if self._current_instance_locked() is None:
+                        return
+                    os.unlink(self.path)
+                    _fsync_dir(self.path.parent)
+        if (
+            thread is not None
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=1.0)
 
     def __enter__(self) -> "_FileLock":
         return self
@@ -3044,10 +3094,41 @@ class _FileLock:
 
 @dataclass(frozen=True)
 class StoreScanError:
-    """Sanitized description of one unreadable/invalid job state entry."""
+    """Sanitized description of one unreadable/invalid job state entry.
+
+    ``target``/``pool_id`` are populated only when they survive in the
+    damaged record or its durable ``submission.json`` sidecar; unknown scope
+    remains fail-closed for every pool.
+    """
 
     job_id: str
     code: str
+    target: str | None = None
+    pool_id: str | None = None
+
+
+def store_scan_error_blocks(
+    error: StoreScanError,
+    *,
+    target: str | None = None,
+    pool_id: str | None = None,
+    pool_members: Iterable[str] = (),
+) -> bool:
+    """Return whether *error* must fail closed for the requested scope."""
+    members = set(pool_members)
+    if error.target is None and error.pool_id is None:
+        return True
+    if target is not None and error.target == target:
+        return True
+    if error.target is not None and error.target in members:
+        return True
+    if pool_id is None:
+        # No pool context: a known different target is unrelated; an entry
+        # whose target is unknown remains fail-closed.
+        return error.target is None
+    if error.pool_id is not None:
+        return error.pool_id == pool_id
+    return False
 
 
 @dataclass(frozen=True)
@@ -3060,6 +3141,24 @@ class JobStoreSnapshot:
     @property
     def complete(self) -> bool:
         return not self.errors
+
+    def blocking_errors(
+        self,
+        *,
+        target: str | None = None,
+        pool_id: str | None = None,
+        pool_members: Iterable[str] = (),
+    ) -> tuple[StoreScanError, ...]:
+        return tuple(
+            error
+            for error in self.errors
+            if store_scan_error_blocks(
+                error,
+                target=target,
+                pool_id=pool_id,
+                pool_members=pool_members,
+            )
+        )
 
     def require_complete(self) -> tuple[JobRecord, ...]:
         if self.errors:
@@ -3119,6 +3218,39 @@ def _immutable_record_identity(record: JobRecord) -> tuple[Any, ...]:
 def unavailable_usage_report(code: str = "state_corrupt") -> dict[str, Any]:
     """Sanitized unavailable report: never numeric/zero remaining capacity."""
     return {"unavailable": True, "code": code}
+
+
+def _sanitized_scope_value(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 256:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return None
+    return text
+
+
+def _stored_scope(
+    payload: object, job_dir: Path
+) -> tuple[str | None, str | None]:
+    target = None
+    pool_id = None
+    if isinstance(payload, Mapping):
+        target = _sanitized_scope_value(payload.get("target"))
+        pool_id = _sanitized_scope_value(payload.get("pool_id"))
+    if target is None or pool_id is None:
+        submission = _read_json(job_dir / "submission.json")
+        if isinstance(submission, Mapping):
+            if target is None:
+                target = _sanitized_scope_value(submission.get("target"))
+            if pool_id is None:
+                pool_id = _sanitized_scope_value(submission.get("pool_id"))
+    return target, pool_id
+
+
+#: Orphaned staging directories older than this are removed during scans.
+_STAGING_TMP_MAX_AGE_SECONDS = 3600.0
 
 
 class JobStore:
@@ -3216,9 +3348,23 @@ class JobStore:
         except OSError:
             entries = []
             errors.append(StoreScanError(job_id="", code="unreadable"))
+        current = time.time()
         for entry in entries:
+            if entry.name.startswith(".tmp-"):
+                try:
+                    if (
+                        entry.is_dir(follow_symlinks=False)
+                        and current
+                        - entry.stat(follow_symlinks=False).st_mtime
+                        >= _STAGING_TMP_MAX_AGE_SECONDS
+                    ):
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                except OSError:
+                    pass
+                continue
             if not _JOB_ID_RE.match(entry.name):
                 continue
+            job_dir = Path(entry.path)
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
@@ -3228,17 +3374,41 @@ class JobStore:
                 errors.append(StoreScanError(entry.name, "unreadable"))
                 continue
             try:
-                payload = _read_job_payload(Path(entry.path) / "job.json")
+                payload = _read_job_payload(job_dir / "job.json")
             except _ScanFailure as exc:
-                errors.append(StoreScanError(entry.name, exc.code))
+                scope_target, scope_pool = _stored_scope(None, job_dir)
+                errors.append(
+                    StoreScanError(
+                        entry.name,
+                        exc.code,
+                        target=scope_target,
+                        pool_id=scope_pool,
+                    )
+                )
                 continue
             except Exception:  # noqa: BLE001 - sanitize every read failure
-                errors.append(StoreScanError(entry.name, "unreadable"))
+                scope_target, scope_pool = _stored_scope(None, job_dir)
+                errors.append(
+                    StoreScanError(
+                        entry.name,
+                        "unreadable",
+                        target=scope_target,
+                        pool_id=scope_pool,
+                    )
+                )
                 continue
             try:
                 records.append(JobRecord.from_dict(payload))
             except Exception:  # noqa: BLE001 - malformed/invalid record schema
-                errors.append(StoreScanError(entry.name, "invalid_record"))
+                scope_target, scope_pool = _stored_scope(payload, job_dir)
+                errors.append(
+                    StoreScanError(
+                        entry.name,
+                        "invalid_record",
+                        target=scope_target,
+                        pool_id=scope_pool,
+                    )
+                )
         records.sort(key=lambda item: item.created_at)
         errors.sort(key=lambda item: (item.job_id, item.code))
         snapshot = JobStoreSnapshot(tuple(records), tuple(errors))
@@ -3251,6 +3421,39 @@ class JobStore:
 
     def list_jobs(self) -> list[JobRecord]:
         return self.scan()
+
+    def prune_staging_dirs(
+        self,
+        *,
+        now: float | None = None,
+        max_age_seconds: float = _STAGING_TMP_MAX_AGE_SECONDS,
+    ) -> int:
+        """Remove stale ``.tmp-*`` publication directories from a hard crash."""
+        if not self.jobs_dir.is_dir():
+            return 0
+        current = time.time() if now is None else float(now)
+        removed = 0
+        try:
+            entries = list(os.scandir(self.jobs_dir))
+        except OSError:
+            return 0
+        for entry in entries:
+            if not entry.name.startswith(".tmp-"):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                mtime = entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                continue
+            if current - mtime < max_age_seconds:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+            if not Path(entry.path).exists():
+                removed += 1
+        if removed:
+            _fsync_dir(self.jobs_dir)
+        return removed
 
     def find_by_scheduler_id(
         self,
@@ -3505,6 +3708,8 @@ class JobStore:
         timeout: float = 10.0,
         lease_seconds: float = 60.0,
         poll_interval: float = 0.01,
+        auto_renew: bool = True,
+        renew_interval: float | None = None,
     ) -> _FileLock:
         """Cross-process, per-target lock around shared-job creation.
 
@@ -3515,6 +3720,9 @@ class JobStore:
         for diagnostics.  It reuses the same ``O_EXCL`` + lease/staleness
         machinery as :meth:`acquire_lock` and :meth:`quota_lock`, so a dead
         holder is recovered after its lease expires or its pid disappears.
+        While held, the lease is renewed automatically so a sender on another
+        host cannot steal the lock during a remote submission that outlives
+        the initial lease.
         """
         if not isinstance(owner, str) or not owner:
             raise JobError("shared lock owner must be a non-empty string")
@@ -3525,6 +3733,8 @@ class JobStore:
             lease_seconds=lease_seconds,
             poll_interval=poll_interval,
             identity=f"shared:{target}:{owner}",
+            auto_renew=auto_renew,
+            renew_interval=renew_interval,
         )
 
     def request_lock_path(
@@ -4173,6 +4383,15 @@ class JobStore:
             if target_policy is not None
             else None
         )
+        pool_members = (
+            {
+                name
+                for name, policy in snapshot.targets.items()
+                if getattr(policy, "resource_pool", None) == pool_id
+            }
+            if pool_id
+            else set()
+        )
         lock_cm: ContextManager[Any]
         if pool_id:
             lock_cm = self.pool_lock(pool_id).hold()
@@ -4180,7 +4399,11 @@ class JobStore:
             lock_cm = self.quota_lock(principal, physical_target)
         with lock_cm:
             store_snapshot = self.snapshot()
-            if not store_snapshot.complete:
+            if store_snapshot.blocking_errors(
+                target=physical_target,
+                pool_id=pool_id,
+                pool_members=pool_members,
+            ):
                 return Admission(ADMISSION_DENIED, code="state_corrupt")
             records = list(store_snapshot.records)
 
@@ -4333,11 +4556,6 @@ class JobStore:
                 active_records.append(record)
 
             if pool_id:
-                pool_members = {
-                    name
-                    for name, policy in snapshot.targets.items()
-                    if getattr(policy, "resource_pool", None) == pool_id
-                }
                 pool_records: list[JobRecord] = []
                 for record in active_records:
                     if record.target in pool_members:
@@ -5694,6 +5912,8 @@ class JobStore:
         lease_seconds: float,
         poll_interval: float,
         identity: str | None = None,
+        auto_renew: bool = False,
+        renew_interval: float | None = None,
     ) -> _FileLock:
         self._ensure_dir(path.parent)
         deadline = time.monotonic() + float(timeout)
@@ -5730,7 +5950,13 @@ class JobStore:
                             _fsync_dir(path.parent)
                             acquired_stat = os.lstat(path)
                 if acquired_stat is not None:
-                    return _FileLock(path, owner, stat=acquired_stat)
+                    lock = _FileLock(path, owner, stat=acquired_stat)
+                    if auto_renew:
+                        lock.start_renewal(
+                            lease_seconds=lease_seconds,
+                            interval=renew_interval,
+                        )
+                    return lock
             finally:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
@@ -6035,8 +6261,21 @@ class RateLimiter:
             events = self._load_events(pool_id, path)
         except _CorruptRateState:
             return RateDecision(False, None, bucket, cost)
-        cutoff = float(now) - self.window_seconds
+        now_value = float(now)
+        clamped = False
+        for entry in events:
+            if entry["t"] > now_value:
+                # A backward wall-clock step must not keep future-dated
+                # events alive until the clock catches up again.
+                entry["t"] = now_value
+                clamped = True
+        cutoff = now_value - self.window_seconds
         retained = [entry for entry in events if entry["t"] > cutoff]
+        if clamped:
+            try:
+                self._save_events(pool_id, path, retained)
+            except OSError:
+                return RateDecision(False, None, bucket, cost)
         policy_snapshot = snapshot if snapshot is not None else self._snapshot
         limit = self._limit_for(pool_id, bucket, policy_snapshot)
         if operator_principal_allowed(policy_snapshot, principal):
@@ -6078,9 +6317,20 @@ class RateLimiter:
             if not operator_principal_allowed(policy_snapshot, entry["principal"])
             and entry["bucket"] == bucket
         ]
+        # A policy snapshot carries a pool-wide budget; reserve half of it
+        # (at least one operation) as each principal's share so one client
+        # cannot monopolise the shared pool budget.  The standalone
+        # ``limits=`` mapping used by direct callers keeps one shared cap.
+        principal_limit = (
+            max(1, limit // 2)
+            if policy_snapshot is not None and limit > 1
+            else limit
+        )
         retry_values: list[int | None] = [
-            self._retry_after_for(principal_events, limit, cost, float(now)),
-            self._retry_after_for(aggregate_events, limit, cost, float(now)),
+            self._retry_after_for(
+                principal_events, principal_limit, cost, now_value
+            ),
+            self._retry_after_for(aggregate_events, limit, cost, now_value),
         ]
         retries = [value for value in retry_values if value is not None]
         if retries:
@@ -7182,7 +7432,10 @@ class JobManager:
         """
         await self.ensure_reconciled()
         request_id = getattr(request, "request_id", None)
-        admission = self.store.reserve_intent(
+        # Store admission takes the pool/job locks and scans the durable
+        # registry; keep that blocking work off the event loop.
+        admission = await asyncio.to_thread(
+            self.store.reserve_intent,
             snapshot,
             request,
             plan,
@@ -7205,12 +7458,17 @@ class JobManager:
         record = admission.record
         token = admission.dispatch_token or ""
         try:
-            decision = self.store.authorize_dispatch(
-                record.job_id, token, snapshot, now=self._now()
+            decision = await asyncio.to_thread(
+                self.store.authorize_dispatch,
+                record.job_id,
+                token,
+                snapshot,
+                now=self._now(),
             )
         except Exception:
             with contextlib.suppress(Exception):
-                self.store.abort_unsent_intent(
+                await asyncio.to_thread(
+                    self.store.abort_unsent_intent,
                     record.job_id,
                     "dispatch_preparation_failed",
                     now=self._now(),
@@ -7230,7 +7488,8 @@ class JobManager:
             try:
                 result = await self._call(self.scheduler.submit, record)
             except SchedulerRejected as exc:
-                self.store.record_rejection(
+                await asyncio.to_thread(
+                    self.store.record_rejection,
                     record.job_id,
                     f"scheduler_rejected: {exc}",
                     now=self._now(),
@@ -7245,7 +7504,8 @@ class JobManager:
                 )
                 raise
             except Exception as exc:  # noqa: BLE001 - ambiguous outcome
-                self.store.record_uncertain(
+                await asyncio.to_thread(
+                    self.store.record_uncertain,
                     record.job_id,
                     code="submit_uncertain",
                     reason=f"submit_error: {exc!r}",
@@ -7254,7 +7514,8 @@ class JobManager:
                 raise SubmissionUncertain(record, exc) from exc
             slurm_job_id, cluster = _split_submit_result(result)
             if not _valid_slurm_id(slurm_job_id):
-                self.store.record_uncertain(
+                await asyncio.to_thread(
+                    self.store.record_uncertain,
                     record.job_id,
                     code="invalid_scheduler_id",
                     reason=f"invalid_scheduler_id: {result!r}",
@@ -7265,9 +7526,37 @@ class JobManager:
                 )
             # ---- crash window: scheduler accepted, numeric id not yet persisted.
             self._phase("after_submit_accept", record)
-            acked = self.store.record_ack(
-                record.job_id, slurm_job_id, cluster, now=self._now()
+            acked = await asyncio.to_thread(
+                self.store.record_ack,
+                record.job_id,
+                slurm_job_id,
+                cluster,
+                now=self._now(),
             )
+            targets_config = (
+                getattr(getattr(snapshot, "config", None), "targets", None)
+                or {}
+            )
+            configured_cluster = target_config_cluster_id(
+                targets_config.get(record.target)
+            )
+            cluster_mismatch = bool(
+                cluster is not None
+                and configured_cluster is not None
+                and str(cluster).strip()
+                != str(configured_cluster).strip()
+            )
+            if cluster_mismatch:
+                # The scheduler accepted the job, so keep its durable binding
+                # and charge, but report the mismatch at submit time instead
+                # of letting every later poll/attach/accounting call fail.
+                acked = await asyncio.to_thread(
+                    self.store.record_uncertain,
+                    acked.job_id,
+                    code="cluster_mismatch",
+                    reason="scheduler cluster does not match configured cluster_id",
+                    now=self._now(),
+                )
             if acked.uncertainty_code in (
                 "accepted_after_terminal",
                 "scheduler_id_conflict",
@@ -7275,6 +7564,14 @@ class JobManager:
                 await self.quota.restore(self.store.scan())
             else:
                 await self.quota.mark(acked.job_id, acked.state)
+            if cluster_mismatch:
+                raise SubmissionUncertain(
+                    acked,
+                    ManagedBindingError(
+                        "cluster_mismatch",
+                        "scheduler cluster does not match configured cluster_id",
+                    ),
+                )
             self._phase("after_submit_persist", acked)
             self._phase("before_response", acked)
             return acked

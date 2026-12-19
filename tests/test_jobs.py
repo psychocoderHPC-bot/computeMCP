@@ -1437,3 +1437,41 @@ def test_stale_lock_cleanup_is_inode_safe_when_instance_replaced(tmp_path):
         lock_path, "wrong-token", expected_stat=live_stat
     )
     assert lock_path.exists()
+
+def test_shared_lock_renews_lease_while_held_and_release_stops_it(tmp_path):
+    store = JobStore(tmp_path / "state")
+    lock = store.shared_lock(
+        "site",
+        "owner-a",
+        timeout=0.5,
+        lease_seconds=0.3,
+        renew_interval=0.05,
+    )
+    try:
+        initial = json.loads(lock.path.read_text(encoding="utf-8"))
+        time.sleep(0.4)
+        renewed = json.loads(lock.path.read_text(encoding="utf-8"))
+        assert renewed["token"] == initial["token"]
+        assert renewed["lease_until"] > initial["lease_until"] + 0.1
+        assert renewed["lease_until"] > time.time() + 0.1
+        path = lock.path
+    finally:
+        lock.release()
+    assert not path.exists()
+    time.sleep(0.15)
+    assert not path.exists()
+
+
+def test_snapshot_prunes_only_stale_tmp_staging_dirs(tmp_path):
+    store = JobStore(tmp_path / "state")
+    stale = store.jobs_dir / ".tmp-job-stale"
+    fresh = store.jobs_dir / ".tmp-job-fresh"
+    stale.mkdir()
+    fresh.mkdir()
+    (stale / "job.json").write_text("{}", encoding="utf-8")
+    old = time.time() - 7200.0
+    os.utime(stale, (old, old))
+    snapshot = store.snapshot()
+    assert snapshot.complete is True
+    assert not stale.exists()
+    assert fresh.exists()

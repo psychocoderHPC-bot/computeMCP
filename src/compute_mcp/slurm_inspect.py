@@ -46,6 +46,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -71,6 +72,7 @@ from .jobs import (
     preset_job_record_authorized,
     scheduler_state_class,
     scheduler_state_is_terminal,
+    store_scan_error_blocks,
     target_config_cluster_id,
     validate_job_id,
     verify_managed_binding_records,
@@ -95,7 +97,7 @@ from .slurm_policy import (
     resolve_partition_selector,
 )
 
-if TYPE_CHECKING:  # pragma: no cover - typing only, bundle types owned by S3b
+if TYPE_CHECKING:  # pragma: no cover - typing only
     from .bundle import RemoteResult
 
 __all__ = [
@@ -127,7 +129,7 @@ _STALE_ALLOWED_OPERATIONS = frozenset(
     {"partitions", "discover_partitions", "jobs"}
 )
 
-# Frozen defaults (see contract section 7 / signoff.yaml).
+# Frozen inspection defaults.
 _DEFAULT_TIMEOUT_SECONDS = 10
 _MAX_TIMEOUT_SECONDS = 120
 _DEFAULT_MAX_OUTPUT_BYTES = 262144
@@ -142,7 +144,12 @@ _DEFAULT_ROUTE_CONCURRENCY = 4
 _DEFAULT_PRINCIPAL_CONCURRENCY = 2
 _DEFAULT_KILL_GRACE_SECONDS = 2.0
 _MAX_RECORDS = 50000
+#: Bound for the expanded parsed-record structure, independent of the raw
+#: helper stdout byte budget (one JSON record per node expands well beyond its
+#: compact scheduler line).
+_MAX_PARSED_RECORD_BYTES = 8 * 1024 * 1024
 _MAX_CACHE_ENTRIES = 256
+_MAX_CACHE_ENTRIES_PER_PRINCIPAL = 64
 _MAX_CURSOR_BYTES = 2048
 
 # Identifier shapes mirror the fixed helper protocol.
@@ -158,6 +165,7 @@ _ELAPSED_RE = re.compile(r"^[0-9:-]{1,32}$")
 _EXIT_CODE_RE = re.compile(r"^[0-9]{1,4}:[0-9]{1,4}$")
 _QOS_RE = re.compile(r"^[A-Za-z0-9_.+-]+(?:,[A-Za-z0-9_.+-]+)*$")
 _OBSERVED_AT_RE = re.compile(r"^[A-Za-z0-9:.+_-]{4,64}$")
+_REMOTE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 _ALLOCATED_STATES = frozenset(
     {"allocated", "completing", "reserved", "busy"}
@@ -273,6 +281,7 @@ class InspectionPage:
     unavailable: bool
     zero_capacity: bool
     selection: Mapping[str, object] | None = None
+    code: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -287,6 +296,8 @@ class InspectionPage:
         }
         if self.selection is not None:
             payload["selection"] = _copy_value(dict(self.selection))
+        if self.code is not None:
+            payload["code"] = self.code
         return payload
 
 
@@ -371,8 +382,15 @@ def _clean_str(
         raise _ProjectionError(f"{field} is too long")
     if not allow_empty and not value:
         raise _ProjectionError(f"{field} is empty")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise _ProjectionError(f"{field} contains control characters")
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            raise _ProjectionError(f"{field} contains control characters")
+        # Reject all Unicode control/format/separator characters too:
+        # C1 controls, bidi overrides, zero-width joiners and line/paragraph
+        # separators are all output-spoofing vectors in projected text.
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            raise _ProjectionError(f"{field} contains control characters")
     return value
 
 
@@ -741,10 +759,10 @@ def _digest(value: Any) -> str:
 def _records_within_bounds(
     records: object,
     *,
-    max_bytes: int,
+    max_bytes: int = _MAX_PARSED_RECORD_BYTES,
     max_records: int = _MAX_RECORDS,
 ) -> tuple[Mapping[str, object], ...]:
-    """Validate a remote record list and bound its size before staging."""
+    """Validate a remote record list and bound its parsed size before staging."""
     if not isinstance(records, (list, tuple)):
         raise _ProjectionError("records must be a list")
     if len(records) > max_records:
@@ -2400,6 +2418,7 @@ class _ViewResult:
     zero_capacity: bool
     node_shapes: tuple[Mapping[str, object], ...]
     entry: _CacheEntry | None = None
+    code: str | None = None
 
 
 @dataclass
@@ -2439,7 +2458,7 @@ def _default_request_factory(
     timeout_s: int,
     max_output_bytes: int,
 ) -> "RemoteResult":
-    """Lazy default factory for the S3b-owned transport dataclasses."""
+    """Lazy default factory for the transport request dataclasses."""
     from .bundle import InspectFilters, InspectRequest
 
     return InspectRequest(
@@ -2459,7 +2478,7 @@ def _default_request_factory(
 
 
 def _default_transport() -> object:
-    """Lazy default transport wiring (S3b owns ``bundle.py``)."""
+    """Lazy default transport wiring."""
     from . import bundle
 
     for name in ("TransportClient", "SlurmOpsTransport"):
@@ -2494,6 +2513,7 @@ class SlurmInspectionService:
         cursor_secret: bytes | str | None = None,
         state_root: str | os.PathLike[str] | None = None,
         cache_max_entries: int = _MAX_CACHE_ENTRIES,
+        cache_max_entries_per_principal: int | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._transport = transport
@@ -2513,7 +2533,26 @@ class SlurmInspectionService:
         self._cache_max_entries = _positive_int(
             cache_max_entries, _MAX_CACHE_ENTRIES
         )
+        if cache_max_entries_per_principal is None:
+            per_principal = max(
+                1,
+                min(
+                    self._cache_max_entries,
+                    _MAX_CACHE_ENTRIES_PER_PRINCIPAL,
+                ),
+            )
+        else:
+            per_principal = _positive_int(
+                cache_max_entries_per_principal,
+                _MAX_CACHE_ENTRIES_PER_PRINCIPAL,
+            )
+        self._cache_max_entries_per_principal = max(
+            1, min(self._cache_max_entries, per_principal)
+        )
         self._cache: dict[tuple[str, str, str, str, str], _CacheEntry] = {}
+        self._inflight: dict[
+            tuple[str, str, str, str, str], asyncio.Task[object]
+        ] = {}
         self._sem_loop: asyncio.AbstractEventLoop | None = None
         self._route_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
         self._principal_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
@@ -2583,10 +2622,24 @@ class SlurmInspectionService:
         key: tuple[str, str, str, str, str],
         entry: _CacheEntry,
     ) -> None:
-        if (
-            key not in self._cache
-            and len(self._cache) >= self._cache_max_entries
+        if key in self._cache:
+            self._cache[key] = entry
+            return
+        principal = key[0]
+        principal_keys = [
+            item for item in self._cache if item[0] == principal
+        ]
+        while (
+            principal_keys
+            and len(principal_keys) >= self._cache_max_entries_per_principal
         ):
+            oldest_key = min(
+                principal_keys,
+                key=lambda item: self._cache[item].fetched_at,
+            )
+            self._cache.pop(oldest_key, None)
+            principal_keys.remove(oldest_key)
+        while len(self._cache) >= self._cache_max_entries:
             oldest_key = min(
                 self._cache, key=lambda item: self._cache[item].fetched_at
             )
@@ -2666,6 +2719,16 @@ class SlurmInspectionService:
         padding = "=" * (-len(text) % 4)
         return base64.urlsafe_b64decode(text + padding)
 
+    @staticmethod
+    def _view_digest(view: _ViewResult) -> str:
+        return _digest(
+            {
+                "observed_at": view.observed_at,
+                "rows": view.rows,
+                "zero_capacity": view.zero_capacity,
+            }
+        )
+
     def _encode_cursor(
         self,
         prepared: _PreparedOperation,
@@ -2674,12 +2737,14 @@ class SlurmInspectionService:
         offset: int,
         when: float,
         ttl: int,
+        digest: str,
     ) -> str:
         payload = {
             "v": 1,
             "b": self._cursor_binding(prepared, snapshot),
             "o": offset,
             "e": when + ttl,
+            "d": digest,
         }
         raw = _canonical_json(payload)
         signature = hmac.new(
@@ -2694,7 +2759,7 @@ class SlurmInspectionService:
         snapshot: PolicySnapshot,
         when: float,
         max_offset: int,
-    ) -> int:
+    ) -> tuple[int, str]:
         invalid = _invalid("invalid cursor")
         if (
             not isinstance(cursor, str)
@@ -2724,16 +2789,23 @@ class SlurmInspectionService:
             raise invalid
         offset = payload.get("o")
         expires = payload.get("e")
+        digest = payload.get("d")
         if isinstance(offset, bool) or not isinstance(offset, int):
             raise invalid
         if offset < 0 or offset > max_offset:
             raise invalid
         if isinstance(expires, bool) or not isinstance(expires, (int, float)):
             raise invalid
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+        ):
+            raise invalid
         expires_f = float(expires)
         if not math.isfinite(expires_f) or when >= expires_f:
             raise invalid
-        return offset
+        return offset, digest
 
     # -- concurrency --------------------------------------------------------
 
@@ -2946,15 +3018,21 @@ class SlurmInspectionService:
             retry_after=max(1, min(60, retry)),
         )
 
+    @staticmethod
+    def _remote_code(value: object) -> str | None:
+        if not isinstance(value, str):
+            return None
+        return value if _REMOTE_CODE_RE.match(value) else None
+
     async def _fetch(
         self,
         prepared: _PreparedOperation,
         snapshot: PolicySnapshot,
         when: float,
-    ) -> _CacheEntry | None:
+    ) -> tuple[_CacheEntry | None, str | None]:
         transport = self._resolve_transport()
         if transport is None:
-            return None
+            return None, None
         transport_target = (
             prepared.target_config
             if prepared.target_config is not None
@@ -2967,7 +3045,7 @@ class SlurmInspectionService:
             prepared.timeout_s,
         )
         if not allowed:
-            return None
+            return None, None
         expected_parser_key = _INSPECT_PARSER_KEYS.get(prepared.helper_kind)
         expected_parser_version = (
             parser_versions.get(expected_parser_key)
@@ -2975,8 +3053,7 @@ class SlurmInspectionService:
             else None
         )
         if parser_versions and not expected_parser_version:
-            return None
-        self._consume_rate(prepared, snapshot, when)
+            return None, None
         try:
             request = self.build_request(
                 request_id="insp-" + uuid.uuid4().hex,
@@ -2986,7 +3063,7 @@ class SlurmInspectionService:
                 max_output_bytes=prepared.max_output_bytes,
             )
         except Exception:
-            return None
+            return None, None
         defaults = getattr(snapshot, "draft_defaults", None)
         grace_raw = getattr(
             defaults,
@@ -3011,46 +3088,85 @@ class SlurmInspectionService:
                     grace=grace,
                 )
         if result is None:
-            return None
+            return None, None
         status = _rget(result, "status", None)
         if not isinstance(status, str) or status not in _VALID_REMOTE_STATUSES:
-            return None
+            return None, None
         if status != "ok":
-            return None
+            return None, self._remote_code(_rget(result, "code", None))
         remote_cost = _rget(result, "remote_cost", None)
         if remote_cost is not None and (
             isinstance(remote_cost, bool)
             or not isinstance(remote_cost, int)
             or remote_cost < 0
         ):
-            return None
+            return None, None
         parser_version = _rget(result, "parser_version", None)
         if parser_version is not None and not isinstance(parser_version, str):
-            return None
+            return None, None
         if expected_parser_version is not None and parser_version != expected_parser_version:
-            return None
+            return None, None
         try:
             observed_at = _validate_observed_at(
                 _rget(result, "observed_at", None)
             )
-            records = _records_within_bounds(
-                _rget(result, "records", None),
-                max_bytes=prepared.max_output_bytes,
-            )
+            # The helper already enforced the raw stdout byte budget.  Parsed
+            # records expand (key names, booleans, integers, nested GPU lists)
+            # and need an independent structural bound.
+            records = _records_within_bounds(_rget(result, "records", None))
             projected = prepared.project(records, observed_at)
             rows = _copy_rows(projected.rows)
             node_shapes = _copy_rows(projected.node_shapes)
         except _ProjectionError:
-            return None
+            return None, None
         if len(rows) > _MAX_RECORDS or len(node_shapes) > _MAX_RECORDS:
-            return None
-        return _CacheEntry(
-            fetched_at=when,
-            observed_at=observed_at,
-            rows=rows,
-            zero_capacity=bool(projected.zero_capacity),
-            node_shapes=node_shapes,
+            return None, None
+        return (
+            _CacheEntry(
+                fetched_at=when,
+                observed_at=observed_at,
+                rows=rows,
+                zero_capacity=bool(projected.zero_capacity),
+                node_shapes=node_shapes,
+            ),
+            None,
         )
+
+    async def _fetch_and_store(
+        self,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        when: float,
+    ) -> tuple[_CacheEntry | None, str | None]:
+        entry, code = await self._fetch(prepared, snapshot, when)
+        if entry is not None:
+            self._store_cache(prepared.cache_key, entry)
+        return entry, code
+
+    async def _fetch_once(
+        self,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        when: float,
+    ) -> tuple[_CacheEntry | None, str | None]:
+        key = prepared.cache_key
+        task = self._inflight.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self._fetch_and_store(prepared, snapshot, when)
+            )
+            self._inflight[key] = task
+
+            def _cleanup(
+                finished: asyncio.Task[object],
+                *,
+                cache_key: tuple[str, str, str, str, str] = key,
+            ) -> None:
+                if self._inflight.get(cache_key) is finished:
+                    self._inflight.pop(cache_key, None)
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)  # type: ignore[return-value]
 
     async def _execute(
         self,
@@ -3058,6 +3174,12 @@ class SlurmInspectionService:
         snapshot: PolicySnapshot,
         when: float,
     ) -> _ViewResult:
+        # Every inspection request consumes budget, including cached replies;
+        # otherwise a client can poll a cached view without ever hitting 429.
+        if prepared.pool_id is not None:
+            await asyncio.to_thread(
+                self._consume_rate, prepared, snapshot, when
+            )
         entry = self._cache.get(prepared.cache_key)
         if entry is not None:
             age = when - entry.fetched_at
@@ -3071,9 +3193,8 @@ class SlurmInspectionService:
                     node_shapes=entry.node_shapes,
                     entry=entry,
                 )
-        fresh = await self._fetch(prepared, snapshot, when)
+        fresh, code = await self._fetch_once(prepared, snapshot, when)
         if fresh is not None:
-            self._store_cache(prepared.cache_key, fresh)
             return _ViewResult(
                 rows=fresh.rows,
                 observed_at=fresh.observed_at,
@@ -3104,6 +3225,7 @@ class SlurmInspectionService:
             zero_capacity=False,
             node_shapes=(),
             entry=None,
+            code=code,
         )
 
     # -- preparation --------------------------------------------------------
@@ -3437,7 +3559,22 @@ class SlurmInspectionService:
         store = self._resolve_store()
         if store is None:
             raise _LocalUnavailable()
-        records = self._store_records_for_inspection(store)
+        pool_members = (
+            {
+                name
+                for name, policy in snapshot.targets.items()
+                if getattr(policy, "resource_pool", None)
+                == target_policy.resource_pool
+            }
+            if target_policy.resource_pool
+            else ()
+        )
+        records = self._store_records_for_inspection(
+            store,
+            target=target,
+            pool_id=target_policy.resource_pool,
+            pool_members=pool_members,
+        )
         operator = operator_principal_allowed(snapshot, principal)
         visible_queues = set(
             _v2_visible_queue_names(
@@ -3677,7 +3814,12 @@ class SlurmInspectionService:
         )
 
     def _store_records_for_inspection(
-        self, store: JobStore
+        self,
+        store: JobStore,
+        *,
+        target: str | None = None,
+        pool_id: str | None = None,
+        pool_members: Sequence[str] = (),
     ) -> list[JobRecord]:
         snapshot_fn = getattr(store, "snapshot", None)
         if callable(snapshot_fn):
@@ -3685,9 +3827,23 @@ class SlurmInspectionService:
                 snapshot = snapshot_fn()
             except Exception:
                 raise _LocalUnavailable()
-            if not getattr(snapshot, "complete", False):
-                raise _LocalUnavailable()
-            if getattr(snapshot, "errors", ()):
+            errors = tuple(getattr(snapshot, "errors", ()) or ())
+            if errors:
+                blocking = [
+                    error
+                    for error in errors
+                    if store_scan_error_blocks(
+                        error,
+                        target=target,
+                        pool_id=pool_id,
+                        pool_members=pool_members,
+                    )
+                ]
+                if blocking or not getattr(snapshot, "complete", False) and not all(
+                    hasattr(error, "code") for error in errors
+                ):
+                    raise _LocalUnavailable()
+            elif not getattr(snapshot, "complete", False):
                 raise _LocalUnavailable()
             try:
                 return list(getattr(snapshot, "records", ()))
@@ -4409,7 +4565,10 @@ class SlurmInspectionService:
             raise _invalid("snapshot must be a PolicySnapshot")
         self._prune_revision(snapshot.revision)
         try:
-            prepared = self._prepare(
+            # Preparation may read the durable job store for jobs/accounting/
+            # diagnose; keep that filesystem work off the event loop.
+            prepared = await asyncio.to_thread(
+                self._prepare,
                 snapshot,
                 principal,
                 target,
@@ -4435,8 +4594,9 @@ class SlurmInspectionService:
             _pagination_settings(snapshot)
         )
         offset = 0
+        expected_digest: str | None = None
         if cursor is not None:
-            offset = self._decode_cursor(
+            offset, expected_digest = self._decode_cursor(
                 cursor, prepared, snapshot, when, max_offset
             )
         view = await self._execute(prepared, snapshot, when)
@@ -4451,7 +4611,13 @@ class SlurmInspectionService:
                 unavailable=True,
                 zero_capacity=False,
                 selection=prepared.selection,
+                code=view.code,
             )
+        if (
+            expected_digest is not None
+            and self._view_digest(view) != expected_digest
+        ):
+            raise _invalid("invalid cursor")
         page_size = min(default_size, maximum)
         end = offset + page_size
         sliced = view.rows[offset:end]
@@ -4463,6 +4629,7 @@ class SlurmInspectionService:
                 offset=end,
                 when=when,
                 ttl=cursor_ttl,
+                digest=self._view_digest(view),
             )
         return InspectionPage(
             operation=operation,
@@ -4491,7 +4658,8 @@ class SlurmInspectionService:
             raise _invalid("snapshot must be a PolicySnapshot")
         self._prune_revision(snapshot.revision)
         try:
-            prepared = self._prepare(
+            prepared = await asyncio.to_thread(
+                self._prepare,
                 snapshot,
                 principal,
                 target,
@@ -4527,9 +4695,13 @@ class SlurmInspectionService:
         )
 
     def _unavailable_diagnosis(
-        self, record: JobRecord, *, stale: bool = False
+        self,
+        record: JobRecord,
+        *,
+        stale: bool = False,
+        code: str | None = None,
     ) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "job_id": getattr(record, "job_id", None),
             "state": None,
             "reason": None,
@@ -4542,6 +4714,9 @@ class SlurmInspectionService:
             "unavailable": True,
             "stale": stale,
         }
+        if code is not None:
+            payload["code"] = code
+        return payload
 
     async def diagnose(
         self,
@@ -4572,7 +4747,9 @@ class SlurmInspectionService:
         except Exception:
             raise _not_found()
         try:
-            authoritative = store.try_load_record(record.job_id)
+            authoritative = await asyncio.to_thread(
+                store.try_load_record, record.job_id
+            )
         except Exception:
             authoritative = None
         if authoritative is None:
@@ -4603,7 +4780,9 @@ class SlurmInspectionService:
             return self._unavailable_diagnosis(authoritative)
         view = await self._execute(prepared, snapshot, when)
         if view.unavailable or not view.rows:
-            return self._unavailable_diagnosis(authoritative)
+            return self._unavailable_diagnosis(
+                authoritative, code=view.code
+            )
         mapping = dict(_copy_rows(view.rows[:1])[0])
         mapping["stale"] = view.stale
         return mapping

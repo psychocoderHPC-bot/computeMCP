@@ -2723,3 +2723,242 @@ def test_pool_admission_fails_closed_on_canonical_nonmember_unpriced_record(
     store.record_terminal(record.job_id, "operator_cleanup", now=11.0)
     admitted = store.reserve_intent(snapshot, new_req, new_plan, now=12.0)
     assert admitted.status == "reserved"
+
+# ---------------------------------------------------------------------------
+# Regression coverage: rate clock, fair share, scoped corruption, submit
+# ---------------------------------------------------------------------------
+
+
+def test_rate_limiter_clamps_future_events_after_clock_stepback(tmp_path):
+    limits = {"site": {"submissions": 1, "inspections": 1, "tests": 1}}
+    limiter = jobs.RateLimiter(tmp_path / "state", limits=limits)
+    assert limiter.consume("site", "A", "submissions", 1, now=2000.0).allowed
+    # The wall clock steps one hour backwards: the event at t=2000 becomes
+    # future-dated and must be clamped to the current clock instead of
+    # pinning the bucket until 2060.
+    denied = limiter.consume("site", "A", "submissions", 1, now=1000.0)
+    assert denied.allowed is False
+    assert denied.retry_after == 60
+    assert limiter.consume("site", "A", "submissions", 1, now=1061.0).allowed
+
+
+def test_rate_limiter_gives_each_principal_a_share_below_pool_budget(tmp_path):
+    raw = v2_raw()
+    raw["resource_pools"]["pool"]["max-inspections-per-minute"] = 4
+    _, snapshot = snapshot_for(raw)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    assert limiter.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    assert limiter.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    denied_a = limiter.consume("pool", "A", "inspections", 1, now=100.0)
+    assert denied_a.allowed is False
+    assert denied_a.retry_after == 60
+    # Half the aggregate budget remains available for another principal.
+    assert limiter.consume("pool", "B", "inspections", 1, now=100.0).allowed
+    assert limiter.consume("pool", "B", "inspections", 1, now=100.0).allowed
+    denied_c = limiter.consume("pool", "C", "inspections", 1, now=100.0)
+    assert denied_c.allowed is False
+    assert denied_c.retry_after == 60
+
+
+def test_corrupt_store_scope_uses_surviving_target_and_pool(tmp_path):
+    _, snapshot = snapshot_for(v2_raw())
+    store = JobStore(tmp_path / "state")
+    corrupt_id = jobs.new_job_id()
+    corrupt_dir = store.jobs_dir / corrupt_id
+    corrupt_dir.mkdir()
+    (corrupt_dir / "job.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "schema_version": 2,
+                "job_id": corrupt_id,
+                "request_id": "corrupt-scope",
+                "owner_client_id": "B",
+                "target": "other-target",
+                "kind": "private",
+                "pool_id": "other-pool",
+            }
+        ),
+        encoding="utf-8",
+    )
+    sidecar_id = jobs.new_job_id()
+    sidecar_dir = store.jobs_dir / sidecar_id
+    sidecar_dir.mkdir()
+    (sidecar_dir / "job.json").write_text("{not json", encoding="utf-8")
+    (sidecar_dir / "submission.json").write_text(
+        json.dumps({"target": "other-target", "pool_id": "other-pool"}),
+        encoding="utf-8",
+    )
+    scan = store.snapshot()
+    scopes = {
+        item.job_id: (item.target, item.pool_id) for item in scan.errors
+    }
+    assert scopes[corrupt_id] == ("other-target", "other-pool")
+    assert scopes[sidecar_id] == ("other-target", "other-pool")
+    assert not scan.blocking_errors(
+        target="site", pool_id="pool", pool_members={"site"}
+    )
+    assert scan.blocking_errors(
+        target="other-target",
+        pool_id="other-pool",
+        pool_members={"other-target"},
+    )
+
+    request_ok = request("A", request_id="scope-ok")
+    plan_ok = plan_for(snapshot, "A", request_id="scope-ok")
+    admitted = store.reserve_intent(
+        snapshot, request_ok, plan_ok, now=100.0
+    )
+    assert admitted.status == "reserved"
+
+    # A corrupt record scoped to the requested pool still fails closed.
+    same_id = jobs.new_job_id()
+    same_dir = store.jobs_dir / same_id
+    same_dir.mkdir()
+    (same_dir / "job.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "schema_version": 2,
+                "job_id": same_id,
+                "request_id": "corrupt-same-pool",
+                "owner_client_id": "A",
+                "target": "site",
+                "kind": "private",
+                "pool_id": "pool",
+            }
+        ),
+        encoding="utf-8",
+    )
+    request_denied = request("A", request_id="scope-denied")
+    plan_denied = plan_for(snapshot, "A", request_id="scope-denied")
+    denied = store.reserve_intent(
+        snapshot, request_denied, plan_denied, now=101.0
+    )
+    assert denied.status == "denied"
+    assert denied.code == "state_corrupt"
+
+
+def test_managed_submit_reports_scheduler_cluster_mismatch(tmp_path):
+    raw = v2_raw()
+    raw["targets"]["site"]["cluster_id"] = "cluster-1"
+    _, snapshot = snapshot_for(raw)
+
+    class ClusterScheduler(RecordingScheduler):
+        def __init__(self, cluster: str) -> None:
+            super().__init__()
+            self.cluster = cluster
+
+        def submit(self, record: JobRecord) -> str:
+            return f"{super().submit(record)};{self.cluster}"
+
+    plan_input = request(
+        "A", queue="q1", environment="dev", request_id="cluster-mismatch"
+    )
+    plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+    manager, scheduler, store = make_manager(
+        tmp_path / "mismatch", ClusterScheduler("cluster-other")
+    )
+    with pytest.raises(SubmissionUncertain) as excinfo:
+        asyncio.run(
+            manager.submit_managed(
+                plan,
+                plan_input,
+                snapshot,
+                settings_factory=settings_factory,
+            )
+        )
+    assert getattr(excinfo.value.cause, "code", None) == "cluster_mismatch"
+    record = store.load_record(excinfo.value.record.job_id)
+    assert record.slurm_job_id is not None
+    assert record.cluster == "cluster-other"
+    assert record.charged is True
+    assert record.uncertainty_code == "cluster_mismatch"
+    assert scheduler.submit_calls == 1
+
+    # Matching scheduler cluster name is accepted normally.
+    ok_input = request(
+        "A", queue="q1", environment="dev", request_id="cluster-match"
+    )
+    ok_plan = resolve_effective_plan(snapshot, ok_input, mode="submit")
+    ok_manager, _, _ = make_manager(
+        tmp_path / "matching", ClusterScheduler("cluster-1")
+    )
+    accepted = asyncio.run(
+        ok_manager.submit_managed(
+            ok_plan,
+            ok_input,
+            snapshot,
+            settings_factory=settings_factory,
+        )
+    )
+    assert accepted.cluster == "cluster-1"
+    assert accepted.state == jobs.PENDING
+    assert accepted.uncertainty_code is None
+
+
+@pytest.mark.asyncio
+async def test_submit_managed_offloads_reserve_intent_from_event_loop(
+    tmp_path, monkeypatch
+):
+    _, snapshot = snapshot_for(v2_raw())
+    manager, scheduler, store = make_manager(tmp_path / "state")
+    plan_input = request(
+        "A", queue="q1", environment="dev", request_id="hb-submit"
+    )
+    plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+    real_reserve = store.reserve_intent
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_reserve(*args, **kwargs):
+        entered.set()
+        if not release.wait(5.0):
+            raise RuntimeError("reserve test block timed out")
+        return real_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(store, "reserve_intent", blocking_reserve)
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.005)
+
+    hb_task = asyncio.create_task(heartbeat())
+    submit_task = None
+    try:
+        submit_task = asyncio.create_task(
+            manager.submit_managed(
+                plan,
+                plan_input,
+                snapshot,
+                settings_factory=settings_factory,
+            )
+        )
+        for _ in range(1000):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.002)
+        assert entered.is_set()
+        before = ticks
+        await asyncio.sleep(0.05)
+        assert ticks - before >= 3
+        release.set()
+        record = await asyncio.wait_for(submit_task, 5.0)
+    finally:
+        release.set()
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
+        if submit_task is not None and not submit_task.done():
+            submit_task.cancel()
+            try:
+                await submit_task
+            except (asyncio.CancelledError, Exception):
+                pass
+    assert record.state == jobs.PENDING
+    assert scheduler.submit_calls == 1
