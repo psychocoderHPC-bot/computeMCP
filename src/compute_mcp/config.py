@@ -270,7 +270,8 @@ class ContainerConfig:
     accepted alias and is normalized to ``"compute"``.
 
     ``cpus`` and ``memory_mib`` limit a Docker container; ``0`` means no limit
-    and ``None`` leaves the helper's default.
+    and ``None`` leaves the helper's default.  ``docker_args`` are further
+    ``docker create`` flags, checked by :mod:`compute_mcp.docker_args`.
     """
 
     runtime: str
@@ -282,6 +283,7 @@ class ContainerConfig:
     build_location: str = "login"
     cpus: int | None = None
     memory_mib: int | None = None
+    docker_args: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.runtime not in ("apptainer", "docker"):
@@ -608,6 +610,7 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
             "build-location",
             "cpus",
             "memory",
+            "docker-args",
         }
     )
     if unknown:
@@ -615,6 +618,9 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
     runtime = value.get("runtime")
     if runtime is None:
         raise ConfigError(f"{key} requires 'runtime'")
+    from .docker_args import parse_docker_args  # docker_args imports this module
+
+    memory_mib = _container_memory(key, runtime, value.get("memory"))
     return ContainerConfig(
         runtime=runtime,
         storage_root=value.get("storage-root"),
@@ -624,7 +630,8 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
         sandbox=bool(value.get("sandbox", False)),
         build_location=value.get("build-location", "login"),
         cpus=_container_cpus(key, runtime, value.get("cpus")),
-        memory_mib=_container_memory(key, runtime, value.get("memory")),
+        memory_mib=memory_mib,
+        docker_args=parse_docker_args(key, runtime, value.get("docker-args"), memory_mib),
     )
 
 
@@ -797,6 +804,12 @@ class TargetConfig:
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"target {self.name!r} {name} must be a non-empty string")
+        if self.container is not None and self.container.docker_args and self.slurm:
+            raise ConfigError(
+                f"target {self.name!r} container docker-args cannot be used with "
+                "Slurm: like cpus and memory they apply only to a container outside "
+                "Slurm, where no allocation decides the resources"
+            )
         if self.provision_command and self.transport.kind != "tunnel":
             raise ConfigError(
                 f"target {self.name!r} provision_command requires tunnel transport"
@@ -1141,7 +1154,16 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
 # What an environment may set.  Everything else describes the machine or the
 # login and therefore comes from the target.
 _ENVIRONMENT_CONTAINER_KEYS = frozenset(
-    {"image", "gpus", "host-home", "sandbox", "build-location", "cpus", "memory"}
+    {
+        "image",
+        "gpus",
+        "host-home",
+        "sandbox",
+        "build-location",
+        "cpus",
+        "memory",
+        "docker-args",
+    }
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
     {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}

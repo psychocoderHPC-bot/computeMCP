@@ -355,6 +355,13 @@ case "$CMD" in
                 case "$FORMAT" in
                     *owner-uid*) cat "$(ctr_dir "$NAME")/owner" ;;
                     *org.computemcp.system*) cat "$(ctr_dir "$NAME")/system" ;;
+                    *org.computemcp.docker-args*)
+                        if [ -f "$(ctr_dir "$NAME")/docker-args" ]; then
+                            cat "$(ctr_dir "$NAME")/docker-args"
+                        else
+                            echo "<no value>"
+                        fi
+                        ;;
                     *HostConfig.NanoCpus*)
                         printf '%s\n' "${DOCKER_STUB_LIMITS:-1000000000 21474836480}"
                         ;;
@@ -379,10 +386,14 @@ case "$CMD" in
         ;;
     create)
         NAME=""
+        DOCKER_ARGS_LABEL=""
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) NAME="$2"; shift 2 ;;
-                --label) shift 2 ;;
+                --label)
+                    case "$2" in org.computemcp.docker-args=*) DOCKER_ARGS_LABEL="${2#*=}" ;; esac
+                    shift 2
+                    ;;
                 --publish|--mount|--env|--memory|--cpus|--device|--security-opt|--group-add|--restart) shift 2 ;;
                 *) shift ;;
             esac
@@ -390,6 +401,11 @@ case "$CMD" in
         mkdir -p "$(ctr_dir "$NAME")"
         echo "$(id -u)" > "$(ctr_dir "$NAME")/owner"
         echo "${COMPUTEMCP_SYSTEM:-computemcp}" > "$(ctr_dir "$NAME")/system"
+        printf '%s' "$DOCKER_ARGS_LABEL" > "$(ctr_dir "$NAME")/docker-args"
+        exit 0
+        ;;
+    rm)
+        rm -rf "$(ctr_dir "$1")"
         exit 0
         ;;
     cp) exit 0 ;;
@@ -3243,6 +3259,85 @@ def test_docker_existing_container_gets_changed_limits(tmp_path, stubs, limits, 
         assert updates == []
     else:
         assert len(updates) == 1 and f"docker update {update} " in updates[0], updates
+
+
+def _docker_runs(tmp_path, stubs, runs, *, limits="0 0"):
+    """Run the helper actions in order; per run the docker calls and stderr."""
+    container_port = _free_port()
+    workdir = tmp_path / "dockerargs"
+    workdir.mkdir()
+    env = _base_env("argstest", workdir / "storage", container_port)
+    env["DOCKER_STUB_PUBLISHED_PORT"] = str(_published_port(container_port))
+    env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
+    env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
+    env["DOCKER_STUB_LIMITS"] = limits
+    env["PATH"] = stubs.direct.shell_path
+    out = []
+    try:
+        for action, extra in runs:
+            (workdir / "docker.log").write_text("")
+            result = subprocess.run(
+                ["bash", str(PROVISION), action],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env={**env, **extra},
+                cwd=workdir,
+            )
+            assert result.returncode == 0, (result.returncode, result.stderr)
+            out.append(((workdir / "docker.log").read_text().splitlines(), result.stderr))
+        return out
+    finally:
+        _cleanup()
+
+
+_ARGS = {"COMPUTEMCP_CONTAINER_DOCKER_ARGS": "--memory-swap=2g\n--shm-size=1g"}
+
+
+def test_docker_args_come_last_in_create(tmp_path, stubs):
+    """Last, so the user's --memory-swap replaces Docker's default swap."""
+    [(log, _)] = _docker_runs(
+        tmp_path, stubs, [("provision", {**_ARGS, "COMPUTEMCP_CONTAINER_MEMORY_MIB": "2048"})]
+    )
+    create = next(line for line in log if line.startswith("docker create"))
+    assert "--memory 2048m" in create
+    assert create.endswith("--memory-swap=2g --shm-size=1g computemcp-argstest:latest"), create
+
+
+def test_changed_docker_args_recreate_a_stopped_container(tmp_path, stubs):
+    runs = _docker_runs(tmp_path, stubs, [("provision", {}), ("stop", {}), ("provision", _ARGS)])
+    log, stderr = runs[-1]
+    assert any(line.startswith("docker rm ") for line in log), log
+    create = next(line for line in log if line.startswith("docker create"))
+    assert "--memory-swap=2g --shm-size=1g" in create
+    assert "recreating it. Only its home directory is kept." in stderr
+
+
+def test_changed_docker_args_wait_for_the_restart_of_a_running_container(tmp_path, stubs):
+    runs = _docker_runs(tmp_path, stubs, [("provision", {}), ("provision", _ARGS)])
+    log, stderr = runs[-1]
+    assert not any(line.startswith(("docker rm ", "docker create")) for line in log), log
+    assert "they take effect when it is restarted" in stderr
+
+
+def test_same_docker_args_keep_the_container(tmp_path, stubs):
+    runs = _docker_runs(tmp_path, stubs, [("provision", _ARGS), ("stop", {}), ("provision", _ARGS)])
+    log, stderr = runs[-1]
+    assert not any(line.startswith(("docker rm ", "docker create")) for line in log), log
+    assert "docker-args" not in stderr
+
+
+def test_docker_update_keeps_the_configured_swap(tmp_path, stubs):
+    """A changed memory limit must not bring back twice the memory as swap."""
+    first = {**_ARGS, "COMPUTEMCP_CONTAINER_MEMORY_MIB": "2048"}
+    again = {**_ARGS, "COMPUTEMCP_CONTAINER_MEMORY_MIB": "1024"}
+    runs = _docker_runs(
+        tmp_path, stubs, [("provision", first), ("stop", {}), ("provision", again)],
+        limits="1000000000 2147483648",
+    )
+    log, _ = runs[-1]
+    updates = [line for line in log if line.startswith("docker update")]
+    assert len(updates) == 1 and "--memory 1024m --memory-swap 2g " in updates[0], updates
 
 
 # --- Dynamic relay-port allocation -----------------------------------------

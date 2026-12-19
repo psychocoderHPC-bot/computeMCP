@@ -128,6 +128,42 @@ def test_invalid_container_limits_are_a_load_error(config_file, line):
         load_config(config_file)
 
 
+def test_docker_args_are_inherited_and_overridden(config_file):
+    from compute_mcp.gateway import _container_env_fields
+
+    def args(target):
+        return _container_env_fields(target)["COMPUTEMCP_CONTAINER_DOCKER_ARGS"]
+
+    config_file.write_text(
+        config_file.read_text()
+        .replace(
+            "[targets.host.container]\n",
+            '[targets.host.container]\nmemory = "2G"\n'
+            'docker-args = ["--memory-swap=2g", "--shm-size=1g"]\n',
+        )
+        .replace("idle_stop = 60\n", "idle_stop = 60\ndocker-args = []\n")
+    )
+    default, a, b = load_config(config_file).targets.values()
+    assert args(default) == args(a) == "--memory-swap=2g\n--shm-size=1g"
+    assert args(b) == ""
+
+
+def test_refused_docker_args_name_every_flag_and_reason(config_file):
+    config_file.write_text(
+        config_file.read_text().replace(
+            "idle_stop = 60\n",
+            'idle_stop = 60\ndocker-args = ["--privileged", "-v=/:/host", "--shm-size=1g"]\n',
+        )
+    )
+    with pytest.raises(ConfigError) as error:
+        load_config(config_file)
+    text = str(error.value)
+    assert "environment" in text or "host.b" in text
+    assert "--privileged is not allowed: it gives the container access to the host" in text
+    assert "write --volume=..." in text
+    assert "--shm-size" not in text
+
+
 def test_access_to_environments_is_explicit(config_file):
     clients = load_config(config_file).clients
     assert clients["one"].may_access("host.a")
@@ -492,6 +528,7 @@ async def test_status_names_the_machine_of_an_environment(machine, make_gateway)
     assert gateway.public_status("host.a")["container_limits"] == {
         "cpus": None,
         "memory_mib": None,
+        "docker_args": [],
     }
     assert gateway.public_status("host")["environment_of"] is None
 
