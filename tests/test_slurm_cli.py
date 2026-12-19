@@ -1397,3 +1397,51 @@ def test_legacy_builder_payloads_unchanged_when_v2_arguments_omitted():
         "overrides": {"nodes": 2},
     }
     assert build_sbatch_test_body(queue="short") == {"queue": "short"}
+
+
+def test_render_inspection_page_diagnose_includes_stale_column():
+    from compute_mcp.slurm_cli import render_inspection_page
+
+    page = {
+        "observed_at": "2026-12-17T12:00:00Z",
+        "stale": False,
+        "unavailable": False,
+        "zero_capacity": False,
+        "rows": [
+            {
+                "job_id": "J1",
+                "state": "PENDING",
+                "reason": "Resources",
+                "estimated_start": None,
+                "observed_at": "2026-12-17T12:00:00Z",
+                "unavailable": False,
+                "suggestion": "wait",
+                "stale": True,
+            },
+            {
+                "job_id": "J2",
+                "state": "RUNNING",
+            },
+        ],
+    }
+    lines = render_inspection_page("diagnose", page).splitlines()
+    header = lines[0].split()
+    assert header == [
+        "JOB_ID",
+        "STATE",
+        "REASON",
+        "ESTIMATED_START",
+        "OBSERVED_AT",
+        "UNAVAILABLE",
+        "STALE",
+        "SUGGESTION",
+    ]
+    # A row carrying the mapping's stale flag renders it; a legacy/partial row
+    # without the key falls back to the empty placeholder instead of failing.
+    assert lines[1].split() == [
+        "J1", "PENDING", "Resources", "-", "2026-12-17T12:00:00Z",
+        "false", "true", "wait",
+    ]
+    assert lines[2].split() == [
+        "J2", "RUNNING", "-", "-", "-", "-", "-", "-",
+    ]

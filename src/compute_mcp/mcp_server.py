@@ -789,8 +789,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         canonical path. There is no separate `preset` tool argument.
 
         `overrides` maps to the gateway's allocation overrides (`--set`).
-        Keys are retained and explicitly supplied null, boolean, container or
-        unknown values are rejected instead of being treated as omitted.
+        Known keys are retained with their explicitly supplied value and type
+        (including null, boolean, float and container values), which are
+        forwarded to the gateway so lock-aware validation returns
+        `preset_locked` with its safe `path`/`reason` (`invalid_value` or
+        `unsupported_precision`) or the gateway's normal validation error
+        instead of silently omitting them. Unknown override keys are rejected.
         A multi-node allocation reserves all requested nodes, but computeMCP
         launches the container and relay on the first allocated node only;
         per-node container steps and system MPI are deferred (the allocation
@@ -832,6 +836,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                 walltime=walltime,
                 request_id=request_id if kind == "private" else None,
                 supplied=supplied,
+                preserve_overrides=True,
             )
         )
         requested_nodes = (
@@ -923,6 +928,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                 walltime=walltime,
                 kind=kind,
                 supplied=supplied,
+                preserve_overrides=True,
             )
         )
         result = await _request_structured(

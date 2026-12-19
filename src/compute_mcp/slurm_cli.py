@@ -142,6 +142,7 @@ _DIAGNOSE_HEADER = (
     "ESTIMATED_START",
     "OBSERVED_AT",
     "UNAVAILABLE",
+    "STALE",
     "SUGGESTION",
 )
 
@@ -241,21 +242,31 @@ def validate_target_selector(value: object, field: str = "target") -> str:
         raise _invalid(f"'{field}' must be a valid target or alias name") from exc
 
 
-def validate_overrides(overrides: object) -> dict[str, object] | None:
+def validate_overrides(
+    overrides: object, *, preserve_values: bool = False
+) -> dict[str, object] | None:
     """Strict structural validation of typed allocation overrides.
 
     The gateway remains the authority for ranges, memory units and policy
     bounds; this helper prevents raw/unknown keys and nested values from being
-    sent through any interface.
+    sent through any interface.  When ``preserve_values`` is true, known keys
+    keep their original JSON value and type (including explicit null, boolean,
+    float and container values) so the gateway can perform lock-aware
+    validation and return ``preset_locked`` with its safe ``path``/``reason``
+    (or its normal validation error) instead of a local rejection.
     """
     if overrides is None:
         return None
     if not isinstance(overrides, Mapping):
         raise _invalid("overrides must be an object")
-    normalized: dict[str, object] = {}
     for key in overrides:
         if not isinstance(key, str) or key not in _ALLOWED_OVERRIDE_KEYS:
             raise _invalid("unsupported override field")
+    normalized: dict[str, object] = {}
+    if preserve_values:
+        for key in sorted(overrides):
+            normalized[key] = overrides[key]
+        return normalized
     for key in sorted(overrides):
         value = overrides[key]
         if value is None:
@@ -415,6 +426,7 @@ def build_plan_body(
     request_id: str | None = None,
     kind: str | None = None,
     supplied: object = None,
+    preserve_overrides: bool = False,
 ) -> dict[str, object] | None:
     """Build the preview/sbatch/shared body with the managed selectors added.
 
@@ -428,7 +440,9 @@ def build_plan_body(
     supplied field with ``None`` is serialized as explicit JSON null rather
     than silently omitted, so a gateway lock check can reject null instead of
     treating it as absent.  Existing callers that omit ``supplied`` keep the
-    legacy omit-when-None behavior.
+    legacy omit-when-None behavior.  ``preserve_overrides`` forwards known
+    override values and their types unchanged (including an explicit null
+    ``overrides``) so the gateway performs lock-aware validation.
     """
     supplied_names = frozenset(supplied) if supplied is not None else frozenset()
 
@@ -439,11 +453,16 @@ def build_plan_body(
 
     body: dict[str, object] = {}
     if overrides is not None:
-        validated = validate_overrides(overrides)
+        validated = validate_overrides(
+            overrides, preserve_values=preserve_overrides
+        )
         if validated is not None and (validated or was_supplied("overrides")):
             body["set"] = validated
     elif was_supplied("overrides"):
-        raise _invalid("overrides must not be null")
+        if preserve_overrides:
+            body["set"] = None
+        else:
+            raise _invalid("overrides must not be null")
     if root_mode is not None:
         if not isinstance(root_mode, str) or root_mode not in ("fakeroot", "clean"):
             raise _invalid("root_mode must be 'fakeroot' or 'clean'")

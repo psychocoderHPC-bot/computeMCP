@@ -642,6 +642,14 @@ def _validate_request_id_namespace(
         args.request_id = option
 
 
+class _TrackedTimeoutAction(argparse.Action):
+    """Record that a subcommand ``--timeout`` was explicitly supplied."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_action_timeout_supplied", True)
+
+
 class _ControlArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that accepts leading-dash enrollment request ids."""
 
@@ -687,10 +695,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
-    sub.add_parser("status", help="show targets and their state")
+    p = sub.add_parser(
+        "status", help="show targets and their state, or one target in detail"
+    )
+    p.add_argument(
+        "target", nargs="?", default=None,
+        help="show detail for one target (default: all targets)",
+    )
     sub.add_parser("targets", help="list target names")
     sub.add_parser("clients", help="list clients, ACLs and live sessions")
-    sub.add_parser("sessions", help="list live sessions (all clients)")
+    p = sub.add_parser(
+        "sessions",
+        help="list live sessions (caller-scoped; --all/--client for admins)",
+    )
+    p.add_argument(
+        "target", nargs="?", default=None, help="limit to one target"
+    )
+    p.add_argument(
+        "--client", dest="session_client", default=None, metavar="NAME",
+        help="show sessions for one client (admin only)",
+    )
+    p.add_argument(
+        "--all", dest="session_all", action="store_true",
+        help="show sessions for all clients (admin only)",
+    )
     sub.add_parser("reload", help="reload the gateway configuration")
     sub.add_parser("enrollments", help="list pending enrollment requests (admin)")
 
@@ -1057,8 +1085,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("job-wait", help="wait until a job is ready or terminal")
     p.add_argument("job_id")
     p.add_argument(
-        "--timeout", dest="action_timeout", type=float, default=30.0,
-        metavar="SECONDS",
+        "--timeout", dest="action_timeout", action=_TrackedTimeoutAction,
+        type=float, default=30.0, metavar="SECONDS",
         help="maximum wait in seconds (default: 30); the job is left intact",
     )
 
@@ -1461,8 +1489,19 @@ async def _run(args: argparse.Namespace) -> int:
             body = await control.request("GET", "/v1/targets")
             _emit(args, body, lambda b: "\n".join(t["name"] for t in b["targets"]))
         elif cmd == "status":
-            body = await control.request("GET", "/v1/targets")
-            _emit_status(args, body)
+            if getattr(args, "target", None):
+                target = _checked_selector(args.target)
+                _reject_alias_surface(
+                    config, target, command="status",
+                    client_id=getattr(args, "client", None),
+                )
+                body = await control.request(
+                    "GET", f"/v1/targets/{urllib.parse.quote(target)}"
+                )
+                _emit_status_detail(args, body)
+            else:
+                body = await control.request("GET", "/v1/targets")
+                _emit_status(args, body)
         elif cmd == "clients":
             body = await control.request("GET", "/v1/clients")
             _emit_clients(args, body)
@@ -1470,7 +1509,17 @@ async def _run(args: argparse.Namespace) -> int:
             body = await control.request("GET", f"/v1/clients/{args.name}")
             _emit_client(args, body)
         elif cmd == "sessions":
-            body = await control.request("GET", "/v1/sessions?all=true")
+            params = []
+            if getattr(args, "target", None):
+                params.append(("target", args.target))
+            if getattr(args, "session_all", False):
+                params.append(("all", "true"))
+            if getattr(args, "session_client", None):
+                params.append(("client", args.session_client))
+            path = "/v1/sessions"
+            if params:
+                path += "?" + urllib.parse.urlencode(params)
+            body = await control.request("GET", path)
             _emit_sessions(args, body)
         elif cmd == "reload":
             body = await control.request("POST", "/v1/reload")
@@ -1813,6 +1862,11 @@ async def _run(args: argparse.Namespace) -> int:
             _emit_job(args, body)
         elif cmd == "job-wait":
             wait_for = args.action_timeout
+            if (
+                not getattr(args, "_action_timeout_supplied", False)
+                and getattr(args, "timeout", None) is not None
+            ):
+                wait_for = args.timeout
             if wait_for is None:
                 wait_for = 30.0
             if (
@@ -2070,6 +2124,35 @@ def _job_lines(job: dict) -> list[str]:
         f"node: {job.get('node') or '-'}",
         f"terminal_reason: {job.get('terminal_reason') or '-'}",
     ]
+    # Additive readiness fields when present in the payload/record.  Preserve
+    # existing output for legacy records that do not carry them.
+    rendered_readiness: set[str] = set()
+    for key in (
+        "scheduler_running",
+        "endpoint_published",
+        "authenticated_ready",
+    ):
+        if key in job and job.get(key) is not None:
+            lines.append(f"{key}: {_preview_display(job.get(key))}")
+            rendered_readiness.add(key)
+    readiness = job.get("readiness")
+    if isinstance(readiness, dict):
+        for key in (
+            "scheduler_running",
+            "endpoint_published",
+            "authenticated_ready",
+        ):
+            if (
+                key not in rendered_readiness
+                and key in readiness
+                and readiness.get(key) is not None
+            ):
+                lines.append(f"{key}: {_preview_display(readiness.get(key))}")
+        if readiness.get("state") is not None:
+            lines.append(
+                "readiness.state: "
+                f"{_display_text(readiness.get('state')) or '-'}"
+            )
     # Additive v2 selection fields only when present; deployment_identity is
     # internal (host pin and protected paths) and is never rendered.
     for key in ("environment", "deployment_id", "recipe_build_revision"):
@@ -2480,6 +2563,57 @@ def _emit_status(args, body: dict) -> None:
                 print(f"usage ({t['name']}):")
                 for line in lines:
                     print(line)
+
+
+_STATUS_DETAIL_ORDER = (
+    "name",
+    "state",
+    "active_route",
+    "local_port",
+    "provisioned_endpoint",
+    "last_error",
+    "connected_since",
+    "awaiting_factor",
+    "needs_refresh",
+    "clients",
+    "sharing",
+    "node_info",
+    "agent",
+    "environment_of",
+    "container_limits",
+    "job_transport",
+    "shared_job_id",
+    "resolved_plan",
+    "resolved_overrides",
+    "usage",
+    "effective_rights",
+    "slurm_capabilities",
+)
+
+
+def _status_detail_value(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (Mapping, list, tuple)):
+        rendered = json.dumps(value, sort_keys=True, default=str)
+        return _display_text(rendered) or "-"
+    return _display_text(value) or "-"
+
+
+def _emit_status_detail(args, body: dict) -> None:
+    """Print one target status mapping as labeled detail lines."""
+    if args.json:
+        print(json.dumps(body, indent=2))
+        return
+    seen: set[str] = set()
+    for key in _STATUS_DETAIL_ORDER:
+        if key in body:
+            print(f"{key}: {_status_detail_value(body.get(key))}")
+            seen.add(key)
+    for key in sorted(key for key in body if key not in seen):
+        print(f"{key}: {_status_detail_value(body.get(key))}")
 
 
 def _render_enrollments(body: dict) -> str:

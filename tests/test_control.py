@@ -66,7 +66,9 @@ def test_parser_accepts_all_commands():
     parser = build_parser()
     base = ["--config", "x.toml"]
     for argv in (
-        ["status"], ["targets"], ["clients"], ["sessions"], ["reload"],
+        ["status"], ["status", "hal"], ["targets"], ["clients"],
+        ["sessions"], ["sessions", "hal"], ["sessions", "--all"],
+        ["sessions", "--client", "alpaka"], ["reload"],
         ["client", "alpaka"],
         ["target-connect", "hal"], ["target-refresh", "hal"], ["target-stop", "hal"],
         ["client-connect", "alpaka"], ["client-refresh", "alpaka"],
@@ -74,6 +76,13 @@ def test_parser_accepts_all_commands():
     ):
         args = parser.parse_args(base + argv)
         assert args.command == argv[0]
+    assert parser.parse_args(base + ["status", "hal"]).target == "hal"
+    sessions_args = parser.parse_args(
+        base + ["sessions", "hal", "--all", "--client", "alpaka"]
+    )
+    assert sessions_args.target == "hal"
+    assert sessions_args.session_all is True
+    assert sessions_args.session_client == "alpaka"
 
 
 # -- CLI: --2fa factor threading and warning rendering -----------------------
@@ -164,6 +173,73 @@ async def test_status_separates_long_columns(monkeypatch, capsys, console):
     header, short, long = capsys.readouterr().out.splitlines()
     assert short.index("disconnected") == header.index("STATE")
     assert long.split()[:4] == [name, "connected", route, "-"]
+
+
+async def test_control_status_target_detail(monkeypatch, capsys):
+    status = {
+        "name": "hal",
+        "state": "connected",
+        "active_route": "hal",
+        "local_port": 2222,
+        "provisioned_endpoint": "127.0.0.1:2222",
+        "last_error": "previous provision failed",
+        "connected_since": "2026-12-17T12:00:00+00:00",
+        "awaiting_factor": False,
+        "needs_refresh": False,
+        "clients": 2,
+        "sharing": "shared",
+        "node_info": ["GPU nvidia"],
+        "agent": [{"agent": "helper", "model": "m1"}],
+        "environment_of": None,
+        "container_limits": None,
+        "resolved_plan": None,
+        "resolved_overrides": {},
+    }
+    calls, _ = await _run_control(
+        monkeypatch, ["status", "hal"], status
+    )
+    assert calls == [("GET", "/v1/targets/hal", None)]
+    out = capsys.readouterr().out
+    assert "name: hal" in out
+    assert "state: connected" in out
+    assert "active_route: hal" in out
+    assert "clients: 2" in out
+    assert "provisioned_endpoint: 127.0.0.1:2222" in out
+    assert "last_error: previous provision failed" in out
+
+    calls, _ = await _run_control(
+        monkeypatch, ["--json", "status", "hal"], status
+    )
+    assert calls == [("GET", "/v1/targets/hal", None)]
+    assert json.loads(capsys.readouterr().out) == status
+
+
+async def test_control_sessions_scopes_and_admin_filters(monkeypatch, capsys):
+    session = {
+        "session_id": "s1",
+        "client": "alpaka",
+        "target": "hal",
+        "idle": "0s",
+        "connection": "",
+    }
+    cases = (
+        (["sessions"], "/v1/sessions"),
+        (["sessions", "hal"], "/v1/sessions?target=hal"),
+        (["sessions", "--all"], "/v1/sessions?all=true"),
+        (["sessions", "--client", "alpaka"], "/v1/sessions?client=alpaka"),
+        (
+            ["sessions", "hal", "--all", "--client", "alpaka"],
+            "/v1/sessions?target=hal&all=true&client=alpaka",
+        ),
+    )
+    for argv, expected_path in cases:
+        calls, _ = await _run_control(
+            monkeypatch, argv, {"sessions": [session]}
+        )
+        assert calls == [("GET", expected_path, None)]
+        out = capsys.readouterr().out
+        assert "s1" in out
+        assert "client=alpaka" in out
 
 
 async def test_control_target_connect_sends_factor(monkeypatch, capsys):
@@ -1014,6 +1090,33 @@ async def test_control_job_wait_rejects_nonfinite_and_unbounded_timeout(
             )
 
 
+async def test_control_job_wait_timeout_precedence(monkeypatch):
+    calls, timeouts = await _run_control(
+        monkeypatch, ["job-wait", "J7"], JOB
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=30", None)]
+    assert timeouts == [45.0]
+
+    calls, timeouts = await _run_control(
+        monkeypatch, ["--timeout", "5", "job-wait", "J7"], JOB
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=5", None)]
+    assert timeouts == [20.0]
+
+    calls, timeouts = await _run_control(
+        monkeypatch,
+        ["--timeout", "5", "job-wait", "J7", "--timeout", "7"],
+        JOB,
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=7", None)]
+    assert timeouts == [22.0]
+
+    with pytest.raises(SystemExit):
+        await _run_control(
+            monkeypatch, ["--timeout", "1e9", "job-wait", "J7"], JOB
+        )
+
+
 def test_render_enrollments_labels_live_status():
     from compute_mcp.control import _render_enrollments
 
@@ -1080,6 +1183,55 @@ async def test_control_json_output_is_raw(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert json.loads(out)["job_id"] == "J7"
     assert "job: J7" not in out
+
+
+async def test_control_job_status_renders_readiness_fields_additively(
+    monkeypatch, capsys
+):
+    job = dict(
+        JOB,
+        scheduler_running=True,
+        endpoint_published=True,
+        authenticated_ready=False,
+        readiness={
+            "scheduler_running": True,
+            "endpoint_published": True,
+            "authenticated_ready": False,
+            "state": "ready",
+        },
+    )
+    await _run_control(monkeypatch, ["job-status", "J7"], job)
+    out = capsys.readouterr().out
+    assert "job: J7" in out
+    assert "state: pending" in out
+    assert "scheduler_running: true" in out
+    assert "endpoint_published: true" in out
+    assert "authenticated_ready: false" in out
+    assert "readiness.state: ready" in out
+
+    # A record carrying only the nested readiness view still renders the
+    # phases without inventing missing top-level values.
+    nested_only = dict(
+        JOB,
+        readiness={
+            "scheduler_running": True,
+            "endpoint_published": False,
+            "authenticated_ready": False,
+            "state": "starting",
+        },
+    )
+    await _run_control(monkeypatch, ["job-status", "J7"], nested_only)
+    out = capsys.readouterr().out
+    assert "scheduler_running: true" in out
+    assert "endpoint_published: false" in out
+    assert "authenticated_ready: false" in out
+    assert "readiness.state: starting" in out
+
+    # Legacy records without readiness fields keep the existing output.
+    await _run_control(monkeypatch, ["job-status", "J7"], JOB)
+    out = capsys.readouterr().out
+    assert "scheduler_running" not in out
+    assert "readiness.state" not in out
 
 
 async def test_control_job_list_human_table(monkeypatch, capsys):
@@ -2057,6 +2209,86 @@ async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys
         assert "allow_all: True" in out
         assert "admin:     False" in out
         assert "admin:     True" in out
+    finally:
+        await runner.cleanup()
+
+
+async def test_gatewayctl_sessions_scopes_and_admin_filters_real_gateway(
+    tmp_path, capsys
+):
+    """Real gateway + gatewayctl: caller default succeeds; admin filters gated."""
+    from aiohttp import web
+
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+    import compute_mcp.control as control_mod
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        """
+        [clients.wild]
+        token = "wild-token"
+        targets = ["*"]
+
+        [clients.operator]
+        token = "operator-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg_path))
+    runner = web.AppRunner(gw.create_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+
+    def parse(token, command):
+        return control_mod.build_parser().parse_args(
+            [
+                "--config", str(cfg_path),
+                "--gateway", base,
+                "--token", token,
+                *command,
+            ]
+        )
+
+    try:
+        # Non-admin caller-scoped listing works by default.
+        for command in (
+            ["--json", "sessions"],
+            ["sessions", "hal"],
+        ):
+            assert await control_mod._run(parse("wild-token", command)) == 0
+        capsys.readouterr()
+        # Cross-client views require admin.
+        for command in (
+            ["sessions", "--all"],
+            ["sessions", "--client", "wild"],
+            ["sessions", "hal", "--all"],
+        ):
+            with pytest.raises(SystemExit) as denied:
+                await control_mod._run(parse("wild-token", command))
+            assert "403" in str(denied.value)
+        capsys.readouterr()
+        # Admin may use all cross-client filters.
+        for command in (
+            ["--json", "sessions"],
+            ["--json", "sessions", "--all"],
+            ["--json", "sessions", "--client", "wild"],
+            ["--json", "sessions", "hal", "--all"],
+        ):
+            assert await control_mod._run(parse("operator-token", command)) == 0
+        capsys.readouterr()
     finally:
         await runner.cleanup()
 

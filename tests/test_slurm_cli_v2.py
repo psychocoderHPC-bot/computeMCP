@@ -1701,6 +1701,31 @@ def test_validate_overrides_and_build_plan_body_presence_contract():
     assert slurm_cli.build_plan_body(
         overrides={}, supplied={"overrides"}
     ) == {"set": {}}
+    # Gateway lock-aware callers preserve known keys and original value types,
+    # including explicit null/boolean/float/container values and a null
+    # overrides argument, instead of rejecting them locally.
+    for raw, expected in (
+        ({"nodes": None}, {"nodes": None}),
+        ({"nodes": False}, {"nodes": False}),
+        ({"nodes": 1.5}, {"nodes": 1.5}),
+        ({"nodes": []}, {"nodes": []}),
+        ({"mem-per-node": {"value": 1}}, {"mem-per-node": {"value": 1}}),
+    ):
+        assert slurm_cli.validate_overrides(
+            raw, preserve_values=True
+        ) == expected
+        assert slurm_cli.build_plan_body(
+            overrides=raw, preserve_overrides=True
+        ) == {"set": expected}
+    assert slurm_cli.build_plan_body(
+        overrides=None, supplied={"overrides"}, preserve_overrides=True
+    ) == {"set": None}
+    with pytest.raises(slurm_cli.InterfaceError):
+        slurm_cli.validate_overrides(
+            {"bogus": None}, preserve_values=True
+        )
+    with pytest.raises(slurm_cli.InterfaceError):
+        slurm_cli.validate_overrides({"nodes": None})
     # The removed preset selector is not accepted by the plan builder.
     with pytest.raises(TypeError):
         slurm_cli.build_plan_body(preset="legacy-a")
@@ -1868,7 +1893,100 @@ async def test_alias_preview_submit_cli_mcp_http_parity_and_preset_locked_path(
         assert submit_error["path"] == "slurm.sbatch.time"
 
 
-async def test_mcp_presence_forwards_explicit_null_and_rejects_null_overrides():
+async def test_mcp_http_parity_for_locked_override_types_on_alias(tmp_path):
+    from test_presets_gateway_v2 import open_alias_gateway
+
+    env, _policy = await open_alias_gateway(tmp_path)
+    app = env.gw.create_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    token = "tok-restricted"
+    cases = (
+        (
+            {"target": "rosi-short", "kind": "private", "overrides": {"nodes": None}},
+            {"set": {"nodes": None}},
+            422,
+            "preset_locked",
+            "allocation.nodes",
+            "invalid_value",
+        ),
+        (
+            {"target": "rosi-short", "kind": "private", "overrides": {"nodes": False}},
+            {"set": {"nodes": False}},
+            422,
+            "preset_locked",
+            "allocation.nodes",
+            "unsupported_precision",
+        ),
+        (
+            {"target": "rosi-short", "kind": "private", "overrides": {"nodes": 1.5}},
+            {"set": {"nodes": 1.5}},
+            422,
+            "preset_locked",
+            "allocation.nodes",
+            "unsupported_precision",
+        ),
+        (
+            {"target": "rosi-short", "kind": "private", "overrides": {"nodes": []}},
+            {"set": {"nodes": []}},
+            400,
+            "invalid_request",
+            None,
+            None,
+        ),
+        (
+            {"target": "rosi-short", "kind": "private", "walltime": "00:30:15"},
+            {"walltime": "00:30:15"},
+            422,
+            "preset_locked",
+            "slurm.sbatch.time",
+            "unsupported_precision",
+        ),
+        (
+            {"target": "rosi-short", "kind": "private", "overrides": None},
+            {"set": None},
+            400,
+            "invalid_request",
+            None,
+            None,
+        ),
+    )
+    try:
+        for mcp_args, http_body, expected_status, code, path, reason in cases:
+            for mcp_tool, mcp_suffix, http_suffix in (
+                ("computeMCP_job_preview", "preview", "preview"),
+                ("computeMCP_job_start", "start", "sbatch"),
+            ):
+                status, http_error = await _raw_post(
+                    base,
+                    f"/v1/targets/rosi-short/{http_suffix}",
+                    http_body,
+                    token=token,
+                )
+                mcp_exc = await _call_mcp_error(
+                    base, mcp_tool, mcp_args, token=token
+                )
+                mcp_error = _extract_json_object(str(mcp_exc))
+                assert status == expected_status, (mcp_suffix, http_error)
+                assert http_error["code"] == code
+                assert mcp_error["code"] == code
+                assert mcp_error["message"] == http_error["message"]
+                if path is not None:
+                    assert http_error["path"] == mcp_error["path"] == path
+                    assert http_error["reason"] == mcp_error["reason"] == reason
+                else:
+                    assert "path" not in http_error
+                    assert "path" not in mcp_error
+    finally:
+        await runner.cleanup()
+        await env.gw.stop()
+
+
+async def test_mcp_presence_forwards_explicit_null_and_override_values():
     client = RecordingClient({"target": "rosi", "planned": {"plan": {}}})
     server = build_server(client)
     await server.call_tool(
@@ -1944,13 +2062,38 @@ async def test_mcp_presence_forwards_explicit_null_and_rejects_null_overrides():
         {"queue": None},
     )
 
-    # Null/false/zero/raw override values fail locally before any request.
+    # Explicit null override arguments and known-key null/boolean/float/
+    # container values are forwarded unchanged to the gateway, which performs
+    # lock-aware validation instead of the bridge silently dropping them.
+    for overrides, expected_body in (
+        (None, {"set": None}),
+        ({"nodes": None}, {"set": {"nodes": None}}),
+        ({"nodes": False}, {"set": {"nodes": False}}),
+        ({"nodes": 0}, {"set": {"nodes": 0}}),
+        ({"nodes": 1.5}, {"set": {"nodes": 1.5}}),
+        ({"nodes": [1]}, {"set": {"nodes": [1]}}),
+    ):
+        client.calls.clear()
+        await server.call_tool(
+            "computeMCP_job_start",
+            {"target": "rosi", "kind": "private", "overrides": overrides},
+        )
+        assert client.calls[-1][:3] == (
+            "POST", "/v1/targets/rosi/sbatch", expected_body
+        )
+    client.calls.clear()
+    await server.call_tool(
+        "computeMCP_job_preview",
+        {"target": "rosi-short", "overrides": {"nodes": None}},
+    )
+    assert client.calls[-1][:3] == (
+        "POST", "/v1/targets/rosi-short/preview", {"set": {"nodes": None}}
+    )
+
+    # Unknown override keys and malformed selectors still fail locally before
+    # any request.
     client.calls.clear()
     for arguments in (
-        {"target": "rosi", "kind": "private", "overrides": None},
-        {"target": "rosi", "kind": "private", "overrides": {"nodes": None}},
-        {"target": "rosi", "kind": "private", "overrides": {"nodes": False}},
-        {"target": "rosi", "kind": "private", "overrides": {"nodes": 0}},
         {"target": "rosi", "kind": "private", "overrides": {"walltime": "00:30:00"}},
         {"target": "bad/name", "kind": "private"},
     ):
