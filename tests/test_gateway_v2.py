@@ -4983,7 +4983,7 @@ async def test_http_draft_create_admin_confirmed_association_field(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R30 regressions: revocation window, shared-lock cancel, SUBMIT payload,
+# Regressions: revocation window, shared-lock cancel, SUBMIT payload,
 # helper cluster-mismatch responses
 # ---------------------------------------------------------------------------
 

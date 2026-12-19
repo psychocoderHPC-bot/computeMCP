@@ -2980,7 +2980,7 @@ async def test_jobs_inspection_offloads_store_scan_and_charges_cache_hits(
 
 
 # ---------------------------------------------------------------------------
-# R30 regressions: rate-limit snapshot isolation and cursor cap marker
+# Regressions: rate-limit snapshot isolation and cursor cap marker
 # ---------------------------------------------------------------------------
 
 

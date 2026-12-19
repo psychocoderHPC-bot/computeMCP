@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""R30 draft regressions: pagination cap, path root, installer root mode,
+"""Draft regressions: pagination cap, path root, installer root mode,
 source-revision completeness and stale/orphan draft indexes."""
 
 from __future__ import annotations
@@ -119,6 +119,51 @@ async def test_association_pagination_fails_closed_on_incomplete_marker(
     )
     # The partial first page must never be treated as the complete
     # own-associations view; fail closed leaves both policy candidates.
+    assert "ambiguous_association" in draft.unresolved
+    assert "own_associations=unavailable" in draft.artifacts.report
+    assert "candidate=project123/normal" in draft.artifacts.report
+    assert "candidate=project123/debug" in draft.artifacts.report
+
+
+async def test_inspector_cursor_cap_marker_fails_draft_closed(tmp_path):
+    raw = _assoc_raw()
+    raw["pagination"] = {
+        "default": 1,
+        "max": 1,
+        "cursor-max-offset": 1,
+    }
+
+    def handler(target, request):
+        if request.kind == "discover_partitions":
+            return d.result(
+                [
+                    d.node_record(
+                        "gpu-v100-int", **d.PARTITION_NODES["gpu-v100-int"]
+                    )
+                ]
+            )
+        if request.kind == "own_associations":
+            return d.result(
+                [
+                    _assoc("project123", "normal"),
+                    _assoc("project123", "debug"),
+                    _assoc("project456", "normal"),
+                ]
+            )
+        return d.result([])
+
+    env = d.make_v2_env(
+        tmp_path / "cursor-cap", raw=raw, handler=handler
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-cursor-cap",
+        association_confirmed=False,
+        now=env.clock.now(),
+    )
     assert "ambiguous_association" in draft.unresolved
     assert "own_associations=unavailable" in draft.artifacts.report
     assert "candidate=project123/normal" in draft.artifacts.report
