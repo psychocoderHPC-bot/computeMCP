@@ -39,6 +39,7 @@ from compute_mcp.bundle import (
 )
 from compute_mcp.config import (
     ConfigError,
+    _layout_paths_overlap,
     container_login_user,
     load_config,
     parse_config,
@@ -434,13 +435,18 @@ def test_layout_paths_home_base_components_and_client_isolation(tmp_path):
     assert shared.private_home is None
     assert shared.shared_sandbox.endswith("/shared/sandbox")
 
-    # Explicit home_base replaces D/home exactly once (no legacy dotted
-    # environment suffix); absent home_base falls back to D/home.
+    # Explicit home_base replaces the derived default once (no legacy dotted
+    # environment suffix); absent home_base derives a non-overlapping sibling
+    # of the storage root instead of nesting under the environment tree.
     no_home = dataclasses.replace(target, home_base=None)
     fallback = environment_deployment_layout(
         no_home, "q1", "dev", principal="alpaka", kind="private"
     )
-    assert fallback.home_base == f"{layout_q1.environment_dir}/home"
+    expected_fallback = (
+        f"{layout_q1.storage_root}-homes/site/queues/q1/environments/dev"
+    )
+    assert fallback.home_base == expected_fallback
+    assert fallback.home_base != f"{layout_q1.environment_dir}/home"
     assert resolved_home_base(no_home, "q1", "dev") == fallback.home_base
     explicit = dataclasses.replace(target, home_base="/scratch/explicit")
     explicit_layout = environment_deployment_layout(
@@ -1165,3 +1171,96 @@ def test_bundle_layout_rejects_state_and_deploy_overlap_with_homes(tmp_path):
     with pytest.raises(bundle_module._RequestRejected) as rejected:
         _validated_settings(bad)
     assert rejected.value.code == "invalid_settings"
+
+
+def test_bundle_layout_rejects_homes_overlapping_storage_and_environment(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    storage = target.container.storage_root
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    # Resolved home_base under storage-root (outside state/deploy) is rejected.
+    bad_home = dataclasses.replace(
+        target, home_base=f"{storage}/site"
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="storage-root"
+    ):
+        environment_deployment_layout(
+            bad_home, "q1", "dev", principal="alpaka"
+        )
+    # Resolved home_base nested in the environment tree is rejected.
+    env_home_base = dataclasses.replace(
+        target, home_base=layout.environment_dir
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="environment"
+    ):
+        environment_deployment_layout(
+            env_home_base, "q1", "dev", principal="alpaka"
+        )
+    # container.host_home under storage-root is rejected too.
+    bad_host = dataclasses.replace(
+        target.container, host_home=f"{storage}/host-home"
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="storage-root"
+    ):
+        environment_deployment_layout(
+            dataclasses.replace(target, container=bad_host),
+            "q1",
+            "dev",
+            principal="alpaka",
+        )
+    # Managed settings reject the same overlaps and the optional host-home.
+    base_settings = environment_settings_for_plan(
+        target, _plan(config, queue="q1"), principal="alpaka", kind="private"
+    )
+    for bad_value in (
+        f"{storage}/home",
+        layout.environment_dir,
+        f"{storage}/site/queues/q1/environments/dev/home",
+    ):
+        forged = dict(base_settings)
+        forged["COMPUTEMCP_HOME_BASE"] = bad_value
+        with pytest.raises(bundle_module._RequestRejected) as rejected:
+            _validated_settings(forged)
+        assert rejected.value.code == "invalid_settings"
+    forged_host = dict(base_settings)
+    forged_host["COMPUTEMCP_HOST_HOME"] = f"{storage}/host-home"
+    with pytest.raises(bundle_module._RequestRejected):
+        _validated_settings(forged_host)
+
+
+def test_shipped_slurm_gpu_apptainer_example_layout_is_start_safe(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\nalpaka = "token-alpaka"\n', encoding="utf-8"
+    )
+    config = load_config(
+        repo / "examples" / "slurm-gpu-apptainer.toml",
+        token_file=str(tokens),
+    )
+    target = config.targets["myTargetHost"]
+    plan = _plan(config, target_name="myTargetHost", queue="gpu", environment="development")
+    layout = environment_deployment_layout(
+        target, "gpu", "development", principal="alpaka"
+    )
+    for home in (target.home_base, target.container.host_home):
+        assert home
+        for protected in (
+            layout.storage_root,
+            layout.environment_dir,
+            layout.image_dir,
+            layout.writable_root,
+            f"{layout.storage_root}/myTargetHost/state",
+        ):
+            assert not _layout_paths_overlap(home, protected)
+    settings = environment_settings_for_plan(
+        target, plan, principal="alpaka", kind="private"
+    )
+    _validated_settings(settings)
+    assert settings["COMPUTEMCP_HOME_BASE"] == layout.home_base

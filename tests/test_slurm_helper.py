@@ -322,7 +322,7 @@ exit 0
                 "COMPUTEMCP_IMAGE_DIR": str(image_dir),
                 "COMPUTEMCP_SANDBOX_DIR": str(sandbox_dir),
                 "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
-                "COMPUTEMCP_HOME_BASE": str(environment_dir / "home"),
+                "COMPUTEMCP_HOME_BASE": str(self.storage_root) + "-homes",
                 "COMPUTEMCP_ROOT_MODE": "fakeroot",
                 "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
                 "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
@@ -4856,18 +4856,18 @@ def test_slm11_tools_dir_owner_and_write_bits_fail_closed(
     module = _load_helper_module()
     tools = tmp_path / "foreign-tools"
     tools.mkdir()
-    original_stat = module.os.stat
+    original_lstat = module.os.lstat
 
     class FakeStat:
         st_mode = stat.S_IFDIR | 0o700
         st_uid = os.getuid() + 12345
 
-    def fake_stat(path, *args, **kwargs):
+    def fake_lstat(path, *args, **kwargs):
         if str(path) == str(tools):
             return FakeStat()
-        return original_stat(path, *args, **kwargs)
+        return original_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(module.os, "stat", fake_stat)
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
     monkeypatch.setenv(module.TOOLS_DIR_ENV, str(tools))
     with pytest.raises(module.ToolPathError):
         module._configured_tools_dir()
@@ -4901,18 +4901,18 @@ def test_slm11_site_path_dirs_owner_and_write_bits_fail_closed(
     module = _load_helper_module()
     site = tmp_path / "foreign-site"
     site.mkdir()
-    original_stat = module.os.stat
+    original_lstat = module.os.lstat
 
     class FakeStat:
         st_mode = stat.S_IFDIR | 0o755
         st_uid = os.getuid() + 12345
 
-    def fake_stat(path, *args, **kwargs):
+    def fake_lstat(path, *args, **kwargs):
         if str(path) == str(site):
             return FakeStat()
-        return original_stat(path, *args, **kwargs)
+        return original_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(module.os, "stat", fake_stat)
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
     monkeypatch.setenv(module.HELPER_PATH_ENV, str(site))
     with pytest.raises(module.ToolPathError):
         module._configured_site_path_dirs()
@@ -5064,3 +5064,63 @@ def test_pol8_helper_rejects_forbidden_srun_settings(scheduler):
         assert result["status"] == "rejected", (directive, result)
         assert result["code"] == "forbidden_option", (directive, result)
         assert scheduler.invocations("sbatch") == []
+
+
+def test_slm11_site_path_rejects_symlinks_and_unsafe_ancestors(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    real_site = tmp_path / "real-site"
+    real_site.mkdir()
+    # Normal temp dirs under /tmp (root-owned sticky ancestor) are allowed.
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(real_site))
+    assert module._configured_site_path_dirs() == [str(real_site)]
+    # Final component symlink is rejected.
+    link_site = tmp_path / "link-site"
+    link_site.symlink_to(real_site, target_is_directory=True)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(link_site))
+    with pytest.raises(module.ToolPathError, match="symlink"):
+        module._configured_site_path_dirs()
+    # Symlinked ancestor is rejected.
+    ancestor = tmp_path / "real-parent"
+    ancestor.mkdir()
+    child = ancestor / "site"
+    child.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(ancestor, target_is_directory=True)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(link_parent / "site"))
+    with pytest.raises(module.ToolPathError, match="symlink"):
+        module._configured_site_path_dirs()
+    # World-writable, non-sticky ancestor is rejected even if owned by us.
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir()
+    unsafe_parent.chmod(0o777)
+    safe_child = unsafe_parent / "site"
+    safe_child.mkdir()
+    safe_child.chmod(0o755)
+    try:
+        monkeypatch.setenv(module.HELPER_PATH_ENV, str(safe_child))
+        with pytest.raises(module.ToolPathError, match="writable"):
+            module._configured_site_path_dirs()
+    finally:
+        unsafe_parent.chmod(0o700)
+    # Foreign-owned ancestor is rejected.
+    foreign_parent = tmp_path / "foreign-parent"
+    foreign_parent.mkdir()
+    foreign_child = foreign_parent / "site"
+    foreign_child.mkdir()
+    real_lstat = module.os.lstat
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o755
+        st_uid = os.getuid() + 12345
+
+    def fake_lstat(path, *args, **kwargs):
+        if str(path) == str(foreign_parent):
+            return FakeStat()
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(foreign_child))
+    with pytest.raises(module.ToolPathError, match="owned"):
+        module._configured_site_path_dirs()

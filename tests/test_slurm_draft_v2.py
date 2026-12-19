@@ -2915,3 +2915,62 @@ async def test_confirm_association_service_flow_is_idempotent_and_validated(
             now=env.clock.now() + 1,
         )
     assert not_needed.value.code == "invalid_request"
+
+
+async def test_test_only_rate_limiter_uses_exact_request_snapshot(tmp_path):
+    raw_s1 = base_v2_raw()
+    raw_s1["resource_pools"]["rosi-site"]["max-tests-per-minute"] = 5
+    raw_s2 = copy.deepcopy(raw_s1)
+    raw_s2["resource_pools"]["rosi-site"]["max-tests-per-minute"] = 1
+    snap_s2 = parse_config(raw_s2).policy_snapshot
+
+    # Draft TEST_ONLY: limiter shared snapshot allows 5/min, request snapshot
+    # allows 1/min, so only one call may consume.
+    env = make_v2_env(tmp_path / "draft-env", raw=raw_s1)
+    draft = await env.service.create(
+        snap_s2,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-snapshot-draft",
+        now=env.clock.now(),
+    )
+    first = await env.service.test_draft(
+        snap_s2,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 1,
+    )
+    assert first.status == "passed"
+    with pytest.raises(PolicyError) as draft_limited:
+        await env.service.test_draft(
+            snap_s2,
+            "alpaka",
+            "rosi",
+            draft.draft_id,
+            1,
+            now=env.clock.now() + 2,
+        )
+    assert draft_limited.value.code == "rate_limited"
+
+    # Queue probe TEST_ONLY follows the same snapshot binding.
+    queue_env = make_v2_env(tmp_path / "queue-env", raw=raw_s1)
+    passed = await queue_env.service.test_queue(
+        snap_s2,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        now=queue_env.clock.now() + 1,
+    )
+    assert passed.status == "passed"
+    with pytest.raises(PolicyError) as queue_limited:
+        await queue_env.service.test_queue(
+            snap_s2,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            now=queue_env.clock.now() + 2,
+        )
+    assert queue_limited.value.code == "rate_limited"

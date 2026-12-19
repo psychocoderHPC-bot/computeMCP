@@ -573,14 +573,31 @@ def resolved_home_base(
             "target home_base"
         )
     root = _validate_safe_absolute_path(storage_root, "container storage-root")
+    if root == "/":
+        raise DeploymentLayoutError(
+            "environment home_base requires an explicit home_base when "
+            "container storage-root is /"
+        )
+    # The historical fallback nested homes under <environment-dir>/home,
+    # which overlaps the environment tree the container mounts read-write and
+    # is rejected by the runtime layout check.  Use a sibling root that the
+    # overlap validation below proves disjoint from storage and deploy paths.
+    try:
+        fallback_base = _validate_safe_absolute_path(
+            root + "-homes", "derived home_base"
+        )
+    except DeploymentLayoutError as exc:
+        raise DeploymentLayoutError(
+            "environment home_base cannot be derived from container "
+            f"storage-root {root!r}: {exc}"
+        ) from exc
     return _join_safe(
-        root,
+        fallback_base,
         target.name,
         "queues",
         queue,
         "environments",
         environment,
-        "home",
     )
 
 
@@ -672,6 +689,14 @@ def environment_deployment_layout(
                 f"{state_path!r}"
             )
         protected_paths.append(("deploy", deploy_dir))
+    protected_paths.extend(
+        [
+            ("environment", environment_dir),
+            ("image", image_dir),
+            ("writable", writable_root),
+            ("storage-root", storage_root),
+        ]
+    )
     host_home = (
         target.container.host_home
         if target.container is not None
@@ -1274,20 +1299,46 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
     if not home_base:
         raise _RequestRejected("invalid_settings")
     home_base = _validate_managed_path_bundle(home_base, "invalid_settings")
-    for forbidden_prefix in (
-        f"{image_dir}",
+    from .config import (
+        ConfigError,
+        _layout_paths_overlap,
+        _validate_canonical_host_home,
+    )
+
+    for forbidden in (
+        storage_root,
+        environment_dir,
+        image_dir,
         f"{environment_dir}/writable/{generation}",
     ):
-        if home_base == forbidden_prefix or home_base.startswith(forbidden_prefix + "/"):
+        if _layout_paths_overlap(home_base, forbidden):
             raise _RequestRejected("invalid_settings")
     state_dir = settings.get("COMPUTEMCP_STATE_DIR", "")
     if state_dir:
         state_dir = _validate_managed_path_bundle(state_dir, "invalid_settings")
-        from .config import _layout_paths_overlap
-
         if _layout_paths_overlap(home_base, state_dir) or _layout_paths_overlap(
             home_base, f"{storage_root}/{system}/state"
         ):
+            raise _RequestRejected("invalid_settings")
+    host_home = settings.get("COMPUTEMCP_HOST_HOME", "")
+    if host_home:
+        try:
+            host_home = _validate_canonical_host_home(
+                host_home, "COMPUTEMCP_HOST_HOME"
+            )
+        except ConfigError:
+            raise _RequestRejected("invalid_settings") from None
+        for forbidden in (
+            storage_root,
+            environment_dir,
+            image_dir,
+            f"{environment_dir}/writable/{generation}",
+        ):
+            if _layout_paths_overlap(host_home, forbidden):
+                raise _RequestRejected("invalid_settings")
+        if state_dir and _layout_paths_overlap(host_home, state_dir):
+            raise _RequestRejected("invalid_settings")
+        if _layout_paths_overlap(host_home, f"{storage_root}/{system}/state"):
             raise _RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):

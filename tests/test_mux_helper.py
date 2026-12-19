@@ -1345,3 +1345,73 @@ def test_bundled_mux_helper_is_python38_v3_and_in_bundle():
     assert "computemcp-mux.py" in load_bundle_manifest(
         "computemcp-container"
     ).files
+
+
+async def test_typed_helper_rejects_symlinked_and_unsafe_path_ancestors(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "typed-paths")
+    real_site = tmp_path / "real-site"
+    real_site.mkdir()
+
+    async def expect_unavailable(env_extra, request_id):
+        env = dict(os.environ)
+        env.update(env_extra)
+        proc, mux = await spawn_helper(helper, env=env)
+        try:
+            raw = await mux.typed_request(
+                "INSPECT",
+                request_id,
+                stub_payload("INSPECT", request_id),
+                timeout=TIMEOUT,
+            )
+            result = json.loads(raw)
+            assert result["status"] == "unavailable", result
+            assert result["code"] == "operator_action_required"
+        finally:
+            await stop_helper(proc, mux)
+
+    # Normal tmp tree below the root-owned sticky /tmp ancestor works.
+    env = dict(os.environ)
+    env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(real_site)
+    proc, mux = await spawn_helper(helper, env=env)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "req-normal",
+            stub_payload("INSPECT", "req-normal"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(raw)["status"] == "ok"
+    finally:
+        await stop_helper(proc, mux)
+
+    link_site = tmp_path / "link-site"
+    link_site.symlink_to(real_site, target_is_directory=True)
+    await expect_unavailable(
+        {"COMPUTEMCP_SLURM_PATH": str(link_site)}, "req-link-final"
+    )
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    (real_parent / "site").mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    await expect_unavailable(
+        {"COMPUTEMCP_SLURM_PATH": str(link_parent / "site")},
+        "req-link-ancestor",
+    )
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir()
+    unsafe_child = unsafe_parent / "site"
+    unsafe_child.mkdir()
+    unsafe_child.chmod(0o755)
+    unsafe_parent.chmod(0o777)
+    try:
+        await expect_unavailable(
+            {"COMPUTEMCP_SLURM_PATH": str(unsafe_child)},
+            "req-unsafe-ancestor",
+        )
+    finally:
+        unsafe_parent.chmod(0o700)
+    await expect_unavailable(
+        {"COMPUTEMCP_SLURM_TOOLS_DIR": str(link_site)},
+        "req-link-tools",
+    )

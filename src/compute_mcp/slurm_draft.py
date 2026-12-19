@@ -5960,6 +5960,7 @@ class SlurmDraftService:
                     "tests",
                     REMOTE_COSTS["test_only"],
                     now=when,
+                    snapshot=snapshot,
                 )
                 if not decision.allowed:
                     retry = decision.retry_after
@@ -6190,6 +6191,7 @@ class SlurmDraftService:
                     "tests",
                     REMOTE_COSTS["test_only"],
                     now=when,
+                    snapshot=snapshot,
                 )
                 if not decision.allowed:
                     retry = decision.retry_after

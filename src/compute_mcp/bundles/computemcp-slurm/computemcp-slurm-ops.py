@@ -48,6 +48,7 @@ import argparse
 import base64
 import binascii
 import datetime
+import errno
 import fractions
 import hashlib
 import json
@@ -2259,6 +2260,122 @@ def install_signal_handlers():
             pass
 
 
+def _validate_trusted_directory(path, env_name):
+    """Reject symlinked, foreign-owned or writable trusted PATH components.
+
+    Every component from ``/`` to ``path`` must be a real directory owned by
+    root or the current user and must not be group/world writable.  A
+    root-owned sticky ancestor (notably ``/tmp``) is allowed so temporary test
+    and operator trees remain usable; the final PATH entry itself must never be
+    group/world writable, sticky or not.  Components are checked with
+    ``lstat`` and then reopened relative to the parent descriptor with
+    ``O_NOFOLLOW|O_DIRECTORY`` and re-checked with ``fstat`` so a symlink at
+    any level is rejected and metadata cannot change between the two checks.
+    The validated path string is still consumed by PATH lookup afterwards; an
+    unprivileged actor cannot replace a validated component because ownership
+    and write-bit checks deny it, while same-uid or root races remain trusted.
+    """
+    parts = [part for part in path.split("/") if part]
+    current_uid = os.getuid()
+
+    def check(st, component, is_final):
+        if stat.S_ISLNK(st.st_mode):
+            raise ToolPathError(
+                "%s must not contain symlinks: %s" % (env_name, component)
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise ToolPathError(
+                "%s is not a directory: %s" % (env_name, component)
+            )
+        if st.st_uid not in (0, current_uid):
+            raise ToolPathError(
+                "%s must be owned by the current user or root: %s"
+                % (env_name, component)
+            )
+        if st.st_mode & 0o022:
+            if not (
+                not is_final
+                and st.st_uid == 0
+                and (st.st_mode & stat.S_ISVTX)
+            ):
+                raise ToolPathError(
+                    "%s must not be group or world writable: %s"
+                    % (env_name, component)
+                )
+
+    current = ""
+    if not parts:
+        try:
+            st = os.lstat("/")
+        except OSError:
+            raise ToolPathError("%s cannot be inspected" % env_name)
+        check(st, "/", True)
+    else:
+        for index, part in enumerate(parts):
+            current += "/" + part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                raise ToolPathError("%s is not a directory" % env_name)
+            except OSError:
+                raise ToolPathError("%s cannot be inspected" % env_name)
+            check(st, current, index == len(parts) - 1)
+    try:
+        if os.path.realpath(path) != path:
+            raise ToolPathError(
+                "%s must not traverse symlinks" % env_name
+            )
+    except OSError:
+        raise ToolPathError("%s cannot be inspected" % env_name)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(
+            "/",
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError:
+        raise ToolPathError("%s cannot be inspected" % env_name)
+    try:
+        for index, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, open_flags, dir_fd=fd)
+            except FileNotFoundError:
+                raise ToolPathError("%s is not a directory" % env_name)
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ELOOP:
+                    raise ToolPathError(
+                        "%s must not contain symlinks" % env_name
+                    )
+                raise ToolPathError("%s cannot be inspected" % env_name)
+            try:
+                fst = os.fstat(next_fd)
+                check(
+                    fst,
+                    "/" + "/".join(parts[: index + 1]),
+                    index == len(parts) - 1,
+                )
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        if not parts:
+            try:
+                fst = os.fstat(fd)
+            except OSError:
+                raise ToolPathError("%s cannot be inspected" % env_name)
+            check(fst, "/", True)
+    finally:
+        os.close(fd)
+
+
 def _configured_tools_dir():
     tools_dir = os.environ.get(TOOLS_DIR_ENV)
     if tools_dir is None:
@@ -2273,22 +2390,7 @@ def _configured_tools_dir():
         or "\r" in tools_dir
     ):
         raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
-    if not os.path.isdir(tools_dir):
-        raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
-    try:
-        st = os.stat(tools_dir)
-    except OSError:
-        raise ToolPathError("%s cannot be inspected" % TOOLS_DIR_ENV)
-    if not stat.S_ISDIR(st.st_mode):
-        raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
-    if st.st_uid not in (0, os.getuid()):
-        raise ToolPathError(
-            "%s must be owned by the current user or root" % TOOLS_DIR_ENV
-        )
-    if st.st_mode & 0o022:
-        raise ToolPathError(
-            "%s must not be group or world writable" % TOOLS_DIR_ENV
-        )
+    _validate_trusted_directory(tools_dir, TOOLS_DIR_ENV)
     return tools_dir
 
 
@@ -2315,22 +2417,7 @@ def _configured_site_path_dirs():
             or any(seg in ("", ".", "..") for seg in part.split("/")[1:])
         ):
             raise ToolPathError("invalid %s" % HELPER_PATH_ENV)
-        if not os.path.isdir(part):
-            raise ToolPathError("%s is not a directory" % HELPER_PATH_ENV)
-        try:
-            st = os.stat(part)
-        except OSError:
-            raise ToolPathError("%s cannot be inspected" % HELPER_PATH_ENV)
-        if not stat.S_ISDIR(st.st_mode):
-            raise ToolPathError("%s is not a directory" % HELPER_PATH_ENV)
-        if st.st_uid not in (0, os.getuid()):
-            raise ToolPathError(
-                "%s must be owned by the current user or root" % HELPER_PATH_ENV
-            )
-        if st.st_mode & 0o022:
-            raise ToolPathError(
-                "%s must not be group or world writable" % HELPER_PATH_ENV
-            )
+        _validate_trusted_directory(part, HELPER_PATH_ENV)
         result.append(part)
     return result
 

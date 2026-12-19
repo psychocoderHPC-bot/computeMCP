@@ -1307,3 +1307,82 @@ def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
     )
     assert detached["status"] == "ok", detached
     assert _provision_log(provision_log)[-1] == "ACTION detach"
+
+
+def test_no_home_base_fallback_starts_and_runtime_rejects_overlap(tmp_path):
+    path, _config, _target = _load(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    home_line = f'home_base = "{tmp_path / "homes"}"\n'
+    assert home_line in text
+    path.write_text(text.replace(home_line, ""), encoding="utf-8")
+    config = load_config(path, token_file=str(tmp_path / "tokens.toml"))
+    target = config.targets["site"]
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="fallback"
+    )
+    expected_base = (
+        f"{settings['COMPUTEMCP_STORAGE_ROOT']}-homes"
+        "/site/queues/q1/environments/dev"
+    )
+    assert settings["COMPUTEMCP_HOME_BASE"] == expected_base
+    assert settings["COMPUTEMCP_HOME_BASE"] != (
+        f"{settings['COMPUTEMCP_ENVIRONMENT_DIR']}/home"
+    )
+    prepared = _prepare(env, tmp_path, "fallback")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    resolved = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {settings_file}; printf '%s' \"$COMPUTEMCP_HOST_HOME\"",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    expected_home = (
+        tmp_path
+        / "storage-homes"
+        / "site"
+        / "queues"
+        / "q1"
+        / "environments"
+        / "dev"
+        / "agents"
+        / "alpaka"
+    )
+    assert Path(resolved.stdout) == expected_home.resolve()
+    assert expected_home.resolve().is_dir()
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        log_text = tools["log"].read_text(encoding="utf-8")
+        start_line = [
+            line for line in log_text.splitlines() if "instance start" in line
+        ][-1]
+        assert f"{expected_home.resolve()}:/home/developer" in start_line
+    finally:
+        _kill_banner(settings_file.parent)
+
+    # The runtime container helper still rejects a dangerous home override
+    # under storage-root or the environment tree (config/bundle now reject
+    # these earlier, and direct/manual overrides fail closed here).
+    for bad_home in (
+        f"{settings['COMPUTEMCP_STORAGE_ROOT']}/home",
+        f"{settings['COMPUTEMCP_ENVIRONMENT_DIR']}/home",
+    ):
+        rejected = _start_container(
+            settings_file,
+            env,
+            tmp_path,
+            overrides={"COMPUTEMCP_HOST_HOME": bad_home},
+        )
+        assert rejected.returncode != 0
+        assert "home overlaps storage, environment, image or writable paths" in (
+            rejected.stderr
+        )

@@ -3142,3 +3142,56 @@ def test_failed_config_writer_rollback_preserves_bytes_and_lock(tmp_path):
     append_client(cfg, "newci", access={"hal": {"max-jobs": 1}})
     assert lock_path.stat().st_ino == inode
     assert "malformed" not in cfg.read_text().lower()
+
+
+def test_canonical_layout_rejects_home_overlap_with_storage_and_environment():
+    from compute_mcp.bundle import environment_deployment_layout
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator/computemcp/homes"
+    with pytest.raises(ConfigError, match="storage-root"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["home_base"] = (
+        "/scratch/operator/computemcp/site/queues/q1/environments/dev"
+    )
+    with pytest.raises(ConfigError, match="environment"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "/scratch/operator/computemcp/host-home"
+    )
+    with pytest.raises(ConfigError, match="storage-root"):
+        parse_config(raw)
+
+    # Unset home_base derives a safe sibling base, not <environment-dir>/home.
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"].pop("home_base")
+    target = parse_config(raw).targets["site"]
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert layout.home_base == (
+        "/scratch/operator/computemcp-homes/site/queues/q1/environments/dev"
+    )
+    assert layout.home_base != f"{layout.environment_dir}/home"
+
+
+def test_shipped_slurm_gpu_apptainer_example_has_disjoint_homes():
+    repo = Path(__file__).resolve().parents[1]
+    config = load_config(
+        repo / "examples" / "slurm-gpu-apptainer.toml"
+    )
+    target = config.targets["myTargetHost"]
+    storage_root = target.container.storage_root
+    assert target.home_base == "/scratch/USER/computemcp-homes"
+    assert target.container.host_home == "/scratch/USER/computemcp-host-home"
+    for home in (target.home_base, target.container.host_home):
+        assert home != storage_root
+        assert not home.startswith(storage_root.rstrip("/") + "/")
+        assert not storage_root.startswith(home.rstrip("/") + "/")
+        assert not home.startswith(
+            f"{storage_root}/myTargetHost/queues/gpu/environments/"
+        )

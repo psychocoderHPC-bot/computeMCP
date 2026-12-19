@@ -727,9 +727,14 @@ def render_inspection_page(operation: str, page: Mapping[str, object]) -> str:
         f"stale: {_sanitize_cell(bool(page.get('stale')))}",
         f"unavailable: {_sanitize_cell(bool(page.get('unavailable')))}",
         f"zero_capacity: {_sanitize_cell(bool(page.get('zero_capacity')))}",
+        f"incomplete: {_sanitize_cell(bool(page.get('incomplete')))}",
     ]
+    if page.get("code") is not None:
+        meta.append(f"code: {_sanitize_cell(page.get('code'))}")
     if page.get("next_cursor") is not None:
         meta.append(f"next_cursor: {_sanitize_cell(page.get('next_cursor'))}")
+    elif page.get("incomplete"):
+        meta.append("next_cursor: null")
     return "\n".join([table, "", *meta])
 
 

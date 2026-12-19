@@ -224,8 +224,16 @@ esac
 if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
     # provision.sh exports the resolved per-job home into the settings file;
     # direct v2 invocations without it must not fall back to a home beneath
-    # the storage root (the container mounts it read-write).
-    _V2_HOME_BASE="${COMPUTEMCP_HOME_BASE:-$ENVIRONMENT_DIR/home}"
+    # the storage root (the container mounts it read-write).  Mirror the
+    # Python layout fallback: a sibling "<storage-root>-homes" base.
+    if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then
+        _V2_HOME_BASE="$COMPUTEMCP_HOME_BASE"
+    elif [ "$STORAGE_ROOT" = / ]; then
+        echo "invalid queue environment layout: set COMPUTEMCP_HOME_BASE or a non-root storage root" >&2
+        exit 2
+    else
+        _V2_HOME_BASE="${STORAGE_ROOT}-homes/$DEPLOYMENT_ID"
+    fi
     case "$JOB_KIND" in
         shared) HOST_HOME="$_V2_HOME_BASE/shared" ;;
         private)

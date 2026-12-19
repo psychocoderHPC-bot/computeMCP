@@ -318,6 +318,122 @@ HELPER_KILL_GRACE = 2.0
 _HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 
 
+def _validate_visible_trusted_directory(value: str, label: str) -> None:
+    """Best-effort gateway-side validation of a trusted PATH directory.
+
+    A path that exists only on the remote login host is validated there by
+    the helper/mux, so a component missing on this host ends the local check.
+    Otherwise every component from ``/`` to ``value`` must be a real
+    directory owned by root or the current user and not group/world writable.
+    A root-owned sticky ancestor (notably ``/tmp``) is allowed; the final
+    entry must never be group/world writable.  ``lstat`` checks are followed
+    by a reopen walk with ``O_NOFOLLOW|O_DIRECTORY`` relative to the parent
+    descriptor and an ``fstat`` re-check so symlinks at any level fail.
+    Same-uid/root races after validation remain trusted; unprivileged users
+    cannot replace a validated component because ownership and write bits are
+    enforced.
+    """
+    parts = [part for part in value.split("/") if part]
+    current_uid = os.geteuid()
+
+    def check(info, component: str, is_final: bool) -> None:
+        if stat_module.S_ISLNK(info.st_mode):
+            raise HelperUnavailable(
+                f"{label} must not contain symlinks: {component}"
+            )
+        if not stat_module.S_ISDIR(info.st_mode):
+            raise HelperUnavailable(f"{label} must be a directory: {component}")
+        if info.st_uid not in (0, current_uid):
+            raise HelperUnavailable(
+                f"{label} must be owned by the current user or root: {component}"
+            )
+        if info.st_mode & 0o022:
+            if not (
+                not is_final
+                and info.st_uid == 0
+                and (info.st_mode & stat_module.S_ISVTX)
+            ):
+                raise HelperUnavailable(
+                    f"{label} must not be group- or world-writable: {component}"
+                )
+
+    current = ""
+    if not parts:
+        try:
+            info = os.lstat("/")
+        except OSError as exc:
+            raise HelperUnavailable(f"{label} cannot be inspected: {exc}") from None
+        check(info, "/", True)
+    else:
+        for index, part in enumerate(parts):
+            current += "/" + part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise HelperUnavailable(
+                    f"{label} cannot be inspected: {exc}"
+                ) from None
+            check(info, current, index == len(parts) - 1)
+    try:
+        if os.path.realpath(value) != value:
+            raise HelperUnavailable(f"{label} must not traverse symlinks")
+    except OSError as exc:
+        raise HelperUnavailable(f"{label} cannot be inspected: {exc}") from None
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(
+            "/",
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError as exc:
+        raise HelperUnavailable(f"{label} cannot be inspected: {exc}") from None
+    try:
+        for index, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, open_flags, dir_fd=fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ELOOP:
+                    raise HelperUnavailable(
+                        f"{label} must not contain symlinks"
+                    ) from None
+                raise HelperUnavailable(
+                    f"{label} cannot be inspected: {exc}"
+                ) from None
+            try:
+                info = os.fstat(next_fd)
+                check(
+                    info,
+                    "/" + "/".join(parts[: index + 1]),
+                    index == len(parts) - 1,
+                )
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        if not parts:
+            try:
+                info = os.fstat(fd)
+            except OSError as exc:
+                raise HelperUnavailable(
+                    f"{label} cannot be inspected: {exc}"
+                ) from None
+            check(info, "/", True)
+    finally:
+        os.close(fd)
+
+
 def _validate_helper_tools_dir(value) -> str:
     if (
         not isinstance(value, str)
@@ -333,30 +449,8 @@ def _validate_helper_tools_dir(value) -> str:
         )
     # Gateway-side best-effort check when the configured path is visible on
     # this host (shared filesystem or local adapter).  A path that exists only
-    # on the remote login host is validated there by the helper; if it is
-    # visible here, require a real directory owned by us/root without group or
-    # world write permission so a world-writable directory can never inject
-    # scheduler wrappers into the trusted PATH.
-    try:
-        info = os.stat(value)
-    except FileNotFoundError:
-        return value
-    except OSError as exc:
-        raise HelperUnavailable(
-            f"COMPUTEMCP_SLURM_TOOLS_DIR cannot be inspected: {exc}"
-        ) from None
-    if not stat_module.S_ISDIR(info.st_mode):
-        raise HelperUnavailable(
-            "COMPUTEMCP_SLURM_TOOLS_DIR must be a directory"
-        )
-    if info.st_uid not in (0, os.geteuid()):
-        raise HelperUnavailable(
-            "COMPUTEMCP_SLURM_TOOLS_DIR must be owned by the current user or root"
-        )
-    if info.st_mode & 0o022:
-        raise HelperUnavailable(
-            "COMPUTEMCP_SLURM_TOOLS_DIR must not be group- or world-writable"
-        )
+    # on the remote login host is validated there by the helper/mux.
+    _validate_visible_trusted_directory(value, "COMPUTEMCP_SLURM_TOOLS_DIR")
     return value
 
 
@@ -384,32 +478,10 @@ def _validate_helper_site_path(value) -> list[str]:
             raise HelperUnavailable(
                 "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
             )
-        # Same gateway-side best-effort check as the tools directory: a site
-        # PATH directory that exists on this host must be owned by us/root and
-        # must not be group/world writable; a path that exists only on the
-        # remote login host is validated there by the helper/mux.  Site dirs
-        # precede the fixed system PATH and could otherwise inject wrappers.
-        try:
-            info = os.stat(part)
-        except FileNotFoundError:
-            result.append(part)
-            continue
-        except OSError as exc:
-            raise HelperUnavailable(
-                f"COMPUTEMCP_SLURM_PATH cannot be inspected: {exc}"
-            ) from None
-        if not stat_module.S_ISDIR(info.st_mode):
-            raise HelperUnavailable(
-                "COMPUTEMCP_SLURM_PATH entries must be directories"
-            )
-        if info.st_uid not in (0, os.geteuid()):
-            raise HelperUnavailable(
-                "COMPUTEMCP_SLURM_PATH entries must be owned by the current user or root"
-            )
-        if info.st_mode & 0o022:
-            raise HelperUnavailable(
-                "COMPUTEMCP_SLURM_PATH entries must not be group- or world-writable"
-            )
+        # Same gateway-side best-effort check as the tools directory: site
+        # dirs precede the fixed system PATH and could otherwise inject
+        # wrappers.
+        _validate_visible_trusted_directory(part, "COMPUTEMCP_SLURM_PATH")
         result.append(part)
     return result
 
@@ -432,7 +504,26 @@ def _validate_slurm_conf(value) -> str:
 
 
 def _validate_helper_search_path(value) -> str:
-    dirs = _validate_helper_site_path(value)
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4096
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
+        )
+    dirs: list[str] = []
+    for part in value.split(":"):
+        # Fixed system PATH entries are constants, not operator input; some
+        # distributions ship /bin as a symlink to /usr/bin.  Operator-supplied
+        # tools/site entries are validated below.
+        if part in HELPER_SYSTEM_DIRS:
+            dirs.append(part)
+            continue
+        dirs.extend(_validate_helper_site_path(part))
     return ":".join(dirs)
 
 

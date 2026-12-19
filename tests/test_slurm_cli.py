@@ -1460,3 +1460,66 @@ def test_render_inspection_page_diagnose_includes_stale_column():
     assert lines[2].split() == [
         "J2", "RUNNING", "-", "-", "-", "-", "-", "-",
     ]
+
+
+def test_render_inspection_page_reports_incomplete_and_cursor_markers():
+    from compute_mcp.slurm_cli import render_inspection_page
+
+    page = {
+        "operation": "partitions",
+        "observed_at": "2026-12-17T12:00:00Z",
+        "stale": False,
+        "unavailable": False,
+        "zero_capacity": False,
+        "rows": [],
+        "next_cursor": None,
+        "incomplete": True,
+        "code": "cursor_max_offset_exceeded",
+    }
+    text = render_inspection_page("partitions", page)
+    assert "incomplete: true" in text
+    assert "code: cursor_max_offset_exceeded" in text
+    assert "next_cursor: null" in text
+    complete = dict(page)
+    complete.pop("incomplete")
+    complete.pop("code")
+    complete_text = render_inspection_page("partitions", complete)
+    assert "incomplete: false" in complete_text
+    assert "code:" not in complete_text
+    assert "next_cursor:" not in complete_text
+
+
+async def test_shim_text_inspection_marks_truncated_but_incomplete_page(capsys):
+    async with running_gateway() as (gateway, base):
+        gateway.set_response(
+            "POST",
+            "/v1/targets/rosi/slurm",
+            {
+                "operation": "partitions",
+                "observed_at": "2026-12-17T12:00:00Z",
+                "stale": False,
+                "policy_revision": "sha256:rev",
+                "rows": [],
+                "next_cursor": None,
+                "unavailable": False,
+                "zero_capacity": False,
+                "incomplete": True,
+                "code": "cursor_max_offset_exceeded",
+            },
+        )
+        args = slurm_cli.build_shim_parser().parse_args(
+            ["--target", "rosi", "sinfo"]
+        )
+        assert await slurm_cli._execute_view(args, base=base, token="tok") == 0
+        out = capsys.readouterr().out
+        assert "incomplete: true" in out
+        assert "code: cursor_max_offset_exceeded" in out
+        assert "next_cursor: null" in out
+        args = slurm_cli.build_shim_parser().parse_args(
+            ["--target", "rosi", "--json", "sinfo"]
+        )
+        assert await slurm_cli._execute_view(args, base=base, token="tok") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["incomplete"] is True
+        assert payload["code"] == "cursor_max_offset_exceeded"
+        assert payload["next_cursor"] is None

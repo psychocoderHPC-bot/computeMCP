@@ -31,6 +31,7 @@ never dials an arbitrary destination and never shells out.
 import argparse
 import asyncio
 import contextlib
+import errno
 import ipaddress
 import json
 import os
@@ -265,6 +266,123 @@ def _request_timeout(data):
     return default_timeout
 
 
+def _validate_trusted_directory(path, env_name):
+    """Reject symlinked, foreign-owned or writable trusted PATH components.
+
+    Every component from ``/`` to ``path`` must be a real directory owned by
+    root or the current user and must not be group/world writable.  A
+    root-owned sticky ancestor (notably ``/tmp``) is allowed for temporary
+    operator/test trees; the final PATH entry must never be group/world
+    writable.  ``lstat`` checks feed a reopen walk relative to the parent
+    descriptor with ``O_NOFOLLOW|O_DIRECTORY`` and a second ``fstat`` check, so
+    symlinks at any level are rejected.  Same-uid/root races after validation
+    remain trusted; unprivileged users cannot replace a validated component
+    because ownership and write bits are enforced.
+    """
+    parts = [part for part in path.split("/") if part]
+    current_uid = os.getuid()
+
+    def check(st, component, is_final):
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(
+                "%s must not contain symlinks: %s" % (env_name, component)
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "%s must reference existing directories: %s"
+                % (env_name, component)
+            )
+        if st.st_uid not in (0, current_uid):
+            raise ValueError(
+                "%s directories must be owned by the current user or root: %s"
+                % (env_name, component)
+            )
+        if st.st_mode & 0o022:
+            if not (
+                not is_final
+                and st.st_uid == 0
+                and (st.st_mode & stat.S_ISVTX)
+            ):
+                raise ValueError(
+                    "%s directories must not be group or world writable: %s"
+                    % (env_name, component)
+                )
+
+    current = ""
+    if not parts:
+        try:
+            st = os.lstat("/")
+        except OSError:
+            raise ValueError("%s cannot be inspected" % env_name)
+        check(st, "/", True)
+    else:
+        for index, part in enumerate(parts):
+            current += "/" + part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                raise ValueError(
+                    "%s must reference existing directories" % env_name
+                )
+            except OSError:
+                raise ValueError("%s cannot be inspected" % env_name)
+            check(st, current, index == len(parts) - 1)
+    try:
+        if os.path.realpath(path) != path:
+            raise ValueError("%s must not traverse symlinks" % env_name)
+    except OSError:
+        raise ValueError("%s cannot be inspected" % env_name)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(
+            "/",
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError:
+        raise ValueError("%s cannot be inspected" % env_name)
+    try:
+        for index, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, open_flags, dir_fd=fd)
+            except FileNotFoundError:
+                raise ValueError(
+                    "%s must reference existing directories" % env_name
+                )
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ELOOP:
+                    raise ValueError(
+                        "%s must not contain symlinks" % env_name
+                    )
+                raise ValueError("%s cannot be inspected" % env_name)
+            try:
+                fst = os.fstat(next_fd)
+                check(
+                    fst,
+                    "/" + "/".join(parts[: index + 1]),
+                    index == len(parts) - 1,
+                )
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        if not parts:
+            try:
+                fst = os.fstat(fd)
+            except OSError:
+                raise ValueError("%s cannot be inspected" % env_name)
+            check(fst, "/", True)
+    finally:
+        os.close(fd)
+
+
 def build_helper_environment():
     """Return the fixed child environment allowlist for the typed helper."""
     env = {
@@ -286,26 +404,7 @@ def build_helper_environment():
             raise ValueError(
                 "%s must be one absolute directory" % HELPER_TOOLS_DIR_ENV
             )
-        try:
-            st = os.stat(tools_dir)
-        except OSError:
-            raise ValueError(
-                "%s must be an existing directory" % HELPER_TOOLS_DIR_ENV
-            )
-        if not stat.S_ISDIR(st.st_mode):
-            raise ValueError(
-                "%s must be a directory" % HELPER_TOOLS_DIR_ENV
-            )
-        if st.st_uid not in (0, os.getuid()):
-            raise ValueError(
-                "%s must be owned by the current user or root"
-                % HELPER_TOOLS_DIR_ENV
-            )
-        if st.st_mode & 0o022:
-            raise ValueError(
-                "%s must not be group or world writable"
-                % HELPER_TOOLS_DIR_ENV
-            )
+        _validate_trusted_directory(tools_dir, HELPER_TOOLS_DIR_ENV)
         env[HELPER_TOOLS_DIR_ENV] = tools_dir
     site_path = os.environ.get(HELPER_PATH_ENV)
     if site_path is not None:
@@ -334,26 +433,7 @@ def build_helper_environment():
                     "%s must be a colon-separated absolute path"
                     % HELPER_PATH_ENV
                 )
-            try:
-                st = os.stat(part)
-            except OSError:
-                raise ValueError(
-                    "%s must reference existing directories" % HELPER_PATH_ENV
-                )
-            if not stat.S_ISDIR(st.st_mode):
-                raise ValueError(
-                    "%s must reference existing directories" % HELPER_PATH_ENV
-                )
-            if st.st_uid not in (0, os.getuid()):
-                raise ValueError(
-                    "%s directories must be owned by the current user or root"
-                    % HELPER_PATH_ENV
-                )
-            if st.st_mode & 0o022:
-                raise ValueError(
-                    "%s directories must not be group or world writable"
-                    % HELPER_PATH_ENV
-                )
+            _validate_trusted_directory(part, HELPER_PATH_ENV)
         env[HELPER_PATH_ENV] = site_path
     slurm_conf = os.environ.get(HELPER_SLURM_CONF_ENV)
     if slurm_conf is not None:

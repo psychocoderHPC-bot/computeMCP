@@ -2745,3 +2745,36 @@ def test_rights_render_granted_presets_only(capsys):
     assert "max-jobs=1" in out
     assert "locks=" in out
     assert "hidden-parent" not in out
+
+
+async def test_control_slurm_inspect_text_marks_incomplete_page(monkeypatch, capsys):
+    page = {
+        "operation": "partitions",
+        "observed_at": "2026-12-17T12:00:00Z",
+        "stale": False,
+        "policy_revision": "sha256:rev",
+        "rows": [],
+        "next_cursor": None,
+        "unavailable": False,
+        "zero_capacity": False,
+        "incomplete": True,
+        "code": "cursor_max_offset_exceeded",
+    }
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["slurm-inspect", "rosi", "partitions"],
+        page,
+    )
+    assert calls == [("POST", "/v1/targets/rosi/slurm", {"operation": "partitions"})]
+    out = capsys.readouterr().out
+    assert "incomplete: true" in out
+    assert "code: cursor_max_offset_exceeded" in out
+    assert "next_cursor: null" in out
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["--json", "slurm-inspect", "rosi", "partitions"],
+        page,
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["incomplete"] is True
+    assert payload["code"] == "cursor_max_offset_exceeded"

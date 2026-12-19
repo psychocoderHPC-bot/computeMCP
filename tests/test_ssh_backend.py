@@ -1543,17 +1543,17 @@ def test_tools_dir_owner_and_write_bits_validated(tmp_path, monkeypatch):
         ssh_backend.helper_environment(tools_dir=str(tools))
     os.chmod(tools, 0o755)
 
-    real_stat = os.stat
+    real_lstat = os.lstat
     fake = SimpleNamespace(
         st_mode=stat_module.S_IFDIR | 0o755,
         st_uid=12345,
     )
     monkeypatch.setattr(
         ssh_backend.os,
-        "stat",
+        "lstat",
         lambda path, *args, **kwargs: fake
         if str(path) == str(tools)
-        else real_stat(path, *args, **kwargs),
+        else real_lstat(path, *args, **kwargs),
     )
     with pytest.raises(ssh_backend.HelperUnavailable):
         ssh_backend.helper_environment(tools_dir=str(tools))
@@ -1581,19 +1581,92 @@ def test_site_path_owner_and_write_bits_validated(tmp_path, monkeypatch):
             )
     os.chmod(site, 0o755)
 
-    real_stat = os.stat
+    real_lstat = os.lstat
     fake = SimpleNamespace(
         st_mode=stat_module.S_IFDIR | 0o755,
         st_uid=12345,
     )
     monkeypatch.setattr(
         ssh_backend.os,
-        "stat",
+        "lstat",
         lambda path, *args, **kwargs: fake
         if str(path) == str(site)
-        else real_stat(path, *args, **kwargs),
+        else real_lstat(path, *args, **kwargs),
     )
     with pytest.raises(ssh_backend.HelperUnavailable):
         ssh_backend.helper_environment(
             extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+        )
+
+
+def test_site_path_rejects_symlinks_and_unsafe_ancestors(tmp_path, monkeypatch):
+    import os
+    import stat as stat_module
+
+    import compute_mcp.ssh_backend as ssh_backend
+
+    real_site = tmp_path / "real-site"
+    real_site.mkdir()
+    # Normal tmp_path lives below the root-owned sticky /tmp ancestor and is
+    # accepted.
+    assert ssh_backend.helper_environment(
+        extra={"COMPUTEMCP_SLURM_PATH": str(real_site)}
+    )["COMPUTEMCP_SLURM_PATH"] == str(real_site)
+
+    link_site = tmp_path / "link-site"
+    link_site.symlink_to(real_site, target_is_directory=True)
+    with pytest.raises(ssh_backend.HelperUnavailable, match="symlink"):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(link_site)}
+        )
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    (real_parent / "site").mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    with pytest.raises(ssh_backend.HelperUnavailable, match="symlink"):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(link_parent / "site")}
+        )
+
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir()
+    unsafe_child = unsafe_parent / "site"
+    unsafe_child.mkdir()
+    unsafe_child.chmod(0o755)
+    unsafe_parent.chmod(0o777)
+    try:
+        with pytest.raises(ssh_backend.HelperUnavailable, match="writable"):
+            ssh_backend.helper_environment(
+                extra={"COMPUTEMCP_SLURM_PATH": str(unsafe_child)}
+            )
+    finally:
+        unsafe_parent.chmod(0o700)
+
+    foreign_parent = tmp_path / "foreign-parent"
+    foreign_parent.mkdir()
+    foreign_child = foreign_parent / "site"
+    foreign_child.mkdir()
+    real_lstat = os.lstat
+    fake = SimpleNamespace(
+        st_mode=stat_module.S_IFDIR | 0o755,
+        st_uid=os.geteuid() + 12345,
+    )
+    monkeypatch.setattr(
+        ssh_backend.os,
+        "lstat",
+        lambda path, *args, **kwargs: fake
+        if str(path) == str(foreign_parent)
+        else real_lstat(path, *args, **kwargs),
+    )
+    with pytest.raises(ssh_backend.HelperUnavailable, match="owned"):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(foreign_child)}
+        )
+
+    # Tools directory follows the same final/ancestor rules.
+    with pytest.raises(ssh_backend.HelperUnavailable, match="symlink"):
+        ssh_backend.helper_environment(
+            tools_dir=str(link_site), extra={"COMPUTEMCP_SLURM_PATH": str(real_site)}
         )

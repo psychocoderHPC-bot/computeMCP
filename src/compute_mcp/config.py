@@ -4502,6 +4502,33 @@ def _layout_paths_overlap(first: str, second: str) -> bool:
     return a.startswith(b + "/") or b.startswith(a + "/")
 
 
+def _derived_default_home_base(storage_root: str, *, target: str) -> str:
+    """Return the safe fallback home base used when ``home_base`` is unset.
+
+    The historical fallback nested homes under ``container.storage-root``
+    (``<environment-dir>/home``), which the container runtime mounts
+    read-write and unconditionally rejects as overlapping the environment,
+    image and writable trees.  Derive a sibling root instead so defaults stay
+    disjoint from storage, environment, state, image and writable paths.
+    """
+    if storage_root == "/":
+        raise ConfigError(
+            f"target {target!r}: cannot derive a default home_base from "
+            "container.storage-root '/'; set home_base explicitly outside "
+            "the storage root"
+        )
+    derived = storage_root + "-homes"
+    try:
+        return _validate_canonical_deployment_path(
+            derived, f"targets.{target}.home_base"
+        )
+    except ConfigError as exc:
+        raise ConfigError(
+            f"target {target!r}: cannot derive a safe default home_base from "
+            f"container.storage-root {storage_root!r}: {exc}"
+        ) from exc
+
+
 def _validate_canonical_layout_separation(
     name: str,
     container: ContainerConfig | None,
@@ -4509,18 +4536,21 @@ def _validate_canonical_layout_separation(
     bundle: BundleConfig | None,
     queues: Mapping[str, object],
 ) -> None:
-    """Reject a configured layout where mounted homes overlap job state.
+    """Reject configured layouts where mounted homes overlap protected trees.
 
-    The per-job settings file is sourced from ``<storage-root>/<target>/state``
-    and the bundle lives in the deploy directory; both must stay outside every
-    bind-mounted home path (and must not contain one).
+    The container bind-mounts the resolved per-job home read-write, so homes
+    must stay disjoint (equal, ancestor or descendant) from the target storage
+    root, the queue-local environment tree (image and writable sandboxes
+    included), the target state tree and the bundle deploy directory.  The
+    runtime container helper enforces the same rule; validating it at config
+    load keeps preview and start layouts in agreement.
     """
     if container is None or not container.storage_root:
         return
     storage_root = container.storage_root
     root_prefix = "" if storage_root == "/" else storage_root
     state_root = f"{root_prefix}/{name}/state"
-    protected: list[tuple[str, str]] = [("state", state_root)]
+    base_protected: list[tuple[str, str]] = [("state", state_root)]
     if bundle is not None:
         deploy_dir = bundle.deploy_dir or f"{root_prefix}/bundle"
         try:
@@ -4537,7 +4567,8 @@ def _validate_canonical_layout_separation(
                 f"state path {state_root!r}; keep job state and the deploy "
                 "directory separate"
             )
-        protected.append(("deploy", deploy_dir))
+        base_protected.append(("deploy", deploy_dir))
+    base_protected.append(("storage-root", storage_root))
     host_home = container.host_home
     if host_home is not None:
         try:
@@ -4545,37 +4576,47 @@ def _validate_canonical_layout_separation(
         except ConfigError as exc:
             raise ConfigError(f"target {name!r}: {exc}") from exc
     if host_home is not None:
-        for label, protected_path in protected:
+        for label, protected_path in base_protected:
             if _layout_paths_overlap(host_home, protected_path):
                 raise ConfigError(
                     f"target {name!r}: container.host_home {host_home!r} overlaps "
-                    f"the {label} path {protected_path!r}; keep job state and "
-                    "the deploy directory outside mounted homes"
+                    f"the {label} path {protected_path!r}; keep job state, the "
+                    "storage root and the deploy directory outside mounted homes"
                 )
+    if home_base is None:
+        home_base = _derived_default_home_base(storage_root, target=name)
     from .slurm_policy import QueueProfile
 
+    base_prefix = "" if home_base == "/" else home_base
     for queue_name, queue in sorted(queues.items()):
         if not isinstance(queue, QueueProfile):
             continue
         for environment_name in sorted(queue.environments):
-            if home_base is not None:
-                base = "" if home_base == "/" else home_base
-                env_home = (
-                    f"{base}/{name}/queues/{queue_name}/environments/"
-                    f"{environment_name}"
-                )
-            else:
-                env_home = (
-                    f"{root_prefix}/{name}/queues/{queue_name}/environments/"
-                    f"{environment_name}/home"
-                )
+            env_home = (
+                f"{base_prefix}/{name}/queues/{queue_name}/environments/"
+                f"{environment_name}"
+            )
+            environment_dir = (
+                f"{root_prefix}/{name}/queues/{queue_name}/environments/"
+                f"{environment_name}"
+            )
+            protected = [
+                *[
+                    entry
+                    for entry in base_protected
+                    if entry[0] != "storage-root"
+                ],
+                ("environment", environment_dir),
+                ("storage-root", storage_root),
+            ]
             for label, protected_path in protected:
                 if _layout_paths_overlap(env_home, protected_path):
                     raise ConfigError(
                         f"target {name!r}: queue {queue_name!r} environment "
                         f"{environment_name!r} resolved home_base {env_home!r} "
                         f"overlaps the {label} path {protected_path!r}; keep job "
-                        "state and the deploy directory outside mounted homes"
+                        "state, the environment and the deploy directory "
+                        "outside mounted homes"
                     )
 
 

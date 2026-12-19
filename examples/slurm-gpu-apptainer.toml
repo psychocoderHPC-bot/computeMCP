@@ -41,7 +41,7 @@ host_key_algorithms = ["ssh-ed25519"]
 sharing = "exclusive"
 auto_connect = true
 provision_timeout = 960.0
-home_base = "/scratch/USER/computemcp/homes"
+home_base = "/scratch/USER/computemcp-homes"
 root_mode = "fakeroot"
 # Optional target-root settings (comments only; uncomment to opt in):
 # route_host_key_sha256 = "SHA256:REPLACE_WITH_ROUTE_HOST_KEY_FINGERPRINT"
@@ -79,7 +79,7 @@ runtime = "apptainer"
 storage-root = "/scratch/USER/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
-host-home = "/scratch/USER/computemcp/home"
+host-home = "/scratch/USER/computemcp-host-home"
 sandbox = true
 # build-location = "compute"   # enable on an architecture-mismatched partition; requires Slurm
 # Docker-only optional limits:
