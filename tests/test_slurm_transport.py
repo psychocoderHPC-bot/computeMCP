@@ -498,6 +498,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
     assert sinfo["argv"] == [
         "-h",
         "-N",
+        "-a",
         "-o",
         "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
         "-p",

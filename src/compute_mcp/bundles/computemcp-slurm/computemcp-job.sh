@@ -57,6 +57,36 @@ CONTAINER_SCRIPT="$SCRIPT_DIR/computemcp-container.sh"
     exit 1
 }
 
+# A restrictive export policy can strip HOME/USER/LOGNAME.  Recover the
+# account identity BEFORE the compute hook: module/Lmod initialization and
+# hook lines commonly read $HOME/$USER under ``set -u``, and the container
+# helpers must not run without a home either.
+if [ -z "${HOME:-}" ] || [ -z "${USER:-}" ] || [ -z "${LOGNAME:-}" ]; then
+    _PASSWD_ENTRY="$(getent passwd "$(id -u)" 2>/dev/null || true)"
+    if [ -z "${HOME:-}" ]; then
+        HOME="$(printf '%s\n' "$_PASSWD_ENTRY" | cut -d: -f6 || true)"
+        if [ -z "$HOME" ]; then
+            HOME="$(python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+        fi
+        [ -n "$HOME" ] && export HOME
+    fi
+    if [ -z "${USER:-}" ]; then
+        USER="$(id -un 2>/dev/null || true)"
+        if [ -z "$USER" ]; then
+            USER="$(printf '%s\n' "$_PASSWD_ENTRY" | cut -d: -f1 || true)"
+        fi
+        if [ -z "$USER" ]; then
+            USER="$(python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_name)' 2>/dev/null || true)"
+        fi
+        [ -n "$USER" ] && export USER
+    fi
+    if [ -z "${LOGNAME:-}" ] && [ -n "${USER:-}" ]; then
+        LOGNAME="$USER"
+        export LOGNAME
+    fi
+    unset _PASSWD_ENTRY
+fi
+
 # Apply the provision hook again on the compute node: a login-node ``module
 # load`` / ``source`` does not propagate into the allocation.  For canonical
 # queue-local environments the compute hook is the separate, independently
@@ -79,16 +109,6 @@ if [ -n "$COMPUTE_HOOK" ]; then
         fi
         eval "$LINE"
     done <<< "$COMPUTE_HOOK"
-fi
-
-# A restrictive export policy can strip HOME; recover the account home for the
-# container runtime instead of leaving the batch/container helpers without one.
-if [ -z "${HOME:-}" ]; then
-    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
-    if [ -z "$HOME" ]; then
-        HOME="$(python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
-    fi
-    [ -n "$HOME" ] && export HOME
 fi
 
 mkdir -p "$STATE"

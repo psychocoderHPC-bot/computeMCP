@@ -5602,3 +5602,243 @@ def test_container_script_appends_system_path_and_fails_closed_minimal_path(
     assert failed.returncode == 7, failed.stderr
     assert "runtime unavailable" in failed.stderr
     assert f"FAILPATH={expected_path}" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "native",
+    [
+        "CANCELLED+",
+        "CANCELED+",
+        "CANCELLED by 1000",
+        "cancelled",
+        "CANCELLED (site)",
+        "  canceled++ ",
+    ],
+)
+def test_shell_terminal_state_forms_observe_cancel_and_resubmit(
+    tmp_path, stubs, fake_slurm_env, native
+):
+    """Terminal states with flags/reasons/case are canonicalized across stages."""
+    suffix = re.sub(r"[^A-Za-z0-9]", "", native).lower()
+    system = f"term{suffix}"
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        system,
+        job_id="tn",
+        extra={"COMPUTEMCP_WAIT_SECONDS": "1"},
+    )
+    jobdir = _job_dir(storage, system, "tn")
+    submit = _run_provision(env, workdir, "submit", "tn")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["state"] = native
+    fake_slurm_env.queue_path.write_text(json.dumps(queue), encoding="utf-8")
+
+    observed = _run_provision(env, workdir, "observe", "tn")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE terminal" in observed.stdout, (native, observed.stdout)
+    assert "STATE starting" not in observed.stdout, (native, observed.stdout)
+
+    scancel_before = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"
+    ]
+    cancel = _run_provision(env, workdir, "cancel", "tn")
+    assert cancel.returncode == 0, cancel.stderr
+    scancel_after = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"
+    ]
+    assert len(scancel_after) == len(scancel_before), (native, scancel_after)
+
+    sbatch_before = len(
+        [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
+    )
+    resubmit = _run_provision(env, workdir, "provision", "tn")
+    assert "cannot be reused" not in resubmit.stderr, resubmit.stderr
+    assert "Submitted job" in resubmit.stderr, resubmit.stderr
+    sbatch_after = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"
+    ]
+    assert len(sbatch_after) == sbatch_before + 1, (native, sbatch_after)
+
+
+def test_sacct_duplicate_rows_select_current_binding_running_row(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A recycled/foreign COMPLETED row must not hide the current RUNNING row."""
+    import pwd
+
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "dupsacct",
+        job_id="dup",
+        extra={"COMPUTEMCP_WAIT_SECONDS": "1"},
+    )
+    jobdir = _job_dir(storage, "dupsacct", "dup")
+    submit = _run_provision(env, workdir, "submit", "dup")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    token = (jobdir / "correlation_token").read_text().strip()
+    assert fake_slurm_env.run(
+        "slurmctl", "start-job", slurm_id
+    ).returncode == 0
+    fake_slurm_env.set_command_behavior(
+        "squeue", mode="raw", stdout="", stderr="", exit_code=0
+    )
+    user = pwd.getpwuid(os.getuid()).pw_name
+    cluster = (jobdir / "cluster").read_text().strip() or fake_slurm_env.cluster
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": slurm_id,
+                "State": "RUNNING",
+                "Cluster": cluster,
+                "User": user,
+                "Comment": token,
+            },
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "Comment": "recycled-other-binding",
+            },
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": "somebody-else",
+                "Comment": token,
+            },
+        ]
+    )
+    observed = _run_provision(env, workdir, "observe", "dup")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE starting" in observed.stdout, observed.stdout
+    assert "STATE terminal" not in observed.stdout, observed.stdout
+    sacct_records = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "sacct"
+    ]
+    assert any(
+        "-u" in r["argv"] and user in r["argv"] for r in sacct_records
+    ), sacct_records
+
+
+def test_sacct_ambiguous_duplicate_rows_fail_closed(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Two unresolved matching rows must not be guessed as terminal/active."""
+    import pwd
+
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "ambsacct",
+        job_id="amb",
+        extra={"COMPUTEMCP_WAIT_SECONDS": "1"},
+    )
+    jobdir = _job_dir(storage, "ambsacct", "amb")
+    submit = _run_provision(env, workdir, "submit", "amb")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    fake_slurm_env.set_command_behavior(
+        "squeue", mode="raw", stdout="", stderr="", exit_code=0
+    )
+    user = pwd.getpwuid(os.getuid()).pw_name
+    cluster = (jobdir / "cluster").read_text().strip() or fake_slurm_env.cluster
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "Comment": "",
+            },
+            {
+                "JobID": slurm_id,
+                "State": "RUNNING",
+                "Cluster": cluster,
+                "User": user,
+                "Comment": "",
+            },
+        ]
+    )
+    observed = _run_provision(env, workdir, "observe", "amb")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE unavailable" in observed.stdout, observed.stdout
+    assert "STATE terminal" not in observed.stdout, observed.stdout
+    assert "ambiguous" in (observed.stdout + observed.stderr).lower(), (
+        observed.stdout,
+        observed.stderr,
+    )
+    sbatch_before = len(
+        [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
+    )
+    refused = _run_provision(env, workdir, "provision", "amb")
+    assert refused.returncode != 0, refused.stdout
+    assert "refusing to reuse or resubmit" in refused.stderr, refused.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+
+
+def test_job_sh_recovers_home_user_before_compute_hook(tmp_path):
+    """A minimal compute environment without HOME/USER still runs the hook."""
+    import pwd
+
+    entry = pwd.getpwuid(os.getuid())
+    state = tmp_path / "state"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    container = bundle / "computemcp-container.sh"
+    container.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    container.chmod(0o755)
+    marker = tmp_path / "compute-hook-marker"
+    hook = (
+        "module() { printf '%s|%s|%s\\n' \"$HOME\" \"$USER\" \"$*\" "
+        f">> {marker}; }}\n"
+        "module load apptainer"
+    )
+    settings = tmp_path / "settings"
+    settings.write_text(
+        "\n".join(
+            [
+                f"export COMPUTEMCP_STATE_DIR={_shell_quote(str(state))}",
+                f"export COMPUTEMCP_BUNDLE_DIR={_shell_quote(str(bundle))}",
+                "export COMPUTEMCP_DEPLOYMENT_ID='site/queues/q1/environments/dev'",
+                f"export COMPUTEMCP_COMPUTE_PROVISION_ENV={_shell_quote(hook)}",
+                "export COMPUTEMCP_JOB_ID='hookjob'",
+                "export COMPUTEMCP_ROOT_MODE='clean'",
+                "export COMPUTEMCP_CONTAINER_RUNTIME='apptainer'",
+                "export COMPUTEMCP_HOST_HOME=" + _shell_quote(str(tmp_path / "home")),
+                "export COMPUTEMCP_CONTAINER_PORT=2222",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "SLURM_JOB_ID": "9101",
+    }
+    result = subprocess.run(
+        ["bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, result.stdout
+    assert "unbound variable" not in result.stderr, result.stderr
+    assert marker.exists(), result.stderr
+    assert marker.read_text(encoding="utf-8").splitlines() == [
+        f"{entry.pw_dir}|{entry.pw_name}|load apptainer"
+    ]

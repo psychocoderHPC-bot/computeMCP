@@ -321,11 +321,13 @@ format tokens (use `--format`/`-o`, with or without `--noheader`/`-h`):
 | `%r`, `%e` | reason, free memory |
 | `%{Name}` | custom token from node/partition `extra` or known row keys |
 
-Partition filters (`-p`/`--partition`) select matching rows. With configured
-partitions, `--clusters`/`-M` scopes rows to partitions whose config `cluster`
-matches (defaulting to the fake's local cluster); an unconfigured partition
-row is emitted only when the local cluster is selected. Missing memory is
-empty, never `0` or `infinite`.
+Partition filters (`-p`/`--partition`) select matching rows. Partitions
+configured with `add_partition(..., hidden=True)` are omitted from the default
+view unless `-a`/`--all` (or an explicit `-p` naming that partition) is given.
+With configured partitions, `--clusters`/`-M` scopes rows to partitions whose
+config `cluster` matches (defaulting to the fake's local cluster); an
+unconfigured partition row is emitted only when the local cluster is selected.
+Missing memory is empty, never `0` or `infinite`.
 
 ### `scontrol` semantics (read-only)
 
@@ -373,13 +375,18 @@ empty (missing estimate).
 Supported fixed flags/options: `-X/--allocations`, `-n/--noheader`,
 `-P/--parsable2` (no trailing delimiter), `-p/--parsable` (trailing `|`),
 `-j/--jobs`, `-u/--user`, `--uid`, `-S/--starttime`, `-E/--endtime`,
-`-M/--clusters`, `--local`, `-r/--partition`, `-A/--account`, `-q/--qos`,
+`-M/--clusters` (also `--cluster`; comma lists and repeated options are
+unioned), `--local`, `-r/--partition`, `-A/--account`, `-q/--qos`,
 `-s/--state`, `-N/--nodelist`, `-o/--format`/`--output`, `--delimiter`,
-`--name`, `--json`. `--clusters` scopes rows to the listed clusters;
-`--local` scopes to the fake's local cluster (`env.cluster`), matching the
-helper/provision rule that an unset federated route must not return a foreign
-cluster's row for the same numeric job id. Default format is
-`JobID,State,Comment`.
+`--name`, `--json`. `--starttime`/`--endtime` accept Slurm relative forms
+(`now`, `now-1days`, `now-2hours`, ...), UTC/zoned ISO timestamps, and
+`HH:MM[:SS]`; a row is selected when its active interval overlaps the window
+(completed rows with `End` before starttime or `Start` after endtime are
+filtered out; open-ended rows with no `End` stay active). `--clusters` scopes
+rows to the listed clusters; `--local` scopes to the fake's local cluster
+(`env.cluster`), matching the helper/provision rule that an unset federated
+route must not return a foreign cluster's row for the same numeric job id.
+Default format is `JobID,State,Comment`.
 
 Delimited output uses `|` for parsable modes (or `--delimiter=...`) and spaces
 otherwise; header is emitted unless `--noheader`. `--json` returns
@@ -401,8 +408,9 @@ Slurm renders zone-less local timestamps. The default `"utc"` keeps `Z`.
 
 Accepts `sacctmgr show|list assoc|associations|account|user|qos|cluster` with
 `-n/--noheader`, `-P/-p/--parsable*`, `-o/--format` or positional
-`format=...`, `--account`, `--user`, `--qos`, `--partition`, `--clusters`, and
-simple `where Field=Value` filters. Default columns:
+`format=...`, `--account`, `--user`, `--qos`, `--partition`, `--clusters`
+(alias `--cluster`; comma lists and `where clusters=...` normalize to the
+`Cluster` column), and simple `where Field=Value` filters. Default columns:
 `Account,User,Partition,QOS,DefaultQOS`; output is `|`-delimited in parsable
 mode and space-delimited otherwise, with a header unless `-n`. Rows come from
 `add_association` / `add_account_qos_pair` (fields also include

@@ -1292,6 +1292,7 @@ apptainer_stop() {
         apptainer instance stop "$NAME"
     fi
     rm -f "$STATE/container.endpoint" "$STATE/container.port"
+    stop_writable_lock_holder
 }
 
 apptainer_shell() {
@@ -2192,6 +2193,197 @@ v2_lock_writable_start() {
     fi
 }
 
+# Direct v2 starts have no outer job process that keeps the writable-sandbox
+# lock alive.  Spawn a detached holder that inherits fd 6 (the open file
+# description carrying the flock) and keeps it open for the container lifetime.
+# The holder exits when the instance disappears, when a runtime pid file shows
+# the container process ended, or when `stop` signals it.  If the runtime is not
+# observable it stays alive until `stop`, failing closed rather than silently
+# releasing the lock while an instance may still be mutating the sandbox.
+start_writable_lock_holder() {
+    local PID_FILE="$STATE/writable-lock.holder.pid"
+    local MARKER="computemcp-writable-lock-holder:${WRITABLE_SANDBOX}"
+    local APPTAINER_BIN
+    APPTAINER_BIN="$(command -v apptainer || true)"
+    [ -n "$APPTAINER_BIN" ] || return 1
+    mkdir -p "$STATE" "$STATE/runtime"
+    rm -f -- "$PID_FILE"
+    python3 - "$PID_FILE" "$NAME" "$APPTAINER_BIN" "$MARKER" "$STATE" <<'PYHOLDER' 6>&6 5>&- 7>&- >/dev/null 2>&1 &
+import os
+import signal
+import subprocess
+import sys
+import threading
+
+pid_file, name, apptainer, marker, state_dir = sys.argv[1:6]
+
+try:
+    os.setsid()
+except OSError:
+    pass
+try:
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+except Exception:
+    pass
+stop = threading.Event()
+
+
+def _request_stop(signum, frame):
+    stop.set()
+
+
+for signum in (signal.SIGTERM, signal.SIGINT):
+    try:
+        signal.signal(signum, _request_stop)
+    except Exception:
+        pass
+
+
+def _publish_pid():
+    tmp = "%s.tmp.%d" % (pid_file, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()) + "\n")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, pid_file)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _runtime_pid_state():
+    runtime = os.path.join(state_dir, "runtime")
+    try:
+        entries = os.listdir(runtime)
+    except OSError:
+        return None
+    found = False
+    alive = False
+    for entry in entries:
+        if not entry.endswith(".pid"):
+            continue
+        path = os.path.join(runtime, entry)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        found = True
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                value = handle.read().strip()
+            if value.isdigit() and _pid_alive(int(value)):
+                alive = True
+        except OSError:
+            pass
+    if not found:
+        return None
+    return alive
+
+
+def _instance_listed():
+    try:
+        proc = subprocess.run(
+            [apptainer, "instance", "list"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=20,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return any(
+        line.split()[:1] == [name] for line in proc.stdout.splitlines()
+    )
+
+
+_publish_pid()
+seen_alive = False
+try:
+    while not stop.is_set():
+        runtime = _runtime_pid_state()
+        runtime_dead = False
+        if runtime is True:
+            alive = True
+        elif runtime is False:
+            listed = _instance_listed()
+            if listed is True:
+                alive = True
+            else:
+                alive = False
+                runtime_dead = True
+        else:
+            listed = _instance_listed()
+            if listed is True:
+                alive = True
+            elif listed is False and seen_alive:
+                alive = False
+            else:
+                alive = None
+        if alive is True:
+            seen_alive = True
+        elif alive is False and (seen_alive or runtime_dead):
+            break
+        stop.wait(1.0)
+finally:
+    try:
+        with open(pid_file, "r", encoding="utf-8") as handle:
+            current = handle.read().strip()
+        if current == str(os.getpid()):
+            os.unlink(pid_file)
+    except OSError:
+        pass
+PYHOLDER
+    local HOLDER_PID=$!
+    local I
+    for (( I = 0; I < 50; I++ )); do
+        if [ -s "$PID_FILE" ] && kill -0 "$HOLDER_PID" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    kill -TERM "$HOLDER_PID" 2>/dev/null || true
+    rm -f -- "$PID_FILE"
+    return 1
+}
+
+stop_writable_lock_holder() {
+    local PID_FILE="$STATE/writable-lock.holder.pid"
+    [ -s "$PID_FILE" ] || { rm -f -- "$PID_FILE"; return 0; }
+    local MARKER="computemcp-writable-lock-holder:${WRITABLE_SANDBOX:-}"
+    local PID I
+    PID="$(head -n 1 "$PID_FILE" 2>/dev/null || true)"
+    if [[ "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null; then
+        if [ -n "${WRITABLE_SANDBOX:-}" ] && [ -r "/proc/$PID/cmdline" ] &&
+            tr '\0' '\n' < "/proc/$PID/cmdline" | grep -Fxq -- "$MARKER"; then
+            kill -TERM "$PID" 2>/dev/null || true
+            for (( I = 0; I < 50; I++ )); do
+                kill -0 "$PID" 2>/dev/null || break
+                sleep 0.1
+            done
+            kill -KILL "$PID" 2>/dev/null || true
+        fi
+    fi
+    rm -f -- "$PID_FILE"
+}
+
 v2_fsync_dir() {
     python3 - "$1" <<'PYFSYNC'
 import os
@@ -2222,13 +2414,15 @@ v2_ensure_manifest() {
 v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
-    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     # Serialize every writable-sandbox and persistent-home mutation (prepare,
     # configure/update and build) against a live job using the same private or
-    # shared sandbox.  A job that already owns the lock exports
+    # shared sandbox.  Take the writable lock BEFORE creating or chmodding the
+    # environment or host home so a refused prepare leaves a fresh home/clean
+    # home tree untouched.  A job that already owns the lock exports
     # COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited descriptor open.
     v2_lock_writable
+    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     v2_lock_generation
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"
@@ -2525,8 +2719,10 @@ v2_fakeroot_start() {
         echo "Missing authorized_keys; run configure first." >&2
         exit 1
     }
+    local NEED_WRITABLE_HOLDER=0
     if [ "${COMPUTEMCP_WRITABLE_LOCK_HELD:-}" != 1 ]; then
         v2_lock_writable_start
+        NEED_WRITABLE_HOLDER=1
     fi
     if instance_exists; then
         echo "STOP: $NAME is already running on this node." >&2
@@ -2551,7 +2747,11 @@ v2_fakeroot_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
-    exec 5>&- 6>&- 7>&-
+    # Keep the parent's writable-sandbox descriptor (6) open until the detached
+    # holder inherits it; close it only in the apptainer child so the instance
+    # does not inherit the lock itself.  Also strip the caller's job lock (7)
+    # and any generation lock (5) from the child.
+    exec 5>&- 7>&-
     cd /
     apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
@@ -2560,12 +2760,19 @@ v2_fakeroot_start() {
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
-        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME"
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         exit 1
     }
+    if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
+        if ! start_writable_lock_holder; then
+            echo 'Failed to retain the writable sandbox lock for the running container.' >&2
+            apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+            exit 1
+        fi
+    fi
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }

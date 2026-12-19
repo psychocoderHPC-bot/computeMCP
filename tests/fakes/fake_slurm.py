@@ -51,11 +51,13 @@ can assert e.g. that a shutdown path emitted zero ``scancel`` records.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import errno
 import getpass
 import io
 import json
 import os
+import re
 import select
 import stat
 import subprocess
@@ -1637,6 +1639,9 @@ def _cmd_sinfo(state_dir, argv):
     noheader = _as_bool(_last(options, "noheader", False)) or _as_bool(
         _last(options, "h", False)
     )
+    show_all = _as_bool(_last(options, "all", False)) or _as_bool(
+        _last(options, "a", False)
+    )
     partition = _last(options, "partition")
     fmt = _last(options, "format")
     clusters_arg = _last(options, "clusters") or _last(options, "cluster")
@@ -1687,6 +1692,32 @@ def _cmd_sinfo(state_dir, argv):
                 if row_cluster in selected_clusters:
                     filtered.append((part, row))
             rows = filtered
+        partitions = _partition_info(state_dir)
+
+        def _hidden_partition(part_name, row):
+            part_cfg = partitions.get(str(part_name))
+            if not isinstance(part_cfg, dict) and isinstance(row, dict):
+                part_cfg = partitions.get(str(row.get("%P", part_name)))
+            if isinstance(part_cfg, dict):
+                value = part_cfg.get("hidden", False)
+                if value is True or str(value).strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                ):
+                    return True
+            if isinstance(row, dict):
+                value = row.get("hidden", row.get("HIDDEN", False))
+                if value is True or str(value).strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                ):
+                    return True
+            return False
+
         if partition:
             rows = [
                 (part, row)
@@ -1694,6 +1725,17 @@ def _cmd_sinfo(state_dir, argv):
                 if str(row.get("%P", part)) == str(partition)
                 or str(part) == str(partition)
             ]
+        if not show_all:
+            filtered = []
+            for part, row in rows:
+                row_part = str(row.get("%P", part)) if isinstance(row, dict) else str(part)
+                if _hidden_partition(part, row) and not (
+                    partition is not None
+                    and str(partition) in (str(part), row_part)
+                ):
+                    continue
+                filtered.append((part, row))
+            rows = filtered
         if fmt:
             if not noheader:
                 lines.append(_render_format(str(fmt), SINFO_LABELS))
@@ -1950,6 +1992,107 @@ def _sacct_json(rows, timestamp_mode="utc"):
     return {"jobs": jobs}
 
 
+def _option_csv_values(options, *keys):
+    """Collect comma-separated option values across alias spellings."""
+    found = False
+    values = []
+    for key in keys:
+        for raw in options.get(key, []) or []:
+            if isinstance(raw, bool):
+                continue
+            found = True
+            for part in str(raw).split(","):
+                part = part.strip()
+                if part and part not in values:
+                    values.append(part)
+    if values:
+        return set(values)
+    return set() if found else None
+
+
+def _parse_sacct_time(value, now_epoch=None):
+    """Parse a bounded Slurm sacct absolute/relative start/end time."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    now = _now_epoch() if now_epoch is None else float(now_epoch)
+    lowered = text.lower()
+    if lowered == "now":
+        return now
+    match = re.match(
+        r"^now([+-])([0-9]+)(second|seconds|minute|minutes|hour|hours|day|days|week|weeks)$",
+        lowered,
+    )
+    if match:
+        sign = 1 if match.group(1) == "+" else -1
+        count = int(match.group(2))
+        unit = match.group(3)
+        multipliers = {
+            "second": 1,
+            "seconds": 1,
+            "minute": 60,
+            "minutes": 60,
+            "hour": 3600,
+            "hours": 3600,
+            "day": 86400,
+            "days": 86400,
+            "week": 604800,
+            "weeks": 604800,
+        }
+        return now + sign * count * multipliers[unit]
+    if lowered in ("today", "midnight"):
+        current = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+        if lowered == "midnight":
+            current = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        return current.timestamp()
+    normalized = text
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    for fmt in (
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+    ):
+        try:
+            parsed = datetime.datetime.strptime(normalized, fmt)
+        except ValueError:
+            continue
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.timestamp()
+    try:
+        parsed = datetime.datetime.fromisoformat(normalized)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.timestamp()
+    match = re.match(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$", text)
+    if match:
+        current = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+        current = current.replace(
+            hour=int(match.group(1)) % 24,
+            minute=int(match.group(2)),
+            second=int(match.group(3) or 0),
+            microsecond=0,
+        )
+        return current.timestamp()
+    return None
+
+
+def _row_time_bounds(row, now_epoch):
+    submit = _parse_sacct_time(_sacct_field(row, "Submit"), now_epoch)
+    start = _parse_sacct_time(_sacct_field(row, "Start"), now_epoch)
+    end = _parse_sacct_time(_sacct_field(row, "End"), now_epoch)
+    row_start = start if start is not None else submit
+    if row_start is None:
+        row_start = end
+    return row_start, end
+
+
 def _cmd_sacct(state_dir, argv):
     args = argv[1:]
     options, _positional = _parse_options(
@@ -2011,7 +2154,7 @@ def _cmd_sacct(state_dir, argv):
     jobs_filter = _csv_list(_last(options, "jobs") or _last(options, "job"))
     user_filter = _last(options, "user")
     uid_filter = _last(options, "uid")
-    clusters_filter = _csv_list(_last(options, "clusters") or _last(options, "cluster"))
+    clusters_filter = _option_csv_values(options, "clusters", "cluster")
     local_only = _as_bool(_last(options, "local", False))
     if clusters_filter is None and local_only:
         clusters_filter = {_cluster()}
@@ -2020,6 +2163,19 @@ def _cmd_sacct(state_dir, argv):
     qos_filter = _last(options, "qos")
     state_filter = _csv_list(_last(options, "state"))
     name_filter = _last(options, "name")
+    now_epoch = _now_epoch()
+    starttime_raw = _last(options, "starttime")
+    endtime_raw = _last(options, "endtime")
+    starttime_epoch = (
+        _parse_sacct_time(starttime_raw, now_epoch)
+        if starttime_raw is not None
+        else None
+    )
+    endtime_epoch = (
+        _parse_sacct_time(endtime_raw, now_epoch)
+        if endtime_raw is not None
+        else None
+    )
 
     rows = _accounting_rows(state_dir)
     rows = _sacct_steps(rows, allocations_only)
@@ -2054,6 +2210,12 @@ def _cmd_sacct(state_dir, argv):
                 continue
         if name_filter is not None and str(_sacct_field(row, "JobName")) != str(name_filter):
             continue
+        if starttime_epoch is not None or endtime_epoch is not None:
+            row_start, row_end = _row_time_bounds(row, now_epoch)
+            if starttime_epoch is not None and row_end is not None and row_end < starttime_epoch:
+                continue
+            if endtime_epoch is not None and row_start is not None and row_start > endtime_epoch:
+                continue
         selected.append(row)
 
     if json_mode:
@@ -2261,15 +2423,39 @@ def _cmd_sacctmgr(state_dir, argv):
             continue
         if "=" in token:
             key, value = token.split("=", 1)
-            where_fields[key.lower()] = value
+            key = key.lower()
+            if key == "clusters":
+                key = "cluster"
+            if key == "cluster":
+                existing = where_fields.get("cluster")
+                where_fields["cluster"] = (
+                    "%s,%s" % (existing, value) if existing else value
+                )
+            else:
+                where_fields[key] = value
         index += 1
-    for key in ("account", "user", "qos", "partition", "clusters", "cluster"):
+    for key in ("account", "user", "qos", "partition"):
         value = _last(options, key)
-        if value is None:
-            value = where_fields.get(key)
         if value is not None:
             where_fields[key] = str(value)
-
+        elif key in where_fields:
+            where_fields[key] = str(where_fields[key])
+    cluster_values = []
+    for raw in list(options.get("clusters", []) or []) + list(
+        options.get("cluster", []) or []
+    ):
+        if not isinstance(raw, bool):
+            cluster_values.append(str(raw))
+    if "cluster" in where_fields:
+        cluster_values.append(str(where_fields["cluster"]))
+    cluster_filter = None
+    if cluster_values:
+        cluster_filter = set()
+        for raw in cluster_values:
+            for part in raw.split(","):
+                part = part.strip()
+                if part:
+                    cluster_filter.add(part)
     rows = _association_rows(
         state_dir,
         user=where_fields.get("user"),
@@ -2282,7 +2468,7 @@ def _cmd_sacctmgr(state_dir, argv):
             continue
         if "partition" in where_fields and str(row.get("Partition", "")) != where_fields["partition"]:
             continue
-        if "cluster" in where_fields and str(row.get("Cluster", "")) != where_fields["cluster"]:
+        if cluster_filter is not None and str(row.get("Cluster", "")) not in cluster_filter:
             continue
         selected.append(row)
 

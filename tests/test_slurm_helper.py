@@ -825,6 +825,7 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     assert invocation["argv"] == [
         "-h",
         "-N",
+        "-a",
         "-o",
         "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
         "-p",
@@ -1088,6 +1089,7 @@ def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
         "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%C\x1f%D\x1f%M\x1f%r\x1f%N\x1f%S\x1f%k",
         "-u",
         USER,
+        "--all",
         "-j",
         "12345",
         "-p",
@@ -3750,6 +3752,74 @@ def test_federation_cluster_scopes_sacct_and_known_id_fallback(scheduler):
     campo = scheduler.invocations("sacct")[0]["argv"]
     assert campo[-1] == "--clusters=testcluster"
     assert "--clusters=testcluster" in scheduler.invocations("squeue")[0]["argv"]
+
+
+def test_inspect_hidden_partition_and_hidden_partition_job_with_fake_slurm(
+    tmp_path, fake_slurm_env
+):
+    """INSPECT requests sinfo -a and squeue --all so hidden queues stay visible."""
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    script = tmp_path / "hidden.sh"
+    script.write_text("#!/bin/bash\ntrue\n", encoding="utf-8")
+    submitted = env.submit(
+        script, "--partition", "secret", "--job-name", "hidden-job"
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    job_id = submitted.stdout.strip().split(";", 1)[0]
+
+    # Helper children run with a clean environment; wrap the fake tools so the
+    # per-test fake cluster state reaches them without changing the helper.
+    tools = tmp_path / "wrapper-tools"
+    tools.mkdir()
+    exports = "\n".join(
+        (
+            f"export FAKE_SLURM_STATE={_sh_quote(str(env.state_dir))}",
+            f"export FAKE_SLURM_LOG={_sh_quote(str(env.log_path))}",
+            f"export FAKE_SLURM_CLUSTER={_sh_quote(env.cluster)}",
+            f"export FAKE_SLURM_CONFIG={_sh_quote(str(env.config_path))}",
+        )
+    )
+    for name in ("sinfo", "squeue"):
+        wrapper = tools / name
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            + exports
+            + f"\nexec {_sh_quote(sys.executable)} "
+            + f"{_sh_quote(str(env.module_path))} {name} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+    helper_env = {
+        "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+    }
+
+    def call(request):
+        proc = subprocess.run(
+            [sys.executable, str(HELPER)],
+            input=json.dumps(request).encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            env=helper_env,
+        )
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        return json.loads(proc.stdout.decode("utf-8").splitlines()[0])
+
+    partitions = call(inspect_request("partitions"))
+    assert partitions["status"] == "ok", partitions
+    assert [row["partition"] for row in partitions["records"]] == ["secret"]
+
+    jobs = call(inspect_request("jobs"))
+    assert jobs["status"] == "ok", jobs
+    assert [row["scheduler_id"] for row in jobs["records"]] == [job_id]
+    assert jobs["records"][0]["partition"] == "secret"
+
+
+def _sh_quote(value):
+    return "'" + str(value).replace("'", "'\\''") + "'"
 
 
 # ---------------------------------------------------------------------------

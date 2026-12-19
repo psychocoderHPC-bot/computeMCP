@@ -2636,7 +2636,9 @@ def _failure_cost(kind):
 
 
 def _inspect_sinfo(filters, timeout_s, max_output_bytes):
-    args = ["-h", "-N", "-o", UNIFIED_SINFO_FORMAT]
+    # ``sinfo -a`` includes hidden partitions so configured queues do not
+    # silently disappear from partition discovery/inventory.
+    args = ["-h", "-N", "-a", "-o", UNIFIED_SINFO_FORMAT]
     if filters["partition"] is not None:
         args.extend(["-p", filters["partition"]])
     if filters.get("cluster") is not None:
@@ -2653,7 +2655,9 @@ def _inspect_sinfo(filters, timeout_s, max_output_bytes):
 
 
 def _squeue_argv(user, filters):
-    args = ["-h", "-o", SQUEUE_FORMAT, "-u", user]
+    # ``squeue --all`` includes jobs in hidden partitions so configured queue
+    # jobs remain visible to INSPECT jobs/diagnose.
+    args = ["-h", "-o", SQUEUE_FORMAT, "-u", user, "--all"]
     if filters["scheduler_id"] is not None:
         args.extend(["-j", filters["scheduler_id"]])
     if filters["partition"] is not None:

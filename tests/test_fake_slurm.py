@@ -609,3 +609,202 @@ def test_sinfo_cluster_filter_scopes_configured_partitions(fake_slurm_env):
     )
     assert missing.returncode == 0, missing.stderr
     assert missing.stdout == ""
+
+
+def test_sinfo_hidden_partition_requires_all_flag(fake_slurm_env):
+    """sinfo hides hidden partitions unless -a/--all (or explicit -p) is used."""
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    default = env.run("sinfo", "-h", "-N", "-o", "%N|%P")
+    assert default.returncode == 0, default.stderr
+    assert "secret" not in default.stdout
+    all_rows = env.run("sinfo", "-h", "-N", "-a", "-o", "%N|%P")
+    assert all_rows.returncode == 0, all_rows.stderr
+    assert "n1|secret" in all_rows.stdout
+    long_all = env.run("sinfo", "-h", "-N", "--all", "-o", "%N|%P")
+    assert long_all.returncode == 0, long_all.stderr
+    assert "n1|secret" in long_all.stdout
+    explicit = env.run("sinfo", "-h", "-N", "-p", "secret", "-o", "%N|%P")
+    assert explicit.returncode == 0, explicit.stderr
+    assert "n1|secret" in explicit.stdout
+
+
+def test_squeue_all_reveals_hidden_partition_without_jobs_filter(
+    fake_slurm_env, tmp_path
+):
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    script = tmp_path / "hidden.sh"
+    script.write_text("#!/bin/bash\ntrue\n", encoding="utf-8")
+    proc = env.submit(script, "--partition", "secret", "--job-name", "hidden")
+    assert proc.returncode == 0, proc.stderr
+    job_id, _ = _split_parsable(proc.stdout)
+    default = env.run("squeue", "--noheader", "--format", "%i|%P")
+    assert default.returncode == 0, default.stderr
+    assert str(job_id) not in default.stdout
+    all_rows = env.run(
+        "squeue", "--noheader", "--all", "--format", "%i|%P"
+    )
+    assert all_rows.returncode == 0, all_rows.stderr
+    assert f"{job_id}|secret" in all_rows.stdout
+
+
+def test_sacct_starttime_and_endtime_filter_rows(fake_slurm_env):
+    import datetime
+
+    env = fake_slurm_env
+    now = datetime.datetime(
+        2026, 12, 17, 13, 0, 0, tzinfo=datetime.timezone.utc
+    )
+    env.set_clock_epoch(now.timestamp())
+
+    def stamp(minutes):
+        return (now + datetime.timedelta(minutes=minutes)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "700",
+                "State": "COMPLETED",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(-120),
+                "Start": stamp(-115),
+                "End": stamp(-90),
+            },
+            {
+                "JobID": "701",
+                "State": "COMPLETED",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(-65),
+                "Start": stamp(-55),
+                "End": stamp(-30),
+            },
+            {
+                "JobID": "702",
+                "State": "COMPLETED",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(15),
+                "Start": stamp(25),
+                "End": stamp(35),
+            },
+            {
+                "JobID": "703",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(-40),
+                "Start": stamp(-35),
+                "End": "",
+            },
+        ]
+    )
+    windowed = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        "agent",
+        "--starttime=2026-12-17T12:00:00Z",
+        "--endtime=2026-12-17T13:00:00Z",
+        "--format=JobID,State",
+    )
+    assert windowed.returncode == 0, windowed.stderr
+    assert windowed.stdout.splitlines() == ["701|COMPLETED", "703|RUNNING"]
+
+    relative = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        "agent",
+        "-S",
+        "now-1hours",
+        "-E",
+        "now",
+        "--format=JobID",
+    )
+    assert relative.returncode == 0, relative.stderr
+    assert relative.stdout.splitlines() == ["701", "703"]
+
+
+def test_sacct_cluster_aliases_union_lists_and_repeats(fake_slurm_env):
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "800",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "c1",
+            },
+            {
+                "JobID": "801",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "c2",
+            },
+            {
+                "JobID": "802",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "c3",
+            },
+        ]
+    )
+    cases = (
+        ["--clusters=c1,c2"],
+        ["--cluster=c1", "-M", "c2"],
+        ["-M", "c1,c2", "--clusters=c2"],
+    )
+    for argv in cases:
+        result = env.run(
+            "sacct",
+            "-X",
+            "-n",
+            "-P",
+            *argv,
+            "-u",
+            "agent",
+            "--format=JobID,Cluster",
+        )
+        assert result.returncode == 0, (argv, result.stderr)
+        assert result.stdout.splitlines() == ["800|c1", "801|c2"], argv
+
+
+def test_sacctmgr_clusters_plural_normalizes_to_cluster_filter(fake_slurm_env):
+    env = fake_slurm_env
+    env.add_association("proj", "normal", user="agent", cluster="c1")
+    env.add_association("proj", "normal", user="agent", cluster="c2")
+    by_option = env.run(
+        "sacctmgr",
+        "-n",
+        "-P",
+        "--clusters=c1",
+        "show",
+        "assoc",
+        "where",
+        "user=agent",
+        "format=Account,Cluster",
+    )
+    assert by_option.returncode == 0, by_option.stderr
+    assert by_option.stdout.splitlines() == ["proj|c1"]
+    by_where = env.run(
+        "sacctmgr",
+        "-n",
+        "-P",
+        "show",
+        "assoc",
+        "where",
+        "user=agent",
+        "clusters=c2",
+        "format=Account,Cluster",
+    )
+    assert by_where.returncode == 0, by_where.stderr
+    assert by_where.stdout.splitlines() == ["proj|c2"]

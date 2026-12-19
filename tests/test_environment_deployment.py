@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import signal
 import subprocess
@@ -275,6 +276,16 @@ def _kill_banner(state_dir: Path) -> None:
     if pidfile.exists():
         with contextlib.suppress(OSError, ValueError):
             os.kill(int(pidfile.read_text().strip()), signal.SIGTERM)
+    holder = state_dir / "writable-lock.holder.pid"
+    if holder.exists():
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(holder.read_text().strip()), signal.SIGTERM)
+        for _ in range(100):
+            if not holder.exists():
+                break
+            time.sleep(0.02)
+        with contextlib.suppress(OSError):
+            holder.unlink()
 
 
 def _provision_log(path: Path) -> list[str]:
@@ -752,6 +763,110 @@ def test_qe18_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path)
     )
     normal = _prepare(normal_env, tmp_path, "lock-c")
     assert normal.returncode == 0, normal.stderr
+
+
+def test_qe18_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
+    """A direct v2 apptainer start keeps <writable>.lock until the container ends."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="live-lock"
+    )
+    prepared = _prepare(env, tmp_path, "live-lock")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        with lock_path.open("a+") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked_env, _settings, _ = _env_for(
+            target,
+            plan,
+            tmp_path,
+            tools,
+            job_id="live-lock-other",
+            extra={"COMPUTEMCP_LOCK_WAIT_SECONDS": "1"},
+        )
+        blocked = _prepare(blocked_env, tmp_path, "live-lock-other")
+        assert blocked.returncode == 75, (blocked.returncode, blocked.stderr)
+        assert "is busy" in blocked.stderr, blocked.stderr
+        second_start = _start_container(settings_file, env, tmp_path)
+        assert second_start.returncode == 75, (
+            second_start.returncode,
+            second_start.stderr,
+        )
+        assert "already in use" in second_start.stderr, second_start.stderr
+    finally:
+        _kill_banner(settings_file.parent)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with lock_path.open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.05)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                break
+    else:
+        raise AssertionError("writable lock was not released after container exit")
+
+
+def test_qe18_prepare_takes_writable_lock_before_home_mutations(tmp_path):
+    """A refused prepare must not create or chmod a fresh host-home/clean-home."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="prep-lock"
+    )
+    first = _prepare(env, tmp_path, "prep-lock")
+    assert first.returncode == 0, first.stderr
+    settings_file = _settings_path_from(first)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    fresh_root = tmp_path / "fresh-homes"
+    fresh_home = fresh_root / "agents" / "alpaka" / "fresh-clean-home"
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        configured = subprocess.run(
+            [
+                "bash",
+                "-c",
+                (
+                    f"source {shlex.quote(str(settings_file))}; "
+                    f"export COMPUTEMCP_HOST_HOME={shlex.quote(str(fresh_home))}; "
+                    "export COMPUTEMCP_LOCK_WAIT_SECONDS=1; "
+                    f"exec bash {shlex.quote(str(CONTAINER))} configure"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert configured.returncode == 75, (
+            configured.returncode,
+            configured.stderr,
+        )
+        assert "is busy" in configured.stderr, configured.stderr
+        assert not fresh_root.exists(), list(fresh_root.rglob("*"))
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
 
 
 def test_qe18_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrade(

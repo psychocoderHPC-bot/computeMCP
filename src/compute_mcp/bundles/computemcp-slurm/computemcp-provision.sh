@@ -861,8 +861,26 @@ resolve_container_endpoint() {
 #   1 -> command succeeded and the tracked id was absent from this view
 #   2 -> command failed (nonzero exit/RPC outage) -- never proof of absence
 #   3 -> optional command not installed (sacct only)
+# Canonicalize a native Slurm state the same way the typed helper does:
+# strip leading/trailing whitespace, keep the leading state token before
+# whitespace or a parenthetical suffix, uppercase it, drop trailing '+'
+# flags, and map the US spelling CANCELED to CANCELLED.
+normalize_job_state() {
+    local RAW="${1:-}" STATE=""
+    if [[ "$RAW" =~ ^[[:space:]]*([A-Za-z0-9_+]+) ]]; then
+        STATE="${BASH_REMATCH[1]}"
+    fi
+    STATE="${STATE^^}"
+    while [[ "$STATE" == *+ ]]; do
+        STATE="${STATE%+}"
+    done
+    if [ "$STATE" = CANCELED ]; then
+        STATE=CANCELLED
+    fi
+    printf '%s\n' "$STATE"
+}
 state_is_terminal() {
-    case "$1" in
+    case "$(normalize_job_state "$1")" in
         COMPLETED|CANCELLED|CANCELED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED)
             return 0
             ;;
@@ -892,6 +910,7 @@ raw_job_state() {
     fi
     rm -f -- "$ERR_FILE"
     FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v user="$USER_NAME" '$1 == job && ($3 == "" || $3 == user) && !found {print $2; found=1}')" || return 2
+    FOUND="$(normalize_job_state "$FOUND")"
     if [ -n "$FOUND" ] && state_is_terminal "$FOUND"; then
         # Terminal rows belong to accounting; keep the active-view contract.
         return 1
@@ -907,7 +926,11 @@ raw_job_state() {
 sacct_job_state() {
     [ -n "$JOBID" ] || return 1
     command -v sacct >/dev/null 2>&1 || return 3
-    local SARGS=(-X -n -P -j "$JOBID" --format=JobID,State,Cluster)
+    local USER_NAME TOKEN
+    USER_NAME="$(id -un)"
+    TOKEN="$(correlation_token 2>/dev/null || true)"
+    local SARGS=(-X -n -P -j "$JOBID" -u "$USER_NAME"
+        --format=JobID,State,Cluster,User,Comment)
     if [ -n "$CLUSTER" ]; then
         SARGS+=(--clusters="$CLUSTER")
     else
@@ -915,21 +938,65 @@ sacct_job_state() {
         # of taking the first matching row from another cluster.
         SARGS+=(--local)
     fi
-    local OUTPUT FOUND
-    if ! OUTPUT="$(sacct "${SARGS[@]}" 2>/dev/null)"; then
-        return 2
-    fi
-    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v cluster="$CLUSTER" '
-        $1 == job && (cluster == "" || $3 == cluster) && !found {
-            # sacct may append a reason ("CANCELLED by 1234").
-            state = $2
-            sub(/[[:space:]].*$/, "", state)
-            print state
-            found = 1
-        }')" || return 2
-    [ -n "$FOUND" ] || return 1
-    printf '%s\n' "$FOUND"
-    return 0
+    local OUTPUT RC=0 FOUND
+    OUTPUT="$(sacct "${SARGS[@]}" 2>/dev/null)" || RC=$?
+    [ "$RC" -eq 0 ] || return 2
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' \
+        -v job="$JOBID" -v cluster="$CLUSTER" -v user="$USER_NAME" -v token="$TOKEN" '
+        function canon(value,    state) {
+            state = value
+            sub(/^[[:space:]]+/, "", state)
+            sub(/[[:space:](].*$/, "", state)
+            state = toupper(state)
+            while (state ~ /\+$/) {
+                sub(/\+$/, "", state)
+            }
+            if (state == "CANCELED") state = "CANCELLED"
+            return state
+        }
+        {
+            if ($1 != job) next
+            if (cluster != "" && $3 != cluster) next
+            if ($4 != "" && $4 != user) next
+            if (token != "" && $5 != "" && $5 != token) next
+            state = canon($2)
+            if (state == "") next
+            count++
+            states[count] = state
+            comments[count] = $5
+            if (token != "" && $5 == token) {
+                exact_count++
+                exact_state = state
+            }
+        }
+        END {
+            if (token != "" && exact_count > 0) {
+                if (exact_count > 1) {
+                    print "sacct returned multiple matching rows for job " job " (ambiguous)" > "/dev/stderr"
+                    exit 2
+                }
+                print exact_state
+                exit 0
+            }
+            selected = 0
+            for (i = 1; i <= count; i++) {
+                if (token != "" && comments[i] != "") continue
+                selected++
+                selected_state = states[i]
+            }
+            if (selected == 0) exit 1
+            if (selected > 1) {
+                print "sacct returned multiple matching rows for job " job " (ambiguous)" > "/dev/stderr"
+                exit 2
+            }
+            print selected_state
+            exit 0
+        }')" || RC=$?
+    case "$RC" in
+        0) printf '%s\n' "$FOUND"; return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 # Consult the active queue first, then accounting before declaring a tracked
 # id absent.  An active job missing from the default squeue view (hidden
@@ -962,7 +1029,8 @@ tracked_job_state() {
 # Requeue/suspend/unknown states stay non-terminal so a transient state or a
 # future Slurm token can never release the quota slot.
 state_vocab() {
-    local RAW="$1" NODE="$2"
+    local RAW NODE="$2"
+    RAW="$(normalize_job_state "$1")"
     case "$RAW" in
         PENDING) printf 'pending\n' ;;
         CONFIGURING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|COMPLETING|SUSPENDED|STOPPED|SIGNALING|STAGE_OUT|RESV_DEL_HOLD|CANCELLING|POWER_UP_NODE|SPECIAL_EXIT)
