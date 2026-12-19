@@ -1,11 +1,11 @@
 {
   "bundle": "computemcp-container",
-  "bundle_revision": 1,
+  "bundle_revision": 2,
   "helper": "computemcp-slurm-ops.py",
   "helper_protocol": 1,
   "min_helper_protocol": 1,
-  "renderer_revision": "computemcp-slurm-renderer-v1",
-  "parser_version": "computemcp-slurm-ops-parser-v4",
+  "renderer_revision": "computemcp-slurm-renderer-v2",
+  "parser_version": "computemcp-slurm-ops-parser-v5",
   "operations": [
     "INSPECT",
     "TEST_ONLY",
@@ -56,7 +56,7 @@
     "bundle-manifest.json",
     "README.md"
   ],
-  "managed_binding_v1": true,
+  "job_name_binding_v1": true,
   "stdout_stderr_separated": true,
   "test_only_estimate": true,
   "build_manifest_v2": true,
@@ -65,8 +65,8 @@
     "squeue": "squeue-delimited-v4",
     "sacct": "sacct-delimited-v3",
     "sacctmgr": "sacctmgr-delimited-v1",
-    "squeue_binding": "squeue-binding-v3",
-    "sacct_binding": "sacct-binding-v3",
+    "squeue_binding": "squeue-binding-v4",
+    "sacct_binding": "sacct-binding-v4",
     "sbatch": "sbatch-delimited-v1"
   }
 }

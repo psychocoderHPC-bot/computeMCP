@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from compute_mcp.jobs import managed_job_name
 from compute_mcp.config import parse_config
 from compute_mcp.gateway import Gateway
 from compute_mcp.bundle import SlurmOpsTransport
@@ -155,7 +156,7 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
 ):
     """T01 real bundled helper SUBMIT carries managed protocol flags and binding.
 
-    The shipped helper enforces the canonical --comment/--job-name/--parsable
+    The shipped helper enforces the canonical --job-name/--parsable
     argv and a prepare-created protected settings file before invoking sbatch.
     """
 
@@ -194,7 +195,7 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
                     "real helper rejected managed SUBMIT: "
                     f"http={resp.status} body={await resp.text()} "
                     f"argv={detail.get('sbatch_argv')} "
-                    f"correlation_token={detail.get('correlation_token')}"
+                    ""
                 )
             job = await resp.json()
             job_id = job["job_id"]
@@ -214,9 +215,13 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
                 if not r.test_only
             ][-1]
             assert real_sbatch.has_flag("--parsable")
-            assert f"--comment={record.correlation_token}" in real_sbatch.argv
+            assert not any(
+                arg.split("=", 1)[0] == "--comment"
+                for arg in real_sbatch.argv
+            )
             assert (
-                f"--job-name=computemcp-{job_id}" in real_sbatch.argv
+                f"--job-name={managed_job_name(job_id)}"
+                in real_sbatch.argv
             )
             assert any(a.startswith("--account=proj") for a in real_sbatch.argv)
             assert any(a.startswith("--gres=gpu:") for a in real_sbatch.argv)
@@ -225,8 +230,8 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
             _assert_fake_record_clean(real_sbatch)
             scheduler_key = record.slurm_job_id.split(";")[0]
             scheduler_job = fake_slurm.read_state()["jobs"][scheduler_key]
-            assert scheduler_job["comment"] == record.correlation_token
-            assert scheduler_job["name"] == f"computemcp-{job_id}"
+            assert scheduler_job.get("comment") in (None, "")
+            assert scheduler_job["name"] == managed_job_name(job_id)
             assert H.provision_actions(tmp_path / "provision.log") == [
                 "prepare"
             ]
@@ -365,11 +370,7 @@ async def test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_p
             )
             assert "--parsable" in record.rendered_sbatch_argv
             assert (
-                "--comment=" + record.correlation_token
-                in record.rendered_sbatch_argv
-            )
-            assert (
-                "--job-name=computemcp-" + job_id
+                "--job-name=" + managed_job_name(job_id)
                 in record.rendered_sbatch_argv
             )
             assert "--test-only" not in record.rendered_sbatch_argv

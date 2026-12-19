@@ -6,6 +6,22 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Managed Slurm binding now uses the single non-secret job-name token
+  `computemcp-<20hex>` derived as `sha256("computemcp-job-name-v1:" + job_id)[:20]`
+  in the canonical `JobName` (31 characters) mirrored by gateway and helper.
+  The `--comment` correlation binding, durable `sacct Comment` validation,
+  `squeue %k` binding field and canonical JobName prerequisite
+  are removed. Scheduler binding requires the exact canonical job name, plain
+  decimal scheduler id, partition, user, cluster, unique allocation row and
+  strict accounting timing; comments are ignored. Renderer revision is
+  `computemcp-slurm-renderer-v2`, helper parser
+  `computemcp-slurm-ops-parser-v5`, binding parsers `squeue-binding-v4` /
+  `sacct-binding-v4`, manifest capability `job_name_binding_v1` and
+  `bundle_revision` 2. Old comment-based rendered argv and old
+  `computemcp-job-<job_id>` names fail closed; no dual mode exists.
+
 ### Added
 
 - Config v2 is the only supported schema and is required for every
@@ -92,7 +108,7 @@ semantic versioning.
   rejected at load. Job responses expose `scheduler_running`,
   `endpoint_published` and `authenticated_ready` (also under `readiness`;
   `authenticated_ready` requires a verified post-dial mark), and deployed
-  manifests pin `managed_binding_v1` and `build_manifest_v2`. Accounting uses
+  manifests pin `job_name_binding_v1` and `build_manifest_v2`. Accounting uses
   canonical tuple keys including target-wide `environment-limits` and
   `(client, alias)` preset slots, with replay across reload/retry and no quota
   release on uncertainty.
@@ -134,10 +150,10 @@ semantic versioning.
   same not-found error.
 - Configurable accounting binding lookback
   `targets.<name>.slurm.inspect.accounting-lookback-seconds` (1..2592000,
-  default 86400) forwarded to binding-recovery OBSERVE; site prerequisites
-  `AccountingStoreFlags=job_comment` for comment binding and a `TZ=UTC` /
-  zone-less `sacct` operator canary. Known-ID OBSERVE/CANCEL accounting uses
-  exact `-j <scheduler_id>` with no lookback.
+  default 86400) forwarded to binding-recovery OBSERVE; the canonical JobName
+  token is durable without a site accounting-store flag, and a `TZ=UTC` /
+  zone-less `sacct` operator canary confirms timestamp behavior. Known-ID
+  OBSERVE/CANCEL accounting uses exact `-j <scheduler_id>` with no lookback.
 - Offline target drafts for a physical partition through
   `computeMCP_target_draft` / `computeMCP-gatewayctl target-draft`, immutable
   bounded-lifetime revisions, redacted agent output, separate proposed access
@@ -157,16 +173,17 @@ semantic versioning.
   and additive `slurm_capabilities` in `computeMCP_status`.
 - Fixed typed operations helper `computemcp-slurm-ops.py` and
   `bundle-manifest.json` (helper protocol 1, renderer revision
-  `computemcp-slurm-renderer-v1`, parser contract
-  `computemcp-slurm-ops-parser-v4`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
+  `computemcp-slurm-renderer-v2`, parser contract
+  `computemcp-slurm-ops-parser-v5`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
   `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH` operations over direct helper
   invocation or mux protocol version 3. Mux protocol 3 with minimum 3 carries
   the typed operations; older peers fail closed as `unsupported_protocol` with
   no fallback relay. Typed JSON, fixed scheduler templates, clean environment,
   bounded output/timeouts and process-group cleanup replace generic command
   strings on managed paths.
-- Managed Slurm job lifecycle: canonical submission rendering with
-  `--comment=<correlation_token>` and a bound trusted script settings path,
+- Managed Slurm job lifecycle: canonical submission rendering with the
+  derived `--job-name=computemcp-<20hex>` token and a bound trusted script
+  settings path,
   schema-3/4 records persisting the frozen rendered plan/settings/scheduler
   binding atomically before dispatch, login `prepare` before `sbatch` writing a
   protected per-job settings file that survives `--export=NONE`, typed
@@ -222,7 +239,7 @@ semantic versioning.
 - Managed stage/helper enforcement: expanded shared `sbatch`/`srun` allowlist
   with scalar-only values and `n` canonicalized to `ntasks`; order-sensitive
   plan digest versus semantic policy revision; SUBMIT/ATTACH/DETACH bind
-  partition/account/QoS/argv/resources and canonical `computemcp-<job_id>` name
+  partition/account/QoS/argv/resources and canonical `computemcp-<20hex>` name
   to authoritative frozen settings (`settings_mismatch` on mismatch); policy,
   helper and bundle reject `#SBATCH`/`#PBS`/`#BSUB` script directives.
 - Config load enforcement: inspection timeout 1..120 s, max-output
@@ -324,13 +341,13 @@ semantic versioning.
   publishes atomically with rename, refusing symlink targets. The canonical
   bundle source is `computemcp-container`; the historical `computemcp-slurm`
   alias is rejected.
-- Scheduler projection and helper parser v4 use unit-separated (`0x1F`)
+- Scheduler projection and helper parser v5 use unit-separated (`0x1F`)
   squeue/squeue-binding rows so pipes in job names/comments cannot shift
   fields; malformed ordinary rows are isolated with bounded skip warnings while
   managed rows stay fail-closed; bounded comma-separated partition lists and
   documented node-state suffixes are accepted; GRES/features split only outside
   parentheses. Fixed INSPECT uses `sinfo -a` and `squeue --all` so hidden
-  partitions and states are visible. Parser v4 requires a bundle redeploy and
+  partitions and states are visible. Parser v5 requires a bundle redeploy and
   incompatible helper output fails closed. Mux honors validated `timeout_s` for
   every typed operation and uses the 900 s provision default when managed
   lifecycle requests omit it.
@@ -364,7 +381,7 @@ semantic versioning.
   --states=all` (adding `--clusters` when tracked), treats only bounded
   invalid-job-id stderr as absence, consults `sacct` (`-X -n -P -j <id>
   -u <user>`, scoped `--clusters` or `--local`), filters rows by
-  id/cluster/user/comment correlation token and fails closed on ambiguous rows.
+  id/cluster/user/canonical job name and fails closed on ambiguous rows.
   Requeue, signal, stage, reservation-hold, suspend, canceling, power-up,
   `SPECIAL_EXIT` and unknown states remain non-terminal; state-query failure
   reports unavailable. Shell cancel propagates a non-zero `scancel` exit and
@@ -597,7 +614,7 @@ semantic versioning.
   or unreadable locks recover as stale only without deleting a renewed live
   lock or one owned by a live local process.
 - Job records and preset retargeting fail closed. Schema 3 and later records
-  require a non-empty correlation token and matching scheduler binding, and
+  require non-empty legacy internal correlation_token/scheduler_binding state identity, and
   schema-4 records require a matching stored preset selector and deployment
   identity target metadata. Retargeted alias jobs keep stored-identity
   visibility and cleanup, alias slot counters are keyed by physical target so
@@ -722,7 +739,7 @@ semantic versioning.
   scheduler operations and binding verification refuse mismatched, ambiguous
   or recycled rows with zero `scancel` calls and retained quota (residual
   verify-to-cancel race documented); public results never expose
-  comment/correlation tokens; per-job dials use frozen `container_user`/pin
+  internal correlation state; per-job dials use frozen `container_user`/pin
   with no target-default fallback; a missing pin fails closed with
   `pending_trust` and pending-trust adoption (`adopt_pending_job_host_key`) is
   an atomic one-time operator/admin-only API with no HTTP/CLI/MCP route and no
@@ -785,7 +802,7 @@ semantic versioning.
   readers fail closed, so drain or finish affected records before downgrade;
   never silently rewrite schema 4 to schema 3 or redirect an alias job to a
   direct target.
-- Parser v4 requires a bundle redeploy; incompatible helper output fails
+- Parser v5 requires a bundle redeploy; incompatible helper output fails
   closed, so do not downgrade the gateway to older parsing after v4 deployment.
   Keep deployed manifest capability gates fail closed and do not bypass them
   with runtime `--capabilities` checks.
@@ -852,7 +869,7 @@ semantic versioning.
   `settings_conflict` and `quota_available`.
 - The durable state root has no temporary fallback. It comes from
   `--state-dir`, `COMPUTEMCP_STATE_DIR` or `<config-dir>/state`.
-- `submission_unknown` recovery uses the helper's `--comment` token with
+- `submission_unknown` recovery uses the canonical job-name token with
   `squeue` first and `sacct` for jobs that left the active view.
 - Provisioning documentation states the Apptainer 1.x, fakeroot and non-root
   account prerequisites, and the helper probes them before build or start.

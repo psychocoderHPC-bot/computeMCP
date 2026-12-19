@@ -365,13 +365,14 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   resubmitting.
 - Scheduler query/cancel/reconcile use the exact managed job record, and
   observed rows must prove the managed binding (cluster, scheduler id,
-  partition, canonical `computemcp-<job_id>` name, authenticated site user and
-  durable comment/token internally). Mismatched, ambiguous or recycled rows
-  retain the charge and refuse cancellation; comment/correlation tokens never
-  appear in public responses. Deployed manifests without `managed_binding_v1`
-  fail closed without numeric cancel fallback, as do deployed manifests whose
-  `renderer_revision` or `inspect_kinds` set differs. A residual scheduler
-  verify-to-cancel race
+  partition, canonical `computemcp-<20hex>` job-name token, authenticated site
+  user). The job-name token is a non-secret routing identity derived from the
+  immutable job_id; it appears as the Slurm JobName and cannot prevent same-UID
+  spoofing. Mismatched, ambiguous or recycled rows retain the charge and refuse
+  cancellation; internal correlation state never appears in public responses.
+  Deployed manifests without `job_name_binding_v1` fail closed without numeric
+  cancel fallback, as do deployed manifests whose `renderer_revision` or
+  `inspect_kinds` set differs. A residual scheduler verify-to-cancel race
   remains because Slurm has no atomic verify+scancel.
 - Poll/stop/reconcile/ready publication share a durable record revision CAS:
   late scheduler replies cannot revert `stopping`, terminal is absorbing except
@@ -440,8 +441,8 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   a federation cluster is tracked, treats only bounded invalid-job-id stderr
   as absence, consults `sacct` (`-X -n -P -j <id> -u <user>`, scoped
   `--clusters=<cluster>` or `--local`) before declaring absence, filters
-  accounting rows by job id, cluster, user and comment correlation token and
-  fails closed on ambiguous matches. Query failures report `STATE unavailable`
+  accounting rows by job id, cluster, user and exact canonical JobName and
+  fails closed on ambiguous or contradictory matches. Query failures report `STATE unavailable`
   (never terminal); requeue, signal, stage, reservation-hold, suspend,
   canceling, power-up, `SPECIAL_EXIT` and unknown states remain non-terminal.
   Shell cancel propagates a non-zero `scancel` exit and refuses on
@@ -635,10 +636,12 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `--noheader --user <user> --format '%i|%T|%u' --jobs <id> --all
   --states=all` and a user check so hidden partitions/states are visible,
   treats only bounded invalid-job-id stderr as absence, consults `sacct`
-  before declaring absence, filters rows by cluster/user/comment correlation
-  token with ambiguity fail-closed, and handles terminal/active states in
-  observe, cancel and stop.
-  Parser v4 uses unit-separated (`0x1F`) squeue/squeue-binding
+  before declaring absence, filters rows by cluster/user/canonical JobName with
+  ambiguity fail-closed, and handles terminal/active states in observe, cancel
+  and stop. Strict cancel requires a unique active non-terminal squeue row with
+  the exact tracked id, user and canonical job name; accounting-only or absent
+  rows never authorize scancel.
+  Parser v5 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
   all-malformed/over-limit pages and conflicting duplicates fail closed) while
@@ -665,9 +668,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   submit identity, valid timezone-explicit timestamps and ordering/bounds
   evidence; missing/unknown time is unavailable, never affirmative. Binding
   recovery uses configurable `accounting-lookback-seconds` (default 86400,
-  range 1..2592000) and site `AccountingStoreFlags=job_comment` plus a
-  `TZ=UTC`/zone-less `sacct` canary; out-of-window or zone-less evidence stays
-  inconclusive (`binding_not_found`/`accounting_unavailable`).
+  range 1..2592000) and requires no site accounting-store flag; a `TZ=UTC`/
+  zone-less `sacct` canary confirms timestamp behavior, and out-of-window or
+  zone-less evidence stays inconclusive
+  (`binding_not_found`/`accounting_unavailable`).
   `TEST_ONLY` exposes integer epoch `estimated_start` or
   null plus validated public `estimate_status` (`parsed`/`absent`/`unparseable`;
   missing or unrecognized status normalizes to `unknown`),
@@ -675,11 +679,11 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   completed non-zero test-only exit as rejected (a signaled/absent return code
   is inconclusive `submit_outcome_uncertain`); CLI test-only text renders
   `estimate_status`. Helper manifest
-  capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
+  capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`; the manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed, with
   parser version
-  `computemcp-slurm-ops-parser-v4` and per-scheduler `parser_versions`
+  `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
   `sinfo-delimited-v2`). Mux honors validated `timeout_s` for every typed
   operation; managed lifecycle requests including `OBSERVE` and `CANCEL`
@@ -893,7 +897,7 @@ partition.
   plus 0600/0700 modes. Canonical Slurm targets (including stubs) reject
   `provision_command` and are route-open only.
 - Managed `sbatch`/`srun` SUBMIT and ATTACH/DETACH bind partition, account, QoS,
-  rendered argv, resource vector and the canonical `computemcp-<job_id>` job
+  rendered argv, resource vector and the canonical `computemcp-<20hex>` job
   name to the authoritative frozen settings file (`settings_mismatch` on
   tamper/mismatch, including exact login/compute provision-env hooks). v2 SUBMIT
   requires a non-null validated `constraints` mapping and `partition` binding
@@ -1195,7 +1199,7 @@ partition.
   dirs/homes/old referenced generations, or rollback schema-3/schema-4 work to
   an incompatible parser. Deploy the new gateway before installing nested
   `limits` or preset tables; old strict parsers reject them and old readers
-  reject schema-4 records fail closed. Parser v4 requires a bundle redeploy and
+  reject schema-4 records fail closed. Parser v5 requires a bundle redeploy and
   incompatible helper output fails closed. A pending-trust adoption commits both config
   pin and record binding; revert only by reviewed config restore/reload.
   Prior frozen deployment identities lacking `container.host_home` or target

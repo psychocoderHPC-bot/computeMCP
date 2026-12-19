@@ -27,7 +27,9 @@ Covered behaviour (evidence, not just "does not fail"):
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -283,15 +285,24 @@ def test_submit_observe_and_cancel_stages(tmp_path, stubs, fake_slurm_env):
     assert submit.returncode == 0, (submit.returncode, submit.stderr)
     assert "STATE pending" in submit.stdout, submit.stdout
     slurm_id = (jobdir / "jobid").read_text().strip()
-    # The submit must carry the persisted correlation comment so a lost id is
-    # recoverable from the scheduler record.
-    token = (jobdir / "correlation_token").read_text().strip()
+    # The submit embeds the derived non-secret job-name token so a lost id is
+    # recoverable from the scheduler record without any site accounting flag.
+    token = (jobdir / "job_name_token").read_text().strip()
+    expected_job_name = "computemcp-" + token
+    assert re.fullmatch(r"[0-9a-f]{20}", token), token
+    assert "CORRELATION_TOKEN" not in submit.stdout, submit.stdout
     sbatch_records = [
         record for record in _fake_records(fake_slurm_env)
         if record["command"] == "sbatch"
     ]
-    assert sbatch_records and sbatch_records[-1]["comment"] == token, sbatch_records
-    assert f"--comment={token}" in sbatch_records[-1]["argv"], sbatch_records[-1]
+    assert sbatch_records, sbatch_records
+    argv = sbatch_records[-1]["argv"]
+    assert f"--job-name={expected_job_name}" in argv, sbatch_records[-1]
+    assert not any(arg.split("=", 1)[0] == "--comment" for arg in argv), argv
+    job_state = json.loads(
+        fake_slurm_env.run("slurmctl", "get", slurm_id).stdout
+    )
+    assert job_state["name"] == expected_job_name
 
     observe = _run_provision(env, workdir, "observe", "e2e")
     assert observe.returncode == 0, observe.stderr

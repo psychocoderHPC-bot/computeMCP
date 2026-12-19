@@ -194,12 +194,12 @@ async def test_managed_submit_attach_exec_pty_files_detach_cancel(
                 f"{tmp_path}/rosi/state/jobs/{job_id}/srun-rosi.settings"
             )
             assert record.settings["COMPUTEMCP_STORAGE_ROOT"] == str(tmp_path)
-            assert (
-                f"--comment={record.correlation_token}"
-                in record.rendered_sbatch_argv
+            assert not any(
+                arg.split("=", 1)[0] == "--comment"
+                for arg in record.rendered_sbatch_argv
             )
             assert (
-                f"--job-name=computemcp-{job_id}"
+                f"--job-name={jobs_mod.managed_job_name(job_id)}"
                 in record.rendered_sbatch_argv
             )
             assert "--parsable" in record.rendered_sbatch_argv
@@ -477,12 +477,12 @@ async def test_real_helper_submit_prepare_settings_attach_files_detach_cancel(
                 record.settings["COMPUTEMCP_STORAGE_ROOT"]
                 == str(tmp_path / "store")
             )
-            assert (
-                f"--comment={record.correlation_token}"
-                in record.rendered_sbatch_argv
+            assert not any(
+                arg.split("=", 1)[0] == "--comment"
+                for arg in record.rendered_sbatch_argv
             )
             assert (
-                f"--job-name=computemcp-{job_id}"
+                f"--job-name={jobs_mod.managed_job_name(job_id)}"
                 in record.rendered_sbatch_argv
             )
             assert "--parsable" in record.rendered_sbatch_argv
@@ -493,15 +493,19 @@ async def test_real_helper_submit_prepare_settings_attach_files_detach_cancel(
             ]
             assert len(real) == 1
             assert real[0].has_flag("--parsable")
-            assert f"--comment={record.correlation_token}" in real[0].argv
-            assert f"--job-name=computemcp-{job_id}" in real[0].argv
+            assert not any(
+                arg.split("=", 1)[0] == "--comment" for arg in real[0].argv
+            )
+            assert (
+                f"--job-name={jobs_mod.managed_job_name(job_id)}" in real[0].argv
+            )
             assert "--test-only" not in real[0].argv
             assert not real[0].has_flag("--wrap")
             cluster_state = fake_slurm.read_state()
             scheduler_key = record.slurm_job_id.split(";")[0]
             scheduler_job = cluster_state["jobs"][scheduler_key]
-            assert scheduler_job["comment"] == record.correlation_token
-            assert scheduler_job["name"] == f"computemcp-{job_id}"
+            assert scheduler_job.get("comment") in (None, "")
+            assert scheduler_job["name"] == jobs_mod.managed_job_name(job_id)
             assert H.provision_actions(provision_log) == ["prepare"]
 
             # Observe RUNNING and attach via the real bundled helper.
@@ -854,7 +858,7 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
 
 async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.bundle_revision == 1
+    assert manifest.bundle_revision == 2
     assert manifest.helper_protocol == 1
     assert "ATTACH" in manifest.operations
     assert "DETACH" in manifest.operations

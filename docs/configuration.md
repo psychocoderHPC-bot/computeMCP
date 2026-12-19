@@ -759,20 +759,21 @@ Expected values:
   `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`, `gpus-per-task`, `mem`,
   `mem-per-cpu`, `mem-per-gpu`, `exclusive`, `constraint`, `threads-per-core`,
   `ntasks-per-core`, `cpu-bind`, `mincpus`, `temporary-disk`, `tmp`. The
-  submission-only options `comment`, `job-name`, `output` and `error` are owned
-  by the managed binding renderer (it supplies the canonical `--job-name`,
-  `--comment=<correlation_token>` and output/error handling); setting any of
-  them on a managed stage fails at configuration load, including inherited base
-  and queue-local stages, and is re-checked by preview, plan verification,
-  rendering and binding with an error naming the option. Unsupported names,
+  renderer-owned options `job-name`, `output` and `error` are owned by the
+  managed binding renderer (it supplies the canonical `--job-name` and
+  output/error handling); setting any of them on a managed stage fails at
+  configuration load, including inherited base and queue-local stages, and is
+  re-checked by preview, plan verification, rendering and binding with an error
+  naming the option. `comment` is rejected as an unsupported option with no
+  managed mode. Unsupported names,
   including valid Slurm options such as `requeue`, `mail-type` and `chdir`, fail
   at configuration load and are re-checked by preview/policy plan verification
   with an error naming the option; the helper would otherwise reject them as
   `forbidden_option`. Both managed `slurm.sbatch` and `slurm.srun` stages
   reject the queue-owned reserved fields (`partition`, `account`, `qos`,
   `time`), accept only the expanded allocation allowlist with scalar values
-  (arrays are rejected for managed stages), reject submission-only
-  `comment`/`job-name`/`output`/`error`, and reject unlisted or prohibited
+  (arrays are rejected for managed stages), reject renderer-owned
+  `job-name`/`output`/`error` (and unsupported `comment`), and reject unlisted or prohibited
   options (`chdir`, `uid`, `gid`, `bind`, `export-file`, etc.); the short
   option `n` canonicalizes to `ntasks`. Stage option insertion order
   changes rendered argv and the order-sensitive plan digest, while the policy
@@ -1399,7 +1400,7 @@ target-level settings.
 | `COMPUTEMCP_ROOT_MODE` | The effective `fakeroot` or `clean` mode. A job value wins over `target.root_mode`. |
 | `COMPUTEMCP_CLEAN_HOME` | The resolved home path relative to the client's private home; `""` for a shared job or an unset clean home. |
 | `COMPUTEMCP_HOME_BASE` | For a managed config v2 queue-local environment, the resolved environment home base: `<home_base>/<target>/queues/<queue>/environments/<environment>` when set, otherwise the derived sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (the policy fallback rejects storage root `/` without an explicit `home_base`). For a non-managed provisioner contract, `target.home_base` or `""`; direct v2 helper invocation without the value derives `<storage-root>-homes/<deployment_id>`. |
-| `COMPUTEMCP_CORRELATION_TOKEN` | The scheduler-visible token the bundle passes to `sbatch` as a job comment for reconciliation. |
+| `COMPUTEMCP_JOB_NAME_TOKEN` (internal helper state) | Derived non-secret job-name token persisted before `sbatch` as `state/job_name_token` and embedded in the canonical `--job-name`; not a scheduler-visible comment. |
 
 On a config v2 queue-local environment, the gateway also resolves and exports
 the frozen deployment identity: `COMPUTEMCP_QUEUE`, `COMPUTEMCP_ENVIRONMENT`,
@@ -1501,9 +1502,9 @@ Partition, account, QoS, pool and cluster names are literal identifiers
 option fragments. Memory must convert exactly to whole MiB; time must convert
 exactly to whole minutes and be bounded. Explicit administrator `admin = true`
 authorizes admin routes only.
-Tiered accounting recovery uses `accounting-lookback-seconds` (default 86400)
-and requires the site `AccountingStoreFlags=job_comment` privilege plus a
-`TZ=UTC`/zone-less `sacct` operator canary before enabling binding recovery.
+Tiered accounting recovery uses `accounting-lookback-seconds` (default 86400);
+the canonical JobName needs no site accounting store flag, and operators run a
+`TZ=UTC`/zone-less `sacct` canary before enabling binding recovery.
 Canonical v2 Slurm targets with runnable queues require both
 `[targets.<name>.bundle]` and `[targets.<name>.container]`;
 `container.storage-root` and `home_base` must be absolute safe paths validated
@@ -1667,11 +1668,11 @@ no target inventory. New routes return structured JSON errors; rate limits use
 `EnrollmentBusy` is 409. Full request, response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
 Managed helper consolidation adds parser version
-`computemcp-slurm-ops-parser-v4`, per-scheduler `parser_versions` (including
+`computemcp-slurm-ops-parser-v5`, per-scheduler `parser_versions` (including
 `squeue-delimited-v4`, `sacct-delimited-v3` and `sinfo-delimited-v2`), and
-capabilities `managed_binding_v1`, `stdout_stderr_separated`,
+capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2` (alongside `environment_support`).
-Parser v4 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
+Parser v5 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
 names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed rows fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits
@@ -1692,7 +1693,7 @@ incomplete; admission maps that state to HTTP 503 with no numeric remaining
 capacity rather than zero usage. Scheduler binding/accounting failure codes (`binding_mismatch`,
 `binding_not_found`, `ambiguous_binding`, `accounting_unavailable`,
 `scheduler_unavailable`, `permission_denied`, `unsupported_capability`) retain
-quota and never expose comment/correlation tokens; old helpers fail closed
+quota and never expose internal correlation state; old helpers fail closed
 without numeric cancel fallback. Per-job dials on route-cluster drift fail
 closed with 409 `job ... is not ready (state cluster_mismatch)`, and managed
 attach is refused without transport. The residual verify-to-cancel race is

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import i1_helpers as H
 from compute_mcp.config import load_config
+from compute_mcp.jobs import managed_job_name
 
 OBSERVED_AT = "2023-11-14T22:13:20Z"
 
@@ -27,7 +28,7 @@ def result(
     code: str = "ok",
     records=(),
     *,
-    parser_version: str = "squeue-binding-v3",
+    parser_version: str = "squeue-binding-v4",
 ):
     return SimpleNamespace(
         status=status,
@@ -64,9 +65,9 @@ def binding_row(
         "state": state,
         "partition": kwargs.get("partition"),
         "job_name": (
-            "computemcp-" + str(managed) if managed is not None else None
+            managed_job_name(managed) if managed is not None else None
         ),
-        "comment": kwargs.get("correlation_token"),
+        "comment": "ignored-comment",
         "user": kwargs.get("site_user")
         or getattr(target, "user", None),
         "managed_job_id": managed,
@@ -100,7 +101,7 @@ class ScriptedManagedTransport:
         self.observe_result = None
         self.attach_result = None
         self.cancel_refuse = False
-        self.managed_binding_v1 = True
+        self.job_name_binding_v1 = True
         self.scancel_calls: list[tuple[str, str]] = []
         self.submit_sequence: dict[str, list[str]] = {}
         self.inspect_records: dict[str, list[dict]] = {}
@@ -131,7 +132,7 @@ class ScriptedManagedTransport:
             "min_helper_protocol": 1,
             "mux_protocol": 3,
             "environment_support": True,
-            "managed_binding_v1": self.managed_binding_v1,
+            "job_name_binding_v1": self.job_name_binding_v1,
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
@@ -140,8 +141,8 @@ class ScriptedManagedTransport:
                 "squeue": "squeue-delimited-v4",
                 "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
-                "squeue_binding": "squeue-binding-v3",
-                "sacct_binding": "sacct-binding-v3",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
                 "sbatch": "sbatch-delimited-v1",
             },
         }
@@ -162,7 +163,7 @@ class ScriptedManagedTransport:
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v4")
+        }.get(kind, "computemcp-slurm-ops-parser-v5")
         return result("ok", "ok", records, parser_version=parser)
 
     async def test_only(self, target, request, *, timeout=None):
@@ -238,19 +239,18 @@ class ScriptedManagedTransport:
             "ok",
             "ok",
             [binding_row(target, kwargs, state=state)],
-            parser_version="squeue-binding-v3",
+            parser_version="squeue-binding-v4",
         )
 
     async def cancel_job(self, target, **kwargs):
         name = self._name(target)
         self.calls.append(("CANCEL", name, dict(kwargs)))
-        if not self.managed_binding_v1:
+        if not self.job_name_binding_v1:
             return result("rejected", "unsupported_capability", ())
         if self.cancel_refuse:
             return result("inconclusive", "binding_mismatch", ())
         required = (
             "managed_job_id",
-            "correlation_token",
             "partition",
             "site_user",
             "scheduler_id",

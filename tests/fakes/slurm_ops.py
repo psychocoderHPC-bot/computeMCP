@@ -750,7 +750,7 @@ def _read_json(path, default):
 
 def _parser_for(op, request):
     if not isinstance(request, dict):
-        return "computemcp-slurm-ops-parser-v4"
+        return "computemcp-slurm-ops-parser-v5"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
@@ -759,18 +759,18 @@ def _parser_for(op, request):
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v4")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v5")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
-        return "squeue-binding-v3"
+        return "squeue-binding-v4"
     if op == "CANCEL":
         return "scancel-v1"
     if op == "ATTACH":
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v4"
+    return "computemcp-slurm-ops-parser-v5"
 
 
 def _base(request_id, op, request=None):
@@ -921,7 +921,7 @@ if __name__ == "__main__":
 
 def _parser_version_for(op, request):
     if not isinstance(request, Mapping):
-        return "computemcp-slurm-ops-parser-v4"
+        return "computemcp-slurm-ops-parser-v5"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
@@ -930,18 +930,18 @@ def _parser_version_for(op, request):
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v4")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v5")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
-        return "squeue-binding-v3"
+        return "squeue-binding-v4"
     if op == "CANCEL":
         return "scancel-v1"
     if op == "ATTACH":
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v4"
+    return "computemcp-slurm-ops-parser-v5"
 
 
 class RecordingSlurmHelper:
@@ -1736,7 +1736,7 @@ class _HarnessSession:
         sbatch_script: bytes | str = b"",
         constraints: Mapping[str, Any] | None = None,
         plan_digest: str = "plan-digest",
-        renderer_revision: str = "renderer-1",
+        renderer_revision: str = "computemcp-slurm-renderer-v2",
         request_id: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
@@ -1763,7 +1763,6 @@ class _HarnessSession:
         *,
         plan_digest: str | None = None,
         managed_job_id: str | None = None,
-        correlation_token: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         return await self.request(
@@ -1771,7 +1770,6 @@ class _HarnessSession:
             {
                 "plan_digest": plan_digest,
                 "managed_job_id": managed_job_id,
-                "correlation_token": correlation_token,
             },
             request_id=request_id,
         )

@@ -1423,7 +1423,7 @@ async def test_managed_job_refuses_legacy_attach_and_keeps_charge(tmp_path):
                     "scheduler_id": "55555",
                     "state": "RUNNING",
                     "partition": "gpu-debug",
-                    "job_name": f"computemcp-{record.job_id}",
+                    "job_name": jobs.managed_job_name(record.job_id),
                     "comment": record.correlation_token,
                     "user": "agent",
                     "managed_job_id": record.job_id,
@@ -1490,7 +1490,7 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
                     "scheduler_id": "55555",
                     "state": "PENDING",
                     "partition": "gpu-debug",
-                    "job_name": f"computemcp-{record.job_id}",
+                    "job_name": jobs.managed_job_name(record.job_id),
                     "managed_job_id": record.job_id,
                     "comment": record.correlation_token,
                     "cluster": "testcluster",
@@ -1700,8 +1700,8 @@ def _binding_row(record, *, scheduler_id=BINDING_SCHEDULER_ID, state="PENDING",
         "scheduler_id": scheduler_id,
         "state": state,
         "partition": partition,
-        "job_name": job_name if job_name is not None else f"computemcp-{record.job_id}",
-        "comment": comment if comment is not None else record.correlation_token,
+        "job_name": job_name if job_name is not None else jobs.managed_job_name(record.job_id),
+        "comment": comment if comment is not None else "ignored-comment",
         "user": user,
         "managed_job_id": managed_job_id if managed_job_id is not None else record.job_id,
     }
@@ -1714,7 +1714,7 @@ def _observe_binding_requests(helper, record):
         if isinstance(req, dict)
         and req.get("op") == "OBSERVE"
         and req.get("managed_job_id") == record.job_id
-        and req.get("correlation_token") == record.correlation_token
+        and "correlation_token" not in req
         and req.get("scheduler_id") is None
     ]
 
@@ -1921,7 +1921,6 @@ async def test_no_match_ambiguity_and_retry_keep_charge_without_submit(
     "overrides",
     [
         {"partition": "gpu-long"},
-        {"comment": "cmcp-wrong"},
         {"job_name": "computemcp-job-deadbeef"},
         {"user": ""},
     ],
@@ -2610,7 +2609,7 @@ async def test_job9_signal_or_unknown_sbatch_is_uncertain_and_reconciles(
                     "test_only": False,
                     "exit_status": -9,
                     "plan_digest": "sha256:" + "a" * 64,
-                    "renderer_revision": "computemcp-slurm-renderer-v1",
+                    "renderer_revision": "computemcp-slurm-renderer-v2",
                     "diagnostics": [],
                 }
             ],
@@ -2681,7 +2680,7 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
                         {
                             "exit_status": 1,
                             "plan_digest": "sha256:" + "a" * 64,
-                            "renderer_revision": "computemcp-slurm-renderer-v1",
+                            "renderer_revision": "computemcp-slurm-renderer-v2",
                             "diagnostics": [
                                 "sbatch: error: Invalid partition"
                                 if code == "scheduler_rejected"

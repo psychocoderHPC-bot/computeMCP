@@ -77,7 +77,7 @@ class FakeSlurmScheduler:
             [
                 "sbatch",
                 "--parsable",
-                f"--comment={record.correlation_token}",
+                f"--job-name={jobcore.managed_job_name(record.job_id)}",
                 "--wrap",
                 "true",
             ]

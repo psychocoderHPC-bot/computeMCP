@@ -17,10 +17,11 @@ Design invariants
   (before ``sbatch``) until a *definitive* failure or a scheduler-confirmed
   terminal state.  An ambiguous submit, a disconnected client or a lost route
   never frees the slot.
-* The correlation token is persisted before ``sbatch``.  If submission
+* The deterministic job-name token (and legacy internal record identity) is
+  derived from the immutable job id before ``sbatch``.  If submission
   acknowledgement is lost, the record is marked ``submission_unknown`` and is
-  never resubmitted automatically; reconciliation looks the token up in the
-  scheduler before a new request is accepted.
+  never resubmitted automatically; reconciliation looks the canonical job name
+  up in the scheduler before a new request is accepted.
 * Teardown detaches.  Only an explicit stop calls ``scancel``.
 * Shared-job creation takes :meth:`JobStore.shared_lock`, an ``O_EXCL``
   lockfile keyed by target, so two gateway processes cannot both pass the
@@ -445,9 +446,24 @@ def new_job_id() -> str:
     return "job-" + uuid.uuid4().hex
 
 
-def new_correlation_token() -> str:
-    """Return a scheduler-visible correlation token (e.g. a job comment)."""
-    return "cmcp-" + uuid.uuid4().hex
+JOB_NAME_PREFIX = "computemcp-"
+_JOB_NAME_TOKEN_DOMAIN = b"computemcp-job-name-v1:"
+_JOB_NAME_TOKEN_RE = re.compile(r"^[0-9a-f]{20}$")
+_CANONICAL_MANAGED_JOB_NAME_RE = re.compile(r"^computemcp-[0-9a-f]{20}$")
+
+
+def job_name_token(job_id: str) -> str:
+    """Return the deterministic non-secret token embedded in the Slurm JobName."""
+    if not isinstance(job_id, str) or not job_id:
+        raise JobError("job id must be a non-empty string")
+    return hashlib.sha256(
+        _JOB_NAME_TOKEN_DOMAIN + job_id.encode("utf-8")
+    ).hexdigest()[:20]
+
+
+def managed_job_name(job_id: str) -> str:
+    """Return the canonical ``computemcp-<20hex>`` Slurm job name."""
+    return JOB_NAME_PREFIX + job_name_token(job_id)
 
 
 def _now() -> float:
@@ -715,7 +731,7 @@ class JobRecord:
     relay_pid: int | None = None
     generation: int = 0
     terminal_reason: str | None = None
-    correlation_token: str = field(default_factory=new_correlation_token)
+    correlation_token: str | None = None
     remote_state: str = REMOTE_STATE_TARGET
     created_at: float = field(default_factory=_now)
     updated_at: float = field(default_factory=_now)
@@ -784,6 +800,8 @@ class JobRecord:
             raise JobError("target must be a non-empty string")
         if not isinstance(self.parameters, dict):
             raise JobError("parameters must be a dict")
+        if self.correlation_token is None:
+            self.correlation_token = job_name_token(self.job_id)
         if not isinstance(self.correlation_token, str) or not self.correlation_token:
             raise JobError("correlation_token must be a non-empty string")
         if self.remote_state != REMOTE_STATE_TARGET:
@@ -1341,7 +1359,6 @@ class ManagedBindingExpectation:
     """The durable identity a scheduler binding row must prove."""
 
     managed_job_id: str
-    correlation_token: str
     target: str
     queue: str | None
     environment: str | None
@@ -1351,13 +1368,20 @@ class ManagedBindingExpectation:
     job_name: str
     site_user: str | None = None
 
+    @property
+    def job_name_token(self) -> str:
+        if self.job_name.startswith(JOB_NAME_PREFIX):
+            return self.job_name[len(JOB_NAME_PREFIX):]
+        return ""
+
 
 @dataclass(frozen=True)
 class ManagedBindingEvidence:
     """Sanitized proof extracted from one verified scheduler binding row.
 
-    The correlation token/comment is deliberately absent: it is internal
-    evidence and must never appear in public job projections.
+    The job-name token is non-secret routing identity; internal record
+    correlation fields are deliberately absent and never appear in public job
+    projections.
     """
 
     scheduler_id: str
@@ -1416,8 +1440,6 @@ def managed_binding_expectation(
     if not isinstance(record, JobRecord):
         raise ManagedBindingError("invalid_record", "binding requires a JobRecord")
     validate_job_id(record.job_id)
-    if not record.correlation_token:
-        raise ManagedBindingError("binding_incomplete", "missing correlation token")
     if not isinstance(record.partition, str) or not record.partition.strip():
         raise ManagedBindingError("binding_incomplete", "missing partition")
     partition = record.partition.strip()
@@ -1473,14 +1495,13 @@ def managed_binding_expectation(
         site_user = site_user.strip()
     return ManagedBindingExpectation(
         managed_job_id=record.job_id,
-        correlation_token=record.correlation_token,
         target=record.target,
         queue=record.queue,
         environment=record.environment,
         cluster=cluster,
         scheduler_id=scheduler_id,
         partition=partition,
-        job_name="computemcp-" + record.job_id,
+        job_name=managed_job_name(record.job_id),
         site_user=site_user,
     )
 
@@ -1493,6 +1514,8 @@ def verify_managed_binding_row(
 
     Returns sanitized evidence only when every required field matches;
     missing, mismatched, array/step or contradictory fields fail closed.
+    Comments and legacy record tokens are ignored: the canonical job-name token
+    is the single durable scheduler binding.
     """
     if not isinstance(row, Mapping):
         return None
@@ -1517,35 +1540,18 @@ def verify_managed_binding_row(
     partition = partition_raw.strip().rstrip("*")
     if not partition or partition != expectation.partition:
         return None
-    # Managed job name: at least one canonical marker must be present and
-    # every present marker must agree.
-    name_ok = False
+    # The canonical job name is mandatory and exact; an optional managed job id
+    # hint must agree. Comment/correlation_token fields are deliberately ignored.
     job_name = row.get("job_name")
-    if job_name is not None:
-        if not isinstance(job_name, str) or job_name != expectation.job_name:
-            return None
-        name_ok = True
+    if not isinstance(job_name, str) or job_name != expectation.job_name:
+        return None
     managed_hint = row.get("managed_job_id")
     if managed_hint is not None:
-        if not isinstance(managed_hint, str) or managed_hint != expectation.managed_job_id:
+        if (
+            not isinstance(managed_hint, str)
+            or managed_hint != expectation.managed_job_id
+        ):
             return None
-        name_ok = True
-    if not name_ok:
-        return None
-    # Durable correlation evidence: comment/correlation_token internal only.
-    token_ok = False
-    comment = row.get("comment")
-    if comment is not None:
-        if not isinstance(comment, str) or comment != expectation.correlation_token:
-            return None
-        token_ok = True
-    corr = row.get("correlation_token")
-    if corr is not None:
-        if not isinstance(corr, str) or corr != expectation.correlation_token:
-            return None
-        token_ok = True
-    if not token_ok:
-        return None
     # Authenticated site user (shared UID is not ownership evidence alone).
     row_user = row.get("user")
     if row_user is not None:
@@ -1600,12 +1606,6 @@ def _row_mentions_managed_binding(
         return True
     managed = row.get("managed_job_id")
     if isinstance(managed, str) and managed == expectation.managed_job_id:
-        return True
-    comment = row.get("comment")
-    if isinstance(comment, str) and comment == expectation.correlation_token:
-        return True
-    corr = row.get("correlation_token")
-    if isinstance(corr, str) and corr == expectation.correlation_token:
         return True
     return False
 
@@ -1802,7 +1802,7 @@ def accounting_evidence_matches(
         return False
     if expected.managed_job_id != record.job_id:
         return False
-    if expected.correlation_token != record.correlation_token:
+    if expected.job_name != managed_job_name(record.job_id):
         return False
     if expected.target != record.target:
         return False
@@ -4981,7 +4981,7 @@ class JobStore:
 
             job_id = new_job_id()
             dispatch_token = "dispatch-" + uuid.uuid4().hex
-            correlation_token = new_correlation_token()
+            correlation_token = job_name_token(job_id)
             initial_settings = (
                 dict(settings)
                 if isinstance(settings, Mapping)
@@ -5082,7 +5082,6 @@ class JobStore:
                     bound = _policy_module.bind_submit_rendering(
                         plan,
                         managed_job_id=job_id,
-                        correlation_token=correlation_token,
                         settings_path=settings_path,
                     )
                 except Exception:  # noqa: BLE001 - no dispatch without a binding

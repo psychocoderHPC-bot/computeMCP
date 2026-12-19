@@ -75,7 +75,6 @@ def _record() -> jobs.JobRecord:
         kind="private",
         partition="gpu-debug",
         slurm_job_id="42",
-        correlation_token="cmcp-r4d-token",
         cluster="testcluster",
         state=jobs.PENDING,
     )
@@ -84,8 +83,8 @@ def _record() -> jobs.JobRecord:
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda raw: raw.pop("managed_binding_v1"),
-        lambda raw: raw.__setitem__("managed_binding_v1", False),
+        lambda raw: raw.pop("job_name_binding_v1"),
+        lambda raw: raw.__setitem__("job_name_binding_v1", False),
     ],
 )
 async def test_old_deployed_manifest_missing_or_false_capability_rejected(
@@ -101,13 +100,13 @@ async def test_old_deployed_manifest_missing_or_false_capability_rejected(
     # Local packaged manifest still advertises the new capability.
     local = transport.capabilities(target)
     assert local.available is True
-    assert local.managed_binding_v1 is True
+    assert local.job_name_binding_v1 is True
     assert local.stdout_stderr_separated is True
 
     # The deployed manifest at deploy-dir is authoritative; a manifest missing
     # a required current capability is rejected as unavailable, never trusted.
     deployed = await transport.deployed_capabilities(target)
-    assert deployed.managed_binding_v1 is False
+    assert deployed.job_name_binding_v1 is False
     assert deployed.available is False
     assert deployed.operations == frozenset()
 
@@ -140,12 +139,12 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
     )
     deployed = await local.deployed_capabilities(target)
     assert deployed.available is True
-    assert deployed.managed_binding_v1 is True
+    assert deployed.job_name_binding_v1 is True
     assert deployed.stdout_stderr_separated is True
     assert deployed.test_only_estimate is True
     assert deployed.build_manifest_v2 is True
     assert deployed.parser_versions["sbatch"] == "sbatch-delimited-v1"
-    assert deployed.parser_versions["squeue_binding"] == "squeue-binding-v3"
+    assert deployed.parser_versions["squeue_binding"] == "squeue-binding-v4"
 
     allowed, expected_parser = await _capability_allows_test_async(
         local, target
@@ -166,7 +165,7 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
 
     # Remote manifest read over the route connection returns old capabilities.
     old_manifest = copy.deepcopy(json.loads(manifest_bytes))
-    old_manifest.pop("managed_binding_v1")
+    old_manifest.pop("job_name_binding_v1")
     old_bytes = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
 
     class _RemoteConn:
@@ -185,9 +184,9 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
         target, connection=conn, deploy_dir="/remote/bundle"
     )
     remote_local = remote.capabilities(target)
-    assert remote_local.managed_binding_v1 is True
+    assert remote_local.job_name_binding_v1 is True
     remote_deployed = await remote.deployed_capabilities(target)
-    assert remote_deployed.managed_binding_v1 is False
+    assert remote_deployed.job_name_binding_v1 is False
     assert conn.commands == [
         f"head -c {MAX_HELPER_RESPONSE_BYTES + 1} -- "
         "/remote/bundle/bundle-manifest.json"
@@ -240,7 +239,7 @@ async def test_deployed_manifest_cache_does_not_alias_reused_connection_id(
     deploy_dir = _deploy_dir(tmp_path)
     manifest_bytes = (deploy_dir / "bundle-manifest.json").read_bytes()
     old_manifest = json.loads(manifest_bytes)
-    old_manifest.pop("managed_binding_v1")
+    old_manifest.pop("job_name_binding_v1")
     old_bytes = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
     target = _target_config(tmp_path, deploy_dir).targets["rosi"]
 
@@ -266,7 +265,7 @@ async def test_deployed_manifest_cache_does_not_alias_reused_connection_id(
     first_caps = await transport.deployed_capabilities(target)
     if first_kind == "old_manifest":
         assert first_caps.available is False
-        assert first_caps.managed_binding_v1 is False
+        assert first_caps.job_name_binding_v1 is False
         assert first_caps.operations == frozenset()
     else:
         assert first_caps.available is False
@@ -282,13 +281,13 @@ async def test_deployed_manifest_cache_does_not_alias_reused_connection_id(
     box["conn"] = second
     second_caps = await transport.deployed_capabilities(target)
     assert second_caps.available is True
-    assert second_caps.managed_binding_v1 is True
+    assert second_caps.job_name_binding_v1 is True
     assert len(second.commands) == 1
 
     # A repeat read on the same live connection still uses the cache.
     repeat = await transport.deployed_capabilities(target)
     assert repeat.available is True
-    assert repeat.managed_binding_v1 is True
+    assert repeat.job_name_binding_v1 is True
     assert len(second.commands) == 1
 
 

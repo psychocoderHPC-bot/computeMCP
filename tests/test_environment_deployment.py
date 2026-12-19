@@ -372,7 +372,7 @@ def test_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
             "request_id": "req-test",
             "op": "TEST_ONLY",
             "plan_digest": PLAN_DIGEST,
-            "renderer_revision": "computemcp-slurm-renderer-v1",
+            "renderer_revision": "computemcp-slurm-renderer-v2",
             "sbatch_argv": list(TEST_ONLY_ARGV),
             "sbatch_script": base64.b64encode(b"#!/bin/bash\ntrue\n").decode(
                 "ascii"
@@ -1129,8 +1129,6 @@ def _submit_request(
     bundle_dir: Path,
     settings,
     job_id: str,
-    *,
-    correlation_token: str = "tok-abc123",
 ):
     settings_path = f"{settings['COMPUTEMCP_STATE_DIR']}/srun-{settings['COMPUTEMCP_SYSTEM']}.settings"
     argv = [
@@ -1143,16 +1141,15 @@ def _submit_request(
         "--gres=gpu:1",
         "--cpus-per-task=24",
         "--mem=64000M",
-        f"--job-name=computemcp-{job_id}",
+        f"--job-name=computemcp-{hashlib.sha256(('computemcp-job-name-v1:' + job_id).encode('utf-8')).hexdigest()[:20]}",
         "--parsable",
-        f"--comment={correlation_token}",
     ]
     request_settings = dict(settings)
     request_settings["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
         arg
         for arg in argv
         if arg.split("=", 1)[0]
-        not in ("--job-name", "--comment", "--parsable")
+        not in ("--job-name", "--parsable")
     )
     return {
         "protocol_version": 1,
@@ -1161,9 +1158,8 @@ def _submit_request(
         "plan_digest": PLAN_DIGEST,
         "managed_job_id": job_id,
         "scheduler_id": None,
-        "correlation_token": correlation_token,
         "rounded_walltime_minutes": 10,
-        "renderer_revision": "computemcp-slurm-renderer-v1",
+        "renderer_revision": "computemcp-slurm-renderer-v2",
         "sbatch_argv": argv,
         "sbatch_script": base64.b64encode(
             _bound_script(bundle_dir, settings_path)
@@ -1194,7 +1190,6 @@ def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
     wire_settings, _ = _validated_settings(settings, job_id="job-1")
     wire_settings["COMPUTEMCP_CPUS_PER_NODE"] = "24"
     wire_settings["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "64000"
-    wire_settings["COMPUTEMCP_CORRELATION_TOKEN"] = "tok-abc123"
     layout, manifest_payload = _write_manifest_for_settings(
         tmp_path, target, plan, wire_settings, client="alpaka", kind="private"
     )
@@ -1220,7 +1215,6 @@ def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
                 "plan_digest": PLAN_DIGEST,
                 "managed_job_id": "job-1",
                 "scheduler_id": "9001",
-                "correlation_token": "tok-abc123",
                 "rounded_walltime_minutes": 10,
                 "settings": settings_obj,
                 "settings_path": f"{settings_obj['COMPUTEMCP_STATE_DIR']}/srun-{settings_obj['COMPUTEMCP_SYSTEM']}.settings",
@@ -1259,7 +1253,6 @@ def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
             "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
             "COMPUTEMCP_SBATCH_ARGS": "",
             "COMPUTEMCP_SRUN_ARGS": "",
-            "COMPUTEMCP_CORRELATION_TOKEN": "tok-abc123",
         }
     )
     failed_new = attach("req-attach-new", new_settings)
@@ -1299,7 +1292,6 @@ def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
             "plan_digest": PLAN_DIGEST,
             "managed_job_id": "job-1",
             "scheduler_id": "9001",
-            "correlation_token": "tok-abc123",
             "settings": wire_settings,
             "settings_path": f"{wire_settings['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
             "timeout_s": 30,

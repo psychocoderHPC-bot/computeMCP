@@ -1712,10 +1712,6 @@ def _raw_job_row_protected(
             return True
         if raw.get("job_name") == expected.job_name:
             return True
-        if raw.get("comment") == expected.correlation_token:
-            return True
-        if raw.get("correlation_token") == expected.correlation_token:
-            return True
         if raw.get("managed_job_id") == expected.managed_job_id:
             return True
     return False
@@ -1938,12 +1934,6 @@ def _row_mentions_expected(
     managed = row.get("managed_job_id")
     if isinstance(managed, str) and managed == expected.managed_job_id:
         return True
-    comment = row.get("comment")
-    if isinstance(comment, str) and comment == expected.correlation_token:
-        return True
-    corr = row.get("correlation_token")
-    if isinstance(corr, str) and corr == expected.correlation_token:
-        return True
     return False
 
 
@@ -1964,9 +1954,10 @@ def _verify_squeue_binding_row(
 ) -> ManagedBindingEvidence | None:
     """Verify a squeue projection row against the managed expectation.
 
-    General squeue jobs/diagnose rows carry the durable correlation-token
-    comment (`%k`).  Every managed row must prove it with the shared strict
-    row verifier; a missing or mismatched comment/token fails closed.
+    General squeue jobs/diagnose rows may carry an informational comment column
+    (`%k`), which is ignored.  Every managed row must prove the exact canonical
+    job-name token through the shared strict row verifier; a missing or
+    mismatched name fails closed.
     """
     if not isinstance(row, Mapping):
         return None

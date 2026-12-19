@@ -26,6 +26,7 @@ from compute_mcp.jobs import (
     JobRecord,
     JobStore,
     RateLimiter,
+    managed_job_name,
     normalize_scheduler_state,
     scheduler_state_class,
 )
@@ -456,9 +457,9 @@ def managed_job(record, **overrides):
     values = dict(
         scheduler_id=record.slurm_job_id,
         partition=record.partition,
-        job_name="computemcp-" + record.job_id,
+        job_name=managed_job_name(record.job_id),
         user="site-login",
-        comment=record.correlation_token,
+        comment="ignored-comment",
     )
     values.update(overrides)
     return job_row(**values)
@@ -469,8 +470,8 @@ def managed_accounting(record, **overrides):
         scheduler_id=record.slurm_job_id,
         partition=record.partition,
         user="site-login",
-        job_name="computemcp-" + record.job_id,
-        comment=record.correlation_token,
+        job_name=managed_job_name(record.job_id),
+        comment="ignored-comment",
         cluster=None,
     )
     values.update(overrides)

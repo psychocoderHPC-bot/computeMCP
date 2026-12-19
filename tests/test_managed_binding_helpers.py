@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ from compute_mcp.jobs import (
 
 def _record(**overrides) -> JobRecord:
     job_id = overrides.pop("job_id", jobs.new_job_id())
-    token = overrides.pop("correlation_token", "cmcp-correlation-secret")
+    token = overrides.pop("correlation_token", None)
     identity = {
         "target": "site",
         "queue": "q1",
@@ -55,13 +56,14 @@ def _record(**overrides) -> JobRecord:
         "deployment_id": "site/queues/q1/environments/dev",
         "deployment_identity": identity,
         "recipe_build_revision": "sha256:recipe",
-        "correlation_token": token,
         "slurm_job_id": "42",
         "cluster": "cluster-1",
         "state": jobs.PENDING,
         "created_at": 1700000000.0,
         "submitted_at": 1700000005.0,
     }
+    if token is not None:
+        values["correlation_token"] = token
     values.update(overrides)
     return JobRecord(**values)
 
@@ -69,18 +71,33 @@ def _record(**overrides) -> JobRecord:
 def _expectation(record: JobRecord, **overrides) -> ManagedBindingExpectation:
     values = {
         "managed_job_id": record.job_id,
-        "correlation_token": record.correlation_token,
         "target": record.target,
         "queue": record.queue,
         "environment": record.environment,
         "cluster": record.cluster,
         "scheduler_id": record.slurm_job_id,
         "partition": record.partition,
-        "job_name": "computemcp-" + record.job_id,
+        "job_name": jobs.managed_job_name(record.job_id),
         "site_user": "agent",
     }
     values.update(overrides)
     return ManagedBindingExpectation(**values)
+
+
+def test_job_name_token_is_short_canonical_deterministic_and_distinct():
+    first = jobs.new_job_id()
+    second = jobs.new_job_id()
+    token = jobs.job_name_token(first)
+    assert len(token) == 20
+    assert re.fullmatch(r"[0-9a-f]{20}", token)
+    name = jobs.managed_job_name(first)
+    assert name == "computemcp-" + token
+    assert len(name) == 31
+    assert re.fullmatch(r"computemcp-[0-9a-f]{20}", name)
+    assert jobs.job_name_token(first) == token
+    assert jobs.managed_job_name(first) == name
+    assert jobs.job_name_token(second) != token
+    assert jobs.managed_job_name(second) != name
 
 
 def _row(record: JobRecord, **overrides):
@@ -89,9 +106,9 @@ def _row(record: JobRecord, **overrides):
         "scheduler_id": "42",
         "state": "RUNNING",
         "partition": "p1",
-        "job_name": "computemcp-" + record.job_id,
+        "job_name": jobs.managed_job_name(record.job_id),
         "user": "agent",
-        "comment": record.correlation_token,
+        "comment": "arbitrary-ignored-comment",
         "cluster": "cluster-1",
     }
     row.update(overrides)
@@ -103,8 +120,9 @@ def test_managed_binding_expectation_validates_frozen_context_and_redacts_token(
     target_config = SimpleNamespace(name="site", cluster_id="cluster-1", user="agent")
     expected = managed_binding_expectation(record, target_config=target_config)
     assert expected.managed_job_id == record.job_id
-    assert expected.job_name == "computemcp-" + record.job_id
-    assert expected.correlation_token == record.correlation_token
+    assert expected.job_name == jobs.managed_job_name(record.job_id)
+    assert expected.job_name_token == jobs.job_name_token(record.job_id)
+    assert not hasattr(expected, "correlation_token")
     assert expected.cluster == "cluster-1"
     assert expected.site_user == "agent"
     assert expected.partition == "p1"
@@ -115,11 +133,19 @@ def test_managed_binding_expectation_validates_frozen_context_and_redacts_token(
     assert evidence.normalized_state == "RUNNING"
     assert evidence.source == "squeue"
     dumped = repr(dataclasses.asdict(evidence))
-    assert record.correlation_token not in dumped
+    assert "arbitrary-ignored-comment" not in dumped
     assert "comment" not in {field.name for field in dataclasses.fields(evidence)}
     assert "correlation_token" not in {
         field.name for field in dataclasses.fields(evidence)
     }
+    # Arbitrary, empty, wrong or absent comments do not affect binding.
+    for comment in (None, "", "wrong", record.correlation_token, "other"):
+        row = _row(record)
+        if comment is None:
+            row.pop("comment", None)
+        else:
+            row["comment"] = comment
+        assert verify_managed_binding_row(expected, row) is not None
 
     # Cluster may be carried by the authenticated route when the row omits it.
     row = _row(record)
@@ -196,10 +222,11 @@ def test_managed_binding_cluster_from_slurm_policy_and_row_mismatch():
         {"scheduler_id": "42_1"},
         {"scheduler_id": "42_[1-9]"},
         {"partition": "gpu-long"},
-        {"job_name": "computemcp-job-deadbeef"},
-        {"job_name": None, "managed_job_id": None},
-        {"comment": "cmcp-wrong"},
-        {"comment": None, "correlation_token": None},
+        {"job_name": "computemcp-job-" + "0" * 32},
+        {"job_name": "computemcp-" + "0" * 20},
+        {"job_name": None},
+        {"job_name": ""},
+        {"managed_job_id": "job-" + "0" * 32},
         {"user": "other"},
         {"user": None},
         {"user": ""},
@@ -227,8 +254,8 @@ def test_verify_managed_binding_row_accepts_accounting_projection():
         "partition": "p1",
         "account": "proj",
         "user": "agent",
-        "job_name": "computemcp-" + record.job_id,
-        "comment": record.correlation_token,
+        "job_name": jobs.managed_job_name(record.job_id),
+        "comment": "",
         "cluster": "cluster-1",
         "submit": "2023-11-14T22:13:22+00:00",
         "start": "2023-11-14T22:13:30+00:00",
@@ -333,8 +360,8 @@ def _accounting_row(record: JobRecord, **overrides):
         "partition": "p1",
         "account": "proj",
         "user": "agent",
-        "job_name": "computemcp-" + record.job_id,
-        "comment": record.correlation_token,
+        "job_name": jobs.managed_job_name(record.job_id),
+        "comment": "",
         "cluster": "cluster-1",
         "submit": "2023-11-14T22:13:22+00:00",
         "start": "2023-11-14T22:13:30+00:00",
@@ -397,7 +424,7 @@ def test_accounting_evidence_matches_unknown_not_affirmative_and_bounds():
 
     # Foreign identity or a non-accounting source is not evidence.
     for overrides in (
-        {"comment": "cmcp-wrong"},
+        {"comment": "wrong-but-ignored", "start": "Unknown"},
         {"job_name": "computemcp-job-deadbeef"},
         {"source": "squeue"},
         {"user": "other"},
@@ -445,4 +472,25 @@ def test_accounting_evidence_matches_unknown_not_affirmative_and_bounds():
     )
     assert not accounting_interval_matches(
         record, 1699990000.0, 1699990001.0, 1699990002.0, now=1700000100.0
+    )
+
+
+def test_verify_requires_job_name_even_with_managed_hint_and_ignores_accounting_comment():
+    record = _record()
+    expected = _expectation(record)
+    row = _row(record, managed_job_id=record.job_id)
+    row.pop("job_name", None)
+    assert verify_managed_binding_row(expected, row) is None
+    row["job_name"] = jobs.managed_job_name(record.job_id)
+    assert verify_managed_binding_row(expected, row) is not None
+
+    accounting = _accounting_row(
+        record,
+        comment="arbitrary-wrong-comment",
+        job_name=jobs.managed_job_name(record.job_id),
+    )
+    evidence = verify_managed_binding_row(expected, accounting)
+    assert evidence is not None
+    assert accounting_evidence_matches(
+        record, evidence, accounting, expected=expected
     )

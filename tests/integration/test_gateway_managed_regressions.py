@@ -187,7 +187,6 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
             record = env.gw.job_store.load_record(job["job_id"])
             binding = {
                 "managed_job_id": record.job_id,
-                "correlation_token": record.correlation_token,
                 "partition": record.partition,
                 "site_user": "agent",
                 "cluster": "testcluster",
@@ -197,8 +196,8 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
                 env.gw.config.targets["rosi"],
                 {**binding, "scheduler_id": record.slurm_job_id},
                 state="COMPLETED",
-                job_name=f"computemcp-{record.job_id}",
-                comment=record.correlation_token,
+                job_name=jobcore.managed_job_name(record.job_id),
+                comment="ignored-comment",
             )
             # Same number/user/partition but foreign managed name: reject
             # without metadata/terminal transition/release or cancel.
@@ -257,7 +256,7 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
             assert refused.status >= 400
             assert transport.scancel_calls == []
             cancel_req = transport.ops("CANCEL", "rosi")[-1]
-            assert cancel_req["correlation_token"] == record.correlation_token
+            assert "correlation_token" not in cancel_req
             assert cancel_req["partition"] == record.partition
             assert cancel_req["site_user"] == "agent"
             assert cancel_req["managed_job_id"] == record.job_id
@@ -278,8 +277,8 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
                         kwargs,
                         state="RUNNING",
                         scheduler_id=record2.slurm_job_id,
-                        job_name=f"computemcp-{record2.job_id}",
-                        comment=record2.correlation_token,
+                        job_name=jobcore.managed_job_name(record2.job_id),
+                        comment="ignored-comment",
                     )
                 ],
             )
@@ -303,12 +302,11 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
                 {
                     **binding,
                     "managed_job_id": record2.job_id,
-                    "correlation_token": record2.correlation_token,
                     "scheduler_id": record2.slurm_job_id,
                 },
                 state="CANCELLED by 1000",
-                job_name=f"computemcp-{record2.job_id}",
-                comment=record2.correlation_token,
+                job_name=jobcore.managed_job_name(record2.job_id),
+                comment="ignored-comment",
             )
             transport.observe_result = lambda target, kwargs: R.result(
                 "ok", "ok", [terminal_row]
@@ -319,7 +317,7 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
             assert done.charged is False
 
             # Old helper capability fails closed: no numeric cancel, no release.
-            transport.managed_binding_v1 = False
+            transport.job_name_binding_v1 = False
             resp3 = await R.submit(client, "rosi", "old-helper")
             assert resp3.status == 200, await resp3.text()
             old_job = await resp3.json()
@@ -520,7 +518,7 @@ def _acct_row(record, *, state="COMPLETED", source="sacct", **overrides):
         "submit": R.iso(time.time() - 20),
         "start": R.iso(time.time() - 10),
         "end": R.iso(time.time() - 1),
-        "job_name": f"computemcp-{record.job_id}",
+        "job_name": jobcore.managed_job_name(record.job_id),
         "comment": record.correlation_token,
         "cluster": "testcluster",
     }
@@ -605,8 +603,14 @@ async def test_timezone_unknown_cancelled_before_start_lifecycle_inspection_pari
                     False,
                 ),
                 (
-                    "reused_id_foreign_comment",
+                    "ignored_foreign_comment",
                     {"comment": "cmcp-foreign-token"},
+                    True,
+                    True,
+                ),
+                (
+                    "reused_id_foreign_name",
+                    {"job_name": "computemcp-job-deadbeef"},
                     False,
                     False,
                 ),

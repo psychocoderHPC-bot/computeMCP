@@ -2880,7 +2880,9 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
 
     # Submission-only options are owned by the managed renderer and rejected
     # at load for base stages and queue-local complete replacement stages.
-    for option in ("comment", "job-name", "output", "error"):
+    # The removed comment binding option is rejected as a generic unsupported
+    # sbatch option with no managed-mode alternative.
+    for option in ("job-name", "output", "error"):
         raw = _v2_raw()
         raw["targets"]["site"]["slurm"]["sbatch"] = {
             "ntasks-per-node": 1,
@@ -2904,6 +2906,31 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
         assert "targets.site.queues.q1.stages.sbatch" in message
         assert option in message
         assert "managed renderer" in message
+
+    for option in ("comment",):
+        raw = _v2_raw()
+        raw["targets"]["site"]["slurm"]["sbatch"] = {
+            "ntasks-per-node": 1,
+            option: "fixed",
+        }
+        with pytest.raises(ConfigError) as excinfo:
+            parse_config(raw)
+        message = str(excinfo.value)
+        assert "targets.site.slurm.sbatch" in message
+        assert option in message
+        assert "not permitted" in message
+
+        raw = _v2_raw()
+        raw["targets"]["site"]["queues"]["q1"]["stages"] = {
+            "sbatch": {"ntasks-per-node": 1, option: "fixed"},
+            "srun": {"ntasks-per-node": 1},
+        }
+        with pytest.raises(ConfigError) as excinfo:
+            parse_config(raw)
+        message = str(excinfo.value)
+        assert "targets.site.queues.q1.stages.sbatch" in message
+        assert option in message
+        assert "not permitted" in message
 
     # Valid Slurm options outside the helper allowlist fail at config load.
     for name, value in (

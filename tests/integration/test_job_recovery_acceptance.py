@@ -32,7 +32,7 @@ def _binding_transport(transport, states):
                     source="squeue",
                 )
             ],
-            parser_version="squeue-binding-v3",
+            parser_version="squeue-binding-v4",
         )
 
     transport.observe_result = observe

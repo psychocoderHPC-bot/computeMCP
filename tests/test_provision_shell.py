@@ -449,6 +449,15 @@ ARGS=("$@")
 N=${#ARGS[@]}
 SETTINGS="${ARGS[N-1]}"
 JOB_SCRIPT="${ARGS[N-2]}"
+JOB_NAME=""
+for ARG in "${ARGS[@]}"; do
+    case "$ARG" in
+        --job-name=*) JOB_NAME="${ARG#--job-name=}" ;;
+    esac
+done
+if [ -n "${SLURM_JOBID_FILE:-}" ]; then
+    printf '%s\n' "$JOB_NAME" > "${SLURM_JOBID_FILE}.name"
+fi
 export SLURM_JOB_ID=4242
 LAUNCH=(bash)
 if [ "${SLURM_STRIP_JOB_ENV:-}" = 1 ]; then
@@ -474,8 +483,21 @@ SQUEUE = '''#!/usr/bin/env bash
 set -euo pipefail
 JOBID_FILE="${SLURM_JOBID_FILE:-}"
 JOBID="$(cat "$JOBID_FILE" 2>/dev/null || true)"
+JOB_NAME="$(cat "${JOBID_FILE}.name" 2>/dev/null || true)"
+FMT=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --format=*) FMT="${1#--format=}" ;;
+        --format|-o) shift; FMT="${1:-}" ;;
+    esac
+    shift || true
+done
 if [ -n "$JOBID" ]; then
-    printf '%s|RUNNING\\n' "$JOBID"
+    if [[ "$FMT" == *"%j"* ]]; then
+        printf '%s|RUNNING|%s|%s\\n' "$JOBID" "$(id -un)" "$JOB_NAME"
+    else
+        printf '%s|RUNNING\\n' "$JOBID"
+    fi
 fi
 '''
 
@@ -3659,9 +3681,13 @@ def test_cancel_absent_recovery_rc1_is_idempotent_noop(
     jobdir = _job_dir(storage, "cancelabsent", "ca")
     submit = _run_provision(env, workdir, "submit", "ca")
     assert submit.returncode == 0, submit.stderr
-    # No tracked id and no correlation token: proven absent, no scancel.
+    # No tracked id and no matching scheduler job-name binding: proven absent,
+    # no scancel.
     (jobdir / "jobid").unlink()
-    (jobdir / "correlation_token").unlink()
+    fake_slurm_env.set_command_behavior(
+        "squeue", mode="raw", stdout="", stderr="", exit_code=0
+    )
+    _install_sacct_stub(fake_slurm_env, env)
     result = _run_provision(env, workdir, "cancel", "ca")
     assert result.returncode == 0, result.stderr
     assert (jobdir / "cancelled").exists()
@@ -3669,6 +3695,13 @@ def test_cancel_absent_recovery_rc1_is_idempotent_noop(
         r for r in _fake_records(fake_slurm_env)
         if r["command"] == "scancel"
     ] == []
+
+
+def _expected_job_name(job_id: str) -> tuple[str, str]:
+    token = hashlib.sha256(
+        ("computemcp-job-name-v1:" + job_id).encode("utf-8")
+    ).hexdigest()[:20]
+    return "computemcp-" + token, token
 
 
 def _install_sacct_stub(
@@ -3679,13 +3712,14 @@ def _install_sacct_stub(
     state: str = "",
     comment: str = "",
     cluster: str | None = None,
+    job_name: str = "",
 ) -> None:
     """Put a deterministic ``sacct`` on the fake cluster PATH.
 
     The shipped code only shells out to ``sacct`` as a fallback, so the fake
     Slurm harness does not model it.  With ``job_id=None`` the stub prints
     nothing (a purged job); otherwise it renders the requested ``--format``
-    columns from the configured values (JobID/State/Comment/Cluster).
+    columns from the configured values (JobID/State/Cluster/User/JobName/Comment).
     """
     stub = fake_slurm_env.bin_dir / "sacct"
     _write_stub(
@@ -3705,6 +3739,8 @@ def _install_sacct_stub(
         '            State) VALUE="${FAKE_SACCT_STATE:-}" ;;\n'
         '            Comment) VALUE="${FAKE_SACCT_COMMENT:-}" ;;\n'
         '            Cluster) VALUE="${FAKE_SACCT_CLUSTER:-}" ;;\n'
+        '            User) VALUE="$(id -un)" ;;\n'
+        '            JobName) VALUE="${FAKE_SACCT_JOBNAME:-}" ;;\n'
         '            *) VALUE="" ;;\n'
         "        esac\n"
         '        LINE="${LINE:+$LINE|}$VALUE"\n'
@@ -3717,34 +3753,37 @@ def _install_sacct_stub(
         env["FAKE_SACCT_JOB_ID"] = str(job_id)
         env["FAKE_SACCT_STATE"] = state
         env["FAKE_SACCT_COMMENT"] = comment
+        env["FAKE_SACCT_JOBNAME"] = job_name
         env["FAKE_SACCT_CLUSTER"] = (
             fake_slurm_env.cluster if cluster is None else cluster
         )
     else:
         env.pop("FAKE_SACCT_JOB_ID", None)
         env.pop("FAKE_SACCT_CLUSTER", None)
+        env.pop("FAKE_SACCT_JOBNAME", None)
 
 
-def test_submit_emits_correlation_comment_and_recovers_lost_id(
+def test_submit_emits_job_name_token_and_recovers_lost_id(
     tmp_path, stubs, fake_slurm_env
 ):
-    """submit persists and emits a --comment token; observe recovers a lost id.
+    """submit persists/emits the canonical job-name token; observe recovers.
 
     The crash window is between sbatch acceptance and
-    ``state/jobid`` persistence.  The token is written before sbatch, so
-    removing the id file (the crash) still lets observe find the job through
-    the scheduler comment.
+    ``state/jobid`` persistence.  The derived token is written before sbatch
+    and embedded in the durable JobName, so removing the id file still lets
+    observe find the job through the scheduler record.
     """
     workdir, storage, env = _fake_env(
         tmp_path, stubs, fake_slurm_env, "corrflow", job_id="corr"
     )
     jobdir = _job_dir(storage, "corrflow", "corr")
+    expected_name, expected_token = _expected_job_name("corr")
 
     submit = _run_provision(env, workdir, "submit", "corr")
     assert submit.returncode == 0, submit.stderr
-    token = (jobdir / "correlation_token").read_text().strip()
-    assert re.fullmatch(r"[A-Za-z0-9._:-]+", token), token
-    assert f"CORRELATION_TOKEN {token}" in submit.stdout, submit.stdout
+    token = (jobdir / "job_name_token").read_text().strip()
+    assert token == expected_token
+    assert f"CORRELATION_TOKEN" not in submit.stdout, submit.stdout
     slurm_id = (jobdir / "jobid").read_text().strip()
 
     sbatch_records = [
@@ -3752,20 +3791,27 @@ def test_submit_emits_correlation_comment_and_recovers_lost_id(
         if record["command"] == "sbatch"
     ]
     assert len(sbatch_records) == 1, sbatch_records
-    assert sbatch_records[0]["comment"] == token, sbatch_records[0]
-    assert f"--comment={token}" in sbatch_records[0]["argv"], sbatch_records[0]
+    assert f"--job-name={expected_name}" in sbatch_records[0]["argv"], sbatch_records[0]
+    assert not any(
+        arg.split("=", 1)[0] == "--comment" for arg in sbatch_records[0]["argv"]
+    ), sbatch_records[0]
 
     assert fake_slurm_env.run("slurmctl", "start-job", slurm_id).returncode == 0
     # Simulate the crash: the numeric id was never persisted.
     (jobdir / "jobid").unlink()
     _install_sacct_stub(
-        fake_slurm_env, env, job_id=slurm_id, state="RUNNING", comment=token
+        fake_slurm_env,
+        env,
+        job_id=slurm_id,
+        state="RUNNING",
+        job_name=expected_name,
     )
 
     recovered = _run_provision(env, workdir, "observe", "corr")
     assert recovered.returncode == 0, recovered.stderr
     assert f"SLURM_JOB_ID {slurm_id}" in recovered.stdout, recovered.stdout
     assert "STATE starting" in recovered.stdout, recovered.stdout
+    assert "CORRELATION_TOKEN" not in recovered.stdout, recovered.stdout
     # Recovery must re-persist the id for the next call.
     assert (jobdir / "jobid").read_text().strip() == slurm_id
 
@@ -3773,7 +3819,7 @@ def test_submit_emits_correlation_comment_and_recovers_lost_id(
 def test_attach_recovers_lost_id_then_reports_terminal(
     tmp_path, stubs, fake_slurm_env
 ):
-    """attach also recovers by token and never starts a relay for a dead job."""
+    """attach also recovers by job name and never starts a relay for a dead job."""
     workdir, storage, env = _fake_env(
         tmp_path, stubs, fake_slurm_env, "attachrec", job_id="arec"
     )
@@ -3781,13 +3827,17 @@ def test_attach_recovers_lost_id_then_reports_terminal(
     submit = _run_provision(env, workdir, "submit", "arec")
     assert submit.returncode == 0, submit.stderr
     slurm_id = (jobdir / "jobid").read_text().strip()
-    token = (jobdir / "correlation_token").read_text().strip()
+    expected_name, _token = _expected_job_name("arec")
     assert fake_slurm_env.run(
         "slurmctl", "set-state", slurm_id, "COMPLETED"
     ).returncode == 0
     (jobdir / "jobid").unlink()
     _install_sacct_stub(
-        fake_slurm_env, env, job_id=slurm_id, state="COMPLETED", comment=token
+        fake_slurm_env,
+        env,
+        job_id=slurm_id,
+        state="COMPLETED",
+        job_name=expected_name,
     )
 
     attach = _run_provision(env, workdir, "attach", "arec")
@@ -3852,6 +3902,7 @@ def test_legacy_sacct_fallback_scopes_local_and_tracked_cluster(
     submit = _run_provision(env, workdir, "submit", "sc")
     assert submit.returncode == 0, submit.stderr
     slurm_id = (jobdir / "jobid").read_text().strip()
+    expected_name, _token = _expected_job_name("sc")
     user = pwd.getpwuid(os.getuid()).pw_name
     assert fake_slurm_env.run(
         "slurmctl", "set-state", slurm_id, "CANCELLED"
@@ -3867,12 +3918,14 @@ def test_legacy_sacct_fallback_scopes_local_and_tracked_cluster(
                 "State": "COMPLETED",
                 "Cluster": "foreigncluster",
                 "User": user,
+                "JobName": expected_name,
             },
             {
                 "JobID": slurm_id,
                 "State": "RUNNING",
                 "Cluster": "testcluster",
                 "User": user,
+                "JobName": expected_name,
             },
         ]
     )
@@ -3903,12 +3956,14 @@ def test_legacy_sacct_fallback_scopes_local_and_tracked_cluster(
                 "State": "FAILED",
                 "Cluster": "foreigncluster",
                 "User": user,
+                "JobName": expected_name,
             },
             {
                 "JobID": slurm_id,
                 "State": "RUNNING",
                 "Cluster": "testcluster",
                 "User": user,
+                "JobName": expected_name,
             },
         ]
     )
@@ -3936,7 +3991,7 @@ def test_sacct_recovery_restores_lost_id_and_cluster(
     submit = _run_provision(env, workdir, "submit", "cc")
     assert submit.returncode == 0, submit.stderr
     slurm_id = (jobdir / "jobid").read_text().strip()
-    token = (jobdir / "correlation_token").read_text().strip()
+    expected_name, _token = _expected_job_name("cc")
     assert fake_slurm_env.run(
         "slurmctl", "set-state", slurm_id, "COMPLETED"
     ).returncode == 0
@@ -3947,7 +4002,7 @@ def test_sacct_recovery_restores_lost_id_and_cluster(
         env,
         job_id=slurm_id,
         state="COMPLETED",
-        comment=token,
+        job_name=expected_name,
         cluster="testcluster",
     )
     observed = _run_provision(env, workdir, "observe", "cc")
@@ -5098,8 +5153,7 @@ def test_accounting_keeps_active_job_when_squeue_omits_row(
     scancel = [
         r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"
     ]
-    assert len(scancel) == 1, scancel
-    assert scancel[0].get("cancelled") == [int(slurm_id)]
+    assert scancel == []
 
 
 def test_cluster_recovered_after_startup_scopes_later_state_queries(
@@ -5126,7 +5180,7 @@ def test_cluster_recovered_after_startup_scopes_later_state_queries(
     submit = _run_provision(env, workdir, "submit", "cc")
     assert submit.returncode == 0, submit.stderr
     slurm_id = (jobdir / "jobid").read_text().strip()
-    token = (jobdir / "correlation_token").read_text().strip()
+    expected_name, _token = _expected_job_name("cc")
     assert (jobdir / "cluster").read_text().strip() == "sitecluster"
     # Simulate losing both id and cluster: recovery gets the cluster from
     # sacct because the hidden job is absent from recovery's default squeue.
@@ -5137,7 +5191,7 @@ def test_cluster_recovered_after_startup_scopes_later_state_queries(
             {
                 "JobID": slurm_id,
                 "State": "RUNNING",
-                "Comment": token,
+                "JobName": expected_name,
                 "Cluster": "sitecluster",
                 "User": getpass.getuser(),
             }
@@ -5531,10 +5585,10 @@ def test_shell_terminal_state_forms_observe_cancel_and_resubmit(
     assert len(sbatch_after) == sbatch_before + 1, (native, sbatch_after)
 
 
-def test_sacct_duplicate_rows_select_current_binding_running_row(
+def test_sacct_duplicate_rows_contradictory_job_name_fail_closed(
     tmp_path, stubs, fake_slurm_env
 ):
-    """A recycled/foreign COMPLETED row must not hide the current RUNNING row."""
+    """Duplicate accounting rows for one id with contradictory names fail closed."""
     import pwd
 
     workdir, storage, env = _fake_env(
@@ -5549,7 +5603,7 @@ def test_sacct_duplicate_rows_select_current_binding_running_row(
     submit = _run_provision(env, workdir, "submit", "dup")
     assert submit.returncode == 0, submit.stderr
     slurm_id = (jobdir / "jobid").read_text().strip()
-    token = (jobdir / "correlation_token").read_text().strip()
+    expected_name, _token = _expected_job_name("dup")
     assert fake_slurm_env.run(
         "slurmctl", "start-job", slurm_id
     ).returncode == 0
@@ -5565,27 +5619,20 @@ def test_sacct_duplicate_rows_select_current_binding_running_row(
                 "State": "RUNNING",
                 "Cluster": cluster,
                 "User": user,
-                "Comment": token,
+                "JobName": expected_name,
             },
             {
                 "JobID": slurm_id,
                 "State": "COMPLETED",
                 "Cluster": cluster,
                 "User": user,
-                "Comment": "recycled-other-binding",
-            },
-            {
-                "JobID": slurm_id,
-                "State": "COMPLETED",
-                "Cluster": cluster,
-                "User": "somebody-else",
-                "Comment": token,
+                "JobName": "computemcp-job-deadbeef",
             },
         ]
     )
     observed = _run_provision(env, workdir, "observe", "dup")
     assert observed.returncode == 0, observed.stderr
-    assert "STATE starting" in observed.stdout, observed.stdout
+    assert "STATE unavailable" in observed.stdout, observed.stdout
     assert "STATE terminal" not in observed.stdout, observed.stdout
     sacct_records = [
         r for r in _fake_records(fake_slurm_env) if r["command"] == "sacct"
@@ -5613,6 +5660,7 @@ def test_sacct_ambiguous_duplicate_rows_fail_closed(
     submit = _run_provision(env, workdir, "submit", "amb")
     assert submit.returncode == 0, submit.stderr
     slurm_id = (jobdir / "jobid").read_text().strip()
+    expected_name, _token = _expected_job_name("amb")
     fake_slurm_env.set_command_behavior(
         "squeue", mode="raw", stdout="", stderr="", exit_code=0
     )
@@ -5625,14 +5673,14 @@ def test_sacct_ambiguous_duplicate_rows_fail_closed(
                 "State": "COMPLETED",
                 "Cluster": cluster,
                 "User": user,
-                "Comment": "",
+                "JobName": expected_name,
             },
             {
                 "JobID": slurm_id,
                 "State": "RUNNING",
                 "Cluster": cluster,
                 "User": user,
-                "Comment": "",
+                "JobName": expected_name,
             },
         ]
     )

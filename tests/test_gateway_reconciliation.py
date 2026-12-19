@@ -26,7 +26,7 @@ def _result(status="ok", code="ok", records=()):
         code=code,
         records=tuple(records),
         observed_at="2023-11-14T22:13:20Z",
-        parser_version="fake",
+        parser_version="squeue-binding-v4",
         remote_cost=0,
     )
 
@@ -44,8 +44,8 @@ def _binding_row(target, kwargs, *, state="PENDING", source="squeue", **override
         "scheduler_id": str(sid) if sid is not None else "42",
         "state": state,
         "partition": kwargs.get("partition"),
-        "job_name": "computemcp-" + str(kwargs.get("managed_job_id")),
-        "comment": kwargs.get("correlation_token"),
+        "job_name": jobs.managed_job_name(kwargs.get("managed_job_id")),
+        "comment": "ignored-comment",
         "user": kwargs.get("site_user") or getattr(target, "user", None),
         "managed_job_id": kwargs.get("managed_job_id"),
     }
@@ -68,7 +68,7 @@ class ScriptedManagedTransport:
         self.cancel_refuse = False
         self.scancel_calls: list[tuple[str, str]] = []
         self.submit_sequence: dict[str, list[str]] = {}
-        self.managed_binding_v1 = True
+        self.job_name_binding_v1 = True
 
     def capabilities(self, target=None):
         return {
@@ -80,10 +80,19 @@ class ScriptedManagedTransport:
             "min_helper_protocol": 1,
             "mux_protocol": 1,
             "environment_support": True,
-            "managed_binding_v1": self.managed_binding_v1,
+            "job_name_binding_v1": self.job_name_binding_v1,
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
+            "parser_versions": {
+                "sinfo": "sinfo-delimited-v2",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v3",
+                "sacctmgr": "sacctmgr-delimited-v1",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "sbatch-delimited-v1",
+            },
         }
 
     def _name(self, target):
@@ -144,7 +153,6 @@ class ScriptedManagedTransport:
         # double mirrors that contract so mismatches never count as a cancel.
         required = (
             "managed_job_id",
-            "correlation_token",
             "partition",
             "site_user",
             "scheduler_id",
@@ -408,7 +416,6 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
                 {
                     "scheduler_id": "42",
                     "managed_job_id": record.job_id,
-                    "correlation_token": token,
                     "partition": record.partition,
                     "site_user": "agent",
                     "cluster": record.cluster,
@@ -431,7 +438,6 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
                 {
                     "scheduler_id": "42",
                     "managed_job_id": record.job_id,
-                    "correlation_token": token,
                     "partition": record.partition,
                     "site_user": "agent",
                     "cluster": record.cluster,
@@ -475,7 +481,7 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
             )
             assert refused.status != 200
             assert transport.scancel_calls == []
-            assert transport.ops("CANCEL", "rosi")[-1]["correlation_token"] == token
+            assert "correlation_token" not in transport.ops("CANCEL", "rosi")[-1]
             assert transport.ops("CANCEL", "rosi")[-1]["partition"] == record.partition
             assert transport.ops("CANCEL", "rosi")[-1]["site_user"] == "agent"
             assert transport.ops("CANCEL", "rosi")[-1]["managed_job_id"] == record.job_id
@@ -498,7 +504,7 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
                         kwargs,
                         state="RUNNING",
                         scheduler_id="42",
-                        job_name=f"computemcp-{record2.job_id}",
+                        job_name=jobs.managed_job_name(record2.job_id),
                         comment=record2.correlation_token,
                     )
                 ],
@@ -522,7 +528,6 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
                 {
                     "scheduler_id": "42",
                     "managed_job_id": record2.job_id,
-                    "correlation_token": record2.correlation_token,
                     "partition": record2.partition,
                     "site_user": "agent",
                     "cluster": record2.cluster,
@@ -569,7 +574,7 @@ async def test_managed_lifecycle_forwards_provision_timeout_above_15s_to_transpo
                         kwargs,
                         state="RUNNING",
                         scheduler_id=record.slurm_job_id,
-                        job_name=f"computemcp-{record.job_id}",
+                        job_name=jobs.managed_job_name(record.job_id),
                         comment=record.correlation_token,
                     )
                 ],
@@ -622,7 +627,7 @@ async def test_binding_recovery_forwards_configured_accounting_lookback(tmp_path
                         target,
                         kwargs,
                         state="PENDING",
-                        job_name=f"computemcp-{crashed.job_id}",
+                        job_name=jobs.managed_job_name(crashed.job_id),
                         comment=crashed.correlation_token,
                     )
                 ],
@@ -691,7 +696,7 @@ async def test_terminal_states_unavailable_codes_release_once_next_slot(
                             kwargs,
                             state=s,
                             scheduler_id=record.slurm_job_id,
-                            job_name=f"computemcp-{record.job_id}",
+                            job_name=jobs.managed_job_name(record.job_id),
                             comment=record.correlation_token,
                         )
                     ],
@@ -720,7 +725,7 @@ async def test_terminal_states_unavailable_codes_release_once_next_slot(
                         kwargs,
                         state="REQUEUED",
                         scheduler_id=record.slurm_job_id,
-                        job_name=f"computemcp-{record.job_id}",
+                        job_name=jobs.managed_job_name(record.job_id),
                         comment=record.correlation_token,
                     )
                 ],
@@ -761,7 +766,7 @@ async def test_terminal_states_unavailable_codes_release_once_next_slot(
                         kwargs,
                         state="CANCELED",
                         scheduler_id=record.slurm_job_id,
-                        job_name=f"computemcp-{record.job_id}",
+                        job_name=jobs.managed_job_name(record.job_id),
                         comment=record.correlation_token,
                     )
                 ],
@@ -817,8 +822,8 @@ async def test_poll_stop_attach_barriers_never_revert_or_publish(
                     kwargs,
                     state=state,
                     scheduler_id=kwargs.get("scheduler_id") or "42",
-                    job_name="computemcp-" + str(kwargs.get("managed_job_id")),
-                    comment=kwargs.get("correlation_token"),
+                    job_name=jobs.managed_job_name(kwargs.get("managed_job_id")),
+                    comment="ignored-comment",
                 )
             ],
         )
@@ -948,7 +953,7 @@ async def test_old_helper_capability_fails_closed_without_numeric_cancel(
 ):
     raw = _two_target_raw(pool_limit=2)
     transport = ScriptedManagedTransport()
-    transport.managed_binding_v1 = False
+    transport.job_name_binding_v1 = False
     gw = await _new_gateway(tmp_path, raw, transport)
     try:
         client = await _client(gw)
@@ -993,7 +998,7 @@ async def test_managed_observe_cancel_forward_lifecycle_timeout(tmp_path):
                         kwargs,
                         state="PENDING",
                         scheduler_id=record.slurm_job_id,
-                        job_name=f"computemcp-{record.job_id}",
+                        job_name=jobs.managed_job_name(record.job_id),
                         comment=record.correlation_token,
                     )
                 ],
@@ -1041,7 +1046,6 @@ async def test_managed_observe_cancel_lifecycle_fallback_timeout(tmp_path):
                     {
                         "scheduler_id": request.scheduler_id,
                         "managed_job_id": request.managed_job_id,
-                        "correlation_token": request.correlation_token,
                         "partition": request.partition,
                         "cluster": request.cluster,
                         "site_user": request.site_user,
@@ -1108,7 +1112,6 @@ async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
             scheduler_id,
             plan_digest,
             managed_job_id,
-            correlation_token,
             partition,
             site_user,
             cluster=None,
@@ -1118,7 +1121,6 @@ async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
                 "scheduler_id": scheduler_id,
                 "plan_digest": plan_digest,
                 "managed_job_id": managed_job_id,
-                "correlation_token": correlation_token,
                 "partition": partition,
                 "site_user": site_user,
                 "cluster": cluster,
@@ -1140,7 +1142,6 @@ async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
             scheduler_id,
             plan_digest,
             managed_job_id,
-            correlation_token,
             partition,
             site_user,
             cluster=None,
@@ -1150,7 +1151,6 @@ async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
                 "scheduler_id": scheduler_id,
                 "plan_digest": plan_digest,
                 "managed_job_id": managed_job_id,
-                "correlation_token": correlation_token,
                 "partition": partition,
                 "site_user": site_user,
                 "cluster": cluster,
@@ -1160,7 +1160,6 @@ async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
                 for key in (
                     "scheduler_id",
                     "managed_job_id",
-                    "correlation_token",
                     "partition",
                     "site_user",
                 )

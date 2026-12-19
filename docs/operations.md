@@ -552,8 +552,8 @@ opening.
 
 ### Submission uncertainty and reconciliation
 
-The bundle persists a correlation token before `sbatch` and passes it as
-`--comment=<token>`. If the acknowledgement is lost, the job becomes
+The bundle persists the derived job-name token before `sbatch` and passes the
+canonical `--job-name=computemcp-<20hex>`. If the acknowledgement is lost, the job becomes
 `submission_unknown` and keeps its quota slot. The gateway never resubmits it
 automatically. On an unexpected-cluster `sbatch` acknowledgment the helper
 preserves the parsed scheduler id and returned cluster, attempts a bounded
@@ -572,18 +572,19 @@ action.
 
 `target-open` runs reconciliation. A record with a persisted scheduler id is
 queried by exact managed record identity and verified binding evidence
-(cluster when known, plain decimal id, partition, canonical
-`computemcp-<job_id>` name, durable comment/token internally and authenticated
-site user); uncertainty retains the charge. A record without an id uses the
+(cluster when known, plain decimal id, partition, exact canonical
+`computemcp-<20hex>` job-name token and authenticated site user; comments are
+ignored); uncertainty retains the charge. A record without an id uses the
 typed helper's user-scoped recovery path: a fixed squeue binding query and,
 when needed, a bounded `sacct` binding query over the configured
 `accounting-lookback-seconds` window (default 86400 s; range 1..2592000 s)
-matching the canonical name/comment and ignoring unrelated valid array/step
-rows. A unique match moves the record to `pending` and keeps
+matching the exact canonical job-name token and ignoring unrelated valid
+array/step rows. A unique match moves the record to `pending` and keeps
 the slot; zero/multiple/ambiguous/mismatched evidence keeps it uncertain.
-Token/comment values are never returned in public results or logs. Managed
+The non-secret job-name token appears as the scheduler JobName; internal
+correlation state is never returned in public results or logs. Managed
 known-ID observe/cancel requires deployed manifest capability
-`managed_binding_v1`; an old deployed manifest fails closed with
+`job_name_binding_v1`; an old deployed manifest fails closed with
 `unsupported_capability` and no numeric cancel fallback. The background job
 monitor also schedules lone managed records without a scheduler id while
 submission is uncertain, wakes on `SubmissionUncertain`, polls transitional
@@ -631,11 +632,10 @@ rejections because `sbatch` was never invoked, and signaled or unrecognized
 non-zero `sbatch` results with a possible acknowledgement stay uncertain and
 reconcile. `CANCELLED by <uid>`, `CANCELED`, `CANCELLED+`, `DEADLINE`,
 `BOOT_FAIL` and `REVOKED` are terminal states; unavailable, zone-less or
-out-of-window accounting evidence stays inconclusive. Sites that enable
-managed binding recovery must set `AccountingStoreFlags=job_comment` so the
-scheduler stores `sacct` comments and run the `TZ=UTC`/zone-less `sacct`
-operator canary; outside the lookback window the result is
-`binding_not_found` with the charge retained.
+out-of-window accounting evidence stays inconclusive. No site accounting-store
+flag is required; operators run the `TZ=UTC`/zone-less `sacct` operator canary,
+and outside the lookback window the result is `binding_not_found` with the
+charge retained.
 
 Proven-unsent reserved intents abort and release automatically on dispatch
 failure, restart reconciliation or cancel; an authorization failure after the
@@ -646,10 +646,10 @@ operator release. Operator action when a job stays uncertain:
 1. Run `computeMCP-gatewayctl target-open <target>` to trigger reconciliation.
    It runs once per gateway process. If that process already reconciled,
    restart the gateway so it runs again.
-2. If recovery still finds nothing, read the token from
-   `<state_root>/jobs/<job_id>/correlation_token`, then check the scheduler:
-   `squeue --format '%i %T %k'` and
-   `sacct -o JobID,State,Comment -S now-30days` (or your configured lookback).
+2. If recovery still finds nothing, derive or read the job-name token from the
+   managed job record, then check the scheduler:
+   `squeue --format '%i %T %j'` and
+   `sacct -o JobID,State,JobName -S now-30days` (or your configured lookback).
 3. If the job exists, restart the gateway so the next reconciliation pass
    adopts it. If it is definitely gone, do not resubmit the same request. For a
    still-uncertain record without a scheduler id, an administrator may release
@@ -678,7 +678,7 @@ unique managed binding row immediately before fixed `scancel <scheduler_id>`;
 mismatch, ambiguity or error invokes zero cancels and keeps the charge.
 Immediately before `scancel` and again after the cancel await, `stop` re-reads
 durable state through the CAS/guard: if the record became terminal or its
-scheduler id, correlation token or generation changed it skips `scancel`,
+scheduler id, identity internal state or generation changed it skips `scancel`,
 returns the latest durable terminal state and releases quota idempotently. A
 late poll reply cannot revert `stopping`; terminal is absorbing except for
 constrained late-acknowledgement reopening of a previously id-less terminal
@@ -1065,7 +1065,7 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   Alias slot counters are keyed by physical target and count schema-4 records
   only, so old-target jobs do not consume a retargeted alias grant and unsent
   old-target intents fail dispatch authorization. Schema >= 3 records fail load
-  when `correlation_token` or
+  when legacy internal `correlation_token` or
   `scheduler_binding` is missing/blank/mismatched; schema-4 records fail load
   when `requested_selectors.target` or deployment identity target,
   deployment_id, queue, environment or partition metadata is missing or
@@ -1198,7 +1198,7 @@ active until the cutover is validated explicitly. Deploy the new gateway before
 installing nested `limits` or preset tables; old strict parsers reject those
 keys and old readers reject schema-4 records fail closed, so drain or finish
 affected records before downgrade and never rewrite schema 4 or redirect an
-alias job to a direct target. Parser v4 requires a bundle
+alias job to a direct target. Parser v5 requires a bundle
 redeploy and old v3 helper output fails closed. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).
 

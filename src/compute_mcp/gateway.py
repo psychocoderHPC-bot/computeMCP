@@ -3004,12 +3004,15 @@ class Gateway:
         argv = tuple(record.rendered_sbatch_argv or ())
         if not argv:
             return False
-        comments = [
-            arg.split("=", 1)[1]
+        expected_job_name = jobcore.managed_job_name(record.job_id)
+        job_name_args = [
+            arg
             for arg in argv
-            if arg.startswith("--comment=")
+            if arg.split("=", 1)[0] == "--job-name"
         ]
-        if len(comments) != 1 or comments[0] != token:
+        if job_name_args != ["--job-name=" + expected_job_name]:
+            return False
+        if any(arg.split("=", 1)[0] == "--comment" for arg in argv):
             return False
         if "--parsable" not in argv:
             return False
@@ -3391,7 +3394,6 @@ class Gateway:
                 rendered = slurm_bind_submit_rendering(
                     rebased,
                     managed_job_id=record.job_id,
-                    correlation_token=record.correlation_token,
                     settings_path=record.settings_path,
                 )
                 slurm_verify_rendered_plan(rebased, rendered)
@@ -3585,7 +3587,6 @@ class Gateway:
             rendered = slurm_bind_submit_rendering(
                 plan,
                 managed_job_id=record.job_id,
-                correlation_token=record.correlation_token,
                 settings_path=record.settings_path,
             )
             slurm_verify_rendered_plan(plan, rendered)
@@ -3618,7 +3619,6 @@ class Gateway:
                         target_cfg,
                         plan,
                         managed_job_id=record.job_id,
-                        correlation_token=record.correlation_token,
                         request_id=request_id,
                         rendered=rendered,
                         settings=record.settings,
@@ -3633,7 +3633,6 @@ class Gateway:
                             target_cfg,
                             plan,
                             managed_job_id=record.job_id,
-                            correlation_token=record.correlation_token,
                             request_id=request_id,
                             rendered=rendered,
                             settings=record.settings,
@@ -3646,7 +3645,6 @@ class Gateway:
                             target_cfg,
                             plan,
                             managed_job_id=record.job_id,
-                            correlation_token=record.correlation_token,
                             request_id=request_id,
                         )
             else:
@@ -3663,7 +3661,6 @@ class Gateway:
                         plan_digest=plan.plan_digest,
                         managed_job_id=record.job_id,
                         scheduler_id=None,
-                        correlation_token=record.correlation_token,
                         rounded_walltime_minutes=int(plan.walltime_minutes),
                         sbatch_argv=tuple(rendered.sbatch_argv),
                         sbatch_script=rendered.sbatch_script or b"",
@@ -3908,7 +3905,6 @@ class Gateway:
             "managed_job_id": record.job_id,
             "scheduler_id": scheduler_id,
             "plan_digest": record.plan_digest,
-            "correlation_token": record.correlation_token,
             "partition": record.partition,
             "cluster": cluster,
             "site_user": (
@@ -3942,7 +3938,6 @@ class Gateway:
                         managed_job_id=record.job_id,
                         scheduler_id=scheduler_id,
                         plan_digest=record.plan_digest,
-                        correlation_token=record.correlation_token,
                         partition=record.partition,
                         cluster=cluster,
                         site_user=kwargs["site_user"],
@@ -4009,7 +4004,6 @@ class Gateway:
                         plan_digest=record.plan_digest,
                         settings=record.settings,
                         settings_path=record.settings_path,
-                        correlation_token=record.correlation_token,
                         timeout_s=timeout_s,
                         timeout=float(timeout_s) + 10.0,
                     )
@@ -4022,7 +4016,6 @@ class Gateway:
                         plan_digest=record.plan_digest,
                         settings=record.settings,
                         settings_path=record.settings_path,
-                        correlation_token=record.correlation_token,
                     )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
@@ -4038,7 +4031,6 @@ class Gateway:
                         plan_digest=record.plan_digest,
                         managed_job_id=record.job_id,
                         scheduler_id=record.slurm_job_id,
-                        correlation_token=record.correlation_token,
                         settings=record.settings,
                         settings_path=record.settings_path,
                         timeout_s=timeout_s,
@@ -4114,7 +4106,6 @@ class Gateway:
                         scheduler_id=record.slurm_job_id,
                         settings=record.settings,
                         settings_path=record.settings_path,
-                        correlation_token=record.correlation_token,
                         timeout_s=timeout_s,
                         timeout=float(timeout_s) + 10.0,
                     )
@@ -4127,7 +4118,6 @@ class Gateway:
                         scheduler_id=record.slurm_job_id,
                         settings=record.settings,
                         settings_path=record.settings_path,
-                        correlation_token=record.correlation_token,
                     )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
@@ -4143,7 +4133,6 @@ class Gateway:
                         plan_digest=record.plan_digest,
                         managed_job_id=record.job_id,
                         scheduler_id=record.slurm_job_id,
-                        correlation_token=record.correlation_token,
                         settings=record.settings,
                         settings_path=record.settings_path,
                         timeout_s=timeout_s,
@@ -4162,9 +4151,9 @@ class Gateway:
         return helper.get("available") is True and helper.get(key) is True
 
     async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
-        """Whether the deployed helper explicitly advertises binding v1."""
+        """Whether the deployed helper advertises the job-name binding scheme."""
         helper = await self._transport_capability_dict(target_cfg)
-        return self._helper_supports(helper, "managed_binding_v1")
+        return self._helper_supports(helper, "job_name_binding_v1")
 
     @staticmethod
     def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str] | None:
@@ -4275,7 +4264,6 @@ class Gateway:
     ) -> dict[str, Any]:
         fields: dict[str, Any] = {
             "managed_job_id": expectation.managed_job_id,
-            "correlation_token": expectation.correlation_token,
             "partition": expectation.partition,
             "site_user": expectation.site_user,
         }
@@ -4291,8 +4279,8 @@ class Gateway:
 
         The default one-day query is omitted from the wire payload so the
         protocol-1 observe shape stays unchanged.  A widened window requires
-        the deployed helper's matching schema and AccountingStoreFlags=
-        job_comment so sacct exposes the Comment binding column.
+        the deployed helper's matching schema; the durable canonical JobName
+        token needs no special accounting-store flag.
         """
         slurm = getattr(target_cfg, "slurm", None)
         inspect_policy = getattr(slurm, "inspect", None)
@@ -4320,9 +4308,6 @@ class Gateway:
         evidence never guesses and never triggers a submission.
         """
         if not self._managed_record_complete(record):
-            return None
-        token = record.correlation_token
-        if not token or record.scheduler_binding not in (None, token):
             return None
         if record.slurm_job_id or record.state == jobcore.TERMINAL:
             return None
@@ -4772,15 +4757,21 @@ class Gateway:
             records = list(self.job_store.scan())
         except Exception:  # noqa: BLE001 - unreadable state fails closed
             return None
-        return [
-            record
-            for record in records
-            if self._record_is_managed(record)
-            and (
-                record.correlation_token == wanted
+        matches = []
+        for record in records:
+            if not self._record_is_managed(record):
+                continue
+            try:
+                derived = jobcore.job_name_token(record.job_id)
+            except Exception:  # noqa: BLE001 - fail closed on corrupt id
+                continue
+            if (
+                derived == wanted
+                or record.correlation_token == wanted
                 or record.scheduler_binding == wanted
-            )
-        ]
+            ):
+                matches.append(record)
+        return matches
 
     def _active_shared_records(
         self,
@@ -9929,7 +9920,7 @@ class Gateway:
             "min_helper_protocol": 1,
             "mux_protocol": None,
             "environment_support": False,
-            "managed_binding_v1": False,
+            "job_name_binding_v1": False,
             "stdout_stderr_separated": False,
             "test_only_estimate": False,
             "build_manifest_v2": False,
@@ -9980,7 +9971,7 @@ class Gateway:
                 "environment_support": bool(
                     getattr(caps, "environment_support", False)
                 ),
-                "managed_binding_v1": getattr(caps, "managed_binding_v1", False)
+                "job_name_binding_v1": getattr(caps, "job_name_binding_v1", False)
                 is True,
                 "stdout_stderr_separated": getattr(
                     caps, "stdout_stderr_separated", False

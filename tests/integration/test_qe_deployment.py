@@ -101,7 +101,7 @@ class _BindingQETransport(Q.QETransport):
 
     def capabilities(self, target=None) -> dict[str, object]:
         caps = super().capabilities(target)
-        caps["managed_binding_v1"] = True
+        caps["job_name_binding_v1"] = True
         return caps
 
     async def observe_job(self, target, **kwargs):
@@ -113,7 +113,7 @@ class _BindingQETransport(Q.QETransport):
                 code="ok",
                 records=(),
                 observed_at=Q.OBSERVED_AT,
-                parser_version="squeue-binding-v3",
+                parser_version="squeue-binding-v4",
                 remote_cost=0,
             )
         return SimpleNamespace(
@@ -125,14 +125,13 @@ class _BindingQETransport(Q.QETransport):
                     "scheduler_id": str(scheduler_id),
                     "state": self.observe_state,
                     "partition": kwargs.get("partition"),
-                    "job_name": "computemcp-" + str(kwargs.get("managed_job_id")),
-                    "comment": kwargs.get("correlation_token"),
+                    "job_name": jobcore.managed_job_name(kwargs.get("managed_job_id")),
                     "user": kwargs.get("site_user"),
                     "managed_job_id": kwargs.get("managed_job_id"),
                 },
             ),
             observed_at=Q.OBSERVED_AT,
-            parser_version="squeue-binding-v3",
+            parser_version="squeue-binding-v4",
             remote_cost=0,
         )
 
@@ -645,7 +644,7 @@ async def test_login_compute_hooks_build_paths_preview_test_never_runs_hooks(
             "request_id": "test-1",
             "op": "TEST_ONLY",
             "plan_digest": D.PLAN_DIGEST,
-            "renderer_revision": "computemcp-slurm-renderer-v1",
+            "renderer_revision": "computemcp-slurm-renderer-v2",
             "sbatch_argv": list(D.TEST_ONLY_ARGV),
             "sbatch_script": base64.b64encode(b"#!/bin/bash\ntrue\n").decode(
                 "ascii"
@@ -1009,7 +1008,6 @@ async def test_container_account_precedence_two_accounts_route_unchanged_fail_cl
     wire_settings, _ = B._validated_settings(settings, job_id="job-1")
     wire_settings["COMPUTEMCP_CPUS_PER_NODE"] = "24"
     wire_settings["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "64000"
-    wire_settings["COMPUTEMCP_CORRELATION_TOKEN"] = "tok-abc123"
     fixture_dir.mkdir(parents=True, exist_ok=True)
     layout, manifest_payload = D._write_manifest_for_settings(
         fixture_dir,
@@ -1043,7 +1041,6 @@ async def test_container_account_precedence_two_accounts_route_unchanged_fail_cl
                 "plan_digest": D.PLAN_DIGEST,
                 "managed_job_id": "job-1",
                 "scheduler_id": "9001",
-                "correlation_token": "tok-abc123",
                 "rounded_walltime_minutes": 10,
                 "settings": settings_obj,
                 "settings_path": (
@@ -1084,7 +1081,6 @@ async def test_container_account_precedence_two_accounts_route_unchanged_fail_cl
             "plan_digest": D.PLAN_DIGEST,
             "managed_job_id": "job-1",
             "scheduler_id": "9001",
-            "correlation_token": "tok-abc123",
             "settings": wire_settings,
             "settings_path": (
                 f"{wire_settings['COMPUTEMCP_STATE_DIR']}/srun-site.settings"

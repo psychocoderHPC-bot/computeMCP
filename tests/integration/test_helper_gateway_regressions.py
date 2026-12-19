@@ -109,8 +109,7 @@ def _sbatch_records(fake_slurm, *, real: bool):
 def _binding_line(record, state: str) -> str:
     return (
         f"{record.slurm_job_id}\x1f{state}\x1f{record.partition}\x1f"
-        f"computemcp-{record.job_id}\x1f{getpass.getuser()}\x1f"
-        f"{record.correlation_token}\n"
+        f"{jobcore.managed_job_name(record.job_id)}\x1f{getpass.getuser()}\n"
     )
 
 
@@ -147,10 +146,10 @@ async def test_real_helper_rows_projection_arrays_and_managed_attach(
                     "(Resources)",
                     "",
                     "2026-12-18T12:00:00",
-                    f"computemcp-{records[0].job_id}",
+                    jobcore.managed_job_name(records[0].job_id),
                     user,
                     records[0].partition,
-                    comment=records[0].correlation_token,
+                    comment="ignored-comment",
                 ),
                 _squeue_row(
                     records[1].slurm_job_id,
@@ -158,10 +157,10 @@ async def test_real_helper_rows_projection_arrays_and_managed_attach(
                     "None",
                     "gpu[01-02,06]",
                     "2026-12-18T12:00:00",
-                    f"computemcp-{records[1].job_id}",
+                    jobcore.managed_job_name(records[1].job_id),
                     user,
                     records[1].partition,
-                    comment=records[1].correlation_token,
+                    comment="ignored-comment",
                 ),
                 _squeue_row(
                     records[2].slurm_job_id,
@@ -169,10 +168,10 @@ async def test_real_helper_rows_projection_arrays_and_managed_attach(
                     "None",
                     "gpu[01-02],gpu06",
                     "N/A",
-                    f"computemcp-{records[2].job_id}",
+                    jobcore.managed_job_name(records[2].job_id),
                     user,
                     records[2].partition,
-                    comment=records[2].correlation_token,
+                    comment="ignored-comment",
                 ),
                 # Unrelated array rows owned by the same site user must not
                 # break parsing/projection or leak as managed records.
@@ -212,10 +211,10 @@ async def test_real_helper_rows_projection_arrays_and_managed_attach(
             assert completing["state"] == "COMPLETING"
             assert completing["nodelist"] == "gpu[01-02],gpu06"
             dumped = json.dumps(page)
-            for record in records:
-                assert record.correlation_token not in dumped
-                assert "other-array" not in dumped
-                assert "array-job" not in dumped
+            assert "correlation_token" not in dumped
+            assert "scheduler_binding" not in dumped
+            assert "other-array" not in dumped
+            assert "array-job" not in dumped
 
             # The managed job progresses through real-helper OBSERVE (binding
             # projection) to typed ATTACH/readiness.
@@ -274,10 +273,37 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
             assert denied.status == 409
 
             # CANCELLED by UID / DEADLINE / BOOT_FAIL all release exactly once
-            # and the next submission claims the freed slot.
+            # and the next submission claims the freed slot.  A terminal squeue
+            # row falls back to accounting timing, so supply matching rows.
+            def _terminal_accounting(rec, state):
+                now = datetime.datetime.now(datetime.timezone.utc)
+
+                def stamp(seconds):
+                    return (now - datetime.timedelta(seconds=seconds)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
+
+                return [
+                    {
+                        "JobID": rec.slurm_job_id,
+                        "State": state,
+                        "Partition": rec.partition,
+                        "Account": "proj",
+                        "User": getpass.getuser(),
+                        "JobName": jobcore.managed_job_name(rec.job_id),
+                        "Cluster": "testcluster",
+                        "Submit": stamp(20),
+                        "Start": stamp(10),
+                        "End": stamp(1),
+                    }
+                ]
+
             for index, raw_state in enumerate(
                 ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL", "REVOKED")
             ):
+                fake_slurm.configure(
+                    accounting_rows=_terminal_accounting(record, raw_state)
+                )
                 fake_slurm.set_command_behavior(
                     "squeue",
                     mode="raw",
@@ -298,6 +324,7 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
                     (await resp.json())["job_id"]
                 )
 
+            fake_slurm.configure(accounting_rows=[])
             # Controller failure is unavailable, distinct from a terminal state;
             # charge retained and the slot stays blocked.
             fake_slurm.set_command_behavior(
@@ -343,6 +370,9 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
             # Cancellation by UID through squeue releases once, then the next
             # job claims the slot.
             fake_slurm.clear_command_behavior("sacct")
+            fake_slurm.configure(
+                accounting_rows=_terminal_accounting(record, "CANCELLED by 1000")
+            )
             fake_slurm.set_command_behavior(
                 "squeue",
                 mode="raw",
@@ -361,6 +391,7 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
             )
 
             # Missing-ID nonzero -> bounded sacct fallback for a purged job.
+            fake_slurm.configure(accounting_rows=[])
             sid = record.slurm_job_id
             set_state = fake_slurm.run("slurmctl", "set-state", sid, "CANCELLED")
             assert set_state.returncode == 0, set_state.stderr
@@ -382,7 +413,7 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
             assert purged.charged is False
             sacct_calls = fake_slurm.records("sacct")[sacct_before:]
             assert any(
-                "JobID,State,Partition,Account,User,JobName,Comment,Cluster,Submit,Start,End"
+                "JobID,State,Partition,Account,User,JobName,Cluster,Submit,Start,End"
                 in " ".join(rec.argv)
                 for rec in sacct_calls
             ), [rec.argv for rec in sacct_calls]
