@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: ISC
 """Gateway route/job split, shared/private jobs, quota and detach (T6a).
 
-The durable scheduler is injected: :class:`FakeProvisioner` is a stateful Slurm
-stand-in (submit/observe/attach/cancel/detach), so these tests never touch a
-real cluster.  One focused pair also drives the real ``SlurmProvisioner`` argv
-through the stateful fake Slurm harness.
+The durable scheduler is a stateful Slurm stand-in (submit/observe/attach/
+cancel/detach) injected through the typed Slurm helper transport, so these
+tests never touch a real cluster.  One focused pair also drives the real typed
+helper argv through the stateful fake Slurm harness.
 """
 
 from __future__ import annotations
@@ -54,59 +54,6 @@ FINGERPRINT = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
 # ---------------------------------------------------------------------------
 # Fake scheduler + route
 # ---------------------------------------------------------------------------
-class FakeProvisioner:
-    """Stateful Slurm stand-in with counters for every boundary operation."""
-
-    def __init__(self) -> None:
-        self.submit_calls = 0
-        self.query_calls = 0
-        self.attach_calls = 0
-        self.cancel_calls = 0
-        self.detach_calls = 0
-        self._next = 0
-        self.states: dict[str, str] = {}
-        self.tokens: dict[str, str] = {}
-        self.ready_payload: dict[str, dict] = {}
-        self.submit_error: Exception | None = None
-
-    async def submit(self, record):
-        self.submit_calls += 1
-        if self.submit_error is not None:
-            raise self.submit_error
-        self._next += 1
-        slurm_id = str(1000 + self._next)
-        self.states[slurm_id] = "PENDING"
-        self.tokens[record.correlation_token] = slurm_id
-        return f"{slurm_id};testcluster"
-
-    async def observe(self, job):
-        self.query_calls += 1
-        slurm_id = job.slurm_job_id if isinstance(job, jobs.JobRecord) else str(job)
-        return self.states.get(slurm_id)
-
-    async def attach(self, record):
-        self.attach_calls += 1
-        slurm_id = record.slurm_job_id
-        if self.states.get(slurm_id) == "RUNNING":
-            return self.ready_payload.get(slurm_id)
-        return None
-
-    async def cancel(self, job):
-        self.cancel_calls += 1
-        slurm_id = job.slurm_job_id if isinstance(job, jobs.JobRecord) else str(job)
-        if slurm_id:
-            self.states[slurm_id] = "CANCELLED"
-
-    async def detach(self, record):
-        self.detach_calls += 1
-
-    async def find_by_token(self, token):
-        return self.tokens.get(token)
-
-    def set_state(self, slurm_id: str, state: str) -> None:
-        self.states[slurm_id] = state
-
-
 class _FakeTunnel:
     def __init__(self, target, route):
         self.target = target
@@ -146,7 +93,6 @@ def _target(name="frontier", *, auto_connect=False):
 def make_gateway(
     tmp_path,
     *,
-    provisioner=None,
     targets=None,
     job_poll_interval=0.02,
     job_poll_steady_interval=60.0,
@@ -180,7 +126,6 @@ def make_gateway(
     gw = Gateway(
         cfg,
         state_root=tmp_path / "state",
-        provisioner=provisioner,
         job_poll_interval=job_poll_interval,
         job_poll_steady_interval=job_poll_steady_interval,
     )
@@ -240,9 +185,7 @@ async def test_non_multijob_direct_regression(tmp_path, monkeypatch):
         transport=TransportConfig(kind="direct", remote_host="127.0.0.1", remote_port=9),
         host_key_sha256=FINGERPRINT,
     )
-    gw = make_gateway(
-        tmp_path, provisioner=FakeProvisioner(), targets={"hal": target}
-    )
+    gw = make_gateway(tmp_path, targets={"hal": target})
 
     class _DirectTunnel:
         route = None

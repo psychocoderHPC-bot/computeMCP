@@ -696,14 +696,12 @@ async def test_managed_restart_reattaches_via_persisted_binding(
         await env.gw.stop()
         await env.harness.close()
 
-    spy = _LegacySpy()
     env2 = await H.open_managed(
         tmp_path,
         raw=raw,
         config_path=config_path,
         mode=mode,
         state_name="state",
-        provisioner=spy,
     )
     try:
         reloaded = env2.gw.job_store.load_record(job_id)
@@ -726,7 +724,6 @@ async def test_managed_restart_reattaches_via_persisted_binding(
             attach_reqs[0]["settings"]["COMPUTEMCP_STORAGE_ROOT"]
             == str(tmp_path)
         )
-        assert spy.calls == 0
         async with H.running_client(env2.gw) as client2:
             resp = await client2.post(
                 f"/v1/jobs/{job_id}/cancel",

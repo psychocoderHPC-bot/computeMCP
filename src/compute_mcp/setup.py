@@ -4187,9 +4187,14 @@ def run_bootstrap(
     wizard.say("    2. operate it; the CLI reads the operator token from the config:")
     wizard.say(f"         computeMCP-gatewayctl --config {path} status")
     wizard.say("       (or export COMPUTEMCP_TOKEN=<token> to override)")
+    approval_target = targets[0].name if targets else "<target>"
+    access_example = json.dumps({approval_target: {}})
     wizard.say("    3. inside each Terok task run the handshake, then approve it:")
     wizard.say(f"         computeMCP-handshake <project-id> --port {port}")
-    wizard.say("         computeMCP-gatewayctl approve <request-id>   # on the host")
+    wizard.say(
+        "         computeMCP-gatewayctl approve <request-id> "
+        f"--access-json '{access_example}'   # on the host"
+    )
     return 0
 
 

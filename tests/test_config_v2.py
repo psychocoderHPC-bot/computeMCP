@@ -66,18 +66,7 @@ V2_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "config-v2.examp
 
 
 def _example_toml() -> str:
-    text = V2_EXAMPLE.read_text(encoding="utf-8")
-    # The shared example is maintained outside this worker; accept its stale
-    # sibling map headers as nested mapping tables during the transition.
-    return (
-        text.replace(
-            "[targets.rosi.slurm.sbatch-map]",
-            "[targets.rosi.slurm.sbatch.mapping]",
-        ).replace(
-            "[targets.rosi.slurm.srun-map]",
-            "[targets.rosi.slurm.srun.mapping]",
-        )
-    )
+    return V2_EXAMPLE.read_text(encoding="utf-8")
 
 
 def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:
@@ -260,6 +249,16 @@ def _v2_raw() -> dict:
             },
         }
     )
+
+
+@pytest.mark.parametrize("legacy_key", ["sbatch-map", "srun-map"])
+def test_v2_canonical_target_rejects_legacy_sibling_stage_maps(legacy_key):
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"][legacy_key] = {
+        "cpus-per-node": "cpus-per-task"
+    }
+    with pytest.raises(ConfigError, match=legacy_key):
+        parse_config(raw)
 
 
 # -- Examples A-D fixture loading and target precedence ----------------

@@ -28,7 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Mapping, Sequence
 
 import asyncssh
 from aiohttp import web
@@ -1091,118 +1091,10 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
-@runtime_checkable
-class JobProvisioner(Protocol):
-    """Boundary between the gateway scheduler code and the bundle stages.
-
-    T8 supplies the concrete implementation: ``submit`` renders and runs the
-    batch stage, ``observe`` maps a native scheduler id to a Slurm state,
-    ``attach`` publishes the compute-node/relay endpoint once the container is
-    reachable, ``cancel`` is the *only* path that scancels, and ``detach``
-    closes local resources without signalling the scheduler.
-
-    """
-
-    async def submit(self, record: "jobcore.JobRecord") -> Any: ...
-
-    async def observe(self, job: "jobcore.JobRecord | str") -> str | None: ...
-
-    async def attach(
-        self, record: "jobcore.JobRecord"
-    ) -> Mapping[str, Any] | None: ...
-
-    async def cancel(self, job: "jobcore.JobRecord | str") -> None: ...
-
-    async def detach(self, record: "jobcore.JobRecord") -> None: ...
-
-
-class BundleStageProvisioner:
-    """JobProvisioner adapter for the typed managed Slurm helper transport.
-
-    Non-managed shell stages (``computemcp-provision.sh`` submit/observe/
-    attach/cancel/detach and token recovery) are not supported.  Managed
-    records dispatch through the gateway's typed Slurm transport only.
-    """
-
-    def __init__(self, gateway: "Gateway", target: TargetConfig) -> None:
-        self.gateway = gateway
-        self.target = target
-
-    @staticmethod
-    def _managed_record(record: "jobcore.JobRecord") -> bool:
-        return bool(
-            getattr(record, "plan_digest", None) is not None
-            and getattr(record, "policy_revision", None) is not None
-        )
-
-    def _require_managed_record(self, record: "jobcore.JobRecord") -> None:
-        if not self._managed_record(record):
-            raise jobcore.JobError(
-                "managed job record required; legacy shell stages were removed"
-            )
-
-    async def submit_plan(self, record: "jobcore.JobRecord", plan) -> str:
-        """Dispatch one frozen managed plan through the typed helper transport."""
-        return await self.gateway._dispatch_managed_submit_plan(record, plan)
-
-    async def observe_managed(
-        self, record: "jobcore.JobRecord"
-    ) -> str | None:
-        return await self.gateway._managed_observe_dispatch(record)
-
-    async def cancel_managed(self, record: "jobcore.JobRecord") -> None:
-        await self.gateway._managed_cancel_dispatch(record)
-
-    async def submit(self, record: "jobcore.JobRecord") -> str:
-        self._require_managed_record(record)
-        return await self.gateway._managed_submit_dispatch(record)
-
-    async def observe(self, job: "jobcore.JobRecord | str") -> str | None:
-        record = self._record_for(job)
-        self._require_managed_record(record)
-        return await self.gateway._managed_observe_dispatch(record)
-
-    async def attach(
-        self, record: "jobcore.JobRecord"
-    ) -> Mapping[str, Any] | None:
-        self._require_managed_record(record)
-        payload = await self.gateway._managed_attach_dispatch(record)
-        if payload is None:
-            raise jobcore.JobError("managed attach is unavailable")
-        return payload
-
-    async def cancel(self, job: "jobcore.JobRecord | str") -> None:
-        record = self._record_for(job)
-        self._require_managed_record(record)
-        await self.gateway._managed_cancel_dispatch(record)
-
-    async def detach(self, record: "jobcore.JobRecord") -> None:
-        self._require_managed_record(record)
-        if not await self.gateway._managed_detach_dispatch(record):
-            raise jobcore.JobError("managed detach is unavailable")
-
-    def _record_for(
-        self, job: "jobcore.JobRecord | str"
-    ) -> "jobcore.JobRecord":
-        if isinstance(job, jobcore.JobRecord):
-            if job.target != self.target.name:
-                raise jobcore.JobError(
-                    f"job record target {job.target!r} does not match "
-                    f"provisioner route {self.target.name!r}"
-                )
-            return job
-        store = self.gateway.job_store
-        if store is None:
-            raise jobcore.JobError(f"no job record for Slurm id {job!r}")
-        try:
-            record = store.resolve_job_reference(
-                str(job), target=self.target.name
-            )
-        except jobcore.JobNotFound:
-            raise jobcore.JobError(
-                f"no job record for Slurm id {job!r}"
-            ) from None
-        return record
+_NON_MANAGED_RECORD_ERROR = (
+    "non-managed legacy job records are not supported; "
+    "managed Slurm binding is required"
+)
 
 
 class _RouteOnlyTunnel:
@@ -1239,14 +1131,14 @@ class _RouteOnlyTunnel:
 
 
 class _GatewayScheduler:
-    """Adapt the dynamic :class:`JobProvisioner` to ``jobs.Scheduler``.
+    """Adapt the managed Slurm lifecycle to ``jobs.Scheduler``.
 
-    ``jobs.JobManager`` takes one scheduler object; the gateway may resolve a
-    different provisioner per target (or have one injected after construction
-    by a test).  This binding looks the provisioner up lazily, so injection
-    order never matters.  Managed jobs are resolved by the exact durable
-    record identity (never by a global numeric scan); a legacy numeric string
-    is accepted only target-scoped and refuses ambiguity.
+    ``jobs.JobManager`` takes one scheduler object.  Every current v2 job
+    record carries a frozen managed plan and binding; records without one are
+    rejected instead of falling back to the removed legacy provisioner.
+    Managed jobs are resolved by the exact durable record identity (never by a
+    global numeric scan); a legacy numeric string is accepted only
+    target-scoped and refuses ambiguity.
     """
 
     accepts_record_identity = True
@@ -1260,8 +1152,7 @@ class _GatewayScheduler:
             and getattr(record, "policy_revision", None) is not None
         ):
             return await self._gateway._managed_submit_dispatch(record)
-        provisioner = self._gateway._provisioner_for_target(record.target)
-        return await _maybe_await(provisioner.submit(record))
+        raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
 
     def _resolve_record(
         self, job: "jobcore.JobRecord | str"
@@ -1276,15 +1167,7 @@ class _GatewayScheduler:
             return None
         if self._gateway._record_is_managed(resolved):
             return await self._gateway._managed_observe_dispatch(resolved)
-        targets = getattr(
-            getattr(self._gateway, "config", None), "targets", {}
-        ) or {}
-        if targets and resolved.target not in targets:
-            return jobcore.SchedulerObservation(
-                state=None, status="unavailable", code="target_mismatch"
-            )
-        provisioner = self._gateway._provisioner_for_target(resolved.target)
-        return await _maybe_await(provisioner.observe(resolved))
+        raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
 
     async def cancel(self, record: "jobcore.JobRecord | str") -> None:
         resolved = self._resolve_record(record)
@@ -1293,13 +1176,7 @@ class _GatewayScheduler:
         if self._gateway._record_is_managed(resolved):
             await self._gateway._managed_cancel_dispatch(resolved)
             return
-        targets = getattr(
-            getattr(self._gateway, "config", None), "targets", {}
-        ) or {}
-        if targets and resolved.target not in targets:
-            raise jobcore.JobError("cancel target is not configured")
-        provisioner = self._gateway._provisioner_for_target(resolved.target)
-        await _maybe_await(provisioner.cancel(resolved))
+        raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
 
     async def find_by_token(self, token: str) -> str | None:
         token = (token or "").strip()
@@ -1441,8 +1318,6 @@ class Gateway:
         transport_override: str | None = None,
         *,
         state_root: str | os.PathLike[str] | None = None,
-        provisioner: Any = None,
-        provisioner_factory: Callable[[TargetConfig], Any] | None = None,
         job_poll_interval: float = DEFAULT_JOB_POLL_INTERVAL,
         job_poll_steady_interval: float = DEFAULT_JOB_POLL_STEADY_INTERVAL,
         slurm_transport: Any = None,
@@ -1518,10 +1393,6 @@ class Gateway:
         self.job_store: jobcore.JobStore | None = None
         self.quota: jobcore.QuotaManager | None = None
         self.jobs: jobcore.JobManager | None = None
-        # Provisioner injection: tests set ``gw.provisioner``; T8 supplies a
-        # factory that builds the per-target bundle-stage adapter.
-        self.provisioner = provisioner
-        self.provisioner_factory = provisioner_factory
         self.route_opener: Callable[..., Any] | None = None
         self.job_poll_interval = float(job_poll_interval)
         self.job_poll_steady_interval = float(job_poll_steady_interval)
@@ -4136,16 +4007,6 @@ class Gateway:
         self.jobs = jobcore.JobManager(store, _GatewayScheduler(self), quota)
         return self.jobs
 
-    def _provisioner_for_target(self, target: str) -> Any:
-        if self.provisioner_factory is not None:
-            return self.provisioner_factory(self._target(target))
-        if self.provisioner is not None:
-            return self.provisioner
-        raise jobcore.JobError("no job provisioner is configured for this gateway")
-
-    def _provisioner_available(self) -> bool:
-        return self.provisioner is not None or self.provisioner_factory is not None
-
     def _resolve_scheduler_record(
         self, job: "jobcore.JobRecord | str"
     ) -> "jobcore.JobRecord | None":
@@ -4154,9 +4015,8 @@ class Gateway:
         A ``JobRecord`` is returned as-is (its route/cluster identity is then
         validated by the managed binding expectation).  A managed job id
         resolves through the durable store; a legacy numeric scheduler id is
-        strictly target-scoped (the sole configured target or the calling
-        provisioner's route) and refuses ambiguity across targets or terminal
-        history.
+        strictly target-scoped (the sole configured target) and refuses
+        ambiguity across targets or terminal history.
         """
         if isinstance(job, jobcore.JobRecord):
             return job
@@ -4746,32 +4606,16 @@ class Gateway:
                     continue
                 if current.target != name or current.state != jobcore.READY:
                     continue
-                if self._record_is_managed(current):
-                    payload = await self._managed_attach_dispatch(current)
-                    if payload is None:
-                        continue
-                else:
-                    if not self._provisioner_available():
-                        continue
-                    if self._route_cluster_mismatch(
-                        current, self.config.targets.get(name)
-                    ):
-                        log.debug(
-                            "job %s: refusing reattach: cluster_mismatch",
-                            current.job_id,
-                        )
-                        continue
-                    try:
-                        payload = await _maybe_await(
-                            self._provisioner_for_target(name).attach(current)
-                        )
-                    except Exception as exc:  # noqa: BLE001 - keep other jobs going
-                        log.debug(
-                            "job %s: reattach after route reconnect failed: %s",
-                            current.job_id,
-                            exc,
-                        )
-                        continue
+                if not self._record_is_managed(current):
+                    log.debug(
+                        "job %s: skipping unsupported non-managed legacy record "
+                        "during reattach",
+                        current.job_id,
+                    )
+                    continue
+                payload = await self._managed_attach_dispatch(current)
+                if payload is None:
+                    continue
                 if not payload or not payload.get("relay_endpoint"):
                     continue
                 try:
@@ -5263,24 +5107,12 @@ class Gateway:
                 if self._record_is_managed(updated):
                     # Plan-bound typed attach only; never the legacy stage.
                     payload = await self._managed_attach_dispatch(updated)
-                elif self._provisioner_available():
-                    if self._route_cluster_mismatch(
-                        updated, self.config.targets.get(updated.target)
-                    ):
-                        log.debug(
-                            "job %s: refusing attach: cluster_mismatch",
-                            updated.job_id,
-                        )
-                    else:
-                        try:
-                            payload = await _maybe_await(
-                                self._provisioner_for_target(updated.target).attach(
-                                    updated
-                                )
-                            )
-                        except Exception as exc:  # noqa: BLE001 - keep polling others
-                            log.debug("job %s: attach failed: %s", job_id, exc)
-                            payload = None
+                else:
+                    log.debug(
+                        "job %s: skipping unsupported non-managed legacy record "
+                        "during attach",
+                        updated.job_id,
+                    )
                 if payload:
                     try:
                         updated = await manager.mark_ready(
@@ -8540,9 +8372,7 @@ class Gateway:
             if not await self._managed_detach_dispatch(record):
                 raise jobcore.JobError("managed detach is unavailable")
         else:
-            self._ensure_jobs()
-            provisioner = self._provisioner_for_target(record.target)
-            await _maybe_await(provisioner.detach(record))
+            raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
         await self._cleanup_job_resources(
             record.job_id, reason="job detached", detach=False
         )
@@ -11840,11 +11670,6 @@ def build_production_gateway(
         state_root=state_root,
         slurm_transport=slurm_transport,
     )
-
-    def factory(target: TargetConfig) -> BundleStageProvisioner:
-        return BundleStageProvisioner(gateway, target)
-
-    gateway.provisioner_factory = factory
     gateway.route_opener = _production_route_opener(gateway)
     return gateway
 

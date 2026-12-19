@@ -448,37 +448,6 @@ async def _start_container(tmp_path, host_key_path: str, label: str, files: dict
 # ---------------------------------------------------------------------------
 # Gateway harness
 # ---------------------------------------------------------------------------
-class FakeProvisioner:
-    """Minimal stateful scheduler for monitor/cancel paths."""
-
-    def __init__(self) -> None:
-        self.states: dict[str, str] = {}
-        self.cancelled: list[str] = []
-
-    def _id(self, job) -> str:
-        return job.slurm_job_id if isinstance(job, jobs.JobRecord) else str(job)
-
-    async def observe(self, job):
-        return self.states.get(self._id(job), "RUNNING")
-
-    async def cancel(self, job):
-        slurm_id = self._id(job)
-        self.states[slurm_id] = "CANCELLED"
-        self.cancelled.append(slurm_id)
-
-    async def attach(self, record):
-        return None
-
-    async def submit(self, record):
-        raise AssertionError("the wiring tests inject ready records")
-
-    async def detach(self, record):
-        return None
-
-    async def find_by_token(self, token):
-        return None
-
-
 def _target(login: _Login, container_pin: str, client_key: str, deploy_dir: str):
     return TargetConfig(
         name="frontier",
@@ -539,7 +508,6 @@ def _seed(gw: Gateway, label, endpoint, *, kind="private", owner="agent"):
         target="frontier",
         kind=kind,
         state=jobs.READY,
-        slurm_job_id=label,
         node="cn1",
         relay_endpoint=endpoint,
         generation=1,
@@ -576,7 +544,6 @@ async def _wired(tmp_path, monkeypatch, *, b_owner="agent", shared=True):
     target = _target(login, container_pin, client_key_path, str(tmp_path / "cmcp"))
     gw = Gateway(_config(target), state_root=tmp_path / "state", job_poll_interval=0.05)
     gw._ensure_jobs()
-    gw.provisioner = FakeProvisioner()
 
     records = {
         "A": _seed(gw, "A", f"127.0.0.1:{containers['A'].server.get_port()}"),
@@ -594,9 +561,6 @@ async def _wired(tmp_path, monkeypatch, *, b_owner="agent", shared=True):
             f"127.0.0.1:{containers['S'].server.get_port()}",
             kind="shared",
         )
-    for record in records.values():
-        gw.provisioner.states[record.slurm_job_id] = "RUNNING"
-
     await asyncio.wait_for(gw.open_target("frontier", factor="SECRET"), CONNECT_TIMEOUT)
     client = TestClient(TestServer(gw.create_app()))
     await client.start_server()

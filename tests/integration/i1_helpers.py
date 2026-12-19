@@ -1031,7 +1031,6 @@ async def open_managed(
     config_path: Path | None = None,
     target_name: str = "rosi",
     transport=None,
-    provisioner=None,
     route_name: str | None = None,
     configure_default_helper: bool = True,
     tunnel_mux: bool | None = None,
@@ -1069,7 +1068,6 @@ async def open_managed(
         cfg,
         state_root=state_root,
         slurm_transport=transport,
-        provisioner=provisioner,
     )
 
     tunnel_uses_mux = (mode == "mux") if tunnel_mux is None else bool(tunnel_mux)

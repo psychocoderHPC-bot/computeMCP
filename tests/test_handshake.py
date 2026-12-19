@@ -120,6 +120,40 @@ async def test_run_env_file_writes_0600_and_sources_from_bashrc(
     assert "tok-secret" not in rc.read_text()
 
 
+async def test_handshake_printed_approval_command_has_explicit_access_tree(
+    monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "denied"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "hal,rosi", "--no-write", "ci"]
+    )
+    assert await handshake_mod._run(args) == 2
+    out = capsys.readouterr().out
+    assert (
+        "computeMCP-gatewayctl approve req-1 "
+        "--access-json '{\"hal\": {}}'"
+    ) in out
+
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "*", "--no-write", "ci"]
+    )
+    assert await handshake_mod._run(args) == 2
+    out = capsys.readouterr().out
+    assert (
+        "computeMCP-gatewayctl approve req-1 "
+        "--access-json '{\"<target>\": {}}'"
+    ) in out
+
+
 async def test_handshake_end_to_end(tmp_path):
     """Drive request -> approve -> poll -> .bashrc against a live gateway."""
     from aiohttp import web

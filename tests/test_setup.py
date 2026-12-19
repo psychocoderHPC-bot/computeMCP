@@ -962,6 +962,84 @@ def test_bootstrap_writes_config_and_hashed_token(tmp_path):
     assert "config-version = 2" in config_path.read_text()
 
 
+async def test_bootstrap_approval_command_uses_explicit_access_tree_and_approves(
+    tmp_path, monkeypatch
+):
+    import shlex
+    import socket
+
+    import aiohttp
+    from aiohttp import web
+
+    from compute_mcp import control as control_mod
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.handshake import _poll, _request_enrollment
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    answers = list(_bootstrap_answers())
+    assert answers[1] == "2222"
+    answers[1] = str(port)
+    output: list[str] = []
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(
+        config_path,
+        wizard=Wizard(answers=answers, terminal=False, print_fn=output.append),
+    )
+    assert rc == 0
+    approve_lines = [
+        line.strip()
+        for line in output
+        if "computeMCP-gatewayctl approve" in line
+    ]
+    assert len(approve_lines) == 1
+    command = approve_lines[0].split("#", 1)[0].strip()
+    tokens = shlex.split(command)
+    assert tokens[:3] == ["computeMCP-gatewayctl", "approve", "<request-id>"]
+    access_json = tokens[tokens.index("--access-json") + 1]
+    assert json.loads(access_json) == {"rosi": {}}
+    assert "--admin" not in tokens
+
+    cfg = load_config(config_path)
+    gateway = Gateway(cfg)
+    runner = web.AppRunner(gateway.create_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        created = await _request_enrollment(
+            base, "newci", ["rosi"], "CI", 5.0
+        )
+        rid = created["request_id"]
+        secret = created["poll_secret"]
+        # Approval stays manual: no auto-approval before the operator runs it.
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{base}/v1/enroll/{rid}",
+                headers={"X-Enroll-Secret": secret},
+            ) as response:
+                assert response.status == 200
+                assert (await response.json())["status"] == "pending"
+
+        args = control_mod.build_parser().parse_args(
+            ["--config", str(config_path)]
+            + [
+                rid if token == "<request-id>" else token
+                for token in tokens[1:]
+            ]
+        )
+        monkeypatch.delenv("COMPUTEMCP_GATEWAY", raising=False)
+        monkeypatch.delenv("COMPUTEMCP_TOKEN", raising=False)
+        assert await control_mod._run(args) == 0
+        result = await _poll(base, rid, secret, 5.0, 0.05)
+        assert result["status"] == "approved"
+        assert result["token"]
+    finally:
+        await runner.cleanup()
+
+
 def test_bootstrap_writes_slurm_account(tmp_path):
     config_path = tmp_path / "config.toml"
     run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))

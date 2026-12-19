@@ -49,35 +49,6 @@ FINGERPRINT = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-class FakeProvisioner:
-    """Minimal stateful scheduler stand-in with boundary counters."""
-
-    def __init__(self) -> None:
-        self.submit_calls = 0
-        self.attach_calls = 0
-        self.cancel_calls = 0
-        self.detach_calls = 0
-        self._next = 100
-
-    async def submit(self, record):
-        self.submit_calls += 1
-        self._next += 1
-        return f"{self._next};site"
-
-    async def observe(self, job):
-        return "RUNNING"
-
-    async def attach(self, record):
-        self.attach_calls += 1
-        return {"node": "cn01", "relay_endpoint": "127.0.0.1:4000"}
-
-    async def cancel(self, job):
-        self.cancel_calls += 1
-
-    async def detach(self, record):
-        self.detach_calls += 1
-
-
 class _FakeTunnel:
     def __init__(self, target, route):
         self.target = target
@@ -144,12 +115,11 @@ def _config(targets):
     )
 
 
-def make_gateway(tmp_path, *, provisioner=None, targets=None):
+def make_gateway(tmp_path, *, targets=None):
     targets = targets or {"frontier": _target()}
     gw = Gateway(
         _config(targets),
         state_root=tmp_path / "state",
-        provisioner=provisioner or FakeProvisioner(),
         job_poll_interval=0.02,
     )
     gw.route_opener = _offline_route_opener
@@ -238,43 +208,6 @@ class TokenRunner:
         if callable(result):
             return result(dict(env or {}))
         return (0, result, "")
-
-
-class TokenCrashProvisioner(FakeProvisioner):
-    """Accepts the allocation, then loses the reply before the id is persisted."""
-
-    def __init__(self, *, recovered="55555", miss_times=0):
-        super().__init__()
-        self.recovered = recovered
-        self.miss_times = miss_times
-        self.token_calls = 0
-        self.submitted_tokens = []
-
-    async def submit(self, record):
-        self.submit_calls += 1
-        self.submitted_tokens.append(record.correlation_token)
-        raise RuntimeError("connection reset after sbatch accepted")
-
-    async def observe(self, job):
-        return "PENDING"
-
-    async def find_by_token(self, token):
-        self.token_calls += 1
-        if self.token_calls <= self.miss_times:
-            return None
-        if token in self.submitted_tokens:
-            return self.recovered
-        return None
-
-
-class CountingProvisioner(FakeProvisioner):
-    def __init__(self):
-        super().__init__()
-        self.token_calls = 0
-
-    async def find_by_token(self, token):
-        self.token_calls += 1
-        return None
 
 
 # ---------------------------------------------------------------------------

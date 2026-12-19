@@ -124,40 +124,6 @@ def _write_legacy_config(tmp_path: Path, shape: str) -> Path:
     return H.write_config(tmp_path / "config.toml", raw)
 
 
-class LegacyProvisioner:
-    def __init__(self):
-        self.submit_calls = 0
-        self.cancel_calls = 0
-        self._next = 0
-        self.states: dict[str, str] = {}
-
-    async def submit(self, record):
-        self.submit_calls += 1
-        self._next += 1
-        sid = str(2000 + self._next)
-        self.states[sid] = "PENDING"
-        return f"{sid};testcluster"
-
-    async def observe(self, job):
-        sid = job.slurm_job_id if hasattr(job, "slurm_job_id") else str(job)
-        return self.states.get(sid)
-
-    async def attach(self, record):
-        return None
-
-    async def cancel(self, job):
-        self.cancel_calls += 1
-        sid = job.slurm_job_id if hasattr(job, "slurm_job_id") else str(job)
-        if sid:
-            self.states[sid] = "CANCELLED"
-
-    async def detach(self, record):
-        return None
-
-    async def find_by_token(self, token):
-        return None
-
-
 @pytest.mark.parametrize(
     "shape", ["flat", "included", "docker", "direct", "mux"]
 )

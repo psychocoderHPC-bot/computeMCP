@@ -26,30 +26,6 @@ class Crash(RuntimeError):
     pass
 
 
-class LegacyProvisioner:
-    def __init__(self):
-        self.states: dict[str, str] = {}
-
-    async def submit(self, record):
-        return "9999;testcluster"
-
-    async def observe(self, job):
-        sid = job.slurm_job_id if hasattr(job, "slurm_job_id") else str(job)
-        return self.states.get(sid)
-
-    async def attach(self, record):
-        return None
-
-    async def cancel(self, job):
-        return None
-
-    async def detach(self, record):
-        return None
-
-    async def find_by_token(self, token):
-        return None
-
-
 def _managed_raw(tmp_path, *, real_helper: bool = False) -> dict:
     raw = H.managed_raw(tmp_path)
     # The fake scheduler cluster is "testcluster"; align the route cluster id
