@@ -1017,3 +1017,104 @@ def test_environment_layout_rejects_removed_compute_node_build_location_alias(
             environment_deployment_layout(
                 target, "q1", "dev", recipe=recipe
             )
+
+def test_bundle_script_filter_rejects_sbatch_pbs_and_bsub_directives():
+    for script in (
+        b"#!/bin/bash\n#SBATCH --wrap=evil\n",
+        b"#!/bin/bash\n  #sbatch --export=ALL\n",
+        b"#!/bin/bash\n#PBS -l nodes=1\n",
+        b"#!/bin/bash\n#pbs -N name\n",
+        b"#!/bin/bash\n  #BSUB -n 2\n",
+        b"#!/bin/bash\n\t#bsub -q queue\n",
+    ):
+        with pytest.raises(bundle_module._RequestRejected) as rejected:
+            bundle_module._script_bytes_from_value(
+                script, strict_base64_str=False
+            )
+        assert rejected.value.code == "prohibited_script_directive"
+    clean = b"#!/bin/bash\necho scheduler directives are absent\n"
+    assert (
+        bundle_module._script_bytes_from_value(clean, strict_base64_str=False)
+        == clean
+    )
+
+
+def test_bundle_layout_rejects_state_and_deploy_overlap_with_homes(tmp_path):
+    path, config, target = _load(tmp_path)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    env_home = layout.home_base
+
+    # home_base resolves inside the target state tree.
+    state_root = tmp_path / "state-root"
+    container = dataclasses.replace(
+        target.container, storage_root=str(state_root)
+    )
+    overlapping_home = dataclasses.replace(
+        target,
+        container=container,
+        home_base=str(state_root / "site" / "state"),
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="overlaps the state"
+    ):
+        environment_deployment_layout(
+            overlapping_home, "q1", "dev", principal="alpaka"
+        )
+
+    # storage-root places the state tree inside the resolved home_base.
+    container = dataclasses.replace(
+        target.container, storage_root=env_home
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="overlaps the state"
+    ):
+        environment_deployment_layout(
+            dataclasses.replace(target, container=container),
+            "q1",
+            "dev",
+            principal="alpaka",
+        )
+
+    # container host-home overlaps the state tree.
+    container = dataclasses.replace(
+        target.container,
+        host_home=f"{layout.storage_root}/site/state/agent",
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="host-home"
+    ):
+        environment_deployment_layout(
+            dataclasses.replace(target, container=container),
+            "q1",
+            "dev",
+            principal="alpaka",
+        )
+
+    # Explicit deploy-dir overlaps the resolved home_base.
+    bundle_cfg = dataclasses.replace(
+        target.bundle, deploy_dir=env_home + "/deploy"
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="overlaps the deploy"
+    ):
+        environment_deployment_layout(
+            dataclasses.replace(target, bundle=bundle_cfg),
+            "q1",
+            "dev",
+            principal="alpaka",
+        )
+
+    # Managed settings with an overlapping home_base fail closed too.
+    plan = _plan(config, queue="q1")
+    settings = environment_settings_for_plan(
+        target, plan, principal="alpaka", kind="private"
+    )
+    bad = dict(settings)
+    bad["COMPUTEMCP_HOME_BASE"] = (
+        settings["COMPUTEMCP_STORAGE_ROOT"] + "/site/state"
+    )
+    with pytest.raises(bundle_module._RequestRejected) as rejected:
+        _validated_settings(bad)
+    assert rejected.value.code == "invalid_settings"

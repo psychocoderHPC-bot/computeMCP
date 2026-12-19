@@ -5414,39 +5414,41 @@ def pin_host_key(config: GatewayConfig, target: TargetConfig, fingerprint: str) 
     if not config.config_path or not target.needs_host_key:
         raise ConfigError(f"target {target.name!r} needs a writable accept-new configuration")
 
-    raw, _, sources = _load_toml_files(Path(config.config_path))
-    if raw != config.raw or config.targets.get(target.name) != target:
-        raise ConfigError("configuration changed during host key enrollment; reload and retry")
-    keys, path = _host_key_section(target, sources)
-    original = path.read_bytes()
-    document = tomlkit.parse(original.decode())
-    section = _table_at(document, keys)
-    accepts = target.environment_of is not None or (
-        section.get("host_key_check") == "accept-new"
-    )
-    if not accepts or "host_key_sha256" in section:
-        raise ConfigError(f"target {target.name!r} no longer accepts a new key")
+    entry_path = Path(config.config_path)
+    with _config_file_lock(entry_path):
+        raw, _, sources = _load_toml_files(entry_path)
+        if raw != config.raw or config.targets.get(target.name) != target:
+            raise ConfigError("configuration changed during host key enrollment; reload and retry")
+        keys, path = _host_key_section(target, sources)
+        original = path.read_bytes()
+        document = tomlkit.parse(original.decode())
+        section = _table_at(document, keys)
+        accepts = target.environment_of is not None or (
+            section.get("host_key_check") == "accept-new"
+        )
+        if not accepts or "host_key_sha256" in section:
+            raise ConfigError(f"target {target.name!r} no longer accepts a new key")
 
-    changes = {"host_key_sha256": fingerprint}
-    pinned = replace(target, **changes)
-    section.update(changes)
-    updated = document.as_string()
-    expected = tomllib.loads(original.decode())
-    _table_at(expected, keys).update(changes)
-    if tomllib.loads(updated) != expected or path.read_bytes() != original:
-        raise ConfigError(f"cannot safely update host key in {path}")
-    _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
+        changes = {"host_key_sha256": fingerprint}
+        pinned = replace(target, **changes)
+        section.update(changes)
+        updated = document.as_string()
+        expected = tomllib.loads(original.decode())
+        _table_at(expected, keys).update(changes)
+        if tomllib.loads(updated) != expected or path.read_bytes() != original:
+            raise ConfigError(f"cannot safely update host key in {path}")
+        _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
 
-    _table_at(raw, keys).update(changes)
-    updated_config = replace(
-        config, raw=raw, targets={**config.targets, target.name: pinned}
-    )
-    if config.policy_snapshot is not None:
-        from .slurm_policy import build_policy_snapshot
+        _table_at(raw, keys).update(changes)
+        updated_config = replace(
+            config, raw=raw, targets={**config.targets, target.name: pinned}
+        )
+        if config.policy_snapshot is not None:
+            from .slurm_policy import build_policy_snapshot
 
-        snapshot = build_policy_snapshot(updated_config)
-        object.__setattr__(updated_config, "policy_snapshot", snapshot)
-    return updated_config
+            snapshot = build_policy_snapshot(updated_config)
+            object.__setattr__(updated_config, "policy_snapshot", snapshot)
+        return updated_config
 
 
 def _config_file_lock(path: Path):
@@ -5882,51 +5884,52 @@ def append_include(config_path: str | Path, include_entry: str) -> None:
     after the write and reverted on failure.
     """
     path = Path(config_path)
-    original = path.read_text()
-    try:
-        with path.open("rb") as handle:
-            raw = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
-    current = raw.get("include", [])
-    if not isinstance(current, list) or not all(isinstance(e, str) for e in current):
-        raise ConfigError(f"{path}: 'include' must be a list of file path strings")
-    if include_entry in current:
-        return
+    with _config_file_lock(path):
+        original = path.read_text()
+        try:
+            with path.open("rb") as handle:
+                raw = tomllib.load(handle)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
+        current = raw.get("include", [])
+        if not isinstance(current, list) or not all(isinstance(e, str) for e in current):
+            raise ConfigError(f"{path}: 'include' must be a list of file path strings")
+        if include_entry in current:
+            return
 
-    prepared = original
-    if current:
-        prepared = _ensure_include_trailing_comma(original, path)
-    try:
-        document = tomlkit.parse(prepared)
-    except Exception as exc:
-        raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
-    try:
-        if "include" in raw:
-            document["include"].append(include_entry)
-        else:
-            document["include"] = [include_entry]
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ConfigError(f"{path}: could not update root include array") from exc
-    updated = document.as_string()
+        prepared = original
+        if current:
+            prepared = _ensure_include_trailing_comma(original, path)
+        try:
+            document = tomlkit.parse(prepared)
+        except Exception as exc:
+            raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
+        try:
+            if "include" in raw:
+                document["include"].append(include_entry)
+            else:
+                document["include"] = [include_entry]
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ConfigError(f"{path}: could not update root include array") from exc
+        updated = document.as_string()
 
-    expected = dict(raw)
-    expected["include"] = [*current, include_entry]
-    try:
-        reparsed = tomllib.loads(updated)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: cannot safely append include: {exc}") from exc
-    if reparsed != expected:
-        raise ConfigError(f"{path}: cannot safely append include")
-    if path.read_text() != original:
-        raise ConfigError(f"{path}: configuration changed while appending include")
+        expected = dict(raw)
+        expected["include"] = [*current, include_entry]
+        try:
+            reparsed = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path}: cannot safely append include: {exc}") from exc
+        if reparsed != expected:
+            raise ConfigError(f"{path}: cannot safely append include")
+        if path.read_text() != original:
+            raise ConfigError(f"{path}: configuration changed while appending include")
 
-    _atomic_write(path, updated)
-    try:
-        load_config(path, token_file=None)
-    except Exception:
-        _atomic_write(path, original)
-        raise
+        _atomic_write(path, updated)
+        try:
+            load_config(path, token_file=None)
+        except Exception:
+            _atomic_write(path, original)
+            raise
 
 
 def _toml_inline(value: object) -> str:
@@ -6269,23 +6272,24 @@ def append_client(
     validate_target_name(client_id)
     validate_client_identity(client_id, False)
     path = Path(config_path)
-    merged, _, _ = _load_toml_files(path)
-    version = merged.get(CONFIG_VERSION_KEY)
-    if type(version) is not int or version != CONFIG_VERSION_V2:
-        raise ConfigError(
-            f"append_client requires '{CONFIG_VERSION_KEY} = 2' in the entry "
-            "config file"
+    with _config_file_lock(path):
+        merged, _, _ = _load_toml_files(path)
+        version = merged.get(CONFIG_VERSION_KEY)
+        if type(version) is not int or version != CONFIG_VERSION_V2:
+            raise ConfigError(
+                f"append_client requires '{CONFIG_VERSION_KEY} = 2' in the entry "
+                "config file"
+            )
+        if client_id in merged.get("clients", {}):
+            raise ConfigError(f"client {client_id!r} already exists in {path}")
+        _append_client_v2(
+            path,
+            client_id,
+            label,
+            access,
+            resource_limits,
+            presets=presets,
         )
-    if client_id in merged.get("clients", {}):
-        raise ConfigError(f"client {client_id!r} already exists in {path}")
-    _append_client_v2(
-        path,
-        client_id,
-        label,
-        access,
-        resource_limits,
-        presets=presets,
-    )
 
 def append_token_hash(
     token_path: str | Path, client_id: str, token: str, *, create: bool = True
@@ -6305,66 +6309,70 @@ def append_token_hash(
     digest = hash_token(token)
     entry = f"{_toml_quote(client_id)} = {_toml_quote(digest)}"
 
-    if not path.exists():
-        if not create:
-            raise ConfigError(f"token file not found: {path}")
+    if not path.exists() and not create:
+        raise ConfigError(f"token file not found: {path}")
+    if create and not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        text = f"[tokens]\n{entry}\n"
+    with _config_file_lock(path):
+        if not path.exists():
+            if not create:
+                raise ConfigError(f"token file not found: {path}")
+            text = f"[tokens]\n{entry}\n"
+            try:
+                parsed_new = tomllib.loads(text)
+            except tomllib.TOMLDecodeError as exc:
+                raise ConfigError(f"{path}: cannot render token file: {exc}") from exc
+            if parsed_new != {"tokens": {client_id: digest}}:
+                raise ConfigError(f"{path}: cannot safely render token file")
+            _atomic_write(path, text, mode=0o600)
+            return
+
+        original = path.read_text()
         try:
-            parsed_new = tomllib.loads(text)
+            raw = tomllib.loads(original)
         except tomllib.TOMLDecodeError as exc:
-            raise ConfigError(f"{path}: cannot render token file: {exc}") from exc
-        if parsed_new != {"tokens": {client_id: digest}}:
-            raise ConfigError(f"{path}: cannot safely render token file")
-        _atomic_write(path, text, mode=0o600)
-        return
+            raise ConfigError(f"{path}: malformed token file: {exc}") from exc
+        if "tokens" in raw:
+            if not isinstance(raw["tokens"], dict):
+                raise ConfigError(f"{path}: token file must contain a [tokens] table")
+            has_tokens_table = True
+            target_raw = raw["tokens"]
+        else:
+            if not isinstance(raw, dict):
+                raise ConfigError(f"{path}: token file must contain a [tokens] table")
+            has_tokens_table = False
+            target_raw = raw
 
-    original = path.read_text()
-    try:
-        raw = tomllib.loads(original)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"{path}: malformed token file: {exc}") from exc
-    if "tokens" in raw:
-        if not isinstance(raw["tokens"], dict):
-            raise ConfigError(f"{path}: token file must contain a [tokens] table")
-        has_tokens_table = True
-        target_raw = raw["tokens"]
-    else:
-        if not isinstance(raw, dict):
-            raise ConfigError(f"{path}: token file must contain a [tokens] table")
-        has_tokens_table = False
-        target_raw = raw
+        try:
+            document = tomlkit.parse(original)
+        except Exception as exc:
+            raise ConfigError(f"{path}: malformed token file: {exc}") from exc
+        if has_tokens_table:
+            table = document["tokens"]
+        elif raw:
+            table = document
+        else:
+            has_tokens_table = True
+            table = tomlkit.table()
+            document["tokens"] = table
+        table[client_id] = digest
+        updated = document.as_string()
 
-    try:
-        document = tomlkit.parse(original)
-    except Exception as exc:
-        raise ConfigError(f"{path}: malformed token file: {exc}") from exc
-    if has_tokens_table:
-        table = document["tokens"]
-    elif raw:
-        table = document
-    else:
-        has_tokens_table = True
-        table = tomlkit.table()
-        document["tokens"] = table
-    table[client_id] = digest
-    updated = document.as_string()
-
-    if has_tokens_table:
-        expected = {**raw, "tokens": {**target_raw, client_id: digest}}
-    else:
-        expected = {**raw, client_id: digest}
-    try:
-        reparsed = tomllib.loads(updated)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(
-            f"{path}: cannot safely update token file: {exc}"
-        ) from exc
-    if reparsed != expected:
-        raise ConfigError(f"{path}: cannot safely update token file")
-    if path.read_text() != original:
-        raise ConfigError(f"{path}: token file changed during update")
-    _atomic_write(path, updated, mode=0o600)
+        if has_tokens_table:
+            expected = {**raw, "tokens": {**target_raw, client_id: digest}}
+        else:
+            expected = {**raw, client_id: digest}
+        try:
+            reparsed = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(
+                f"{path}: cannot safely update token file: {exc}"
+            ) from exc
+        if reparsed != expected:
+            raise ConfigError(f"{path}: cannot safely update token file")
+        if path.read_text() != original:
+            raise ConfigError(f"{path}: token file changed during update")
+        _atomic_write(path, updated, mode=0o600)
 
 
 def load_policy_snapshot(config: GatewayConfig) -> "PolicySnapshot":

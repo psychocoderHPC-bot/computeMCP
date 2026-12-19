@@ -4359,7 +4359,7 @@ def test_inspect_own_associations_normalizes_blank_unlimited_max_nodes(
 
 
 # ---------------------------------------------------------------------------
-# R23 helper hardening regressions
+# Helper hardening regressions
 # ---------------------------------------------------------------------------
 
 

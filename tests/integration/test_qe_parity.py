@@ -381,12 +381,21 @@ async def test_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
         assert view_help.returncode == 0, (view, view_help.stderr)
         assert "--environment" in view_help.stdout, view
 
-    # The shipped v1 example is rejected by the config-v2-only loader; the
-    # v2 example remains the loadable reference configuration.
+    # Both shipped examples are loadable config-v2 references; versionless
+    # and v1 files stay rejected fail-closed by the real loader.
     from compute_mcp.config import ConfigError
 
-    with pytest.raises(ConfigError, match="config-version = 2"):
-        load_config(REPO / "config.example.toml")
+    reference_cfg = load_config(REPO / "config.example.toml")
+    assert reference_cfg.config_version == 2
+    assert reference_cfg.clients and reference_cfg.targets
+    for label, text in (
+        ("versionless", "[targets]\n"),
+        ("v1", "config-version = 1\n"),
+    ):
+        invalid = tmp_path / f"{label}.toml"
+        invalid.write_text(text, encoding="utf-8")
+        with pytest.raises(ConfigError, match="config-version"):
+            load_config(invalid)
     example_tokens = tmp_path / "example-tokens.toml"
     example_tokens.write_text(
         '[tokens]\nalpaka = "synthetic-v2-alpaka"\n'

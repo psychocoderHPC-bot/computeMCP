@@ -525,16 +525,17 @@ def _snapshot_file(path: Path) -> tuple[bool, str, int | None]:
 
 def _restore_file_snapshot(path: Path, snapshot: tuple[bool, str, int | None]) -> None:
     """Restore a file snapshot exactly (including removing a created file)."""
-    from .config import _atomic_write
+    from .config import _atomic_write, _config_file_lock
 
     existed, text, mode = snapshot
-    if existed:
-        _atomic_write(path, text, mode=mode)
-        return
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+    with _config_file_lock(path):
+        if existed:
+            _atomic_write(path, text, mode=mode)
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _remove_appended_client(path: Path, client_id: str) -> bool:
@@ -543,56 +544,57 @@ def _remove_appended_client(path: Path, client_id: str) -> bool:
 
     import tomlkit
 
-    from .config import _atomic_write
+    from .config import _atomic_write, _config_file_lock
 
-    original = path.read_text(encoding="utf-8")
-    try:
-        raw = tomllib.loads(original)
-        document = tomlkit.parse(original)
-    except Exception as exc:
-        raise ConfigError(str(exc)) from exc
-    changed = False
-    if "clients" in document:
-        clients = document["clients"]
+    with _config_file_lock(path):
+        original = path.read_text(encoding="utf-8")
         try:
-            present = client_id in clients
-        except TypeError:
-            present = False
-        if present:
-            del clients[client_id]
-            changed = True
-        if (
-            changed
-            and hasattr(clients, "__len__")
-            and len(clients) == 0
-            and not raw.get("clients")
-        ):
-            del document["clients"]
-    if not changed:
-        return False
-    updated = document.as_string()
-    try:
-        reparsed = tomllib.loads(updated)
-    except Exception as exc:
-        raise ConfigError(str(exc)) from exc
-    expected = dict(raw)
-    expected_clients = dict(raw.get("clients") or {})
-    expected_clients.pop(client_id, None)
-    if expected_clients:
-        expected["clients"] = expected_clients
-    else:
-        expected.pop("clients", None)
-    if reparsed != expected:
-        raise ConfigError(
-            "cannot safely remove the appended enrollment client block"
-        )
-    if path.read_text(encoding="utf-8") != original:
-        raise ConfigError(
-            "configuration changed while removing the enrollment client"
-        )
-    mode = path.stat().st_mode & 0o777
-    _atomic_write(path, updated, mode=mode)
-    return True
+            raw = tomllib.loads(original)
+            document = tomlkit.parse(original)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        changed = False
+        if "clients" in document:
+            clients = document["clients"]
+            try:
+                present = client_id in clients
+            except TypeError:
+                present = False
+            if present:
+                del clients[client_id]
+                changed = True
+            if (
+                changed
+                and hasattr(clients, "__len__")
+                and len(clients) == 0
+                and not raw.get("clients")
+            ):
+                del document["clients"]
+        if not changed:
+            return False
+        updated = document.as_string()
+        try:
+            reparsed = tomllib.loads(updated)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        expected = dict(raw)
+        expected_clients = dict(raw.get("clients") or {})
+        expected_clients.pop(client_id, None)
+        if expected_clients:
+            expected["clients"] = expected_clients
+        else:
+            expected.pop("clients", None)
+        if reparsed != expected:
+            raise ConfigError(
+                "cannot safely remove the appended enrollment client block"
+            )
+        if path.read_text(encoding="utf-8") != original:
+            raise ConfigError(
+                "configuration changed while removing the enrollment client"
+            )
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
+        return True
 
 
 def _remove_token_entry(path: Path, client_id: str) -> bool:
@@ -603,52 +605,55 @@ def _remove_token_entry(path: Path, client_id: str) -> bool:
 
     import tomlkit
 
-    from .config import _atomic_write
+    from .config import _atomic_write, _config_file_lock
 
-    original = path.read_text(encoding="utf-8")
-    try:
-        raw = tomllib.loads(original)
-        document = tomlkit.parse(original)
-    except Exception as exc:
-        raise ConfigError(str(exc)) from exc
-    if "tokens" in raw:
-        table_raw = raw["tokens"]
-        if not isinstance(table_raw, dict):
-            raise ConfigError(f"{path}: token file must contain a [tokens] table")
-        if client_id not in table_raw:
+    with _config_file_lock(path):
+        if not path.exists():
             return False
-        table = document["tokens"]
-        if client_id not in table:
-            return False
-        del table[client_id]
-        expected = dict(raw)
-        expected_tokens = dict(table_raw)
-        expected_tokens.pop(client_id, None)
-        expected["tokens"] = expected_tokens
-    else:
-        if not isinstance(raw, dict) or client_id not in raw:
-            return False
-        if client_id not in document:
-            return False
-        del document[client_id]
-        expected = dict(raw)
-        expected.pop(client_id, None)
-    updated = document.as_string()
-    try:
-        reparsed = tomllib.loads(updated)
-    except Exception as exc:
-        raise ConfigError(str(exc)) from exc
-    if reparsed != expected:
-        raise ConfigError(
-            "cannot safely remove the enrollment token entry"
-        )
-    if path.read_text(encoding="utf-8") != original:
-        raise ConfigError(
-            "token file changed while removing the enrollment token"
-        )
-    mode = path.stat().st_mode & 0o777
-    _atomic_write(path, updated, mode=mode)
-    return True
+        original = path.read_text(encoding="utf-8")
+        try:
+            raw = tomllib.loads(original)
+            document = tomlkit.parse(original)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        if "tokens" in raw:
+            table_raw = raw["tokens"]
+            if not isinstance(table_raw, dict):
+                raise ConfigError(f"{path}: token file must contain a [tokens] table")
+            if client_id not in table_raw:
+                return False
+            table = document["tokens"]
+            if client_id not in table:
+                return False
+            del table[client_id]
+            expected = dict(raw)
+            expected_tokens = dict(table_raw)
+            expected_tokens.pop(client_id, None)
+            expected["tokens"] = expected_tokens
+        else:
+            if not isinstance(raw, dict) or client_id not in raw:
+                return False
+            if client_id not in document:
+                return False
+            del document[client_id]
+            expected = dict(raw)
+            expected.pop(client_id, None)
+        updated = document.as_string()
+        try:
+            reparsed = tomllib.loads(updated)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        if reparsed != expected:
+            raise ConfigError(
+                "cannot safely remove the enrollment token entry"
+            )
+        if path.read_text(encoding="utf-8") != original:
+            raise ConfigError(
+                "token file changed while removing the enrollment token"
+            )
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
+        return True
 
 
 def _policy_status(code: str | None) -> int:
@@ -7555,13 +7560,15 @@ class Gateway:
         fingerprint: str,
         original_bytes: bytes | None,
         post_bytes: bytes | None,
+        *,
+        config_path: Path | None = None,
     ) -> None:
         """Remove a just-committed first pin without clobbering other edits."""
         if pin_file is None or original_bytes is None:
             return
         from .config import _atomic_write, _config_file_lock
 
-        with _config_file_lock(pin_file):
+        with _config_file_lock(config_path or pin_file):
             current = pin_file.read_bytes()
             if current == original_bytes:
                 return
@@ -7765,6 +7772,11 @@ class Gateway:
                                 normalized,
                                 original_pin_bytes,
                                 current,
+                                config_path=(
+                                    Path(self.config.config_path)
+                                    if self.config.config_path
+                                    else None
+                                ),
                             )
                     raise HostKeyError(
                         f"target {name!r}: cannot pin queue-local host key: {exc}"
@@ -7782,6 +7794,11 @@ class Gateway:
                                 normalized,
                                 original_pin_bytes,
                                 post_pin_bytes,
+                                config_path=(
+                                    Path(self.config.config_path)
+                                    if self.config.config_path
+                                    else None
+                                ),
                             )
                     await self._restore_host_key_rollback_config(
                         name, previous_config
@@ -10470,9 +10487,21 @@ class Gateway:
                 "overrides",
                 "walltime",
                 "association",
+                "association_confirmed",
                 "previous",
             },
         )
+        association_confirmed = body.get("association_confirmed", False)
+        if type(association_confirmed) is not bool:
+            raise PolicyError(
+                "invalid_request",
+                "'association_confirmed' must be a boolean",
+            )
+        if association_confirmed and not client.is_admin:
+            raise PolicyError(
+                "operation_denied",
+                "only an administrator may confirm a proposed association",
+            )
         environment = self._body_environment(body)
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
@@ -10487,6 +10516,7 @@ class Gateway:
                 overrides=body.get("overrides"),
                 walltime=body.get("walltime"),
                 association=body.get("association"),
+                association_confirmed=association_confirmed,
                 previous=body.get("previous"),
                 environment=environment,
             ),
@@ -10599,6 +10629,11 @@ class Gateway:
             source_target=name,
             snapshot=snapshot,
         )
+        if "association_operator_confirmation_required" in artifacts.unresolved:
+            raise PolicyError(
+                "unresolved_artifact",
+                "client-proposed association requires operator confirmation",
+            )
         payload = {
             "draft_id": revision_obj.draft_id,
             "revision": revision_obj.revision,
@@ -10610,6 +10645,51 @@ class Gateway:
         self._audit_success(
             request,
             outcome="success",
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_confirm(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._deny_alias_operation(name, client, "draft-confirm")
+        self._begin_audit(request, client, name, "draft-confirm")
+        client.require_admin()
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft association confirmation")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, {"revision"})
+        revision = body.get("revision")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PolicyError("invalid_request", "invalid draft revision")
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision_obj = draft.confirm_association(
+            draft_id,
+            revision=revision,
+            source_target=name,
+            snapshot=snapshot,
+        )
+        self._ensure_snapshot_current(snapshot)
+        payload = revision_obj.to_dict()
+        self._audit_success(
+            request,
+            outcome=(
+                "success"
+                if revision_obj.status == "complete"
+                else revision_obj.status
+            ),
+            code=revision_obj.status,
             policy_revision=revision_obj.policy_revision,
         )
         return _bounded_json_response(
@@ -12082,6 +12162,10 @@ class Gateway:
             self.h_draft_revoke,
         )
         router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/confirm",
+            self.h_draft_confirm,
+        )
+        router.add_post(
             "/v1/targets/{target}/drafts/{draft_id}/export",
             self.h_draft_export,
         )
@@ -12870,7 +12954,12 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
     import tempfile
 
     from .auth import hash_token, new_token
-    from .config import ConfigError, _atomic_write, _load_toml_files
+    from .config import (
+        ConfigError,
+        _atomic_write,
+        _config_file_lock,
+        _load_toml_files,
+    )
 
     try:
         # Discover client ids across the include graph so the temporary
@@ -12921,7 +13010,8 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
         token = new_token()
         lines.append(f'"{client_id}" = "{hash_token(token)}"')
         printed.append((client_id, token))
-    _atomic_write(token_path, "\n".join(lines) + "\n", mode=0o600)
+    with _config_file_lock(token_path):
+        _atomic_write(token_path, "\n".join(lines) + "\n", mode=0o600)
     print(f"Wrote hashed tokens for {len(printed)} client(s) to {token_path}")
     print("Inject these plaintext tokens into the matching Terok projects:")
     for client_id, token in printed:

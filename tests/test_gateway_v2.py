@@ -54,6 +54,7 @@ from test_slurm_draft_v2 import (
     base_v2_raw,
     node_record,
     raw_with_next_runnable,
+    raw_without_hooks,
 )
 
 OBSERVED = "2023-11-14T22:13:20Z"
@@ -4777,6 +4778,188 @@ async def test_shared_route_rejects_queue_and_walltime_fields(tmp_path):
             assert resp.status == 400, (payload, await resp.text())
             assert (await resp.json())["code"] == "invalid_request"
         assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+class _QueueAwareTransport(FakeTransport):
+    async def inspect(self, target, request, *, timeout=None):
+        filters = getattr(request, "filters", None)
+        if filters is not None and getattr(filters, "partition", None) == "q-v100":
+            request = dataclasses.replace(
+                request,
+                filters=dataclasses.replace(filters, partition="gpu-v100-int"),
+            )
+        return await super().inspect(target, request, timeout=timeout)
+
+
+async def test_http_client_proposed_association_requires_admin_confirmation(
+    tmp_path,
+):
+    raw = raw_without_hooks()
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    env = await open_gateway(
+        tmp_path,
+        cfg=cfg,
+        transport=_QueueAwareTransport(),
+        admin=True,
+        config_path=config_path,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # A non-admin cannot self-confirm a proposed association on create.
+        denied = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=auth("tok-alpaka"),
+            json={
+                "partition": "gpu-v100-int",
+                "name": "client-assoc-denied",
+                "association": {"account": "project123", "qos": "normal"},
+                "association_confirmed": True,
+            },
+        )
+        assert denied.status == 403, await denied.text()
+        assert (await denied.json())["code"] == "operation_denied"
+
+        created = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=auth("tok-alpaka"),
+            json={
+                "partition": "gpu-v100-int",
+                "name": "client-assoc",
+                "association": {"account": "project123", "qos": "normal"},
+            },
+        )
+        assert created.status == 200, await created.text()
+        draft = await created.json()
+        draft_id = draft["draft_id"]
+        assert draft["status"] == "incomplete"
+        assert "association_operator_confirmation_required" in draft["unresolved"]
+        assert draft["artifacts"]["installer"] is None
+        assert "association_source=client-proposed" in draft["artifacts"]["report"]
+
+        # Export and installer stay blocked until an operator confirms.
+        export_blocked = await client.post(
+            f"/v1/targets/rosi/drafts/{draft_id}/export",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert export_blocked.status == 409, await export_blocked.text()
+        assert (await export_blocked.json())["code"] == "unresolved_artifact"
+        preview_blocked = await client.post(
+            f"/v1/targets/rosi/drafts/{draft_id}/installer-preview",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert preview_blocked.status == 409, await preview_blocked.text()
+        assert (await preview_blocked.json())["code"] == "unresolved_artifact"
+        non_admin_confirm = await client.post(
+            f"/v1/targets/rosi/drafts/{draft_id}/confirm",
+            headers=auth("tok-alpaka"),
+            json={"revision": 1},
+        )
+        assert non_admin_confirm.status == 403, await non_admin_confirm.text()
+
+        confirmed = await client.post(
+            f"/v1/targets/rosi/drafts/{draft_id}/confirm",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert confirmed.status == 200, await confirmed.text()
+        confirmed_body = await confirmed.json()
+        assert (
+            "association_operator_confirmation_required"
+            not in confirmed_body["unresolved"]
+        )
+        assert (
+            "association_source=client-proposed-operator-confirmed"
+            in confirmed_body["artifacts"]["report"]
+        )
+
+        exported = await client.post(
+            f"/v1/targets/rosi/drafts/{draft_id}/export",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert exported.status == 200, await exported.text()
+        exported_body = await exported.json()
+        assert exported_body["installer"] is not None
+        assert (
+            "association_operator_confirmation_required"
+            not in exported_body["unresolved"]
+        )
+        assert (
+            "association_source=client-proposed-operator-confirmed"
+            in exported_body["report"]
+        )
+        preview = await client.post(
+            f"/v1/targets/rosi/drafts/{draft_id}/installer-preview",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert preview.status == 200, await preview.text()
+        assert (await preview.json())["status"] == "ready"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_http_draft_create_admin_confirmed_association_field(tmp_path):
+    raw = raw_without_hooks()
+    raw["clients"]["admin"] = {
+        "token": "tok-admin",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                        "test": True,
+                    }
+                },
+            }
+        },
+    }
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    env = await open_gateway(
+        tmp_path,
+        cfg=cfg,
+        transport=_QueueAwareTransport(),
+        config_path=config_path,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        created = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=auth("tok-admin"),
+            json={
+                "partition": "gpu-v100-int",
+                "name": "admin-assoc",
+                "association": {"account": "project123", "qos": "normal"},
+                "association_confirmed": True,
+            },
+        )
+        assert created.status == 200, await created.text()
+        draft = await created.json()
+        assert (
+            "association_operator_confirmation_required"
+            not in draft["unresolved"]
+        )
+        exported = await client.post(
+            f"/v1/targets/rosi/drafts/{draft['draft_id']}/export",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert exported.status == 200, await exported.text()
+        assert (await exported.json())["installer"] is not None
     finally:
         await client.close()
         await env.gw.stop()

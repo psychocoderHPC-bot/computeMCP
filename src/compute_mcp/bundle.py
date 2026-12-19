@@ -643,6 +643,32 @@ def environment_deployment_layout(
         else None
     )
     home_base = resolved_home_base(target, queue, environment)
+    from .config import _layout_paths_overlap
+
+    state_path = _join_safe(storage_root, target.name, "state")
+    protected_paths: list[tuple[str, str]] = [("state", state_path)]
+    bundle_cfg = getattr(target, "bundle", None)
+    if bundle_cfg is not None:
+        deploy_dir = bundle_cfg.deploy_dir or _join_safe(storage_root, "bundle")
+        protected_paths.append(("deploy", deploy_dir))
+    host_home = (
+        target.container.host_home
+        if target.container is not None
+        else None
+    )
+    for label, protected_path in protected_paths:
+        if _layout_paths_overlap(home_base, protected_path):
+            raise DeploymentLayoutError(
+                f"resolved home_base {home_base!r} overlaps the {label} "
+                f"path {protected_path!r}"
+            )
+        if host_home is not None and _layout_paths_overlap(
+            host_home, protected_path
+        ):
+            raise DeploymentLayoutError(
+                f"container host-home {host_home!r} overlaps the {label} "
+                f"path {protected_path!r}"
+            )
     shared_home = _join_safe(home_base, "shared")
     private_home = (
         _join_safe(home_base, "agents", principal)
@@ -1225,6 +1251,15 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         f"{environment_dir}/writable/{generation}",
     ):
         if home_base == forbidden_prefix or home_base.startswith(forbidden_prefix + "/"):
+            raise _RequestRejected("invalid_settings")
+    state_dir = settings.get("COMPUTEMCP_STATE_DIR", "")
+    if state_dir:
+        state_dir = _validate_managed_path_bundle(state_dir, "invalid_settings")
+        from .config import _layout_paths_overlap
+
+        if _layout_paths_overlap(home_base, state_dir) or _layout_paths_overlap(
+            home_base, f"{storage_root}/{system}/state"
+        ):
             raise _RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
@@ -2274,8 +2309,12 @@ def _script_bytes_from_value(value: object, *, strict_base64_str: bool) -> bytes
     except UnicodeDecodeError:
         raise _RequestRejected("invalid_sbatch_script") from None
     for line in text.splitlines():
-        stripped = line.lstrip(" \t")
-        if stripped[:7].upper() == "#SBATCH":
+        stripped = line.lstrip(" \t").upper()
+        if (
+            stripped.startswith("#SBATCH")
+            or stripped.startswith("#PBS")
+            or stripped.startswith("#BSUB")
+        ):
             raise _RequestRejected("prohibited_script_directive")
     return raw
 
@@ -3093,7 +3132,7 @@ def _session_capability_state(session) -> tuple[int | None, frozenset[str] | Non
             if caps is not None:
                 return negotiated, frozenset(caps), None
             return negotiated, frozenset(TYPED_HELPER_OPERATIONS), None
-        return None, frozenset(), "operator_action_required"
+        return None, frozenset(), "route_not_connected"
     if transport == "direct":
         if isinstance(helper_protocol, int) and helper_protocol < 3:
             return None, frozenset(), "unsupported_capability"
@@ -3278,14 +3317,14 @@ class TransportClient:
     def _mux_state(self, target):
         mux = self._resolve_mux(target)
         if mux is None:
-            return None, None, "operator_action_required"
+            return None, None, "route_not_connected"
         transport = getattr(mux, "is_alive", None)
         if callable(transport) and not transport():
-            return None, None, "operator_action_required"
+            return None, None, "route_not_connected"
         multiplexer = self._mux_multiplexer(mux)
         negotiated = getattr(multiplexer, "negotiated_version", None)
         if negotiated is None:
-            return None, None, "operator_action_required"
+            return None, None, "route_not_connected"
         return mux, multiplexer, None
 
     # -- capabilities ----------------------------------------------------
@@ -3355,7 +3394,7 @@ class TransportClient:
                     **base,
                     operations=frozenset(),
                     available=False,
-                    reason="operator_action_required",
+                    reason="route_not_connected",
                 )
             multiplexer = self._mux_multiplexer(mux)
             negotiated = getattr(multiplexer, "negotiated_version", None)
@@ -3364,7 +3403,7 @@ class TransportClient:
                     **base,
                     operations=frozenset(),
                     available=False,
-                    reason="operator_action_required",
+                    reason="route_not_connected",
                 )
             if negotiated < 3:
                 return CapabilitySet(
@@ -3929,7 +3968,14 @@ class TransportClient:
     ) -> RemoteResult:
         negotiated, caps, refusal = _session_capability_state(session)
         if refusal is not None:
-            return _reject(refusal, status="unsupported")
+            return _reject(
+                refusal,
+                status=(
+                    "unavailable"
+                    if refusal == "route_not_connected"
+                    else "unsupported"
+                ),
+            )
         if caps is not None and op not in caps:
             return _reject("unsupported_capability", status="unsupported")
 
@@ -3982,7 +4028,7 @@ class TransportClient:
                     "ConnectionClosed",
                 ):
                     return _reject(
-                        "operator_action_required", status="unavailable"
+                        "route_not_connected", status="unavailable"
                     )
                 if isinstance(exc, (json.JSONDecodeError, ValueError, TypeError)):
                     return _reject("malformed_response", status="inconclusive")
@@ -4011,11 +4057,11 @@ class TransportClient:
     ) -> RemoteResult:
         transport_ok = getattr(mux, "is_alive", None)
         if callable(transport_ok) and not transport_ok():
-            return _reject("operator_action_required", status="unavailable")
+            return _reject("route_not_connected", status="unavailable")
         multiplexer = self._mux_multiplexer(mux)
         negotiated = getattr(multiplexer, "negotiated_version", None)
         if negotiated is None:
-            return _reject("operator_action_required", status="unavailable")
+            return _reject("route_not_connected", status="unavailable")
         if negotiated < 3:
             return _reject("unsupported_protocol", status="unsupported")
         caps = getattr(
@@ -4149,7 +4195,7 @@ class TransportClient:
     ) -> RemoteResult:
         connection = self._resolve_connection(target)
         if connection is None and self._helper_runner is None:
-            return _reject("operator_action_required", status="unavailable")
+            return _reject("route_not_connected", status="unavailable")
         deploy_dir = self._resolve_deploy_dir(target)
         if not deploy_dir or not str(deploy_dir).startswith("/") or any(
             ch in str(deploy_dir) for ch in ("\x00", "\n", "\r")

@@ -2746,18 +2746,40 @@ def test_rate_limiter_gives_each_principal_a_share_below_pool_budget(tmp_path):
     raw = v2_raw()
     raw["resource_pools"]["pool"]["max-inspections-per-minute"] = 4
     _, snapshot = snapshot_for(raw)
-    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
-    assert limiter.consume("pool", "A", "inspections", 1, now=100.0).allowed
-    assert limiter.consume("pool", "A", "inspections", 1, now=100.0).allowed
-    denied_a = limiter.consume("pool", "A", "inspections", 1, now=100.0)
+
+    # A lone principal uses the configured allowance; the shared budget must
+    # not silently halve it while no other principal is active.
+    alone = jobs.RateLimiter(tmp_path / "alone", snapshot)
+    for _ in range(4):
+        assert alone.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    denied_alone = alone.consume("pool", "A", "inspections", 1, now=100.0)
+    assert denied_alone.allowed is False
+    assert denied_alone.retry_after == 60
+
+    # With two active principals the configured budget is split fairly and the
+    # aggregate still caps the total.
+    shared = jobs.RateLimiter(tmp_path / "shared", snapshot)
+    assert shared.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    assert shared.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    assert shared.consume("pool", "B", "inspections", 1, now=100.0).allowed
+    assert shared.consume("pool", "B", "inspections", 1, now=100.0).allowed
+    denied_a = shared.consume("pool", "A", "inspections", 1, now=100.0)
     assert denied_a.allowed is False
     assert denied_a.retry_after == 60
-    # Half the aggregate budget remains available for another principal.
-    assert limiter.consume("pool", "B", "inspections", 1, now=100.0).allowed
-    assert limiter.consume("pool", "B", "inspections", 1, now=100.0).allowed
-    denied_c = limiter.consume("pool", "C", "inspections", 1, now=100.0)
+    denied_b = shared.consume("pool", "B", "inspections", 1, now=100.0)
+    assert denied_b.allowed is False
+    denied_c = shared.consume("pool", "C", "inspections", 1, now=100.0)
     assert denied_c.allowed is False
     assert denied_c.retry_after == 60
+
+    # One principal cannot take the whole budget from another: after A uses
+    # three operations, B still receives the remaining configured unit.
+    limited = jobs.RateLimiter(tmp_path / "limited", snapshot)
+    for _ in range(3):
+        assert limited.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    assert limited.consume("pool", "B", "inspections", 1, now=100.0).allowed
+    assert limited.consume("pool", "A", "inspections", 1, now=100.0).allowed is False
+    assert limited.consume("pool", "B", "inspections", 1, now=100.0).allowed is False
 
 
 def test_corrupt_store_scope_uses_surviving_target_and_pool(tmp_path):

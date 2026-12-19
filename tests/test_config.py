@@ -2633,7 +2633,7 @@ def test_append_client_and_token_hash_dotted_ids_round_trip(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R23 policy/config regressions
+# Policy/config regressions
 # ---------------------------------------------------------------------------
 
 _CANONICAL_PIN = "SHA256:" + "A" * 43
@@ -2916,6 +2916,21 @@ def test_test_policy_site_default_sentinel_requires_explicit_token():
     test_policy = parse_config(raw).targets["site"].slurm_policy.queues["q1"].test
     assert test_policy.pairs == (("@site-default", "normal"),)
 
+    raw_lists = _canonical_v2_raw()
+    raw_lists["targets"]["site"]["queues"]["q1"]["test"] = {
+        "accounts": ["@site-default"],
+        "qos": ["normal"],
+        "max-nodes": 1,
+        "max-gpus-per-node": 1,
+        "max-cpus-per-node": 16,
+        "max-mem-per-node": "64000M",
+        "max-time": "00:10:00",
+    }
+    list_policy = parse_config(raw_lists).targets["site"].slurm_policy.queues["q1"].test
+    assert list_policy.pairs is None
+    assert list_policy.accounts == ("@site-default",)
+    assert list_policy.qos == ("normal",)
+
     stub = _canonical_v2_raw()
     target = stub["targets"]["site"]
     target.pop("bundle")
@@ -2935,3 +2950,107 @@ def test_test_policy_site_default_sentinel_requires_explicit_token():
     stub["clients"]["ci"]["access"]["site"] = {"queues": {"stub": {}}}
     with pytest.raises(ConfigError, match="@site-default"):
         parse_config(stub)
+
+
+def _run_writer_while_lock_held(lock_path, writer):
+    import fcntl
+    import threading
+
+    done = threading.Event()
+    results = []
+    errors = []
+
+    def run():
+        try:
+            results.append(writer())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            done.set()
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert not done.wait(0.3), "writer did not wait for the config lock"
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        assert done.wait(5), "writer did not resume after lock release"
+        thread.join(5)
+    finally:
+        handle.close()
+    if errors:
+        raise errors[0]
+    return results[0] if results else None
+
+
+def test_config_writers_share_persistent_config_lock(tmp_path):
+    from compute_mcp.auth import hash_token
+    from compute_mcp.config import (
+        append_client,
+        append_include,
+        append_token_hash,
+    )
+
+    cfg = tmp_path / "config.toml"
+    secret_tokens = tmp_path / "secret-tokens.toml"
+    secret_tokens.write_text("[tokens]\n", encoding="utf-8")
+    append_token_hash(secret_tokens, "newci", "plain")
+    _write_base_config(
+        cfg, extra=f'\n[auth]\ntoken_file = "{secret_tokens}"\n'
+    )
+    lock_path = cfg.with_name(cfg.name + ".lock")
+    inode = _run_writer_while_lock_held(
+        lock_path,
+        lambda: append_client(
+            cfg, "newci", access={"hal": {"max-jobs": 1}}
+        ),
+    )
+    assert inode is None
+    assert "[clients.newci]" in cfg.read_text()
+    assert lock_path.exists()
+    lock_inode = lock_path.stat().st_ino
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text("[tokens]\n", encoding="utf-8")
+    token_lock = tok.with_name(tok.name + ".lock")
+    _run_writer_while_lock_held(
+        token_lock,
+        lambda: append_token_hash(tok, "ci", "plain"),
+    )
+    assert hash_token("plain") in tok.read_text()
+    assert token_lock.exists()
+
+    include_root = tmp_path / "include"
+    include_root.mkdir()
+    include_cfg = _include_base(include_root)
+    include_lock = include_cfg.with_name(include_cfg.name + ".lock")
+    _run_writer_while_lock_held(
+        include_lock,
+        lambda: append_include(include_cfg, "systems/a.toml"),
+    )
+    assert "systems/a.toml" in include_cfg.read_text()
+    assert lock_path.stat().st_ino == lock_inode
+    assert include_lock.exists()
+
+
+def test_failed_config_writer_rollback_preserves_bytes_and_lock(tmp_path):
+    from compute_mcp.config import append_client, append_token_hash
+
+    cfg = tmp_path / "config.toml"
+    secret_tokens = tmp_path / "secret-tokens.toml"
+    secret_tokens.write_text("[tokens]\n", encoding="utf-8")
+    append_token_hash(secret_tokens, "newci", "plain")
+    _write_base_config(
+        cfg, extra=f'\n[auth]\ntoken_file = "{secret_tokens}"\n'
+    )
+    before = cfg.read_bytes()
+    lock_path = cfg.with_name(cfg.name + ".lock")
+    with pytest.raises(ConfigError):
+        append_client(cfg, "newci", access={"missing": {"max-jobs": 1}})
+    assert cfg.read_bytes() == before
+    inode = lock_path.stat().st_ino
+    append_client(cfg, "newci", access={"hal": {"max-jobs": 1}})
+    assert lock_path.stat().st_ino == inode
+    assert "malformed" not in cfg.read_text().lower()

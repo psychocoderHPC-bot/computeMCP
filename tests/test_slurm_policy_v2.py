@@ -2408,7 +2408,7 @@ def test_host_home_and_clean_home_rotate_policy_revision_and_deployment_digest()
 
 
 # ---------------------------------------------------------------------------
-# R23 policy regressions
+# Policy regressions
 # ---------------------------------------------------------------------------
 
 def test_site_default_test_policies_require_explicit_sentinel_authorization():

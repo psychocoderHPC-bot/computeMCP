@@ -6317,15 +6317,26 @@ class RateLimiter:
             if not operator_principal_allowed(policy_snapshot, entry["principal"])
             and entry["bucket"] == bucket
         ]
-        # A policy snapshot carries a pool-wide budget; reserve half of it
-        # (at least one operation) as each principal's share so one client
-        # cannot monopolise the shared pool budget.  The standalone
-        # ``limits=`` mapping used by direct callers keeps one shared cap.
-        principal_limit = (
-            max(1, limit // 2)
-            if policy_snapshot is not None and limit > 1
-            else limit
-        )
+        # A policy snapshot carries a pool-wide budget.  Split that budget
+        # fairly across the principals active in this rolling window so one
+        # client cannot monopolise the pool while another is using it, but a
+        # lone principal can still use the full configured allowance.  The
+        # standalone ``limits=`` mapping used by direct callers keeps one
+        # shared cap for compatibility.
+        if policy_snapshot is not None and limit > 1:
+            active_principals = {
+                entry["principal"]
+                for entry in retained
+                if entry["bucket"] == bucket
+                and not operator_principal_allowed(
+                    policy_snapshot, entry["principal"]
+                )
+            }
+            active_principals.add(principal)
+            share_count = len(active_principals)
+            principal_limit = max(1, (limit + share_count - 1) // share_count)
+        else:
+            principal_limit = limit
         retry_values: list[int | None] = [
             self._retry_after_for(
                 principal_events, principal_limit, cost, now_value

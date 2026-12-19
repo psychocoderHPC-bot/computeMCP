@@ -176,3 +176,46 @@ def test_refuses_stale_config(tmp_path):
 def test_known_hosts_remains_authoritative(tmp_path):
     path, _ = first_contact(tmp_path, 22, extra='known_hosts = "trusted-hosts"')
     assert not load_config(path).targets["test"].needs_host_key
+
+def test_pin_host_key_waits_for_shared_entry_config_lock(tmp_path):
+    import fcntl
+    import threading
+
+    path, source = first_contact(tmp_path, 22, included=True)
+    config = load_config(path)
+    lock_path = path.with_name(path.name + ".lock")
+    done = threading.Event()
+    results = []
+    errors = []
+
+    def writer():
+        try:
+            results.append(
+                pin_host_key(
+                    config,
+                    config.targets["test"],
+                    "SHA256:" + "A" * 43,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            done.set()
+
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert not done.wait(0.3)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        assert done.wait(5)
+        thread.join(5)
+    finally:
+        handle.close()
+    assert not errors, errors
+    assert results[0].targets["test"].host_key_sha256 == "SHA256:" + "A" * 43
+    reloaded = load_config(path)
+    assert reloaded.targets["test"].host_key_sha256 == "SHA256:" + "A" * 43
+    assert lock_path.exists()
+    assert source.exists()

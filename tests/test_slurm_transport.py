@@ -187,7 +187,15 @@ def _managed_settings_for_storage(
         "COMPUTEMCP_CPUS_PER_NODE": "24",
         "COMPUTEMCP_GPUS_PER_NODE": "1",
         "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
-        "COMPUTEMCP_SBATCH_ARGS": "",
+        "COMPUTEMCP_SBATCH_ARGS": "\n".join(
+            arg
+            for arg in SUBMIT_ARGV
+            if not (
+                arg.startswith("--job-name=")
+                or arg.startswith("--comment=")
+                or arg == "--parsable"
+            )
+        ),
         "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
     }
 
@@ -853,7 +861,7 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
     assert mux.is_open is False
     closed_result = await client.inspect(target, _inspect("t02-after-close"))
     assert closed_result.status == "unavailable"
-    assert closed_result.code == "operator_action_required"
+    assert closed_result.code == "route_not_connected"
     await pty.close()
     await harness.disconnect("container")
     await harness.close()
@@ -2299,22 +2307,27 @@ def _real_bundle_with_stub_provision(tmp_path: Path) -> Path:
     dest = tmp_path / "real-bundle"
     shutil.copytree(source, dest)
     stub = dest / "computemcp-provision.sh"
+    managed_keys = " ".join(sorted(bundle_module.MANAGED_SETTINGS_ALLOWED_KEYS))
     stub.write_text(
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 set -euo pipefail
-ACTION="${1:-}"; JOB_ID="${2:-}"
+ACTION="${{1:-}}"; JOB_ID="${{2:-}}"
 if [ "$ACTION" = prepare ]; then
-  STATE="${COMPUTEMCP_STATE_DIR:?}"; SYSTEM="${COMPUTEMCP_SYSTEM:?}"
+  STATE="${{COMPUTEMCP_STATE_DIR:?}}"; SYSTEM="${{COMPUTEMCP_SYSTEM:?}}"
   mkdir -p "$STATE"; chmod 700 "$STATE"
   SETTINGS="$STATE/srun-$SYSTEM.settings"
-  {
+  {{
     printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
-    printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
-  } > "$SETTINGS.tmp"
+    for key in {managed_keys}; do
+      if [ "${{!key+x}}" = x ]; then
+        printf 'export %s=%q\n' "$key" "${{!key}}"
+      fi
+    done
+  }} > "$SETTINGS.tmp"
   chmod 600 "$SETTINGS.tmp"
   mv -- "$SETTINGS.tmp" "$SETTINGS"
 elif [ "$ACTION" = attach ]; then
-  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  STATE="${{COMPUTEMCP_STATE_DIR:?}}"
   printf 'cn1\n' > "$STATE/ready"
   printf '2345\n' > "$STATE/container.port"
   printf 'ENDPOINT 127.0.0.1:43210\n'
@@ -2762,7 +2775,7 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
         log_count = len(_read_tool_log(log_path))
         after_close = await client.inspect(target, _inspect("t02-real-after"))
         assert after_close.status == "unavailable"
-        assert after_close.code == "operator_action_required"
+        assert after_close.code == "route_not_connected"
         assert len(_read_tool_log(log_path)) == log_count
     finally:
         if slow_task is not None and not slow_task.done():
@@ -3767,3 +3780,10 @@ async def test_lifecycle_default_deadline_matches_mux_900_905(tmp_path):
     explicit_result = await client.lifecycle(target, explicit)
     assert explicit_result.status == "ok", explicit_result
     assert seen[-1] == ("SUBMIT", 17, 22.0)
+
+async def test_direct_missing_route_reports_route_not_connected(tmp_path):
+    target = _target(tmp_path)
+    client = SlurmOpsTransport(target)
+    result = await client.inspect(target, _inspect("no-open-route"))
+    assert result.status == "unavailable"
+    assert result.code == "route_not_connected"

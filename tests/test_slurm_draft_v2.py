@@ -2195,6 +2195,45 @@ async def test_site_default_pairs_require_explicit_sentinel_authorization(tmp_pa
     )
     assert draft_module._association_allowed_by_test_policy(sentinel_both, both_site)
 
+    # The draft matcher delegates to the policy matcher: legacy aliases no
+    # longer authorize anything, sentinel lists match only explicit defaults,
+    # and candidate enumeration skips every sentinel entry.
+    for legacy_alias in ("@site-account", "@site-qos"):
+        legacy = dataclasses.replace(
+            policy, pairs=((legacy_alias, "normal"),)
+        )
+        assert not draft_module._association_allowed_by_test_policy(
+            legacy, site_account
+        )
+    sentinel_lists = dataclasses.replace(
+        policy,
+        pairs=None,
+        accounts=("@site-default", "project123"),
+        qos=("normal",),
+    )
+    assert draft_module._association_allowed_by_test_policy(
+        sentinel_lists, site_account
+    )
+    assert draft_module._association_allowed_by_test_policy(
+        sentinel_lists, Association("project123", False, "normal", False)
+    )
+    assert not draft_module._association_allowed_by_test_policy(
+        sentinel_lists, site_qos
+    )
+    assert draft_module._test_policy_candidates(sentinel_lists) == [
+        ("project123", "normal")
+    ]
+    mixed_pairs = dataclasses.replace(
+        policy,
+        pairs=(
+            ("@site-default", "normal"),
+            ("project123", "normal"),
+        ),
+    )
+    assert draft_module._test_policy_candidates(mixed_pairs) == [
+        ("project123", "normal")
+    ]
+
     for association in (
         {"use-site-account": True, "qos": "normal"},
         {"use-site-account": True, "use-site-qos": True},
@@ -2781,3 +2820,98 @@ async def test_path_collision_omits_foreign_target_name_and_detects_nesting(
     assert "# unresolved: home_base path collision with another target" in (
         draft.artifacts.toml_fragment
     )
+
+async def test_draft_create_authorizes_only_sentinel_site_default_pair(tmp_path):
+    raw = copy.deepcopy(raw_without_hooks())
+    raw["targets"]["rosi"]["queues"]["q-v100"]["test"]["pairs"] = [
+        {"account": "@site-default", "qos": "normal"}
+    ]
+    env = make_v2_env(tmp_path / "sentinel", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-site-default-authorized",
+        association={"use-site-account": True, "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert "association_operator_confirmation_required" not in full.unresolved
+    assert "association_source=client-proposed-operator-confirmed" in full.report
+    assert full.installer is not None
+
+    # A concrete pair never widens to the site-default association.
+    with pytest.raises(PolicyError) as denied:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-concrete-denied",
+            association={"account": "project123", "qos": "normal"},
+            association_confirmed=True,
+            now=env.clock.now(),
+        )
+    assert denied.value.code == "operation_denied"
+
+
+async def test_confirm_association_service_flow_is_idempotent_and_validated(
+    tmp_path,
+):
+    env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-confirm-flow",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    assert "association_operator_confirmation_required" in draft.unresolved
+    confirmed = env.service.confirm_association(
+        draft.draft_id,
+        snapshot=env.snapshot,
+        now=env.clock.now() + 1,
+    )
+    assert "association_operator_confirmation_required" not in confirmed.unresolved
+    assert confirmed.digest != draft.digest
+    full = env.service.render_installer_artifacts(
+        confirmed,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now() + 2,
+    )
+    assert "association_source=client-proposed-operator-confirmed" in full.report
+    assert full.installer is not None
+    again = env.service.confirm_association(
+        draft.draft_id,
+        snapshot=env.snapshot,
+        now=env.clock.now() + 3,
+    )
+    assert again.digest == confirmed.digest
+
+    policy_draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-policy-no-confirm",
+        now=env.clock.now(),
+    )
+    with pytest.raises(PolicyError) as not_needed:
+        env.service.confirm_association(
+            policy_draft.draft_id,
+            snapshot=env.snapshot,
+            now=env.clock.now() + 1,
+        )
+    assert not_needed.value.code == "invalid_request"

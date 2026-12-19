@@ -88,6 +88,7 @@ from .jobs import (
     _write_all,
 )
 from .slurm_policy import (
+    SITE_DEFAULT_SENTINEL,
     Association,
     ClientSlurmPolicy,
     EffectivePlan,
@@ -103,6 +104,7 @@ from .slurm_policy import (
     StubQueue,
     TargetSlurmPolicy,
     TestPolicy,
+    association_matches_test_policy,
     environment_granted,
     queue_access,
     queue_environments_granted,
@@ -142,8 +144,6 @@ MAX_LIVE_DRAFTS_PER_PRINCIPAL_SOURCE = 8
 MAX_LIVE_DRAFTS_PER_PRINCIPAL = 16
 DEFAULT_RESPONSE_MAX_BYTES = 1048576
 DRAFT_PRUNE_GRACE_SECONDS = 3600.0
-SITE_DEFAULT_ACCOUNT_SENTINELS = frozenset({"@site-default", "@site-account"})
-SITE_DEFAULT_QOS_SENTINELS = frozenset({"@site-default", "@site-qos"})
 
 _RATE_RETRY_MAX = 60
 _SOURCE_REVISION_PREFIX = "sha256:"
@@ -997,58 +997,20 @@ def _association_from_dict(raw: Mapping[str, object]) -> Association:
     )
 
 
-def _pair_account_matches(
-    pair_account: object, association: Association
-) -> bool:
-    if association.use_site_account:
-        return pair_account is None or (
-            isinstance(pair_account, str)
-            and pair_account in SITE_DEFAULT_ACCOUNT_SENTINELS
-        )
-    return pair_account == association.account
-
-
-def _pair_qos_matches(pair_qos: object, association: Association) -> bool:
-    if association.use_site_qos:
-        return pair_qos is None or (
-            isinstance(pair_qos, str)
-            and pair_qos in SITE_DEFAULT_QOS_SENTINELS
-        )
-    return pair_qos == association.qos
-
-
 def _pair_is_concrete(pair: tuple[object, object]) -> bool:
     account, qos = pair
     return (
         isinstance(account, str)
-        and account not in SITE_DEFAULT_ACCOUNT_SENTINELS
+        and account != SITE_DEFAULT_SENTINEL
         and isinstance(qos, str)
-        and qos not in SITE_DEFAULT_QOS_SENTINELS
+        and qos != SITE_DEFAULT_SENTINEL
     )
 
 
 def _association_allowed_by_test_policy(
     policy: TestPolicy, association: Association
 ) -> bool:
-    if policy.pairs is not None:
-        if not policy.pairs:
-            return False
-        # Site-default selections must be paired explicitly in the test
-        # policy (sentinel/None) rather than widening every approved pair.
-        return any(
-            _pair_account_matches(pair_account, association)
-            and _pair_qos_matches(pair_qos, association)
-            for pair_account, pair_qos in policy.pairs
-        )
-    accounts = policy.accounts or ()
-    qos_values = policy.qos or ()
-    if not accounts or not qos_values:
-        return False
-    if not association.use_site_account and association.account not in accounts:
-        return False
-    if not association.use_site_qos and association.qos not in qos_values:
-        return False
-    return True
+    return association_matches_test_policy(policy, association)
 
 
 def _test_policy_candidates(policy: TestPolicy | None) -> list[tuple[str, str]]:
@@ -1060,8 +1022,16 @@ def _test_policy_candidates(policy: TestPolicy | None) -> list[tuple[str, str]]:
             for account, qos in sorted(set(policy.pairs))
             if _pair_is_concrete((account, qos))
         ]
-    accounts = sorted(policy.accounts or ())
-    qos_values = sorted(policy.qos or ())
+    accounts = sorted(
+        entry
+        for entry in (policy.accounts or ())
+        if entry != SITE_DEFAULT_SENTINEL
+    )
+    qos_values = sorted(
+        entry
+        for entry in (policy.qos or ())
+        if entry != SITE_DEFAULT_SENTINEL
+    )
     if not accounts or not qos_values:
         return []
     if len(accounts) * len(qos_values) > 32:
@@ -4935,6 +4905,38 @@ class SlurmDraftService:
             previous_mapping=prev_mapping,
             previous_evidence=prev_evidence,
         )
+        confirmed_context = None
+        if (
+            association_v is not None
+            and not association_confirmed
+            and context.get("association_source") == "client-proposed"
+        ):
+            # Pre-render the operator-confirmed variant from the same frozen
+            # snapshot/inventory inputs.  It stays server-side until an
+            # administrator explicitly confirms the association.
+            confirmed_context = _v2_candidate_render_context(
+                snapshot=snapshot,
+                principal=principal,
+                source_target=source_target,
+                source_queue=draft_source_queue,
+                partition=draft_partition,
+                name=name_v,
+                inventory_row=row,
+                queue_metadata=queue_metadata,
+                observed_at=observed_at,
+                test_policy=test_policy,
+                environment_name=environment_v,
+                overrides=overrides_v,
+                walltime=walltime_v,
+                walltime_minutes=walltime_minutes,
+                association_arg=association_v,
+                association_candidates=candidates,
+                association_provenance=provenance,
+                association_confirmed=True,
+                own_association_unavailable=own_unavailable,
+                previous_mapping=prev_mapping,
+                previous_evidence=prev_evidence,
+            )
         test_ctx = context["test_context"]
         spec = context["spec"]
         blocking = list(context["blocking_unresolved"])
@@ -5152,6 +5154,8 @@ class SlurmDraftService:
                 "superseded": False,
                 "created_at": when,
             }
+            if confirmed_context is not None:
+                rev_record["confirmed_render"] = confirmed_context
             record["revisions"][str(revision)] = rev_record
             record["latest_revision"] = revision
             record["source_revision"] = context["source_revision"]
@@ -5159,6 +5163,98 @@ class SlurmDraftService:
             self._store.save(record)
             return self._view_revision(
                 record, rev_record, when=when, snapshot=None, redact=True
+            )
+
+    def confirm_association(
+        self,
+        draft_id: str,
+        *,
+        revision: int | None = None,
+        source_target: str | None = None,
+        now: object = None,
+        snapshot: PolicySnapshot | None = None,
+    ) -> DraftRevision:
+        """Operator confirmation of a client-proposed account/QoS association."""
+        when = self._now(now)
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise _invalid("revision must be a positive integer")
+        owner = self.owner_of(
+            draft_id, source_target=source_target, now=when
+        )
+        with self._store.locked():
+            record = self._store.load(draft_id)
+            if record is None or record.get("principal") != owner:
+                raise _draft_not_found()
+            if record.get("revoked"):
+                raise PolicyError("draft_revoked", "draft has been revoked")
+            if when >= float(record.get("expires_at", 0)):
+                raise PolicyError("draft_expired", "draft has expired")
+            latest = int(record.get("latest_revision", 0))
+            target_revision = latest if revision is None else revision
+            rev = (record.get("revisions") or {}).get(str(target_revision))
+            if not isinstance(rev, dict):
+                raise _draft_not_found()
+            self._verify_revision_integrity(record, rev)
+            if target_revision != latest:
+                raise PolicyError(
+                    "stale_draft", "draft revision is not current"
+                )
+            render = rev["render"]
+            if render.get("association_confirmed") is True:
+                return self._view_revision(
+                    record,
+                    rev,
+                    when=when,
+                    snapshot=snapshot,
+                    redact=True,
+                )
+            if render.get("association_source") != "client-proposed":
+                raise PolicyError(
+                    "invalid_request",
+                    "draft association does not require operator confirmation",
+                )
+            confirmed = rev.get("confirmed_render")
+            if not isinstance(confirmed, Mapping):
+                raise PolicyError(
+                    "stale_draft",
+                    "draft confirmation state is unavailable; create a fresh revision",
+                )
+            confirmed = dict(confirmed)
+            probe = dict(rev)
+            probe["render"] = confirmed
+            probe["digest"] = confirmed.get("digest")
+            probe["digest_payload"] = confirmed.get("digest_payload")
+            self._verify_revision_integrity(record, probe)
+            rev["render"] = confirmed
+            rev["digest"] = confirmed["digest"]
+            rev["digest_payload"] = confirmed["digest_payload"]
+            blocking = list(confirmed.get("blocking_unresolved") or ())
+            operator_resolved = list(
+                confirmed.get("operator_unresolved") or ()
+            )
+            rev["blocking_unresolved"] = blocking
+            rev["operator_unresolved"] = operator_resolved
+            rev["status"] = (
+                "incomplete"
+                if (blocking or operator_resolved)
+                else "complete"
+            )
+            rev["tested_shapes"] = []
+            evidence = rev.get("test_evidence")
+            if isinstance(evidence, dict):
+                evidence["stale_reason"] = "association_confirmed"
+            rev.pop("confirmed_render", None)
+            self._store.save(record)
+            return self._view_revision(
+                record,
+                rev,
+                when=when,
+                snapshot=snapshot,
+                redact=True,
             )
 
     def get(
