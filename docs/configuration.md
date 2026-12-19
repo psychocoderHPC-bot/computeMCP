@@ -152,10 +152,14 @@ installer apply and setup/add-target writers) share the persistent sidecar
 `<config>.lock`; token files use `<token>.lock`. A failed writer restores
 original bytes and keeps the lock file inode so flock coordination persists
 across processes. Setup/add-target lock waits are bounded (default 10 s,
-`COMPUTEMCP_LOCK_WAIT_SECONDS` override) and fail closed before writes. `draft-export`/installer artifacts and generated target
+`COMPUTEMCP_LOCK_WAIT_SECONDS` override; invalid/negative/non-finite values
+rejected) and fail closed before writes on timeout/error; locks are acquired in
+canonical path order (reentrant per thread) with the entry config lock held
+across the transaction, bootstrap then taking token/operator-token and target
+include locks and add-target taking the target include lock. `draft-export`/installer artifacts and generated target
 fragments are owned by the config owner on install (UID/GID checked/preserved;
-untrusted include directory/destination owners, group/world write bits and
-symlinks are rejected). Config files are operator-owned; local gateway state
+untrusted or group/world-writable root/include directories, untrusted
+destination owners, group/world write bits and symlinks are rejected). Config files are operator-owned; local gateway state
 defaults to `<config-dir>/state` when no `--state-dir`/`COMPUTEMCP_STATE_DIR`
 is set, and draft services require an explicit/inherited state root with no
 temporary fallback.
@@ -998,7 +1002,7 @@ target may omit it.
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
 | `source` | required (when this block is present) | string | Bundle identifier shipped in the `compute_mcp.bundles` package. Only `"computemcp-container"` is accepted; the old alias is rejected. | `"computemcp-container"` | required |
-| `deploy-dir` | optional (conditionally mandatory if `container.storage-root` is not set) | string | Remote directory on shared storage where the bundle is deployed. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` (the remote helper expands `~`/`$HOME`); other prefixes such as `$HOMEfoo` or `~other` and control characters are rejected. | e.g. `"/scratch/aaa/computemcp/bundle"`, `"$HOME/computemcp/bundle"` | not set → derived from `container.storage-root` + `/bundle` |
+| `deploy-dir` | optional (conditionally mandatory if `container.storage-root` is not set) | string | Remote directory on shared storage where the bundle is deployed. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` under the canonical path policy; other prefixes such as `$HOMEfoo` or `~other`, control characters, relative paths, `.`/`..` components, repeated slashes and root `/` are rejected, one trailing slash is normalized (double trailing `//` rejected), and the path must not overlap the target state path at load or runtime layout. | e.g. `"/scratch/aaa/computemcp/bundle"`, `"$HOME/computemcp/bundle"` | not set → derived from `container.storage-root` + `/bundle` |
 | `auto-deploy` | optional | bool | Upload the bundle when the remote hash marker differs. `false` pins the existing copy and logs a warning when the marker is absent. | `true` / `false` | `true` |
 | `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote in non-interactive Bash with a minimal environment. The login stage applies `COMPUTEMCP_PROVISION_ENV` once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; the job stage applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` on the compute node. Non-empty; no NUL or carriage return. If a line begins with `module` while the module system is undefined, the helper fails closed before prerequisite checks/build/submit with an actionable message naming the stage; add an explicit trusted site initialization line first (for example `source /etc/profile.d/modules.sh`). The full login environment is never inherited. In config v2 the queue `provision-env` table separates `login` and `compute` lists and only the selected build stage's hooks feed the build manifest setup digest. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
 
@@ -1288,8 +1292,9 @@ binary fallback.
 | `COMPUTEMCP_SSH_USER` | operator (exported on the gateway host) | gateway dial path | Alternate login account inside the container when `container_user` is not set in the target (system/global resolution). For canonical config v2 managed jobs, the frozen deployment-identity `container_user` and pin drive the per-job dial and never fall back to this global default. Emits into the provisioner contract (see below) only when a container or bundle block is present. |
 | `COMPUTEMCP_STATE_DIR` | operator (exported on the gateway host) | gateway job registry | Durable job state root. Resolution order: `--state-dir`, this variable, then `<config-dir>/state`. There is no temporary fallback; without one of the three the gateway fails at startup with `no durable job state root`. Job records live under `<state_root>/jobs/<job_id>/`. The root is local to the gateway; the cluster keeps its job state under `<storage-root>/<target>/state/jobs/<job_id>/`. |
 | `COMPUTEMCP_SETUP_ANSWERS` | operator | setup wizard | Path to an ordered JSON or TOML answers file for deterministic non-interactive `--bootstrap --non-interactive` runs (bare JSON array or object with `answers` array; booleans become `y`/`n`). |
-| `COMPUTEMCP_SLURM_TOOLS_DIR` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | One trusted absolute directory whose scheduler tools (`sbatch`, `squeue`, `sacct`, `sacctmgr`, `scancel`, `srun`) are prepended to the helper/scheduler `PATH` before site directories and `/usr/local/bin:/usr/bin:/bin`. Must exist on the helper host; invalid or missing paths fail closed (`tool_path_invalid`/unavailable). Environment-only, no TOML key. |
-| `COMPUTEMCP_SLURM_PATH` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional colon-separated absolute trusted site directories placed after `COMPUTEMCP_SLURM_TOOLS_DIR` and before the fixed system directories, deduplicated. Entries must exist; invalid paths fail closed. The gateway accepts `COMPUTEMCP_SLURM_HELPER_PATH` as an alias when `COMPUTEMCP_SLURM_PATH` is unset. Environment-only, no TOML key. |
+| `COMPUTEMCP_LOCK_WAIT_SECONDS` | operator | setup/add-target config writers | Bounded wait in seconds for shared `<file>.lock` acquisition (default 10 s; non-negative finite number; invalid, negative or non-finite values fail closed before writes). The entry config lock is held across the transaction (canonical path order, reentrant); bootstrap then takes token/operator-token and target include locks, while add-target takes the target include lock. |
+| `COMPUTEMCP_SLURM_TOOLS_DIR` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | One trusted absolute directory whose scheduler tools (`sbatch`, `squeue`, `sacct`, `sacctmgr`, `scancel`, `srun`) are prepended to the helper/scheduler `PATH` before site directories and `/usr/local/bin:/usr/bin:/bin`. Must exist on the helper host as a directory owned by the helper account or root without group/world write bits; invalid, missing, foreign-owned or writable paths fail closed (`tool_path_invalid`/unavailable). Environment-only, no TOML key. |
+| `COMPUTEMCP_SLURM_PATH` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional colon-separated absolute trusted site directories placed after `COMPUTEMCP_SLURM_TOOLS_DIR` and before the fixed system directories, deduplicated. Each entry must be an existing directory owned by the helper account or root without group/world write bits; the mux/helper recheck existence and the gateway best-effort checks entries visible on its own host. Invalid or unsafe paths fail closed. The removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected fail-closed. Environment-only, no TOML key. |
 | `COMPUTEMCP_SLURM_CONF` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional absolute `slurm.conf` path exported to scheduler children as `SLURM_CONF`. Inherited `SLURM_CONF` and all other inherited `SLURM_*` variables stay stripped. Invalid paths fail closed. Environment-only, no TOML key. |
 
 Note on managed Slurm helper environment wiring: these three variables are read
@@ -1476,11 +1481,16 @@ Canonical v2 Slurm targets with runnable queues require both
 at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed
 characters, `$HOME` or `~`; the loader normalizes one trailing slash, while the
 setup wizard rejects a trailing slash), and stub-only targets may omit the
-bundle. `bundle.deploy-dir` accepts only an absolute path or exact
-`$HOME`/`$HOME/...`/`~`/`~/...` prefixes and rejects control characters. State
+bundle. `bundle.deploy-dir` accepts an absolute path or exact
+`$HOME`/`$HOME/...`/`~`/`~/...` prefix under the same canonical policy and
+rejects control/disallowed characters, relative paths, `.`/`..` components,
+repeated slashes and root `/`; the loader normalizes one trailing slash and
+config/runtime layout reject deploy-dir overlap with the target state path.
+State
 and deploy paths must not equal or overlap (ancestor/descendant) configured
 environment homes (`home_base`, `host_home`) or environment paths at load,
-layout or helper/container checks; canonical Slurm targets (including stubs) reject
+layout or helper/container checks, and root `/` overlaps every absolute path;
+canonical Slurm targets (including stubs) reject
 `provision_command`; a target-level `login` key is rejected; managed `sbatch`
 and `srun` stages reject arrays, unlisted options and submission-only options;
 an `exclusive` allocation requires a queue-local node shape matching the base
@@ -1540,12 +1550,18 @@ zero is honored exactly), `max-stale-display-seconds` (300),
 `inspect-concurrency-per-principal` (2). Omitted queue test-policy
 `max-attempts-per-draft`/`min-interval-seconds` inherit these global defaults
 dynamically; the attempt ledger rolls across drafts/revisions per
-principal/target/partition, and the draft store keeps a per-principal index
-with 3600 s prune grace after expiry/revocation. Optional top-level
+principal/target/partition, and the draft store keeps an advisory per-principal
+index (list reconciles valid untracked records and prunes expired orphans)
+with 3600 s prune grace after expiry/revocation; the draft source revision
+digests all render-affecting target inputs so credential/host-key, command,
+stage, recipe build-revision, limit and name changes block stale export/install.
+Optional top-level
 `[pagination]` keys: `default` (100), `max` (500), `cursor-ttl-seconds` (600),
 `cursor-max-offset` (10000). `pagination.max` must be at least
 `pagination.default` and at most 500, and `pagination.cursor-max-offset`
-must be positive (values `<= 0` are rejected at load). Inspection
+must be positive (values `<= 0` are rejected at load); pages beyond the cap
+return `incomplete = true` with `code = cursor_max_offset_exceeded` and drafts
+fail closed instead of completing. Inspection
 `timeout-seconds` must be 1..120 and `max-output-bytes` 1..1048576 at load.
 Drafts require an explicit state root (no temporary fallback); corrupt attempt
 state fails `rate_state_unavailable`; `@site-default` is the only test-policy
@@ -1694,10 +1710,11 @@ Open aliases intersect direct grants with load-time validated candidate pairs;
 invalid candidates are excluded from discovery and return `not_found`.
 Inspection, draft and discovery capabilities require at least one visible
 queue, so anchor-only and alias-only clients advertise no inspection. Shared
-preview and `/shared` compare the frozen deployment identity digest, so
-rotating the pin, `home_base` or `container.storage-root` reports
-`settings_conflict`/`shared_profile_conflict` and creates a new shared plan
-after the old job terminates. `shared-create = true` is rejected at load unless
+preview and `/shared` compare the frozen deployment identity digest and the
+persisted login/compute provision-env hooks against recomputed current values,
+so rotating the pin, `home_base`, `container.storage-root` or either hook
+reports `settings_conflict`/`shared_profile_conflict` and creates a new shared
+plan after the old job terminates. `shared-create = true` is rejected at load unless
 the target has a pinned runnable shared queue, positive target/queue max-jobs,
 `shared-use = true` and a named default-environment grant.
 Non-Slurm targets may opt into `native_access = true` (strict boolean default

@@ -118,8 +118,13 @@ omit the bundle and advertises no preview or submit. Canonical
 `container.storage-root` and `home_base` must be absolute safe paths: load
 rejects relative paths, `$HOME`/`~`, control or disallowed characters, `.`/`..`
 components and repeated slashes, and normalizes one trailing slash away.
-`bundle.deploy-dir` keeps its `$HOME`/`~` expansion. Non-Slurm v2 targets keep
-the existing container and native-access rules.
+`bundle.deploy-dir` accepts an absolute path or exact `$HOME`/`~` prefixes and
+uses the same canonical policy: reject relative paths, control/disallowed
+characters, `.`/`..` components, repeated slashes and the filesystem root `/`,
+normalize one trailing slash away (double trailing `//` rejected), and reject
+any overlap with the target state path at config load and in the runtime
+deployment-layout helper. Non-Slurm v2 targets keep the existing container and
+native-access rules.
 
 ### 3.2 Queue policy and nested limits
 
@@ -168,6 +173,9 @@ run legacy provisioning. State/deploy path overlap with configured environment
 homes (`home_base`, `host_home`) or environment directories is rejected at
 config load, by the deployment layout helper and by the shell helpers (which
 also reject home overlap with storage, environment, image and writable paths).
+The deploy directory must not overlap the target state path either, and root `/`
+overlaps every absolute path (an absolute root home or root deploy path is
+rejected or fails closed).
 
 Nested queue limits are the canonical v2 form:
 
@@ -462,9 +470,12 @@ max-total-gpus = 8
   `container.storage-root`, `container.host_home` or target `clean_home`
   reports `settings_conflict` with no shared reuse, and `/shared` returns
   `shared_profile_conflict` (409) while the old job stays active; after it
-  terminates a new shared plan and job are created. Prior frozen identities
-  that lack `host_home` or `clean_home` fail closed for shared reuse and
-  reconstruction.
+  terminates a new shared plan and job are created. Reuse also compares the
+  persisted `COMPUTEMCP_PROVISION_ENV` and `COMPUTEMCP_COMPUTE_PROVISION_ENV`
+  hook strings for both stages against the values recomputed from current
+  config, so editing either hook after reload reports the same conflict even
+  when sbatch/srun argv is unchanged. Prior frozen identities that lack
+  `host_home` or `clean_home` fail closed for shared reuse and reconstruction.
 - `resource_limits.<pool>` narrows pool maxima using the five resource
   dimensions; omitted dimensions inherit and a client value may exceed a
   partition cap as long as it does not exceed the pool maximum. Effective
@@ -922,10 +933,15 @@ Cache and pagination:
   `max <= 500` enforced at load). Effective page size is `min(default, max)`.
   Cursors are opaque, HMAC-signed, bound to principal, operation, target,
   filter digest, policy revision, observed_at and a digest of the bound row
-  set, expire after 600 s, and are bounded by the maximum offset (10000).
-  Refetching a different row set or observed_at for the same cursor fails as
-  `invalid_request`. Invalid, foreign, tampered, expired or out-of-range
-  cursors fail with the same `invalid_request` error.
+  set, expire after 600 s, and are bounded by `pagination.cursor-max-offset`
+  (default 10000; requires a positive integer, `<= 0` rejected at load).
+  When rows remain beyond the offset cap the page returns
+  `incomplete = true` with `code = cursor_max_offset_exceeded` and no next
+  cursor rather than reporting a complete result set; draft association
+  enumeration treats such a page as incomplete and fails closed instead of
+  completing from partial rows. Refetching a different row set or observed_at
+  for the same cursor fails as `invalid_request`. Invalid, foreign, tampered,
+  expired or out-of-range cursors fail with the same `invalid_request` error.
 - Remote failures (truncated, control characters, oversized, timeout,
   unavailable, unsupported capability or missing helper) fail closed with no
   partial rows and no cache write. Malformed ordinary rows are isolated with
@@ -933,7 +949,9 @@ Cache and pagination:
   coalesced (single-flight) per cache key so concurrent callers share one
   remote fetch; cache entries are bounded globally (256) and per principal
   (64) with LRU eviction that cannot evict another principal's entries. Every
-  inspection request, including a cache hit, consumes the rate budget.
+  inspection request, including a cache hit, consumes the rate budget. Each
+  rate decision binds the request's exact policy snapshot explicitly under a
+  lock, so a concurrent reload cannot change limits mid-decision.
 - Remote record expansion is bounded separately from the raw helper stdout
   budget: parsed records are accepted up to 8 MiB and 50000 records even when
   escaping JSON expands well beyond the 256 KiB helper response line budget.
@@ -1023,9 +1041,11 @@ Draft store and bounds: drafts live under `<gateway-state-root>/drafts/` with
 restrictive permissions (directory 0700, files 0600), opaque ids, default
 30-minute lifetime, at most 8 live drafts per principal per source target, 16
 total live drafts per principal, at most 8 revisions per draft. Per-principal
-index files (`.index-<sha256>.json`) avoid scanning other principals, and
-expired or revoked records are pruned from the store/index after a 3600 s
-grace period. The draft service requires an explicit state root (argument,
+index files (`.index-<sha256>.json`) are advisory: record files are
+authoritative, so listing reconciles valid untracked `draft-*.json` files back
+into their principal index, surfaces expired untracked orphans for the normal
+prune pass, and rebuilds an unreadable index. Expired or revoked records are
+pruned from the store/index after a 3600 s grace period. The draft service requires an explicit state root (argument,
 inherited producing service/job store, or `COMPUTEMCP_STATE_DIR`) with no
 temporary fallback; a corrupt/unreadable attempts ledger fails closed with
 `rate_state_unavailable` before any scheduler call. Expired, revoked, edited,
@@ -1046,7 +1066,8 @@ enumeration reads `own_associations` across all pagination pages, skips
 policy, and fails closed (falling back to policy candidates, without guessing)
 when a page is unavailable, repeats a cursor, or never completes within the
 1024-page bound. Path collision checks detect equal or ancestor/descendant
-overlap with other targets' home/storage/host_home/deploy paths and report an
+overlap with other targets' home/storage/host_home/deploy paths, with root `/`
+overlapping every absolute path, and report an
 `unresolved: <field> path collision with another target` marker without
 revealing the foreign target name.
 
@@ -1223,11 +1244,12 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   a same-UID process inside the container. Keep the storage-root state/settings
   tree disjoint from every host home mounted into the container (the resolved
   `home_base`/`clean_home` path, `host_home` and environment paths): neither may
-  be equal, an ancestor or a descendant of the other. Config load and the
-  deployment layout helper reject this state/deploy overlap with configured
-  homes/environments (and the helper also rejects a home base inside
-  image/writable roots); same-UID protection still relies on that separation
-  plus 0600/0700 modes. Immediately before
+  be equal, an ancestor or a descendant of the other, and root `/` overlaps
+  every absolute path. Config load and the deployment layout helper reject
+  this state/deploy overlap with configured homes/environments, reject a deploy
+  directory that overlaps the target state path or is root `/`, and the helper
+  also rejects a home base inside image/writable roots; same-UID protection
+  still relies on that separation plus 0600/0700 modes. Immediately before
   transport submit, after all capability awaits and with no await gap, dispatch
   rechecks the current snapshot revision, plan/record identity and frozen
   preset binding digests; a reload or policy change aborts the pending intent
@@ -1243,7 +1265,9 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   `computemcp-provision.sh prepare` stage (operator login hooks applied once
   before Slurm/prerequisite detection, ensure/build container, durable job
   state, protected `srun-<system>.settings`) **before** invoking fixed
-  `sbatch`. A prepare or settings failure rejects the submission
+  `sbatch`. The lifecycle timeout reserves up to 10 s for sbatch after prepare
+  (leaving at least 1 s for prepare); sbatch is capped at 10 s with a 1 s
+  floor, so prepare cannot consume the whole budget. A prepare or settings failure rejects the submission
   without calling `sbatch`, so an allocation can never exist without the
   settings needed to start its container. `TEST_ONLY` never requires or creates
   settings, never runs `prepare`, and never allocates.
@@ -1389,15 +1413,24 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   allowed. Operator pending-trust adoption applies the same check before any
   config pin or record write and raises `ManagedBindingError` code
   `cluster_mismatch` on mismatch. At submission the configured `cluster_id` is
-  passed as the expected cluster: a helper/transport `ok` acknowledgment
-  returning a different cluster is best-effort cancelled with the returned
-  cluster and rejected with HTTP 409 `cluster_mismatch` (no charged record).
-  The real helper returns `inconclusive` `cluster_mismatch` and writes no
-  cluster-side `jobid` state file on that mismatch, so the outcome stays
-  uncertain (`submission_unknown`, charge kept) and reconciles instead of
-  claiming a definitive rejection; lower-level managed submit also detects a
-  returned-cluster mismatch, records `uncertainty_code = cluster_mismatch` and
-  raises uncertain. A matching cluster is accepted normally.
+  passed as the expected cluster. A helper/transport `ok` acknowledgment
+  returning a different cluster is cancelled through a bounded cluster-scoped
+  CANCEL (`--clusters=<returned cluster>`): only a proven cancel rejects with
+  HTTP 409 `cluster_mismatch` and releases the reservation. The real helper
+  preserves the parsed scheduler id and returned cluster, attempts a safe
+  cluster-scoped `scancel`, writes no cluster-side `jobid`/`cluster` state
+  files, and returns `inconclusive` `cluster_mismatch` with an
+  `uncertain = true`/`charged = true` record whose `cancel_unproven = true`
+  (accepted `scancel` is not terminal proof; unavailable, rejected, timed-out
+  or ambiguous cancels are also unproven). The gateway treats
+  `cancel_unproven = true` as unproven, retries the bounded CANCEL, and only a
+  proven cancel yields 409 rejection/uncharge; otherwise it retains the
+  accepted binding (scheduler id and returned cluster) as a charged uncertain
+  record with `uncertainty_code = cluster_mismatch` (`submission_unknown`, HTTP
+  503) until authoritative reconciliation or operator action. A helper
+  `inconclusive` `cluster_mismatch` without a usable allocation binding marks
+  the submission uncertain with `uncertainty_code = cluster_mismatch`. A
+  matching cluster is accepted normally.
 - Managed records with a missing/incomplete frozen settings or binding fail
   closed (`incomplete_binding`/`managed_binding_missing`): no old stage
   attach is attempted, no duplicate submission is dispatched, and container
@@ -1511,10 +1544,12 @@ it stages and validates the merged include graph in a temporary directory using
 the real loader, checks target/include collisions, path safety and
 file/directory permission bits (no group/world-writable bits, directory owned
 by the configuration owner or root), symlink rejection, and UID/GID ownership,
-and shows a diff. For a non-root caller the configuration file must be owned by
-the current user; existing include directories must be owned by the config
-owner or root and not group/world-writable; an existing destination fragment
-must be owned by the config owner. The installer preserves the config owner
+and shows a diff. The configuration root directory and existing include
+directories must be owned by the config owner or root and must not be
+group/world-writable; the configuration file itself must not be
+group/world-writable. For a non-root caller the configuration file must be
+owned by the current user; an existing destination fragment must be owned by
+the config owner. The installer preserves the config owner
 UID/GID: new fragments, backups and any replacement root file are written with
 the config owner's UID/GID (fchown attempts fail closed if ownership cannot be
 matched; backup/fragment owner mismatches are rejected). Run it as the gateway
@@ -1794,7 +1829,11 @@ inventory leakage. Missing/closed direct or mux routes return
 `route_not_connected` (unavailable) for inspection/operation calls, while
 missing manifests, tools or bundle configuration remain
 `operator_action_required`. Access/grant changes that revoke a client close its
-open PTY sessions on reload; token-only rotation keeps existing sessions.
+open PTY sessions on reload; token-only rotation keeps existing sessions. On
+reload, all sessions/PTYs for revoked or access-changed clients are detached
+and marked closed synchronously before any teardown await, and every PTY/session
+operation rechecks the current target existence and client target grant (a
+revoked or removed target returns the hidden session-not-found path).
 
 Error mapping for new interfaces:
 
@@ -1816,7 +1855,7 @@ Error mapping for new interfaces:
 | Dispatch authorization for a record that is no longer a reserved intent (or is already terminal) | 409 `already_dispatched` (or `job_terminal`); no second submission and no resubmit; idempotent request-id replay returns the original record. |
 | Plan resource vector is invalid or unpriced | 422 `invalid_resources`; no admission. |
 | Durable intent/settings write fails (for example disk full) | 503 `state_write_failed`; fail closed with no persisted charge or leftover job directory; retry after fixing storage. |
-| Installer apply omits expected revision, or helper/request verification fails | 400 `expected_revision_required` for HTTP/local installer apply without `expected_revision`; `settings_mismatch` (unavailable) when a frozen settings file differs from the request or was tampered with; `constraint_mismatch`/`untrusted_script` for rendered argv/partition/account/QoS/resources/job-name or script mismatches; `cluster_mismatch` on unexpected scheduler cluster ack (see cluster policy); `confirmation_required` for missing/wrong apply digest; `lock_busy` for a held `<config>.lock`. |
+| Installer apply omits expected revision, or helper/request verification fails | 400 `expected_revision_required` for HTTP/local installer apply without `expected_revision`; `missing_constraints`/`partition_required` when v2 SUBMIT omits the non-null plan constraints or partition binding (no legacy omission path); `settings_mismatch` (unavailable) when a frozen settings file differs from the request or was tampered with (including either provision-env hook); `constraint_mismatch`/`untrusted_script` for rendered argv/partition/account/QoS/time/resources/job-name or script mismatches; `cluster_mismatch` on unexpected scheduler cluster ack (only a proven cancel yields 409 rejection; unproven cancel keeps a charged uncertain record, see cluster policy); `confirmation_required` for missing/wrong apply digest; `lock_busy` for a held `<config>.lock`. |
 | Direct/mux route is closed versus deployment/tool configuration is missing | `route_not_connected` for closed/direct/mux unavailable routes; `operator_action_required` when the manifest, tools directory, helper environment or deploy layout is missing/invalid; `route_closed` (409) for canonical shared/private submit before a route is open. |
 | Submission rate state is unavailable/corrupt, or inspection/draft rate state is unavailable | 503 `rate_state_unavailable` (submission admission) or 503 `rate_limit_unavailable` (inspection/draft/test); fail closed without partial state; repair the pool rate state before retrying. |
 | Scheduler submit outcome is lost/ambiguous | 503 with audit code `submission_uncertain` and record `uncertainty_code = submit_uncertain`; charge retained for reconciliation, never automatically retried; use `target-open` to reconcile or admin `job-release` only when confirmed absent. |
@@ -2012,13 +2051,19 @@ a denied managed request.
   The helper composes `PATH` from `COMPUTEMCP_SLURM_TOOLS_DIR` (one checked
   trusted absolute directory, first), `COMPUTEMCP_SLURM_PATH` (checked
   colon-separated trusted absolute site directories), then
-  `/usr/local/bin:/usr/bin:/bin`, deduplicated. `COMPUTEMCP_SLURM_CONF` (one
+  `/usr/local/bin:/usr/bin:/bin`, deduplicated. The helper and mux require
+  every `COMPUTEMCP_SLURM_PATH` entry to be an existing directory owned by the
+  current user or root and not group/world-writable (same as the tools
+  directory); the gateway validates any site entry visible on its own host the
+  same way and accepts remote-only entries for helper-side validation.
+  `COMPUTEMCP_SLURM_CONF` (one
   checked absolute slurm.conf path) is exported to scheduler children as
   `SLURM_CONF`; inherited `SLURM_*`, `SBATCH_*`, shell startup hooks and loader
-  overrides are stripped, and invalid path settings fail closed as
-  `tool_path_invalid`/unavailable. The gateway reads these variables from its
-  own process environment (no TOML fields), accepts
-  `COMPUTEMCP_SLURM_HELPER_PATH` as an alias for `COMPUTEMCP_SLURM_PATH`, and
+  overrides are stripped, and invalid path/ownership/mode settings fail closed
+  as `tool_path_invalid`/unavailable. The gateway reads these variables from its
+  own process environment (no TOML fields), rejects the removed
+  `COMPUTEMCP_SLURM_HELPER_PATH` alias fail-closed (use
+  `COMPUTEMCP_SLURM_PATH`), and
   wires them into the direct helper and persistent mux helper. Scheduler
   projections use the parser v4 `0x1F`
   delimiter for squeue and squeue-binding rows, isolate malformed ordinary rows
@@ -2057,10 +2102,18 @@ a denied managed request.
   requires the canonical job name `computemcp-<job_id>`, the canonical
   `--comment` correlation token, the trusted script bound to the protected
   settings path, the exact allowed settings mapping and path/state consistency,
-  verifies the frozen settings file against the request, binds partition,
-  account, QoS, rendered argv template and the resource vector (including
-  `ntasks`/`ntasks-per-node` multipliers, exclusive, CPU/GPU and memory
-  projections), runs the fixed login `prepare` stage before `sbatch`, and
+  and non-null validated plan `constraints` plus a non-null `partition`
+  binding (missing fields fail closed with `missing_constraints`/
+  `partition_required`; there is no legacy omission path). It verifies the
+  frozen settings file against the request (including exact
+  `COMPUTEMCP_PROVISION_ENV`/`COMPUTEMCP_COMPUTE_PROVISION_ENV` hook values;
+  `COMPUTEMCP_HOST_HOME` is resolved per job), binds partition,
+  account, QoS, walltime, rendered argv template and the resource vector
+  (including `ntasks`/`ntasks-per-node` multipliers, exclusive, CPU/GPU and
+  memory projections) against both the request constraints and frozen settings,
+  runs the fixed login `prepare` stage before `sbatch` with the timeout's
+  sbatch reserve (up to 10 s, leaving at least 1 s for prepare; sbatch capped
+  at 10 s with a 1 s floor), and
   verifies the resulting protected settings file. Frozen settings are
   authoritative: any tampered/mismatched on-disk or request value fails closed
   (`settings_mismatch`/`constraint_mismatch`). ATTACH/DETACH validate the same
@@ -2071,9 +2124,10 @@ a denied managed request.
   shell startup lines before a single complete trailing JSON object, but
   rejects trailing content, control characters, duplicate keys and non-finite
   JSON numbers; helper records are mapped fail-closed. `COMPUTEMCP_SLURM_TOOLS_DIR`
-  must be an absolute existing directory owned by the helper account or root with no
-  group/world write bits; foreign-owned or group/world-writable tools
-  directories fail closed.
+  and every `COMPUTEMCP_SLURM_PATH` site directory must be an absolute existing
+  directory owned by the helper account or root with no group/world write
+  bits; missing, foreign-owned or group/world-writable tools/site directories
+  fail closed.
 - Mux mode speaks protocol 3 with minimum protocol version 3. VERSION carries
   the typed capability set `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`,
   `CANCEL`, `ATTACH` and `DETACH`; negotiated capabilities are the
@@ -2163,9 +2217,12 @@ Before enabling a site, verify that:
   home. Config load, the bundle deployment layout helper and the shell
   container/provision helpers reject equal or nested state/deploy path overlap
   with configured homes/environments (including home overlap with
-  storage/environment/image/writable paths). Set
-  `COMPUTEMCP_SLURM_TOOLS_DIR` to a directory owned by the helper user or root
-  (not a foreign owner) with no group/world write bits. Same-UID semantics still
+  storage/environment/image/writable paths), and the deploy directory must not
+  overlap the target state path or equal root `/`. Set
+  `COMPUTEMCP_SLURM_TOOLS_DIR` and every `COMPUTEMCP_SLURM_PATH` site directory
+  to an existing directory owned by the helper user or root (not a foreign
+  owner) with no group/world write bits; the mux and typed helper recheck
+  existence immediately before each launch. Same-UID semantics still
   apply: state and settings files remain protected by path separation and mode
   0600 rather than by UID isolation inside the container.
 - The route and mux behavior works under the site's `MaxSessions` and
@@ -2212,7 +2269,7 @@ Before enabling a site, verify that:
 | Maximum stale display for partitions/jobs/discovery | 300 s with `stale = true`; accounting, diagnose and own associations never stale |
 | New JSON request body maximum | 65536 bytes |
 | New response maximum / draft artifact response maximum | 262144 / 1048576 bytes |
-| Pagination default / maximum / cursor TTL / max offset | `pagination.default` / `pagination.max` (defaults 100 / 500; configurable positive integers with `max >= default` and `max <= 500` enforced at load; effective page size `min(default, max)`) / 600 s / 10000 |
+| Pagination default / maximum / cursor TTL / max offset | `pagination.default` / `pagination.max` (defaults 100 / 500; configurable positive integers with `max >= default` and `max <= 500` enforced at load; effective page size `min(default, max)`) / 600 s / 10000 (`cursor-max-offset` requires a positive integer; exceeding it returns `incomplete = true`/`cursor_max_offset_exceeded` and drafts fail closed) |
 | Draft lifetime | 30 min |
 | Live drafts per principal per source / total per principal | 8 / 16 |
 | Revisions per draft | 8 |
@@ -2239,7 +2296,7 @@ Before enabling a site, verify that:
 | Queue limits | Nested `limits.nodes`/`limits.time` mandatory; optional `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted and pin when explicit; `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms and mixed spellings rejected |
 | Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema-4 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
 | Admin and native access | `admin = true` explicit, never implied by wildcard; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
-| Draft/test/deployment | Drafts use per-principal index, 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3 (schema 4 for locked preset jobs) and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes is rejected at load/layout; draft installer preserves config owner UID/GID and validates ownership; state/draft dirs 0700 and files 0600 |
+| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars) so rotating a client key blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3 (schema 4 for locked preset jobs) and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
 
 ## 11. Compatibility and clean start
 
@@ -2461,9 +2518,10 @@ Operator-only site checklist, separate from automated tests:
   unless each stage initializes the module system explicitly (for example
   `source /etc/profile.d/modules.sh`); never inherit the full login environment
   as a workaround. Confirm gateway helper environment wiring
-  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
-  `COMPUTEMCP_SLURM_CONF`), `HOME` derivation from the account database, and
-  stripped inherited `SLURM_*`.
+  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` — the removed
+  `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected — and `COMPUTEMCP_SLURM_CONF`),
+  site-directory ownership/mode checks, `HOME` derivation from the account
+  database, and stripped inherited `SLURM_*`.
 - Config v2 additional checks: verify Apptainer 1.x/fakeroot, prepared clean
   SIF content and SHA-256, UID/GID and per-client home ownership, Apptainer
   account verification, host-key pin enrollment (`accept-new` with no target
@@ -2594,10 +2652,13 @@ Failure modes and unsupported cases:
   for them. Closed direct/mux routes report `route_not_connected`; missing
   manifests/tools/deploy layouts report `operator_action_required`. Shared-job
   reuse compares the rendered sbatch/srun argv fingerprint (association, stage
-  options and mapped values) in addition to deployment identity and recipe
+  options and mapped values), the persisted `COMPUTEMCP_PROVISION_ENV` and
+  `COMPUTEMCP_COMPUTE_PROVISION_ENV` hooks against current recomputed values,
+  deployment identity and recipe
   build revision (policy revision itself is not compared), queue,
   environment, partition, walltime and resources, so a changed queue
-  account/QoS/stage reports `settings_conflict`/`shared_profile_conflict` rather
+  account/QoS/stage or hook rotation after reload reports
+  `settings_conflict`/`shared_profile_conflict` rather
   than reusing an old profile; the shared creation profile lease auto-renews
   while remote submit is in flight and is released on exit.
 - Containerless targets without `native_access = true`, `native_access = true`
@@ -2657,7 +2718,7 @@ migration tool. The full schema and examples are in
 | Queue collection | `[targets.<name>.queues.<alias>]`; removed v1 policy tables are rejected. |
 | Runnable software selection | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only. |
 | Recipe precedence | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors. |
-| Required target setup | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root`; targets with any runnable queue also require `[targets.<name>.bundle]`, while discovery-only stub targets may omit it and advertise no preview/submit. `storage-root` and `home_base` must be absolute safe paths validated at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed characters, `$HOME`/`~`; loader normalizes one trailing slash, setup rejects it); `bundle.deploy-dir` accepts only absolute or exact `$HOME`/`~` prefixes. `container.gpus` deduplicates vendors first-seen. |
+| Required target setup | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root`; targets with any runnable queue also require `[targets.<name>.bundle]`, while discovery-only stub targets may omit it and advertise no preview/submit. `storage-root` and `home_base` must be absolute safe paths validated at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed characters, `$HOME`/`~`; loader normalizes one trailing slash, setup rejects it); `bundle.deploy-dir` accepts an absolute or exact `$HOME`/`~` prefix under the same canonical rules and rejects root `/` and state-path overlap at load and runtime layout. `container.gpus` deduplicates vendors first-seen. |
 | TOML schema | Exact TOML types and bounded ranges: booleans require `true`/`false`, integers reject booleans and strings, array/argv fields reject bare strings, non-finite numbers (`nan`/`inf`/`-inf`) and negative timeouts reject, and errors name the config path. |
 | Resource pool caps | On a referenced pool, `.partitions.<physical>` caps must name a partition used by a canonical queue or stub on that pool; unused or unknown caps fail load; unreferenced pools keep caps. |
 | Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
@@ -2667,7 +2728,7 @@ migration tool. The full schema and examples are in
 | Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` admin-route identity with no grant widening; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or v1 grant lists. |
 | Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
 | Environment selection | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback. |
-| Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation with `shared-create = true` validated at load; preview and `/shared` compare the frozen deployment identity digest including `container.host_home` and target `clean_home` so pin/`home_base`/`storage-root`/`host_home`/`clean_home` rotation reports `settings_conflict`/`shared_profile_conflict` and creates a new plan after the old job terminates; prior identities lacking the new fields fail closed; no overrides/root/home/env switching. |
+| Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation with `shared-create = true` validated at load; preview and `/shared` compare the frozen deployment identity digest including `container.host_home` and target `clean_home`, and compare persisted login/compute provision-env hooks against recomputed current values, so pin/`home_base`/`storage-root`/`host_home`/`clean_home` or hook rotation reports `settings_conflict`/`shared_profile_conflict` and creates a new plan after the old job terminates; prior identities lacking the new fields fail closed; no overrides/root/home/env switching. |
 | Deployment paths | `S/<target>/queues/<queue>/environments/<environment>/{images/<generation>,identity,writable/<generation>,home}` with explicit `home_base` fallback and per-client homes; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`); login prepare/configure take the writable-sandbox lock before any generation/build/configure/home write. |
 | Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init. |
 | Host trust | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed. |

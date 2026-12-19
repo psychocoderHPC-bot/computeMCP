@@ -117,17 +117,22 @@ or unlisted options) and a total `ntasks` must divide evenly by the node count;
 `#SBATCH`/`#PBS`/`#BSUB` directives are rejected. Test-policy associations use
 only the literal `@site-default` sentinel for site defaults (concrete names
 never widen; sentinels skipped in draft candidate expansion); inspection
-timeout/max-output and `pagination.max <= 500` are enforced at load; duration
+timeout/max-output, `pagination.max <= 500` and positive
+`pagination.cursor-max-offset` (cursor-cap pages report `incomplete = true`/
+`cursor_max_offset_exceeded`, drafts fail closed) are enforced at load; duration
 text is bounded and memory parsing is exact rational; target `login` key,
 `provision_command` on canonical Slurm targets, `exclusive` queue node-shape
-mismatch, and state/deploy overlap with configured homes/environments are
+mismatch, and state/deploy overlap with configured homes/environments or
+deploy-dir with state (root `/` rejected) are
 rejected. Client-proposed draft associations stay provisional until an admin
 confirms them (clients cannot self-confirm; export/installer blocked until
 confirmed; legacy drafts fail `stale_draft`); installer shares `<config>.lock`,
 preserves/checks config owner UID/GID and retains referenced fragments/backups
 on failed rollback. Optional
-Slurm helper wiring (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` or
-`COMPUTEMCP_SLURM_HELPER_PATH`, `COMPUTEMCP_SLURM_CONF`) is gateway process
+Slurm helper wiring (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`,
+`COMPUTEMCP_SLURM_CONF`; the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is
+rejected, and tools/site directories require existing root/helper-owned
+directories without group/world write bits) is gateway process
 environment only, not TOML. All shipped TOML examples set explicit target provisioning
 (container/bundle or manual provision command); a non-Slurm native host needs
 the explicit strict `native_access = true` opt-in and runs unsandboxed as the

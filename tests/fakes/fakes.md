@@ -437,7 +437,12 @@ protocol-2 typed path. This recording fake models the transport/capability
 envelope only; it does not reproduce the real helper's deep per-job
 settings/argv/resource binding (`settings_mismatch`, `constraint_mismatch`,
 canonical job-name, `ntasks`/`n` mapping, `#PBS`/`#BSUB` directive rejection,
-cluster ack mismatch) or tools-directory ownership checks. Tests for those use
+required v2 SUBMIT non-null constraints/partition and
+`missing_constraints`/`partition_required`, cluster-scoped cancel evidence with
+`cancel_unproven`, cluster ack mismatch) or tools/site PATH directory
+ownership/write-bit checks. In particular the thin `session.submit` wrapper
+above sends the minimal envelope keys; the shipped bundle/helper enforce the
+v2 SUBMIT binding. Tests for those use
 the shipped `computemcp-slurm-ops.py` against the fake scheduler executables,
 and gateway tests configure explicit `RecordingSlurmHelper.set_result(...)`
 responses for status/code paths. Gateway helper-response decoding accepts

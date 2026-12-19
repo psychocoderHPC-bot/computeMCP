@@ -119,9 +119,12 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `computemcp-slurm-ops.py` helper (or mux protocol v3 typed streams) with
   typed JSON, fixed executable paths, fixed scheduler templates, a clean
   environment (`TZ=UTC`) and bounded output/timeouts. Optional gateway-process
-  `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
-  `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF` prepend trusted
-  tool/site directories to helper and scheduler `PATH`, derive `HOME` from the
+  `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (the removed
+  `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected fail-closed) and
+  `COMPUTEMCP_SLURM_CONF` prepend trusted
+  tool/site directories to helper and scheduler `PATH`; tools and site
+  directories must be existing directories owned by the helper account or root
+  without group/world write bits, derive `HOME` from the
   account database, map the explicit conf to `SLURM_CONF`, and keep inherited
   `SLURM_*` stripped. The runner drains stdout
   and stderr concurrently, parses machine records only from stdout and
@@ -136,10 +139,16 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   numeric cancel fallback; capability gates also fail closed with
   `stale_policy` when a reload removed the target. Canonical Slurm targets are
   route-open only and reject `provision_command` at config load; submit passes
-  the configured `cluster_id` as expected cluster, best-effort cancels and
-  returns 409 `cluster_mismatch` on an ok-ack mismatch (real-helper
-  inconclusive `cluster_mismatch` writes no state `jobid` and stays uncertain;
-  managed submit records `uncertainty_code = cluster_mismatch`). A configured
+  the configured `cluster_id` as expected cluster. An ok-ack cluster mismatch
+  is handled through a bounded cluster-scoped CANCEL: only a proven cancel
+  returns 409 `cluster_mismatch` and uncharges. The real helper preserves the
+  parsed scheduler id and returned cluster, attempts a safe cluster-scoped
+  `scancel`, writes no cluster-side `jobid`/`cluster` state files, and returns
+  `inconclusive` `cluster_mismatch` records with `uncertain`, `charged` and
+  `cancel_unproven = true`; the gateway treats that as unproven, retries the
+  bounded CANCEL, and otherwise keeps the accepted binding as a charged
+  uncertain record with `uncertainty_code = cluster_mismatch` until
+  reconciliation or operator action. A configured
   route/config
   `cluster_id` scopes `sacct` accounting and `sacctmgr` `own_associations`
   (`--clusters=<cluster>` or `where cluster=<cluster>`), never `sinfo`/`squeue`
@@ -432,7 +441,14 @@ be owned by the helper account or root and not group/world-writable. Managed
 canonicalized to `ntasks`; order-sensitive plan digest versus semantic policy
 revision), reject submission-only options and `#PBS`/`#BSUB`/`#SBATCH` script
 directives, and SUBMIT/ATTACH/DETACH bind partition/account/QoS/argv/resources
-to the authoritative frozen settings with `settings_mismatch` on mismatch.
+to the authoritative frozen settings with `settings_mismatch` on mismatch
+(including exact login/compute provision-env hooks). v2 SUBMIT requires a
+non-null validated `constraints` mapping and `partition` binding
+(`missing_constraints`/`partition_required`; no legacy omission path) and
+validates them against the frozen settings; the helper reserves a bounded
+sbatch window after the prepare stage. `COMPUTEMCP_SLURM_TOOLS_DIR` and every
+`COMPUTEMCP_SLURM_PATH` site directory require an existing directory owned by
+the helper account or root without group/world write bits.
 Transport concurrency semaphores bound lifecycle and inspect at 4 and
 TEST_ONLY at 1 per session/multiplexer; closed direct/mux routes report
 `route_not_connected` while missing manifests/tools/deploy layout report
@@ -452,7 +468,10 @@ performs durable pool admission and rate limiting before any remote call.
 diagnosis operations, applies per-principal cache, signed pagination and
 concurrency bounds, and fails closed on unavailable or malformed data.
 `slurm_draft.py` stores immutable, bounded-lifetime draft revisions with a
-per-principal index and 3600 s prune grace, runs the dedicated TEST_ONLY path
+advisory per-principal index and 3600 s prune grace (listing reconciles valid
+untracked records and prunes expired orphans; the source revision digests all
+render-affecting target inputs, so rotating a client key blocks stale
+export/install), runs the dedicated TEST_ONLY path
 with a cross-draft rolling attempt ledger (global `[drafts]` defaults inherited
 when test-policy limits are omitted, dynamic concurrency semaphore, exact zero
 grace) without touching the job manager, and renders redacted agent artifacts
@@ -464,8 +483,11 @@ self-confirm; legacy drafts fail `stale_draft`); export/installer preview/apply
 reject unresolved artifacts. Test-policy matching uses the literal
 `@site-default` sentinel (concrete names never widen; sentinels skipped in
 candidate expansion), `own_associations` pagination is read completely and
-fails closed otherwise, and path-collision markers omit foreign target names.
-The installer shares the persistent `<config>.lock`, inserts includes with a
+fails closed otherwise (including on `incomplete`/`cursor_max_offset_exceeded`
+cursor-cap pages), and path-collision markers omit foreign target names while
+root `/` overlaps every absolute path. The installer shares the persistent
+`<config>.lock`, rejects root/include group/world-write bits and unsafe owners,
+inserts includes with a
 TOML-aware rewrite, validates/preserves config owner UID/GID and path safety,
 and retains referenced fragments/backups on failed rollback.
 Dispatch persists a durable lease with a unique `dispatch_owner` while
@@ -488,12 +510,15 @@ target/deployment identity metadata, and capability gates fail closed with
 target and re-check the route-only gate under the target lock.
 Canonical Slurm targets are route-open only and reject `provision_command`
 (config load); shared reuse compares rendered sbatch/srun argv fingerprints,
+persisted login/compute provision-env hooks against current recomputed values,
 deployment identity and recipe build revision (not the policy revision itself)
-so association/stage/identity rotation conflicts instead
+so association/stage/identity/hook rotation conflicts instead
 of reusing an old job, with an auto-renewing/released shared profile file
 lease. Detached ready jobs report `detached: true` and reattach via ATTACH on
 next exec/file/PTY use; shutdown/target-stop detach concurrently under 5 s.
-Rate limits clamp future-dated events after clock step-back and divide the
+Rate limits clamp future-dated events after clock step-back, bind each
+decision to the request's exact policy snapshot under a lock so a concurrent
+reload cannot change limits mid-decision, and divide the
 pool limit dynamically/fairly across active principals while retaining the
 aggregate cap. Corrupt-state scope uses surviving target/pool metadata, stale
 `.tmp-*` job staging dirs are pruned after 1 h, and parsed inspection records
@@ -534,18 +559,29 @@ rotating either yields shared-reuse conflict and prior identities lacking those
 fields fail closed. State/deploy paths that equal or nest configured
 environment homes (`home_base`, `host_home`) or environment paths are
 rejected at config load, in the layout helper and by shell/container helpers;
-the helpers also reject home overlap with storage, environment, image and
+the deploy directory must not overlap the target state path or equal root `/`,
+and root `/` overlaps every absolute path; the helpers also reject home overlap
+with storage, environment, image and
 writable paths. Same-UID protection relies on that separation plus 0600/0700
 modes. Reload advances the
 per-target generation and closes the old route/job/SFTP/PTY/forward state for
 connection-affecting target changes (next request redials with new config),
-preserves unchanged targets, and closes PTYs for revoked clients; canonical
+preserves unchanged targets, and synchronously detaches and marks closed all
+PTY/session state for revoked or access-changed clients before any teardown
+await; every PTY operation rechecks current target existence and client target
+grants, and token-only rotation keeps sessions. Canonical
 Slurm targets reject `provision_command` and are route-open only; shared
 creation/profile handles use an auto-renewing/released file lease and compare
-rendered argv fingerprints. Config writers share persistent sidecar locks
-(`<config>.lock`, `<token>.lock`); failed writes restore bytes and keep the
+rendered argv fingerprints plus provision-env hooks. Config writers share
+persistent sidecar locks
+(`<config>.lock`, `<token>.lock`); setup/add-target use a bounded wait on the
+same `<file>.lock` files (default 10 s, `COMPUTEMCP_LOCK_WAIT_SECONDS`
+override, reentrant canonical order; entry config held across the transaction,
+bootstrap then token/operator-token and target include locks, add-target the
+target include lock); failed writes restore bytes and keep the
 lock file for cross-process flock; draft installer preserves/checks config
-owner UID/GID and retains referenced fragments/backups on failed rollback.
+owner UID/GID and rejects root/include group/world-write bits, retains
+referenced fragments/backups on failed rollback.
 Structured `slurm_audit` JSON records cover preview/submit/shared/inspection/
 draft/test/diagnose/connect/open/refresh/cancel/detach/exec/sessions/files/
 reload with correlation id, duration and resource vector; retention belongs to
@@ -577,7 +613,8 @@ positive client `resource_limits` memory as integer MiB, and zero
 pool-partition/client memory as `"0"`, rejects trailing
 slashes and non-canonical deployment paths while the loader normalizes one
 trailing slash, accepts only absolute or exact `$HOME`/`~` bundle deploy
-prefixes, quotes literal dotted identifiers, updates root `include` keys with a
+prefixes under the same canonical policy (rejecting `.`/`..`, `//`, root `/`
+and state overlap), quotes literal dotted identifiers, updates root `include` keys with a
 TOML-aware rewrite preserving comments/quoting and multiline forms, and rolls
 back existing files when bootstrap fails (including `--force` and malformed
 token files). Client-append writers restore the original config on any
@@ -681,12 +718,15 @@ before waiting on the scheduler. Rate-limit state and immutable draft revisions
 also live under the gateway state root (`<state_root>/rate/` and
 `<state_root>/drafts/`); rate events are clamped against backward clock steps
 and shared fairly per active principal (lone principal gets the full limit,
-aggregate cap retained). Draft store keeps per-principal index files and prunes
+aggregate cap retained) with each decision bound to its explicit policy
+snapshot. Draft store keeps an advisory per-principal index (list reconciles
+valid untracked records and prunes expired orphans) and prunes
 expired/revoked entries after 3600 s; corrupt state is scoped by surviving
 target/pool metadata so unrelated scopes stay usable. Configuration files and
 token files use persistent shared sidecar locks (`<config>.lock`,
-`<token>.lock`) across all writers, and open PTYs are closed when access is
-revoked on reload.
+`<token>.lock`) across all writers, setup/add-target lock waits are bounded,
+and sessions/PTYs of revoked clients are detached synchronously on reload
+before teardown.
 
 ## Detach versus cancel
 

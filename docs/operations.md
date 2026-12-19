@@ -93,11 +93,15 @@ ownership or permissions of system SSH configuration files to work around this.
 
 Optional managed Slurm helper wiring is read from the gateway process
 environment, not TOML: `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`
-(alias `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF` for direct
-helper and mux launches. The helper composes scheduler `PATH` (tools directory,
+and `COMPUTEMCP_SLURM_CONF` for direct helper and mux launches (the removed
+`COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected fail-closed). The helper
+composes scheduler `PATH` (tools directory,
 site directories, `/usr/local/bin:/usr/bin:/bin`), derives `HOME` from the
 account database, maps `COMPUTEMCP_SLURM_CONF` to child `SLURM_CONF`, and keeps
-inherited `SLURM_*` stripped. Under systemd set these in the unit environment
+inherited `SLURM_*` stripped. Tools and every site directory must be an
+existing absolute directory owned by the helper account or root without
+group/world write bits; invalid or unsafe paths fail closed (`tool_path_invalid`
+/ unavailable). Under systemd set these in the unit environment
 or an `EnvironmentFile`; see
 [configuration.md section 17](configuration.md#17-environment-variables).
 
@@ -208,7 +212,10 @@ the reloaded config; unchanged targets preserve live routes and PTYs, removed
 targets close their resources, and an in-flight container dial racing a reload
 cannot cache the old config. Removing a client grant or client closes open PTY
 sessions for the affected principal at reload; token-only rotation keeps
-existing sessions. A pending
+existing sessions. Sessions/PTYs of revoked or access-changed clients are
+detached and marked closed synchronously before any teardown await, and every
+PTY/session operation rechecks current target existence and the client's
+current target grant. A pending
 dispatch rechecks the current snapshot revision, plan/record identity and
 frozen preset binding digests after capability awaits and with no await gap
 immediately before transport submit; a reload that changes policy aborts the
@@ -269,7 +276,11 @@ writers) share the persistent sidecar `<config>.lock` (token files use
 `<token>.lock`); failed writes restore bytes and keep the lock file so flock
 coordination persists. Setup/add-target lock acquisition is timeout-bounded
 (default 10 s; `COMPUTEMCP_LOCK_WAIT_SECONDS` override) and fails closed before
-writes on timeout/error. `computeMCP-gateway --generate-tokens` validates the
+writes on timeout/error; bootstrap holds the entry config lock across the
+transaction, then acquires token/operator-token locks and target include locks
+(canonical path order, reentrant per thread), while add-target holds the entry
+config lock then the target include lock; invalid/negative/non-finite timeout
+values are rejected. `computeMCP-gateway --generate-tokens` validates the
 full v2 config/include graph with placeholder tokens before minting and writes
 the hash file atomically under `<token>.lock` with mode 0600.
 
@@ -512,7 +523,15 @@ Opening the connection and running a job command are separate operations. Run
 The bundle persists a correlation token before `sbatch` and passes it as
 `--comment=<token>`. If the acknowledgement is lost, the job becomes
 `submission_unknown` and keeps its quota slot. The gateway never resubmits it
-automatically.
+automatically. On an unexpected-cluster `sbatch` acknowledgment the helper
+preserves the parsed scheduler id and returned cluster, attempts a bounded
+cluster-scoped `scancel`, writes no cluster-side `jobid`/`cluster` state files,
+and returns `inconclusive` `cluster_mismatch` with `cancel_unproven = true`.
+The gateway retries a bounded CANCEL scoped to the returned cluster; only a
+proven cancel rejects with 409 `cluster_mismatch` and releases the charge,
+while an unproven cancel keeps a charged uncertain record with the scheduler id
+and cluster (`uncertainty_code = cluster_mismatch`) until reconciliation or
+operator action.
 
 `target-open` runs reconciliation. A record with a persisted scheduler id is
 queried by exact managed record identity and verified binding evidence
@@ -834,6 +853,9 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   `container.host_home` or target `clean_home` reports `settings_conflict` in
   preview and `shared_profile_conflict` (409 on `/shared`) while the old job
   stays active, and a new shared plan and job are created after it terminates.
+  Reuse also compares persisted `COMPUTEMCP_PROVISION_ENV` and
+  `COMPUTEMCP_COMPUTE_PROVISION_ENV` hook strings against recomputed current
+  values, so hook changes after reload conflict even when argv is unchanged.
   Deployment identity reconstruction fails closed for prior frozen identities
   that lack `host_home` or `clean_home`. Never create shared work implicitly
   through connect/refresh/exec/PTY/files.
@@ -1646,13 +1668,17 @@ shield:
   (`home_base`/`clean_home`, `host_home` and environment paths); 0600 settings
   do not protect against same-UID container access through a mounted home.
   Config load, the deployment layout helper and the shell container/provision
-  helpers reject this state/deploy overlap with configured homes/environments. `COMPUTEMCP_SLURM_TOOLS_DIR` must be owned
-  by the helper account or root and not group/world-writable. The local installer
-  checks modes, symlinks, target/include collisions and UID/GID ownership: it
+  helpers reject this state/deploy overlap with configured homes/environments,
+  and reject a deploy directory that overlaps the target state path or equals
+  root `/` (root `/` overlaps every absolute path). `COMPUTEMCP_SLURM_TOOLS_DIR` and every
+  `COMPUTEMCP_SLURM_PATH` site directory must be an existing directory owned by
+  the helper account or root and not group/world-writable. The local installer
+  checks modes, symlinks, target/include collisions and UID/GID ownership
+  including the configuration root directory: it
   rejects a config not owned by the current non-root user, preserves the config
   owner UID/GID for fragments/backups/replacements (failing closed if ownership
-  cannot be matched), and rejects untrusted include directory/destination
-  owners. Run it as the gateway account. Sites that cannot enforce isolation
+  cannot be matched), and rejects untrusted or group/world-writable
+  root/include directories and untrusted destination owners. Run it as the gateway account. Sites that cannot enforce isolation
   keep managed profiles, tests and inspection disabled.
 
 ## HTTP API reference

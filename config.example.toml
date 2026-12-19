@@ -143,7 +143,7 @@ auto_connect = false
 source = "computemcp-container"
 # Site-specific module initialization first; never inherit the login env.
 provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
-# deploy-dir = "$HOME/computemcp/bundle"  # remote dir shared by login and compute
+# deploy-dir = "$HOME/computemcp/bundle"  # canonical path, no root/state overlap, shared by login/compute
 # auto-deploy = true  # upload the bundle when its content marker differs
 
 [targets.rosi.container]
@@ -586,9 +586,10 @@ max-jobs = 1
 # response-max-bytes = 1048576  # draft response size cap
 # inspect-concurrency-per-route = 4  # concurrent inspections per route
 # inspect-concurrency-per-principal = 2  # concurrent inspections per principal
-# Drafts use a per-principal index, 3600 s prune grace after expiry/revocation,
-# an explicit state root, and fail closed on corrupt attempt state
-# (rate_state_unavailable). Client-proposed associations stay provisional until
+# Drafts use an advisory per-principal index (list reconciles valid untracked
+# records and prunes expired orphans), 3600 s prune grace after
+# expiry/revocation, an explicit state root, and fail closed on corrupt attempt
+# state (rate_state_unavailable). Client-proposed associations stay provisional until
 # an administrator confirms them; clients cannot self-confirm, export/installer
 # block unresolved artifacts, and legacy drafts fail stale_draft.
 #
@@ -597,7 +598,7 @@ max-jobs = 1
 # default = 100  # default page size
 # max = 500  # maximum page size; enforced <= 500 at load
 # cursor-ttl-seconds = 600  # cursor lifetime seconds
-# cursor-max-offset = 10000  # maximum cursor offset
+# cursor-max-offset = 10000  # positive maximum offset; cap returns incomplete=true/cursor_max_offset_exceeded
 #
 # Host-key trust: canonical queue environments write accepted pins only to the
 # declaring queue-local environment table under host_key_check = "accept-new"

@@ -304,7 +304,13 @@ computeMCP_target_draft(source_target="rosi", partition="gpu-long", name="rosi-l
 - Draft attempts roll across drafts/revisions (creating a new draft never resets
   the budget); effective limits inherit global `[drafts]` defaults when queue
   test-policy limits are omitted. Corrupt attempt state fails
-  `rate_state_unavailable`; path-collision markers omit foreign target names.
+  `rate_state_unavailable`; path-collision markers omit foreign target names
+  and treat root `/` as overlapping every absolute path. Export/validation
+  rechecks the source revision (covering credentials/host keys, commands,
+  stages, recipe build revisions, limits and names); changing any of them,
+  including rotating a client key, makes older drafts stale (`stale_policy`),
+  and cursor-cap pages (`incomplete = true`/`cursor_max_offset_exceeded`) fail
+  draft enumeration closed.
 
 Scheduler TEST_ONLY validation:
 
@@ -487,11 +493,13 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   Test-policy associations authorize a site-default dimension only through the
   literal `@site-default` sentinel; concrete pairs never widen to site default,
   and sentinels are skipped in draft candidate expansion. Config load enforces
-  inspection timeout/max-output bounds and `pagination.max <= 500`, exact
-  rational memory, bounded durations, full-string identifiers, no target
+  inspection timeout/max-output bounds, `pagination.max <= 500`, positive
+  `pagination.cursor-max-offset` (cursor-cap pages report `incomplete = true`/
+  `cursor_max_offset_exceeded` and drafts fail closed), exact rational memory,
+  bounded durations, full-string identifiers, no target
   `login` key, no `provision_command` on canonical Slurm targets, exclusive
   queue node-shape equality, and no state/deploy overlap with configured homes
-  or environments.
+  or environments (including deploy-dir state overlap and root `/`).
 - Drafts on v2 targets return a canonical local config fragment plus a separate
   proposed grant patch. Pending trust is explicitly marked and host pins, hooks,
   secrets and protected paths are omitted; drafts never install or grant
@@ -567,8 +575,11 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   trusted module-system initialization (no full login environment). Login hooks
   apply once before Slurm/prerequisite detection and for `attach`/`shell`;
   optional gateway helper environment (`COMPUTEMCP_SLURM_TOOLS_DIR`,
-  `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
-  `COMPUTEMCP_SLURM_CONF`) is operator process configuration, not agent input.
+  `COMPUTEMCP_SLURM_PATH`, `COMPUTEMCP_SLURM_CONF`; the removed
+  `COMPUTEMCP_SLURM_HELPER_PATH` alias fails closed, and tools/site
+  directories must be existing directories owned by root/the helper account
+  without group/world write bits) is operator process configuration, not agent
+  input.
 - Config v2 is the only schema; there is no migration tool. Read
   [docs/config-v2.md](../../docs/config-v2.md) for the full v2 schema, clean
   start, rollback, security boundaries, limits and site checklist. All site
@@ -632,7 +643,8 @@ Rules:
   environment grant, and for creation `shared-create = true` plus positive
   target/queue allowances; overrides and queue/walltime fields are rejected
   locally. If the active shared job has different settings (including a changed
-  rendered argv fingerprint/association/stage after reload), the result carries
+  rendered argv fingerprint/association/stage or `COMPUTEMCP_PROVISION_ENV`/
+  `COMPUTEMCP_COMPUTE_PROVISION_ENV` hook after reload), the result carries
   `settings_conflict` and the existing `job_id`; the gateway does not replace
   it and reports `shared_profile_conflict` on creation attempts.
 - `kind="private"` submits a private Slurm job owned by your client and

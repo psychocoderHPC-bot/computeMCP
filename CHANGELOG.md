@@ -209,8 +209,10 @@ semantic versioning.
   widen to site default, legacy `@site-account`/`@site-qos` authorize nothing,
   sentinels are skipped in draft candidate expansion, and drafts use the same
   policy matcher. `own_associations` pagination is read completely and fails
-  closed on unavailable/incomplete/repeated cursors; draft path-collision
-  markers omit foreign target names.
+  closed on unavailable/incomplete/repeated cursors or cursor-cap pages
+  (`incomplete = true`/`cursor_max_offset_exceeded`); draft path-collision
+  markers omit foreign target names and treat root `/` as overlapping every
+  absolute path.
 - Draft store and attempt ledger: per-principal index files, 3600 s prune grace,
   cross-draft rolling attempt ledger keyed per principal/target/partition with
   dynamic global `[drafts]` defaults inherited when queue test-policy limits
@@ -248,18 +250,22 @@ semantic versioning.
   retained; corrupt state is scoped by surviving target/pool; stale `.tmp-*`
   staging dirs older than 1 h are pruned; parsed inspection records are bounded
   to 8 MiB/50000 rows separate from raw helper output; inspection single-flight
-  coalescing, per-principal cache bounds and cache-hit rate charging; cursor
-  digest includes observed_at/row set; C1/bidi/zero-width sanitization.
+  coalescing, per-principal cache bounds and cache-hit rate charging; rate
+  decisions bind their explicit policy snapshot under a lock so concurrent
+  reloads cannot change limits mid-decision; cursor digest includes
+  observed_at/row set; C1/bidi/zero-width sanitization.
 - Transport/gateway contract: canonical Slurm targets route-open only; shared
   reuse compares rendered argv fingerprints and deployment identity; closed
   direct/mux routes report `route_not_connected` while missing manifests/tools
   stay `operator_action_required`; helper framing tolerates leading startup
-  lines and rejects trailing/control/duplicate/non-finite JSON; tools directory
-  owner/group-world-write checks; expected revision required on HTTP installer
-  apply; structured errors with validated/generated `X-Correlation-ID` and
-  hidden-target parity; shared route/MCP reject queue/walltime; reload closes
+  lines and rejects trailing/control/duplicate/non-finite JSON; tools and site
+  PATH directory ownership/group-world-write checks; expected revision
+  required on HTTP installer apply; structured errors with
+  validated/generated `X-Correlation-ID` and hidden-target parity; shared
+  route/MCP reject queue/walltime; reload closes
   routes/jobs/SFTP/PTY/forwards for changed targets and redials; access change
-  closes sessions; enrollment deny removes appended client/token atomically;
+  synchronously detaches and closes sessions and PTY operations recheck current
+  target grants; enrollment deny removes appended client/token atomically;
   `--generate-tokens` validates v2/include and writes atomically 0600 under lock;
   malformed wizard answers exit 2; bootstrap prints explicit `--access-json`
   approval; `--config-version` only 2; lifecycle transport concurrency bounded
@@ -402,7 +408,9 @@ semantic versioning.
   identifiers stay unquoted. Wizard paths reject trailing slashes and
   non-canonical deployment roots while the loader normalizes one trailing
   slash; `storage-root` and `home_base` reject `$HOME`/`~`; `bundle.deploy-dir`
-  accepts only absolute paths or exact `$HOME`/`~` prefixes. Memory values
+  accepts only absolute paths or exact `$HOME`/`~` prefixes under the same
+  canonical policy, normalizing one trailing slash and rejecting `.`/`..`,
+  `//`, root `/` and overlap with the target state path. Memory values
   render as canonical quoted whole-MiB `"<MiB>M"` strings and zero
   pool-partition/client `resource_limits` memory renders as `"0"` while
   queue/test memory caps still require at least 1 MiB; `node.memory` is a
@@ -428,10 +436,14 @@ semantic versioning.
   protected scheduler-id row matching uses only the first delimited job-id
   field.
 - Managed Slurm helper environment and transport: the gateway wires
-  `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
-  `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF` into direct and
-  mux helper launches, composes scheduler `PATH` from trusted tools/site
-  directories plus fixed system directories, derives `HOME` from the account
+  `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` and
+  `COMPUTEMCP_SLURM_CONF` into direct and
+  mux helper launches, rejects the removed `COMPUTEMCP_SLURM_HELPER_PATH`
+  alias fail-closed, composes scheduler `PATH` from trusted tools/site
+  directories plus fixed system directories, requires every tools/site
+  directory to be an existing directory owned by root/current user without
+  group/world write bits (helper/mux fail closed; gateway checks visible
+  entries), derives `HOME` from the account
   database, exports `SLURM_CONF`, and strips inherited `SLURM_*`. Batch and
   container scripts append missing fixed system directories to `PATH`, and the
   batch script recovers stripped `HOME`/`USER`/`LOGNAME`. Login provision hooks
@@ -534,6 +546,46 @@ semantic versioning.
   writable-sandbox lock before generation, build, configure and home writes so
   a concurrent writer exits 75 and leaves writable, home and template files
   unchanged.
+- Managed Slurm v2 hardening: SUBMIT and the bundle require non-null validated
+  plan `constraints` and a `partition` binding (`missing_constraints`/
+  `partition_required`; no legacy omission path); the helper verifies
+  account/QoS/site-default flags, partition, walltime and per-node resources
+  against constraints and frozen settings (including exact login/compute
+  provision-env hooks; `COMPUTEMCP_HOST_HOME` resolved per job), and reserves
+  up to 10 s for sbatch after prepare (leaving at least 1 s for prepare; sbatch
+  capped at 10 s with a 1 s floor). The helper preserves
+  a mismatched acknowledgement's scheduler id/cluster, attempts a bounded
+  cluster-scoped `scancel`, writes no cluster-side `jobid`/`cluster` files, and
+  returns `inconclusive` `cluster_mismatch` with `cancel_unproven = true`; the
+  gateway treats that as unproven, retries bounded CANCEL, rejects/uncharges
+  only on proven cancel, and otherwise retains the charged uncertain record
+  with the scheduler binding until reconciliation or operator action.
+- Draft and layout hardening: draft source revision digests all
+  render-affecting target inputs (credentials/host keys, connect/provision/
+  close commands and modes, transport/container/bundle/slurm stages, recipe
+  and queue-environment build revisions, limits/names/scalars); rotating a
+  client key blocks stale export/install. Draft indexes are advisory and list
+  reconciles valid untracked records while pruning expired orphans. Root `/`
+  overlaps every absolute path for draft collisions and layout checks;
+  deploy-dir is canonicalized (rejecting relative/`.`/`..`/`//`/root `/`)
+  with deploy/state overlap rejected at config load and in
+  `environment_deployment_layout`; installer rejects group/world-writable
+  configuration root directories. `pagination.cursor-max-offset` must be
+  positive (`<= 0` rejected at load), and cursor-cap pages return
+  `incomplete = true`/`cursor_max_offset_exceeded` so drafts fail closed.
+- Shared-profile reuse also compares persisted `COMPUTEMCP_PROVISION_ENV` and
+  `COMPUTEMCP_COMPUTE_PROVISION_ENV` hooks against current recomputed values,
+  so hook changes after reload report `settings_conflict`/
+  `shared_profile_conflict` even when rendered argv is unchanged. Setup and
+  add-target writers use a bounded wait on the shared `<file>.lock` files
+  (default 10 s, `COMPUTEMCP_LOCK_WAIT_SECONDS` override, invalid/negative/
+  non-finite rejected), acquiring entry config then token/operator-token and
+  target include locks in canonical path order (reentrant per thread) while
+  preserving atomic rollback of existing files.
+- Revocation hardening: reload synchronously detaches and marks closed all
+  sessions/PTYs of revoked or access-changed clients before any teardown await,
+  and every PTY/session operation rechecks current target existence and the
+  client's current target grant.
 
 ### Security
 

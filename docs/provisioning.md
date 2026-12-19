@@ -81,7 +81,7 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | Key | Type | Behavior |
 | --- | --- | --- |
 | `source` | string | `computemcp-container` only; the old alias is rejected. |
-| `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...`; other prefixes and control characters are rejected. Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
+| `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` under the canonical path policy: control/disallowed characters, `.`/`..` components, repeated slashes, relative paths and root `/` are rejected; one trailing slash is normalized (double trailing `//` rejected); the path must not overlap the target state path (config load and runtime deployment layout). Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
 | `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
 
@@ -90,16 +90,20 @@ Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
 `docker`). Compute nodes need the same runtime and `python3`.
 
 Optional Slurm helper environment is configured on the gateway process, not in
-TOML: `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
-`COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF`. The gateway wires
-them into direct helper launches and the persistent mux helper. Scheduler child
-`PATH` is the tools directory, then site directories, then
-`/usr/local/bin:/usr/bin:/bin` (deduplicated); `HOME` is derived from the helper
-account's `passwd` entry; `COMPUTEMCP_SLURM_CONF` is exported as `SLURM_CONF`;
-inherited `SLURM_*` variables stay stripped. Invalid or missing configured
-paths fail closed as `tool_path_invalid`; `COMPUTEMCP_SLURM_TOOLS_DIR` must be
-an existing absolute directory owned by the helper account or root (foreign owner
-rejected) and must not be group/world-writable. The gateway-side direct helper
+TOML: `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` and
+`COMPUTEMCP_SLURM_CONF`; the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is
+rejected fail-closed. The gateway wires them into direct helper launches and the
+persistent mux helper. Scheduler child `PATH` is the tools directory, then site
+directories, then `/usr/local/bin:/usr/bin:/bin` (deduplicated); `HOME` is
+derived from the helper account's `passwd` entry; `COMPUTEMCP_SLURM_CONF` is
+exported as `SLURM_CONF`; inherited `SLURM_*` variables stay stripped. Invalid
+or missing configured paths fail closed as `tool_path_invalid`.
+`COMPUTEMCP_SLURM_TOOLS_DIR` and every `COMPUTEMCP_SLURM_PATH` site directory
+must be an existing absolute directory owned by the helper account or root
+(foreign owner rejected) and must not be group/world-writable; the helper and
+mux recheck site directories immediately before launch, while the gateway
+best-effort validates site entries that exist on its own host and leaves
+remote-only entries to the helper. The gateway-side direct helper
 response decoder tolerates leading shell startup lines before one complete
 trailing JSON object but rejects trailing content, control characters,
 duplicate JSON keys and non-finite numbers. The batch script and container
@@ -180,10 +184,19 @@ protocol 3 over the same route; see
 [slurm-managed-queues.md](slurm-managed-queues.md). Managed `sbatch`/`srun`
 stages use the expanded allocation allowlist with scalar values (`n`
 canonicalized to `ntasks`), reject submission-only options and
-`#SBATCH`/`#PBS`/`#BSUB` script directives, bind partition/account/QoS/argv/
-resources to the frozen settings (`settings_mismatch` on mismatch), require the
-canonical `computemcp-<job_id>` name, and return `inconclusive`
-`cluster_mismatch` without writing `jobid` state on an unexpected cluster ack.
+`#SBATCH`/`#PBS`/`#BSUB` script directives, require non-null `constraints` and
+`partition` bindings on v2 SUBMIT (`missing_constraints`/`partition_required`;
+no legacy omission path), bind partition/account/QoS/argv/resources to the
+frozen settings (`settings_mismatch`/`constraint_mismatch` on mismatch,
+including exact provision-env hooks), require the
+canonical `computemcp-<job_id>` name, reserve up to 10 s for sbatch after
+prepare (leaving at least 1 s for prepare; sbatch capped at 10 s with a 1 s
+floor), and on an unexpected cluster ack preserve the parsed scheduler
+id/cluster, attempt a safe cluster-scoped `scancel`, and return `inconclusive`
+`cluster_mismatch` with `cancel_unproven = true` and no cluster-side
+`jobid`/`cluster` state files. The gateway retries bounded CANCEL; only a proven
+cancel rejects with 409 and uncharges, otherwise the charged uncertain record
+retains the scheduler binding until reconcile/operator action.
 Closed direct/mux routes report `route_not_connected`; missing manifests,
 tools or deploy layout report `operator_action_required`. The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
@@ -773,7 +786,10 @@ D/home/shared/                                         default shared home
   `container.host_home` and target `clean_home` are normalized policy inputs;
   rotating either reports `settings_conflict`/`shared_profile_conflict` while
   an old shared job stays active, and prior frozen identities lacking those
-  fields fail closed for shared reuse and reconstruction.
+  fields fail closed for shared reuse and reconstruction. Shared reuse also
+  compares persisted `COMPUTEMCP_PROVISION_ENV` and
+  `COMPUTEMCP_COMPUTE_PROVISION_ENV` hooks against recomputed current config,
+  so hook changes after reload conflict even when argv is unchanged.
 - Container account precedence is local environment > same-named recipe >
   target `container_user` > gateway `COMPUTEMCP_SSH_USER` > `ubuntu`. The route
   login `user` is unchanged. The effective account must be a valid non-root
@@ -917,9 +933,14 @@ D/home/shared/                                         default shared home
   helper/mux/bundle protocol change. Test policies use the literal
   `@site-default` sentinel only for site-default dimensions (concrete pairs
   never widen; sentinels skipped in draft candidate expansion); draft/attempt
-  ledgers roll across drafts with global `[drafts]` inheritance, per-principal
-  index/3600 s prune grace, explicit state root and fail-closed corrupt attempts
-  (`rate_state_unavailable`). Config v2 is required for every gateway
+  ledgers roll across drafts with global `[drafts]` inheritance, advisory
+  per-principal index (list reconciles valid untracked records and prunes
+  expired orphans)/3600 s prune grace, full source-revision digest of
+  render-affecting target inputs (credentials/host keys, connect/provision/close
+  commands and modes, transport/container/bundle/slurm stages, recipe and
+  queue-environment build revisions, limits/names/scalars; rotating a client
+  key blocks stale export/install), explicit state root and fail-closed corrupt
+  attempts (`rate_state_unavailable`). Config v2 is required for every gateway
   configuration; there is no migration tool, so write config v2 fresh. Setup
   and drafts write nested `[targets.T.queues.Q.limits]` tables only: setup
   preserves explicit pins (the wizard keeps omitted per-node caps omitted) and
@@ -944,30 +965,42 @@ D/home/shared/                                         default shared home
   validates prompts (ports, memory, durations, literal names, image references
   and `default-time <= limits.time`); no active admin, native or preset grant
   is emitted unless explicitly supplied.
-  The setup wizard validates `container.storage-root` and `home_base` with the
-  loader's canonical path policy and rejects a trailing slash (the loader
-  normalizes one), repeated slashes, `.`/`..` components, control characters and
-  over-long paths before writing; `--bootstrap` snapshots existing config,
-  token, `operator.token` and target include files and restores overwritten
-  content/mode on failure, removing only files created by that run, including
-  with `--force` and malformed token files. Malformed wizard answers
-  (JSON/TOML/type or aborted prompts) exit 2, and bootstrap prints the explicit
-  `--access-json` approval command. Config writers share the persistent sidecar
-  `<config>.lock` (token files `<token>.lock`); failed writes restore bytes and
-  keep the lock file. `--config-version` accepts only 2; `--generate-tokens`
+  The setup wizard validates `container.storage-root`, `home_base` and
+  absolute `deploy-dir` answers with the loader's canonical path policy and
+  rejects a trailing slash (the loader normalizes one), repeated slashes,
+  `.`/`..` components and control characters before writing; the loader applies
+  the full canonical `$HOME`/`~` deploy-dir policy (including root `/` and
+  state overlap) at load; `--bootstrap`
+  snapshots existing config, token, `operator.token` and target include files
+  and restores overwritten content/mode on failure, removing only files created
+  by that run, including with `--force` and malformed token files. Malformed
+  wizard answers (JSON/TOML/type or aborted prompts) exit 2, and bootstrap
+  prints the explicit `--access-json` approval command. Config writers share the
+  persistent sidecar `<config>.lock` (token files `<token>.lock`); setup and
+  add-target acquire those locks in canonical path order with a bounded wait
+  (default 10 s, `COMPUTEMCP_LOCK_WAIT_SECONDS` override; invalid/negative/
+  non-finite values fail closed), holding the entry config lock across the
+  transaction; bootstrap then takes token/operator-token and target include
+  locks while add-target takes the target include lock (reentrant per thread);
+  failed writes restore bytes and keep the lock file. `--config-version` accepts only 2; `--generate-tokens`
   validates the full v2/include graph with placeholder tokens before minting and
   writes atomically under `<token>.lock` with mode 0600. State/deploy paths may
   not equal or overlap configured environment homes (`home_base`, `host_home`)
-  or environment paths at load/layout/helper checks (helpers also reject home
-  overlap with storage, environment, image and writable paths); canonical Slurm targets
+  or environment paths at load/layout/helper checks, deploy-dir must not overlap
+  the target state path or equal root `/` (root `/` overlaps every absolute
+  path), and helpers also reject home
+  overlap with storage, environment, image and writable paths; canonical Slurm targets
   reject `provision_command`; a target-level `login` key is rejected; managed
   stage arrays/unlisted options and `exclusive` queue node-shape mismatch are
   rejected; config enforces inspection timeout 1..120, max-output 1..1048576,
-  pagination max <= 500, exact rational memory and bounded durations.
+  pagination max <= 500, positive `pagination.cursor-max-offset` (cursor-cap
+  pages return `incomplete = true`/`cursor_max_offset_exceeded` and drafts fail
+  closed), exact rational memory and bounded durations.
   Client-proposed draft associations stay provisional until admin confirmation
   (clients cannot self-confirm; export/installer 409 `unresolved_artifact`,
   legacy drafts `stale_draft`); the installer checks/preserves config owner
-  UID/GID, shares `<config>.lock`, uses TOML-aware include insertion and
+  UID/GID, rejects group/world-writable root/include directories and unsafe
+  owners, shares `<config>.lock`, uses TOML-aware include insertion and
   retains referenced fragments/backups on failed rollback. Every rendered pool/partition/queue/test/node memory quantity is an exact
   whole-MiB quantity emitted as canonical quoted `"<MiB>M"` (pool/partition,
   queue limits/node, test policy, environment, target node and commented node
@@ -1008,8 +1041,9 @@ in both trusted stages (login hooks once before Slurm/prerequisite detection
 and for `attach`/`shell`), cold-cache/rebuild/interrupted publication behavior,
 shared storage visibility/locks, pending-trust operator flow (including route
 cluster match), gateway helper environment wiring
-(`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
-`COMPUTEMCP_SLURM_CONF`), `HOME` derivation and stripped inherited `SLURM_*`,
+(`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`, `COMPUTEMCP_SLURM_CONF`;
+the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias fails closed), site-directory
+ownership/mode checks, `HOME` derivation and stripped inherited `SLURM_*`,
 `AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
 federated `sacct` `--clusters`/`--local` scoping, accounting/`own_associations`
 cluster scoping, unscoped `sinfo -a`/`squeue --all` discovery, the `Cluster`

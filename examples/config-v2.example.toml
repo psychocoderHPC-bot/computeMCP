@@ -113,7 +113,7 @@ auto_connect = false
 source = "computemcp-container"
 # Site-specific module initialization first; never inherit the login env.
 provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
-# deploy-dir = "$HOME/computemcp/bundle"  # remote dir shared by login and compute
+# deploy-dir = "$HOME/computemcp/bundle"  # canonical path, no root/state overlap, shared by login/compute
 # auto-deploy = true  # upload the bundle when its content marker differs
 
 [targets.rosi.container]
@@ -525,7 +525,8 @@ max-jobs = 1
 # min-interval-seconds = 15  # minimum seconds between attempts
 # test-only-concurrency-per-route = 1  # concurrent test-only runs per route
 # process-kill-grace-seconds = 2  # grace period; 0 is honored exactly
-# Drafts use a per-principal index, 3600 s prune grace, explicit state root,
+# Drafts use an advisory per-principal index (list reconciles untracked records
+# and prunes expired orphans), 3600 s prune grace, explicit state root,
 # fail-closed corrupt attempts (rate_state_unavailable), and admin-only
 # confirmation for client-proposed associations (export/installer blocked until
 # confirmed; legacy drafts fail stale_draft). Managed sbatch/srun stages share
@@ -544,7 +545,7 @@ max-jobs = 1
 # default = 100  # default page size
 # max = 500  # maximum page size; enforced <= 500 at load
 # cursor-ttl-seconds = 600  # cursor lifetime seconds
-# cursor-max-offset = 10000  # maximum cursor offset
+# cursor-max-offset = 10000  # positive maximum offset; cap returns incomplete=true/cursor_max_offset_exceeded
 #
 # Host-key trust: canonical queue environments write accepted pins only to the
 # declaring queue-local environment table under host_key_check = "accept-new"

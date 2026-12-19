@@ -59,15 +59,22 @@ without running any scheduler command. `--version`, `--capabilities` and
   match the config v2 managed-stage allowlist; unsupported names (for example
   `requeue`, `mail-type`, `chdir`, `uid`, `gid`, `bind`) are rejected as
   `forbidden_option`/`constraint_mismatch`.  `SUBMIT` additionally requires the
-  additive `sbatch_argv`/`sbatch_script` fields, the validated plan
-  `constraints` mapping and `partition` binding, `--parsable`, the canonical
+  additive `sbatch_argv`/`sbatch_script` fields, a non-null validated plan
+  `constraints` mapping and a non-null `partition` binding
+  (`missing_constraints`/`partition_required`; no legacy omission path),
+  `--parsable`, the canonical
   job name `computemcp-<managed_job_id>`, a matching
   `--comment=<correlation_token>`, the exact allowlisted per-job `settings`
   mapping, `settings_path` and `renderer_revision`.  SUBMIT binds partition,
-  account, QoS, the frozen rendered argv template and the resource vector
+  account, QoS, walltime, the frozen rendered argv template and the resource
+  vector
   (`ntasks`/`ntasks-per-node` multipliers, exclusive, CPU/GPU and memory
-  projections) to the frozen settings; a mismatch is
-  `constraint_mismatch`/`settings_mismatch`.  It verifies the script is
+  projections) to both the request constraints and frozen settings; a mismatch
+  is `constraint_mismatch`/`settings_mismatch`.  Frozen settings compare the
+  login/compute provision-env hooks exactly; `COMPUTEMCP_HOST_HOME` is
+  resolved per job.  The lifecycle timeout reserves up to 10 s for sbatch after
+  the fixed login `prepare` stage (leaving at least 1 s for prepare; sbatch is
+  capped at 10 s with a 1 s floor).  It verifies the script is
   the trusted sibling `computemcp-job.sh` bound to `settings_path`, runs the
   fixed login `prepare` stage (hooks, ensure/configure container, durable state,
   protected settings file) before `sbatch`, and verifies the resulting 0600
@@ -193,19 +200,21 @@ without running any scheduler command. `--version`, `--capabilities` and
 * Each scheduler child runs with a fixed clean environment (`PATH`, `HOME`,
   `LANG=C`, `LC_ALL=C`, `TZ=UTC`, optional `SLURM_CONF`) and no shell.  The
   helper composes `PATH` from `COMPUTEMCP_SLURM_TOOLS_DIR` (one checked trusted
-  absolute directory, first; it must be owned by the helper account or root and have no
-  group/world write bits), `COMPUTEMCP_SLURM_PATH` (checked colon-separated
-  trusted absolute site directories), then `/usr/local/bin:/usr/bin:/bin`,
+  absolute directory, first; existing directory owned by the helper account or
+  root with no group/world write bits), `COMPUTEMCP_SLURM_PATH` (checked
+  colon-separated trusted absolute site directories; the helper and mux require
+  every entry to be an existing directory owned by the current user or root
+  and not group/world-writable), then `/usr/local/bin:/usr/bin:/bin`,
   deduplicated.  `HOME` is derived from the helper account's `passwd` entry and
   never inherited.  `COMPUTEMCP_SLURM_CONF` (one checked absolute file path) is
   exported to scheduler children as `SLURM_CONF`; inherited `SLURM_*`,
   `SBATCH_*`, loader and shell startup variables are stripped.  Invalid
-  tools/site/conf settings (or foreign-owned/group-world-writable tools
-  directories) fail closed as `tool_path_invalid`.  The gateway
+  tools/site/conf settings (including foreign-owned or group/world-writable
+  tools/site directories or missing site directories) fail closed as
+  `tool_path_invalid`/unavailable.  The gateway
   reads these variables from its own process environment (no TOML fields),
-  accepts `COMPUTEMCP_SLURM_HELPER_PATH` as an alias for
-  `COMPUTEMCP_SLURM_PATH`, and wires them into direct helper launches and the
-  persistent mux helper.  The gateway-side decoder of helper stdout tolerates
+  rejects the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias fail-closed, and
+  wires them into direct helper launches and the persistent mux helper.  The gateway-side decoder of helper stdout tolerates
   leading shell startup lines before one complete trailing JSON object, but
   rejects trailing content, control characters, duplicate JSON keys and
   non-finite numbers; closed direct/mux routes report `route_not_connected`
@@ -222,11 +231,16 @@ without running any scheduler command. `--version`, `--capabilities` and
   multiple stdout ids, malformed acknowledgments and timeouts are inconclusive
   and never retried.  When the configured expected `cluster_id` (passed as the
   request `cluster`) differs from the acknowledged cluster, the real helper
-  returns `inconclusive` `cluster_mismatch` and writes no cluster-side `jobid`
-  state file, leaving the gateway submission uncertain for reconciliation; a
-  gateway okay-ack handler that sees the mismatch best-effort cancels with the
-  returned cluster and returns 409 `cluster_mismatch` without persisting a
-  charged bound record.
+  preserves the parsed scheduler id and returned cluster, attempts a safe
+  cluster-scoped `scancel`, writes no cluster-side `jobid`/`cluster` state
+  files, and returns `inconclusive` `cluster_mismatch` with an
+  `uncertain = true`/`charged = true` record whose `cancel_unproven = true`
+  (accepted `scancel` is not terminal proof). The gateway treats that as
+  unproven, retries a bounded CANCEL scoped to the returned cluster, rejects
+  with 409 `cluster_mismatch`/uncharge only when cancellation is proven, and
+  otherwise retains a charged uncertain record with the scheduler binding
+  (`uncertainty_code = cluster_mismatch`) until reconciliation or operator
+  action.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v1`), `inspect_kinds` and parser version
   (`computemcp-slurm-ops-parser-v4`) consumed by the gateway, plus
@@ -282,7 +296,9 @@ validated relative subdirectory below `agents/<client>/`; shared jobs reject
 it.  Traversal and symlink escapes are rejected at every path component.
 State/deploy paths (`container.storage-root`, state/jobs/settings and deploy
 paths) must not equal or overlap (ancestor/descendant) configured environment
-homes (`home_base`, `host_home`, environment paths); config load, the
+homes (`home_base`, `host_home`, environment paths); the deploy directory must
+not overlap the target state path or equal root `/`, and root `/` overlaps
+every absolute path; config load, the
 deployment layout helper and the shell container/provision helpers reject that
 overlap (including home overlap with storage/environment/image/writable paths),
 and same-UID protection relies on the separation plus 0600/0700 modes rather
@@ -407,8 +423,11 @@ Set `auto-deploy = false` to pin the copy already on the login node.
 
 `deploy-dir` is optional and defaults to `<container.storage-root>/bundle`.  It
 accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`,
-`$HOME/...`, `~`, `~/...` (other prefixes and control characters are rejected)
-and must be on storage visible to the login node and to the compute nodes: the
+`$HOME/...`, `~`, `~/...` under the canonical path policy: other prefixes,
+control/disallowed characters, relative paths, `.`/`..` components, repeated
+slashes and root `/` are rejected, one trailing slash is normalized, and it
+must not overlap the target state path (config load and runtime layout). It
+must be on storage visible to the login node and to the compute nodes: the
 batch step runs `computemcp-job.sh` and `computemcp-container.sh` there, so a
 per-node `/tmp` breaks multi-node and most batch setups.  Place the bundle files side
 by side only when you manage deployment by hand (the manual
@@ -579,7 +598,7 @@ values.
 | `[targets.X.bundle]` key | Behavior |
 | --- | --- |
 | `source` | Which shipped bundle to deploy. Only canonical `computemcp-container` is accepted; the historical `computemcp-slurm` alias is rejected |
-| `deploy-dir` | Remote directory (absolute or exact `$HOME`/`~` prefix); defaults to `<storage-root>/bundle`. Overwritten only when the content marker differs |
+| `deploy-dir` | Remote directory (absolute or exact `$HOME`/`~` prefix, canonical path policy, no root `/` or state overlap); defaults to `<storage-root>/bundle`. Overwritten only when the content marker differs |
 | `auto-deploy` | `true` (default) re-deploys on a hash change; `false` pins the deployed copy |
 
 | `[targets.X.container]` key | Behavior |
@@ -608,10 +627,13 @@ copies submission options into the job step.
 
 Separately, the gateway reads optional Slurm helper settings from its own
 process environment and wires them into the typed helper and mux (no TOML
-field): `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
-`COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF`.  The helper
+field): `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` and
+`COMPUTEMCP_SLURM_CONF`; the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is
+rejected fail-closed.  The helper
 composes scheduler `PATH` from those trusted directories plus
-`/usr/local/bin:/usr/bin:/bin`, derives `HOME` from the account `passwd` entry,
+`/usr/local/bin:/usr/bin:/bin`, requires tools and every site PATH entry to be
+an existing directory owned by root/current user without group/world write
+bits, derives `HOME` from the account `passwd` entry,
 exports `COMPUTEMCP_SLURM_CONF` to children as `SLURM_CONF`, and strips
 inherited `SLURM_*`.
 
