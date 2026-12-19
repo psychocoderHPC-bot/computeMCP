@@ -5,11 +5,10 @@
 # token_file or pass a synthetic tokens file in tests). Never install this
 # example over an existing file and never put real credentials in it.
 #
-# Entry-file rule: config-version = 2 appears only in the entry file, never in
-# an included fragment. Without config-version only base legacy non-policy
-# target/client settings are accepted; policy keys fail load with a
-# config-version hint. There is no migration tool: author config v2 fresh.
-# See docs/config-v2.md and docs/configuration.md for the full schema.
+# Entry-file rule: config-version = 2 is required and appears only in the
+# entry file, never in an included fragment. Versionless configs and config
+# version 1 are rejected; there is no migration tool, so author config v2
+# fresh. See docs/config-v2.md and docs/configuration.md for the full schema.
 #
 # Optional fixture notes (all synthetic):
 #   * Queue provision-env hooks run in non-interactive Bash with a minimal
@@ -84,7 +83,7 @@ root_mode = "fakeroot"
 auto_connect = false
 # Optional target-root settings (comments only; uncomment to opt in):
 # client_public_key = "/home/operator/.ssh/computemcp.pub"  # public key for agent auth
-# agent_path = "SSH_AUTH_SOCK"  # SSH agent socket; omitted keeps legacy auth
+# agent_path = "SSH_AUTH_SOCK"  # SSH agent socket; omitted uses default SSH auth
 # host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"  # container endpoint pin
 # host_key_algorithms = ["ssh-ed25519"]  # accepted endpoint host-key algorithms
 # known_hosts = ""  # known_hosts path; empty uses the local default

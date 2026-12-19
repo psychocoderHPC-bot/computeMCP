@@ -11,8 +11,8 @@ These fixtures are hand-built from documented Slurm CLI behavior; no sanitized
 captured per-site `sinfo`/`squeue`/`sacct` output is shipped. The fake models
 the documented real quirks: unknown/purged
 `squeue -j` exits nonzero with `slurm_load_jobs error: Invalid job id
-specified` (use `set_squeue_missing_job_mode("empty")` for the legacy
-empty-success variant), node-state suffixes such as `idle%`/`mixed@`/`mixed-`,
+specified` (use `set_squeue_missing_job_mode("empty")` for the optional
+empty-success compatibility mode), node-state suffixes such as `idle%`/`mixed@`/`mixed-`,
 parenthesized GRES (`gpu:a100:4(S:0,2)`), comma-separated partition lists and
 `|` in job names. `set_sacct_timestamp_mode("zoneless")` models zone-less
 local-time accounting output under the helper's fixed `TZ=UTC` environment;
@@ -287,17 +287,17 @@ Default `squeue` reports only non-terminal jobs (unless `-t/--states` names a
 terminal state) and hides jobs in partitions configured with
 `add_partition(..., hidden=True)` and states listed in the optional
 `squeue_hidden_states` config key (for example `["SUSPENDED"]`). Explicit
-`-j/--jobs`, `-a/--all`, or `-p/--partition` for the job's partition reveal a
-hidden-partition row. Configured hidden states are revealed by `-j/--jobs`,
-`-a/--all`, or `-t all`/`--states=all`. `-t all` keeps terminal rows rather
-than skipping them. `--user`, `--clusters`
-(`-M`), `--partition`, `--name`, and `--jobs` filter rows as documented.
-Unknown `-j` ids still fail by default; `set_squeue_missing_job_mode("empty")`
-selects the legacy empty-success variant.
+`-j/--jobs`, `--all` (`-a`), or `-p/--partition` for the job's partition reveal
+a hidden-partition row. Configured hidden states are revealed by `-j/--jobs`,
+`--all`, or `--states=all` (`-t all`). `--states=all` keeps terminal rows
+rather than skipping them. `--user`, `--clusters` (`-M`), `--partition`,
+`--name`, and `--jobs` filter rows as documented. Unknown `-j` ids still fail
+by default; `set_squeue_missing_job_mode("empty")` selects the optional
+empty-success compatibility mode.
 
 ### `sinfo` semantics
 
-When no partitions/rows are configured, `sinfo` keeps the legacy one-line
+When no partitions/rows are configured, `sinfo` keeps the fallback one-line
 output (`<partition> up infinite 1 idle fake-node`, 64 CPUs / 128000 MB).
 
 With configured partitions, `sinfo` emits **one row per configured node
@@ -358,7 +358,7 @@ Projected fields:
 ### `sacct` semantics (accounting)
 
 Defaults synthesize one allocation row from every queue job (`JobID`, `State`,
-`Comment`, `User`, `Partition`, `Cluster`, ...), which preserves the legacy
+`Comment`, `User`, `Partition`, `Cluster`, ...), which preserves the
 provision-helper fallback behavior. If `accounting_rows` is configured with at
 least one row, only those explicit rows are returned (plus their `_steps`).
 
@@ -379,12 +379,15 @@ Supported fixed flags/options: `-X/--allocations`, `-n/--noheader`,
 `-M/--clusters` (also `--cluster`; comma lists and repeated options are
 unioned), `--local`, `-r/--partition`, `-A/--account`, `-q/--qos`,
 `-s/--state`, `-N/--nodelist`, `-o/--format`/`--output`, `--delimiter`,
-`--name`, `--json`. `--starttime`/`--endtime` accept Slurm relative forms
-(`now`, `now-1days`, `now-2hours`, ...), UTC/zoned ISO timestamps, and
-`HH:MM[:SS]`; a row is selected when its active interval overlaps the window
-(completed rows with `End` before starttime or `Start` after endtime are
-filtered out; open-ended rows with no `End` stay active). `--clusters` scopes
-rows to the listed clusters; `--local` scopes to the fake's local cluster
+`--name`, `--json`. Filters implemented as in the helper: `-j/--jobs` matches
+the base job id before `.`; `-u/--user` matches the row user and also filters
+`private: true` rows belonging to another user; `--uid` matches the numeric
+UID; `--starttime`/`--endtime` accept Slurm relative forms (`now`,
+`now-1days`, `now-2hours`, ...), UTC/zoned ISO timestamps, and `HH:MM[:SS]`,
+selecting a row when its active interval overlaps the window (completed rows
+with `End` before starttime or `Start` after endtime are filtered out;
+open-ended rows with no `End` stay active); `--clusters` scopes rows to the
+listed clusters and `--local` scopes to the fake's local cluster
 (`env.cluster`), matching the helper/provision rule that an unset federated
 route must not return a foreign cluster's row for the same numeric job id.
 Default format is `JobID,State,Comment`.
@@ -425,9 +428,12 @@ accounting-disabled stderr; malformed/truncated modes emit raw garbage.
 
 ## RecordingSlurmHelper
 
-Fake typed helper implementing the v3 JSON request/response protocol
-(`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`)
-while recording every request and exact invocation.
+Fake typed helper implementing the current helper contract: protocol 3
+transport gate (helper JSON protocol 1) and the typed operations `INSPECT`,
+`TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`, while recording
+every request and exact invocation. Capability names are exactly these
+operation names; there is no legacy action list, generic `EXEC` operation or
+protocol-2 typed path.
 
 ```python
 helper = RecordingSlurmHelper(
@@ -483,17 +489,20 @@ Recording properties:
 
 Protocol rules enforced by the fake helper:
 
-* Protocol `< 3` (old helper) or an op outside `capabilities` returns a JSON
-  response `{"status": "unsupported", "code": "unsupported_capability", ...}`
-  and never increments `real_submissions`.
+* Protocol `< 3` (old helper) or an op outside `capabilities`/the typed
+  operation set returns a JSON response
+  `{"status": "unsupported", "code": "unsupported_capability", ...}` and never
+  increments `real_submissions` or invokes the scheduler. Only protocol `3`
+  advertises typed capabilities.
 * `TEST_ONLY` **must** contain the exact token `--test-only` in
   `sbatch_argv`; otherwise it returns `status="rejected"`,
   `code="missing_test_only"`, records a violation, and does not count as a
   submission. A valid `TEST_ONLY` request also never increments submission
   counters, regardless of configured result status.
-* Requests are one bounded JSON object in stdin; response JSON contains
-  `protocol: 1`, `request_id`, `op`, `status`, `code`, `records`,
-  `observed_at`, `parser_version`, `remote_cost`.
+* Requests are one bounded JSON object in stdin; response JSON contains helper
+  `protocol: 1` (the typed helper JSON contract, distinct from mux protocol
+  3), `request_id`, `op`, `status`, `code`, `records`, `observed_at`,
+  `parser_version`, `remote_cost`.
 * `SUBMIT` with configured status `ok`/`accepted`/empty sets
   `executed_submission=true` and increments `real_submissions`.
 
@@ -519,11 +528,12 @@ Connections and sessions:
   connections. Multiple named routes model separate SSH connections (e.g.
   login vs container).
 * `await harness.open_mux(*, protocol=None, route="default") -> MuxSession` –
-  requires/auto-opens route; negotiates `min(client, server)`; minimum is 2,
-  below that raises `UnsupportedProtocolError` and records `bad_version`.
-  Negotiated 2 exposes no typed capabilities; typed ops return
-  `{"status": "unsupported", "code": "unsupported_protocol"}` without calling
-  the helper. Negotiated 3 exposes `session.capabilities`.
+  requires/auto-opens route; negotiates `min(client, server)`; minimum is 3,
+  and a client or server below 3 raises `UnsupportedProtocolError` and records
+  `bad_version`. Negotiated 3 exposes `session.capabilities` (the typed
+  operations); there is no protocol-2 fallback, and a typed op unsupported by
+  helper capability returns `{"status": "unsupported", "code":
+  "unsupported_capability"}` without calling the helper.
 * `await harness.open_direct(*, route="default") -> DirectSession` – direct
   fixed-helper channel; missing helper capability returns
   `unsupported_capability` without invoking the helper.
@@ -652,12 +662,13 @@ await harness.disconnect("login")
   `RecordedCommand.assert_managed_clean()` and
   `assert_no_real_submissions()`.
 * **T02**: `MuxTestHarness` exposes connection/session/stream/process
-  accounting, MaxSessions enforcement, mux v2/v3 negotiation, direct vs mux
-  paths, PTY traffic, disconnect and duplicate-frame/deadlock/starvation
-  probes.
-* **T03**: `RecordingSlurmHelper(protocol=2)` and `open_mux(protocol=2)`
-  return explicit `unsupported` without invocation; `open_mux(protocol=1)`
-  fails closed.
+  accounting, MaxSessions enforcement, protocol 3 negotiation and typed
+  capabilities, direct vs mux paths, PTY traffic, disconnect and
+  duplicate-frame/deadlock/starvation probes.
+* **T03**: a protocol-2 helper reports explicit `unsupported_capability`
+  without scheduler invocation, while `open_mux(protocol=2)` and
+  `open_mux(protocol=1)` (or a protocol-2 server) fail closed with
+  `UnsupportedProtocolError` and record `bad_version`.
 * **I02/I03/I04**: `FakeSlurm` models heterogeneous GPU shapes, CPU-only, SMT,
   missing memory, multiple projects/unavailable sacctmgr, recycled IDs,
   same-UID rows, private accounting, missing estimates/unknown reasons, and

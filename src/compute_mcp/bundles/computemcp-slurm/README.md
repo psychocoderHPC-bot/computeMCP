@@ -1,6 +1,9 @@
 # computeMCP container provisioning bundle
 
-One config-driven bundle replaces the per-system scripts.  The gateway renders a
+One config-driven bundle replaces the per-system scripts.  Config v2 is
+required (`config-version = 2` in the gateway entry file); there is no legacy
+config or action path.  The canonical bundle source is `computemcp-container`
+(the historical `computemcp-slurm` alias is rejected).  The gateway renders a
 resource plan and two argument lists, exports them as `COMPUTEMCP_*` variables,
 and runs `computemcp-provision.sh` on the route (login) node.  The helper builds
 the container and, when the target has a scheduler, submits one allocation,
@@ -12,32 +15,40 @@ and starts the container directly on the route node.
 
 | File | Role |
 | --- | --- |
-| `computemcp-provision.sh` | Login-node entry point: `prepare`, `submit`, `observe`, `attach`, `cancel`, `detach`, `teardown`, legacy `provision`, `stop`, `close`, `shell`, `status` |
+| `computemcp-provision.sh` | Login-node entry point: `prepare`, `submit`, `observe`, `attach`, `cancel`, `detach`, `stop`, `shell`, `status` (no synchronous `provision`, `teardown` or `close` actions) |
 | `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker` |
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
-| `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy; dials the relay registered for a `job_id` |
+| `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy (protocol 3, minimum 3; typed operations including `ATTACH`/`DETACH`); dials the relay registered for a `job_id` |
 | `computemcp-slurm-ops.py` | Fixed typed operations helper (protocol 1): `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH` over bounded JSON stdin/stdout |
 | `bundle-manifest.json` | Declared bundle revision, helper protocol/capabilities, renderer revision and packaged file list |
 
 ## Fixed typed operations helper (protocol 1)
 
-`computemcp-slurm-ops.py` is the managed-path helper.  The legacy shell helper
-above remains unchanged for existing configurations.  The typed helper reads
-one bounded JSON object from stdin and writes one JSON result with
-`status`, `code`, `records`, `observed_at`, `parser_version` and `remote_cost`.
-Requests carry `"protocol_version": 1`; a different or missing version, a
-non-JSON frame or an unknown operation returns `"unsupported"` without running
-any scheduler command.  `--version`, `--capabilities` and `--help` expose the
-fixed interface; there is no generic `EXEC` operation.
+`computemcp-slurm-ops.py` is the managed-path helper.  The shell scripts remain
+the fixed login/compute stage implementation used by the typed helper's
+`prepare`/`attach`/`detach` stages, direct/non-Slurm targets and manual
+`provision_command` workflows; there is no legacy shell-only managed path.
+The typed helper reads one bounded JSON object from stdin and writes one JSON
+result with `status`, `code`, `records`, `observed_at`, `parser_version` and
+`remote_cost`. Requests carry `"protocol_version": 1`; a different or missing
+version, a non-JSON frame or an unknown operation returns `"unsupported"`
+without running any scheduler command. `--version`, `--capabilities` and
+`--help` expose the fixed interface; there is no generic `EXEC` operation.
 
-* Requests use only typed fields.  `INSPECT` uses fixed `sinfo`, `squeue`,
-  `sacct` and `sacctmgr` templates.  A validated `cluster` filter scopes
-  `sinfo` and `squeue` with `--clusters=<cluster>` and `sacctmgr` with
-  `where cluster=<cluster>`; without a cluster the argv and legacy payload are
-  unchanged.  The gateway threads route/policy or unambiguous single-record
-  clusters through partitions, discovery, jobs and diagnose, leaving mixed or
-  missing identities unscoped.  `TEST_ONLY` accepts a gateway-rendered
+* Requests use only typed fields. `INSPECT` uses fixed `sinfo -h -N -a`,
+  `squeue -h -o ... -u <user> --all` (optional `-j`/`-p`; hidden partitions and
+  states are visible), `sacct -X -n -P -j <id> -u <user>` and `sacctmgr -n -P
+  show assoc where user=<user>` templates. A validated `cluster` filter scopes
+  `sinfo` and `squeue` with `--clusters=<cluster>`, `sacct` with
+  `--clusters=<cluster>` (or `--local` when no cluster is known) and
+  `sacctmgr` with `cluster=<cluster>`; without a cluster no `--clusters` flag
+  is added. Cluster scoping follows the code: `partitions`/`discover_partitions`
+  omit the configured cluster (`sinfo --clusters` would open accounting
+  storage), `accounting` and `own_associations` use the route/policy cluster,
+  and `jobs`/`diagnose` use only an observed record cluster from
+  `sbatch --parsable` (unambiguous single observed cluster; mixed or unset
+  clusters stay unscoped and the configured route cluster is ignored).  `TEST_ONLY` accepts a gateway-rendered
   `sbatch_argv` plus base64 `sbatch_script` and verifies option uniqueness,
   constraints, mandatory `--test-only`, forbidden directives (`--wrap`,
   `--export`, `--get-user-env`, arrays, dependencies, reservations, license and
@@ -65,7 +76,9 @@ fixed interface; there is no generic `EXEC` operation.
   `correlation_token`) and queries only the authenticated user's jobs with
   fixed squeue/sacct templates, matching the canonical job name
   `computemcp-<managed_job_id>` and comment token, failing closed on zero or
-  ambiguous matches.  Known-ID `OBSERVE` and `CANCEL` accept the optional
+  ambiguous matches. The known-ID `OBSERVE`/`CANCEL` accounting fallback uses
+  exact `-j <scheduler_id>` with no lookback window; only binding recovery
+  (unknown scheduler id) applies the bounded own-user accounting lookback.  Known-ID `OBSERVE` and `CANCEL` accept the optional
   binding fields `partition`, `cluster` and `site_user` and require the
   managed job id, correlation token and partition; the helper verifies the
   canonical name, token comment, partition, authenticated user, exact numeric
@@ -74,12 +87,11 @@ fixed interface; there is no generic `EXEC` operation.
   state. Federated accounting projections include `Cluster`; `sacct` runs with
   `--clusters=<cluster>` when a cluster filter/route is known and `--local`
   otherwise, and rows are filtered by `Cluster`. Known-ID and recovery binding
-  as well as the legacy shell helper use `--local` when no cluster is tracked,
-  and shell recovery persists the recovered cluster while rejecting a cluster
-  that conflicts with the tracked one; the gateway sends the additive
-  `cluster` filter only when a cluster is configured (old helpers fail closed
-  as `unknown_field` only in that case; the local four-filter payload is
-  unchanged).  `CANCEL` performs that bounded squeue/sacct binding verification
+  as well as the shell helper use `--local` when no cluster is tracked, and
+  shell recovery persists the recovered cluster while rejecting a cluster that
+  conflicts with the tracked one; the gateway sends the additive `cluster`
+  filter only when a cluster is configured (a helper that does not accept the
+  field fails closed; there is no silent fallback).  `CANCEL` performs that bounded squeue/sacct binding verification
   immediately before the fixed `scancel <scheduler_id>` and never invokes
   `scancel` on a missing, mismatched, contradictory or ambiguous row.  A
   residual scheduler query-to-`scancel` reuse race remains documented.
@@ -141,22 +153,29 @@ fixed interface; there is no generic `EXEC` operation.
   accounting lookup; controller outage (`scheduler_unavailable`), permission
   failure (`permission_denied`), ambiguous accounting (`accounting_ambiguous`),
   unavailable accounting (`accounting_unavailable`) and missing evidence
-  (`binding_not_found`) remain distinct non-terminal outcomes.  The legacy
-  shell helper rebuilds its squeue arguments on every state query with the
-  current tracked cluster, queries the tracked id with `--noheader --user
-  <user> --format '%i|%T|%u' --jobs <id> --all --states=all` so hidden
-  partitions and states are visible, treats only the bounded invalid-job-id
-  stderr as absence, and treats any other nonzero exit as a query failure.
-  A terminal squeue row is left to accounting fallback, and
-  `tracked_job_state` consults `sacct` before declaring a tracked id absent.
+  (`binding_not_found`) remain distinct non-terminal outcomes. The shell
+  helper normalizes native states (`CANCELLED by <uid>`, `CANCELED`,
+  `CANCELLED+`, other trailing `+` flags, parenthesized suffixes and leading
+  tokens) to canonical states; it rebuilds its squeue arguments on every state
+  query with the current tracked cluster, queries the tracked id with
+  `--noheader --user <user> --format '%i|%T|%u' --jobs <id> --all
+  --states=all` so hidden partitions and states are visible, and treats only
+  the bounded invalid-job-id stderr as absence while any other nonzero exit is
+  a query failure. Its `sacct` fallback runs `-X -n -P -j <id> -u <user>
+  --format=JobID,State,Cluster,User,Comment` with `--clusters=<cluster>` or
+  `--local` and filters rows by job id, cluster, user and correlation-token
+  comment, failing closed on ambiguous rows. A terminal squeue row is left to
+  accounting fallback, and `tracked_job_state` consults `sacct` before
+  declaring a tracked id absent; query failures report `unavailable` (never
+  terminal).
 * `TEST_ONLY` never requires settings or creates submission side effects.
   Successful test-only records carry `diagnostics` from sanitized stderr plus
   `estimated_start` (integer epoch or null) and
   `estimate_status` (`parsed`/`absent`/`unparseable`); the estimate line is
   parsed from sanitized stdout and stderr combined (Slurm 22.05/23.02/24.05
   write it to stderr) with ANSI CSI sequences stripped.  The gateway public
-  result validates this closed enum and normalizes legacy or malformed missing
-  or unrecognized status to `unknown` (preserving a valid epoch).  Any completed
+  result validates this closed enum and normalizes missing or unrecognized
+  status to `unknown` (preserving a valid epoch).  Any completed
   non-zero test-only exit that is not a timeout or exec error is a definitive
   `rejected`/`scheduler_rejected`, even with an unfamiliar site diagnostic. A
   signaled process (negative/absent return code) is inconclusive
@@ -196,16 +215,17 @@ fixed interface; there is no generic `EXEC` operation.
   `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` advertise optional helper
   behavior, and `inspect_kinds` lists the exact advertised inspection kinds;
-  `bundle_revision`,
-  `helper_protocol` and `min_helper_protocol` stay `1` so legacy helpers,
-  gateways and legacy non-policy targets remain compatible.  The gateway
-  verifies the deployed `bundle-manifest.json` over the route connection and
-  rejects an operation whose required capability, `renderer_revision`,
-  `inspect_kinds` set or parser version is missing/false or mismatched
-  instead of falling back to legacy behavior; an explicit `inspect_kinds`
-  list is authoritative (generic `INSPECT` never widens it and an empty list
-  fails closed); `--capabilities` is an operator
-  diagnostic, not a gateway runtime probe.
+  `bundle_revision`, `helper_protocol` and `min_helper_protocol` stay `1` for
+  the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
+  older mux protocol-2/helper peers fail closed
+  (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
+  The gateway verifies the deployed `bundle-manifest.json` over the route
+  connection and rejects an operation whose required capability,
+  `renderer_revision`, `inspect_kinds` set or parser version is missing/false
+  or mismatched instead of falling back; an explicit `inspect_kinds` list is
+  authoritative (generic `INSPECT` never widens it and an empty list fails
+  closed); `--capabilities` is an operator diagnostic, not a gateway runtime
+  probe.
 
 ## Queue-local environment deployments (config v2)
 
@@ -223,8 +243,8 @@ D/home/shared/                                         default shared home
 ```
 
 With an explicit target `home_base`, `D/home` is replaced once by
-`<home_base>/<target>/queues/<queue>/environments/<environment>` (never a
-legacy dotted-environment suffix).  The helper adds `agents/<client>` or
+`<home_base>/<target>/queues/<queue>/environments/<environment>` (no
+dotted-environment suffix).  The helper adds `agents/<client>` or
 `shared` below it, mounts the resolved directory at `/home/<container_user>`
 (and keeps `/root` mapped to the same host home), and enforces `0700` on the
 home base/components.  The home path is keyed by client identity (not the
@@ -244,8 +264,8 @@ per-job settings (and helper environment): `COMPUTEMCP_QUEUE`,
 alongside the existing
 `COMPUTEMCP_SANDBOX_DIR` (template/build sandbox), `COMPUTEMCP_HOME_BASE`,
 `COMPUTEMCP_SSH_USER` (resolved `container_user`), `COMPUTEMCP_ROOT_MODE`,
-`COMPUTEMCP_CLEAN_HOME` and `COMPUTEMCP_CLEAN_IMAGE`.  Legacy targets without
-the v2 identity keys keep the original layout and behavior byte-for-byte.
+`COMPUTEMCP_CLEAN_HOME` and `COMPUTEMCP_CLEAN_IMAGE`.  Config v2 is required;
+the frozen identity keys are mandatory and there is no legacy layout fallback.
 
 * **fakeroot** builds the protected template once under a per-generation lock
   in a hidden staging directory and publishes the complete generation
@@ -277,6 +297,13 @@ the v2 identity keys keep the original layout and behavior byte-for-byte.
   generation, build, configure or writable/home writes (honoring an inherited
   `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
   with a busy message and leaves writable, home and template files unchanged.
+  Direct v2 starts have no outer job process, so `container.sh start` spawns a
+  detached lock holder that inherits the open lock descriptor, records its pid
+  in `state/writable-lock.holder.pid`, and keeps the lock for the container
+  lifetime: it exits when the instance disappears, when the runtime pid file
+  shows the container ended, or when `stop` signals it.  If the runtime is not
+  observable the holder stays alive until `stop` (fail closed rather than
+  releasing the lock while an instance may still be mutating the sandbox).
   Architecture checks compare the selected sandbox and requested
   `COMPUTEMCP_ARCHITECTURE` with the node.
 * **clean** requires the operator-prepared `COMPUTEMCP_CLEAN_IMAGE` plus a
@@ -287,8 +314,8 @@ the v2 identity keys keep the original layout and behavior byte-for-byte.
   writable sandbox.  A missing file, bad digest, tampered base/manifest or
   missing digest fails closed with no warning fallback.  The instance starts
   with `--fakeroot --writable-tmpfs` and disposable per-job `/run` and `/tmp`
-  binds, leaving the base unchanged.  Legacy clean targets without v2 keys
-  keep the previous record/warn behavior.
+  binds, leaving the base unchanged.  Config v2 clean mode always requires the
+  matching digest; there is no record/warn fallback.
 * **Hooks and stages** stay separate: the login stage applies
   `COMPUTEMCP_PROVISION_ENV` (the queue's `login` provision-env) while the
   compute batch job applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` (the queue's
@@ -309,13 +336,12 @@ the v2 identity keys keep the original layout and behavior byte-for-byte.
   generation, recipe revision, root mode, container account, build manifest
   version, selected build-stage setup digest, build helper revision, build
   revision token and image/source identity, and rejects missing/mismatched
-  generations instead of falling back to the current default.  Legacy
-  `format_version = 1` manifests remain readable for already-frozen old-job
-  reattach settings that predate the build identity fields; new builds always
-  write `format_version = 2`.  `DETACH` remains able to clean up a relay even
-  when the manifest was removed.  Host-key pins live only in the declaring
-  queue-local environment table and are written through the gateway's
-  queue-local pin API, never into a target recipe.
+  generations instead of falling back to the current default.  Only
+  `format_version = 2` / `build_manifest_v2` manifests are accepted; missing,
+  incomplete or mismatched generations and settings fail closed.  `DETACH`
+  remains able to clean up a relay even when the manifest was removed.  Host-key
+  pins live only in the declaring queue-local environment table and are written
+  through the gateway's queue-local pin API, never into a target recipe.
 * **Container identity boundary** (fakeroot): the Dropbear SSH host key is
   operator-only identity.  The build generates it inside the staging sandbox,
   immediately moves it into the protected generation directory
@@ -366,9 +392,10 @@ so a login hook can put module-only `sbatch`, `srun`, `python3` and `flock` on
 `PATH`.  `computemcp-job.sh` and `computemcp-container.sh` append
 `/usr/local/bin`, `/usr/bin` and `/bin` to `PATH` only when missing and
 propagate runtime-tool failures fail closed under a minimal scheduler export;
-`computemcp-job.sh` recovers `HOME` from the account database when a
-restrictive export policy strips it, while `computemcp-container.sh` keeps the
-caller's `HOME` behavior. `computemcp-job.sh` marks start as attempted before
+`computemcp-job.sh` recovers stripped `HOME`, `USER` and `LOGNAME` from the
+account database (falling back to `id`/`pwd`) before applying the compute
+hook, while `computemcp-container.sh` keeps the caller's `HOME` behavior.
+`computemcp-job.sh` marks start as attempted before
 invoking `container.sh`, and `container.sh` stops a started Apptainer instance
 or a newly started Docker container when the post-start banner/endpoint check
 fails so a failed start does not leak a runtime object.
@@ -402,17 +429,33 @@ is recorded and a later change is reported as a warning.
 
 ## Gateway configuration
 
+Complete config v2 example (queue-local environment + canonical bundle):
+
 ```toml
+config-version = 2
+
+[resource_pools.site]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 192
+max-total-memory = "3024000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
 [targets.example]
 ssh_targets = ["example-login"]
 user = "agent"
+client_key = "/home/USER/.ssh/computemcp_container"
 provision_timeout = 960.0
+home_base = "/scratch/agent/computemcp/homes"
 
 # Let the gateway deploy and run this bundle; no manual copy or command.
 [targets.example.bundle]
-source = "computemcp-container"
-# deploy-dir = "/scratch/agent/computemcp/bundle"   # default <storage-root>/bundle
-# auto-deploy = true                                # false pins the deployed copy
+source = "computemcp-container"                  # canonical name only
+# deploy-dir = "/scratch/agent/computemcp/bundle"  # default <storage-root>/bundle
+# auto-deploy = true                               # false pins the deployed copy
 
 [targets.example.node]
 cpus = 24
@@ -420,16 +463,9 @@ gpus = 4
 memory = "378000M"
 
 [targets.example.allocation]
-default-gpus = 1
 single-node = "gpu-proportional"
-
-[targets.example.slurm.sbatch]
-partition = "gpu"
-time = "02:00:00"
-
-[targets.example.slurm.srun]
-ntasks-per-node = 1
-cpu-bind = "none"
+multi-node = "exclusive"
+max-nodes = 4
 
 [targets.example.container]
 runtime = "apptainer"          # or "docker"
@@ -438,13 +474,62 @@ image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]              # subset of nvidia, amd, intel
 host-home = "/scratch/agent/computemcp/home"
 sandbox = true
+
+[targets.example.slurm]
+resource-pool = "site"
+default-queue = "gpu"
+
+[targets.example.queues.gpu]
+partition = "REPLACE_WITH_PARTITION_NAME"
+account = "REPLACE_WITH_SCHEDULER_ACCOUNT"
+qos = "normal"
+default-environment = "development"
+default-time = "02:00:00"
+
+[targets.example.queues.gpu.limits]
+nodes = 4
+time = "02:00:00"
+
+[targets.example.queues.gpu.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
+
+[targets.example.slurm.sbatch]
+ntasks-per-node = 1
+
+[targets.example.slurm.sbatch.mapping]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.example.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.example.slurm.srun.mapping]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+
+[clients.alpaka]
+token = "REPLACE_WITH_PROJECT_TOKEN"
+
+[clients.alpaka.access.example]
+max-jobs = 1
+
+[clients.alpaka.access.example.queues.gpu]
+environments = ["development"]
+max-jobs = 1
 ```
 
 `COMPUTEMCP_SSH_PUBLIC_KEY` is derived by the gateway from the target's
 `client_key` (the `.pub` half, or `ssh-keygen -y`); the private key stays on the
-gateway host.  An explicit `provision_command` target keeps the older behavior:
-the operator places the key, or the helper reuses an existing
-`authorized_keys`.
+gateway host. An explicit `provision_command` target uses the operator-placed
+key (or the helper reuses an existing `authorized_keys`).
 
 `provision_command` and `close_command` are only needed for manual deployment; a
 `[bundle]` block replaces them, and the gateway derives the command from
@@ -455,7 +540,7 @@ values.
 
 | `[targets.X.bundle]` key | Behavior |
 | --- | --- |
-| `source` | Which shipped bundle to deploy. `computemcp-container` is canonical; `computemcp-slurm` is the legacy alias for the same bundle |
+| `source` | Which shipped bundle to deploy. Only canonical `computemcp-container` is accepted; the historical `computemcp-slurm` alias is rejected |
 | `deploy-dir` | Remote directory (absolute or exact `$HOME`/`~` prefix); defaults to `<storage-root>/bundle`. Overwritten only when the content marker differs |
 | `auto-deploy` | `true` (default) re-deploys on a hash change; `false` pins the deployed copy |
 
@@ -467,7 +552,7 @@ values.
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
 | `host-home` | Directory whose `.ssh/authorized_keys` the container trusts |
 | `sandbox` | Informational request flag; the helper reads the actual path |
-| `build-location` | `login` (default) builds the sandbox on the login/head node; `compute` builds it on the first allocated compute node (use on an architecture-mismatched partition such as an ARM partition with x86-64 login nodes). `compute` requires Slurm, and it is meaningful for the Apptainer runtime (an architecture-mismatched partition); with the Docker runtime it is orthogonal because the image is pulled and started where it runs |
+| `build-location` | `login` (default) builds the sandbox on the login/head node; `compute` builds it on the first allocated compute node (use on an architecture-mismatched partition such as an ARM partition with x86-64 login nodes). `compute` requires Slurm; on a non-Slurm target the helper warns and falls back to building on the login/remote node. It is meaningful for the Apptainer runtime; with the Docker runtime it is orthogonal because the image is pulled and started where it runs |
 
 The gateway exports the resolved values as `COMPUTEMCP_SYSTEM`,
 `COMPUTEMCP_STORAGE_ROOT`, `COMPUTEMCP_IMAGE`, `COMPUTEMCP_GPU_VENDORS`,
@@ -495,8 +580,10 @@ inherited `SLURM_*`.
 ## Storage layout
 
 By default the helper uses
-`$COMPUTEMCP_STORAGE_ROOT/$COMPUTEMCP_SYSTEM`, and the gateway default root is
-`$HOME/.local/share/computemcp`.  Under the system directory:
+`$COMPUTEMCP_STORAGE_ROOT/$COMPUTEMCP_SYSTEM`; when the configuration sets no
+storage root the helper config-free fallback is `$HOME/.local/share/computemcp`
+(the setup wizard default remote root is `/scratch/USER/computemcp`).  Under
+the system directory:
 
 | Path | Contents |
 | --- | --- |
@@ -506,11 +593,11 @@ By default the helper uses
 | `state/jobs/<job_id>/` | Per-job record: Slurm id, cluster, mode, root mode, home, instance name, readiness node, container port, per-job settings, locks, logs and relay files |
 | `state/jobs/<job_id>/runtime/` | Per-job writable runtime directory bound into the instance (port file, Dropbear PID, `/run`, `/tmp`) |
 
-Slurm jobs always use `state/jobs/<job_id>/`; the legacy single-job id of an
-older gateway is `default`.  Direct (non-Slurm) Docker targets keep the
-target-level `state/` directory, so their shared-container workflow is
-unchanged.  There is no global `state/jobid` or `state/relay.ready`: two jobs
-never share a numeric id, a relay port, a PID file or a readiness marker.
+Slurm jobs always use `state/jobs/<job_id>/`; there is no older single-job
+`default` layout fallback.  Direct (non-Slurm) Docker targets keep the
+target-level `state/` directory.  There is no global `state/jobid` or
+`state/relay.ready`: two jobs never share a numeric id, a relay port, a PID
+file or a readiness marker.
 
 ## Homes
 
@@ -548,51 +635,57 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 
 ## Stages
 
+* `prepare` is the fixed login stage used before submission: it validates the
+  protected per-job settings file and deployment manifest and writes the
+  durable state without calling `sbatch`; typed `SUBMIT` invokes it before the
+  scheduler call.
 * `submit` builds/configures the container when needed, calls
   `sbatch --parsable`, persists the numeric id and cluster immediately, and
-  returns.  It never waits in the queue and never starts a relay.  Before
+  returns. It never waits in the queue and never starts a relay. Before
   `sbatch` it persists a correlation token (from `COMPUTEMCP_CORRELATION_TOKEN`
   or generated) and passes it as `--comment=<token>`, so a crash between
   acceptance and id persistence is recoverable.
 * `observe` reads `squeue` and the job's readiness file and prints
   `STATE pending|starting|ready|terminal` without blocking, plus
   `STATE unavailable` when a scheduler state query fails (never terminal).
-  It queries the tracked id with `--jobs --all --states=all` and a user check,
-  rebuilding argv with the current cluster so hidden partitions and states are
-  visible; only bounded invalid-job-id stderr is absence and other nonzero
-  errors remain query failures.  Terminal squeue rows and missing active rows
-  fall back to `sacct`; only a proven
-  absent row from successful queries (or a tracked id with no `sacct` installed
-  after a successful empty `squeue`) is `terminal` so a quota slot cannot
-  stick.  Requeue, signal, stage, reservation-hold, suspend, canceling,
-  power-up, `SPECIAL_EXIT` and unknown native states map to `starting`, so a
-  transient state or future Slurm token never releases quota.
+  It queries the tracked id with `--noheader --user <user> --format
+  '%i|%T|%u' --jobs <id> --all --states=all`, rebuilding argv with the current
+  cluster so hidden partitions and states are visible; only bounded
+  invalid-job-id stderr is absence and other nonzero errors remain query
+  failures. Terminal squeue rows and missing active rows fall back to `sacct`
+  (`-X -n -P -j <id> -u <user> --format=JobID,State,Cluster,User,Comment`,
+  scoped `--clusters=<cluster>` or `--local`, filtered by id/cluster/user/
+  comment token and fail-closed on ambiguous rows); only a proven absent row
+  from successful queries (or a tracked id with no `sacct` installed after a
+  successful empty `squeue`) is `terminal` so a quota slot cannot stick.
+  Requeue, signal, stage, reservation-hold, suspend, canceling, power-up,
+  `SPECIAL_EXIT` and unknown native states map to `starting`, so a transient
+  state or future Slurm token never releases quota.
 * `attach` polls until the job publishes readiness, starts (or reuses) this
   job's login-node relay, verifies the endpoint and prints
-  `ENDPOINT 127.0.0.1:<port>`.  It applies the login provision hook exactly
-  once per helper invocation before dependency checks (and `shell` does the
-  same before locating `srun`), refuses `unavailable` or unknown scheduler state, and
-  scopes squeue, accounting and relay `srun` with
+  `ENDPOINT 127.0.0.1:<port>`. It applies the login provision hook exactly once
+  per helper invocation before dependency checks (and `shell` does the same
+  before locating `srun`), refuses `unavailable` or unknown scheduler state,
+  and scopes squeue, accounting and relay `srun` with
   `--clusters=<tracked cluster>` when `sbatch --parsable` returned one; the
-  relay start key includes the tracked cluster.  If the persisted id was lost,
+  relay start key includes the tracked cluster. If the persisted id was lost,
   `observe`, `attach` and `cancel` recover it from the token via
-  `squeue`/`sacct` comments before doing anything else.
+  `squeue`/`sacct` comments (including the recovered cluster) before doing
+  anything else.
 * `cancel` runs an explicit `scancel` for the tracked job, scoped with
-  `--clusters=<tracked cluster>` when known, and stops its relay.  A terminal
+  `--clusters=<tracked cluster>` when known, and stops its relay. A terminal
   row or an id proven absent from both the active view and accounting invokes
-  no `scancel` and is an idempotent no-op; a state/recovery
-  query failure (RC2) refuses cancellation with a non-zero exit, and a
-  non-zero `scancel` exit status is propagated without reporting success.
-* `detach` / `teardown` stop only the relay.  They never call `scancel`; the
-  Slurm job and its durable files keep running.
-* `provision` is the legacy synchronous `submit` + `attach` used by the current
-  gateway.  Reuse consults active queue and accounting state: an active hidden
-  job is reused, a non-reusable active state refuses, a terminal or proven
-  absent id is resubmitted, and a state-query failure refuses reuse and
-  resubmission.  `stop`/`close` stop a direct container and detach (never
-  cancel) a Slurm job.
+  no `scancel` and is an idempotent no-op; a state/recovery query failure
+  refuses cancellation with a non-zero exit, and a non-zero `scancel` exit
+  status is propagated without reporting success.
+* `detach` stops only the relay. It never calls `scancel`; the Slurm job and
+  its durable files keep running.
+* `stop` stops a direct container (files remain) or, for a Slurm job, behaves
+  as `detach` (never `scancel`).
 * `shell` applies the login provision hook once before locating `srun` and
   passes `--clusters=<tracked cluster>` when known.
+* `status` reports the job identity, numeric Slurm id, cluster, tracked state,
+  ready node and relay endpoint without mutating state.
 
 The job id can be passed as the second argument or in `COMPUTEMCP_JOB_ID`; it
 is an opaque computeMCP identity, not the numeric Slurm id.  Each job gets a
@@ -608,10 +701,14 @@ Avoid a small home quota when building images.
 ## Auto-build and SSH key
 
 The login-node helper checks for the sandbox directory (Apptainer) or the
-derived image `computemcp-<system>:latest` (Docker).  When it is absent, the
-helper builds it on the login node and then configures the SSH public key.  The
-build never runs inside the Slurm batch job.  When the container exists, the
-helper only configures it.
+derived image `computemcp-<system>:latest` (Docker). When it is absent and
+`build-location = "login"` (default), the helper builds it on the login node
+and then configures the SSH public key. When the container exists, the helper
+only configures it. With `build-location = "compute"`, the login node skips the
+build for a missing sandbox and the batch job builds it on the first allocated
+compute node before starting; `clean` mode does not use this path. On a
+non-Slurm target, `build-location = "compute"` emits a warning and falls back
+to building on the login/remote node.
 
 The SSH public key comes from `COMPUTEMCP_SSH_PUBLIC_KEY`, then
 `COMPUTEMCP_SSH_PUBLIC_KEY_FILE`, then an existing
@@ -625,18 +722,18 @@ writes are preserved from the reference scripts.
 
 The helper parses `COMPUTEMCP_SBATCH_ARGS` into `SBATCH_ARGS` and appends only
 protocol options it owns (`--parsable`, `--job-name`, `--comment=<correlation
-token>`, and output/error when the deck has none).  Managed config stages
+token>`, and output/error when the deck has none). Managed config v2 stages
 reject `comment`, `job-name`, `output` and `error` because the binding renderer
-owns them; only legacy/unmanaged templates may configure those options and the
-test-only renderer strips them for that legacy variant.  It submits with:
+owns them; there is no legacy stripping path. It submits with:
 
 ```bash
 sbatch "${SBATCH_ARGS[@]}" "${HELPER_ARGS[@]}" "$JOB_SCRIPT" "$SETTINGS"
 ```
 
-When the target's `slurm.sbatch` stage configures an account, the gateway emits
-`--account=<account>` into `COMPUTEMCP_SBATCH_ARGS`; an unset or empty account
-adds nothing.  The helper's `COMPUTEMCP_ACCOUNT` fallback below is unchanged.
+Queue profiles own partition, account, QoS and time; the gateway emits
+`--account=<account>` into `COMPUTEMCP_SBATCH_ARGS` when configured, and an
+unset or empty value adds nothing. The helper never reads removed manual
+resource environment variables.
 
 The settings file carries the container configuration and `COMPUTEMCP_SRUN_ARGS`
 for the relay's `--connect` steps, and is passed to the batch script as a
@@ -656,15 +753,13 @@ The Docker path adds `--gpus all` for NVIDIA, `/dev/kfd` plus
 and skips a vendor whose device node is missing.  Devices are shared; these
 flags do not reserve GPUs.
 
-## Manual and legacy use
+## Manual invocation
 
-The helper works with an empty gateway environment.  When
-`COMPUTEMCP_SBATCH_ARGS` is empty it fills `SBATCH_ARGS` from the manual
-override variables of the reference scripts: `COMPUTEMCP_PARTITION`,
-`COMPUTEMCP_ACCOUNT`, `COMPUTEMCP_CPUS`, `COMPUTEMCP_GPUS`, `COMPUTEMCP_MEMORY`,
-and `COMPUTEMCP_TIME_LIMIT`.  The fallback never reads the plan variables, so
-the calculated plan is not silently submitted.  When both are empty, Slurm
-defaults apply.
+When `COMPUTEMCP_SBATCH_ARGS` is empty, `SBATCH_ARGS` is empty and Slurm
+defaults apply; the helper no longer reads manual resource environment
+overrides (`COMPUTEMCP_PARTITION`/`ACCOUNT`/`CPUS`/`GPUS`/`MEMORY`/`TIME_LIMIT`
+were removed). Config v2 is required for gateway-managed targets, and the only
+accepted bundle source is `computemcp-container`.
 
 Useful variables when running by hand: `COMPUTEMCP_CONTAINER_PORT` (container
 SSH port, default 2222), `COMPUTEMCP_FORWARD_PORT` (optional explicit
@@ -681,7 +776,8 @@ carries the resolved absolute paths and the site hooks
 `source`/`module load` line per newline).  The helper applies the login lines
 once at startup before Slurm/prerequisite tool detection and explicitly for
 `attach`/`shell` actions (the guard prevents duplicate evaluation in one
-process), and the batch script applies the compute lines on the compute node,
+process), and the batch script recovers stripped `HOME`/`USER`/`LOGNAME` from
+the account database before applying the compute lines on the compute node,
 where the login-node module environment does not propagate.  Each stage runs in
 non-interactive Bash with a minimal environment; if a hook line invokes
 `module` before the module system is initialized in that shell, it fails
@@ -702,30 +798,31 @@ clobber a shared registry.  Two bundle targets that share one login node
 therefore never collide, which a fixed default port would.  The resolved
 concrete port is persisted to `state/jobs/<job_id>/relay.port`; a reconnect
 against the same job reuses it as long as the tracked relay is still running,
-so the endpoint does not move and the relay is not restarted.  `detach`,
-`teardown` and `stop`/`close` remove the relay files, so a fresh attach after a
-detach picks a new port.  Setting `COMPUTEMCP_FORWARD_PORT` to an integer
+so the endpoint does not move and the relay is not restarted. `detach` and
+`stop` remove the relay files, so a fresh attach after a detach picks a new
+port.  Setting `COMPUTEMCP_FORWARD_PORT` to an integer
 `1..65535` overrides this dynamic choice and is used verbatim; any other value
 fails with exit 2.
 
 ## Lifecycle
 
-`provision` reuses an active tracked `PENDING`, `RUNNING`, or `CONFIGURING`
-job (including hidden partitions/states), refuses a non-reusable active state
-or state-query failure, and resubmits a terminal or proven-absent id.  `cancel`
-is the only operation that runs `scancel`; a terminal or proven-absent id is
-an idempotent no-op and `detach`, `teardown` and Slurm `stop`/`close` leave the
-allocation alive.
-Container homes and immutable base images are preserved by every teardown.  On
-a timeout the job stays tracked so the next `attach` can reuse it.  When a run
-fails after submission, the helper prints the job ID and cluster so a
-half-started allocation is never silent.  `status` reports the job id, numeric
-Slurm id, state, ready node and relay endpoint.  Multi-node **admission**
-reserves all requested nodes (and charges all of them), but the computeMCP
-**container and relay launch on the first allocated node only**; per-node
-container steps and system MPI remain deferred.  CLI/MCP preview, confirmation
-and status output keep that distinction explicit before charging several
-nodes.  Node counts outside `1..100000` fail before any scheduler call.
+`submit` reuses or creates the tracked allocation and returns after persisting
+the scheduler id and cluster. `observe` and `attach` consult active queue state
+first and accounting before declaring a tracked job absent; a state-query
+failure reports `unavailable` and refuses reuse/attach rather than silently
+resubmitting. `cancel` is the only operation that runs `scancel`; a terminal or
+proven-absent id is an idempotent no-op, and `detach` and Slurm `stop` leave the
+allocation alive. Container homes and immutable base images are preserved by
+detach, stop and cancel. On a timeout the job stays tracked so the next
+`attach` can reuse it. When a run fails after submission, the helper prints the
+job id and cluster so a half-started allocation is never silent. `status`
+reports the job id, numeric Slurm id, cluster, state, ready node and relay
+endpoint. Multi-node **admission** reserves all requested nodes (and charges
+all of them), but the computeMCP **container and relay launch on the first
+allocated node only**; per-node container steps and system MPI remain deferred.
+CLI/MCP preview, confirmation and status output keep that distinction explicit
+before charging several nodes. Node counts outside `1..100000` fail before any
+scheduler call.
 
 ## Connect-time overrides
 

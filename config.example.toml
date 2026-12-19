@@ -2,853 +2,540 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-# computeMCP gateway configuration.
+# computeMCP gateway configuration (config v2, complete annotated reference).
 #
-# Copy to ~/.config/computeMCP-gateway/config.toml and edit.
-# The gateway TOML is the single source of truth for targets.  Values here are
+# Copy to ~/.config/computeMCP-gateway/config.toml and edit. Replace every
+# placeholder SSH alias, pin, image, module, account, path and hardware value.
+# The gateway TOML is the single source of truth for targets; values here are
 # never accepted from MCP clients.
 #
-# Two configuration layers are supported:
-#   * Base legacy non-policy schema (default): omit config-version. Existing
-#     target/client/runtime keys below (route, container, bundle, node,
-#     allocation, stage options, native_access, admin, job_limits) keep their
-#     historical behavior.
-#   * Config v2: add `config-version = 2` as the first bare key in the entry
-#     file only (never in an include fragment). Config v2 is required for all
-#     managed Slurm policy: queues, queue-local environments, presets, queue
-#     limits, resource pools, inspection and accounting. A versionless config
-#     carrying a policy key fails load with a config-version = 2 hint. There is
-#     no migration tool; author config v2 fresh. Mixing schema fields or include
-#     files is rejected atomically. See examples/config-v2.example.toml and
-#     docs/config-v2.md for the complete synthetic v2 fixture. Never put real
-#     tokens, keys, pins or site paths into examples.
+# Config v2 is the only supported schema: `config-version = 2` is required in
+# this entry file and appears only here, never in an included fragment.
+# Versionless configs and config version 1 are rejected (no migration tool):
+# author config v2 fresh (clean start). Mixing schema fields or include
+# files is rejected atomically. See examples/config-v2.example.toml and
+# docs/config-v2.md for the complete synthetic fixture. Never put real tokens,
+# keys, pins or site paths into examples.
 #
-# Replace every "/home/USER" placeholder with your real home directory.  A
+# Replace every "/home/USER" placeholder with your real home directory. A
 # literal "USER" path parses fine but makes every exec/session fail with
 # "[Errno 2] No such file or directory".
 #
 # ---------------------------------------------------------------------------
 # Configuration includes (optional).
 # A top-level `include` key splits the gateway configuration across files.
-# Place it before any other table.  Relative paths resolve against the
-# directory of this file, not the process working directory; absolute paths
-# are used as-is.  Two files assigning the same leaf value are rejected (the
-# error names both files); a missing include file or a cycle is a load error.
-# `include` keys are stripped from the merged result, so an entry file that
-# only carries `include` plus the tables below still loads as a normal config.
+# Place it before any other table. Relative paths resolve against the
+# directory of this file; absolute paths are used as-is. Two files assigning
+# the same leaf value are rejected (the error names both files); a missing
+# include file or a cycle is a load error. Included fragments never carry
+# `config-version`.
 # ---------------------------------------------------------------------------
 # include = [
-#     "systems/myTargetHost-slurm.toml",
-#     "systems/myTargetHost.toml",
+#     "systems/mySlurmTarget.toml",
 #     "/opt/computeMCP-gateway/systems/other.toml",
 # ]
 
-# Durable job state root (not a TOML key). The gateway uses --state-dir, then
-# COMPUTEMCP_STATE_DIR, then <config-dir>/state. There is no temporary fallback.
-# The root is local to the gateway; Slurm jobs keep their cluster-side state
-# under <storage-root>/<target>/state/jobs/<job_id>/ on the cluster.
-#
-# Optional managed Slurm helper environment (gateway process environment, not
-# TOML keys): COMPUTEMCP_SLURM_TOOLS_DIR (one existing absolute tools
-# directory), COMPUTEMCP_SLURM_PATH (colon-separated existing absolute site
-# directories; COMPUTEMCP_SLURM_HELPER_PATH is accepted as an alias) and
-# COMPUTEMCP_SLURM_CONF (absolute slurm.conf exported to scheduler children as
-# SLURM_CONF). The helper composes PATH = tools dir, site dirs,
-# /usr/local/bin:/usr/bin:/bin, derives HOME from the account passwd entry, and
-# keeps inherited SLURM_* stripped. Invalid/missing configured paths fail
-# closed as tool_path_invalid.
-[server]
-# Bind address. On the host that Terok/Podman reaches via
-# host.containers.internal this is typically the host-side gateway address
-# (e.g. 10.0.2.2 or 0.0.0.0 restricted by the Terok shield). Keep it loopback
-# unless a container must reach it.
-listen = "127.0.0.1"
-port = 2222
-request_timeout = 30.0
-exec_timeout = 900.0
-max_body_bytes = 268435456
-# Interactive enrollment (computeMCP-handshake).  /v1/enroll is unauthenticated but
-# grants nothing until an operator approves on the console; these bound it.
-# Disabled by default: set allow_enrollment = true to expose the endpoint.
-allow_enrollment = false
-enroll_ttl = 600.0
-enroll_max_pending = 32
-
-[ssh]
-connect_timeout = 10
-server_alive_interval = 30
-server_alive_count_max = 3
-internal_port_min = 31000
-internal_port_max = 31999
-# Optional dedicated SSH config used by the tunnel subprocess.  Leave unset to
-# use the gateway user's normal ~/.ssh/config.  Keeping a separate file lets the
-# gateway own only the aliases it needs.
-# config = "/home/USER/.config/computeMCP-gateway/ssh_config"
-
-[sessions]
-idle_timeout = 3600.0
-max_per_client = 16
-output_buffer_bytes = 4194304
+# Optional fixture notes (all synthetic):
+#   * Queue provision-env hooks run in non-interactive Bash with a minimal
+#     environment. A bare "module" command fails closed unless a trusted hook
+#     line initializes the module system first (for example the site-specific
+#     "source /etc/profile.d/modules.sh" shown below). The full login
+#     environment is never inherited.
+#   * build-revision is an optional operator rotation/rebuild token (default
+#     "0"; literal recipe value overridden by a local table value). It feeds
+#     the versioned build manifest v2 together with the selected build-stage
+#     setup digest, helper revision, architecture and source identity; mutable
+#     OCI tags are recorded verified=false. Do not confuse it with the host pin.
+#   * fakeroot container SSH host identity lives outside writable layers in
+#     <image-dir>/identity/dropbear_ed25519_host_key (0700 dir, 0600 key), is
+#     bound read-only at /computemcp-identity, and fails closed if missing or
+#     unsafe. Sites that cannot protect that storage must disable fakeroot.
+config-version = 2
 
 [auth]
-# Recommended: generate tokens and store only their hashes here.
-#   computeMCP-gateway --generate-tokens
-# Then uncomment the line below AND delete every inline `token = ...` in
-# [clients.*].  If you do not set token_file, a tokens.toml next to this file is
-# picked up automatically.  IMPORTANT: an inline `token` takes precedence over
-# token_file.
-# If you enable token_file but leave the example's inline
-# `token = "REPLACE_WITH_..."`, the gateway authenticates against the
-# placeholder hash and every client request fails with "invalid token".
+# Recommended: generate tokens and store only their hashes in a token file.
+# Inline `token = ...` values below are bootstrap placeholders hashed on load;
+# delete them when you enable a token_file (an inline token takes precedence).
 # token_file = "/home/USER/.config/computeMCP-gateway/tokens.toml"
 
-# ---------------------------------------------------------------------------
-# Clients. Each Terok project gets a dedicated high-entropy token.  Prefer
-# `--generate-tokens` + token_file (above); the inline `token` below exists only
-# to bootstrap a quick test and is hashed on load.  Once you enable token_file,
-# DELETE these inline tokens or they silently take precedence and every request
-# fails with "invalid token".  Never reuse an SSH key or a GitHub token here.
-#
-# Optional per-client, per-target private-job quotas:
-#   * an omitted target defaults to ONE private Slurm job per authorized target;
-#   * 0 disables private submissions for that target;
-#   * the shared job and PTY/exec/file operations never consume a slot;
-#   * non-Slurm/Docker targets are not quota'd (a stored value is ignored).
-# An operator sets the same map on enrollment approval with repeated flags:
-#   computeMCP-gatewayctl approve <request-id> \
-#       --job-limit myTargetHost=2 --job-limit secondTarget=0
-# ---------------------------------------------------------------------------
-[clients.alpaka]
-token = "REPLACE_WITH_PROJECT_TOKEN"
-targets = ["myTargetHost", "secondTarget"]
-job_limits = { myTargetHost = 2, secondTarget = 0 }
+[server]
+listen = "127.0.0.1"
+port = 2222
+allow_enrollment = false  # set true to expose the interactive handshake endpoint
+# Optional server defaults (comments only; uncomment to change defaults):
+# request_timeout = 30.0  # seconds per HTTP request
+# exec_timeout = 900.0  # default exec timeout in seconds
+# max_body_bytes = 268435456  # maximum request body bytes
+# enroll_ttl = 600.0  # pending enrollment lifetime seconds
+# enroll_max_pending = 32  # maximum pending enrollment requests
+# [ssh]
+# connect_timeout = 10.0  # SSH connect timeout seconds
+# server_alive_interval = 30  # keepalive interval seconds
+# server_alive_count_max = 3  # missed keepalives before disconnect
+# internal_port_min = 31000  # local forwarded port range start
+# internal_port_max = 31999  # local forwarded port range end
+# config = "/home/USER/.config/computeMCP-gateway/ssh_config"  # dedicated SSH config
+# [sessions]
+# idle_timeout = 3600.0  # seconds before an idle session closes
+# max_per_client = 16  # maximum sessions per client
+# output_buffer_bytes = 4194304  # per-session output buffer
 
-[clients.admin]
-token = "REPLACE_WITH_ADMIN_TOKEN"
-targets = ["*"]
-admin = true                 # explicit operator administrator; wildcard targets never imply admin
+# Physical cluster budget, shared by every target pointing to this cluster.
+[resource_pools.rosi-site]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 768
+max-total-memory = "8192000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
 
-# ---------------------------------------------------------------------------
-# Targets.  `ssh_targets` are aliases from the local user's SSH config, in
-# priority order.  The gateway resolves each alias with `ssh -G` (host, user,
-# port, identityfile, ProxyJump) and keeps the first working route.  A
-# `proxycommand` (rather than a ProxyJump alias) is rejected with a clear error.
-# Transport defaults to "tunnel" when ssh_targets is present, and "direct"
-# otherwise.
-# ---------------------------------------------------------------------------
-[targets.myTargetHost]
-ssh_targets = ["myTargetHost", "ex_myTargetHost"]
-remote_host = "127.0.0.1"
-remote_port = 2222
-user = "agent"
-# This example target has no container, bundle or provision_command.  Native
-# host access is an explicit opt-in and grants unsandboxed host privileges.
-native_access = true
-# Mandatory for production: pin the development-container host key.  Because a
-# tunnel maps an ephemeral local port to the container, a known_hosts file
-# cannot reliably match; pin the fingerprint instead.  The pinned key is the
-# sshd the gateway dials (remote_port, usually 2222) -- the CONTAINER's sshd,
-# not the host's own sshd on port 22, and not a random Slurm compute-node key.
-# Obtain it on the host via an alias that reaches the container:
-#   ssh <alias> 'cat /etc/ssh/ssh_host_ed25519_key.pub' | ssh-keygen -lf - | awk '{print $2}'
-#   ssh <alias> 'ssh-keyscan -t ed25519 -p 2222 127.0.0.1 2>/dev/null' | ssh-keygen -lf - | awk '{print $2}'
-# An unqualified hostname in ~/.ssh/known_hosts means port 22, so its
-# fingerprint is usually the wrong key; look for a "[host]:2222" entry.
-# If the container offers several host-key algorithms, restrict negotiation to
-# the one you pinned so the fingerprint always matches.
-host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-host_key_algorithms = ["ssh-ed25519"]
-# Optional: pin the LOGIN node host key (the route connection), not the
-# container key.  Unset falls back to the local ~/.ssh/known_hosts (previous
-# behavior).  Distinct from host_key_sha256 above, which pins the CONTAINER.
-# route_host_key_sha256 = "SHA256:REPLACE_WITH_LOGIN_NODE_HOST_KEY_FINGERPRINT"
-# Host-key verification policy:
-#   "on"  (default) require host_key_sha256 or known_hosts; refuse otherwise.
-#   "accept-new" omit the pin and known_hosts to trust the first key. Saves
-#         host_key_sha256 without changing the policy. To trust a new first
-#         key after recreating a container, delete the pin and reload.
-#   "off" without a pin, accept any host key.  Only safe when the
-#         forwarded endpoint itself is trusted (single-user dev box); never on
-#         a host where another user could hijack the forwarded port.
-# host_key_algorithms restricts negotiation, not identity. An explicit
-# host_key_sha256 always takes precedence.
+# Physical partition budget, shared even across logical aliases.
+[resource_pools.rosi-site.partitions.gpu-v100-int]
+max-active-jobs = 4
+max-total-nodes = 4
+max-total-gpus = 16
+# max-total-cpus = 384  # partition CPU ceiling
+# max-total-memory = "4096000M"  # partition memory ceiling
+
+# One login and one deployment service. No per-queue SSH credentials.
+[targets.rosi]
+ssh_targets = ["rosi"]
+user = "site-login"
+container_user = "ubuntu"
+client_key = "/home/operator/.ssh/computemcp"
+route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
 host_key_check = "on"
-client_key = "/home/USER/.ssh/computemcp_container"
-# Optional agent mode: omit client_key above for public-only authentication.
-# Without agent_path, existing authentication and key fallback are unchanged.
-# agent_path = "SSH_AUTH_SOCK"  # or a socket path; route IdentityAgent overrides
-# client_public_key = "/home/USER/.ssh/computemcp_container.pub"
-# A passphrase-protected route key belongs in the agent too: set agent_path and
-# enter only the second factor at --2fa.  The factor is not the key passphrase.
-# "shared" (default) multiplexes all exec/sessions over one SSH connection.
-# "dedicated" opens a fresh connection per exec/session, bypassing the remote
-# sshd's per-connection MaxSessions limit (commonly 10) at the cost of more
-# handshakes. Use "dedicated" for many simultaneous long-running sessions.
-connect_mode = "shared"
-# Multi-job Slurm target job transport.  "direct" (default) reuses the route
-# connection with one direct-tcpip forward per active job; "mux" sends every
-# job over one persistent helper channel and is required when the login node
-# allows only one channel per connection (e.g. Frontier MaxSessions=1).
-# job_transport = "direct"
-# Is the underlying system dedicated to this task or shared with others?
-#   "exclusive" - dedicated (e.g. a whole Slurm node/container); benchmarks
-#                 are meaningful
-#   "shared"    - other users/jobs may run concurrently; benchmarks are noisy
-#   "unknown"   - not declared (default)
-# Exposed to agents via computeMCP_targets()/computeMCP_status().
-sharing = "unknown"
-# Optional list of free-form, unstructured, AI-readable hints about the system.
-# No fixed meaning or schema; agents treat them as starting hypotheses.  Unset
-# or empty means no extra info: the agent discovers the system itself or the
-# user guides it.  Exposed to agents via computeMCP_targets()/computeMCP_status().
-# node_info = ["GPU nvidia", "x86 CPU", "AMD GPU"]
-# Optional ordered list of remote AI agents this target can delegate to.  Each
-# entry is an inline table with exactly `agent` and `model`, both non-empty
-# strings (spaces allowed).  The list order is the priority order; the caller
-# should try the entries in order and fall back to the first working one.
-# Empty = no remote agent.  Unrelated to the SSH `user = "agent"` account name.
-# Exposed to agents via computeMCP_targets()/computeMCP_status().
-# agent = [{ agent = "opencode", model = "GWen 3.5" }, { agent = "codex", model = "Sole" }]
-# Set true if the LOGIN/ROUTE connection requires a second factor instead of
-# accepting the key alone.  The factor can be a one-time password
-# (keyboard-interactive/OTP), a password, or the passphrase of the SSH client
-# key; it is supplied per request with `--2fa SECRET` on
-# `target-connect`/`target-refresh` (or the console `connect`/`refresh`) and is
-# never persisted or logged.  interactive_auth overrides and ignores
-# auto_connect: such a target does NOT connect at startup or on config reload.
-# A request without --2fa logs a warning and changes nothing.  The container hop
-# stays key-based.  A key that has its own passphrase and a separate second
-# factor must come from an SSH agent (agent_path); one --2fa value cannot supply
-# both.
-interactive_auth = false
-# Start this target automatically at gateway startup and on config reload.
-# Ignored when interactive_auth = true.
-auto_connect = true
-connect_backoff_initial = 1.0
-connect_backoff_max = 60.0
+job_transport = "mux"
+home_base = "/scratch/operator/homes"
+root_mode = "fakeroot"
+auto_connect = false
+# Optional target-root settings (comments only; uncomment to opt in):
+# client_public_key = "/home/operator/.ssh/computemcp.pub"  # public key for agent auth
+# agent_path = "SSH_AUTH_SOCK"  # SSH agent socket; omitted uses default SSH auth
+# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"  # container endpoint pin
+# host_key_algorithms = ["ssh-ed25519"]  # accepted endpoint host-key algorithms
+# known_hosts = ""  # known_hosts path; empty uses the local default
+# connect_mode = "shared"  # shared multiplexes; dedicated opens one per session
+# sharing = "unknown"  # exclusive, shared or unknown for benchmark trust
+# node_info = []  # free-form operator hints for agents
+# agent = []  # ordered remote agent entries with agent and model
+# interactive_auth = false  # login/route 2FA; forces auto_connect off
+# provision_command = []  # trusted argv run on the login node to print host:port
+# provision_timeout = 900.0  # provision_command timeout seconds
+# close_command = []  # trusted argv run remotely to release an allocation
+# close_command_timeout = 120.0  # close_command timeout seconds
+# connect_command = []  # trusted recovery argv run on the remote host
+# connect_command_timeout = 120.0  # connect_command timeout seconds
+# connect_command_mode = "on_failure"  # on_failure or always
+# connect_backoff_initial = 1.0  # initial reconnect backoff seconds
+# connect_backoff_max = 60.0  # maximum reconnect backoff seconds
+# clean_home = "benchmarks/run-42"  # default private clean-home sub-path
+# idle_stop = 0.0  # stop after idle seconds; 0 disables
+# native_access = false  # explicit opt-in for containerless hosts; managed Slurm rejects true
+# proxy_jump = ""  # optional jump alias dialed before the route alias
+# transport = "tunnel"  # tunnel uses an SSH alias; direct dials host:port
+# remote_host = "127.0.0.1"  # forward endpoint host
+# remote_port = 2222  # forward endpoint port
 
-# --- HPC target: Slurm compute node behind a fixed login node --------------
-# The login node (e.g. myTargetHost-slurm) is fixed; the compute node and the container's
-# forwarded port are produced by Slurm, so they are discovered at connect time
-# by a trusted provisioning command.  Both hops use the gateway user's keys.
-#
-# [targets.myTargetHost-hpc]
-# user = "agent"
-# client_key = "/home/USER/.ssh/computemcp_container"
-# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-# host_key_algorithms = ["ssh-ed25519"]
-# native_access = false                  # explicit opt-in for containerless hosts
-# idle_stop = 0.0                        # stop after idle seconds; 0 disables
-# # Optional: pin the login node host key; unset uses ~/.ssh/known_hosts.
-# # route_host_key_sha256 = "SHA256:REPLACE_WITH_LOGIN_NODE_HOST_KEY_FINGERPRINT"
-# # Gateway reaches the login node via this SSH config alias.
-# ssh_targets = ["myTargetHost-hpc"]
-# # Optional: jump through another alias (dialed first, then the route alias).
-# proxy_jump = "myTargetHost-hpc"
-# # Trusted argv (no shell).  It runs ON the login node over the authenticated
-# # route connection (not as a local subprocess), starts/attaches the Slurm
-# # job, sets up a forward from the login node to the compute container, and
-# # prints `host:port` (optionally prefixed with ENDPOINT) on stdout.  The
-# # gateway forwards that endpoint over the same connection.
-# provision_command = ["/home/USER/.config/computeMCP-gateway/myTargetHost-hpc-provision.sh"]
-# provision_timeout = 900.0
-# # `target-connect`/`target-refresh` wait for provision_timeout plus a short
-# # handshake margin, so this value also bounds the operator CLI wait.  Pass
-# # `--timeout SECONDS` to the CLI to override it for one call.
-# # Symmetric to provision_command: a trusted argv (no shell) that runs ON THE
-# # remote machine over the live route connection to release the allocation
-# # (e.g. scancel the Slurm job).  It runs on an explicit target/kill stop,
-# # gateway shutdown and before a refresh; it does NOT run when a config reload
-# # removes a target.  Non-zero exit or timeout is advisory.
-# close_command = ["scancel", "--name", "terok-dev"]
-# close_command_timeout = 120.0
+[targets.rosi.bundle]
+source = "computemcp-container"
+# Site-specific module initialization first; never inherit the login env.
+provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
+# deploy-dir = "$HOME/computemcp/bundle"  # remote dir shared by login and compute
+# auto-deploy = true  # upload the bundle when its content marker differs
 
-# A target reachable without a tunnel (e.g. gateway co-located with the
-# container, or the local test setup in this repository).
-[targets.myTargetHost-direct]
-transport = "direct"
-remote_host = "host.containers.internal"
-remote_port = 2222
-user = "agent"
-native_access = true
-known_hosts = "/home/USER/.ssh/known_hosts"
-client_key = "/home/USER/.ssh/terok_hal_task"
+[targets.rosi.container]
+runtime = "apptainer"
+storage-root = "/scratch/operator/computemcp"
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+build-location = "login"
+# host-home = "$HOME/computemcp/rosi/home"  # host home trusted by the container
+# sandbox = false  # informational sandbox flag
 
-[targets.secondTarget]
-ssh_targets = ["secondTarget", "ex_secondTarget"]
-remote_host = "127.0.0.1"
-remote_port = 2222
-user = "agent"
-native_access = true
-host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-client_key = "/home/USER/.ssh/computemcp_container"
+[targets.rosi.allocation]
+single-node = "gpu-proportional"
+multi-node = "full"
+max-nodes = 2
+# default-gpus = 1  # default GPU count per node
+# default-cpus = 4  # default CPU count
 
-# Optional recovery: run a trusted command ON THE REMOTE HOST when the container
-# cannot be reached (e.g. the Docker container is stopped). It does NOT change
-# the endpoint (that is provision_command's job); it is meant to bring the
-# container back up.  The command runs ON the remote machine over the
-# authenticated route connection (no separate ssh -T).  The gateway re-probes
-# after it exits.
-#
-#   connect_command_mode = "on_failure"  run only when the container is
-#                                        unreachable (default; a healthy
-#                                        container never pays for it)
-#   connect_command_mode = "always"      run before every connect; the script
-#                                        MUST be a no-op when already running
-#
-# The reference script scripts/ensure-container.sh starts the stopped container
-# and is a no-op when it already runs.
-#
-# connect_command = ["/home/USER/.config/computeMCP-gateway/ensure-container.sh"]
-# connect_command_timeout = 120.0
-# connect_command_mode = "on_failure"
+[targets.rosi.slurm]
+resource-pool = "rosi-site"
+default-queue = "gpu-v100"
+# cluster_id = "example-cluster"  # stable cluster id; root or slurm table
+# shared-queue = "gpu-v100"  # fixed shared queue; omit to disable shared access
 
-# A target with many simultaneous long-running sessions can opt out of the
-# remote sshd's per-connection MaxSessions limit.
-# [targets.secondTarget-dedicated]
-# ssh_targets = ["secondTarget-dedicated"]
-# remote_host = "127.0.0.1"
-# remote_port = 2222
-# user = "agent"
-# connect_mode = "dedicated"
-# native_access = true                   # containerless host opt-in; unsandboxed access
-# host_key_sha256 = "SHA256:..."
-# client_key = "/home/USER/.ssh/computemcp_container"
+# Inspect fields live in T.slurm.inspect.fields in config v2. associations
+# grants gate own-associations.
+[targets.rosi.slurm.inspect]
+operations = ["partitions", "jobs", "accounting", "diagnose"]
+fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+timeout-seconds = 10
+max-output-bytes = 262144
+cache-seconds = 30
+# accounting-lookback-seconds = 86400  # sacct binding-recovery lookback
 
-# Several containers behind one login: a target with a [container] and a
-# [bundle] block can have environments.  Each has its own container, home and
-# packages, and is used as "<target>.<environment>", for example in a client's
-# targets list.  Everything not set here comes from the target.
-# [targets.gpu-host.environments.project-a]
-#
-# [targets.gpu-host.environments.rocm]
-# image = "rocm/dev-ubuntu-24.04"
-# gpus = ["amd"]
-# idle_stop = 86400       # stop after a day without use; 0 (default) = never
+[targets.rosi.slurm.sbatch]
+ntasks-per-node = 1
 
-# ---------------------------------------------------------------------------
-# Slurm target: Apptainer container inside the allocation
-#
-# A Slurm-allocation target that uses the shipped provisioning bundle.  The
-# gateway computes the resource plan on the host, renders the per-stage Slurm
-# arguments, and exports them as COMPUTEMCP_SBATCH_ARGS / COMPUTEMCP_SRUN_ARGS
-# (and the plan/container variables) around the provisioning command.
-#
-# With a [targets.X.bundle] block the gateway deploys the bundle itself.  It
-# opens the route connection, uploads the bundle helpers (provision, container,
-# job, relay, mux, the typed Slurm operations helper, and the manifest) into
-# deploy-dir over SFTP only when the remote content marker differs, derives the
-# container's authorized public key from client_public_key or client_key, and
-# runs the deployed helper.  The
-# copy is versioned: after a gateway upgrade the changed bundle is re-deployed
-# on the next connect.  The deploy directory must be on storage visible to the
-# login AND compute nodes (the batch step runs the container script there), so
-# it defaults to <container.storage-root>/bundle; /tmp is not shared on most
-# clusters and is a poor choice.
-#
-# Without a [bundle] block, set provision_command/close_command yourself and
-# place the bundle on the target by hand, as before.
-#
-# The bundle is config-driven: it builds the sandbox if missing, submits an
-# allocation, starts the container on the first allocated node, and runs a
-# relay from the login node to the container SSH port on the compute node.
-#
-# Multi-node allocations are accepted when policy permits them; the container
-# and relay run on the first allocated node.  Per-node container steps and
-# system MPI remain deferred.
-# ---------------------------------------------------------------------------
-# [targets.myTargetHost-slurm]
-# ssh_targets = ["myTargetHost-slurm"]                # login-node alias
-# job_transport = "direct"   # use "mux" on sites with MaxSessions=1
-# user = "agent"
-# client_key = "/home/USER/.ssh/computemcp_container"
-# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-# host_key_algorithms = ["ssh-ed25519"]
-# sharing = "exclusive"                 # a whole Slurm allocation is ours
-# auto_connect = true
-# # The operator CLI wait for connect/refresh is provision_timeout + margin.
-# provision_timeout = 960.0
-#
-# # Root-mode contract and home selection for private container jobs.  These
-# # are target-level defaults; a submission may override them.  root_mode is
-# # "fakeroot" (default, current behaviour) or "clean".  home_base is the host
-# # directory under which per-client homes live (shared/ and agents/<client>/).
-# # clean_home is a default sub-path for a private job's clean home; it is
-# # resolved beneath the authenticated client's home and may be given with or
-# # without a leading "/".  Non-Slurm/Docker targets ignore these.
-# root_mode = "fakeroot"
-# home_base = "/scratch/USER/computemcp/home"
-# clean_home = "benchmarks/run-42"
-#
-# # Let the gateway deploy and run the shipped bundle.  deploy-dir is optional
-# # and defaults to <container.storage-root>/bundle.  auto-deploy = true
-# # (default) uploads when the content marker differs; set it to false to pin
-# # the copy already deployed on the login node, even after a gateway upgrade.
-# # provision-env is an optional array of shell lines run in non-interactive
-# # Bash with a minimal environment. Login lines apply once at helper startup
-# # before Slurm/prerequisite tool detection and for attach/shell actions, so
-# # they can put module-provided tools on PATH; compute lines apply inside the
-# # container-start path on the job node. An empty array is a no-op. With a
-# # bundle block, provision_command is not required.
-# [targets.myTargetHost-slurm.bundle]
-# source = "computemcp-container"
-# # deploy-dir = "/scratch/USER/computemcp/bundle"
-# # auto-deploy = true
-# # provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer", "source /etc/profile.d/spack.sh"]
-#
-# # Allocatable resources of one compute node (descriptions, not constraints;
-# # all fields are optional).  cpus are Slurm CPUs under the site/SMT policy,
-# # gpus are the scheduler-visible GPU units, memory is allocatable host memory
-# # as a non-empty Slurm memory string (for example "378000M"; a bare integer is
-# # rejected).  Not installed RAM, not GPU memory.
-# [targets.myTargetHost-slurm.node]
-# cpus = 24
-# gpus = 4
-# memory = "378000M"
-#
-# # Allocation policy.  One node is the default; a GPU system requests one
-# # GPU per node (default-gpus is accepted; currently the mode fixes the count).
-# # `single-node` takes
-# # any of gpu-proportional | cpu-proportional | full | exclusive; `multi-node`
-# # is limited to full | exclusive.  max-nodes is the hard bound on the request.
-# [targets.myTargetHost-slurm.allocation]
-# default-gpus = 1
-# single-node = "gpu-proportional"
-# multi-node = "exclusive"
-# max-nodes = 4
-#
-# # Manual submission options.  Keys are Slurm option names without leading --;
-# # values are a string/integer (rendered --key=value), a boolean (true emits
-# # --key, false omits) or an array (repeated --key=value).  Protocol options
-# # the helper owns (parsable, quiet, wrap) are rejected here.  Managed config
-# # v2 sbatch stages accept only the provisioning helper allocation allowlist;
-# # unsupported names (requeue, mail-type, chdir, ...) fail load/preview/plan,
-# # while base legacy non-policy targets keep open-ended names.  A total ntasks
-# # is divided by the node count and must divide evenly to one task per node.
-# # The dedicated `account` key is the scheduler account passed as
-# # `sbatch -A`/`--account`; an empty string or an omitted key emits no
-# # --account argument at all.
-# [targets.myTargetHost-slurm.slurm.sbatch]
-# partition = "REPLACE_WITH_PARTITION_NAME"   # nested table under [slurm]
-# time = "02:00:00"
-# account = "REPLACE_WITH_ACCOUNT"            # omitted -> no -A/--account
-# mem = "100G"           # fixed memory; when a manual option is present the
-#                        # memory-per-node mapping is refused (conflict error)
-# ntasks-per-node = 1    # = 1 so the cpus-per-task mapping below is valid
-#                        # (a total ntasks must divide evenly by node count)
-#
-# # Calculated values -> scheduler options.  Keys are the calculated fields
-# # (nodes, gpus-per-node, cpus-per-node, memory-per-node, exclusive) and the
-# # value selects the representation.  gpus-per-node maps to gres or
-# # gpus-per-node; cpus-per-node maps to cpus-per-task (one task per node only);
-# # memory-per-node maps to mem (whole MiB, M unit); exclusive maps to exclusive
-# # (emitted only when the plan is exclusive).  Omit a mapping to leave the
-# # scheduler default.  The `sbatch`/`srun` stages are rendered independently;
-# # nothing is copied between them.  Two equivalent mapping spellings are
-# # accepted: the legacy sibling `sbatch-map` table (used here) and the nested
-# # `[slurm.sbatch.mapping]` table.  Keys from both merge; an identical
-# # duplicate is fine, and a key defined by both with different values is a
-# # configuration error.
-# [targets.myTargetHost-slurm.slurm.sbatch-map]
-# nodes = "nodes"
-# gpus-per-node = "gres"
-# cpus-per-node = "cpus-per-task"
-# exclusive = "exclusive"
-# # No memory mapping: the manual mem option above is authoritative.
-#
-# # Nested spelling (identical semantics; accepted instead of or alongside the
-# # sibling table above):
-# # [targets.myTargetHost-slurm.slurm.sbatch.mapping]
-# # gpus-per-node = "gres"
-#
-# # Manual job-step options and their mappings (independent from sbatch).
-# [targets.myTargetHost-slurm.slurm.srun]
-# ntasks-per-node = 1
-# cpu-bind = "none"
-#
-# [targets.myTargetHost-slurm.slurm.srun-map]
-# nodes = "nodes"
-# cpus-per-node = "cpus-per-task"
-#
-# # Container runtime for the provisioning bundle. `runtime` is apptainer or
-# # docker. `storage-root` is the base for the sandbox, home, and state dirs;
-# # the bundle default is $HOME/.local/share/computemcp. `image` is the base
-# # (docker://<ref> for Apptainer, plain reference for Docker). `gpus` is a
-# # vendor list (subset of nvidia, amd, intel). `host-home` is the host dir whose
-# # .ssh/authorized_keys the container trusts. `sandbox` is informational.
-# # `build-location` is "login" (default) or "compute": "login" builds the
-# # Apptainer sandbox on the login/head node before submitting the allocation,
-# # while "compute" builds it on the first allocated compute node.  Set "compute"
-# # on an architecture-mismatched partition (e.g. an ARM partition whose login
-# # nodes are x86-64); it requires Slurm, because the compute-node build happens
-# # inside the allocation.  "compute" is meaningful for the Apptainer runtime (an
-# # architecture-mismatched partition); with the Docker runtime it is orthogonal
-# # because the image is pulled and started where it runs.
-# [targets.myTargetHost-slurm.container]
-# runtime = "apptainer"
-# storage-root = "/scratch/USER/computemcp"
-# image = "docker://ubuntu:24.04"
-# gpus = ["nvidia"]
-# host-home = "/scratch/USER/computemcp/home"
-# sandbox = true
-# build-location = "compute"
-#
-# # Operator preview of the allocation without connecting:
-# #   computeMCP-gatewayctl target-connect myTargetHost-slurm --set gpus-per-node=2 --dry-run
-# # The preview prints the plan, per-stage manual options, the rendered
-# # per-stage arguments, the fields not emitted, and the final
-# # COMPUTEMCP_SBATCH_ARGS / COMPUTEMCP_SRUN_ARGS.
+[targets.rosi.slurm.sbatch.mapping]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.rosi.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.rosi.slurm.srun.mapping]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+# gpus-per-node = "gres"  # gres or gpus-per-node
+# memory-per-node = "mem"  # whole MiB M unit
+# exclusive = "exclusive"  # emitted only when the plan is exclusive
+
+# Reusable recipe, not an independent authorization or deployment. Recipes
+# hold only image/gpus/sandbox/build-location/architecture/container_user/
+# root_mode/clean-image/image-digest/build-revision; host pins and allocation
+# defaults are rejected here.
+[targets.rosi.environments.development]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+container_user = "developer"
+build-location = "login"
+# Optional operator build/rebuild token (default "0", scalar replace). A
+# local build-revision below overrides this recipe value; pin rotation does
+# not change the image generation.
+build-revision = "recipe-2026-01"
+# sandbox = false  # informational sandbox flag
+# architecture = "x86_64"  # target architecture
+# root_mode = "fakeroot"  # fakeroot or clean
+
+# Full runnable queue: purchasing limits, physical node and two environments.
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+# Optional per-node ceilings; omitted keys derive from the resolved queue node.
+# gpus-per-node = 4
+# cpus-per-node = 48
+# mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+# Login and compute hooks are independently resolved; environments cannot
+# inject host shell code. COMPUTEMCP_COMPUTE_PROVISION_ENV may contain multiple
+# newline-separated lines. Hooks run in non-interactive Bash; initialize the
+# site module system explicitly before "module load" (the full login
+# environment is never inherited). Only the selected build stage's hooks feed
+# the build manifest v2 setup digest.
+[targets.rosi.queues.gpu-v100.provision-env]
+login = ["source /etc/profile.d/modules.sh", "module load apptainer"]
+compute = [
+  "source /etc/profile.d/modules.sh",
+  "module load apptainer",
+  "module load openmpi/4.1",
+]
+
+# Local environment: inherits T.container, then the same-named recipe, then
+# applies these local values (scalars/arrays replace; no deep merge or chains).
+# host_key_sha256 is synthetic; production pins are independently verified.
+[targets.rosi.queues.gpu-v100.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+# Local token overrides the recipe value and rotates the generation; this is
+# the explicit rebuild control for mutable OCI tags (source_identity verified
+# stays false; the manifest never claims content verification).
+build-revision = "dev-rebuild-2026-01"
+gpus-per-node = 1
+walltime = "02:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# image = "docker://ubuntu:24.04"  # base image reference
+# gpus = ["nvidia"]  # GPU vendors; [] clears inherited vendors
+# sandbox = false  # informational sandbox flag
+# build-location = "login"  # login or compute
+# container_user = "developer"  # non-root container username
+# nodes = 1  # default nodes for this environment
+# cpus-per-node = 4  # default CPUs per node
+# mem-per-node = "64000M"  # default memory per node
+
+# Clean root mode requires an operator-prepared SIF and expected SHA-256. It
+# never builds a writable sandbox and does not erase the private home.
+[targets.rosi.queues.gpu-v100.environments.benchmark]
+architecture = "x86_64"
+container_user = "runner"
+root_mode = "clean"
+clean-image = "/scratch/operator/prepared/benchmark.sif"
+image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+host_key_sha256 = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+gpus-per-node = 4
+walltime = "06:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# gpus = ["nvidia"]  # GPU vendors; [] clears inherited vendors
+# build-revision = "benchmark-2026-01"  # local build/rebuild rotation token
+# nodes = 1  # default nodes for this environment
+# cpus-per-node = 8  # default CPUs per node
+# mem-per-node = "128000M"  # default memory per node
+
+# The same recipe deployed separately on a different physical partition.
+[targets.rosi.queues.gpu-h100]
+partition = "gpu-h100"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "00:30:00"
+
+[targets.rosi.queues.gpu-h100.limits]
+nodes = 1
+time = "04:00:00"
+# Optional per-node ceilings; omitted keys derive from the resolved queue node.
+# gpus-per-node = 8
+# cpus-per-node = 128
+# mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.node]
+cpus = 128
+gpus = 8
+memory = "1024000M"
+
+[targets.rosi.queues.gpu-h100.environments.development]
+architecture = "x86_64"
+build-location = "compute"
+host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"
+gpus-per-node = 2
+walltime = "01:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# image = "docker://ubuntu:24.04"  # base image reference
+# gpus = ["nvidia"]  # GPU vendors; [] clears inherited vendors
+# sandbox = false  # informational sandbox flag
+# container_user = "developer"  # non-root container username
+# root_mode = "fakeroot"  # fakeroot or clean
+# build-revision = "h100-2026-01"  # local build/rebuild rotation token
+# nodes = 1  # default nodes for this environment
+# cpus-per-node = 8  # default CPUs per node
+# mem-per-node = "128000M"  # default memory per node
+
+# Hardware unknown: inspect only, alias equals the Slurm partition. An empty
+# stub table registers the physical partition; a client needs its own empty
+# queue entry to see it.
+[targets.rosi.queues.cpu-new]
+
+# Hardware unknown: inspect and optionally validate a bounded draft, never
+# submit. Test policy is configured per queue under Q.test.
+[targets.rosi.queues.next]
+partition = "gpu-next"
+
+[targets.rosi.queues.next.test]
+pairs = [{account = "project123", qos = "normal"}]
+max-nodes = 1
+max-gpus-per-node = 1
+max-cpus-per-node = 16
+max-mem-per-node = "64000M"
+max-time = "00:10:00"
+max-attempts-per-draft = 5
+min-interval-seconds = 15
+
+# Client policy: all grants and job limits for a target are together. Omitted
+# queue max-jobs inherits the target cap; an omitted target cap defaults to 1;
+# zero disables new private starts at that scope. Missing or empty environments
+# means no runnable environment (never an implicit default). No wildcards.
+[clients.alpaka]
+label = "Alpaka development"
+token = "REPLACE_WITH_PROJECT_TOKEN"  # bootstrap placeholder; hashed on load
+# token_hash = "sha256:REPLACE_WITH_64_HEX"  # hashed token instead of token_file entry
+
+[clients.alpaka.access.rosi]
+max-jobs = 2
+# shared-create = false  # allow creating the fixed shared job
+# environment-limits = { "development" = 1 }  # target-wide cap per environment name
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development", "benchmark"]
+max-jobs = 2
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
+
+[clients.alpaka.access.rosi.queues.gpu-h100]
+environments = ["development"]
+max-jobs = 1
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
+
+# Empty grant: inspect this queue only.
+[clients.alpaka.access.rosi.queues.cpu-new]
+
+[clients.alpaka.access.rosi.queues.next]
+test = true
+associations = true
+
+[clients.restricted]
+label = "Development only"
+token = "REPLACE_WITH_RESTRICTED_TOKEN"  # bootstrap placeholder; hashed on load
+
+[clients.restricted.access.rosi]
+max-jobs = 1
+# shared-create = false  # allow creating the fixed shared job
+# environment-limits = { "development" = 1 }  # target-wide cap per environment name
+
+[clients.restricted.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 1
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
+
+# Explicit gateway operator identity. `admin = true` authorizes admin routes
+# (reload, enrollment approval, operator views, job-release) and is never
+# implied by wildcard targets or access. Admin identity never widens target,
+# queue or environment access or limits.
+[clients.admin]
+label = "Gateway operator"
+token = "REPLACE_WITH_ADMIN_TOKEN"  # bootstrap placeholder; hashed on load
+admin = true
+
+[clients.admin.access.rosi]
+max-jobs = 1
+
+[clients.admin.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 1
 
 # ---------------------------------------------------------------------------
-# Slurm target: CPU-only node with a Docker container
+# Optional commented v2 snippets (synthetic; uncomment with real values).
 #
-# No GPUs on the node, so the target uses cpu-proportional (request the full
-# per-node CPU capacity by default; default-cpus applies when node.cpus is
-# unset) and lets the cpus-per-node / memory-per-node mappings emit the CPU
-# and memory requests.  The container runtime is Docker and `gpus` is empty,
-# so the helper adds no GPU device flags.
-# ---------------------------------------------------------------------------
-# [targets.myTargetHost-cpu]
-# ssh_targets = ["myTargetHost-cpu"]
-# user = "agent"
-# client_key = "/home/USER/.ssh/computemcp_container"
-# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-# host_key_algorithms = ["ssh-ed25519"]
-# auto_connect = false
-# provision_timeout = 600.0
+# Shared grants: shared-use on a pinned queue plus the named environment grant
+# allows attaching/using the fixed shared job; creation additionally needs
+# shared-create = true and positive target/queue allowances. Shared accounting
+# is charged once physically and does not count against displayed private caps.
 #
-# [targets.myTargetHost-cpu.bundle]
-# source = "computemcp-container"
-# # deploy-dir = "/scratch/USER/computemcp/bundle"
+# [clients.example-ci]
+# label = "Example CI"
+# token = "REPLACE_WITH_EXAMPLE_TOKEN"  # inline token; hashed on load
+# token_hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111"  # synthetic fixture hash
 #
-# [targets.myTargetHost-cpu.node]
-# cpus = 16
-# memory = "128G"
-# # No `gpus` key: the node is CPU-only.
+# [clients.example-ci.access.rosi]
+# max-jobs = 2
+# shared-create = false  # allow creating the fixed shared job
 #
-# [targets.myTargetHost-cpu.allocation]
-# default-cpus = 4
-# single-node = "cpu-proportional"
+# [clients.example-ci.access.rosi.environment-limits]
+# development = 1  # target-wide cap per environment name; grants no access
 #
-# [targets.myTargetHost-cpu.slurm.sbatch]
-# partition = "REPLACE_WITH_PARTITION_NAME"
-# time = "01:00:00"
-# account = "REPLACE_WITH_ACCOUNT"      # empty/omitted -> no --account
-# ntasks-per-node = 1
+# [clients.example-ci.access.rosi.queues.gpu-v100]
+# environments = ["development", "benchmark"]  # granted environments
+# max-jobs = 2  # queue private job cap
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
 #
-# [targets.myTargetHost-cpu.slurm.sbatch-map]
-# cpus-per-node = "cpus-per-task"      # one task per node (ntasks-per-node = 1)
-# memory-per-node = "mem"              # emit --mem=<MiB>M from the plan
+# Cross-target pool budget (v2 keeps resource_limits on the client):
+# [clients.example-ci.resource_limits.rosi-site]
+# max-active-jobs = 2
+# max-total-nodes = 2
+# max-total-gpus = 8
+# max-total-cpus = 64
+# max-total-memory = "256000M"
 #
-# [targets.myTargetHost-cpu.slurm.srun]
-# ntasks-per-node = 1
-# cpu-bind = "none"
+# Explicit operator identity: admin is a strict boolean in both schemas. Set
+# admin = true only on an explicit operator client; it authorizes admin routes
+# (reload, enrollment approval, operator views) and never grants target, queue
+# or environment access. Wildcard targets never imply administrator privileges.
 #
-# [targets.myTargetHost-cpu.slurm.srun-map]
-# cpus-per-node = "cpus-per-task"
+# [clients.operator]
+# label = "Gateway operator"
+# token_hash = "sha256:2222222222222222222222222222222222222222222222222222222222222222"  # synthetic fixture hash
+# admin = true
 #
-# [targets.myTargetHost-cpu.container]
-# runtime = "docker"
-# storage-root = "/scratch/USER/computemcp"
-# image = "ubuntu:24.04"               # plain reference for the Docker path
-# # `gpus` unset: no GPU vendor is exposed, so the helper adds no device flags.
-
-# ---------------------------------------------------------------------------
-# Non-Slurm target: a Docker host that uses the provisioning bundle
+# [clients.operator.access.rosi]
+# max-jobs = 1
 #
-# The shipped bundle is not Slurm-specific: on a host without a scheduler the
-# helper skips sbatch/srun, builds or reuses the container on the route node,
-# and starts it there.  There is no node/allocation/slurm block, and
-# provision_command is not required: a [targets.X.bundle] block supplies the
-# provisioning path.  provision-env login lines run the site setup once at
-# helper startup before Slurm/prerequisite detection and for attach/shell.
-# ---------------------------------------------------------------------------
-# [targets.myTargetHost-docker]
-# ssh_targets = ["myTargetHost-docker"]  # a plain SSH route, no scheduler
-# user = "agent"
-# client_key = "/home/USER/.ssh/computemcp_container"
-# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-# host_key_algorithms = ["ssh-ed25519"]
-# auto_connect = true
+# [clients.operator.access.rosi.queues.gpu-v100]
+# environments = ["development"]
+# max-jobs = 1
 #
-# [targets.myTargetHost-docker.bundle]
-# source = "computemcp-container"
-# deploy-dir = "$HOME/computemcp/bundle"
-# # provision-env = ["source /etc/profile.d/docker.sh"]
+# Locked presets (config v2; comments only). A definition fixes target, queue,
+# environment and any optional lock paths; inherits chains from another preset.
+# A client grant exposes an alias with max-jobs; presets grant no access alone.
 #
-# [targets.myTargetHost-docker.container]
-# runtime = "docker"
-# storage-root = "/scratch/USER/computemcp"
-# image = "ubuntu:24.04"
-# gpus = ["nvidia"]
-# cpus = 1                               # Docker CPU limit; 0 means no limit
-# memory = "20G"                         # Docker memory limit; 0 or "0" means no limit
-
-# ---------------------------------------------------------------------------
-# Copy-paste skeleton blocks for a Slurm target.
+# [presets.rosi-short]
+# target = "rosi"
+# queue = "gpu-v100"
+# environment = "development"
 #
-# The blocks below are commented-out but valid TOML once the leading `# ` is
-# removed.  They are the same keys the loader validates; no key here is
-# invented.  Replace X with a real target name, set the string values, then
-# delete the blocks you do not need. `bundle` needs `client_public_key` or `client_key` (on the
-# target) and, unless `deploy-dir` is set, a `container.storage-root` to
-# derive the deployment directory from.  `node`/`allocation`/`slurm` are all
-# optional; without them a target is a plain container host.
-# ---------------------------------------------------------------------------
-# [targets.X.bundle]
-# source = "computemcp-container"
-# deploy-dir = "/scratch/USER/computemcp/bundle"
-# auto-deploy = true
-# provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer", "source /etc/profile.d/spack.sh"]
-#
-# [targets.X.container]
-# runtime = "apptainer"
-# storage-root = "/scratch/USER/computemcp"
-# image = "docker://ubuntu:24.04"
-# gpus = ["nvidia"]
-# host-home = "/scratch/USER/computemcp/home"
-# sandbox = true
-# build-location = "login"               # login or compute; compute needs Slurm
-#
-# [targets.X.node]
-# cpus = 24
-# gpus = 4
-# memory = "378000M"
-#
-# [targets.X.allocation]
-# default-gpus = 1
-# default-cpus = 4
-# single-node = "gpu-proportional"
-# multi-node = "exclusive"
-# max-nodes = 4
-#
-# [targets.X.slurm.sbatch]
-# partition = "REPLACE_WITH_PARTITION_NAME"
-# time = "02:00:00"
-# account = "REPLACE_WITH_ACCOUNT"      # empty/omitted -> no --account
-# qos = "normal"                         # manual QoS option
-# mem = "100G"                           # fixed memory; conflicts with memory mapping
-# ntasks-per-node = 1
-#
-# [targets.X.slurm.sbatch-map]
-# nodes = "nodes"
-# gpus-per-node = "gres"
-# cpus-per-node = "cpus-per-task"
-# memory-per-node = "mem"
-# exclusive = "exclusive"
-#
-# [targets.X.slurm.srun]
-# ntasks-per-node = 1
-# account = ""                           # empty/omitted -> no --account
-# cpu-bind = "none"
-#
-# [targets.X.slurm.srun-map]
-# nodes = "nodes"
-# cpus-per-node = "cpus-per-task"
-
-# ---------------------------------------------------------------------------
-# Managed Slurm policy (config v2 only).
-#
-# Queues, queue-local environments, presets, queue limits, resource pools,
-# scoped inspection, discovery fields, per-queue test policy, drafts and
-# accounting are accepted only when the entry file carries `config-version = 2`.
-# A versionless configuration accepts only the base legacy non-policy target
-# and client keys shown above; any v1 policy table or key fails load with a
-# config-version = 2 hint. There is no migration tool: write a v2 config fresh.
-# The commented v2 examples below are optional snippets to copy into such a
-# file. See docs/config-v2.md and docs/slurm-managed-queues.md.
-#
-# Site-dependent scheduler formats and behavior are fake-tested only; read
-# docs/slurm-managed-queues.md and verify the site checklist before enabling.
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Config v2: queue-local environments, access trees and deployment identity.
-#
-# Uncomment a v2 block only in a copy that has `config-version = 2` in its
-# entry file. Complete synthetic fixture: examples/config-v2.example.toml.
-# Full schema, examples, rollback, security boundaries, limits and site
-# checklist: docs/config-v2.md.
-#
-# Ownership: target T owns login/route/bundle/runtime/storage-root, common
-# settings and optional reusable recipes; queue Q owns physical partition,
-# account/QoS, limits, stages, provision-env, test policy and local
-# environments; client access tree owns rights and limits; a job freezes its
-# resolved deployment identity. Queue-local environments cannot add
-# permissions, quota, looser limits, host shell code or scheduler parameters.
-# ---------------------------------------------------------------------------
-# config-version = 2
-#
-# Entry-file rule: config-version = 2 is valid only in the entry file. Without
-# config-version only base legacy non-policy settings are accepted; policy keys
-# fail load with a config-version = 2 hint. Unsupported versions or mixed
-# include graphs are rejected atomically; an old loader must never ignore v2
-# access controls, so use a minimum-version preflight and never fall back.
-#
-# [targets.myTargetHost-v2]
-# ssh_targets = ["myTargetHost-v2"]
-# user = "site-login"
-# container_user = "ubuntu"              # local > recipe > target > SSH_USER > ubuntu; never root
-# client_key = "/home/USER/.ssh/computemcp_container"
-# route_host_key_sha256 = "SHA256:REPLACE_WITH_LOGIN_NODE_KEY"
-# host_key_check = "on"                  # or "accept-new" for reviewed first-pin enrollment
-# job_transport = "mux"
-# home_base = "/scratch/USER/computemcp/homes"   # optional; resolves once under target/queues/env
-# root_mode = "fakeroot"                 # target default; clean cannot be relaxed to fakeroot
-# auto_connect = false
-#
-# [targets.myTargetHost-v2.bundle]
-# source = "computemcp-container"
-# # Hooks run in non-interactive Bash with a minimal environment. Login hooks
-# # apply once at helper startup before Slurm/prerequisite detection and for
-# # attach/shell; compute hooks apply in the batch job. Initialize the site
-# # module system explicitly in each trusted stage; a bare `module` fails
-# # closed. Never inherit the full login environment.
-# provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
-#
-# [targets.myTargetHost-v2.container]
-# runtime = "apptainer"
-# storage-root = "/scratch/USER/computemcp"
-# image = "docker://ubuntu:24.04"
-# gpus = ["nvidia"]
-# build-location = "login"
-#
-# [targets.myTargetHost-v2.allocation]
-# single-node = "gpu-proportional"
-# multi-node = "full"
-# max-nodes = 2
-#
-# [targets.myTargetHost-v2.slurm]
-# resource-pool = "example-site"
-# default-queue = "gpu-v100"
-# shared-queue = "gpu-v100"              # fixed shared queue; full queue with default environment
-#
-# [targets.myTargetHost-v2.slurm.inspect]
-# operations = ["partitions", "jobs", "accounting", "diagnose"]
-# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
-# timeout-seconds = 10
-# max-output-bytes = 262144
-# cache-seconds = 30
-# accounting-lookback-seconds = 86400    # sacct binding-recovery lookback
-#
-# Discovery fields live in T.slurm.inspect.fields. Test policy lives under
-# each queue as Q.test:
-#
-# Reusable recipe T.environments.<name>: optional target-wide recipe defaults.
-# Precedence is T.container -> same-named recipe -> local Q.environments.<name>;
-# scalars and arrays replace, there is no deep merge and no inheritance chain,
-# and gpus = [] explicitly clears inherited GPU vendors. Recipes cannot carry
-# host_key_sha256, private keys, host-home paths, allocation defaults or
-# scheduler/queue policy. A recipe is not independently runnable or authorized.
-# Optional recipe/local `build-revision` (safe token, default "0"; local scalar
-# overrides recipe) feeds build manifest v2 with selected build-stage setup
-# digest, build helper revision, architecture and canonical source identity;
-# mutable OCI tags stay source_identity_verified=false. It is the explicit
-# rebuild/rotation token and is independent of host pin rotation.
-# [targets.myTargetHost-v2.environments.development]
-# image = "docker://ubuntu:24.04"
-# gpus = ["nvidia"]
-# sandbox = false
-# container_user = "developer"
-# build-location = "login"
-# architecture = "x86_64"
-# root_mode = "fakeroot"
-# build-revision = "recipe-2026-01"
-#
-# Full runnable queue Q with policy, node shape, independent login/compute
-# hooks, optional Q.test and queue-local environments. Stubs are empty tables
-# or subset {partition, test}: they register discovery-only hardware, never
-# inherit T.node/stages/environment, cannot be default/shared queues and grant
-# nobody access. Discovery needs both a target queue entry and a client empty
-# queue entry plus enabled T.slurm.inspect. Promotion grants no client rights.
-# [targets.myTargetHost-v2.queues.gpu-v100]
-# partition = "gpu-v100-int"
-# use-site-account = true                # explicit site default account
-# use-site-qos = true                    # explicit site default QoS
-# default-environment = "development"    # required when >1 local env; sole env may be implicit
-# default-time = "01:00:00"
-#
-# [targets.myTargetHost-v2.queues.gpu-v100.limits]
-# nodes = 2                              # mandatory queue node ceiling
-# time = "12:00:00"                      # mandatory queue walltime ceiling
-# gpus-per-node = 4                      # optional; omitted derives from resolved node
-# cpus-per-node = 48                     # optional; omitted derives from resolved node
-# mem-per-node = "300000M"               # optional; omitted derives from resolved node
-#
-# [targets.myTargetHost-v2.queues.gpu-v100.node]
-# cpus = 48
-# gpus = 4
-# memory = "300000M"
-#
-# [targets.myTargetHost-v2.queues.gpu-v100.provision-env]
-# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]
-# compute = ["source /etc/profile.d/modules.sh", "module load apptainer", "module load openmpi/4.1"]   # multi-line allowed
-#
-# [targets.myTargetHost-v2.queues.gpu-v100.allocation]
-# default-gpus = 1
-# default-cpus = 4
-# single-node = "gpu-proportional"
-# multi-node = "full"
-# max-nodes = 2
-#
-# [targets.myTargetHost-v2.queues.gpu-v100.stages.sbatch]
-# ntasks-per-node = 1
-# [targets.myTargetHost-v2.queues.gpu-v100.stages.srun]
-# ntasks-per-node = 1
-#
-# [targets.myTargetHost-v2.queues.gpu-v100.environments.development]
-# architecture = "x86_64"
-# root_mode = "fakeroot"
-# host_key_sha256 = "SHA256:REPLACE_WITH_ENVIRONMENT_CONTAINER_KEY"
-# build-revision = "dev-rebuild-2026-01" # optional local override; rotates generation
-# gpus-per-node = 1
-# walltime = "02:00:00"
-# image = "docker://ubuntu:24.04"
-# gpus = ["nvidia"]
-# sandbox = false
-# build-location = "login"
-# container_user = "developer"
+# [presets.rosi-short.allocation]
 # nodes = 1
+# mode = "gpu-proportional"
+# gpus-per-node = 1
 # cpus-per-node = 4
 # mem-per-node = "64000M"
 #
-# Clean mode requires an operator-prepared immutable SIF and expected digest;
-# it uses --fakeroot --containall --writable-tmpfs (not strictly read-only, no
-# sandbox build, no downgrade). fakeroot uses a protected generation template
-# plus isolated per-client/shared persistent writable roots; homes are keyed
-# by client and persist across generations. Paths: S/<target>/queues/<queue>/
-# environments/<environment>/{images,<gen>/sandbox|base.sif|manifest.json|
-# identity/dropbear_ed25519_host_key,writable/<gen>/{agents/<client>,shared}/
-# sandbox,home/{agents/<client>,shared}}.
-# Manifest v2 records format_version/build_manifest_version 2, selected
-# build-stage setup digest, build helper revision, architecture, canonical
-# source_identity/source_identity_verified and build_revision, excluding the
-# host pin. Builds stage under `.staging-<generation>.XXXXXX` and publish
-# atomically to images/<generation> under `.generation-<generation>.lock`;
-# interrupted staging is not reused, partial/incompatible generations fail
-# closed, old generations remain for running jobs, and helper capability
-# `build_manifest_v2` gates new builds (old frozen settings without all three
-# COMPUTEMCP_BUILD_* keys stay legacy v1 compatible for old-job reattach).
-# Fakeroot host identity is moved out of the sandbox to the operator-only
-# `<image-dir>/identity/dropbear_ed25519_host_key` (0700 dir, 0600 key),
-# bound read-only at /computemcp-identity; build/start/configure fail closed if
-# missing/unsafe or overlapping writable layers. Sites unable to guarantee it
-# disable fakeroot provisioning; never restore a shared key in a writable tree.
-# [targets.myTargetHost-v2.queues.gpu-v100.environments.benchmark]
-# architecture = "x86_64"
-# container_user = "runner"
-# root_mode = "clean"
-# clean-image = "/scratch/operator/prepared/benchmark.sif"
-# image-digest = "sha256:REPLACE_WITH_64_HEX_DIGEST"
-# host_key_sha256 = "SHA256:REPLACE_WITH_ENVIRONMENT_CONTAINER_KEY"
-# gpus-per-node = 4
-# walltime = "06:00:00"
+# [presets.rosi-short.slurm.sbatch]
+# time = "00:15:00"
 #
-# Discovery/test-only stub for hardware that is not runnable yet:
-# [targets.myTargetHost-v2.queues.next]
-# partition = "gpu-next"
-# [targets.myTargetHost-v2.queues.next.test]
-# pairs = [{account = "project123", qos = "normal"}]
+# [presets.rosi-derived]
+# inherits = "rosi-short"
+#
+# [presets.rosi-derived.slurm.sbatch]
+# time = "00:20:00"
+#
+# [clients.alpaka.presets.rosi-short]
+# max-jobs = 1
+#
+# Optional queue-local allocation replacement (complete table, comments only):
+# [targets.rosi.queues.gpu-v100.allocation]
+# default-gpus = 1
+# default-cpus = 4
+# single-node = "gpu-proportional"
+# multi-node = "full"
+# max-nodes = 2
+#
+# Optional queue-local stage replacement (complete pair, comments only):
+# [targets.rosi.queues.gpu-v100.stages.sbatch]
+# ntasks-per-node = 1
+# mem = "100G"  # fixed memory; conflicts with a memory-per-node mapping
+# [targets.rosi.queues.gpu-v100.stages.srun]
+# ntasks-per-node = 1
+#
+# Optional queue using explicit site account/QoS defaults (mutually exclusive
+# with named account/qos; comments only):
+# [targets.rosi.queues.site-default]
+# partition = "gpu-v100-int"
+# use-site-account = true
+# use-site-qos = true
+# default-environment = "development"
+# default-time = "00:10:00"
+# [targets.rosi.queues.site-default.limits]
+# nodes = 1
+# time = "00:30:00"
+# [targets.rosi.queues.site-default.node]
+# cpus = 48
+# gpus = 4
+# memory = "300000M"
+# [targets.rosi.queues.site-default.environments.development]
+# architecture = "x86_64"
+# root_mode = "fakeroot"
+# host_key_sha256 = "SHA256:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA"
+#
+# Optional queue-local test policy using accounts with qos instead of pairs:
+# [targets.rosi.queues.gpu-v100.test]
+# accounts = ["project123"]
+# qos = ["normal"]
 # max-nodes = 1
 # max-gpus-per-node = 1
 # max-cpus-per-node = 16
@@ -857,124 +544,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # max-attempts-per-draft = 5
 # min-interval-seconds = 15
 #
-# Client access tree. All grants and limits for a target live together; the
-# legacy per-target client grant keys are rejected in v2. Every v2 client
-# requires an access table (empty is allowed). Omitted target max-jobs defaults
-# to 1; omitted queue max-jobs inherits the target cap; effective queue cap is
-# min(queue, target); 0 disables new private starts; missing/empty environments
-# means no runnable environment (no implicit default); no wildcards. Rights are
-# additive only within explicit queues; omit an alias to hide it.
-# [clients.alpaka]
-# label = "Alpaka development"
-# token_hash = "sha256:REPLACE_WITH_64_HEX"   # alternative to token_file entry
-# # admin is an explicit operator boolean in both schemas; wildcard targets and
-# # access entries never imply admin. Set it only on an explicit operator client
-# # (see the operator example below); it never grants target/queue access.
-# [clients.alpaka.access.myTargetHost-v2]
-# max-jobs = 2
-# shared-create = false                  # creation also needs shared-use, env grant and positive caps
-# # Optional target-wide cap across all queues for one environment name (grants no access):
-# [clients.alpaka.access.myTargetHost-v2.environment-limits]
-# development = 1
-# [clients.alpaka.access.myTargetHost-v2.queues.gpu-v100]
-# environments = ["development", "benchmark"]
-# max-jobs = 2
-# test = false                           # bounded TEST_ONLY only
-# associations = false                   # requires inspect.fields own-associations
-# shared-use = false                     # allows fixed shared preview/attach with env grant
-# [clients.restricted]
-# label = "Development only"
-# [clients.restricted.access.myTargetHost-v2]
-# max-jobs = 1
-# [clients.restricted.access.myTargetHost-v2.queues.gpu-v100]
-# environments = ["development"]
-# max-jobs = 1
-# [clients.restricted.access.myTargetHost-v2.queues.next]
-# test = true                            # bounded TEST_ONLY only; requires Q.test, never submits
-# associations = true                    # requires inspect.fields own-associations
-# [clients.alpaka.resource_limits.example-site]
-# max-active-jobs = 2
-# max-total-nodes = 2
-# max-total-gpus = 8
-# max-total-cpus = 64
-# max-total-memory = "256000M"
-#
-# Explicit operator client (comments only): admin is a strict boolean, never
-# implied by a wildcard or access grant, and authorizes admin routes only.
-# [clients.operator]
-# label = "Gateway operator"
-# admin = true
-# [clients.operator.access.myTargetHost-v2]
-# max-jobs = 1
-# [clients.operator.access.myTargetHost-v2.queues.gpu-v100]
-# environments = ["development"]
-# max-jobs = 1
-#
-# Locked presets (config v2; comments only). Definitions fix target, queue,
-# environment and optional lock paths; inherits chains from a parent preset.
-# A client presets grant exposes an alias with max-jobs and grants no access
-# without an explicit grant.
-# [presets.my-short]
-# target = "myTargetHost-v2"
-# queue = "gpu-v100"
-# environment = "development"
-# [presets.my-short.allocation]
-# nodes = 1
-# mode = "gpu-proportional"
-# gpus-per-node = 1
-# cpus-per-node = 4
-# mem-per-node = "64000M"
-# [presets.my-short.slurm.sbatch]
-# time = "00:15:00"
-# [presets.my-derived]
-# inherits = "my-short"
-# [presets.my-derived.slurm.sbatch]
-# time = "00:20:00"
-# [clients.alpaka.presets.my-short]
-# max-jobs = 1
-#
-# Physical cluster and partition budgets (config v2; comments only). A target
-# opts in with T.slurm.resource-pool = "<pool>" and per-client cross-target
-# budgets live under clients.<id>.resource_limits.<pool>.
-# [resource_pools.example-site]
-# max-active-jobs = 8
-# max-total-nodes = 8
-# max-total-gpus = 32
-# max-total-cpus = 768
-# max-total-memory = "8192000M"
-# max-submissions-per-minute = 10
-# max-inspections-per-minute = 30
-# max-tests-per-minute = 4
-# [resource_pools.example-site.partitions.gpu-v100-int]
-# max-active-jobs = 4
-# max-total-nodes = 4
-# max-total-gpus = 16
-# max-total-cpus = 384
-# max-total-memory = "4096000M"
-#
-# Optional global draft defaults (config v2; comments only):
-# [drafts]
-# lifetime-minutes = 30
-# max-live-per-principal-per-source = 8
-# max-live-total-per-principal = 16
-# max-revisions = 8
-# attempt-budget = 5
-# min-interval-seconds = 15
-# test-only-concurrency-per-route = 1
-# process-kill-grace-seconds = 2
-# max-stale-display-seconds = 300
-# response-max-bytes = 1048576
-# inspect-concurrency-per-route = 4
-# inspect-concurrency-per-principal = 2
-#
-# Optional inspection/job pagination defaults (config v2; comments only):
-# [pagination]
-# default = 100
-# max = 500
-# cursor-ttl-seconds = 600
-# cursor-max-offset = 10000
-#
-# Non-Slurm containerless native host (config v2; explicit opt-in only):
+# Non-Slurm containerless native host (explicit opt-in, never a default):
 # [targets.nativeHost]
 # ssh_targets = ["nativeHost"]
 # native_access = true
@@ -982,81 +552,100 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # container_user = "nativeuser"
 # remote_host = "127.0.0.1"
 # remote_port = 22
-# client_key = "/home/USER/.ssh/computemcp_host"
-# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
+# client_key = "/home/operator/.ssh/computemcp_host"
+# host_key_sha256 = "SHA256:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA"
 # host_key_algorithms = ["ssh-ed25519"]
 # [clients.alpaka.access.nativeHost]
 # max-jobs = 1
 #
-# Host-key trust and accepted pins:
-# - Route trust (route_host_key_sha256/known_hosts) is separate from container
-#   deployment trust. Canonical queue environments own their host_key_sha256;
-#   target pins/recipes are never inherited.
-# - With host_key_check = "accept-new" and no target pin/known_hosts, an
-#   authorized explicit runnable queue/local environment may write an accepted
-#   pin under lock only to its declaring
-#   [targets.T.queues.Q.environments.E] table (comments/mode preserved, atomic
-#   reload; never recipes/siblings/target table). Existing pins are reused.
-#   Operator pin enrollment uses Gateway.enroll_environment_host_key /
-#   config.pin_queue_environment_host_key; no HTTP route or CLI subcommand is
-#   exposed at this revision. Missing/stale pins fail closed.
-# - Drafts with pending trust omit host pins, hooks, secrets and protected
-#   paths; they never install or grant access. Pending trust must be resolved
-#   by operator pin enrollment before a canonical job can run.
-# - Enrolling the config pin alone does NOT bind an already-submitted pinless
-#   job (its frozen deployment identity kept host_key_sha256=null). The
-#   operator-only atomic one-time API
-#   Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
-#   fingerprint, client=...) commits the config pin and binds that exact pending
-#   deployment/generation once, invalidates only its cached forward/sessions/
-#   files without scancel, and rejects stale/conflicting/terminal/stopping or
-#   missing-scheduler-id evidence (stale_generation, binding_conflict,
-#   not_pending, scheduler_id_required). No HTTP/CLI/MCP route exposes it by
-#   design. A pinless job fails closed with pending_trust; never relax host-key
-#   checking ("off"). Sites unable to handle operator pins require pins before
-#   admission and disable pending trust.
-# - Per-job dial and readiness: canonical jobs use frozen container_user+pin for
-#   direct and mux with no current-target fallback (identity_mismatch/
-#   incomplete_binding fail closed). Public job responses add scheduler_running,
-#   endpoint_published, authenticated_ready and readiness (auth_verified only
-#   after verified dial); poll/stop/reconcile/ready transitions use record
-#   revision CAS so stopping never reverts and stale endpoints are not
-#   published. Preview/status with an unreadable store snapshot return
-#   unavailable state_corrupt with no numeric/zero capacity, never [] zero
-#   usage. Multi-node results add multi_node_scope: allocation reserves N
-#   nodes; container/relay launch on the first allocated node only (per-node
-#   steps/system MPI deferred).
+# Optional global draft defaults (comments only):
+# [drafts]
+# lifetime-minutes = 30  # draft lifetime minutes
+# max-live-per-principal-per-source = 8  # live drafts per principal and source
+# max-live-total-per-principal = 16  # live drafts per principal
+# max-revisions = 8  # revisions kept per draft
+# attempt-budget = 5  # test attempt budget
+# min-interval-seconds = 15  # minimum seconds between attempts
+# test-only-concurrency-per-route = 1  # concurrent test-only runs per route
+# process-kill-grace-seconds = 2  # grace period before killing a test process
+# max-stale-display-seconds = 300  # stale display window
+# response-max-bytes = 1048576  # draft response size cap
+# inspect-concurrency-per-route = 4  # concurrent inspections per route
+# inspect-concurrency-per-principal = 2  # concurrent inspections per principal
 #
-# Clean start and legacy compatibility:
-# - Config v2 is required for managed Slurm policy, queues, queue-local
-#   environments, presets, queue limits, resource pools, inspection and
-#   accounting. There is no migration tool or conversion command: write a v2
-#   config fresh. A versionless config keeps only base legacy non-policy
-#   target/client behavior (unprofiled/Docker/dotted environments/shared
-#   behavior); policy keys on v1 fail with a config-version = 2 hint.
-# - There is no preset CLI flag or MCP parameter; config v2 preset aliases use
-#   the existing target selector for private preview/submit, and rejected
-#   preset fields fail before dispatch. Legacy targets reject --environment.
-#   Old request IDs replay only on identical intent; schema 1/2 records stay
-#   readable and canonical replay against pre-schema-3 records fails closed.
-# - Config v2 requires a compatible gateway/helper (`environment_support`,
-#   `managed_binding_v1`, `build_manifest_v2`); an old helper returns explicit
-#   unsupported/binding failure with no numeric cancel fallback. Helper
-#   capabilities also include stdout_stderr_separated and test_only_estimate;
-#   parser version is computemcp-slurm-ops-parser-v4 with parser_versions for
-#   sinfo-delimited-v2, squeue-delimited-v4, sacct-delimited-v3,
-#   sacctmgr-delimited-v1, squeue-binding-v3, sacct-binding-v3 and
-#   sbatch-delimited-v1 (version strings unchanged despite corrected node-state
-#   suffix flags, sinfo partition counts, comma-QoS associations and blank
-#   MaxNodes normalization); scheduler
-#   children run with fixed TZ=UTC (estimate lines parsed from sanitized
-#   stdout+stderr, completed nonzero test-only exits rejected) and
-#   stdout/stderr are drained separately. Roll back by freezing
-#   new admissions/probes, reconciling/draining active jobs, then restoring
-#   compatible config/clients; never restore a stale quota snapshot over live
-#   allocations, never delete job state/deployment directories, and keep the
-#   original config until cutover review. Security boundary: no agent
-#   config-write, no secrets/hooks/pins in drafts, no privileged local keys or
-#   scheduler injection, hidden/absent names indistinguishable. Site-dependent
-#   checks are fake-tested only; complete the site checklist before enabling.
-#   Unsupported/deferred scope is documented in docs/config-v2.md.
+# Optional inspection/job pagination defaults (comments only):
+# [pagination]
+# default = 100  # default page size
+# max = 500  # maximum page size
+# cursor-ttl-seconds = 600  # cursor lifetime seconds
+# cursor-max-offset = 10000  # maximum cursor offset
+#
+# Host-key trust: canonical queue environments write accepted pins only to the
+# declaring queue-local environment table under host_key_check = "accept-new"
+# (with no target pin or known_hosts). Operator pin enrollment runs through the
+# gateway's explicit environment trust API; no HTTP route or CLI subcommand is
+# exposed at this revision. Drafts with pending trust omit the pin, omit hooks
+# and secrets, and never install or grant access.
+#
+# Pending-trust bootstrap for an already-submitted job: enrolling a config pin
+# (or editing the table) does NOT bind the existing pinless job, whose frozen
+# deployment identity captured host_key_sha256=null at admission. The operator
+# must call the admin/operator-only one-time API
+# Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+# fingerprint, client=...). It requires host_key_check = "accept-new" with no
+# target pin/known_hosts, the exact current deployment identity (excluding the
+# pin), an active job with a scheduler id, and a config pin absent or equal to
+# the fingerprint. It commits the config pin, CAS-binds that exact record
+# (deployment_binding_digest and adoption marker), resets auth state, and
+# invalidates only that job's cached forwards/connections/sessions/files
+# without scancel. It is idempotent only for the same fingerprint; stale,
+# conflicting or terminal/stopping jobs fail closed (stale_generation,
+# binding_conflict, not_pending, scheduler_id_required). No HTTP or CLI route
+# exposes it by design. A pinless job fails closed with pending_trust; host-key
+# verification is never relaxed. Sites unable to handle operator pins must
+# require verified pins before submission and keep pending trust disabled.
+#
+# Readiness and publication: public job responses expose scheduler_running,
+# endpoint_published and authenticated_ready (nested under readiness too);
+# auth_verified is set only after a verified container dial. Missing pins fail
+# closed (pending_trust), mismatched frozen identity fails closed
+# (identity_mismatch). Each job dials its frozen container_user and pin for
+# direct and mux paths, never a current target default.
+
+# Documentation and clean-start notes (synthetic; comments only):
+#   * Clean start: config v2 is required for every target/client configuration;
+#     `config-version = 2` belongs only in the entry file (no migration tool).
+#     Keep the previous config active until cutover.
+#   * Queue provision-env hooks run in non-interactive Bash with a multi-line
+#     trusted hook list per stage (login and compute are independent). A bare
+#     `module` command fails closed unless a trusted hook line initializes the
+#     module system first (for example `source /etc/profile.d/modules.sh`).
+#     The full login environment is never inherited.
+#   * Image generations use build manifest v2 (`build_manifest_v2` capability);
+#     a recipe/local `build-revision` token rotates the generation. Mutable OCI
+#     tags record source_identity verified=false whether or not build-revision
+#     changed; a digest-pinned reference or clean SIF is verified. Capability
+#     gates fail closed when the deployed manifest is missing/stale; unavailable
+#     job-store views report state_corrupt rather than zero usage.
+#   * Multi-node admission charges all requested nodes while the container and
+#     relay launch on the first allocated node only; CLI/MCP results carry the
+#     additive `multi_node_scope` notice.
+#   * Security boundary: queue-local environments cannot add permissions, quota,
+#     host shell code, scheduler parameters, credentials or a looser root mode;
+#     hidden and absent names return the same not-found error; drafts omit host
+#     pins, hooks and secrets; fakeroot Dropbear host identity lives outside
+#     writable layers in <image-dir>/identity/dropbear_ed25519_host_key (0700
+#     dir, 0600 key), bound read-only at /computemcp-identity.
+#   * Rollback: freeze new admissions/probes, keep observation/reconciliation/
+#     cancellation active, reconcile/drain schema-3/schema-4 intents, then
+#     restore compatible binaries/config only when surviving records are
+#     compatible. Never delete job state or restore a stale quota snapshot over
+#     live jobs; deploy the gateway before installing nested limits or presets.
+#   * Site checklist and unsupported/deferred scope: all site-dependent checks
+#     are fake-tested only; complete the operator site checklist before enabling
+#     any queue or grant. Deferred: arbitrary batch payloads, interactive
+#     allocations, containerized job steps, broad configuration inspection and
+#     raw host shell access on managed Slurm targets.
+#
+# Note: `native_access` remains an explicit strict boolean opt-in on non-Slurm
+# targets only; see the commented example above.

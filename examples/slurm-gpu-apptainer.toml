@@ -1,30 +1,53 @@
 # slurm-gpu-apptainer.toml
 #
-# Workflow A: Slurm + GPU + Apptainer bundle target.
-# Illustrative Slurm + Apptainer shape from the documentation worked example.
+# Complete synthetic config v2 example: Workflow A, Slurm + GPU + Apptainer
+# bundle target with one canonical queue and queue-local environment.
 #
-# Ownership: this file is a FRAGMENT for the operator's own
-# ~/.config/computeMCP-gateway/config.toml. The [clients.X] and [server]
-# tables are omitted by design so the fragment can be pasted next to the
-# operator's existing tables without producing duplicate-sections errors.
+# This is a full loadable entry file (`config-version = 2`), not a fragment.
+# Templates use inline placeholder tokens hashed on load; replace every SSH
+# alias, pin, image, module, account, path, hardware value and token for a
+# real site. Never install this example over an existing file.
 #
-# Precondition: this target requires tunnel transport, i.e. at least one
-# ssh_targets entry, so the gateway deploys the bundle over the route
-# connection. On a direct target there is no route to deploy through and
-# you would fall back to a manual provision_command (workflow B).
+# Precondition: this target uses tunnel transport (at least one ssh_targets
+# entry) so the gateway deploys the bundle over the route connection. On a
+# direct target there is no route to deploy through; use a manual
+# provision_command target instead (workflow B, see
+# examples/manual-connect-recovery.toml).
 #
-# Parse test: python3 -c "import tomllib; tomllib.load(open('slurm-gpu-
-# apptainer.toml','rb'))"
+# Parse and load check:
+#   python3 -c "import tomllib; tomllib.load(open('slurm-gpu-apptainer.toml','rb'))"
+config-version = 2
+
+[server]
+listen = "127.0.0.1"
+port = 2222
+allow_enrollment = false
+
+[resource_pools.site]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 192
+max-total-memory = "3024000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
 
 [targets.myTargetHost]
 ssh_targets = ["myTargetHost"]
 user = "agent"
 client_key = "/home/USER/.ssh/computemcp_container"
-host_key_sha256 = "SHA256:REPLACE_WITH_64_HEX_CHARS_OF_B32_ENCODED_RANDOM"
 host_key_algorithms = ["ssh-ed25519"]
 sharing = "exclusive"
 auto_connect = true
 provision_timeout = 960.0
+home_base = "/scratch/USER/computemcp/homes"
+root_mode = "fakeroot"
+# Optional target-root settings (comments only; uncomment to opt in):
+# route_host_key_sha256 = "SHA256:REPLACE_WITH_ROUTE_HOST_KEY_FINGERPRINT"
+# host_key_check = "off"  # host_key_check = "accept-new" saves the first queue pin
+# proxy_jump = "login-jump"
+# job_transport = "mux"  # one persistent helper channel on MaxSessions=1 sites
 
 # Let the gateway deploy and run the shipped bundle over the route
 # connection. Upload is skipped when the remote content marker matches;
@@ -37,48 +60,18 @@ source = "computemcp-container"
 # auto-deploy = true
 # provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
 
-# Node capacities. Illustrative numbers for a mid-sized GPU cluster, not
-# current verified hardware of any specific installation.
+# Node capacities: illustrative numbers for a mid-sized GPU cluster, not
+# verified hardware of any specific installation.
 [targets.myTargetHost.node]
 cpus = 24
 gpus = 4
 memory = "378000M"
 
-# Allocation defaults and policies.
+# Allocation defaults (queue inherits them unless it replaces the table).
 [targets.myTargetHost.allocation]
-# default-gpus is accepted but currently inert: the mode fixes the per-node
-# GPU count (1 in gpu-proportional, full-capacity in full/exclusive).
-default-gpus = 1
 single-node = "gpu-proportional"
 multi-node = "exclusive"
 max-nodes = 4
-
-# Manual submission options for the sbatch stage. The map fills the
-# resource numbers on top.
-[targets.myTargetHost.slurm.sbatch]
-partition = "REPLACE_WITH_PARTITION_NAME"
-time = "02:00:00"
-mem = "100G"   # fixed memory; the calculated per-node memory share is not emitted
-ntasks-per-node = 1
-# account = "REPLACE_WITH_SCHDULER_ACCOUNT"
-
-# Mappings from the gateway-computed plan to scheduler options for the
-# sbatch stage.
-[targets.myTargetHost.slurm.sbatch-map]
-nodes = "nodes"
-gpus-per-node = "gres"
-cpus-per-node = "cpus-per-task"   # legal because both stages set ntasks-per-node = 1
-exclusive = "exclusive"
-# No memory mapping: the manual mem option is authoritative.
-
-# Job-step launch options for the container's internal workload/relay.
-[targets.myTargetHost.slurm.srun]
-ntasks-per-node = 1
-cpu-bind = "none"
-
-[targets.myTargetHost.slurm.srun-map]
-nodes = "nodes"
-cpus-per-node = "cpus-per-task"
 
 # Container runtime for the provisioning bundle.
 [targets.myTargetHost.container]
@@ -89,3 +82,100 @@ gpus = ["nvidia"]
 host-home = "/scratch/USER/computemcp/home"
 sandbox = true
 # build-location = "compute"   # enable on an architecture-mismatched partition; requires Slurm
+# Docker-only optional limits:
+# cpus = 1
+# memory = "20G"
+
+# Canonical config v2 Slurm policy. Only the canonical bundle name is accepted.
+[targets.myTargetHost.slurm]
+resource-pool = "site"
+default-queue = "gpu"
+# shared-queue = "gpu"  # optional fixed shared queue; omit to disable shared starts
+# cluster_id = "example-cluster"  # optional stable cluster id
+
+# Logical GPU queue: physical partition, association and nested limits.
+[targets.myTargetHost.queues.gpu]
+partition = "REPLACE_WITH_PARTITION_NAME"
+account = "REPLACE_WITH_SCHEDULER_ACCOUNT"
+qos = "normal"
+default-environment = "development"
+default-time = "02:00:00"
+
+[targets.myTargetHost.queues.gpu.limits]
+nodes = 4
+time = "02:00:00"
+# Optional per-node ceilings; omitted keys derive from the resolved node shape.
+# gpus-per-node = 4
+# cpus-per-node = 24
+# mem-per-node = "378000M"
+
+# Queue-local environment: inherits T.container, then the same-named recipe,
+# then applies local values. host_key_sha256 is the environment-owned pin;
+# host_key_check = "accept-new" on the queue environment writes the first pin
+# into this declaring table only.
+[targets.myTargetHost.queues.gpu.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# container_user = "developer"
+# gpus = ["nvidia"]  # [] clears inherited vendors
+# image = "docker://ubuntu:24.04"
+# build-location = "login"  # login or compute
+# nodes = 1
+# cpus-per-node = 8
+# mem-per-node = "128000M"
+
+# Explicit trusted module initialization precedes bare module calls in each
+# hook stage; hooks run in minimal non-interactive Bash.
+[targets.myTargetHost.queues.gpu.provision-env]
+login = ["source /etc/profile.d/modules.sh", "module load apptainer"]
+compute = [
+  "source /etc/profile.d/modules.sh",
+  "module load apptainer",
+  "module load openmpi/4.1",
+]
+
+# Managed sbatch/srun stage options and nested mapping tables.
+[targets.myTargetHost.slurm.sbatch]
+ntasks-per-node = 1
+# mem = "100G"  # fixed memory; conflicts with a memory-per-node mapping
+
+[targets.myTargetHost.slurm.sbatch.mapping]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.myTargetHost.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.myTargetHost.slurm.srun.mapping]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+
+[clients.alpaka]
+label = "Example project"
+token = "REPLACE_WITH_MY_TARGET_TOKEN"
+
+[clients.alpaka.access.myTargetHost]
+max-jobs = 1
+
+[clients.alpaka.access.myTargetHost.queues.gpu]
+environments = ["development"]
+max-jobs = 1
+
+# Optional queue-local test policy (comments only):
+# [targets.myTargetHost.queues.gpu.test]
+# pairs = [{ account = "REPLACE_WITH_SCHEDULER_ACCOUNT", qos = "normal" }]
+# max-nodes = 1
+# max-gpus-per-node = 1
+# max-cpus-per-node = 8
+# max-mem-per-node = "64000M"
+# max-time = "00:15:00"
+# max-attempts-per-draft = 5
+# min-interval-seconds = 15
