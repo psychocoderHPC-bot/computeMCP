@@ -3931,6 +3931,9 @@ async def test_canonical_stub_provision_command_never_runs_legacy_path(
     tmp_path,
 ):
     raw = _route_only_stub_raw()
+    with pytest.raises(ConfigError, match="provision_command"):
+        parse_config(copy.deepcopy(raw))
+    raw["targets"]["site"].pop("provision_command")
     env = await open_gateway(
         tmp_path, raw=raw, transport=FakeTransport(), open_route=False
     )
