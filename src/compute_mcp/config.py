@@ -2837,33 +2837,6 @@ def _token_hashes_from_file_table(table: dict) -> dict[str, str]:
     return result
 
 
-def _is_environment_path(path: tuple[str, ...]) -> bool:
-    return len(path) == 4 and path[0] == "targets" and path[2] == "environments"
-
-
-def _is_v2_empty_table_path(path: tuple[str, ...]) -> bool:
-    """Whether an empty TOML table is semantically meaningful in config v2.
-
-    Empty tables are omitted so a comment-only block never collides, but a v2
-    discovery queue stub, an empty client queue/access grant, a queue-local
-    environment table, a resource pool and an empty preset definition/grant
-    table carry meaning (and their declaring file is needed for pin
-    write-back).  They must survive flattening so the strict loader can
-    validate them instead of silently dropping them.
-    """
-    if len(path) >= 3 and path[0] == "targets" and path[2] == "queues":
-        return True
-    if len(path) >= 3 and path[0] == "clients" and path[2] == "access":
-        return True
-    if path == ("resource_pools",):
-        return True
-    if path and path[0] == "presets":
-        return True
-    if len(path) >= 3 and path[0] == "clients" and path[2] == "presets":
-        return True
-    return False
-
-
 def _preset_alias_declarations(
     body: Mapping[str, object],
 ) -> dict[tuple[str | None, str], str]:
@@ -2903,18 +2876,18 @@ def _flatten_table(
     """Flatten a nested table into ``('a', 'b', 'c') -> scalar`` leaf paths.
 
     Paths are tuples because a quoted key may contain a dot, as the name of an
-    environment does.  Empty inner tables are omitted so a file that contributes
-    nothing (e.g. only comments) never collides with another.  An environment is
-    the exception: an empty one means "everything as in the target".  Config v2
-    queue stubs, queue-local environment tables, client access grants and
-    preset definition/grant tables are also preserved so their semantics and
-    declaring file survive the merge.
+    environment does.  Empty tables are preserved as ``path -> {}`` leaves
+    instead of being dropped: the strict loader must see unknown or removed
+    legacy tables even when they are empty, matching direct ``parse_config``
+    input.  Documented v2 empty tables (queue stubs, access/preset grants,
+    environments, resource pools) therefore also reach their validators.
+    Duplicate empty table declarations merge additively in ``_set_leaf``;
+    comment-only files contain no keys and still contribute nothing.
     """
     out: dict[tuple[str, ...], object] = {}
     for key, value in body.items():
         path = prefix + (str(key),)
-        preserve_empty = _is_environment_path(path) or _is_v2_empty_table_path(path)
-        if isinstance(value, dict) and (value or not preserve_empty):
+        if isinstance(value, dict) and value:
             out.update(_flatten_table(value, path))
         else:
             out[path] = value

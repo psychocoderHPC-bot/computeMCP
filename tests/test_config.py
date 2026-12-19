@@ -2120,10 +2120,190 @@ def test_negative_timeouts_rejected(tmp_path):
 
 # -- shipped example ---------------------------------------------------------
 
-def test_legacy_config_example_rejected_without_config_version():
+def test_config_example_loads_as_complete_v2():
     example = Path(__file__).resolve().parents[1] / "config.example.toml"
-    with pytest.raises(ConfigError, match="config-version = 2"):
-        load_config(example)
+    config = load_config(example)
+    assert config.config_version == 2
+    assert config.clients
+    assert config.targets
+
+
+def test_shipped_v2_examples_load(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n'
+        'alpaka = "token-alpaka"\n'
+        'restricted = "token-restricted"\n'
+        'newci = "token-newci"\n'
+    )
+    for rel in (
+        "config.example.toml",
+        "examples/config-v2.example.toml",
+        "examples/manual-connect-recovery.toml",
+        "examples/non-slurm-docker-host.toml",
+        "examples/slurm-gpu-apptainer.toml",
+    ):
+        config = load_config(repo / rel, token_file=str(tokens))
+        assert config.config_version == 2
+
+
+_EMPTY_TABLE_BASE_TOML = textwrap.dedent(
+    """\
+    config-version = 2
+
+    [clients.alpaka]
+    token = "secret"
+
+    [clients.alpaka.access.hal]
+    max-jobs = 1
+
+    [targets.hal]
+    native_access = true
+    ssh_targets = ["hal"]
+    remote_host = "127.0.0.1"
+    remote_port = 2222
+    user = "agent"
+    host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+    """
+)
+
+_EMPTY_ENV_TABLE_BASE_TOML = textwrap.dedent(
+    """\
+    config-version = 2
+
+    [targets.host]
+    ssh_targets = ["host"]
+    user = "me"
+    client_key = "/tmp/key"
+    host_key_check = "off"
+
+    [targets.host.container]
+    runtime = "docker"
+    storage-root = "/srv/computemcp"
+    image = "ubuntu:24.04"
+
+    [targets.host.bundle]
+    source = "computemcp-container"
+
+    [targets.host.environments.a]
+
+    [clients.one]
+    token = "one"
+
+    [clients.one.access."host.a"]
+    max-jobs = 1
+    """
+)
+
+
+@pytest.mark.parametrize(
+    ("snippet", "needle"),
+    [
+        ("[clients.alpaka.allowed_queues]", "allowed_queues"),
+        ("[clients.alpaka.job_limits]", "job_limits"),
+        ("[clients.alpaka.unknown]", "unknown"),
+        ("[targets.hal.allowed_queues]", "allowed_queues"),
+        ("[targets.hal.job_limits]", "job_limits"),
+        ("[targets.hal.unknown]", "unknown"),
+        ("[targets.hal.queues.q1.bindings]", "bindings"),
+        ("[targets.hal.queues.q1.unknown]", "unknown"),
+    ],
+)
+def test_empty_legacy_unknown_tables_rejected_entry_and_include(
+    tmp_path, snippet, needle
+):
+    entry_text = _EMPTY_TABLE_BASE_TOML + "\n" + snippet + "\n"
+    with pytest.raises(ConfigError, match=needle):
+        parse_config(tomllib.loads(entry_text))
+
+    entry = tmp_path / "entry.toml"
+    entry.write_text(entry_text)
+    with pytest.raises(ConfigError, match=needle):
+        load_config(entry)
+
+    included = tmp_path / "included.toml"
+    included.write_text(snippet + "\n")
+    entry_include = tmp_path / "entry-include.toml"
+    entry_include.write_text(
+        'include = ["included.toml"]\n' + _EMPTY_TABLE_BASE_TOML
+    )
+    with pytest.raises(ConfigError, match=needle):
+        load_config(entry_include)
+
+
+@pytest.mark.parametrize(
+    ("snippet", "needle"),
+    [
+        ("[targets.host.environments.a.unknown]", "unknown"),
+        ("[targets.host.environments.a.allowed_queues]", "allowed_queues"),
+    ],
+)
+def test_empty_unknown_tables_in_environments_rejected_entry_and_include(
+    tmp_path, snippet, needle
+):
+    entry_text = _EMPTY_ENV_TABLE_BASE_TOML + "\n" + snippet + "\n"
+    with pytest.raises(ConfigError, match=needle):
+        parse_config(tomllib.loads(entry_text))
+
+    entry = tmp_path / "entry.toml"
+    entry.write_text(entry_text)
+    with pytest.raises(ConfigError, match=needle):
+        load_config(entry)
+
+    included = tmp_path / "included.toml"
+    included.write_text(snippet + "\n")
+    entry_include = tmp_path / "entry-include.toml"
+    entry_include.write_text(
+        'include = ["included.toml"]\n' + _EMPTY_ENV_TABLE_BASE_TOML
+    )
+    with pytest.raises(ConfigError, match=needle):
+        load_config(entry_include)
+
+
+def test_documented_v2_empty_tables_remain_accepted(tmp_path):
+    text = textwrap.dedent(
+        """\
+        config-version = 2
+
+        [presets]
+        [resource_pools]
+
+        [targets.host]
+        ssh_targets = ["host"]
+        user = "me"
+        client_key = "/tmp/key"
+        host_key_check = "off"
+
+        [targets.host.container]
+        runtime = "docker"
+        storage-root = "/srv/computemcp"
+        image = "ubuntu:24.04"
+
+        [targets.host.bundle]
+        source = "computemcp-container"
+
+        [targets.host.environments.a]
+
+        [clients.one]
+        token = "one"
+
+        [clients.one.access]
+        [clients.one.presets]
+        """
+    )
+    raw = tomllib.loads(text)
+    parsed = parse_config(raw)
+    assert set(parsed.targets) == {"host", "host.a"}
+    assert parsed.clients["one"].targets == ()
+    assert dict(parsed.preset_definitions) == {}
+
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    loaded = load_config(path)
+    assert set(loaded.targets) == {"host", "host.a"}
+    assert loaded.clients["one"].targets == ()
+    assert dict(loaded.preset_definitions) == {}
 
 
 def test_names_with_a_dot_survive_loading(tmp_path):
