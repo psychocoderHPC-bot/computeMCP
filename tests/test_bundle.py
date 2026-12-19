@@ -15,6 +15,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import posixpath
 import shutil
 import stat as stat_module
@@ -24,6 +25,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 
 from compute_mcp import bundle as bundle_module
@@ -55,9 +57,15 @@ class _Result:
 class _FakeSFTP:
     """In-memory SFTP with the subset bundle.py uses."""
 
-    def __init__(self, store: dict[str, bytes], fail: bool = False):
+    def __init__(
+        self,
+        store: dict[str, bytes],
+        fail: bool = False,
+        lstat_error: Exception | None = None,
+    ):
         self.store = store
         self.fail = fail
+        self.lstat_error = lstat_error
         self.mkdirs = []
         self.written: list[str] = []
         self.modes: dict[str, int] = {}
@@ -69,7 +77,9 @@ class _FakeSFTP:
         return None
 
     async def lstat(self, path):
-        raise FileNotFoundError(path)
+        if self.lstat_error is not None:
+            raise self.lstat_error
+        raise asyncssh.SFTPNoSuchFile(path)
 
     @contextlib.asynccontextmanager
     async def open(self, path, mode):
@@ -118,11 +128,11 @@ class _Entry:
         self.filename = filename
 
 
-def _sftp_factory(store, fail=False):
+def _sftp_factory(store, fail=False, lstat_error=None):
     def factory(conn):
         @contextlib.asynccontextmanager
         async def manager():
-            yield _FakeSFTP(store, fail=fail)
+            yield _FakeSFTP(store, fail=fail, lstat_error=lstat_error)
 
         return manager()
 
@@ -257,21 +267,61 @@ def test_provision_argv_explicit_command_wins(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ensure_deployed_uploads_when_marker_absent(tmp_path):
+async def test_ensure_deployed_uploads_when_marker_absent(tmp_path, caplog):
     target = _bundle_target(tmp_path)
+    contents = load_bundle("computemcp-container")
     store: dict[str, bytes] = {}
     conn = _FakeConn(store)
-    sftp = _sftp_factory(store)
     deploy_dir = resolve_deploy_dir(target)
+    sftps: list[_FakeSFTP] = []
 
-    await ensure_deployed(conn, target, sftp_factory=sftp)
+    def factory(_conn):
+        @contextlib.asynccontextmanager
+        async def manager():
+            sftp = _FakeSFTP(store)
+            sftps.append(sftp)
+            yield sftp
 
-    digest = load_bundle("computemcp-container").digest
-    assert posixpath.join(deploy_dir, marker_name(digest)) in store
-    assert posixpath.join(deploy_dir, "computemcp-provision.sh") in store
+        return manager()
+
+    with caplog.at_level(logging.WARNING, logger="compute_mcp.bundle"):
+        await ensure_deployed(conn, target, sftp_factory=factory)
+
+    marker_path = posixpath.join(deploy_dir, marker_name(contents.digest))
+    expected_paths = {
+        posixpath.join(deploy_dir, name) for name, _ in contents.files
+    } | {marker_path}
+    assert len(sftps) == 1
+    assert set(sftps[0].written) == expected_paths
+    assert set(store) == expected_paths
     assert store[posixpath.join(deploy_dir, "computemcp-provision.sh")].startswith(
         b"#!/usr/bin/env bash"
     )
+    assert not any("base64 -d" in command for command in conn.commands)
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == "compute_mcp.bundle" and record.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.asyncio
+async def test_deploy_treats_sftp_no_such_path_as_absent(tmp_path):
+    target = _bundle_target(tmp_path)
+    contents = load_bundle("computemcp-container")
+    store: dict[str, bytes] = {}
+    conn = _FakeConn(store)
+    sftp = _sftp_factory(
+        store, lstat_error=asyncssh.SFTPNoSuchPath("No such path")
+    )
+
+    await ensure_deployed(conn, target, sftp_factory=sftp)
+
+    marker_path = posixpath.join(
+        resolve_deploy_dir(target), marker_name(contents.digest)
+    )
+    assert marker_path in store
+    assert not any("base64 -d" in command for command in conn.commands)
 
 
 @pytest.mark.asyncio
@@ -607,6 +657,45 @@ async def test_ensure_deployed_keeps_both_deploy_errors(tmp_path):
     assert "sftp refused" in message
     assert "base64 fallback" in message
     assert "could not write" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "reason"),
+    [
+        (asyncssh.SFTPPermissionDenied, "permission denied"),
+        (asyncssh.SFTPFailure, "server failure"),
+    ],
+    ids=["permission-denied", "sftp-failure"],
+)
+async def test_lstat_sftp_errors_fall_back_and_preserve_error(
+    tmp_path, error_type, reason
+):
+    target = _bundle_target(tmp_path)
+    deploy_dir = resolve_deploy_dir(target)
+    commands: list[str] = []
+
+    class _Conn:
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if command.startswith("test -f "):
+                return _Result(1)
+            if "base64 -d" in command:
+                return _Result(1, stderr=b"disk full")
+            return _Result(0)
+
+    with pytest.raises(BundleError) as excinfo:
+        await ensure_deployed(
+            _Conn(),
+            target,
+            sftp_factory=_sftp_factory({}, lstat_error=error_type(reason)),
+        )
+    message = str(excinfo.value)
+    assert deploy_dir in message
+    assert f"SFTP: {reason}" in message
+    assert "base64 fallback" in message
+    assert "could not write" in message
+    assert any("base64 -d" in command for command in commands)
 
 
 @pytest.mark.asyncio
