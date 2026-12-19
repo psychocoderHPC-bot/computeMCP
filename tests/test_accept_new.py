@@ -17,7 +17,11 @@ def first_contact(tmp_path, port, *, included=False, policy="accept-new", extra=
     """Keep unrelated settings and a comment next to the opt-in."""
     root = tmp_path / "config.toml"
     source = tmp_path / "system.toml" if included else root
-    header = '[clients.local]\ntoken = "test-token"\ntargets = ["test"]\n'
+    header = (
+        'config-version = 2\n\n'
+        '[clients.local]\ntoken = "test-token"\n'
+        'access = { "test" = {}, "other" = {} }\n'
+    )
     if included:
         root.write_text(f'include = ["{source.name}"]\n{header}')
     source.write_text(

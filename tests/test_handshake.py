@@ -135,12 +135,13 @@ async def test_handshake_end_to_end(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         """
+        config-version = 2
         [server]
         allow_enrollment = true
 
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
         admin = true
 
         [targets.hal]
@@ -170,7 +171,10 @@ async def test_handshake_end_to_end(tmp_path):
         async with aiohttp.ClientSession(
             headers={"Authorization": "Bearer admin-token"}
         ) as s:
-            async with s.post(f"{base}/v1/enroll-requests/{rid}/approve") as r:
+            async with s.post(
+                f"{base}/v1/enroll-requests/{rid}/approve",
+                json={"access": {"hal": {}}},
+            ) as r:
                 assert r.status == 200
 
         result = await _poll(base, rid, secret, timeout=5.0, interval=0.05)
@@ -243,12 +247,13 @@ async def test_handshake_cannot_enroll_alias_like_target_on_gateway(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         """
+        config-version = 2
         [server]
         allow_enrollment = true
 
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
         admin = true
 
         [targets.hal]

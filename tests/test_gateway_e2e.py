@@ -386,7 +386,7 @@ async def test_c01_e2e_legacy_http_surface_keeps_fields_and_adds_capabilities():
         caps = body["slurm_capabilities"]
         assert caps["target"] == "hal"
         assert caps["queue_profiles"] == {}
-        assert "preview" in caps["operations"] and "submit" in caps["operations"]
+        assert caps["operations"] == []
 
         resp = await client.get(
             "/v1/targets/hal/slurm-capabilities",

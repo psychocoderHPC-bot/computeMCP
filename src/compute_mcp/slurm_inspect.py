@@ -893,20 +893,8 @@ def _visible_queues(
     return tuple(name for name in target_policy.queues if name in granted)
 
 
-def _legacy_partition(target_config: TargetConfig) -> str | None:
-    slurm = target_config.slurm
-    if slurm is None:
-        return None
-    raw = slurm.sbatch.options.get("partition")
-    if isinstance(raw, str) and _IDENT_RE.match(raw):
-        return raw
-    return None
-
-
 def _v2_slurm(snapshot: PolicySnapshot, target_policy: TargetSlurmPolicy) -> bool:
-    """Whether this target uses the canonical v2 Slurm access tree."""
-    if snapshot.config_version != 2:
-        return False
+    """Whether this target uses the canonical Slurm access tree."""
     return bool(
         target_policy.queues
         or target_policy.inspect is not None
@@ -3205,24 +3193,16 @@ class SlurmInspectionService:
         client_policy = _client_policy(snapshot, principal)
         client_config = snapshot.config.clients.get(principal)
         if client_config is None:
-            if snapshot.config_version == 2:
-                raise _not_found()
-            raise _denied("target access denied")
-        allowed = client_config.may_access(target)
-        if not allowed and snapshot.config_version == 2:
-            allowed = target in client_policy.access
+            raise _not_found()
+        allowed = client_config.may_access(target) or (
+            target in client_policy.access
+        )
         if not allowed:
-            if snapshot.config_version == 2:
-                raise _not_found()
-            raise _denied("target access denied")
+            raise _not_found()
         env_name: str | None = None
         if environment is not None:
             if not isinstance(environment, str):
                 raise _invalid("environment must be a string")
-            if snapshot.config_version != 2:
-                raise _invalid(
-                    "environment filter is not supported for this target"
-                )
             env_name = _validate_filter_identifier(
                 environment, field="environment"
             )
@@ -3342,39 +3322,8 @@ class SlurmInspectionService:
                 next(iter(selected)) if len(selected) == 1 else None
             )
             return None, selected, rpc_partition, queue_map, tuple(scoped)
-        if target_policy.queues:
-            visible = _visible_queues(target_policy, client_policy, target)
-            visible_set = set(visible)
-            if queue_name is not None:
-                if (
-                    queue_name not in target_policy.queues
-                    or queue_name not in visible_set
-                ):
-                    raise _not_found()
-                profile = target_policy.queues[queue_name]
-                return (
-                    queue_name,
-                    {profile.partition},
-                    profile.partition,
-                    {profile.partition: [queue_name]},
-                    (),
-                )
-            if not visible_set:
-                raise _denied("queue access is not permitted")
-            queue_map = {}
-            for alias in sorted(visible_set):
-                profile = target_policy.queues[alias]
-                queue_map.setdefault(profile.partition, []).append(alias)
-            selected = set(queue_map)
-            rpc_partition = (
-                next(iter(selected)) if len(selected) == 1 else None
-            )
-            return None, selected, rpc_partition, queue_map, ()
         if queue_name is not None:
             raise _not_found()
-        legacy = _legacy_partition(target_config)
-        if legacy is not None:
-            return None, {legacy}, legacy, {legacy: []}, ()
         return None, None, None, {}, ()
 
     def _prepare_partitions(
@@ -4010,14 +3959,11 @@ class SlurmInspectionService:
             snapshot, principal
         )
         allowed = bool(
-            client_config is not None and client_config.may_access(target)
+            (client_config is not None and client_config.may_access(target))
+            or target in client_policy.access
         )
-        if not allowed and snapshot.config_version == 2:
-            allowed = target in client_policy.access
         if not allowed and not operator_request:
-            if snapshot.config_version == 2:
-                raise _not_found()
-            raise _denied("target access denied")
+            raise _not_found()
         _require_inspect_operation(target_policy, "diagnose")
         v2 = _v2_slurm(snapshot, target_policy)
         scoped_aliases: tuple[str, ...] = ()
@@ -4285,8 +4231,7 @@ class SlurmInspectionService:
                 sorted(metadata_aliases),
             )
         else:
-            # Discovery requires the config v2 inspect policy; legacy v1
-            # discovery grants were removed.
+            # Discovery requires the canonical inspect policy.
             raise _denied("discovery is not permitted")
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -4370,8 +4315,7 @@ class SlurmInspectionService:
                 sorted(metadata_aliases),
             )
         else:
-            # Association discovery requires the config v2 inspect policy;
-            # legacy v1 discovery grants were removed.
+            # Association discovery requires the canonical inspect policy.
             raise _denied("discovery is not permitted")
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy

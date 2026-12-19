@@ -91,9 +91,60 @@ LEGACY_PREVIEW_KEYS = (
 )
 
 
+def _modernize_fixture(raw: dict) -> dict:
+    """Adapt the shared draft fixture to the canonical stage/limits schema."""
+    for target in raw.get("targets", {}).values():
+        if not isinstance(target, dict):
+            continue
+        slurm = target.get("slurm")
+        if isinstance(slurm, dict):
+            for stage, map_key in (("sbatch", "sbatch-map"), ("srun", "srun-map")):
+                if map_key in slurm:
+                    mapping = slurm.pop(map_key)
+                    stage_value = slurm.get(stage)
+                    if not isinstance(stage_value, dict):
+                        stage_value = {}
+                    nested = stage_value.setdefault("mapping", {})
+                    if isinstance(nested, dict) and isinstance(mapping, dict):
+                        nested.update(mapping)
+                    slurm[stage] = stage_value
+        queues = target.get("queues")
+        if not isinstance(queues, dict):
+            continue
+        for queue in queues.values():
+            if not isinstance(queue, dict):
+                continue
+            if "limits" not in queue:
+                limits = {}
+                for old_key, new_key in (
+                    ("max-nodes", "nodes"),
+                    ("max-gpus-per-node", "gpus-per-node"),
+                    ("max-cpus-per-node", "cpus-per-node"),
+                    ("max-mem-per-node", "mem-per-node"),
+                    ("max-time", "time"),
+                ):
+                    if old_key in queue:
+                        limits[new_key] = queue.pop(old_key)
+                if limits:
+                    queue["limits"] = limits
+            stages = queue.get("stages")
+            if isinstance(stages, dict):
+                for stage, map_key in (("sbatch", "sbatch-map"), ("srun", "srun-map")):
+                    if map_key in stages:
+                        mapping = stages.pop(map_key)
+                        stage_value = stages.get(stage)
+                        if not isinstance(stage_value, dict):
+                            stage_value = {}
+                        nested = stage_value.setdefault("mapping", {})
+                        if isinstance(nested, dict) and isinstance(mapping, dict):
+                            nested.update(mapping)
+                        stages[stage] = stage_value
+    return raw
+
+
 def gateway_raw() -> dict:
     """Complete v2 fixture including the two-line queue compute hook."""
-    return copy.deepcopy(base_v2_raw())
+    return _modernize_fixture(copy.deepcopy(base_v2_raw()))
 
 
 def shared_raw() -> dict:
@@ -381,7 +432,7 @@ async def test_gateway_capabilities_status_default_env_and_hidden_names(
         assert body["version"] == 1
         assert body["capability_version"] == 2
         assert body["queue_environments"] is True
-        assert body["config_versions"] == [1, 2]
+        assert body["config_versions"] == [2]
         assert body["environment_support"] is True
         assert set(body["queue_profiles"]) == {
             "q-v100",
@@ -670,15 +721,19 @@ async def test_preview_render_table_cpu_only_caps_and_full_node_conflicts_http(
     q_h100.update(
         {
             "partition": "cpu",
-            "max-gpus-per-node": 0,
-            "max-cpus-per-node": 64,
-            "max-mem-per-node": "64000M",
             "node": {"cpus": 64, "gpus": 0, "memory": "64000M"},
             "allocation": {
                 "single-node": "cpu-proportional",
                 "multi-node": "full",
                 "max-nodes": 1,
             },
+        }
+    )
+    q_h100["limits"].update(
+        {
+            "gpus-per-node": 0,
+            "cpus-per-node": 64,
+            "mem-per-node": "64000M",
         }
     )
     q_h100["environments"]["development"] = {
@@ -1569,11 +1624,10 @@ async def test_legacy_gateway_preview_unknown_fields_and_environment_selector(
         status = await client.get("/v1/targets/hal", headers=auth("tok-alpaka"))
         assert status.status == 200
         body = await status.json()
-        assert "usage" not in body
-        assert "effective_rights" not in body
+        assert "usage" in body
+        assert "effective_rights" in body
         assert body["slurm_capabilities"]["version"] == 1
-        assert body["slurm_capabilities"]["queue_environments"] is False
-        assert body["slurm_capabilities"]["config_versions"] == [1, 2]
+        assert body["slurm_capabilities"]["config_versions"] == [2]
 
         caps = await client.get(
             "/v1/targets/hal/slurm-capabilities", headers=auth("tok-alpaka")
@@ -1581,7 +1635,6 @@ async def test_legacy_gateway_preview_unknown_fields_and_environment_selector(
         assert caps.status == 200
         caps_body = await caps.json()
         assert caps_body["version"] == 1
-        assert caps_body["queue_environments"] is False
         assert caps_body["queue_profiles"] == {}
         assert caps_body["environment_support"] is False
 
@@ -1984,7 +2037,7 @@ async def test_gateway_stub_rights_draft_test_only_and_promotion(
         await env.gw.stop()
 
     # promoting the stub to a full queue grants no client submission.
-    promoted_raw = raw_with_next_runnable()
+    promoted_raw = _modernize_fixture(raw_with_next_runnable())
     promoted_raw["targets"]["rosi"]["queues"]["q-v100"]["provision-env"][
         "compute"
     ] = ["module load openmpi/4.1"]
@@ -2136,7 +2189,7 @@ async def test_gateway_split_includes_no_secret_disclosure_and_unpriced_history(
             owner_client_id="alpaka",
             target="rosi",
             kind="private",
-            schema_version=2,
+            schema_version=3,
             state=jobcore.PENDING,
             pool_id="rosi-site",
             partition="gpu-v100-int",
@@ -2230,8 +2283,8 @@ async def test_gateway_enrollment_access_roundtrip_mixing_and_reload(
         )
         assert mixing.status == 400, await mixing.text()
         mixing_text = await mixing.text()
-        assert "removed config v1 Slurm policy schema" in mixing_text
-        assert "config-version = 2" in mixing_text
+        assert "unsupported enrollment approval field" in mixing_text
+        assert "config-version" not in mixing_text
         mixing_limits = await client.post(
             f"/v1/enroll-requests/{request_id}/approve",
             headers=auth("tok-admin"),
@@ -3092,7 +3145,7 @@ async def test_accept_new_host_key_writes_only_selected_queue_environment(
             await gw.stop()
 
 
-async def test_accept_new_host_key_legacy_v1_unchanged(tmp_path):
+async def test_accept_new_host_key_noncanonical_target_unchanged(tmp_path):
     import asyncssh
 
     from compute_mcp.gateway import Gateway
@@ -3102,11 +3155,13 @@ async def test_accept_new_host_key_legacy_v1_unchanged(tmp_path):
     async with asyncssh.listen(
         LOCALHOST, 0, server_factory=RouteServer, server_host_keys=[key]
     ) as server:
-        config_path = tmp_path / "legacy.toml"
+        config_path = tmp_path / "native.toml"
         config_path.write_text(
-            f'''[clients.local]
+            f'''config-version = 2
+
+[clients.local]
 token = "test-token"
-targets = ["test"]
+access = {{ "test" = {{}} }}
 
 [targets.test]
 remote_host = "{LOCALHOST}"
@@ -3763,7 +3818,7 @@ async def test_gateway_v2_preview_submit_parity_nonmember_legacy_pool_record(
             owner_client_id="alpaka",
             target="other",
             kind="private",
-            schema_version=2,
+            schema_version=3,
             state=jobcore.PENDING,
             charged=True,
             pool_id="rosi-site",

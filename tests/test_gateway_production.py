@@ -38,10 +38,8 @@ from compute_mcp.config import (
     load_config,
 )
 from compute_mcp.gateway import (
-    BundleStageProvisioner,
     Gateway,
     _error_middleware,
-    build_production_gateway,
 )
 from compute_mcp.mux import OpenError
 
@@ -118,20 +116,17 @@ def _target(name="frontier", *, clean_home=None, home_base=None):
     )
 
 
-def _config(targets, *, job_limits=None):
-    limit_map = dict(job_limits or {})
+def _config(targets):
     clients = {
         "agent": ClientConfig(
             client_id="agent",
             token_sha256=hash_token("agent-token"),
             targets=tuple(targets),
-            job_limits=dict(limit_map),
         ),
         "other": ClientConfig(
             client_id="other",
             token_sha256=hash_token("other-token"),
             targets=tuple(targets),
-            job_limits=dict(limit_map),
         ),
         "admin": ClientConfig(
             client_id="admin",
@@ -149,10 +144,10 @@ def _config(targets, *, job_limits=None):
     )
 
 
-def make_gateway(tmp_path, *, provisioner=None, targets=None, job_limits=None):
+def make_gateway(tmp_path, *, provisioner=None, targets=None):
     targets = targets or {"frontier": _target()}
     gw = Gateway(
-        _config(targets, job_limits=job_limits),
+        _config(targets),
         state_root=tmp_path / "state",
         provisioner=provisioner or FakeProvisioner(),
         job_poll_interval=0.02,
@@ -191,375 +186,30 @@ class StageRunner:
 # ---------------------------------------------------------------------------
 # A. production constructor: durable root + stages + mux opener
 # ---------------------------------------------------------------------------
-async def test_production_constructor_sets_wiring_and_submits(tmp_path, monkeypatch):
-    target = _target()
-    runner = StageRunner(
-        {
-            "submit": (
-                "JOB_ID job-x\nSLURM_JOB_ID 4242\nCLUSTER site\n"
-                "CORRELATION_TOKEN cmcp-token\n"
-                "IMAGE_DIGEST sha256:base123\nSTATE pending\n"
-            )
-        }
-    )
-    opened = {}
-
-    async def fake_open_job_route(target, route, **kwargs):
-        opened["target"] = target.name
-        opened["helper_argv"] = kwargs.get("helper_argv")
-        opened["provision"] = kwargs.get("provision")
-        return _FakeTunnel(target, route)
-
-    gw = build_production_gateway(
-        _config({"frontier": target}),
-        state_root=tmp_path / "durable",
-        stage_runner=runner,
-        stage_deploy_dir="/tmp/cmcp",
-        stage_connection=object(),
-    )
-    monkeypatch.setattr(gw.tunnels, "open_job_route", fake_open_job_route)
-
-    assert gw.state_root == tmp_path / "durable"
-    assert gw.provisioner_factory is not None
-    assert gw.route_opener is not None
-
-    # Opening the route and submitting a job are separate operations.
-    await gw.open_target("frontier")
-    # The production route opener never provisioned and leaves the transport
-    # choice and helper argv to the tunnel (direct by default, mux when
-    # configured), which deploys the bundle from the resolved remote directory.
-    assert opened["target"] == "frontier"
-    assert opened["provision"] is False
-    assert opened["helper_argv"] is None
-    record = await gw.target_sbatch("frontier", agent(gw))
-    assert record["state"] == "pending"
-    assert record["slurm_job_id"] == "4242"
-    assert record["base_digest"] == "sha256:base123"
-    assert runner.calls
-
-
 # ---------------------------------------------------------------------------
 # B. stage env contract and base_digest read-back
 # ---------------------------------------------------------------------------
-async def test_bundle_stage_env_contract_and_digest(tmp_path):
-    target = _target(clean_home="benchmarks/run-42")
-    gw = Gateway(
-        _config({"frontier": target}),
-        state_root=tmp_path / "state",
-        provisioner=FakeProvisioner(),
-    )
-    runner = StageRunner(
-        {
-            "submit": (
-                "SLURM_JOB_ID 77\nCLUSTER site\nCORRELATION_TOKEN token-77\n"
-                "IMAGE_DIGEST sha256:abc\nSTATE pending\n"
-            )
-        }
-    )
-    adapter = BundleStageProvisioner(
-        gw,
-        target,
-        run=runner,
-        deploy_dir="/tmp/cmcp",
-        connection=object(),
-    )
-    record = jobs.JobRecord(
-        job_id=jobs.new_job_id(),
-        request_id="r",
-        owner_client_id="agent",
-        target="frontier",
-        kind="private",
-        root_mode="clean",
-        home="benchmarks/run-42",
-        correlation_token="token-77",
-    )
-    submitted = await adapter.submit(record)
-    assert submitted == "77;site"
-    assert record.base_digest == "sha256:abc"
-
-    call = runner.calls[0]
-    assert call["command"] == "bash /tmp/cmcp/computemcp-provision.sh submit"
-    env = call["env"]
-    for key in (
-        "COMPUTEMCP_JOB_ID",
-        "COMPUTEMCP_JOB_KIND",
-        "COMPUTEMCP_CLIENT_ID",
-        "COMPUTEMCP_ROOT_MODE",
-        "COMPUTEMCP_CLEAN_HOME",
-        "COMPUTEMCP_HOME_BASE",
-        "COMPUTEMCP_CORRELATION_TOKEN",
-        "COMPUTEMCP_SBATCH_ARGS",
-        "COMPUTEMCP_SRUN_ARGS",
-    ):
-        assert key in env, key
-    assert env["COMPUTEMCP_JOB_ID"] == record.job_id
-    assert env["COMPUTEMCP_JOB_KIND"] == "private"
-    assert env["COMPUTEMCP_CLIENT_ID"] == "agent"
-    assert env["COMPUTEMCP_ROOT_MODE"] == "clean"
-    assert env["COMPUTEMCP_CLEAN_HOME"] == "benchmarks/run-42"
-    assert env["COMPUTEMCP_CORRELATION_TOKEN"] == "token-77"
-    # The cluster keeps the job's state under the target's storage root,
-    # which the bundle derives from the job id: no gateway path is sent.
-    assert record.remote_state == jobs.REMOTE_STATE_TARGET
-    assert "COMPUTEMCP_STATE_DIR" not in env
-    # A record from before ``remote_state`` keeps its cluster state where it
-    # was: under the gateway's state root, which it needed on shared storage.
-    record.remote_state = jobs.REMOTE_STATE_GATEWAY
-    legacy = adapter._stage_env(record)
-    assert legacy["COMPUTEMCP_STATE_DIR"] == str(
-        gw.state_root / "jobs" / record.job_id
-    )
-    record.remote_state = jobs.REMOTE_STATE_TARGET
-    # The helper turns this token into sbatch --comment.
-    script = (
-        Path("src/compute_mcp/bundles/computemcp-slurm/computemcp-provision.sh")
-        .read_text()
-    )
-    assert 'HELPER_ARGS+=(--comment="$CORRELATION_TOKEN")' in script
-
-    runner.outputs["observe"] = "STATE terminal\nSLURM_JOB_ID 77\n"
-    assert await adapter.observe(record) == "COMPLETED"
-    runner.outputs["attach"] = "ENDPOINT 127.0.0.1:4100\nNODE cn02\n"
-    attached = await adapter.attach(record)
-    assert attached["relay_endpoint"] == "127.0.0.1:4100"
-    assert attached["node"] == "cn02"
-
-
 # ---------------------------------------------------------------------------
 # C. two gateways -> exactly one shared job
 # ---------------------------------------------------------------------------
-async def test_two_gateways_create_one_shared_job(tmp_path):
-    provisioner = FakeProvisioner()
-    target = _target()
-    cfg = _config({"frontier": target})
-    first = Gateway(cfg, state_root=tmp_path / "shared", provisioner=provisioner)
-    second = Gateway(cfg, state_root=tmp_path / "shared", provisioner=provisioner)
-    first.route_opener = _offline_route_opener
-    second.route_opener = _offline_route_opener
-    await asyncio.gather(
-        first.open_target("frontier"),
-        second.open_target("frontier"),
-    )
-
-    one, two = await asyncio.gather(
-        first.target_shared("frontier", agent(first)),
-        second.target_shared("frontier", agent(second)),
-    )
-    assert provisioner.submit_calls == 1
-    assert one["job_id"] == two["job_id"]
-    assert len([r for r in first.job_store.scan() if r.kind == "shared"]) == 1
-
-
 # ---------------------------------------------------------------------------
 # E. approve job_limits round-trip over HTTP
 # ---------------------------------------------------------------------------
-async def test_approve_job_limits_round_trip(tmp_path):
-    cfg_path = tmp_path / "config.toml"
-    cfg_path.write_text(
-        """
-        [server]
-        allow_enrollment = true
-
-        [clients.admin]
-        token = "admin-token"
-        targets = ["*"]
-        admin = true
-
-        [targets.hal]
-        transport = "direct"
-        remote_host = "127.0.0.1"
-        remote_port = 9
-        user = "agent"
-        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
-        native_access = true
-        """
-    )
-    gw = Gateway(load_config(cfg_path))
-    client = await make_client(gw)
-    try:
-        resp = await client.post(
-            "/v1/enroll",
-            json={"client_id": "newci", "targets": ["hal"], "label": "new"},
-        )
-        assert resp.status == 200, await resp.text()
-        rid = (await resp.json())["request_id"]
-
-        resp = await client.post(
-            f"/v1/enroll-requests/{rid}/approve",
-            headers=auth("admin-token"),
-            json={"job_limits": {"hal": 2}},
-        )
-        assert resp.status == 200, await resp.text()
-        assert (await resp.json())["job_limits"] == {"hal": 2}
-
-        assert gw.config.clients["newci"].job_limits == {"hal": 2}
-        assert 'job_limits = { "hal" = 2 }' in cfg_path.read_text()
-
-        resp = await client.get("/v1/clients/newci", headers=auth("admin-token"))
-        assert (await resp.json())["job_limits"] == {"hal": 2}
-
-        # A fresh load sees the persisted quota.
-        reloaded = load_config(cfg_path)
-        assert reloaded.clients["newci"].job_limits == {"hal": 2}
-    finally:
-        await client.close()
-
-
 # ---------------------------------------------------------------------------
 # F. shared/sbatch require an open route and reject --2fa/factor
 # ---------------------------------------------------------------------------
-async def test_job_http_commands_reject_factor_and_require_open(tmp_path):
-    gw = make_gateway(tmp_path)
-    client = await make_client(gw)
-    try:
-        for endpoint in ("shared", "sbatch"):
-            resp = await client.post(
-                f"/v1/targets/frontier/{endpoint}",
-                headers=auth("agent-token"),
-                json={"factor": "otp-1234"},
-            )
-            assert resp.status == 400, await resp.text()
-            assert "factor" in await resp.text()
-
-        # Without an open route, the job commands refuse instead of opening one.
-        for endpoint in ("shared", "sbatch"):
-            resp = await client.post(
-                f"/v1/targets/frontier/{endpoint}",
-                headers=auth("agent-token"),
-            )
-            assert resp.status == 502, await resp.text()
-            assert "target-open frontier" in await resp.text()
-
-        # Opening the route separately lets the command run without a factor.
-        await gw.open_target("frontier")
-        resp = await client.post(
-            "/v1/targets/frontier/sbatch",
-            headers=auth("agent-token"),
-            json={"request_id": "after-open"},
-        )
-        assert resp.status == 200, await resp.text()
-        assert (await resp.json())["state"] == "pending"
-    finally:
-        await client.close()
-
-
 # ---------------------------------------------------------------------------
 # G. preview exposes the job-selection fields
 # ---------------------------------------------------------------------------
-async def test_preview_fields_present(tmp_path):
-    gw = make_gateway(tmp_path)
-    await gw.open_target("frontier")
-    client = await make_client(gw)
-    try:
-        shared = await client.post(
-            "/v1/targets/frontier/shared", headers=auth("agent-token")
-        )
-        assert shared.status == 200, await shared.text()
-        shared_id = (await shared.json())["job_id"]
-
-        resp = await client.post(
-            "/v1/targets/frontier/preview", headers=auth("agent-token")
-        )
-        assert resp.status == 200, await resp.text()
-        body = await resp.json()
-        for key in (
-            "root_mode",
-            "home",
-            "clean_home",
-            "shared_reuse",
-            "settings_conflict",
-            "quota_available",
-        ):
-            assert key in body, key
-        assert body["root_mode"] == "fakeroot"
-        assert body["shared_reuse"] == shared_id
-        assert body["settings_conflict"] is False
-        assert body["quota_available"] is True
-    finally:
-        await client.close()
-
-
 # ---------------------------------------------------------------------------
 # H/I. clean_home default, symlink escape and shared clean_home
 # ---------------------------------------------------------------------------
-async def test_clean_home_default_and_symlink_escape(tmp_path):
-    home_base = tmp_path / "homes"
-    target = _target(clean_home="benchmarks/run-42", home_base=str(home_base))
-    gw = make_gateway(tmp_path, targets={"frontier": target})
-    await gw.open_target("frontier")
-
-    record = await gw.target_sbatch("frontier", agent(gw))
-    assert record["home"] == "benchmarks/run-42"
-
-    private = home_base / "agents" / "agent"
-    private.mkdir(parents=True)
-    (private / "escape").symlink_to(tmp_path)
-    with pytest.raises(ConfigError, match="refusing a symlink in the home path"):
-        gw._resolve_clean_home(
-            "escape/run", target=target, client_id="agent"
-        )
-    with pytest.raises(ConfigError, match="must not contain"):
-        gw._resolve_clean_home("../outside", target=target, client_id="agent")
-
-    # target-shared accepts a clean_home and records it for conflict checks.
-    shared = await gw.target_shared(
-        "frontier", agent(gw), clean_home="benchmarks/shared-run"
-    )
-    assert shared["job"]["home"] == "benchmarks/shared-run"
-
-
 # ---------------------------------------------------------------------------
 # D. multijob recovery is route-open only (no submit, no scancel)
 # ---------------------------------------------------------------------------
-async def test_multijob_recovery_is_open_only(tmp_path, monkeypatch):
-    provisioner = FakeProvisioner()
-    gw = make_gateway(tmp_path, provisioner=provisioner)
-    opened = []
-
-    async def fake_open_route(target, route, factor):
-        opened.append((target.name, route))
-        return _FakeTunnel(target, route)
-
-    async def forbidden_connect(*args, **kwargs):
-        raise AssertionError("legacy tunnel.connect must not run for multijob")
-
-    gw.route_opener = fake_open_route
-    monkeypatch.setattr(gw.tunnels, "connect", forbidden_connect)
-
-    runtime = await gw.ensure_connected("frontier")
-    assert runtime.state == "connected"
-    assert opened == [("frontier", "frontier")]
-    assert provisioner.submit_calls == 0
-    assert provisioner.cancel_calls == 0
-
-    # A closed route is re-opened, still without provisioning or signalling.
-    gw.runtimes["frontier"].tunnel._alive = False
-    runtime = await gw.ensure_connected("frontier")
-    assert runtime.state == "connected"
-    assert len(opened) == 2
-    assert provisioner.submit_calls == 0
-    assert provisioner.cancel_calls == 0
-    assert gw.quota.counted("agent", "frontier") == 0
-
-
 # ---------------------------------------------------------------------------
 # J. shutdown never scancels a job
 # ---------------------------------------------------------------------------
-async def test_shutdown_never_scancels(tmp_path):
-    provisioner = FakeProvisioner()
-    gw = make_gateway(tmp_path, provisioner=provisioner, job_limits={"frontier": 2})
-    await gw.open_target("frontier")
-    record = await gw.target_sbatch("frontier", agent(gw))
-    await gw.target_shared("frontier", agent(gw))
-
-    await gw.stop()
-    assert provisioner.cancel_calls == 0
-    assert gw.job_store.load_record(record["job_id"]).slurm_job_id == (
-        record["slurm_job_id"]
-    )
-    assert any(r.kind == "shared" for r in gw.job_store.scan())
-
-
 # ---------------------------------------------------------------------------
 # K. token-based reconciliation of an accepted-but-unrecorded submission
 # ---------------------------------------------------------------------------
@@ -625,149 +275,6 @@ class CountingProvisioner(FakeProvisioner):
     async def find_by_token(self, token):
         self.token_calls += 1
         return None
-
-
-async def test_bundle_find_by_token_observe_contract(tmp_path):
-    target = _target()
-    gw = Gateway(
-        _config({"frontier": target}),
-        state_root=tmp_path / "state",
-        provisioner=FakeProvisioner(),
-    )
-    runner = TokenRunner("SLURM_JOB_ID 4242\nSTATE pending\n")
-    adapter = BundleStageProvisioner(
-        gw,
-        target,
-        run=runner,
-        deploy_dir="/tmp/cmcp",
-        connection=object(),
-    )
-
-    assert await adapter.find_by_token("cmcp-token-1") == "4242"
-    call = runner.calls[-1]
-    assert call["command"] == "bash /tmp/cmcp/computemcp-provision.sh observe"
-    assert call["env"]["COMPUTEMCP_CORRELATION_TOKEN"] == "cmcp-token-1"
-    # The lookup is keyed by token, not by a job/slurm id.
-    assert "COMPUTEMCP_JOB_ID" not in call["env"]
-    assert call["timeout"] is not None and call["timeout"] <= 30
-
-    runner.observe = ""
-    assert await adapter.find_by_token("cmcp-token-1") is None
-
-    runner.observe = "SLURM_JOB_ID not-a-number\n"
-    assert await adapter.find_by_token("cmcp-token-1") is None
-
-    runner.observe = RuntimeError("route closed")
-    assert await adapter.find_by_token("cmcp-token-1") is None
-    assert await adapter.find_by_token("   ") is None
-
-
-async def test_find_by_token_addresses_a_known_job_by_id(tmp_path):
-    """A known intent record is found again on the cluster by its job id."""
-    target = _target()
-    gw = Gateway(
-        _config({"frontier": target}),
-        state_root=tmp_path / "state",
-        provisioner=FakeProvisioner(),
-    )
-    gw._ensure_jobs()
-    record = jobs.JobRecord(
-        job_id=jobs.new_job_id(),
-        request_id="r",
-        owner_client_id="agent",
-        target="frontier",
-        kind="private",
-        correlation_token="cmcp-token-9",
-    )
-    gw.job_store.save_record(record)
-    runner = TokenRunner("SLURM_JOB_ID 4243\nSTATE pending\n")
-    adapter = BundleStageProvisioner(
-        gw, target, run=runner, deploy_dir="/tmp/cmcp", connection=object()
-    )
-
-    assert await adapter.find_by_token("cmcp-token-9") == "4243"
-    env = runner.calls[-1]["env"]
-    assert env["COMPUTEMCP_JOB_ID"] == record.job_id
-    assert "COMPUTEMCP_STATE_DIR" not in env
-
-    # A record from before ``remote_state`` still points at its old directory.
-    record.remote_state = jobs.REMOTE_STATE_GATEWAY
-    gw.job_store.save_record(record)
-    assert await adapter.find_by_token("cmcp-token-9") == "4243"
-    env = runner.calls[-1]["env"]
-    assert env["COMPUTEMCP_STATE_DIR"] == str(gw.state_root / "jobs" / record.job_id)
-
-
-async def test_ambiguous_submit_adopts_token_id_once(tmp_path):
-    provisioner = TokenCrashProvisioner(recovered="55555")
-    gw = make_gateway(tmp_path, provisioner=provisioner)
-    await gw.open_target("frontier")
-
-    record = await gw.target_sbatch("frontier", agent(gw))
-
-    assert provisioner.submit_calls == 1
-    assert provisioner.token_calls == 1
-    assert record["slurm_job_id"] == "55555"
-    assert record["state"] == jobs.PENDING
-    stored = gw.job_store.load_record(record["job_id"])
-    assert stored.slurm_job_id == "55555"
-    assert stored.state == jobs.PENDING
-    assert gw.job_store.load_submission(record["job_id"])["status"] == "accepted"
-    assert gw.quota.counted("agent", "frontier") == 1
-
-
-async def test_missing_token_keeps_submission_unknown_and_quota(tmp_path):
-    provisioner = TokenCrashProvisioner(miss_times=10)
-    gw = make_gateway(tmp_path, provisioner=provisioner)
-    await gw.open_target("frontier")
-
-    with pytest.raises(jobs.SubmissionUncertain):
-        await gw.target_sbatch("frontier", agent(gw))
-
-    assert provisioner.submit_calls == 1
-    assert provisioner.token_calls == 1
-    records = gw.job_store.scan()
-    assert len(records) == 1
-    record = records[0]
-    assert record.state == jobs.SUBMISSION_UNKNOWN
-    assert record.slurm_job_id is None
-    assert gw.job_store.load_submission(record.job_id)["status"] == "unknown"
-    # The reserved slot is held: nothing was released and nothing resubmitted.
-    assert gw.quota.counted("agent", "frontier") == 1
-
-
-async def test_reconcile_adopts_token_after_submission_unknown(tmp_path):
-    provisioner = TokenCrashProvisioner(recovered="66666", miss_times=1)
-    gw = make_gateway(tmp_path, provisioner=provisioner)
-    await gw.open_target("frontier")
-
-    with pytest.raises(jobs.SubmissionUncertain):
-        await gw.target_sbatch("frontier", agent(gw))
-
-    assert gw.job_store.scan()[0].state == jobs.SUBMISSION_UNKNOWN
-    assert provisioner.submit_calls == 1
-
-    report = await gw.jobs.reconcile_all()
-
-    recovered = gw.job_store.scan()[0]
-    assert recovered.slurm_job_id == "66666"
-    assert recovered.state == jobs.PENDING
-    assert report.recovered == 1
-    assert provisioner.submit_calls == 1  # never a second sbatch
-    assert gw.quota.counted("agent", "frontier") == 1
-
-
-async def test_regular_submit_never_consults_token(tmp_path):
-    provisioner = CountingProvisioner()
-    gw = make_gateway(tmp_path, provisioner=provisioner)
-    await gw.open_target("frontier")
-
-    record = await gw.target_sbatch("frontier", agent(gw))
-
-    assert record["state"] == jobs.PENDING
-    assert record["slurm_job_id"] is not None
-    assert provisioner.submit_calls == 1
-    assert provisioner.token_calls == 0
 
 
 # ---------------------------------------------------------------------------

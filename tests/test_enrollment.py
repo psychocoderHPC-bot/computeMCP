@@ -27,7 +27,7 @@ def test_create_and_poll_roundtrip():
 def test_approve_delivers_token_once():
     mgr = EnrollmentManager()
     pending, secret = mgr.create("ci", (), None, None)
-    mgr.approve(pending.request_id)
+    mgr.approve(pending.request_id, access={})
     assert pending.status == APPROVED
     token = mgr.consume(pending)
     assert token
@@ -65,34 +65,35 @@ def test_expiry_drops_pending(monkeypatch):
     assert pending.request_id not in {r.request_id for r in mgr.list_pending()}
 
 
-def test_request_cannot_carry_job_limits():
+def test_pending_enrollment_has_no_job_limits_field():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("hal",), None, None)
     # The unauthenticated request path never grants quota.
-    assert pending.job_limits == {}
+    assert not hasattr(pending, "job_limits")
 
 
-def test_approve_records_operator_job_limits():
+def test_approve_requires_access_tree():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("hal",), None, None)
-    mgr.approve(pending.request_id, job_limits={"hal": 0})
-    assert pending.job_limits == {"hal": 0}
+    with pytest.raises(EnrollmentError, match="access grants are required"):
+        mgr.approve(pending.request_id)
+    assert pending.status == "pending"
+    assert pending.access is None
 
 
-def test_approve_without_job_limits_keeps_default():
+def test_approve_rejects_removed_legacy_grant_keywords():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("hal",), None, None)
-    mgr.approve(pending.request_id)
-    assert pending.job_limits == {}
-
-
-def test_approve_rejects_invalid_job_limits():
-    mgr = EnrollmentManager()
-    pending, _ = mgr.create("ci", ("hal",), None, None)
-    for bad in ({"hal": -1}, {"hal": True}, {"hal": "2"}, {"hal": 1.5}):
-        with pytest.raises(EnrollmentError):
-            mgr.approve(pending.request_id, job_limits=bad)
-    assert pending.job_limits == {}
+    for legacy in (
+        {"job_limits": {"hal": 1}},
+        {"allowed_queues": {"hal": ["short"]}},
+        {"queue_limits": {"hal": {"short": 1}}},
+        {"slurm_discovery": {"hal": ["q"]}},
+        {"slurm_tests": {"hal": ["q"]}},
+        {"shared_create": {"hal": True}},
+    ):
+        with pytest.raises(TypeError):
+            mgr.approve(pending.request_id, **legacy)
     assert pending.status == "pending"
 
 
@@ -101,7 +102,7 @@ def test_approve_rejects_invalid_job_limits():
 def test_e01_denial_is_terminal_and_discards_undelivered_token():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("hal",), None, None)
-    mgr.approve(pending.request_id)
+    mgr.approve(pending.request_id, access={})
     assert pending.token
     # Denying an approved-but-uncollected request must not hand out its token.
     mgr.deny(pending.request_id)
@@ -110,7 +111,7 @@ def test_e01_denial_is_terminal_and_discards_undelivered_token():
     assert mgr.consume(pending) is None
     assert pending.status == DENIED
     with pytest.raises(EnrollmentError):
-        mgr.approve(pending.request_id)
+        mgr.approve(pending.request_id, access={})
     assert pending.status == DENIED
 
 
@@ -130,7 +131,7 @@ def test_e01_denied_request_persists_across_lookup_and_cannot_be_approved():
     assert not hasattr(pending, "allowed_queues")
     # A consumed request keeps its terminal state when denied.
     other, _ = mgr.create("ci2", (), None, None)
-    mgr.approve(other.request_id)
+    mgr.approve(other.request_id, access={})
     assert mgr.consume(other) is not None
     mgr.deny(other.request_id)
     assert other.status == "consumed"
@@ -156,11 +157,13 @@ def test_c02_multiple_pending_enrollments_are_independent():
 def test_c02_approve_without_grants_keeps_empty_grant_shape():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("hal",), None, None)
-    mgr.approve(pending.request_id)
+    mgr.approve(pending.request_id, access={})
     assert pending.status == APPROVED
-    assert pending.job_limits == {}
-    assert pending.access is None
-    assert pending.client_grant_kwargs() == {}
+    assert pending.access == {}
+    assert pending.client_grant_kwargs() == {
+        "access": {},
+        "resource_limits": {},
+    }
 
 
 # -- config v2 access-tree approval -------------------------------------------
@@ -197,7 +200,6 @@ def test_approve_v2_access_tree_sets_grants_without_legacy_fields():
     )
     assert pending.status == APPROVED
     assert pending.token
-    assert pending.job_limits == {}
     for removed in (
         "allowed_queues",
         "queue_limits",
@@ -376,7 +378,6 @@ def test_approve_v2_access_invalid_shape_fails_atomically(bad_access):
     assert pending.status == "pending"
     assert pending.token is None
     assert pending.access is None
-    assert pending.job_limits == {}
     assert pending.resource_limits == {}
     for removed in (
         "allowed_queues",
@@ -403,60 +404,37 @@ def test_approve_v2_access_invalid_shape_fails_atomically(bad_access):
         {"job_limits": {}, "allowed_queues": {}},
     ],
 )
-def test_approve_v2_access_rejects_mixing_legacy_fields(legacy_kwargs):
+def test_approve_v2_access_rejects_removed_legacy_fields(legacy_kwargs):
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", ("rosi",), None, None)
-    with pytest.raises(EnrollmentError):
+    with pytest.raises(TypeError):
         mgr.approve(pending.request_id, access={"rosi": {}}, **legacy_kwargs)
     assert pending.status == "pending"
     assert pending.token is None
     assert pending.access is None
-    assert pending.job_limits == {}
     assert pending.resource_limits == {}
     assert not hasattr(pending, "allowed_queues")
 
 
-def test_approve_v2_access_does_not_mix_with_existing_legacy_pending():
-    # Removed legacy grant fields are rejected before any state change.
+def test_approve_legacy_arguments_rejected_before_state_change():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("legacy", ("rosi",), None, None)
-    with pytest.raises(EnrollmentError):
+    with pytest.raises(TypeError):
         mgr.approve(pending.request_id, allowed_queues={"rosi": ["short"]})
     assert pending.status == "pending"
     assert pending.token is None
     assert pending.access is None
-    # Legacy job_limits approval first, then a v2 access approval on the same
-    # request is refused without changing the approved state.
-
-    mgr.approve(pending.request_id, job_limits={"rosi": 1})
+    with pytest.raises(TypeError):
+        mgr.approve(pending.request_id, job_limits={"rosi": 1})
+    assert pending.status == "pending"
+    assert pending.access is None
+    # Re-approving an approved request is idempotent with a valid access tree.
+    mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 1}})
     assert pending.status == APPROVED
     token = pending.token
-    with pytest.raises(EnrollmentError):
-        mgr.approve(pending.request_id, access={"rosi": {}})
-    assert pending.status == APPROVED
+    mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 1}})
     assert pending.token == token
-    assert pending.access is None
-    assert pending.job_limits == {"rosi": 1}
-    assert not hasattr(pending, "allowed_queues")
-
-    # v2 access first, then a legacy grant update on the same request.
-    other, _ = mgr.create("v2ci", ("rosi",), None, None)
-    mgr.approve(other.request_id, access={"rosi": {"max-jobs": 1}})
-    other_token = other.token
-    with pytest.raises(EnrollmentError):
-        mgr.approve(other.request_id, allowed_queues={"rosi": ["short"]})
-    with pytest.raises(EnrollmentError):
-        mgr.approve(other.request_id, job_limits={"rosi": 2})
-    assert other.status == APPROVED
-    assert other.token == other_token
-    assert other.access == {"rosi": {"max-jobs": 1}}
-    assert not hasattr(other, "allowed_queues")
-    # resource_limits alone is shared by both schemas and stays allowed.
-    mgr.approve(
-        other.request_id, resource_limits={"rosi-site": {"max-active-jobs": 1}}
-    )
-    assert other.access == {"rosi": {"max-jobs": 1}}
-    assert other.resource_limits == {"rosi-site": {"max-active-jobs": 1}}
+    assert pending.access == {"rosi": {"max-jobs": 1}}
 
 
 def test_v2_pending_creates_no_authority_and_terminal_states_preserved():
@@ -548,7 +526,7 @@ def test_legacy_request_id_starting_with_dash_is_readable_and_approvable():
     mgr._requests[legacy.request_id] = legacy
     assert mgr.get_by_id("-legacy_req1") is legacy
     assert mgr.get("-legacy_req1", "secret") is legacy
-    mgr.approve("-legacy_req1")
+    mgr.approve("-legacy_req1", access={})
     assert legacy.status == APPROVED
 
 
@@ -566,7 +544,7 @@ def test_enrollment_never_accepts_or_sets_admin():
     assert not hasattr(pending, "admin")
     with pytest.raises(TypeError):
         mgr.approve(pending.request_id, admin=True)  # type: ignore[call-arg]
-    mgr.approve(pending.request_id)
+    mgr.approve(pending.request_id, access={})
     assert pending.targets == ("*",)
     assert not hasattr(pending, "admin")
 
@@ -640,7 +618,7 @@ def test_terminal_entries_are_bounded_and_not_listed_as_pending():
         assert len(mgr._requests) <= 2
     for index in range(12):
         pending, secret = mgr.create(f"consume-{index}", (), None, None)
-        mgr.approve(pending.request_id)
+        mgr.approve(pending.request_id, access={})
         assert [r.request_id for r in mgr.list_pending()] == [
             pending.request_id
         ]
@@ -654,7 +632,7 @@ def test_terminal_entries_are_bounded_and_not_listed_as_pending():
 def test_approved_request_is_live_with_status_and_claim_blocks_deny():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("hal",), None, None)
-    mgr.approve(pending.request_id)
+    mgr.approve(pending.request_id, access={})
     live = mgr.list_pending()
     assert [r.request_id for r in live] == [pending.request_id]
     assert live[0].status == APPROVED

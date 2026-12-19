@@ -5,7 +5,7 @@
 
 This is the counterpart to the gateway's enrollment endpoint.  It runs where the
 *agent* runs (inside a Terok task), asks the gateway for access, waits for an
-operator to approve the request on the gateway console, and, on approval,
+operator to approve the request with an access tree, and, on approval,
 receives this project's token.  It then records the token either in an env file
 sourced by ``~/.bashrc`` or directly in ``~/.bashrc``, and prints the MCP
 ``environment`` snippet.
@@ -259,11 +259,16 @@ async def _run(args: argparse.Namespace) -> int:
     created = await _request_enrollment(base, args.client_id, targets, args.label, 30.0)
     request_id = created["request_id"]
     secret = created["poll_secret"]
+    example_target = (
+        targets[0] if targets and targets[0] != "*" else "<target>"
+    )
+    access_example = json.dumps({example_target: {}})
     print(
         f"\nRequest queued: {request_id}\n"
-        "Approve it on the gateway operator console:\n"
-        f"    gateway> enrollments\n"
-        f"    gateway> approve {request_id}\n"
+        "Approve it with the operator CLI (an access tree is required):\n"
+        f"    computeMCP-gatewayctl enrollments\n"
+        f"    computeMCP-gatewayctl approve {request_id} "
+        f"--access-json '{access_example}'\n"
         "\nWaiting for approval ",
         end="",
         flush=True,
