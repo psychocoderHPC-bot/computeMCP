@@ -142,12 +142,24 @@ the single outer channel.
 
 Federated accounting projections include `Cluster`, and `sacct` is scoped with
 `--clusters=<cluster>` when a route/record cluster is known and `--local`
-otherwise, with rows filtered by cluster. If the tracked id was lost, shell
-recovery persists the recovered cluster and refuses a recovered cluster that
-conflicts with the tracked cluster. Legacy `cancel` distinguishes a proven
-absent job (idempotent no-op) from a state/recovery query failure (non-zero
-refusal), propagates a non-zero `scancel` exit status, and never reports
-cancellation when verification fails. The helper time parser accepts single
+otherwise, with rows filtered by cluster. Fixed `INSPECT` templates scope
+`sinfo` and `squeue` with `--clusters=<cluster>` and `sacctmgr` with
+`where cluster=<cluster>` when a cluster filter is supplied, and the gateway
+threads route/policy or unambiguous single-record clusters through partitions,
+discovery, jobs and diagnose while mixed/missing identities stay unscoped. If
+the tracked id was lost, shell recovery persists the recovered cluster and
+refuses a recovered cluster that conflicts with the tracked cluster. The legacy
+helper rebuilds `squeue` arguments on each state query with the current
+cluster, queries the tracked id with `--jobs --all --states=all` and a user
+check so hidden partitions and states are visible, treats only bounded
+invalid-job-id stderr as absence, and consults `sacct` before declaring an id
+absent; terminal rows use accounting fallback. Legacy `cancel` distinguishes a
+job that is terminal or proven absent from both views (idempotent no-op, no
+`scancel`) from a state/recovery query failure (non-zero refusal), propagates a
+non-zero `scancel` exit status, and never reports cancellation when
+verification fails; legacy `provision` reuses an active hidden job, refuses a
+non-reusable active state, and resubmits only a terminal or proven-absent id.
+The helper time parser accepts single
 minutes above 59, `minutes:seconds`, `hours:minutes:seconds` and day forms
 (`days-hours[:minutes[:seconds]]`) with post-dash day fields as hours and
 non-zero seconds rejected. A signaled or negative-return-code
@@ -195,7 +207,10 @@ bounded skip warnings while managed identities fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits
 GRES/features only outside parentheses. Mux honors a validated `timeout_s` for
 every typed operation and uses the 900 s provision default when managed
-lifecycle requests, including `OBSERVE` and `CANCEL`, omit it. The gateway reads the deployed
+lifecycle requests, including `OBSERVE` and `CANCEL`, omit it; gateway callers
+pass a 905 s client deadline (helper 900 s plus 5 s mux grace), and the
+transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent.
+The gateway reads the deployed
 `bundle-manifest.json` over the route connection with a fixed bounded remote
 `head -c 262145 -- <quoted path>` read (one byte past the 256 KiB helper
 response bound, so missing, empty or oversized manifests fail closed without
@@ -735,7 +750,12 @@ D/home/shared/                                         default shared home
   validated against traversal and symlink escapes. Homes are keyed by
   authenticated client, persist across jobs and generations, and are never
   copied, chowned or deleted by rebuilds. `clean_home` is a safe relative
-  subdirectory below the private home; shared jobs reject it.
+  subdirectory below the private home; shared jobs reject it. The frozen
+  deployment identity includes `container.host_home` and target `clean_home`
+  as well as the pin, `home_base` and `storage-root`; rotating either reports
+  `settings_conflict`/`shared_profile_conflict` while an old shared job stays
+  active, and prior frozen identities lacking those fields fail closed for
+  shared reuse and reconstruction.
 - Container account precedence is local environment > same-named recipe >
   target `container_user` > gateway `COMPUTEMCP_SSH_USER` > `ubuntu`. The route
   login `user` is unchanged. The effective account must be a valid non-root
@@ -744,8 +764,11 @@ D/home/shared/                                         default shared home
   paths. A mismatch fails closed; never retry as root/site/ubuntu.
 - `root_mode` resolves local > recipe > target. `fakeroot` builds the protected
   generation template once under a lock, verifies its manifest and gives each
-  client (or the shared job) an isolated persistent writable copy; a second
-  concurrent writer exits 75 before build/start. The Dropbear host key is
+  client (or the shared job) an isolated persistent writable copy; login
+  prepare and configure acquire the writable-sandbox lock before generation,
+  build, configure or home writes and honor an inherited held-lock descriptor,
+  so a second concurrent writer exits 75 before build/start and leaves
+  writable, home and template files unchanged. The Dropbear host key is
   generated inside the staging build sandbox, immediately moved to
   operator-only `<image-dir>/identity/dropbear_ed25519_host_key` (`0700`
   directory, `0600` regular non-symlink key) and deleted from the sandbox; the
@@ -848,12 +871,20 @@ D/home/shared/                                         default shared home
   `auth_verified`, set only after a verified job dial. Lifecycle mutations use
   a record revision CAS so a late poll reply cannot revert `STOPPING`, publish
   a stale endpoint or release after terminal; terminal is absorbing except for
-  constrained late-acknowledgement quarantine reopening a previously id-less
-  terminal record as `submission_unknown` with `accepted_after_terminal`, and
-  pool locks are not held across scheduler RPCs. Dispatch persists a durable
-  lease, rechecks snapshot revision/plan identity/frozen binding before
-  submit, refuses in-flight release with 409, and `stop` rechecks before and
-  after `scancel`.
+  two constrained reopenings: a previously id-less terminal record on late
+  acknowledgement (`accepted_after_terminal`) and a terminal record on a
+  conflicting scheduler id (`scheduler_id_conflict`, charged, with superseded
+  terminal evidence preserved). Pool locks are not held across scheduler RPCs.
+  Dispatch persists a durable lease with a unique `dispatch_owner`, rechecks
+  snapshot revision/plan identity/frozen binding before submit, refuses
+  in-flight release with 409, and `stop` rechecks before and after `scancel`.
+  A same-host live pid with matching start ticks remains authoritative after
+  lease expiry; durable locks use a persistent flock guard with token/inode
+  fencing and guarded atomic publish. An authorization failure after the
+  submitting marker is written clears the lease and quarantines a charged
+  `submission_unknown` record with `authorization_failed`; reconciliation
+  reloads record and submission under the guard and rechecks in-flight markers
+  inside the CAS mutation so a concurrent live lease is preserved.
 - Run staging/draft validation without building, running hooks or acquiring
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
   build images, start containers or submit jobs. If the deployed manifest lacks
@@ -894,15 +925,27 @@ D/home/shared/                                         default shared home
   over-long paths before writing; `--bootstrap` snapshots existing config,
   token, `operator.token` and target include files and restores overwritten
   content/mode on failure, removing only files created by that run, including
-  with `--force`. Every rendered memory quantity is an exact whole-MiB quantity
-  emitted as canonical quoted `"<MiB>M"` (pool/partition, queue limits/node,
-  test policy, environment, target node and commented node hint). Resource-limit
-  writers accept whole-MiB memory strings for `max-total-memory`, reject
-  unknown dimensions, validate literal pool names and cap integer counts at the
-  policy count bound; effective pool limits take the minimum across pool
-  maximum, partition cap and client `resource_limits`. Config writers quote
-  literal dotted identifiers as TOML key components and append to a root
-  `include` key even when it is indented or basic/literal quoted.
+  with `--force` and malformed token files. Every rendered memory quantity is
+  an exact whole-MiB quantity emitted as canonical quoted `"<MiB>M"`
+  (pool/partition, queue limits/node, test policy, environment, target node
+  and commented node hint); zero pool-partition and client `resource_limits`
+  memory is rendered as the quoted string `"0"` and round-trips through the
+  loader, while queue/test memory caps require at least 1 MiB. Resource-limit
+  writers accept zero
+  or whole-MiB memory strings for `max-total-memory`, reject unknown dimensions,
+  validate literal pool names and cap integer counts at the policy count bound;
+  effective pool limits take the minimum across pool maximum, partition cap and
+  client `resource_limits`. Target and queue-local `.node.memory` must be
+  non-empty memory strings (a bare TOML integer is rejected), and manual Slurm option
+  values reject floats, tables, dates, `null` and arrays containing bool or
+  float at config load and render. Client-append writers restore the original
+  config on post-write validation failure in either schema, including a
+  missing or malformed explicit token file; `append_token_hash` and
+  `append_include` use a TOML-aware rewrite preserving comments and quoting,
+  validate the reparsed table and reject malformed files without mutation.
+  Config writers quote literal dotted identifiers as TOML key components and
+  update a root `include` key even when it is indented, multiline without a
+  trailing comma, or basic/literal quoted.
   `computeMCP-gateway --bootstrap --config-version 2` selects config v2; the
   default remains the base legacy non-policy schema.
 - Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
@@ -921,8 +964,17 @@ cluster match), gateway helper environment wiring
 (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
 `COMPUTEMCP_SLURM_CONF`), `HOME` derivation and stripped inherited `SLURM_*`,
 `AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
-federated `sacct` `--clusters`/`--local` scoping, the `Cluster` column and
-recovery conflict handling, container POST-start cleanup and minimal-`PATH`
+federated `sacct` `--clusters`/`--local` scoping, `sinfo`/`squeue`
+`--clusters=<cluster>` and `sacctmgr where cluster=<cluster>` filtering through
+all INSPECT operations, the `Cluster` column and
+recovery conflict handling, `container.host_home` and target `clean_home`
+deployment identity rotation with shared-reuse conflict and fail-closed prior
+identities,
+writable-sandbox locks during login prepare and configure, filesystem flock
+support with token/inode fencing and live-local-pid lease authority, the
+legacy helper `--jobs --all --states=all` query and accounting fallback on
+hidden partitions/states, OBSERVE/CANCEL 905 s client deadline, container
+POST-start cleanup and minimal-`PATH`
 failure propagation, parser v4 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
 corrected suffix flags with planned and degraded capacity, sinfo row isolation
 bounds and distinct-row node counts, comma-QoS associations and blank

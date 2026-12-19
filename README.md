@@ -104,9 +104,17 @@ host-access warning. The generated operator client has explicit `admin = true`.
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
 `systems/myTargetHost.toml`, then exits. It validates canonical deployment
 paths (rejecting a trailing slash that the loader normalizes), renders memory
-as canonical quoted `"<MiB>M"` whole-MiB strings, quotes literal dotted
-identifiers, and rolls back pre-existing config/token/operator/target files to
-their prior content and mode if bootstrap fails, including with `--force`.
+as canonical quoted `"<MiB>M"` whole-MiB strings and zero pool-partition/client
+`resource_limits` memory as `"0"`, quotes literal dotted identifiers, and rolls
+back pre-existing
+config/token/operator/target files to their prior content and mode if bootstrap
+fails, including with `--force` and malformed token files. Client-append writers
+restore the original config on post-write validation failure (including a
+missing or malformed token file); TOML-aware `append_token_hash` and
+`append_include` preserve comments and quoting, validate the reparsed table and
+reject malformed files without mutation. `node.memory` is a non-empty memory
+string (a bare TOML integer is rejected), and manual Slurm option values reject
+floats, tables, dates, `null` and bool/float arrays at load and render.
 
 ### 3. Gateway host - start and check
 
@@ -306,15 +314,23 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   remains because Slurm has no atomic verify+scancel.
 - Poll/stop/reconcile/ready publication share a durable record revision CAS:
   late scheduler replies cannot revert `stopping`, terminal is absorbing except
-  for late-acknowledgement quarantine of a previously id-less terminal record
-  (`accepted_after_terminal` reopens it as `submission_unknown` for one-time
-  reconciliation), stale endpoints are not published and pool locks are not
-  held across scheduler RPCs. `stop` rechecks durable state through CAS before
-  and after `scancel`; dispatch persists a durable lease while scheduler I/O is
-  in flight, refuses in-flight release with 409, and rechecks policy
-  revision/plan identity/frozen binding with no await gap before submit.
-  Durable locks publish atomically and corrupt/unreadable locks recover as
-  stale with token/inode-checked removal. Job responses distinguish `scheduler_running`,
+  for two constrained reopenings: a previously id-less terminal record on late
+  acknowledgement (`accepted_after_terminal`) and a terminal record on a
+  conflicting scheduler id (`scheduler_id_conflict`, charged with superseded
+  terminal evidence preserved). Stale endpoints are not published and pool locks
+  are not held across scheduler RPCs. `stop` rechecks durable state through CAS
+  before and after `scancel`; dispatch persists a durable lease with a unique
+  `dispatch_owner` while scheduler I/O is in flight, refuses in-flight release
+  with 409, and rechecks policy
+  revision/plan identity/frozen binding with no await gap before submit. An
+  authorization failure after the submitting marker is written clears the lease
+  and quarantines a charged `authorization_failed` record; reconciliation
+  reloads under the guard and preserves a concurrent live lease. Durable locks
+  publish atomically under a persistent flock guard with token/inode fencing
+  (guarded fallback without hard links), and a same-host live pid with matching
+  start ticks stays authoritative after lease expiry; corrupt/unreadable locks
+  recover as stale only when not owned by a live local process. Job responses
+  distinguish `scheduler_running`,
   `endpoint_published` and `authenticated_ready` (`authenticated_ready` needs
   a verified post-dial mark); a scheduler `RUNNING` state alone does not prove
   the container sshd answers.
@@ -467,7 +483,16 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   site behavior fail closed with no fallback.
 - The typed helper runs with fixed `TZ=UTC`, drains stdout/stderr concurrently,
   parses machine records only from stdout and sanitizes stderr into bounded
-  diagnostics. Parser v4 uses unit-separated (`0x1F`) squeue/squeue-binding
+  diagnostics. Fixed INSPECT templates scope `sinfo`/`squeue` with
+  `--clusters=<cluster>` and `sacctmgr` with `where cluster=<cluster>`, and the
+  gateway threads route/policy or unambiguous single-record clusters through
+  partitions, discovery, jobs and diagnose while mixed/missing identities stay
+  unscoped. The legacy helper rebuilds `squeue` argv per query with the current
+  cluster, queries the tracked id with `--jobs --all --states=all` and a user
+  check so hidden partitions/states are visible, treats only bounded
+  invalid-job-id stderr as absence, consults `sacct` before declaring absence,
+  and handles terminal/active states in observe, cancel and provision.
+  Parser v4 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
   all-malformed/over-limit pages and conflicting duplicates fail closed) while
@@ -513,15 +538,25 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `sinfo-delimited-v2`). Mux honors validated `timeout_s` for every typed
   operation; managed lifecycle requests including `OBSERVE` and `CANCEL`
   default to the 900 s provision budget when omitted and one-query operations
-  keep the bounded 15 s transport default. The gateway verifies these values from the deployed
+  keep the bounded 15 s transport default. The gateway forwards a 905 s client
+  deadline for OBSERVE/CANCEL/recovery and its transport fallback uses
+  `timeout_s + 5` capped at 7205 s or 905 s when absent. The gateway verifies
+  these values from the deployed
   `bundle-manifest.json` (and response `parser_version` where applicable)
   rather than probing helper
   `--capabilities` at runtime. Old helper output or missing capability gates
-  fail closed and require a bundle redeploy.
+  fail closed and require a bundle redeploy; capability gates fail closed with
+  `stale_policy` when a reload removed the target.
 - Preview/status derive availability and usage from one validated job-store
   snapshot; missing/malformed/unreadable records report `unavailable` with
-  `state_corrupt` and no numeric/zero capacity counters, while admission stays
-  blocked until reconciled. Submission outcomes release only proven scheduler
+  `state_corrupt` and no numeric/zero capacity counters, an active-but-uncharged
+  record reports `state_inconsistent`, and a pool member record with a
+  mismatched `pool_id` marks that pool unavailable, while admission stays
+  blocked until reconciled. Preview preset slots count only schema-4 records on
+  the planned physical target; private preview/submit authorize an alias
+  selector before body parsing so an ungranted alias with a malformed body
+  returns the same 404 while an authorized alias returns 400. Submission
+  outcomes release only proven scheduler
   rejection and pre-sbatch prepare failures; signaled or unknown non-zero
   `sbatch` results stay uncertain and reconcile. Proven-unsent reserved intents
   auto-abort on dispatch failure, restart or cancel. The background monitor
@@ -530,8 +565,9 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   (defaults 30 s / 120 s). An administrator with access to the record target
   ACL can release a proven-unsent or confirmed-absent job without a scheduler
   id through the audited `job-release` API/CLI with reason, confirmation and
-  scheduler evidence; a live in-flight dispatch lease returns 409 and scoped
-  admins without target access receive 404. Schema >= 3 records missing
+  scheduler evidence; a live in-flight dispatch lease returns 409, a same-host
+  live pid remains authoritative after lease expiry, and scoped admins without
+  target access receive 404. Schema >= 3 records missing
   token/binding and schema-4 records with mismatched selector/deployment identity
   metadata fail closed at load; retargeted alias visibility/cleanup uses the
   stored identity and counters are keyed by physical target.
@@ -539,7 +575,11 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   managed failure codes (`binding_mismatch`, `binding_not_found`,
   `ambiguous_binding`, `accounting_unavailable`, `scheduler_unavailable`,
   `permission_denied`, `unsupported_capability`, `cluster_mismatch`,
-  `state_corrupt`) retain quota and never fall back to a less restricted path.
+  `state_corrupt`, `state_inconsistent`, `stale_policy`) retain quota and never
+  fall back to a less restricted path. Fakeroot login prepare and configure
+  acquire the writable-sandbox lock before generation, build, configure and
+  home writes so a concurrent writer exits 75 and leaves writable/home/template
+  files unchanged.
 - Base legacy non-policy configs are unchanged, with safety fixes: legacy
   targets without an explicit `allocation.max-nodes` keep a single-node ceiling
   of 1 (the helper enforces `COMPUTEMCP_MAX_NODES`), `proxy_jump` is accepted
@@ -672,7 +712,10 @@ requires the bundle and container at load, absolute safe `storage-root` and
   `preset_quota_exceeded` (409) and queue-cap failures `plan_invalid` (422).
   Alias selectors are denied on shared/test/inspection/draft/connect/open/
   refresh/stop/admin/enrollment surfaces; alias preview adds selector,
-  physical_target, locks, digests and budgets, and discovery lists only
+  physical_target, locks, digests and budgets, preset slots count schema-4
+  records on the planned physical target, private preview/submit authorize the
+  alias before body parsing (ungranted malformed body returns the same 404),
+  and discovery lists only
   granted aliases. Alias jobs use schema-4 records with stored identity;
   deploy the gateway before preset tables; drafts deny aliases and installer
   fragments reject preset tables. No helper/mux protocol change is required.
@@ -687,12 +730,21 @@ requires the bundle and container at load, absolute safe `storage-root` and
   normalizes one trailing slash, setup rejects it), `bundle.deploy-dir` accepts
   only absolute or exact `$HOME`/`~` prefixes, and `container.memory` parses
   exact whole MiB after the `0` unlimited case;
-  `home_base` resolves once and homes are per client. `container_user`
+  `node.memory` at target/queue scope is a non-empty memory string (bare TOML
+  integer rejected) and manual Slurm options reject floats, tables, dates,
+  `null` and bool/float arrays at load and render;
+  `home_base` resolves once and homes are per client. The frozen deployment
+  identity and policy revision include `container.host_home` and target
+  `clean_home`; rotating either conflicts with an active shared job, and prior
+  identities lacking those fields fail closed for shared reuse and
+  reconstruction. `container_user`
   precedence is local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`;
   each canonical job dials its frozen `container_user` and pin for direct and
   mux paths and never falls back to a current target default.
   `fakeroot` uses a protected generation template plus isolated persistent
-  writable copies (concurrent writers refused/serialized); `clean` requires an
+  writable copies (concurrent writers refused/serialized, including login
+  prepare/configure acquiring the writable-sandbox lock before generation,
+  build, configure and home writes); `clean` requires an
   operator-prepared SIF and `sha256` digest, uses
   `--fakeroot --containall --writable-tmpfs`, and never downgrades or builds a
   writable sandbox. Fakeroot Dropbear host identity is generated during the
@@ -743,12 +795,20 @@ requires the bundle and container at load, absolute safe `storage-root` and
   `authenticated_ready` and `readiness` (`authenticated_ready` requires a
   verified dial); lifecycle transitions use record revision CAS so `stopping`
   is never reverted, `stop` rechecks before/after `scancel`, in-flight
-  dispatch holds a lease and late terminal acknowledgement quarantines with
-  `accepted_after_terminal`, corrupt locks recover as stale, and stale
-  endpoints are not published. Incomplete store
+  dispatch holds a lease with a unique `dispatch_owner`, authorization failure
+  after the submitting marker clears the lease and quarantines a charged
+  `authorization_failed` record, reconciliation preserves a concurrent live
+  lease, late terminal acknowledgement uses `accepted_after_terminal`, a
+  conflicting scheduler id on a terminal record reopens as charged
+  `submission_unknown` with `scheduler_id_conflict` and preserved superseded
+  terminal evidence, durable locks use a persistent flock guard with token/inode
+  fencing and live-local-pid authority after lease expiry, and stale endpoints
+  are not published. Incomplete store
   scans report `quota_available: false` and
   `{"unavailable": true, "code": "state_corrupt"}` quota/usage blocks with no
-  numeric capacity; admission remains blocked. Multi-node requests charge all
+  numeric capacity; active uncharged records report `state_inconsistent` and
+  mismatched pool membership marks the pool unavailable; admission remains
+  blocked. Multi-node requests charge all
   requested nodes while the container/relay launch on the first allocated node
   only, stated by `multi_node_scope` in CLI/MCP results. Accepted terminal
   states include `CANCELLED by <uid>`, `CANCELED`, `CANCELLED+`, `DEADLINE`,
@@ -758,7 +818,12 @@ requires the bundle and container at load, absolute safe `storage-root` and
   release on dispatch failure, restart or cancel; an administrator can release
   a proven-unsent or confirmed-absent record without a scheduler id through the
   audited `computeMCP-gatewayctl job-release` command / release HTTP route with
-  reason, confirmation and scheduler evidence.
+  reason, confirmation and scheduler evidence. Deployment identity and the
+  policy revision include `container.host_home` and target `clean_home`;
+  rotating either conflicts with an active shared job, and prior identities
+  lacking those fields fail closed for shared reuse and reconstruction. Refresh
+  and stop re-read the target and re-check the route-only gate under the target
+  lock.
 - The setup wizard keeps a short basic path (server/operator, target
   connection, container/native or Slurm, and one canonical queue with its
   queue-local environment and resource pool for config v2 Slurm targets);
@@ -769,7 +834,12 @@ requires the bundle and container at load, absolute safe `storage-root` and
   for non-interactive runs, and prompt-time validators cover ports, memory,
   durations, literal names, image references and `default-time <= limits.time`.
   All unset optional keys are written as commented `# key = default` lines with
-  short docs hints (no implicit admin/native/preset grant).
+  short docs hints (no implicit admin/native/preset grant). Setup renders zero
+  pool-partition/client `resource_limits` memory as `"0"`, validates deployment paths/memory rules, rolls back
+  overwritten files (including malformed token files) on failed bootstrap, and
+  client-append writers restore the original config on post-write validation
+  failure; TOML-aware include/token-hash writers preserve comments and quoting
+  and reject malformed files without mutation.
   `computeMCP-gateway --bootstrap --config-version 2` selects config v2; the
   default remains the base legacy non-policy schema.
 - CLI/MCP/API additions: `--environment` on `target-sbatch`, `target-shared`,
@@ -793,8 +863,11 @@ requires the bundle and container at load, absolute safe `storage-root` and
   an incompatible parser. Deploy the new gateway before installing nested
   `limits` or preset tables; old strict parsers reject them and old readers
   reject schema-4 records fail closed. Parser v4 requires a bundle redeploy and
-  old helper output fails closed. A pending-trust adoption commits both config
+  old helper output fails closed.   A pending-trust adoption commits both config
   pin and record binding; revert only by reviewed config restore/reload.
+  Prior frozen deployment identities lacking `container.host_home` or target
+  `clean_home` fail closed for shared reuse and reconstruction; there is no
+  migration, so drain the old shared job before rotating them.
   Queue-local environments cannot add permissions, quota, host code, scheduler
   parameters, credentials or a more permissive root mode; native access is an
   explicit unsandboxed opt-in; drafts never apply themselves. All repository

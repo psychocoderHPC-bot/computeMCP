@@ -305,7 +305,21 @@ semantic versioning.
   alias surfaces fail closed with `operation_denied` or non-enumerating
   `not_found`; lock conflicts expose only the canonical path and no hidden
   values or other clients' bindings; physical target, queue, environment and
-  pool budgets apply to every alias job.
+  pool budgets apply to every alias job. Private preview and submit authorize a
+  preset alias selector before body parsing, so an ungranted alias with a
+  malformed body returns the same 404 as an unknown target while an authorized
+  alias returns 400. Preset slot usage counts only schema-4 records on the
+  planned physical target; preview quota fails closed with `state_inconsistent`
+  on active-but-uncharged records and unavailable pools on mismatched pool
+  membership.
+- Route and capability mutations fail closed under reload races: refresh and
+  stop re-read the target and re-check the operator-only route gate under the
+  target lock before mutation; capability gates fail closed with `stale_policy`
+  when a reload removed the target. Fakeroot login prepare and configure take
+  the writable-sandbox lock before generation, build, configure and home
+  writes, so a concurrent writer exits 75 and leaves files unchanged. Gateway
+  lifecycle calls for `OBSERVE` and `CANCEL` use a 905 second client deadline
+  matching the 900 second helper budget plus grace.
 - Native host access is fail-closed by default: bare targets are rejected
   unless `native_access = true`, conflicts and Slurm targets are rejected,
   `container_user` must be non-root, and connect logs an unsandboxed-privilege
@@ -452,11 +466,14 @@ semantic versioning.
   discovery capabilities now require at least one visible queue, so anchor-only
   and alias-only clients advertise no inspection.
 - Shared-job reuse now compares the frozen deployment identity digest
-  (including host pin, `home_base` and `container.storage-root`) with the
-  requested plan. Rotating any of those settings reports `settings_conflict` in
+  (including host pin, `home_base`, `container.storage-root`,
+  `container.host_home` and target `clean_home`) with the requested plan.
+  Rotating any of those settings reports `settings_conflict` in
   preview and `shared_profile_conflict` (409) from `/shared` while the old
   shared job stays active; after it terminates, a new shared plan and job are
-  created.
+  created. Prior frozen identities that lack `container.host_home` or target
+  `clean_home` fail closed for shared reuse and reconstruction instead of being
+  silently reused.
 - Config writers (`setup` renderers and client-appending writers) now render
   literal dotted target, client, pool, partition, queue, environment, preset
   and access names as quoted TOML key components, so generated files
@@ -551,27 +568,46 @@ semantic versioning.
   managed configurations that set them now fail load until the options are
   removed.
 - Setup and config writers harden bootstrap and generated output: a failed
-  `--bootstrap` (including `--force`) restores overwritten config, token,
-  operator token and target include files with their prior content and mode
-  and removes only files created by that run. Wizard paths reject trailing
+  `--bootstrap` (including `--force` and malformed token files) restores
+  overwritten config, token, operator token and target include files with their
+  prior content and mode and removes only files created by that run.
+  Client-append writers restore the original config on any post-write validation
+  failure, including a missing or malformed explicit token file; TOML-aware
+  `append_token_hash` and `append_include` preserve comments, quoting and
+  multiline arrays without a trailing comma, validate the reparsed table and
+  reject malformed files without mutation. Wizard paths reject trailing
   slashes and non-canonical deployment roots while the loader still normalizes
   one trailing slash; memory values render as canonical quoted whole-MiB
-  `"<MiB>M"` strings; `bundle.deploy-dir` accepts only absolute paths or exact
-  `$HOME`/`~` prefixes; and include appending handles indented or quoted root
-  `include` keys and preserves trailing comments. Docker `container.memory`
-  rejects fractional, sub-MiB, non-finite and overflowing values, and
-  resource-limit writers accept whole-MiB memory strings while rejecting
-  unknown dimensions, non-literal pool names and out-of-range counts.
+  `"<MiB>M"` strings and zero pool-partition/client `resource_limits` memory
+  renders as `"0"` while queue/test memory caps still require at least 1 MiB;
+  `node.memory` is a non-empty memory string at target and queue scope (a bare
+  TOML integer is rejected); manual Slurm option values reject floats, tables,
+  dates, `null` and arrays containing bool or float at load and render;
+  `bundle.deploy-dir`
+  accepts only absolute paths or exact `$HOME`/`~` prefixes. Docker
+  `container.memory` rejects fractional, sub-MiB, non-finite and overflowing
+  values, and resource-limit writers accept zero or whole-MiB memory strings
+  while rejecting unknown dimensions, non-literal pool names and out-of-range
+  counts.
 - Gateway submission and reconciliation races are closed. Dispatch persists a
-  durable lease during scheduler I/O, rechecks the policy revision, plan
+  durable lease with a unique `dispatch_owner` during scheduler I/O, rechecks
+  the policy revision, plan
   identity and frozen preset binding immediately before transport submit with
-  no await gap, and refuses in-flight operator release with HTTP 409. A late
-  acknowledgement for a released or absent terminal record quarantines and
-  reopens it as `submission_unknown` with `accepted_after_terminal` and the
-  charge retained for one-time reconciliation. Stop rechecks durable state
-  before and after `scancel`. Durable store locks publish atomically and
-  corrupt or unreadable locks recover as stale without deleting a renewed live
-  lock.
+  no await gap, and refuses in-flight operator release with HTTP 409. A
+  same-host live pid with matching start ticks stays authoritative after lease
+  expiry. An authorization failure after the submitting marker is written
+  clears the lease and quarantines a charged `authorization_failed` record, and
+  reconciliation reloads under the guard and preserves a concurrent live lease.
+  A late acknowledgement for a released or absent terminal record quarantines
+  and reopens it as `submission_unknown` with `accepted_after_terminal` and the
+  charge retained for one-time reconciliation; a conflicting scheduler id for a
+  terminal record reopens it as charged `submission_unknown` with
+  `scheduler_id_conflict` and preserved superseded terminal evidence. Stop
+  rechecks durable state before and after `scancel`. Durable store locks use a
+  persistent flock guard with token and inode fencing, publish atomically with
+  a guarded no-hard-link fallback, and corrupt or unreadable locks recover as
+  stale only without deleting a renewed live lock or one owned by a live local
+  process.
 - Job records and preset retargeting fail closed. Schema 3 and later records
   require a non-empty correlation token and matching scheduler binding, and
   schema-4 records require a matching stored preset selector and deployment
@@ -593,7 +629,16 @@ semantic versioning.
 - Slurm federation, cancellation and lifecycle behavior are corrected.
   Accounting rows include `Cluster`, federated `sacct` uses
   `--clusters=<cluster>` or `--local` with row filtering, and shell recovery
-  persists and cross-checks the recovered cluster. Legacy cancel propagates a
+  persists and cross-checks the recovered cluster. The gateway threads a
+  configured route, policy or unambiguous single-record cluster through all
+  INSPECT operations; the helper scopes `sinfo` and `squeue` with
+  `--clusters=<cluster>` and `sacctmgr` with `where cluster=<cluster>`. The
+  legacy helper rebuilds `squeue` arguments on every state query with the
+  current cluster, queries the tracked id with `--jobs --all --states=all` so
+  hidden partitions and states are visible, treats only bounded
+  invalid-job-id stderr as absence, consults accounting before declaring
+  absence, and handles terminal and active rows consistently in observe,
+  cancel and provision. Legacy cancel propagates a
   non-zero `scancel` exit and refuses on state or recovery query failure; the
   time parser accepts minutes above 59 and day forms with post-dash hours
   while rejecting non-zero seconds; protected scheduler-id row matching uses
@@ -603,8 +648,11 @@ semantic versioning.
   post-start banner failure, the batch script marks start before invoking the
   container script, fixed system `PATH` directories are restored under a
   minimal scheduler export, the login hook runs once for `attach` and
-  `shell`, and the mux uses the 900 second lifecycle timeout default for
-  `OBSERVE` and `CANCEL`.
+  `shell`, and the mux uses the 900 second lifecycle timeout default with a
+  905 second gateway client deadline for `OBSERVE` and `CANCEL`. Fakeroot
+  login prepare and configure acquire the writable-sandbox lock before
+  generation, build, configure and home writes so a concurrent writer exits 75
+  and leaves writable, home and template files unchanged.
 
 ## [0.2.0] - 2026-11-27
 

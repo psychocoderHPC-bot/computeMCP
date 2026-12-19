@@ -73,7 +73,11 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   draft, connect/open/refresh/stop, provisioning, enrollment and admin
   surfaces. Authorization uses grant plus physical anchor (with direct-pair
   intersection for open aliases) and never derives admin/shared/test rights or
-  falls back to the physical target. Queue `limits` remain ceilings derived
+  falls back to the physical target. Private preview and submit authorize an
+  alias selector before body parsing, so an ungranted alias with a malformed
+  body returns the same non-enumerating 404 as an unknown target. Preset slot
+  usage counts only schema-4 records on the planned physical target. Queue
+  `limits` remain ceilings derived
   from node shape (omission tracks hardware, explicit equal value pins;
   complete five-key flat form readable, mixed/partial rejected; preview carries
   frozen `queue_limits`), and preset definitions reject `limits`. Schema-4 job
@@ -125,9 +129,16 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   site user and internal correlation comment (never exposed publicly). Old
   deployed manifests without `managed_binding_v1` or parser v4, or with a
   different `renderer_revision` or `inspect_kinds` set, fail closed without
-  numeric cancel fallback. Federated accounting rows include `Cluster`;
-  `sacct` is scoped by `--clusters=<cluster>` or `--local`, and shell recovery
-  persists and cross-checks the recovered cluster. The time parser accepts
+  numeric cancel fallback; capability gates also fail closed with
+  `stale_policy` when a reload removed the target. Federated accounting rows
+  include `Cluster`; `sacct` is scoped by `--clusters=<cluster>` or `--local`,
+  fixed INSPECT templates scope `sinfo`/`squeue` with `--clusters=<cluster>` and
+  `sacctmgr` with `where cluster=<cluster>`, and shell recovery
+  persists and cross-checks the recovered cluster. The legacy helper rebuilds
+  `squeue` argv per query with the current cluster, asks for the tracked id with
+  `--jobs --all --states=all`, treats only bounded invalid-job-id stderr as
+  absence, and consults `sacct` before declaring absence so hidden partitions
+  and states are handled in observe, cancel and provision. The time parser accepts
   day forms with post-dash hours and minutes above 59, rejects non-zero
   seconds, and protected scheduler-id row matching uses only the first
   delimited job-id field. A signaled sbatch/test-only process is inconclusive
@@ -142,8 +153,11 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `observe` reports `unavailable` on query failures (never terminal), keeps
   requeue/signal/stage/resv/unknown states non-terminal, and threads a tracked
   federation cluster through observe, cancel, relay and shell `srun`. Mux honors validated `timeout_s` for every typed
-  operation (managed lifecycle requests including OBSERVE/CANCEL default to 900 s, one-query operations
-  to the bounded 15 s transport default when omitted). Config v2 jobs dial
+  operation (managed lifecycle requests including OBSERVE/CANCEL default to a
+  900 s helper budget, one-query operations to the bounded 15 s transport
+  default when omitted); the gateway forwards a 905 s client deadline for
+  OBSERVE/CANCEL/recovery and its transport fallback uses `timeout_s + 5`
+  capped at 7205 s or 905 s when absent. Config v2 jobs dial
   their frozen `container_user`/pin for direct
   and mux rather than a current target default; a configured route policy
   `cluster_id` must match the record's non-None `cluster` or dial and managed
@@ -157,6 +171,13 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   restart or cancel; a confirmed-absent `submission_unknown` record without a
   scheduler id can be released only through the admin-only audited
   `job-release` API/CLI with scheduler evidence and a fresh binding check.
+  Durable locks use a persistent flock guard with token/inode fencing and
+  live-local-pid authority after lease expiry; dispatch carries a unique
+  `dispatch_owner`, an authorization failure clears the lease and quarantines
+  a charged `authorization_failed` record, reconciliation preserves a
+  concurrent live lease under the CAS guard, and a conflicting scheduler id for
+  a terminal record reopens it as charged `submission_unknown` with
+  `scheduler_id_conflict` and preserved superseded terminal evidence.
   `REVOKED` is terminal alongside the other normalized terminal states.
 
 ## Source-code layout
@@ -401,16 +422,24 @@ concurrency bounds, and fails closed on unavailable or malformed data.
 `slurm_draft.py` stores immutable, bounded-lifetime draft revisions, runs the
 dedicated TEST_ONLY path without touching the job manager, and renders
 redacted agent artifacts plus a separate operator export and installer path.
-Dispatch persists a durable lease while scheduler I/O is in flight, rechecks the
+Dispatch persists a durable lease with a unique `dispatch_owner` while
+scheduler I/O is in flight, rechecks the
 snapshot revision, plan identity and frozen preset binding immediately before
 transport submit, and refuses in-flight operator release with a conflict. Late
 acknowledgement of a released or absent terminal record reopens it as
 quarantined `submission_unknown` with `accepted_after_terminal` for one-time
-reconciliation; stop rechecks durable state through CAS before and after
-`scancel`; durable locks publish atomically and corrupt locks recover as
-stale. Schema >= 3 records require matching correlation token/scheduler
-binding and schema-4 records require stored preset target/deployment identity
-metadata at load.
+reconciliation; a conflicting scheduler id for a terminal record reopens it as
+charged `submission_unknown` with `scheduler_id_conflict` and preserved
+superseded terminal evidence. Stop rechecks durable state through CAS before
+and after `scancel`; authorization failure clears the lease and quarantines an
+`authorization_failed` record; reconciliation preserves a concurrent live lease
+under the guard; durable locks use a persistent flock guard with token/inode
+fencing, publish atomically with a guarded fallback, and treat a live same-host
+pid as authoritative after lease expiry. Schema >= 3 records require matching
+correlation token/scheduler binding, schema-4 records require stored preset
+target/deployment identity metadata, and capability gates fail closed with
+`stale_policy` when a reload removed the target. Refresh and stop re-read the
+target and re-check the route-only gate under the target lock.
 `control.py`, `mcp_server.py` and `slurm_cli.py` share the same closed request
 builders and HTTP contract. Operator configuration, permissions, workflow,
 threat model, rollback and site limitations are documented in
@@ -436,14 +465,19 @@ that match more than one alias are rejected rather than unioning grants.
 writable roots, resolved `home_base`, container account and manifest payloads).
 The gateway merges the resolved identity settings into the managed job's
 protected settings last, verifies helper `environment_support`, and freezes the
-identity on schema-3 job records before dispatch. Generation identity is a
+identity on schema-3 job records before dispatch. Deployment identity and the
+policy revision include `container.host_home` and target `clean_home`, so
+rotating either yields shared-reuse conflict and prior identities lacking those
+fields fail closed. Generation identity is a
 versioned build manifest v2 covering selected build-stage setup digest, build
 helper revision, architecture, canonical source identity (mutable OCI tags are
 verified false) and optional recipe/local `build-revision`; builds stage under
 `.staging-<generation>.XXXXXX` and publish atomically, old generations remain
 for running jobs, and capability `build_manifest_v2` gates new builds. The
 shipped bundle enforces manifest/clean-SIF verification, protected templates,
-per-client writable copies and lifetime write locks, protected fakeroot host
+per-client writable copies and lifetime write locks, including the
+writable-sandbox lock acquired by login prepare and configure before generation,
+build, configure and home writes, protected fakeroot host
 identity outside writable layers (bound read-only at `/computemcp-identity`,
 fail-closed if unsafe), login/compute hook separation with explicit module
 initialization preflight and once-per-process attach/shell application,
@@ -453,15 +487,22 @@ invariants, and multi-node first-node container/relay wording
 (`multi_node_scope`) before charging several nodes. Drafts and installers consume the same layout helpers without running
 hooks/builds/pins. Config writers use no-replace publication and ownership-only
 cleanup where applicable and validate with the real loader before activation.
-Setup renders canonical whole-MiB `"<MiB>M"` memory values, rejects trailing
+Setup renders canonical whole-MiB `"<MiB>M"` memory values and zero pool
+partition/client `resource_limits` memory as `"0"`, rejects trailing
 slashes and non-canonical deployment paths while the loader normalizes one
 trailing slash, accepts only absolute or exact `$HOME`/`~` bundle deploy
-prefixes, quotes literal dotted identifiers, handles indented/quoted root
-`include` keys, and rolls back existing files when bootstrap fails (including
-`--force`). Resource-limit writers accept whole-MiB memory strings and reject
-unknown dimensions, non-literal pool names and out-of-range counts; effective
-pool limits use the per-dimension minimum across pool, partition and client
-layers.
+prefixes, quotes literal dotted identifiers, updates root `include` keys with a
+TOML-aware rewrite preserving comments/quoting and multiline forms, and rolls
+back existing files when bootstrap fails (including `--force` and malformed
+token files). Client-append writers restore the original config on any
+post-write validation failure, including malformed/missing token files, and
+`append_token_hash`/`append_include` reject malformed TOML without mutation.
+`node.memory` is a non-empty memory string at target and queue scope; manual
+Slurm option values reject floats, tables, dates, `null` and bool/float arrays
+at load and render. Resource-limit writers accept zero or whole-MiB memory
+strings and reject unknown dimensions, non-literal pool names and out-of-range
+counts; effective pool limits use the per-dimension minimum across pool,
+partition and client layers.
 See [config-v2.md](config-v2.md) for the schema, trust, rollback, limits and
 site checklist.
 

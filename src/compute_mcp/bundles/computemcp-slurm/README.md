@@ -32,7 +32,12 @@ any scheduler command.  `--version`, `--capabilities` and `--help` expose the
 fixed interface; there is no generic `EXEC` operation.
 
 * Requests use only typed fields.  `INSPECT` uses fixed `sinfo`, `squeue`,
-  `sacct` and `sacctmgr` templates; `TEST_ONLY` accepts a gateway-rendered
+  `sacct` and `sacctmgr` templates.  A validated `cluster` filter scopes
+  `sinfo` and `squeue` with `--clusters=<cluster>` and `sacctmgr` with
+  `where cluster=<cluster>`; without a cluster the argv and legacy payload are
+  unchanged.  The gateway threads route/policy or unambiguous single-record
+  clusters through partitions, discovery, jobs and diagnose, leaving mixed or
+  missing identities unscoped.  `TEST_ONLY` accepts a gateway-rendered
   `sbatch_argv` plus base64 `sbatch_script` and verifies option uniqueness,
   constraints, mandatory `--test-only`, forbidden directives (`--wrap`,
   `--export`, `--get-user-env`, arrays, dependencies, reservations, license and
@@ -136,7 +141,14 @@ fixed interface; there is no generic `EXEC` operation.
   accounting lookup; controller outage (`scheduler_unavailable`), permission
   failure (`permission_denied`), ambiguous accounting (`accounting_ambiguous`),
   unavailable accounting (`accounting_unavailable`) and missing evidence
-  (`binding_not_found`) remain distinct non-terminal outcomes.
+  (`binding_not_found`) remain distinct non-terminal outcomes.  The legacy
+  shell helper rebuilds its squeue arguments on every state query with the
+  current tracked cluster, queries the tracked id with `--noheader --user
+  <user> --format '%i|%T|%u' --jobs <id> --all --states=all` so hidden
+  partitions and states are visible, treats only the bounded invalid-job-id
+  stderr as absence, and treats any other nonzero exit as a query failure.
+  A terminal squeue row is left to accounting fallback, and
+  `tracked_job_state` consults `sacct` before declaring a tracked id absent.
 * `TEST_ONLY` never requires settings or creates submission side effects.
   Successful test-only records carry `diagnostics` from sanitized stderr plus
   `estimated_start` (integer epoch or null) and
@@ -167,7 +179,10 @@ fixed interface; there is no generic `EXEC` operation.
 * stdout and stderr are drained concurrently under one shared byte budget and
   wall-clock deadline; the whole child process group is terminated on timeout,
   truncation or cancellation.  Machine records are parsed from stdout only;
-  stderr is sanitized separately into bounded `diagnostics`.  `SUBMIT`
+  stderr is sanitized separately into bounded `diagnostics`.  Gateway callers
+  pass a 905 s client deadline (900 s helper lifecycle budget plus 5 s mux
+  grace) for `OBSERVE`, `CANCEL` and recovery; the transport fallback uses
+  `timeout_s + 5` capped at 7205 s or 905 s when absent.  `SUBMIT`
   requires exactly one unambiguous stdout acknowledgment line, and warnings
   on stderr before or after it are accepted; multiple stdout ids, malformed
   acknowledgments and timeouts are inconclusive and never retried.
@@ -257,10 +272,13 @@ the v2 identity keys keep the original layout and behavior byte-for-byte.
   Writable copies are created per client (private) or one shared copy and are
   never shared across clients.  Login configure and the compute-node
   build/start use the same selected paths; the batch job holds an exclusive
-  non-blocking lock on its writable sandbox for the allocation lifetime, so a
-  concurrent writer is refused rather than corrupting a sandbox.  Architecture
-  checks compare the selected sandbox and requested `COMPUTEMCP_ARCHITECTURE`
-  with the node.
+  non-blocking lock on its writable sandbox for the allocation lifetime, and
+  login `prepare`/`configure` acquire that same writable-sandbox lock before
+  generation, build, configure or writable/home writes (honoring an inherited
+  `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
+  with a busy message and leaves writable, home and template files unchanged.
+  Architecture checks compare the selected sandbox and requested
+  `COMPUTEMCP_ARCHITECTURE` with the node.
 * **clean** requires the operator-prepared `COMPUTEMCP_CLEAN_IMAGE` plus a
   matching `COMPUTEMCP_IMAGE_DIGEST` (`sha256:<64 hex>`).  It verifies the
   source digest, materializes an immutable `0444` copy at
@@ -539,7 +557,11 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 * `observe` reads `squeue` and the job's readiness file and prints
   `STATE pending|starting|ready|terminal` without blocking, plus
   `STATE unavailable` when a scheduler state query fails (never terminal).
-  It falls back to `sacct` when `squeue` no longer shows the id; only a proven
+  It queries the tracked id with `--jobs --all --states=all` and a user check,
+  rebuilding argv with the current cluster so hidden partitions and states are
+  visible; only bounded invalid-job-id stderr is absence and other nonzero
+  errors remain query failures.  Terminal squeue rows and missing active rows
+  fall back to `sacct`; only a proven
   absent row from successful queries (or a tracked id with no `sacct` installed
   after a successful empty `squeue`) is `terminal` so a quota slot cannot
   stick.  Requeue, signal, stage, reservation-hold, suspend, canceling,
@@ -556,16 +578,18 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   `observe`, `attach` and `cancel` recover it from the token via
   `squeue`/`sacct` comments before doing anything else.
 * `cancel` runs an explicit `scancel` for the tracked job, scoped with
-  `--clusters=<tracked cluster>` when known, and stops its relay. A successful
-  active-view query without the id is an idempotent no-op; a state/recovery
+  `--clusters=<tracked cluster>` when known, and stops its relay.  A terminal
+  row or an id proven absent from both the active view and accounting invokes
+  no `scancel` and is an idempotent no-op; a state/recovery
   query failure (RC2) refuses cancellation with a non-zero exit, and a
   non-zero `scancel` exit status is propagated without reporting success.
 * `detach` / `teardown` stop only the relay.  They never call `scancel`; the
   Slurm job and its durable files keep running.
 * `provision` is the legacy synchronous `submit` + `attach` used by the current
-  gateway.  Reuse accepts only a tracked `PENDING`, `RUNNING` or `CONFIGURING`
-  job; a state-query failure refuses reuse and resubmission, while proven
-  absence resubmits.  `stop`/`close` stop a direct container and detach (never
+  gateway.  Reuse consults active queue and accounting state: an active hidden
+  job is reused, a non-reusable active state refuses, a terminal or proven
+  absent id is resubmitted, and a state-query failure refuses reuse and
+  resubmission.  `stop`/`close` stop a direct container and detach (never
   cancel) a Slurm job.
 * `shell` applies the login provision hook once before locating `srun` and
   passes `--clusters=<tracked cluster>` when known.
@@ -686,9 +710,12 @@ fails with exit 2.
 
 ## Lifecycle
 
-`provision` reuses a tracked `PENDING`, `RUNNING`, or `CONFIGURING` job and
-otherwise submits one.  `cancel` is the only operation that runs `scancel`;
-`detach`, `teardown` and Slurm `stop`/`close` leave the allocation alive.
+`provision` reuses an active tracked `PENDING`, `RUNNING`, or `CONFIGURING`
+job (including hidden partitions/states), refuses a non-reusable active state
+or state-query failure, and resubmits a terminal or proven-absent id.  `cancel`
+is the only operation that runs `scancel`; a terminal or proven-absent id is
+an idempotent no-op and `detach`, `teardown` and Slurm `stop`/`close` leave the
+allocation alive.
 Container homes and immutable base images are preserved by every teardown.  On
 a timeout the job stays tracked so the next `attach` can reuse it.  When a run
 fails after submission, the helper prints the job ID and cluster so a

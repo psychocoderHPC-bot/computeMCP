@@ -399,7 +399,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # # Allocatable resources of one compute node (descriptions, not constraints;
 # # all fields are optional).  cpus are Slurm CPUs under the site/SMT policy,
 # # gpus are the scheduler-visible GPU units, memory is allocatable host memory
-# # with a Slurm unit (a bare integer is MiB).  Not installed RAM, not GPU memory.
+# # as a non-empty Slurm memory string (for example "378000M"; a bare integer is
+# # rejected).  Not installed RAM, not GPU memory.
 # [targets.myTargetHost-slurm.node]
 # cpus = 24
 # gpus = 4

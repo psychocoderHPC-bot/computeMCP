@@ -128,13 +128,15 @@ result. The gateway records the *included* files (in first-seen order, entry
 excluded) as `include_paths` for diagnostics; `config_path` is always the
 entry file the operator named.
 
-Configuration writers that append an include entry rewrite only a root-level
-`include` key before the first table header. Bare, indented, basic-quoted
-`"include"` and literal-quoted `'include'` spellings are preserved; a
-single-line array keeps a trailing comment, multiline arrays close on the real
-`]` outside strings and comments, and a nested table key named `include` is
-never modified. If the rewritten file does not parse or load, the writer
-restores the original file.
+Configuration writers that append an include entry use a TOML-aware rewrite of
+the root-level `include` key. Bare, indented, basic-quoted `"include"` and
+literal-quoted `'include'` spellings, comments, quoted elements and multiline
+arrays without a trailing comma are preserved; a nested table key named
+`include` is never modified, and an entry already present is a no-op. The
+rewritten text is reparsed and its table compared against the expected result
+before publication; if the text cannot be parsed or the rewritten config does
+not load, the writer restores the original file. Malformed TOML raises a
+configuration error instead of a raw parser error.
 
 ## 2. Files and token resolution
 
@@ -528,7 +530,7 @@ field carries no capacity information and is not an error.
 |---|---|---|---|---|---|
 | `cpus` | optional | positive integer | Number of Slurm CPUs (under the site SMT policy) allocatable per node. Used by `cpu-proportional` as the full-node baseline; when unset, `allocation.default-cpus` (if set) is used instead. | e.g. `64` | not set (no default; pass-through) |
 | `gpus` | optional | positive integer | Number of scheduler-visible GPU units per node. Used by `gpu-proportional` and `full` as the full-node baseline. | e.g. `8` | not set (no default; pass-through) |
-| `memory` | optional | string | Allocatable host memory per node in Slurm memory units: `K`/`M`/`G`/`T`, with optional `i` (binary) and trailing `B` (e.g. `378000M`, `384G`, `384GiB`). A bare integer in the file is interpreted as MiB. Must resolve to at least 1 MiB. | e.g. `"378000M"`, `"384G"` | not set (no default; pass-through) |
+| `memory` | optional | string | Allocatable host memory per node as a non-empty Slurm memory string with `K`/`M`/`G`/`T`, optional `i` (binary) and trailing `B` (e.g. `378000M`, `384G`, `384GiB`). The grammar is validated at load; a bare integer or other non-string value is rejected. Applies to both `[targets.<name>.node]` and queue-local `[targets.<name>.queues.<alias>.node]`. Must resolve to at least 1 MiB. | e.g. `"378000M"`, `"384G"` | not set (no default; pass-through) |
 
 Unknown keys under `[targets.<name>.node]` are a load error.
 
@@ -611,15 +613,24 @@ Setup renders every memory quantity from validated whole-MiB input as the
 canonical quoted string `"<MiB>M"` (for example `"4096M"`): pool and partition
 limits, queue `limits.mem-per-node` and `.node.memory`, test-policy
 `max-mem-per-node`, environment `mem-per-node`, target node memory and the
-commented node hint. Path answers for `container.storage-root`, `home_base` and
+commented node hint. Pool partition and client `resource_limits` limit writers
+accept zero as an explicit deny dimension and render it as the quoted string
+`"0"`; zero and `"0"` round-trip through the loader for those limit tables,
+while queue/test memory caps still require at least 1 MiB.
+Path answers for `container.storage-root`, `home_base` and
 absolute `deploy-dir` are validated with the loader's canonical path policy
 before any file is written; the wizard rejects a trailing slash (the loader
 still normalizes one) as well as control characters, repeated slashes, `.`/`..`
 components and over-long paths. `--bootstrap` snapshots an existing config,
 token file, `operator.token` and `systems/<target>.toml` files before it
-writes; if validation or a write fails, including with `--force`, it restores
-overwritten files with their prior content and mode and removes only files the
-run created.
+writes; if validation or a write fails, including with `--force` and malformed
+token files, it restores overwritten files with their prior content and mode
+and removes only files the run created. Client-append writers restore the
+original config when post-write validation fails in either schema, including a
+missing or malformed explicit token file. `append_token_hash` and
+`append_include` use a TOML-aware rewrite, preserve comments and quoting,
+validate the reparsed table before publishing and reject malformed files
+without mutation.
 
 Deterministic non-interactive setup uses an ordered answers file or sequence.
 A JSON file may be a bare array or an object with an `answers` array; a TOML
@@ -657,8 +668,12 @@ preserved verbatim. The value decides the rendering:
 | `true` | `--<key>` |
 | `false` | omitted (no argument) |
 | array of strings/integers | repeated: one `--<key>=<item>` per item; empty array drops the option entirely |
-| array containing a bool or non-string/non-int | load error (array items must be strings or integers) |
-| `null`, table, or other unsupported type | load error (must be string, integer, bool, or array) |
+| array containing a bool, float, `null` or other non-string/non-int | load error (array items must be strings or integers) |
+| `null`, float, table, date/time or other unsupported type | load error (scalar values must be string, integer or bool; an array must contain only strings or integers) |
+
+Manual option values are validated both at config load and at plan render time
+for both schemas, so an unsupported scalar such as a float or a bad array is
+rejected before any scheduler call.
 
 Expected values:
 
@@ -824,7 +839,7 @@ or compute node. `runtime` is the only required key.
 | `sandbox` | optional | bool | Enable sandbox mode (a writable image layer instead of a read-only run). | `true` / `false` | `false` |
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). `"compute-node"` is an accepted alias normalized to `"compute"`. | `"login"` / `"compute"` (alias `"compute-node"`) | `"login"` |
 | `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → one core |
-| `memory` | optional | string or integer | Memory a Docker container may use, in the units of `node.memory`; a bare integer is interpreted as MiB. `"0"` or integer `0` means no limit. Same scope as `cpus`. Must convert exactly to whole MiB; fractional or sub-MiB values, non-finite numbers and integer overflow are rejected at load. | e.g. `"64G"`, `1024`, `"0"` | not set → 20 GiB |
+| `memory` | optional | string or integer | Memory a Docker container may use, using the same memory units as `node.memory`; unlike `node.memory`, a bare integer is interpreted as MiB. `"0"` or integer `0` means no limit. Same scope as `cpus`. Must convert exactly to whole MiB; fractional or sub-MiB values, non-finite numbers and integer overflow are rejected at load. | e.g. `"64G"`, `1024`, `"0"` | not set → 20 GiB |
 
 A changed `cpus` or `memory` reaches an existing container at its next start.
 Removing the key keeps the container's current limit.
@@ -1400,12 +1415,13 @@ default `false`). Missing entries hide targets/queues, empty queue entries
 grant only filtered inventory, and no wildcard or implicit default environment
 exists. `resource_limits.<pool>` narrows pool maxima with the five resource
 dimensions; omitted dimensions inherit and values may not exceed the pool
-maximum. `max-total-memory` accepts a whole-MiB integer or a K/M/G/T memory
-quantity string (such as `"512000M"`) and is stored as integer MiB, including
-when supplied through `--resource-limit POOL:max-total-memory=512000M`,
-enrollment/live-approval input or a client-append writer; those writers reject
-unknown dimensions, non-literal pool names and integer counts above the policy
-count bound. Effective per-dimension pool limits take the minimum across the
+maximum. `max-total-memory` accepts zero, a whole-MiB integer or a K/M/G/T
+memory quantity string (such as `"512000M"`) and is stored as integer MiB,
+including when supplied through
+`--resource-limit POOL:max-total-memory=512000M`, enrollment/live-approval
+input, setup limit rendering or a client-append writer; setup renders zero as
+the quoted string `"0"`, and those writers reject unknown dimensions,
+non-literal pool names and integer counts above the policy count bound. Effective per-dimension pool limits take the minimum across the
 pool maximum, partition cap and client `resource_limits`, so a later layer
 never widens an earlier ceiling. `admin = true` is never implied by access
 entries or wildcard target access.
