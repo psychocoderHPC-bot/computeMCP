@@ -254,12 +254,17 @@ cluster. Their full semantics are documented in
 - `[targets.X.node]` - per-node capacity (`cpus`, `gpus`, `memory`).
 - `[targets.X.allocation]` - mode and defaults
   (`single-node`, `multi-node`, `default-gpus`, `default-cpus`, `max-nodes`).
-- `[targets.X.slurm.sbatch]` / `.srun` - manual scheduler options plus
-  `account`. Managed `sbatch` stages accept only the provisioning helper
+- `[targets.X.slurm.sbatch]` / `.srun` - manual scheduler options and optional
+  nested mappings. In config v2, `partition`, `account`, `qos` and `time` are
+  owned by the queue profile (`T.queues.<alias>`) and are rejected in both
+  target-level and queue-local stages; `srun` never receives those reserved
+  selectors. Managed `sbatch` stages accept only the provisioning helper
   allocation allowlist (valid names such as `requeue`, `mail-type` and `chdir`
-  fail load/preview/plan), and `srun` uses the same managed schema. A total
-  `ntasks` is divided by the node count and must divide evenly to one task per
-  node when `cpus-per-node` maps to `cpus-per-task`; see
+  fail load/preview/plan); `srun` uses the general manual-option grammar with
+  the same prohibited/reserved-option rejection but is not restricted to the
+  `sbatch` allowlist. A total `ntasks` is divided by the node count and must
+  divide evenly to one task per node when `cpus-per-node` maps to
+  `cpus-per-task`; see
   [configuration.md](configuration.md#11-slurm-stages-sbatch-srun-and-their-maps).
 - `[targets.X.slurm.sbatch.mapping]` / `.srun.mapping` for mappings from the
   gateway-computed plan to scheduler flags; sibling `*-map` tables are
@@ -282,10 +287,16 @@ described in [config-v2.md](config-v2.md) and section 5 below.
 The gateway computes the allocation plan whenever a request carries `N > 1`
 nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`.
 `allocation.max-nodes` and request-time node counts are bounded to 100000 at
-load and request time; a queue-profile bound also applies. The gateway exports
-the configured ceiling as `COMPUTEMCP_MAX_NODES`, and the provisioning helper
-and typed SUBMIT path reject a node count above that ceiling before any
-scheduler call. Multi-node admission is not multi-node
+load and request time; when neither `allocation.max-nodes` nor a queue-profile
+bound is set, plan validation retains the absolute 100000 ceiling (there is no
+legacy single-node default there). The provisioner contract is separate: on a
+canonical v2 queue target `COMPUTEMCP_MAX_NODES` is the effective queue node
+bound `min(limits.nodes, allocation.max-nodes)` (or `limits.nodes` when
+`allocation.max-nodes` is unset), while the generic provision path with no
+explicit `allocation.max-nodes` currently exports `1` and the provisioning
+helper defaults a missing variable to `1`; set `allocation.max-nodes` explicitly
+to export a higher ceiling on that path. The helper and typed SUBMIT path reject
+a node count above `COMPUTEMCP_MAX_NODES` before any scheduler call. Multi-node admission is not multi-node
 container launch: the allocation reserves and charges all requested nodes,
 while the existing provisioning lifecycle starts the container and relay on
 the first allocated node only; per-node container steps and system MPI remain
@@ -447,7 +458,7 @@ remove the pin. Run `computeMCP-gatewayctl reload` to apply the edit.
 - The configured argv is executed verbatim (each element shell-quoted); the
   gateway adds no positional target-name argument. The target identity is
   supplied in the environment through `COMPUTEMCP_SYSTEM`.
-- The `COMPUTEMCP_*` variables in [section 3](#3-environment-transport-contract) (the environment transport contract) accompany the command; `COMPUTEMCP_SYSTEM` always carries the target name, including for an explicit manual `provision_command`.
+- The `COMPUTEMCP_*` variables in [section 3](#3-environment-transport-contract) (the environment transport contract) accompany the command whenever the contract is built (the target has `[node]`, `[allocation]`, `[slurm]`, `[container]` or `[bundle]`, or connect-time `--set` overrides are supplied). In that case `COMPUTEMCP_SYSTEM` carries the target name even for an explicit manual `provision_command`. A bare manual target with only `provision_command` and none of those blocks receives no `COMPUTEMCP_*` exports at all.
 
 ### 2.6 `connect_command` for recovery - see [section 4.2](#42-connect_command-recovery)
 
@@ -522,28 +533,33 @@ host_key_algorithms = ["ssh-ed25519"]
 
 ## 3. Environment transport contract
 
-The gateway exports the resolved plan and the container description as
-`COMPUTEMCP_*` environment variables around both the bundle helper and any
-manual `provision_command`, over the authenticated route connection.
+When the contract is built (any of `[node]`, `[allocation]`, `[slurm]`,
+`[container]`, `[bundle]`, or connect-time `--set` overrides), the gateway
+exports the resolved plan and container description as `COMPUTEMCP_*`
+environment variables around both the bundle helper and any manual
+`provision_command`, over the authenticated route connection. A bare manual
+target with only `provision_command` gets no `COMPUTEMCP_*` exports.
 
 The table below lists every variable the **gateway** emits. A few other
-variables are consumed by the bundle helper but set by the helper for
-helpers that build older direct stages (`COMPUTEMCP_STATE_DIR`, default
-`COMPUTEMCP_SANDBOX_DIR`, `COMPUTEMCP_CONTAINER_PORT`,
-`COMPUTEMCP_SSH_WAIT_SECONDS`, `COMPUTEMCP_FORWARD_PORT`). On config v2
-managed targets the gateway owns the protected paths: `COMPUTEMCP_SANDBOX_DIR`
-is always the immutable generation template (`<image-dir>/sandbox`) and
-`COMPUTEMCP_WRITABLE_SANDBOX_DIR` is the selected private/shared writable copy
-(`<writable-root>/.../sandbox`). Helpers validate both paths and never treat
-the template as writable; an operator can pre-set `COMPUTEMCP_FORWARD_PORT` to
-pin the relay port.
+variables are consumed by the bundle helper but set or derived by the helper on
+the direct/non-Slurm container path and stop/status fallbacks
+(`COMPUTEMCP_STATE_DIR` defaulting to `<storage-root>/<system>/state`,
+`COMPUTEMCP_SANDBOX_DIR` defaulting to `<storage-root>/<system>/sandbox`
+(`<system-dir>/sandbox`), `COMPUTEMCP_CONTAINER_PORT`,
+`COMPUTEMCP_SSH_WAIT_SECONDS`, `COMPUTEMCP_FORWARD_PORT`). Config v2 is the
+only configuration schema; on config v2 managed targets the gateway owns the
+protected paths: `COMPUTEMCP_SANDBOX_DIR` is always the immutable generation
+template (`<image-dir>/sandbox`) and `COMPUTEMCP_WRITABLE_SANDBOX_DIR` is the
+selected private/shared writable copy (`<writable-root>/.../sandbox`). Helpers
+validate both paths and never treat the template as writable; an operator can
+pre-set `COMPUTEMCP_FORWARD_PORT` to pin the relay port.
 
 ### 3.1 Always (plan path)
 
 | Variable | Value |
 | --- | --- |
 | `COMPUTEMCP_NODES` | Plan node count (concrete integer). |
-| `COMPUTEMCP_MAX_NODES` | Configured node ceiling (concrete integer, at most 100000). The helper and typed SUBMIT reject a node count above it. |
+| `COMPUTEMCP_MAX_NODES` | Provisioner node ceiling: canonical v2 effective queue bound `min(limits.nodes, allocation.max-nodes)` (or `limits.nodes` when `allocation.max-nodes` is unset), otherwise explicit `allocation.max-nodes` or `1` when unset. Concrete integer, at most 100000. The helper and typed SUBMIT reject a node count above it. |
 | `COMPUTEMCP_CPUS_PER_NODE` | Plan value or empty. |
 | `COMPUTEMCP_GPUS_PER_NODE` | Plan value or empty. |
 | `COMPUTEMCP_MEMORY_PER_NODE_MIB` | Plan value or empty. |
@@ -565,8 +581,11 @@ array.
 **Stage separation.** `sbatch` and `srun` are separate, independent stages:
 
 - `SBATCH_ARGS` only ever appear on `sbatch`.
-- `SRUN_ARGS` only ever appear on the `srun` command **inside the container**
-  (typically used by the container's internal workload / relay steps).
+- `SRUN_ARGS` describe job-step options, not submission options. The shipped
+  managed helper starts the container directly and parses `SRUN_ARGS` only for
+  `--cpu-bind` (default `none`) for the relay's fixed one-task
+  `srun --connect` steps and shell step; it does not copy the full `SRUN_ARGS`
+  deck into `sbatch` or the container start.
 - The batch script itself (the file passed to `sbatch`) sources a settings
   file and starts the container **directly** on the batch node, **not** inside
   an `srun` step, so a fakeroot Apptainer instance is not killed when an
@@ -609,7 +628,8 @@ sbatch --parsable "${SBATCH_ARGS[@]}" batch.sh
 
 # The batch script launches the container directly on the node (it sources
 # the settings file, then runs the runtime dispatcher "start").
-# The relay / internal workload jobs, when launched via srun, take SRUN_ARGS.
+# The shipped managed helper reads only --cpu-bind from SRUN_ARGS for the
+# relay's fixed one-task srun --connect steps; it does not pass the full deck.
 ```
 
 The shipped bundle follows this exactly (see
@@ -648,11 +668,12 @@ Behavior notes:
 - Timeout defaults to 120 s (`close_command_timeout`).
 - Exit status is advisory: a non-zero exit is logged as a warning and the
   teardown path continues.
-- If `[bundle]` is present, the gateway **does not** run a separate
-  `close_command`; the bundle helper's own `close` action does the release.
-  The operator's `close_command` only fires when the operator has explicitly
-  opted out of bundle management by deleting the `[bundle]` block and
-  re-adding `provision_command`/`close_command`.
+- An explicit `close_command` always wins, even when a `[bundle]` block is
+  present; the gateway runs that argv on the live route as the release
+  command. When `[bundle]` is present and `close_command` is unset, the
+  gateway derives the deployed helper's `stop` action as the release command
+  (with the same `COMPUTEMCP_*` contract). Without a `[bundle]` and without an
+  explicit `close_command`, no release command runs.
 
 ### 4.2 `connect_command` recovery
 

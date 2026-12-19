@@ -57,9 +57,13 @@ Rules:
 - Non-Slurm targets use the same v2 runtime schema; none of the Slurm recipe
   or queue keys apply to them. An access entry for an exact target or quoted
   dotted environment name grants no sibling environment.
-- `cluster_id` is optional; physical coverage is declared through resource
-  pools and targets. It scopes accounting and `own_associations`, never
-  `sinfo`/`squeue` discovery or partition inventory.
+- `cluster_id` is optional and may be set either on `[targets.<name>]` or
+  `[targets.<name>.slurm]`, never both (loading both fails); physical coverage
+  is declared through resource pools and targets. Targets sharing a configured
+  `cluster_id` must resolve to the same `resource-pool` reference (a pool or
+  none; mixing pooled and unpooled targets under one cluster_id fails load).
+  It scopes accounting and `own_associations`, never `sinfo`/`squeue` discovery
+  or partition inventory.
 - A canonical Slurm target requires `T.slurm.resource-pool` referencing a
   configured `[resource_pools]` entry. `default-queue` must name a full queue
   when any full queue exists; a pure stub-only target may omit `default-queue`.
@@ -591,7 +595,9 @@ Rules:
 - Types and names are strict. Booleans are not integers, counts and durations
   are bounded, unsupported precision is rejected rather than rounded, empty or
   invalid names fail, and aliases use the same safe identifier grammar as
-  targets. Literal dots require quoted TOML components such as
+  targets. Durations are quoted TOML strings (`"00:30:00"`, `"MM:SS"` or a
+  quoted whole-minute string such as `"30"`); a bare TOML integer such as
+  `max-time = 30` is rejected. Literal dots require quoted TOML components such as
   `[presets."rosi.quick"]`; identifiers are never split on dots. Alias names
   must not collide with real target or selector names.
 - Inheritance is a single-parent graph. Resolution allows forward references,
@@ -881,6 +887,17 @@ generations, and are not copied or deleted by rebuilds. `clean_home` selects a
 safe relative subdirectory under the private client home; it neither wipes the
 home nor implies clean root mode. Shared jobs reject `clean_home`.
 
+Per-job settings live under `S/<target>/state/jobs/<job_id>/` (for example
+`srun-<target>.settings`); mode 0600/0700 alone does not isolate a same-UID
+process inside the container. Keep the `storage-root`/state/settings tree
+disjoint from every host home path mounted into the container (the resolved
+`home_base`/`clean_home` path, and `host_home` on the direct/non-v2 path):
+neither path may be an ancestor or descendant of the other. The loader
+currently validates each path individually and the helper rejects a home base
+inside image/writable roots; it does not yet reject arbitrary
+state/home overlap, so this layout separation is an operator-enforced rule
+(see the layout protection note in [slurm-managed-queues.md](slurm-managed-queues.md)).
+
 Container account (`container_user`) precedence is local environment, then
 same-named recipe, then target `container_user`, then trusted gateway
 `COMPUTEMCP_SSH_USER`, then `ubuntu`. Effective values must match the
@@ -1166,8 +1183,13 @@ change the allocation charge.
   retaining the charge. A same-host live pid/start ticks blocks release even
   after the lease deadline expires; a remote lease blocks until its deadline; a
   dead or recycled process or expired remote lease permits the existing crash
-  recovery. If dispatch authorization fails after writing the submitting marker
-  but before the record save, the lease is cleared and the record is
+  recovery. Records written before dispatch leases existed (a `submitting`
+  submission with no `dispatch_lease` key) keep a bounded crash-recovery grace
+  of `DISPATCH_LEASE_SECONDS` (300 s) after a numeric `authorized_at`; when
+  `authorized_at` is missing or non-numeric they stay in flight until resolved
+  explicitly. A present `dispatch_lease` key with value `null` is an explicitly
+  cleared gate. If dispatch authorization fails after writing the submitting
+  marker but before the record save, the lease is cleared and the record is
   quarantined as charged `submission_unknown` with
   `uncertainty_code = authorization_failed`, so reconciliation or operator
   release is not blocked until process death; a still-reserved intent aborts
@@ -1492,8 +1514,11 @@ ungranted. For `nodes > 1`, preview,
 submission confirmation, status and test/draft rendering add the
 `multi_node_scope` notice (allocation reserves N nodes; container/relay launch
 on the first allocated node only; per-node container steps and system MPI are
-deferred). There is no legacy or versionless target mode; `--environment` is
-valid only on managed v2 queue environments.
+deferred). There is no legacy or versionless target mode; `--environment`,
+`--queue` and `--walltime` are valid only on managed v2 queue targets, and a
+non-Slurm/non-managed target rejects them with HTTP 400 `invalid_request`
+(`'queue'`/`'environment'`/`'walltime' requires a managed Slurm target) rather
+than ignoring them.
 
 Approval example:
 
@@ -1548,7 +1573,7 @@ names and absent names return the same not-found error.
 
 Capabilities (`slurm_capabilities` / `GET /targets/{target}/slurm-capabilities`)
 keep `version = 1` and add `capability_version = 2`, `queue_environments`,
-`config_versions = [1, 2]` and `environment_support` (from the helper/manifest).
+`config_versions = [2]` and `environment_support` (from the helper/manifest).
 Per visible queue, `environments` lists permitted names with resolved default
 resources/architecture, plus `default_environment`, `max_jobs`,
 `effective_max_jobs`, `can_submit`, `can_test`, `can_associate`, `runnable`,
@@ -1623,7 +1648,17 @@ V2 error mapping additions: `preset_locked` → 422 with additive safe `path` an
 `Retry-After`), `EnrollmentBusy` → 409; existing `shared_create_denied` (403),
 `pool_state_unpriced` (503), `not_found` (404, identical for hidden/absent
 objects), `invalid_request` (400), `plan_invalid` (422) and rate-limit
-`Retry-After` behavior remain. Duplicate JSON keys, repeated or conflicting
+`Retry-After` behavior remain. Admission and state error codes: 409
+`pool_quota_exceeded`/`partition_quota_exceeded`/`client_quota_exceeded`
+(pool/partition/client limit exceeded; no scheduler call),
+409 `already_dispatched` (dispatch authorization attempted for a record that is
+no longer a reserved intent), 422 `invalid_resources` (invalid/unpriced plan
+resource vector), 503 `state_write_failed` (durable intent/settings write
+failed; no charge), 503 `rate_state_unavailable` (submission rate state
+unavailable/corrupt), and 503 `rate_limit_unavailable` (inspection/draft rate
+state unavailable). A lost/ambiguous submit raises HTTP 503 with audit code
+`submission_uncertain` (`record.uncertainty_code = submit_uncertain`), retaining
+the charge for reconciliation. Duplicate JSON keys, repeated or conflicting
 override representations and explicit null or wrong-typed values on locked
 paths fail before planning; a valid lock over a tightened cap remains
 `plan_invalid`. Preview and status return HTTP 200 with
@@ -1755,8 +1790,10 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 - There is no `--preset` CLI flag, MCP `preset` parameter or legacy preset
   forwarding. Canonical v2 targets and preset aliases reject raw preset fields
   before dispatch on every managed route, including mixed selectors.
-- `environment` is valid only on managed v2 queue environments; there is no
-  silent downgrade to a versionless plan.
+- `queue`, `environment` and `walltime` are valid only on managed v2 queue
+  targets. A non-Slurm/non-managed target rejects them (and other policy-only
+  body fields) with HTTP 400 `invalid_request`; they are never ignored, and
+  there is no silent downgrade to a versionless plan.
 - Old request IDs remain replay-safe: replay checks current authorization, then
   compares the persisted original intent. Identical canonical intent returns the
   original record; changed intent conflicts. Schema 1/2 records fail load; an
@@ -1882,13 +1919,14 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 | `shared-create` / `shared-use` | `false` by default; creation also requires positive target/queue allowances, `shared-use = true`, named default-environment grant and is validated at load; shared reuse requires a matching frozen deployment identity digest that includes `container.host_home` and target `clean_home`, pin, `home_base` and `storage-root`; prior identities lacking these fields fail closed |
 | `node.memory` and manual Slurm options | `node.memory` is a non-empty memory string at target and queue scope (bare integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail load and render |
 | Preset slot scope | Active preset slot counters count schema-4 records of the same client/alias on the planned physical target only; retargeted jobs remain on their old target and schema-3 records do not count |
-| Inspect timeout / output / cache | 10 s / 262144 bytes / 30 s (`cache-seconds = 0` disables) |
+| Inspect timeout / output / cache | Defaults 10 s / 262144 bytes / 30 s (`cache-seconds = 0` disables). Config accepts any positive integer up to the policy count bound, but inspection clamps the effective timeout to 1..120 s and max output to 1..1048576 bytes (values above the maxima are silently clamped today; no warning) |
 | Accounting lookback | `targets.<name>.slurm.inspect.accounting-lookback-seconds` integer 1..2592000, default 86400 (`now-1days`); additive OBSERVE field forwarded only when widened |
-| Pagination | Default 100 / max 500 / cursor 600 s / max offset 10000 |
+| Pagination | Configurable `pagination.default`/`pagination.max` (frozen defaults 100/500; `max >= default`), cursor 600 s, max offset 10000; effective page size is `min(default, max)` and there is no fixed 500 cap beyond the configured max |
 | Draft lifetime / live drafts / revisions | 30 min / 8 per principal per source, 16 total / 8 |
 | Test attempts / min interval | 5 per draft lifetime / 15 s; rate limits remain per pool/principal |
+| Process kill grace | Default 2 s; config accepts `process-kill-grace-seconds = 0`, but TEST_ONLY currently substitutes 2 s for a zero value (`... or 2`) |
 | Queue nested limits | `[targets.<T>.queues.<Q>.limits]` requires `nodes` and `time`; optional independent `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted (hardware tracking) and pin when explicit; `default-time` stays on queue table and `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling and mixed forms rejected; `allocation.max-nodes` and request nodes are bounded to 100000 |
-| Queue `default-time` | Required exact whole-minute duration on the queue table; `default-time <= limits.time` |
+| Queue `default-time` | Required quoted duration string resolving to exact whole minutes (`"00:30:00"`, `"MM:SS"` or minutes such as `"30"`; a bare TOML integer is rejected) on the queue table; `default-time <= limits.time` |
 | Queue allocation defaults | `allocation.default-gpus` and `allocation.default-cpus` are active queue allocation defaults and participate in planning, preview and rendering |
 | Client `resource_limits` | Values at or below the pool maximum are accepted even when above a partition cap; effective per-dimension limit is `min(pool maximum, partition cap, client limit)`; positive memory is stored as integer MiB |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |

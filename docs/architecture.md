@@ -84,14 +84,18 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   records store selector/binding provenance, and old readers reject them fail
   closed. No helper/mux/bundle protocol change is required.
 - **Config v2 is the only schema.** `config-version = 2` is required in the
-  entry file; versionless and v1 schemas, `--config-version 1`, migration
-  tooling, job schema 1/2 records, `remote_state = "gateway"`, the bundle
-  alias, legacy shell provisioner/SlurmProvisioner stages and mux protocol 2
-  are removed or rejected. `allocation.max-nodes` and request nodes are bounded
-  to 100000 at load and request time; `COMPUTEMCP_MAX_NODES` and the helper
-  enforce the configured ceiling. `proxy_jump` is accepted for tunnel
-  transport, managed-stage restrictions apply to every queue stage, and
-  target-level `idle_stop` stops environment containers only.
+  entry file; versionless and v1 schemas, `--config-version` values other than
+  2 (the flag defaults to 2 and rejects others), migration tooling, job schema
+  1/2 records, `remote_state = "gateway"`, the bundle alias, legacy shell
+  provisioner/SlurmProvisioner stages and mux protocol 2 are removed or
+  rejected. `allocation.max-nodes` and request nodes are bounded to 100000 at
+  load and request time; `COMPUTEMCP_MAX_NODES` and the helper enforce the
+  provisioner ceiling (canonical v2 effective queue bound; explicit
+  `allocation.max-nodes` or `1` when unset on the generic path). `proxy_jump`
+  is accepted for tunnel transport, managed-stage restrictions apply to every
+  queue stage (including rejection of queue-owned `partition`, `account`,
+  `qos` and `time` in configured stages), and target-level `idle_stop` stops
+  environment containers only.
 - **Second factors are ephemeral.** A `--2fa` prompt value is used once per
   request, never persisted or logged, and never replayed on a re-prompt;
   interactive targets fail closed on route loss rather than reusing a rotated
@@ -137,9 +141,15 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   only from an unambiguous observed durable record. `INSPECT` uses `sinfo -a`
   and `squeue --all` so hidden partitions and states stay visible, and known-ID
   `OBSERVE` accounting uses exact `-j`, user and cluster with no lookback while
-  only no-ID binding recovery uses the configured lookback. Managed array/step
-  rows fail closed while unrelated valid rows are ignored, and the shared
-  scheduler state vocabulary treats unknown states as non-terminal. The time parser accepts
+  only no-ID binding recovery uses the configured lookback. For a known
+  scheduler id, only `squeue`'s bounded single-line invalid-job-id stderr
+  (empty stdout, bounded length, exact `slurm_load_jobs error:`/`squeue: error:`
+  patterns) is proof of absence from the active view and triggers bounded
+  `sacct` fallback; any other nonzero `squeue` exit is a query failure
+  (`scheduler_unavailable` or `permission_denied`), and a successful empty
+  `sacct` result is inconclusive `binding_not_found`, not terminal. Managed
+  array/step rows fail closed while unrelated valid rows are ignored, and the
+  shared scheduler state vocabulary treats unknown states as non-terminal. The time parser accepts
   day forms with post-dash hours and minutes above 59, rejects non-zero
   seconds, and protected scheduler-id row matching uses only the first
   delimited job-id field. A signaled sbatch/test-only process is inconclusive
@@ -344,9 +354,13 @@ Stream zero carries control messages as small JSON payloads. Non-zero streams
 carry raw `DATA` frames. Flow control is credit based per stream, and `EOF` is
 ordered after queued data.
 
-Each `OPEN` names the job and the loopback relay endpoint (`host:port`) of that
-job. The helper checks that the endpoint is a loopback address, dials it, and
-pumps opaque container SSH bytes. The gateway
+A relay data-plane `OPEN` is explicit JSON carrying `"kind":"relay"`, the
+gateway-supplied `job_id`, and a non-empty loopback relay `endpoint`
+(`host:port`). The helper requires that explicit kind (missing/unknown/legacy
+kinds fail with `unsupported_operation`), rejects a missing or non-string
+endpoint with `invalid_request`, refuses any non-loopback endpoint, dials the
+loopback endpoint, and pumps opaque container SSH bytes. Typed `OPEN` instead
+carries an operation `kind` and `request_id` with no relay endpoint. The gateway
 keeps the container SSH key and host-key verification. A slow job stream cannot
 stall control messages or another job because the mux schedules streams and
 bounds every buffer.
@@ -383,6 +397,7 @@ aliases/actions and legacy relay OPEN compatibility are removed/rejected:
 | Capability / field | Behavior |
 |---|---|
 | `VERSION` | Sends `version` 3, `min_version` 3 and optional `capabilities` (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`). Negotiated version is the minimum of both sides and must be 3. Negotiated capabilities are the local/peer intersection. Older or mismatched peers fail closed. |
+| Relay `OPEN` | Explicit `{"type":"OPEN","stream_id":N,"kind":"relay","job_id":"...","endpoint":"127.0.0.1:PORT"}`; the gateway always sends the job id and loopback endpoint, and the helper requires explicit `kind: "relay"`, rejects missing/unknown kinds (`unsupported_operation`), rejects a missing or non-string endpoint (`invalid_request`), and refuses non-loopback endpoints. Implicit/legacy relay OPEN forms are rejected. |
 | Typed `OPEN` | Accepted after both sides negotiate protocol 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL|ATTACH|DETACH","request_id":"..."}` with no relay endpoint. Unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. Managed known-ID observe/cancel additionally require the deployed manifest capability `managed_binding_v1`; build manifest v2 uses `build_manifest_v2`. |
 | Typed stream | One bounded JSON helper request is written on the stream, followed by a write-half EOF; the responder writes one bounded JSON result and half-closes. Existing credit, EOF, RESET, cancellation and fair scheduling apply. A per-stream timeout or oversize response resets only that stream. The mux honors a validated `timeout_s` for every typed operation and uses the 900 s provision default when a managed lifecycle request (including `OBSERVE` and `CANCEL`) omits it. |
 | Remote handler | The bundled version-3 mux helper validates the typed `OPEN`, executes only the fixed sibling `computemcp-slurm-ops.py` with a clean environment and bounded I/O, and never uses a shell or generic exec. The payload `op` must match the stream `kind`, so a `TEST_ONLY` stream can never turn into `SUBMIT`. |
@@ -660,16 +675,21 @@ The emitted variables and their semantics are detailed in
 For canonical v2 jobs the contract also includes the frozen build identity
 settings (`COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST`,
 `COMPUTEMCP_BUILD_HELPER_REVISION`) and multi-node results carry the additive
-`multi_node_scope` notice. The gateway always exports `COMPUTEMCP_SYSTEM`; the plan variables
+`multi_node_scope` notice. Whenever the contract is built (any of `node`,
+`allocation`, `slurm`, `container` or `bundle`, or `--set` overrides), the
+gateway exports `COMPUTEMCP_SYSTEM`; the plan variables
 (`COMPUTEMCP_NODES`, `COMPUTEMCP_MAX_NODES`, `COMPUTEMCP_CPUS_PER_NODE`,
 `COMPUTEMCP_GPUS_PER_NODE`, `COMPUTEMCP_MEMORY_PER_NODE_MIB`,
 `COMPUTEMCP_EXCLUSIVE`, `COMPUTEMCP_MODE`, `COMPUTEMCP_SBATCH_ARGS`,
 `COMPUTEMCP_SRUN_ARGS`) are concrete to the resolved
 plan, with numeric per-node fields empty when the plan has no value.
-`COMPUTEMCP_MAX_NODES` carries the configured node ceiling (bounded to 100000);
-the helper and typed SUBMIT enforce it. An explicit `provision_command` runs its
-argv verbatim with the target identity in `COMPUTEMCP_SYSTEM` and no positional
-target-name argument. The
+`COMPUTEMCP_MAX_NODES` carries the provisioner node ceiling: canonical v2
+effective queue bound `min(limits.nodes, allocation.max-nodes)` (or
+`limits.nodes` when unset), otherwise explicit `allocation.max-nodes` or `1`
+when unset on the generic path; the helper and typed SUBMIT enforce it. An
+explicit `provision_command` runs its argv verbatim with the target identity in
+`COMPUTEMCP_SYSTEM` and no positional target-name argument; a bare manual
+target with only `provision_command` receives no `COMPUTEMCP_*` exports. The
 container description variables mirror the `[targets.X.container]` block,
 with empty values when the block is absent. `COMPUTEMCP_SSH_USER` is the
 resolved container login account (emitted whenever a `container` or `bundle`

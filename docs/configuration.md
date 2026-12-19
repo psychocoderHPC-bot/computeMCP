@@ -71,7 +71,7 @@ Files involved:
 | File | Purpose |
 |---|---|
 | `config.toml` | Entry gateway configuration: server, ssh, sessions, auth, clients, targets, and the optional `include` list. |
-| `tokens.toml` | Token store read at load time; may live elsewhere, but by convention it sits next to `config.toml`. |
+| `tokens.toml` | Token store read at load time; may live elsewhere, but by convention it sits next to `config.toml`. `append_token_hash` and `--generate-tokens` write it with mode 0600 (creation and rewrite). |
 | `operator.token` | Plaintext operator bearer used by `computeMCP-gatewayctl` on the gateway host; created by `--bootstrap`, never read by a client. |
 | `systems/<name>.toml` | Per-system configuration split out of the entry file via `include`. The directory name and layout are convention; only the files actually named in `include` are read. |
 
@@ -195,7 +195,7 @@ Which token file is used follows this order:
 | `max_body_bytes` | optional | integer | Maximum HTTP request body size accepted by the server. | `268435456` (256 MiB) | `268435456` |
 | `allow_enrollment` | optional | bool | Enable out-of-band client enrollment (`computeMCP-handshake`). Approval of a pending request is always an explicit operator action; these keys only bound the unauthenticated surface. | `true` / `false` | `false` |
 | `enroll_ttl` | optional | number (seconds) | Lifetime of a pending enrollment request before it expires. | `600.0` | `600.0` |
-| `enroll_max_pending` | optional | integer | Maximum number of concurrently pending enrollment requests. | `32` | `32` |
+| `enroll_max_pending` | optional | non-negative integer | Bounds the enrollment queue: it caps concurrently PENDING requests (creation fails when PENDING count reaches the limit) and bounds retained terminal DENIED/CONSUMED/EXPIRED history to `max(0, enroll_max_pending - live)` entries, where live counts PENDING/APPROVED; expired terminal entries are dropped and the oldest terminal entries are evicted first, with live requests always preferred. | `32` | `32` |
 
 The `--listen` and `--port` CLI flags of `computeMCP-gateway` override
 `server.listen` / `server.port` after the config loads.
@@ -391,6 +391,7 @@ closed.
 | `root_mode` | optional | string | Root filesystem mode for private Slurm container jobs. `"fakeroot"` uses the persistent writable sandbox shared by fakeroot jobs. `"clean"` starts an operator-prepared immutable base image and reports its digest. Target-level default; a submission can override it. Non-Slurm Docker targets ignore it. The key alias `root-mode` is also accepted. | `"fakeroot"` / `"clean"` | `"fakeroot"` |
 | `home_base` | optional | string | Host directory under which per-client container homes live. Shared jobs mount `<home_base>/shared/`; a private job of client X mounts `<home_base>/agents/X/`. The gateway exports it to the bundle as `COMPUTEMCP_HOME_BASE`. Unset falls back to the bundle default, normally `<system-dir>/home`. Also accepted as `home-base`. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (at most 1024 characters, no control or disallowed characters, no `.`/`..` components or repeated slashes, `$HOME` or `~`); the loader normalizes one trailing slash away, while the setup wizard rejects any trailing slash before writing. | e.g. `"/scratch/USER/computemcp/home"` | not set |
 | `clean_home` | optional | string | Default home subdirectory for a private job, resolved beneath the authenticated client's home. The request value (`target-sbatch --clean-home`, MCP `clean_home`, HTTP `clean_home`) wins over this target-level default. With neither set, the job uses the private home root `<home_base>/agents/<client>/`. A leading `/` is stripped, so `benchmarks/run-42` and `/benchmarks/run-42` name the same directory. Traversal, the home root, and symlink escapes are rejected. Shared jobs always use the shared home and reject `clean_home`. Also accepted as `clean-home`. | e.g. `"benchmarks/run-42"` | not set |
+| `cluster_id` | optional | string | Literal scheduler cluster identity (max 128 characters, literal identifier grammar). It scopes `sacct` accounting and `sacctmgr` `own_associations` only, never `sinfo`/`squeue` discovery or partition inventory. May be set either on `[targets.<name>]` or `[targets.<name>.slurm]`, never both (load fails); targets declaring the same `cluster_id` must resolve to the same `resource-pool` reference (a pool or none, so mixing pooled and unpooled targets under one cluster_id fails load). | e.g. `"site-cluster"` | not set |
 | `sharing` | optional | string | Whether this system is dedicated to this task or shared with other users/jobs. Exposed via `computeMCP_targets()`; benchmark hygiene depends on it. | `"exclusive"` (dedicated), `"shared"`, `"unknown"` | `"unknown"` |
 | `node_info` | optional | array of strings | Free-form operator-authored hints about the system (unstructured; no fixed schema). Exposed to agents via `computeMCP_targets()` / `computeMCP_status()`. Use as a starting hypothesis only; verify actual hardware. | e.g. `["GPU nvidia A30", "x86 CPU", "100GbE"]` | `()` (no hints) |
 | `agent` | optional | array of tables | Ordered list of remote AI agents this target can delegate to. Each entry is an inline table with exactly the keys `agent` and `model`, both non-empty strings. List order is the retry priority order; an empty list means no remote agent. Unrelated to the SSH `user` account. | `[{ agent = "opencode", model = "qwen3.6-27b-fp8" }]` | `()` (no agent) |
@@ -398,7 +399,7 @@ closed.
 | `auto_connect` | optional | bool | Connect the target at gateway start rather than lazily on first use. Interaction rule: targets with `interactive_auth` are never auto-connected. | `true` / `false` | `false` |
 | `idle_stop` | optional | number (seconds) | Inherited by `[targets.<name>.environments.<env>]` containers only. The declaring target's default container is not idle-stopped; an environment container is stopped after this idle time (`0` never stops it). Ignored on Slurm targets. | e.g. `86400`, `0` | `0` |
 | `native_access` | optional | bool | Explicit opt-in to containerless native host access for non-Slurm targets. Strict boolean, default `false`. A target with no `container`, `bundle` or `provision_command` fails config load unless `native_access = true`. Enabling it rejects any simultaneous `container`, `bundle` or `provision_command` and rejects every Slurm target (`slurm`, `node`, `allocation` or config v2 queue policy). Exec/PTY/SFTP then run with the full unsandboxed privileges of the non-root `container_user` on the host; configure key-only auth and host-key pinning accordingly. | `true` / `false` | `false` |
-| `provision_command` | optional (conditionally mandatory - requires `transport = "tunnel"`) | array of strings (argv) | Trusted argv executed verbatim **on the remote route (login) host** over the authenticated route connection, after the tunnel is opened and before the container is dialed; its first `host:port` token on stdout becomes the forwarded endpoint. Not run through a shell; each element is `shlex`-quoted. The gateway adds no positional target-name argument; the target identity is in `COMPUTEMCP_SYSTEM`. Use it for a custom provisioner instead of `[bundle]`. | e.g. `["/home/USER/.config/computeMCP-gateway/myTargetHost-provision.sh"]` | `()` (no provisioner) |
+| `provision_command` | optional (conditionally mandatory - requires `transport = "tunnel"`) | array of strings (argv) | Trusted argv executed verbatim **on the remote route (login) host** over the authenticated route connection, after the tunnel is opened and before the container is dialed; its first `host:port` token on stdout becomes the forwarded endpoint. Not run through a shell; each element is `shlex`-quoted. The gateway adds no positional target-name argument; when the provisioner contract is built (`[node]`, `[allocation]`, `[slurm]`, `[container]`, `[bundle]`, or connect-time `--set` overrides), the target identity is in `COMPUTEMCP_SYSTEM`. A bare manual target with only `provision_command` receives no `COMPUTEMCP_*` exports. Use it for a custom provisioner instead of `[bundle]`. | e.g. `["/home/USER/.config/computeMCP-gateway/myTargetHost-provision.sh"]` | `()` (no provisioner) |
 | `provision_timeout` | optional | number (seconds) | Remote process-group deadline for `provision_command` (requires GNU `timeout` and Bash on the route host). | `900.0` | `900.0` |
 | `close_command` | optional (conditionally mandatory - requires `transport = "tunnel"`) | array of strings (argv) | Trusted verbatim argv executed **on the remote route host** over the live route connection when the target is stopped (explicit stop, gateway shutdown, or before a refresh). A failure aborts refresh; explicit stop and shutdown log it and continue gateway-side teardown. | e.g. `["scancel", "--signal=KILL"]` | `()` (no stop hook) |
 | `close_command_timeout` | optional | number (seconds) | Remote process-group deadline for `close_command`; the SSH reply has an additional 5 s allowance. | `120.0` | `120.0` |
@@ -618,8 +619,8 @@ The setup wizard (`computeMCP-gateway --bootstrap` and
 target connection, container or native/Slurm choice). When bootstrapping or
 adding to a config v2 entry the wizard asks the canonical single queue and
 queue-local environment questions; bootstrap also asks for one resource pool
-while `--add-target` uses existing pools or synthesizes a default pool when the
-config has none. The wizard does not ask separate grouped prompts for presets,
+while `--add-target` uses an existing resource pool or, when the config has none,
+synthesizes a default `[resource_pools.<name>]` block in the entry config. The wizard does not ask separate grouped prompts for presets,
 client access trees or additional pools; those advanced options are
 discoverable through commented TOML blocks in the generated configuration
 (concrete preset definitions/client grant, client access and resource-limit
@@ -662,7 +663,8 @@ original config when post-write validation fails in either schema, including a
 missing or malformed explicit token file. `append_token_hash` and
 `append_include` use a TOML-aware rewrite, preserve comments and quoting,
 validate the reparsed table before publishing and reject malformed files
-without mutation.
+without mutation; `append_token_hash` publishes the token file with mode 0600
+on both creation and update.
 
 Deterministic non-interactive setup uses an ordered answers file or sequence.
 A JSON file may be a bare array or an object with an `answers` array; a TOML
@@ -679,14 +681,26 @@ invalid or exhausted answer. Without a terminal or answers source,
 `--non-interactive` aborts with an error naming
 `COMPUTEMCP_SETUP_ANSWERS`.
 
-### `account` (reserved first-class key, per stage)
+### Queue-owned scheduler fields (no per-stage account/partition/QoS/time)
 
-`account` is pulled out of the manual options into a first-class field and
-never appears in the rendered manual argument list. When set and non-empty it
-is rendered as `--account=<value>` **first** in the stage's argument list.
-`None` and an empty/whitespace-only string both mean "emit no `--account`".
-Non-strings and strings containing whitespace, newlines, carriage returns, or
-NUL are a load error. Setting it on one stage does not affect the other.
+In config v2, `partition`, `account`, `qos` and `time` are owned by the queue
+profile (`[targets.<T>.queues.<Q>]`): the queue supplies its physical partition,
+its account/QoS pair or explicit site-default booleans, and its `default-time`
+and `limits.time` bound. None of these may be set in the target-level base
+stages (`[targets.<name>.slurm.sbatch]` / `.srun`) or in queue-local
+`.stages.sbatch` / `.stages.srun`:
+
+- `account` on a target stage fails load with `account belongs on the queue
+  profile, not a target stage`; on a queue-local stage it fails as a reserved
+  option.
+- `partition`, `qos` and `time` on either target-level or queue-local stages
+  fail load as reserved options (use the queue profile fields instead).
+
+The managed policy renderer injects the resolved partition, QoS, walltime and
+concrete account into the effective `sbatch` stage (account first when a
+concrete account is configured); `srun` never receives those selectors or an
+account. The queue profile's `account`/`qos`/`partition`/`default-time` values
+are therefore the single source of truth for scheduler association controls.
 
 ### Manual options: rendering rules
 
@@ -718,24 +732,29 @@ Expected values:
   manual options: the helper supplies its own `sbatch --parsable` etc.
 - **Managed `slurm.sbatch` option allowlist.** Managed sbatch stages (config
   v2 canonical queue stages, including inherited base stages) accept only the
-  allocation option names enforced by the provisioning helper: `account`,
-  `partition`, `qos`, `time`, `nodes`, `ntasks`, `ntasks-per-node`,
-  `cpus-per-task`, `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`,
-  `gpus-per-task`, `mem`, `mem-per-cpu`, `mem-per-gpu`, `exclusive`,
-  `constraint`, `threads-per-core`, `ntasks-per-core`, `cpu-bind`, `mincpus`,
-  `temporary-disk`, `tmp`. The submission-only options `comment`, `job-name`,
-  `output` and `error` are owned by the managed binding renderer (it supplies
-  the canonical `--job-name`, `--comment=<correlation_token>` and output/error
-  handling); setting any of them on a managed stage fails at configuration
-  load, including inherited base and queue-local stages, and is re-checked by
-  preview, plan verification, rendering and binding with an error naming the
-  option. Unsupported names, including valid Slurm options such as `requeue`,
-  `mail-type` and `chdir`, fail at configuration load and are re-checked by
-  preview/policy plan verification with an error naming the option; the
-  helper would otherwise reject them as `forbidden_option`. All managed stages
-  reject the same prohibited forms (`export`, `reservation`, range `time`,
-  submission-only options) at load, preview, render and bind; there is no
-  permissive submit path.
+  provisioning helper's allocation-option names other than the
+  queue-owned reserved fields (`account`, `partition`, `qos`, `time`, which are
+  rejected in configured stages and injected by the policy renderer into the
+  effective stage): `nodes`, `ntasks`, `ntasks-per-node`, `cpus-per-task`,
+  `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`, `gpus-per-task`, `mem`,
+  `mem-per-cpu`, `mem-per-gpu`, `exclusive`, `constraint`, `threads-per-core`,
+  `ntasks-per-core`, `cpu-bind`, `mincpus`, `temporary-disk`, `tmp`. The
+  submission-only options `comment`, `job-name`, `output` and `error` are owned
+  by the managed binding renderer (it supplies the canonical `--job-name`,
+  `--comment=<correlation_token>` and output/error handling); setting any of
+  them on a managed stage fails at configuration load, including inherited base
+  and queue-local stages, and is re-checked by preview, plan verification,
+  rendering and binding with an error naming the option. Unsupported names,
+  including valid Slurm options such as `requeue`, `mail-type` and `chdir`, fail
+  at configuration load and are re-checked by preview/policy plan verification
+  with an error naming the option; the helper would otherwise reject them as
+  `forbidden_option`. `slurm.srun` uses the same general manual-option grammar
+  and rejects the same prohibited forms plus the queue-owned reserved fields
+  (`partition`, `account`, `qos`, `time`), but is not restricted to the
+  `slurm.sbatch` allocation allowlist. All managed stages reject the same
+  prohibited forms (`export`, `reservation`, range `time`, submission-only
+  options) at load, preview, render and bind; there is no permissive submit
+  path.
 
 Realistic examples (representative, not a Slurm man page; managed `sbatch`
 keys are limited to the allowlist above):
@@ -835,10 +854,12 @@ Manual options in the *other* stage never conflict. Cross-resource MCP
 conflicts (an explicit partial GPU/CPU override against an `exclusive` plan)
 are a `conflict` error at plan time, not a mapping-manual issue.
 
-**Render order per stage** is deterministic: `account` (if set), then manual
-options in configuration order, then mapped options in mapping order. If a
-rendered argument appears twice the gateway raises an internal assertion
-(failure indicator, not a user-configurable path).
+**Render order per stage** is deterministic: the resolved concrete `account`
+for the effective `sbatch` stage (when configured on the queue profile), then
+manual options in configuration order, then mapped options in mapping order. A
+configured target/queue-local stage cannot set its own `account`; `srun` has no
+account. If a rendered argument appears twice the gateway raises an internal
+assertion (failure indicator, not a user-configurable path).
 
 **`--set` override keys.** The `computeMCP-gatewayctl --set KEY=VALUE` flag
 accepts only: `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`.
@@ -994,9 +1015,10 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   [Manual options](#manual-options-rendering-rules); valid Slurm options
   outside it (for example `requeue`, `mail-type`, `chdir`) are configuration
   errors at load, preview and policy planning. The dictionary
-  entries above (`ntasks-per-node`, `partition`, `gres`, `mem`, `account`,
-  etc.) are representative; this reference does not enumerate the Slurm
-  manual options.
+  entries above (`ntasks-per-node`, `gpu-bind`, `gres`, `mem`, etc.) are
+  representative; `partition`, `account`, `qos` and `time` belong to the queue
+  profile and are rejected in v2 stages. This reference does not enumerate the
+  Slurm manual options.
 - **Pass-through vs. concrete default.** Most keys have no default: absent
   means the dataclass field takes its annotation default (e.g.
   `container_user = None`, `client_key = None`), which the loader records as
@@ -1039,8 +1061,9 @@ a specific config value or blocks the whole request.
 | `--transport {tunnel,direct}` | optional | per-target inference | Force the transport kind for all targets after load; forces `tunnel` into a target with no `ssh_targets` by setting the target name as the single route entry. |
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
-| `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Generate `sha256:` hashes for all clients, write them to OUT (or the default token path), print the plaintext tokens once, and exit without binding. |
+| `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Generate `sha256:` hashes for all clients, write them to OUT (or the default token path) with mode 0600, print the plaintext tokens once, and exit without binding. |
 | `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, and exit. |
+| `--config-version VERSION` | optional | `2` | With `--bootstrap`, the config schema version to write. Only `2` is accepted (`choices=(2,)`); any other value is rejected by argparse (exit 2), and the setup writer also rejects versions other than 2. |
 | `--config-dir DIR` | optional | directory of `--config` | Location to write into when `--bootstrap` runs. |
 | `--force` | optional | false | `--bootstrap`: overwrite an existing configuration. A failed run restores any pre-existing config, token, `operator.token` and target include file contents/modes and removes only files created by that run. |
 | `--non-interactive` | optional | false | `--bootstrap`: run deterministically from `COMPUTEMCP_SETUP_ANSWERS=/path/to/answers.{json,toml}`. Without a terminal or answers source, fail with a clear error instead of prompting. |
@@ -1062,7 +1085,7 @@ Global flags:
 | `--client NAME` | optional | `"admin"` | Client id whose token to use for the `--token` fallback chain. |
 | `--json` | optional | false | Print raw JSON instead of human output. |
 | `--timeout SECONDS` | optional | derived | Global HTTP timeout. Subcommand-level `--timeout` (if set) overrides this. |
-| `--add-target` | optional | false | Interactively write `systems/<name>.toml` with the new target, append its include entry to the entry config, validate the include graph, and exit. No running gateway required. |
+| `--add-target` | optional | false | Interactively write `systems/<name>.toml` with the new target, append its include entry to the entry config (never append a target block to the entry itself), synthesize and append a default `[resource_pools.<name>]` block to the entry when the chosen pool does not exist and the config has no pools, validate the include graph, and exit. No running gateway required. |
 
 Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
 `enrollments`, `approve <request_id>`, `deny <request_id>`,
@@ -1266,9 +1289,11 @@ When a target has an allocation-configured plan (`node`, `allocation`, or
 `slurm` block, or a `--set` override), or a container/bundle block, the
 gateway builds a contract of `COMPUTEMCP_*` variables and emits them as
 shell-quoted `export NAME='value';` statements prepended to `provision_command`
-(or to the bundle provisioner's entry script). An explicit `provision_command` still receives `COMPUTEMCP_SYSTEM` and the
-applicable container/plan exports; its argv is executed verbatim with no
-positional target-name argument.
+(or to the bundle provisioner's entry script). When that contract is built, an
+explicit `provision_command` receives `COMPUTEMCP_SYSTEM` and the applicable
+container/plan exports; its argv is executed verbatim with no positional
+target-name argument. A bare manual target with only `provision_command` and
+none of those blocks receives no `COMPUTEMCP_*` exports.
 
 The whole contract is built only when `_env_configured(target)` is true -
 i.e. any of `[node]`, `[allocation]`, `[slurm]`, `[container]`, `[bundle]` is
@@ -1286,7 +1311,7 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_SBATCH_ARGS` | One rendered argv per newline, no trailing newline. Empty string = empty sbatch stage. Emitted on every plan path. |
 | `COMPUTEMCP_SRUN_ARGS` | Same, for the srun stage. |
 | `COMPUTEMCP_NODES` | `str(plan.nodes)`. Always concrete. |
-| `COMPUTEMCP_MAX_NODES` | Configured node ceiling as decimal string (bounded to 100000). Always concrete; the provisioning helper and typed SUBMIT reject a node count above it. |
+| `COMPUTEMCP_MAX_NODES` | Provisioner node ceiling as decimal string (at most 100000): canonical v2 effective queue bound `min(limits.nodes, allocation.max-nodes)` (or `limits.nodes` when `allocation.max-nodes` unset), otherwise explicit `allocation.max-nodes` or `1` when unset. Always concrete; the provisioning helper and typed SUBMIT reject a node count above it. Plan validation without any max-nodes bound still retains the absolute 100000 ceiling. |
 | `COMPUTEMCP_CPUS_PER_NODE` | Plan value as decimal string, or `""` when the plan has no value. |
 | `COMPUTEMCP_GPUS_PER_NODE` | Plan value as decimal string, or `""` when the plan has no value. |
 | `COMPUTEMCP_MEMORY_PER_NODE_MIB` | Plan value as decimal string, or `""` when the plan has no value. |
@@ -1353,12 +1378,16 @@ root.
 Out of the gateway → provisioner contract (managed by the bundle, not the
 gateway, and listed here only to separate responsibilities):
 `COMPUTEMCP_CONTAINER_PORT`, `COMPUTEMCP_SSH_WAIT_SECONDS`,
-`COMPUTEMCP_FORWARD_PORT`. On config v2 managed targets the gateway exports
-`COMPUTEMCP_SANDBOX_DIR` as the protected generation template
-(`<image-dir>/sandbox`) and `COMPUTEMCP_WRITABLE_SANDBOX_DIR` as the selected
-private/shared copy (`<writable-root>/.../sandbox`); older direct helpers may
-derive a default when those variables are absent, and helpers validate both
-paths without treating the template as writable.
+`COMPUTEMCP_FORWARD_PORT`. The helper also derives missing
+`COMPUTEMCP_STATE_DIR` as `<storage-root>/<system>/state` and missing
+`COMPUTEMCP_SANDBOX_DIR` as `<storage-root>/<system>/sandbox`
+(`<system-dir>/sandbox`) on the direct/non-Slurm container path and env-less
+stop/status fallbacks. Config v2 is the only schema; on config v2 managed
+targets the gateway exports `COMPUTEMCP_SANDBOX_DIR` as the protected
+generation template (`<image-dir>/sandbox`) and
+`COMPUTEMCP_WRITABLE_SANDBOX_DIR` as the selected private/shared copy
+(`<writable-root>/.../sandbox`), and helpers validate both paths without
+treating the template as writable.
 
 Additionally, SSH exec operations (the remote exec surface used by
 `computeMCP_exec` / session write) inject per-call environment variables into
