@@ -1340,7 +1340,7 @@ def test_policy_equal_plans_costs_summaries_and_no_protected_disclosure():
     )
     assert caps_legacy.capability_version == CAPABILITY_VERSION == 2
     assert caps_legacy.queue_environments is True
-    assert caps_legacy.config_versions == (1, 2)
+    assert caps_legacy.config_versions == (2,)
     assert caps_legacy.environment_support is False
     assert caps_env.environment_support is True
     payload = caps_env.to_dict()
@@ -2024,7 +2024,7 @@ def test_alias_isolation_wildcards_revision_and_deployment_identity():
 
 # -- Fixture roundtrip, capabilities, immutability and legacy parser -----
 
-def test_fixture_roundtrip_capability_immutability_and_legacy_parser():
+def test_fixture_roundtrip_capability_immutability_and_v1_rejection():
     config, snapshot, target = _fixture()
     validate_target_policy(target)
     assert snapshot.config_version == 2
@@ -2077,13 +2077,12 @@ def test_fixture_roundtrip_capability_immutability_and_legacy_parser():
     ).to_dict()
     assert caps_payload["capability_version"] == 2
     assert caps_payload["queue_environments"] is True
-    assert caps_payload["config_versions"] == [1, 2]
+    assert caps_payload["config_versions"] == [2]
     assert caps_payload["environment_support"] is True
     assert caps_payload["shared_queue"] is None
     assert caps_payload["shared_create"] is False
 
-    # The legacy versionless parser still works and advertises additive fields
-    # without enabling queue environments.
+    # Versionless legacy configs are rejected; there is no fallback parser.
     legacy_raw = {
         "clients": {
             "legacy": {
@@ -2102,40 +2101,8 @@ def test_fixture_roundtrip_capability_immutability_and_legacy_parser():
             }
         },
     }
-    legacy_config = parse_config(legacy_raw)
-    legacy_snapshot = legacy_config.policy_snapshot
-    assert legacy_snapshot is not None
-    assert legacy_snapshot.config_version == 1
-    legacy_caps = legacy_snapshot.capabilities("legacy", "legacy")
-    assert legacy_caps.capability_version == 2
-    assert legacy_caps.queue_environments is False
-    assert legacy_caps.config_versions == (1, 2)
-    legacy_payload = legacy_caps.to_dict()
-    assert legacy_payload["capability_version"] == 2
-    assert legacy_payload["queue_environments"] is False
-    assert "preview" in legacy_payload["operations"]
-    assert "submit" in legacy_payload["operations"]
-    assert legacy_payload["queue_profiles"] == {}
-    # Legacy v1 grants still resolve and reject an environment selector rather
-    # than silently ignoring it (v2 parser strictness is covered by config tests).
-    legacy_plan = resolve_effective_plan(
-        legacy_snapshot,
-        PlanInput(principal="legacy", target="legacy"),
-        mode="preview",
-    )
-    assert legacy_plan.environment is None
-    assert legacy_plan.requested_selectors == {}
-    with pytest.raises(PolicyError) as excinfo:
-        resolve_effective_plan(
-            legacy_snapshot,
-            PlanInput(
-                principal="legacy",
-                target="legacy",
-                environment="development",
-            ),
-            mode="preview",
-        )
-    assert excinfo.value.code == "invalid_request"
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy_raw)
 
 
 # -- Versioned build manifest / generation identity -------------------------

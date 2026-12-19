@@ -43,9 +43,15 @@ def base_raw(**target_overrides):
         else:
             target["native_access"] = True
     return {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
         "auth": {},
-        "clients": {"alpaka": {"token": "secret", "targets": ["hal"]}},
+        "clients": {
+            "alpaka": {
+                "token": "secret",
+                "access": {"hal": {"max-jobs": 1}},
+            }
+        },
         "targets": {"hal": target},
     }
 
@@ -60,25 +66,28 @@ def test_valid_config_parses():
     assert not cfg.clients["alpaka"].allow_all
 
 
-def test_v1_explicit_admin_flag_parsing_and_bool():
+def test_v2_explicit_admin_flag_parsing_and_bool():
     raw = base_raw()
-    raw["clients"]["wild"] = {"token": "wild", "targets": ["*"]}
+    raw["clients"]["wild"] = {
+        "token": "wild",
+        "access": {"hal": {"max-jobs": 1}},
+    }
     cfg = parse_config(raw)
     wild = cfg.clients["wild"]
-    assert wild.allow_all is True
+    assert wild.allow_all is False
     assert wild.admin is False
     assert wild.may_access("hal") is True
-    assert wild.config_version == 1
+    assert wild.config_version == 2
 
     raw = base_raw()
     raw["clients"]["operator"] = {
         "token": "operator",
-        "targets": ["*"],
+        "access": {},
         "admin": True,
     }
     raw["clients"]["scoped"] = {
         "token": "scoped",
-        "targets": ["hal"],
+        "access": {"hal": {"max-jobs": 1}},
         "admin": True,
     }
     cfg = parse_config(raw)
@@ -86,7 +95,7 @@ def test_v1_explicit_admin_flag_parsing_and_bool():
     assert cfg.clients["scoped"].admin is True
     assert cfg.clients["scoped"].allow_all is False
     assert cfg.clients["scoped"].may_access("missing") is False
-    assert cfg.clients["operator"].config_version == 1
+    assert cfg.clients["operator"].config_version == 2
 
     for bad in ("true", 1, 0, [], None):
         bad_raw = base_raw()
@@ -94,11 +103,18 @@ def test_v1_explicit_admin_flag_parsing_and_bool():
         with pytest.raises(ConfigError, match="admin must be true or false"):
             parse_config(bad_raw)
 
+    # Versionless v1 wildcard ACL syntax is rejected.
+    legacy = base_raw()
+    legacy.pop("config-version")
+    legacy["clients"] = {"alpaka": {"token": "secret", "targets": ["hal"]}}
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy)
 
-def test_v1_reserved_operator_client_requires_explicit_admin():
+
+def test_v2_reserved_operator_client_requires_explicit_admin():
     for admin in (None, False):
         raw = base_raw()
-        entry = {"token": "operator-token", "targets": ["*"]}
+        entry = {"token": "operator-token", "access": {}}
         if admin is not None:
             entry["admin"] = admin
         raw["clients"]["operator"] = entry
@@ -108,38 +124,38 @@ def test_v1_reserved_operator_client_requires_explicit_admin():
     raw = base_raw()
     raw["clients"]["operator"] = {
         "token": "operator-token",
-        "targets": ["*"],
+        "access": {},
         "admin": True,
     }
     raw["clients"]["operator-lookalike"] = {
         "token": "lookalike-token",
-        "targets": ["*"],
+        "access": {"hal": {"max-jobs": 1}},
     }
     cfg = parse_config(raw)
     assert cfg.clients["operator"].admin is True
     assert cfg.clients["operator-lookalike"].admin is False
-    assert cfg.clients["operator-lookalike"].allow_all is True
+    assert cfg.clients["operator-lookalike"].may_access("hal") is True
 
 
-def test_v1_admin_only_client_not_misclassified_as_v2():
+def test_v2_admin_only_client_uses_v2_accessors():
     from compute_mcp.auth import Authenticator, is_v2_client_config
 
     raw = base_raw()
     raw["clients"] = {
-        "operator": {"token": "operator-token", "targets": [], "admin": True}
+        "operator": {"token": "operator-token", "access": {}, "admin": True}
     }
     cfg = parse_config(raw)
     operator = cfg.clients["operator"]
     assert operator.admin is True
-    assert operator.config_version == 1
-    assert is_v2_client_config(operator) is False
+    assert operator.config_version == 2
+    assert is_v2_client_config(operator) is True
     client = Authenticator(cfg.clients).authenticate_bearer(
         "Bearer operator-token"
     )
-    assert client.config_version == 1
+    assert client.config_version == 2
     assert client.is_admin is True
     assert client.may_access("hal") is False
-
+    assert client.job_limit("hal") == 0
 
 def test_empty_ssh_targets_rejected_for_tunnel():
     raw = base_raw(ssh_targets=[])
@@ -464,9 +480,9 @@ def test_container_user_direct_default_none():
     assert target.container_user is None
 
 
-def test_unknown_client_target_rejected():
+def test_unknown_client_access_target_rejected():
     raw = base_raw()
-    raw["clients"]["alpaka"]["targets"] = ["does-not-exist"]
+    raw["clients"]["alpaka"]["access"] = {"does-not-exist": {"max-jobs": 1}}
     with pytest.raises(ConfigError):
         parse_config(raw)
 
@@ -500,7 +516,7 @@ def test_bad_host_key_check_rejected():
 
 def test_client_requires_credentials():
     raw = base_raw()
-    raw["clients"] = {"alpaka": {"targets": ["hal"]}}
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
     with pytest.raises(ConfigError):
         parse_config(raw)
 
@@ -508,8 +524,8 @@ def test_client_requires_credentials():
 def test_duplicate_inline_tokens_rejected():
     raw = base_raw()
     raw["clients"] = {
-        "a": {"token": "SAME", "targets": ["hal"]},
-        "b": {"token": "SAME", "targets": ["*"]},
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"token": "SAME", "access": {}},
     }
     with pytest.raises(ConfigError) as excinfo:
         parse_config(raw)
@@ -525,8 +541,8 @@ def test_inline_and_tokens_file_duplicate_rejected(tmp_path):
     tokens.write_text(f'[tokens]\nb = "{hash_token("SAME")}"\n')
     raw = base_raw()
     raw["clients"] = {
-        "a": {"token": "SAME", "targets": ["hal"]},
-        "b": {"targets": ["*"]},
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"access": {}},
     }
     with pytest.raises(ConfigError) as excinfo:
         parse_config(raw, token_file=str(tokens))
@@ -544,8 +560,8 @@ def test_tokens_file_duplicate_rejected(tmp_path):
     tokens.write_text(f'[tokens]\na = "{hash_token("SAME")}"\nb = "SAME"\n')
     raw = base_raw()
     raw["clients"] = {
-        "a": {"targets": ["hal"]},
-        "b": {"targets": ["*"]},
+        "a": {"access": {"hal": {"max-jobs": 1}}},
+        "b": {"access": {}},
     }
     with pytest.raises(ConfigError) as excinfo:
         parse_config(
@@ -561,8 +577,8 @@ def test_tokens_file_duplicate_rejected(tmp_path):
 def test_distinct_tokens_still_accepted():
     raw = base_raw()
     raw["clients"] = {
-        "a": {"token": "one", "targets": ["hal"]},
-        "b": {"token": "two", "targets": ["*"]},
+        "a": {"token": "one", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"token": "two", "access": {}},
     }
     cfg = parse_config(raw)
     assert set(cfg.clients) == {"a", "b"}
@@ -592,13 +608,17 @@ def test_load_config_roundtrip(tmp_path: Path):
     good.write_text(
         textwrap.dedent(
             """
+            config-version = 2
+
             [server]
             listen = "127.0.0.1"
             port = 2223
 
             [clients.ci]
             token = "abc"
-            targets = ["hal"]
+
+            [clients.ci.access.hal]
+            max-jobs = 1
 
             [targets.hal]
             ssh_targets = ["hal"]
@@ -619,7 +639,7 @@ def test_token_file_supplies_client_hashes(tmp_path):
     tokens = tmp_path / "tokens.toml"
     tokens.write_text(f'[tokens]\nalpaka = "{hash_token("sekret")}"\n')
     raw = base_raw()
-    raw["clients"] = {"alpaka": {"targets": ["hal"]}}
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
     cfg = parse_config(raw, token_file=str(tokens))
     assert cfg.clients["alpaka"].token_sha256 == hash_token("sekret")
     assert cfg.token_file == str(tokens)
@@ -631,14 +651,14 @@ def test_token_file_plaintext_is_hashed(tmp_path):
     tokens = tmp_path / "tokens.toml"
     tokens.write_text('[tokens]\nalpaka = "plain-value"\n')
     raw = base_raw()
-    raw["clients"] = {"alpaka": {"targets": ["hal"]}}
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
     cfg = parse_config(raw, token_file=str(tokens))
     assert cfg.clients["alpaka"].token_sha256 == hash_token("plain-value")
 
 
 def test_missing_token_file_is_rejected(tmp_path):
     raw = base_raw()
-    raw["clients"] = {"alpaka": {"targets": ["hal"]}}
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
     with pytest.raises(FileNotFoundError):
         parse_config(raw, token_file=str(tmp_path / "nope.toml"))
 
@@ -658,9 +678,13 @@ def test_load_config_defaults_to_xdg_config_home(tmp_path, monkeypatch):
     (cfgdir / "config.toml").write_text(
         textwrap.dedent(
             """
+            config-version = 2
+
             [clients.ci]
             token = "abc"
-            targets = ["hal"]
+
+            [clients.ci.access.hal]
+            max-jobs = 1
 
             [targets.hal]
             ssh_targets = ["hal"]
@@ -684,8 +708,12 @@ def test_load_config_picks_up_sibling_default_token_file(tmp_path, monkeypatch):
     (cfgdir / "config.toml").write_text(
         textwrap.dedent(
             """
+            config-version = 2
+
             [clients.ci]
-            targets = ["hal"]
+
+            [clients.ci.access.hal]
+            max-jobs = 1
 
             [targets.hal]
             ssh_targets = ["hal"]
@@ -703,7 +731,7 @@ def test_load_config_picks_up_sibling_default_token_file(tmp_path, monkeypatch):
 
 def test_explicit_token_file_still_required_when_named(tmp_path):
     raw = base_raw()
-    raw["clients"] = {"alpaka": {"targets": ["hal"]}}
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
     with pytest.raises(FileNotFoundError):
         parse_config(raw, token_file=str(tmp_path / "explicit-missing.toml"))
 
@@ -713,9 +741,13 @@ def _write_base_config(path: Path, extra: str = "") -> None:
         textwrap.dedent(
             """
             # operator comment, must be preserved
+            config-version = 2
+
             [clients.ci]
             token = "ci-secret"
-            targets = ["hal"]
+
+            [clients.ci.access.hal]
+            max-jobs = 1
 
             [targets.hal]
             ssh_targets = ["hal"]
@@ -735,13 +767,16 @@ def test_append_client_preserves_existing_and_loads(tmp_path):
     tok = tmp_path / "tokens.toml"
     _write_base_config(cfg)
     append_token_hash(tok, "newci", "plain", create=True)
-    append_client(cfg, "newci", ("hal",), "New CI")
+    append_client(
+        cfg, "newci", label="New CI", access={"hal": {"max-jobs": 1}}
+    )
     text = cfg.read_text()
     assert "# operator comment, must be preserved" in text
     assert "[clients.newci]" in text
     loaded = load_config(cfg, token_file=str(tok))
     assert set(loaded.clients) == {"ci", "newci"}
     assert loaded.clients["newci"].may_access("hal")
+    assert loaded.clients["newci"].job_limit("hal") == 1
     assert not loaded.clients["newci"].allow_all
 
 
@@ -752,8 +787,8 @@ def test_append_client_unknown_target_is_rejected(tmp_path):
     tok = tmp_path / "tokens.toml"
     _write_base_config(cfg)
     append_token_hash(tok, "newci", "plain")
-    with pytest.raises(ConfigError):
-        append_client(cfg, "newci", ("nope",))
+    with pytest.raises(ConfigError, match="unknown target"):
+        append_client(cfg, "newci", access={"nope": {"max-jobs": 1}})
     # File is left untouched on rejection.
     assert "[clients.newci]" not in cfg.read_text()
 
@@ -764,7 +799,7 @@ def test_append_client_duplicate_rejected(tmp_path):
     cfg = tmp_path / "config.toml"
     _write_base_config(cfg)
     with pytest.raises(ConfigError):
-        append_client(cfg, "ci", ("hal",))
+        append_client(cfg, "ci", access={"hal": {"max-jobs": 1}})
 
 
 def _include_entry_with_target_included(tmp_path, target_file="systems/hal.toml"):
@@ -785,7 +820,9 @@ def _include_entry_with_target_included(tmp_path, target_file="systems/hal.toml"
     )
     entry = tmp_path / "gateway.toml"
     entry.write_text(
-        f'include = ["{target_file}"]\n\n[clients.ci]\ntoken = "ci-secret"\ntargets = ["hal"]\n'
+        f'config-version = 2\ninclude = ["{target_file}"]\n\n'
+        '[clients.ci]\ntoken = "ci-secret"\n\n'
+        '[clients.ci.access.hal]\nmax-jobs = 1\n'
     )
     return entry, halo
 
@@ -797,7 +834,7 @@ def test_append_client_accepts_target_defined_in_include(tmp_path):
     tok = tmp_path / "tokens.toml"
     append_token_hash(tok, "newci", "plain", create=True)
     before = halo.read_text()
-    append_client(entry, "newci", ("hal",))
+    append_client(entry, "newci", access={"hal": {"max-jobs": 1}})
     assert "[clients.newci]" in entry.read_text()
     assert halo.read_text() == before
     loaded = load_config(entry, token_file=str(tok))
@@ -809,9 +846,10 @@ def test_append_client_rejects_target_not_in_any_include(tmp_path):
     from compute_mcp.config import append_client
 
     entry, _ = _include_entry_with_target_included(tmp_path)
-    with pytest.raises(ConfigError, match="known targets") as excinfo:
-        append_client(entry, "newci", ("nope",))
-    assert "hal" in str(excinfo.value)
+    (tmp_path / "tokens.toml").write_text('[tokens]\nnewci = "plain"\n')
+    with pytest.raises(ConfigError, match="unknown target") as excinfo:
+        append_client(entry, "newci", access={"nope": {"max-jobs": 1}})
+    assert "nope" in str(excinfo.value)
     assert "[clients.newci]" not in entry.read_text()
 
 
@@ -832,14 +870,16 @@ def test_append_client_rejects_duplicate_client_defined_in_include(tmp_path):
 
         [clients.ci]
         token = "ci-secret"
-        targets = ["hal"]
+
+        [clients.ci.access.hal]
+        max-jobs = 1
         """
     )
     entry = tmp_path / "gateway.toml"
-    entry.write_text('include = ["systems/hal.toml"]\n')
+    entry.write_text('config-version = 2\ninclude = ["systems/hal.toml"]\n')
     before = entry.read_text()
     with pytest.raises(ConfigError, match="already exists"):
-        append_client(entry, "ci", ("hal",))
+        append_client(entry, "ci", access={"hal": {"max-jobs": 1}})
     assert entry.read_text() == before
 
 
@@ -850,11 +890,25 @@ def test_append_client_empty_acl(tmp_path):
     tok = tmp_path / "tokens.toml"
     _write_base_config(cfg)
     append_token_hash(tok, "newci", "plain")
-    append_client(cfg, "newci", ())
+    append_client(cfg, "newci", access={})
     loaded = load_config(cfg, token_file=str(tok))
     assert loaded.clients["newci"].targets == ()
     assert not loaded.clients["newci"].allow_all
 
+
+def test_append_client_legacy_signature_and_kwargs_rejected(tmp_path):
+    from compute_mcp.config import append_client
+
+    cfg = tmp_path / "config.toml"
+    _write_base_config(cfg)
+    before = cfg.read_text()
+    with pytest.raises(TypeError):
+        append_client(cfg, "newci", ("hal",))
+    with pytest.raises(TypeError):
+        append_client(cfg, "newci", access={}, job_limits={"hal": 1})
+    with pytest.raises(TypeError):
+        append_client(cfg, "newci", access={}, config_version=2)
+    assert cfg.read_text() == before
 
 def test_append_token_hash_replaces_existing(tmp_path):
     from compute_mcp.auth import hash_token
@@ -947,9 +1001,24 @@ def test_load_tokens_malformed_wrapped_as_config_error(tmp_path):
         load_tokens(tok)
 
 
+def test_legacy_hash_keyed_token_table_rejected(tmp_path):
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"sha256:' + "a" * 64 + '" = "alpaka"\n'
+    )
+    raw = base_raw()
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
+    with pytest.raises(ConfigError, match="keyed by client id"):
+        parse_config(raw, token_file=str(tokens))
+
+
 def test_load_config_malformed_default_tokens_raises_config_error(tmp_path):
     cfg = tmp_path / "config.toml"
-    cfg.write_text('[clients.ci]\ntoken = "secret"\ntargets = []\n')
+    cfg.write_text(
+        'config-version = 2\n'
+        '[clients.ci]\ntoken = "secret"\n'
+        '[clients.ci.access]\n'
+    )
     (tmp_path / "tokens.toml").write_text("not = = toml")
     with pytest.raises(ConfigError, match="malformed token file"):
         load_config(cfg)
@@ -971,7 +1040,7 @@ def test_append_client_restores_config_when_token_file_invalid(
         tok.write_text("[tokens\nbroken")
     before = cfg.read_text()
     with pytest.raises(expected):
-        append_client(cfg, "newci", ("hal",))
+        append_client(cfg, "newci", access={"hal": {"max-jobs": 1}})
     assert cfg.read_text() == before
     assert "[clients.newci]" not in cfg.read_text()
 
@@ -1016,27 +1085,28 @@ def test_include_relative_path_resolves_against_including_file(tmp_path: Path, m
     shared = root / "shared"
     shared.mkdir(parents=True)
     (shared / "targets.toml").write_text(
-        '[clients.ci]\ntoken = "abc"\ntargets = ["hal"]\n'
+        '[clients.ci]\ntoken = "abc"\n\n'
+        '[clients.ci.access.hal]\nmax-jobs = 1\n'
         '\n'
         "[targets.hal]\n"
         'ssh_targets = ["hal"]\n'
         'user = "agent"\n'
         'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
-        "node.cpus = 24\n"
-        "node.gpus = 4\n"
-        'node.memory = "378000M"\n'
+        'home_base = "/scratch/homes"\n'
         "[targets.hal.container]\n"
         'runtime = "apptainer"\n'
+        'storage-root = "/scratch/x"\n'
     )
     entry = root / "gateway.toml"
-    entry.write_text('include = ["shared/targets.toml"]\n')
+    entry.write_text(
+        'config-version = 2\ninclude = ["shared/targets.toml"]\n'
+    )
     # Chdir away from the config directory: the relative include is resolved
     # against the entry file's directory, never the process CWD.
     monkeypatch.chdir(tmp_path)
     cfg = load_config(entry)
-    assert cfg.targets["hal"].node.cpus == 24
-    assert cfg.targets["hal"].node.gpus == 4
-    assert cfg.targets["hal"].node.memory == "378000M"
+    assert cfg.targets["hal"].home_base == "/scratch/homes"
+    assert cfg.targets["hal"].container.storage_root == "/scratch/x"
     assert cfg.include_paths == (str(shared / "targets.toml"),)
     assert cfg.config_path == str(entry)
 
@@ -1053,10 +1123,13 @@ def test_include_absolute_path_accepted(tmp_path: Path):
         "native_access = true\n"
         "[clients.ci]\n"
         'token = "abc"\n'
-        'targets = ["hal"]\n'
+        "[clients.ci.access.hal]\n"
+        "max-jobs = 1\n"
     )
     entry = tmp_path / "gateway.toml"
-    entry.write_text(f'include = ["{shared}"]\n')
+    entry.write_text(
+        f'config-version = 2\ninclude = ["{shared}"]\n'
+    )
     cfg = load_config(entry)
     assert "hal" in cfg.targets
     assert cfg.include_paths == (str(shared),)
@@ -1115,11 +1188,11 @@ def test_include_cycle_rejected(tmp_path: Path):
 def test_include_diamond_is_applied_once(tmp_path: Path):
     entry = _write_include_tree(
         tmp_path,
-        'include = ["a.toml", "b.toml"]\n',
+        'config-version = 2\ninclude = ["a.toml", "b.toml"]\n',
         **{
-            "a.toml": 'include = ["common.toml"]\n[targets.hal]\nnative_access = true\n[a]\nx = 1\n[clients.ci]\ntoken = "abc"\ntargets = ["hal"]\n',
-            "b.toml": 'include = ["common.toml"]\n[b]\ny = 2\n',
-            "common.toml": 'transport = "direct"\nuser = "agent"\nhost_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\nnative_access = true\n',
+            "a.toml": 'include = ["common.toml"]\n[targets.hal]\nnode_info = ["a"]\n[clients.ci]\ntoken = "abc"\n[clients.ci.access.hal]\nmax-jobs = 1\n',
+            "b.toml": 'include = ["common.toml"]\n[targets.hal]\nsharing = "shared"\n',
+            "common.toml": '[targets.hal]\ntransport = "direct"\nuser = "agent"\nhost_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\nnative_access = true\n',
         },
     )
     cfg = load_config(entry)
@@ -1158,7 +1231,8 @@ def test_include_nested_files_use_first_seen_preorder(tmp_path: Path):
 def test_no_include_yields_empty_include_paths(tmp_path: Path):
     entry = _write_include_tree(
         tmp_path,
-        "[clients.ci]\ntoken = \"abc\"\ntargets = []\n"
+        "config-version = 2\n"
+        "[clients.ci]\ntoken = \"abc\"\n[clients.ci.access]\n"
         "[targets.hal]\ntransport = \"direct\"\nuser = \"agent\"\n"
         'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
         "native_access = true\n",
@@ -1175,263 +1249,37 @@ def test_include_must_be_a_list_of_strings(tmp_path: Path):
 
 # -- node allocation tables ---------------------------------------------------
 
-def test_node_table_parsed_and_validated():
-    cfg = parse_config(
-        base_raw(node={"cpus": 32, "gpus": 2, "memory": "378000M"})
-    )
-    node = cfg.targets["hal"].node
-    assert node.cpus == 32
-    assert node.gpus == 2
-    assert node.memory == "378000M"
-
-
-def test_node_table_missing_is_none():
-    assert parse_config(base_raw()).targets["hal"].node is None
-
-
-def test_node_table_unknown_key_rejected():
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(base_raw(node={"cpus": 4, "accelerators": 1}))
-
-
-
-
-def test_node_table_negative_cpus_rejected():
-    with pytest.raises(ConfigError, match="positive integer"):
-        parse_config(base_raw(node={"cpus": -4}))
-    with pytest.raises(ConfigError, match="positive integer"):
-        parse_config(base_raw(node={"gpus": 0}))
-
-
-def test_node_table_empty_memory_rejected():
-    with pytest.raises(ConfigError, match="non-empty string"):
-        parse_config(base_raw(node={"memory": ""}))
-
-
-def test_node_table_memory_must_be_string():
-    with pytest.raises(ConfigError, match="non-empty string"):
-        parse_config(base_raw(node={"memory": 378000}))
-
-
-def test_node_table_memory_quantity_is_validated_at_load():
-    with pytest.raises(ConfigError, match="node.memory must look like|memory quantity"):
-        parse_config(base_raw(node={"memory": "garbage"}))
-
-
 @pytest.mark.parametrize(
-    "value",
-    [1.5, ["ok", 2.5], ["ok", True], {"nested": 1}],
+    "overrides",
+    [
+        {"node": {"cpus": 32, "gpus": 2, "memory": "378000M"}},
+        {"allocation": {"single-node": "gpu-proportional", "max-nodes": 2}},
+        {"slurm": {"sbatch": {"constraint": "gpu"}}},
+        {"node": {"cpus": 4}, "slurm": {"srun": {"ntasks-per-node": 1}}},
+        {"slurm": {"sbatch-map": {"nodes": "nodes"}}},
+        {"allocation": {"max-nodes": 0}},
+    ],
 )
-def test_slurm_manual_option_values_validated_at_config_load(value):
-    with pytest.raises(
-        ConfigError,
-        match="must be a string, an integer or an array|must contain only strings or integers",
+def test_v2_unprofiled_slurm_node_allocation_and_legacy_maps_rejected(overrides):
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        parse_config(base_raw(**overrides))
+
+
+def test_v1_legacy_target_sectors_rejected_at_config_load():
+    # Versionless configs with old node/allocation/slurm tables fail closed.
+    raw = base_raw(node={"cpus": 4, "gpus": 1, "memory": "8G"})
+    raw.pop("config-version")
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(raw)
+    # Legacy hyphenated target aliases and sibling mapping tables are unknown.
+    for key, value in (
+        ("root-mode", "clean"),
+        ("clean-home", "work"),
+        ("home-base", "/scratch/home"),
     ):
-        parse_config(base_raw(slurm={"sbatch": {"constraint": value}}))
-
-
-def test_allocation_table_parsed_and_validated():
-    cfg = parse_config(
-        base_raw(
-            allocation={
-                "default-gpus": 1,
-                "default-cpus": 8,
-                "single-node": "gpu-proportional",
-                "multi-node": "full",
-                "max-nodes": 4,
-            }
-        )
-    )
-    alloc = cfg.targets["hal"].allocation
-    assert alloc.default_gpus == 1
-    assert alloc.default_cpus == 8
-    assert alloc.single_node == "gpu-proportional"
-    assert alloc.multi_node == "full"
-    assert alloc.max_nodes == 4
-
-
-def test_allocation_missing_is_none():
-    assert parse_config(base_raw()).targets["hal"].allocation is None
-
-
-def test_allocation_unknown_mode_rejected():
-    for field, bad in (("single-node", "sometimes"), ("multi-node", "gpu-proportional")):
-        with pytest.raises(ConfigError, match="must be one of"):
-            parse_config(base_raw(allocation={field: bad}))
-
-
-def test_allocation_multi_node_rejects_partial_modes():
-    for bad in ("gpu-proportional", "cpu-proportional"):
-        with pytest.raises(ConfigError, match="must be one of"):
-            parse_config(base_raw(allocation={"multi-node": bad}))
-
-
-def test_allocation_max_nodes_must_be_positive():
-    with pytest.raises(ConfigError, match="positive integer"):
-        parse_config(base_raw(allocation={"max-nodes": 0}))
-    with pytest.raises(ConfigError, match="positive integer"):
-        parse_config(base_raw(allocation={"default-gpus": True}))
-    assert (
-        parse_config(base_raw(allocation={"max-nodes": 100000}))
-        .targets["hal"]
-        .allocation.max_nodes
-        == 100000
-    )
-    with pytest.raises(ConfigError, match="must not exceed 100000"):
-        parse_config(base_raw(allocation={"max-nodes": 100001}))
-
-
-def test_allocation_unknown_key_rejected():
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(base_raw(allocation={"single-node": "full", "warp": "dmesg"}))
-
-
-def test_slurm_stage_tables_parsed_and_stages_independent():
-    cfg = parse_config(
-        base_raw(
-            slurm={
-                "sbatch": {"partition": "gpu", "time": "02:00:00"},
-                "sbatch-map": {
-                    "nodes": "nodes",
-                    "gpus-per-node": "gres",
-                    "memory-per-node": "mem",
-                },
-                "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-                "srun-map": {"cpus-per-node": "cpus-per-task"},
-            }
-        )
-    )
-    slurm = cfg.targets["hal"].slurm
-    assert slurm.sbatch.options == {"partition": "gpu", "time": "02:00:00"}
-    assert slurm.sbatch.mapping == {
-        "nodes": "nodes",
-        "gpus-per-node": "gres",
-        "memory-per-node": "mem",
-    }
-    assert slurm.srun.options == {"ntasks-per-node": 1, "cpu-bind": "none"}
-    assert slurm.srun.mapping == {"cpus-per-node": "cpus-per-task"}
-
-
-def test_slurm_stage_account_parsed_and_independent():
-    cfg = parse_config(
-        base_raw(
-            slurm={
-                "sbatch": {"account": "proj", "partition": "gpu"},
-                "srun": {"ntasks-per-node": 1},
-            }
-        )
-    )
-    slurm = cfg.targets["hal"].slurm
-    assert slurm.sbatch.account == "proj"
-    # The account is pulled out of options, never left as a manual key.
-    assert "account" not in slurm.sbatch.options
-    assert slurm.sbatch.options == {"partition": "gpu"}
-    # Stages stay independent: nothing copied to srun.
-    assert slurm.srun.account is None
-
-
-def test_slurm_stage_account_empty_normalizes_to_none():
-    for raw in ("", "   ", "\t"):
-        cfg = parse_config(
-            base_raw(slurm={"sbatch": {"account": raw, "partition": "gpu"}})
-        )
-        stage = cfg.targets["hal"].slurm.sbatch
-        assert stage.account is None
-        assert "account" not in stage.options
-
-
-def test_slurm_stage_account_non_string_rejected():
-    for raw in (1, True, 0, ["proj"], {"a": "b"}):
-        with pytest.raises(ConfigError, match="account must be a string"):
-            parse_config(base_raw(slurm={"sbatch": {"account": raw}}))
-
-
-def test_slurm_stage_account_whitespace_or_control_rejected():
-    for raw in ("proj one", "proj\tone", "proj\none", "proj\rone", "proj\x00one"):
-        with pytest.raises(ConfigError, match="account must not contain"):
-            parse_config(base_raw(slurm={"sbatch": {"account": raw}}))
-
-
-def test_slurm_stage_account_does_not_affect_option_parsing():
-    cfg = parse_config(
-        base_raw(
-            slurm={
-                "sbatch": {"account": "proj", "ntasks-per-node": 1, "tags": ["a", "b"]},
-            }
-        )
-    )
-    stage = cfg.targets["hal"].slurm.sbatch
-    assert stage.account == "proj"
-    assert stage.options == {"ntasks-per-node": 1, "tags": ["a", "b"]}
-
-
-def test_slurm_unknown_key_rejected():
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(base_raw(slurm={"sbatch": {}, "wat": {}}))
-
-
-def test_slurm_empty_table_is_equivalent_to_absent():
-    cfg = parse_config(base_raw(slurm={}))
-    assert cfg.targets["hal"].slurm is None
-
-
-def test_mapping_unknown_key_rejected():
-    with pytest.raises(ConfigError, match="unknown mapping key"):
-        parse_config(
-            base_raw(
-                slurm={
-                    "sbatch": {"ntasks-per-node": 1},
-                    "sbatch-map": {"ntasks": "1"},
-                }
-            )
-        )
-
-
-def test_mapping_unknown_representation_rejected():
-    for key, bad in (
-        ("nodes", "node"),
-        ("gpus-per-node", "gpus-per"),
-        ("cpus-per-node", "cpus-per-node"),
-        ("memory-per-node", "mem-per-cpu"),
-        ("exclusive", "x"),
-    ):
-        options = {"ntasks-per-node": 1} if key == "cpus-per-node" else None
-        with pytest.raises(ConfigError, match="must be one of"):
-            parse_config(
-                base_raw(
-                    slurm={
-                        "sbatch": options or {},
-                        "sbatch-map": {key: bad},
-                    }
-                )
-            )
-
-
-def test_mapping_cpus_per_node_requires_one_task_per_node():
-    # Precondition: the stage needs ntasks-per-node or ntasks of exactly 1.
-    for options in ({}, {"ntasks-per-node": 2}, {"ntasks": 4}):
-        with pytest.raises(ConfigError, match="one task per node"):
-            parse_config(
-                base_raw(
-                    slurm={
-                        "sbatch": options,
-                        "sbatch-map": {"cpus-per-node": "cpus-per-task"},
-                    }
-                )
-            )
-    # Both accepted spellings pass.
-    for options in ({"ntasks-per-node": 1}, {"ntasks": 1}):
-        cfg = parse_config(
-            base_raw(
-                slurm={
-                    "sbatch": options,
-                    "sbatch-map": {"cpus-per-node": "cpus-per-task"},
-                }
-            )
-        )
-        assert cfg.targets["hal"].slurm.sbatch.mapping == {
-            "cpus-per-node": "cpus-per-task"
-        }
+        raw = base_raw(**{key: value})
+        with pytest.raises(ConfigError, match=key):
+            parse_config(raw)
 
 
 def test_container_block_parsed():
@@ -1518,13 +1366,13 @@ def test_container_build_location_compute_parsed_and_normalized():
         base_raw(container={"runtime": "apptainer", "build-location": "compute"})
     ).targets["hal"].container
     assert ctr.build_location == "compute"
-    # The documented alias normalizes to the canonical value.
-    alias = parse_config(
-        base_raw(
-            container={"runtime": "apptainer", "build-location": "compute-node"}
+    # The removed legacy alias is rejected.
+    with pytest.raises(ConfigError, match="build-location"):
+        parse_config(
+            base_raw(
+                container={"runtime": "apptainer", "build-location": "compute-node"}
+            )
         )
-    ).targets["hal"].container
-    assert alias.build_location == "compute"
     # Case/whitespace are normalized.
     upper = parse_config(
         base_raw(container={"runtime": "apptainer", "build-location": " LOGIN "})
@@ -1553,8 +1401,14 @@ def test_back_compat_config_without_new_tables_loads():
     assert target.container is None
 
     raw = {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
-        "clients": {"alpaka": {"token": "secret", "targets": ["x"]}},
+        "clients": {
+            "alpaka": {
+                "token": "secret",
+                "access": {"x": {"max-jobs": 1}},
+            }
+        },
         "targets": {
             "x": {
                 "transport": "direct",
@@ -1575,7 +1429,10 @@ def _bare_native_raw(route: dict) -> dict:
     }
     target.update(route)
     return {
-        "clients": {"c": {"token": "secret", "targets": ["bare"]}},
+        "config-version": 2,
+        "clients": {
+            "c": {"token": "secret", "access": {"bare": {"max-jobs": 1}}}
+        },
         "targets": {"bare": target},
     }
 
@@ -1627,14 +1484,14 @@ def test_native_access_defaults_false_for_provisioned_targets():
         {"container": {"runtime": "apptainer"}},
         {
             "bundle": {
-                "source": "computemcp-slurm",
+                "source": "computemcp-container",
                 "deploy-dir": "/scratch/agent/bundle",
             },
             "client_key": "/home/user/.ssh/key",
         },
         {
             "container": {"runtime": "apptainer"},
-            "bundle": {"source": "computemcp-slurm"},
+            "bundle": {"source": "computemcp-container"},
             "client_key": "/home/user/.ssh/key",
         },
         {"provision_command": ["/bin/true"]},
@@ -1647,7 +1504,10 @@ def test_native_access_rejects_container_bundle_and_provision_command(override):
 
 def test_native_access_rejected_for_slurm_targets():
     raw = {
-        "clients": {"c": {"token": "secret", "targets": ["slurm"]}},
+        "config-version": 2,
+        "clients": {
+            "c": {"token": "secret", "access": {"slurm": {"max-jobs": 1}}}
+        },
         "targets": {
             "slurm": {
                 "transport": "direct",
@@ -1660,16 +1520,16 @@ def test_native_access_rejected_for_slurm_targets():
             }
         },
     }
-    with pytest.raises(
-        ConfigError, match="native_access = true is not supported for Slurm"
-    ):
+    with pytest.raises(ConfigError, match="Slurm target"):
         parse_config(raw)
 
 
-def test_legacy_parser_accepts_native_access_and_ignores_unknown_keys():
+def test_v2_strict_parser_rejects_unknown_target_keys():
     raw = base_raw(native_access=True)
     raw["targets"]["hal"]["native"] = True
-    cfg = parse_config(raw)
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(raw)
+    cfg = parse_config(base_raw())
     assert cfg.targets["hal"].native_access is True
 
 
@@ -1687,24 +1547,22 @@ def test_bundle_block_defaults():
     assert bundle.auto_deploy is True
 
 
-def test_bundle_legacy_slurm_source_still_parses():
-    # Back-compat: existing configs keep loading and resolving.
-    cfg = parse_config(
-        base_raw(
-            client_key="/home/user/.ssh/key",
-            container={"runtime": "apptainer", "storage-root": "/scratch/x"},
-            bundle={"source": "computemcp-slurm"},
+def test_bundle_legacy_slurm_source_rejected():
+    with pytest.raises(ConfigError, match="bundle.source"):
+        parse_config(
+            base_raw(
+                client_key="/home/user/.ssh/key",
+                container={"runtime": "apptainer", "storage-root": "/scratch/x"},
+                bundle={"source": "computemcp-slurm"},
+            )
         )
-    )
-    assert cfg.targets["hal"].bundle.source == "computemcp-slurm"
-
 
 def test_bundle_block_parsed():
     cfg = parse_config(
         base_raw(
             client_key="/home/user/.ssh/key",
             bundle={
-                "source": "computemcp-slurm",
+                "source": "computemcp-container",
                 "deploy-dir": "/scratch/agent/bundle",
                 "auto-deploy": False,
             },
@@ -1731,7 +1589,7 @@ def test_bundle_unknown_source_rejected():
 
 def test_bundle_deploy_dir_must_be_absolute():
     with pytest.raises(ConfigError, match="absolute"):
-        parse_config(base_raw(bundle={"source": "computemcp-slurm", "deploy-dir": "rel"}))
+        parse_config(base_raw(bundle={"source": "computemcp-container", "deploy-dir": "rel"}))
 
 
 @pytest.mark.parametrize(
@@ -1743,7 +1601,7 @@ def test_bundle_deploy_dir_accepts_runtime_resolvable_prefixes(deploy_dir):
         base_raw(
             client_key="/k",
             bundle={
-                "source": "computemcp-slurm",
+                "source": "computemcp-container",
                 "deploy-dir": deploy_dir,
             },
         )
@@ -1770,7 +1628,7 @@ def test_bundle_deploy_dir_rejects_runtime_unsupported_prefixes_and_controls(
             base_raw(
                 client_key="/k",
                 bundle={
-                    "source": "computemcp-slurm",
+                    "source": "computemcp-container",
                     "deploy-dir": deploy_dir,
                 },
             )
@@ -1779,7 +1637,7 @@ def test_bundle_deploy_dir_rejects_runtime_unsupported_prefixes_and_controls(
 
 def test_bundle_needs_deploy_dir_or_storage_root():
     with pytest.raises(ConfigError, match="deploy-dir"):
-        parse_config(base_raw(bundle={"source": "computemcp-slurm"}))
+        parse_config(base_raw(bundle={"source": "computemcp-container"}))
 
 
 def test_bundle_requires_client_key():
@@ -1787,7 +1645,7 @@ def test_bundle_requires_client_key():
         parse_config(
             base_raw(
                 container={"runtime": "apptainer", "storage-root": "/scratch/x"},
-                bundle={"source": "computemcp-slurm"},
+                bundle={"source": "computemcp-container"},
             )
         )
 
@@ -1795,24 +1653,27 @@ def test_bundle_requires_client_key():
 def test_bundle_auto_deploy_must_be_bool():
     with pytest.raises(ConfigError, match="auto_deploy"):
         parse_config(
-            base_raw(bundle={"source": "computemcp-slurm", "auto-deploy": "nope"})
+            base_raw(bundle={"source": "computemcp-container", "auto-deploy": "nope"})
         )
 
 
 def test_bundle_unknown_key_rejected():
     with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(base_raw(bundle={"source": "computemcp-slurm", "extra": 1}))
+        parse_config(base_raw(bundle={"source": "computemcp-container", "extra": 1}))
 
 
 def test_bundle_requires_tunnel_transport():
     raw = {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
-        "clients": {"alpaka": {"token": "secret", "targets": ["h"]}},
+        "clients": {
+            "alpaka": {"token": "secret", "access": {"h": {"max-jobs": 1}}}
+        },
         "targets": {
             "h": {
                 "transport": "direct",
                 "user": "agent",
-                "bundle": {"source": "computemcp-slurm"},
+                "bundle": {"source": "computemcp-container"},
             }
         },
     }
@@ -1825,7 +1686,7 @@ def test_bundle_provision_env_parse():
         base_raw(
             client_key="/home/user/.ssh/key",
             container={"runtime": "apptainer", "storage-root": "/scratch/x"},
-            bundle={"source": "computemcp-slurm"},
+            bundle={"source": "computemcp-container"},
         )
     ).targets["hal"].bundle
     assert default.provision_env == ()
@@ -1834,7 +1695,7 @@ def test_bundle_provision_env_parse():
             client_key="/home/user/.ssh/key",
             container={"runtime": "apptainer", "storage-root": "/scratch/x"},
             bundle={
-                "source": "computemcp-slurm",
+                "source": "computemcp-container",
                 "provision-env": ["module load apptainer", "source /etc/profile"],
             },
         )
@@ -1862,7 +1723,7 @@ def test_bundle_provision_env_reject_bad_line(bad):
             base_raw(
                 client_key="/home/user/.ssh/key",
                 container={"runtime": "apptainer", "storage-root": "/scratch/x"},
-                bundle={"source": "computemcp-slurm", "provision-env": bad},
+                bundle={"source": "computemcp-container", "provision-env": bad},
             )
         )
 
@@ -1873,21 +1734,24 @@ def test_bundle_provision_env_not_array_rejected():
             base_raw(
                 client_key="/home/user/.ssh/key",
                 container={"runtime": "apptainer", "storage-root": "/scratch/x"},
-                bundle={"source": "computemcp-slurm", "provision-env": "x"},
+                bundle={"source": "computemcp-container", "provision-env": "x"},
             )
         )
 
 
 def test_bundle_provision_env_requires_tunnel():
     raw = {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
-        "clients": {"alpaka": {"token": "secret", "targets": ["h"]}},
+        "clients": {
+            "alpaka": {"token": "secret", "access": {"h": {"max-jobs": 1}}}
+        },
         "targets": {
             "h": {
                 "transport": "direct",
                 "user": "agent",
                 "bundle": {
-                    "source": "computemcp-slurm",
+                    "source": "computemcp-container",
                     "provision-env": ["module load apptainer"],
                 },
             }
@@ -1902,7 +1766,7 @@ def test_bundle_without_provision_command_loads():
         base_raw(
             client_key="/home/user/.ssh/key",
             container={"runtime": "apptainer", "storage-root": "/scratch/x"},
-            bundle={"source": "computemcp-slurm"},
+            bundle={"source": "computemcp-container"},
         )
     )
     assert cfg.targets["hal"].bundle is not None
@@ -1917,9 +1781,11 @@ def _include_base(tmp_path, include_text=""):
     tokens = tmp_path / "tokens.toml"
     tokens.write_text('[tokens]\n"a" = "sha256:' + "a" * 64 + '"\n')
     body = include_text + (
+        "config-version = 2\n"
         "[server]\nport = 2222\n\n"
         f'[auth]\ntoken_file = "{tokens}"\n\n'
-        '[clients.a]\ntargets = ["*"]\n'
+        '[clients.a]\n'
+        '[clients.a.access]\n'
     )
     path = tmp_path / "config.toml"
     path.write_text(body)
@@ -2005,14 +1871,20 @@ def test_append_include_standalone_comment_after_unterminated_last_element(tmp_p
     assert set(load_config(path).targets) == {"a", "b"}
 
 
-def test_removed_new_legacy_key_compat_aliases_absent():
+def test_removed_legacy_policy_constants_and_aliases_absent():
     import compute_mcp.config as config_module
 
-    for name in ("NEW_SLURM_KEYS", "NEW_TARGET_KEYS", "NEW_CLIENT_KEYS"):
+    for name in (
+        "NEW_SLURM_KEYS",
+        "NEW_TARGET_KEYS",
+        "NEW_CLIENT_KEYS",
+        "LEGACY_POLICY_SLURM_KEYS",
+        "LEGACY_POLICY_TARGET_KEYS",
+        "LEGACY_POLICY_CLIENT_KEYS",
+        "LEGACY_POLICY_ROOT_TABLES",
+        "DEFAULT_JOB_LIMIT",
+    ):
         assert not hasattr(config_module, name)
-    assert config_module.LEGACY_POLICY_SLURM_KEYS
-    assert config_module.LEGACY_POLICY_TARGET_KEYS
-    assert config_module.LEGACY_POLICY_CLIENT_KEYS
 
 
 def test_append_include_reverts_on_invalid(tmp_path):
@@ -2085,11 +1957,13 @@ def test_append_include_ignores_nested_include_like_key(tmp_path):
     # A nested key that starts with "include" must not be mistaken for the
     # root-level array; the edit fails cleanly and the file is left untouched.
     path.write_text(
+        "config-version = 2\n"
         "[server]\n"
         'include = "nested-not-the-array"\n'
         "port = 2222\n\n"
         f'[auth]\ntoken_file = "{tokens}"\n\n'
-        '[clients.c]\ntargets = ["*"]\n'
+        '[clients.c]\n'
+        '[clients.c.access]\n'
     )
     before = path.read_text()
     with pytest.raises(ConfigError):
@@ -2099,74 +1973,19 @@ def test_append_include_ignores_nested_include_like_key(tmp_path):
 
 # -- nested slurm mapping spelling -------------------------------------------
 
-def test_slurm_nested_mapping_table_accepted():
-    cfg = parse_config(
-        base_raw(
-            slurm={
-                "sbatch": {
-                    "partition": "gpu",
-                    "ntasks-per-node": 1,
-                    "mapping": {"gpus-per-node": "gres"},
-                },
-                "srun": {"mapping": {"nodes": "nodes"}},
-            }
-        )
+def test_unprofiled_slurm_nested_mapping_still_rejected_in_v2():
+    raw = base_raw(
+        slurm={
+            "sbatch": {
+                "partition": "gpu",
+                "ntasks-per-node": 1,
+                "mapping": {"gpus-per-node": "gres"},
+            },
+            "srun": {"mapping": {"nodes": "nodes"}},
+        }
     )
-    slurm = cfg.targets["hal"].slurm
-    # ``mapping`` is reserved inside a stage and never a manual option.
-    assert slurm.sbatch.options == {"partition": "gpu", "ntasks-per-node": 1}
-    assert slurm.sbatch.mapping == {"gpus-per-node": "gres"}
-    assert slurm.srun.mapping == {"nodes": "nodes"}
-
-
-def test_slurm_mapping_spellings_merge_legacy_wins():
-    cfg = parse_config(
-        base_raw(
-            slurm={
-                "sbatch": {
-                    "ntasks-per-node": 1,
-                    "mapping": {"nodes": "nodes", "exclusive": "exclusive"},
-                },
-                "sbatch-map": {"gpus-per-node": "gres"},
-            }
-        )
-    )
-    # Keys from both spellings merge; identical duplicates are accepted and the
-    # legacy value is authoritative.
-    assert cfg.targets["hal"].slurm.sbatch.mapping == {
-        "nodes": "nodes",
-        "exclusive": "exclusive",
-        "gpus-per-node": "gres",
-    }
-
-
-def test_slurm_mapping_spelling_conflict_rejected():
-    with pytest.raises(ConfigError, match="mapping key 'nodes'"):
-        parse_config(
-            base_raw(
-                slurm={
-                    "sbatch": {"mapping": {"nodes": "nodes"}},
-                    "sbatch-map": {"nodes": "exclusive"},
-                }
-            )
-        )
-
-
-def test_slurm_nested_mapping_identical_duplicate_accepted():
-    cfg = parse_config(
-        base_raw(
-            slurm={
-                "sbatch": {"mapping": {"nodes": "nodes"}},
-                "sbatch-map": {"nodes": "nodes"},
-            }
-        )
-    )
-    assert cfg.targets["hal"].slurm.sbatch.mapping == {"nodes": "nodes"}
-
-
-def test_slurm_nested_mapping_must_be_a_table():
-    with pytest.raises(ConfigError, match=r"sbatch\.mapping\] must be a table"):
-        parse_config(base_raw(slurm={"sbatch": {"mapping": "nodes"}}))
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        parse_config(raw)
 
 
 # -- root mode and home selection --------------------------------------------
@@ -2186,26 +2005,24 @@ def test_root_mode_invalid_rejected():
         parse_config(base_raw(root_mode="privileged"))
 
 
-def test_root_mode_hyphen_alias_accepted():
-    cfg = parse_config(base_raw(**{"root-mode": "clean"}))
-    assert cfg.targets["hal"].root_mode == "clean"
+def test_root_mode_hyphen_alias_rejected():
+    with pytest.raises(ConfigError, match="root-mode"):
+        parse_config(base_raw(**{"root-mode": "clean"}))
 
 
-def test_target_cluster_id_property_legacy_fallback_and_read_only():
+def test_target_cluster_id_property_read_only_and_no_legacy_fallback():
     cfg = parse_config(base_raw())
     target = cfg.targets["hal"]
     assert target.cluster_id is None
-    # Legacy v1 Slurm targets keep loading without container.storage-root.
-    legacy_slurm = parse_config(
-        base_raw(
-            container={"runtime": "docker", "image": "ubuntu:24.04"},
-            slurm={"sbatch": {"partition": "gpu"}},
+    # Unprofiled Slurm configs no longer load.
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        parse_config(
+            base_raw(
+                container={"runtime": "docker", "image": "ubuntu:24.04"},
+                slurm={"sbatch": {"partition": "gpu"}},
+            )
         )
-    ).targets["hal"]
-    assert legacy_slurm.slurm is not None
-    assert legacy_slurm.container.storage_root is None
-    assert legacy_slurm.cluster_id is None
-    # Legacy/programmatic targets carrying only slurm.cluster_id resolve it.
+    # Programmatic slurm table alone is not a policy cluster-id fallback.
     fallback = _direct_target(
         slurm=SlurmConfig(
             sbatch=SlurmStageConfig(),
@@ -2213,7 +2030,7 @@ def test_target_cluster_id_property_legacy_fallback_and_read_only():
             cluster_id="legacy-cluster",
         )
     )
-    assert fallback.cluster_id == "legacy-cluster"
+    assert fallback.cluster_id is None
     with pytest.raises(AttributeError):
         target.cluster_id = "other"
 
@@ -2274,7 +2091,9 @@ def test_container_memory_rejects_integer_overflow():
 @pytest.mark.parametrize("literal", ["nan", "inf", "-inf"])
 def test_toml_non_finite_number_rejected(tmp_path, literal):
     path = tmp_path / "config.toml"
-    path.write_text(f"[server]\nrequest_timeout = {literal}\n")
+    path.write_text(
+        f"config-version = 2\n[server]\nrequest_timeout = {literal}\n"
+    )
     with pytest.raises(ConfigError, match="finite number"):
         load_config(path)
 
@@ -2287,7 +2106,7 @@ def test_non_finite_target_timeout_rejected(value):
 
 def test_negative_timeouts_rejected(tmp_path):
     path = tmp_path / "config.toml"
-    path.write_text("[server]\nrequest_timeout = -1.0\n")
+    path.write_text("config-version = 2\n[server]\nrequest_timeout = -1.0\n")
     with pytest.raises(ConfigError, match=">= 0"):
         load_config(path)
     with pytest.raises(ConfigError, match=">= 0"):
@@ -2301,23 +2120,19 @@ def test_negative_timeouts_rejected(tmp_path):
 
 # -- shipped example ---------------------------------------------------------
 
-def test_config_example_loads_through_real_loader():
+def test_legacy_config_example_rejected_without_config_version():
     example = Path(__file__).resolve().parents[1] / "config.example.toml"
-    cfg = load_config(example)
-    assert "myTargetHost" in cfg.targets
-    assert "alpaka" in cfg.clients
-    # The example exercises the new job_limits spelling and resolves defaults.
-    assert cfg.clients["alpaka"].job_limit("myTargetHost") == 2
-    assert cfg.clients["alpaka"].job_limit("secondTarget") == 0
-    assert cfg.clients["alpaka"].job_limit("not-configured") == 1
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(example)
 
 
 def test_names_with_a_dot_survive_loading(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text(
+        'config-version = 2\n'
         '[targets."host.a"]\nuser = "me"\nnative_access = true\n'
-        '[clients.one]\ntoken = "one"\ntargets = ["host.a"]\n'
-        'job_limits = { "host.a" = 2 }\n'
+        '[clients.one]\ntoken = "one"\n'
+        '[clients.one.access."host.a"]\nmax-jobs = 2\n'
     )
     config = load_config(path)
     assert config.targets["host.a"].user == "me"
@@ -2326,83 +2141,57 @@ def test_names_with_a_dot_survive_loading(tmp_path):
 
 # -- Slurm policy clean-start rejection / legacy non-policy behavior ---------
 
-def test_c01_legacy_config_keeps_permissive_unknown_keys_and_behavior():
-    raw = base_raw(
-        extra_target_key="ignored",
-        slurm={
-            "sbatch": {"partition": "gpu", "time": "02:00:00"},
-            "sbatch-map": {"nodes": "nodes"},
-            "srun": {"ntasks-per-node": 1},
-        },
-    )
-    raw["unknown_top_level"] = {"note": "legacy files tolerate this"}
-    raw["server"]["unknown_server_key"] = 1
-    raw["clients"]["alpaka"]["unknown_client_key"] = "ignored"
-    cfg = parse_config(raw)
-    target = cfg.targets["hal"]
-    assert target.slurm.sbatch.options["partition"] == "gpu"
-    assert cfg.clients["alpaka"].job_limit("hal") == 1
-    assert target.slurm_policy is None
-    assert cfg.policy_snapshot is not None
+def test_c01_legacy_config_unknown_keys_and_slurm_are_rejected():
+    for mutate in (
+        lambda r: r.__setitem__("unknown_top_level", {"note": "x"}),
+        lambda r: r["server"].__setitem__("unknown_server_key", 1),
+        lambda r: r["clients"]["alpaka"].__setitem__("unknown_client_key", "x"),
+        lambda r: r["targets"]["hal"].__setitem__("extra_target_key", "x"),
+    ):
+        raw = base_raw()
+        mutate(raw)
+        with pytest.raises(ConfigError, match="unknown key"):
+            parse_config(raw)
+    raw = base_raw(slurm={"sbatch": {"partition": "gpu"}})
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        parse_config(raw)
+    # No versionless permissive parser remains.
+    legacy = base_raw()
+    legacy.pop("config-version")
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy)
 
 
-def test_c01_legacy_policy_markers_rejected_with_v2_hint():
-    cases = []
-
-    raw = base_raw()
-    raw["resource_pools"] = {}
-    cases.append(raw)
-
-    raw = base_raw()
-    raw["targets"]["hal"]["cluster_id"] = "cluster-1"
-    cases.append(raw)
-
-    raw = base_raw()
-    raw["targets"]["hal"]["slurm"] = {
-        "sbatch": {"partition": "gpu"},
-        "srun": {"ntasks-per-node": 1},
-        "queues": {"short": {"partition": "gpu"}},
-    }
-    cases.append(raw)
-
+def test_c01_legacy_policy_markers_rejected():
     for key, value in (
         ("allowed_queues", {}),
         ("queue_limits", {}),
         ("slurm_discovery", {}),
         ("slurm_tests", {}),
         ("shared_create", {}),
-        ("resource_limits", {}),
+        ("targets", ["hal"]),
+        ("job_limits", {"hal": 1}),
     ):
         raw = base_raw()
         raw["clients"]["alpaka"][key] = value
-        cases.append(raw)
-
-    for raw in cases:
-        with pytest.raises(ConfigError, match="config-version = 2"):
+        with pytest.raises(ConfigError, match=key):
             parse_config(raw)
+    # Versionless configs carrying those markers fail on the missing version.
+    legacy = base_raw()
+    legacy.pop("config-version")
+    legacy["resource_pools"] = {}
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy)
 
-
-@pytest.mark.parametrize(
-    "stage_option",
-    [
-        {"export": "NONE"},
-        {"reservation": "maintenance"},
-        {"time": "1-12"},
-    ],
-)
-def test_legacy_stage_syntax_survives_for_base_legacy_target(stage_option):
+def test_legacy_stage_syntax_on_unprofiled_target_rejected():
     raw = base_raw(
         slurm={
-            "sbatch": {"partition": "gpu", **stage_option},
+            "sbatch": {"partition": "gpu", "export": "NONE"},
             "srun": {"ntasks-per-node": 1},
         }
     )
-    cfg = parse_config(raw)
-    legacy = cfg.targets["hal"]
-    assert legacy.slurm is not None
-    for key, value in stage_option.items():
-        assert legacy.slurm.sbatch.options[key] == value
-
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        parse_config(raw)
 
 def test_c03_drafts_and_pagination_tables_strict_and_bounded():
     raw = base_raw()
@@ -2439,67 +2228,27 @@ def _worked_example_toml() -> str:
         """
         [targets.rosi-long]
         ssh_targets = ["rosi"]
-        job_transport = "mux"
         user = "agent"
         client_key = "/home/operator/.ssh/computemcp_container"
         host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        host_key_algorithms = ["ssh-ed25519"]
-        sharing = "exclusive"
-        auto_connect = false
-        provision_timeout = 960.0
-        root_mode = "clean"
-        home_base = "/scratch/operator/rosi-long/home"
-
-        [targets.rosi-long.bundle]
-        source = "computemcp-container"
 
         [targets.rosi-long.node]
         cpus = 96
         gpus = 4
         memory = "256000M"
 
-        [targets.rosi-long.allocation]
-        single-node = "gpu-proportional"
-        multi-node = "full"
-        max-nodes = 1
-
-        [targets.rosi-long.slurm.sbatch]
-        partition = "gpu-long"
-        account = "proj-a"
-        qos = "normal"
-        time = "01:00:00"
-        ntasks-per-node = 1
-
-        [targets.rosi-long.slurm.sbatch-map]
-        nodes = "nodes"
-        gpus-per-node = "gres"
-        cpus-per-node = "cpus-per-task"
-        memory-per-node = "mem"
-
-        [targets.rosi-long.slurm.srun]
-        ntasks-per-node = 1
-        cpu-bind = "none"
-
-        [targets.rosi-long.slurm.srun-map]
-        nodes = "nodes"
-        cpus-per-node = "cpus-per-task"
+        [targets.rosi-long.slurm]
+        resource-pool = "pool"
 
         [targets.rosi-long.container]
         runtime = "apptainer"
         storage-root = "/scratch/operator/rosi-long"
         image = "docker://ubuntu:24.04"
-        gpus = ["nvidia"]
-        host-home = "/scratch/operator/rosi-long/home"
-        sandbox = true
-        build-location = "compute"
         """
     )
 
 
-def test_c05_worked_example_loads_through_include_and_renders_1_2_4_gpus(tmp_path):
-    from compute_mcp.allocation import compute_plan, render_args
-    from compute_mcp.slurm_policy import PlanInput, plan_summary, resolve_effective_plan
-
+def test_c05_legacy_unprofiled_include_is_rejected(tmp_path):
     systems = tmp_path / "systems"
     systems.mkdir()
     (systems / "rosi-long.toml").write_text(_worked_example_toml())
@@ -2510,60 +2259,18 @@ def test_c05_worked_example_loads_through_include_and_renders_1_2_4_gpus(tmp_pat
         'token = "ci-secret"\n'
         'targets = ["rosi-long"]\n'
     )
-    cfg = load_config(root)
-    assert cfg.include_paths == (str(systems / "rosi-long.toml"),)
-    target = cfg.targets["rosi-long"]
-    # Legacy target keeps the exact legacy renderer behavior.
-    assert target.slurm_policy is None
-    expected = {
-        1: (
-            24,
-            64000,
-            "--account=proj-a --partition=gpu-long --qos=normal --time=01:00:00 "
-            "--ntasks-per-node=1 --nodes=1 --gres=gpu:1 --cpus-per-task=24 "
-            "--mem=64000M",
-            "--ntasks-per-node=1 --cpu-bind=none --nodes=1 --cpus-per-task=24",
-        ),
-        2: (
-            48,
-            128000,
-            "--account=proj-a --partition=gpu-long --qos=normal --time=01:00:00 "
-            "--ntasks-per-node=1 --nodes=1 --gres=gpu:2 --cpus-per-task=48 "
-            "--mem=128000M",
-            "--ntasks-per-node=1 --cpu-bind=none --nodes=1 --cpus-per-task=48",
-        ),
-        4: (
-            96,
-            256000,
-            "--account=proj-a --partition=gpu-long --qos=normal --time=01:00:00 "
-            "--ntasks-per-node=1 --nodes=1 --gres=gpu:4 --cpus-per-task=96 "
-            "--mem=256000M",
-            "--ntasks-per-node=1 --cpu-bind=none --nodes=1 --cpus-per-task=96",
-        ),
-    }
-    for gpus, (cpus, mem, sbatch_text, srun_text) in expected.items():
-        resolved = compute_plan(target, {"gpus-per-node": gpus})
-        sbatch, srun = render_args(target, resolved)
-        assert resolved.cpus_per_node == cpus
-        assert resolved.memory_per_node_mib == mem
-        assert " ".join(sbatch) == sbatch_text
-        assert " ".join(srun) == srun_text
-        # The policy resolver renders the same live allocation options; the
-        # extra fixed submission protocol flag is the only difference.
-        plan = resolve_effective_plan(
-            cfg.policy_snapshot,
-            PlanInput(
-                principal="ci",
-                target="rosi-long",
-                overrides={"gpus-per-node": gpus},
-            ),
-            mode="preview",
-        )
-        assert plan.resources.cpus == cpus
-        assert plan.resources.memory_mib == mem
-        assert list(plan.rendered.sbatch_argv) == list(sbatch) + ["--parsable"]
-        assert plan.rendered.srun_argv == srun
-        assert " ".join(plan_summary(plan)["args"]["sbatch"]) == sbatch_text
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(root)
+    root.write_text(
+        'config-version = 2\n'
+        'include = ["systems/rosi-long.toml"]\n\n'
+        '[clients.ci]\n'
+        'token = "ci-secret"\n'
+        '[clients.ci.access.rosi-long]\n'
+        'max-jobs = 1\n'
+    )
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        load_config(root)
 
 
 # ---------------------------------------------------------------------------
@@ -2579,13 +2286,14 @@ def test_c01_unsupported_config_version_rejected(version):
         parse_config(raw)
 
 
-def test_c01_legacy_parser_rejects_v2_markers_without_version():
+def test_c01_versionless_v2_markers_rejected():
     raw = base_raw()
+    raw.pop("config-version")
     raw["targets"]["hal"]["queues"] = {}
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(raw)
     raw = base_raw()
-    raw["clients"]["alpaka"]["access"] = {}
+    raw.pop("config-version")
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(raw)
 
@@ -2597,7 +2305,7 @@ def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
     entry.write_text('include = ["included.toml"]\n')
     with pytest.raises(ConfigError, match="entry config file"):
         load_config(entry)
-    # The versionless parser still loads an ordinary include graph unchanged.
+    # A v2 include graph loads only when the entry declares the version.
     included.write_text(
         '[targets.hal]\ntransport = "direct"\nuser = "agent"\n'
         "native_access = true\n"
@@ -2606,39 +2314,29 @@ def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
         'include = ["included.toml"]\n'
         '[clients.alpaka]\ntoken = "secret"\ntargets = ["hal"]\n'
     )
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(entry)
+    entry.write_text(
+        'config-version = 2\ninclude = ["included.toml"]\n'
+        '[clients.alpaka]\ntoken = "secret"\n'
+        '[clients.alpaka.access.hal]\nmax-jobs = 1\n'
+    )
     cfg = load_config(entry)
-    assert cfg.config_version == 1
+    assert cfg.config_version == 2
     assert "hal" in cfg.targets
 
 
-def test_mapping_cpus_per_node_total_ntasks_depends_on_node_bound():
-    def raw_with(options):
-        return base_raw(
-            node={"cpus": 24, "gpus": 4, "memory": "378000M"},
-            allocation={
-                "single-node": "gpu-proportional",
-                "multi-node": "full",
-                "max-nodes": 2,
-            },
-            slurm={
-                "sbatch": options,
-                "sbatch-map": {"cpus-per-node": "cpus-per-task"},
-            },
-        )
-
-    # Total ntasks is divided by the node count. With max-nodes = 2, ntasks 1
-    # or 2 can equal a permitted node count and load; plan-time validation
-    # still checks the requested node count.
-    for options in ({"ntasks": 1}, {"ntasks": 2}, {"ntasks-per-node": 1}):
-        cfg = parse_config(raw_with(options))
-        assert cfg.targets["hal"].slurm.sbatch.mapping == {
-            "cpus-per-node": "cpus-per-task"
-        }
-    # A total that cannot equal any permitted node count is rejected at load,
-    # as is a per-node count other than one.
-    for options in ({"ntasks": 3}, {"ntasks": 4}, {"ntasks-per-node": 2}):
-        with pytest.raises(ConfigError, match="one task per node"):
-            parse_config(raw_with(options))
+def test_mapping_cpus_per_node_ntasks_on_unprofiled_target_rejected():
+    raw = base_raw(
+        node={"cpus": 24, "gpus": 4, "memory": "378000M"},
+        allocation={"max-nodes": 2},
+        slurm={
+            "sbatch": {"ntasks": 1},
+            "sbatch-map": {"cpus-per-node": "cpus-per-task"},
+        },
+    )
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        parse_config(raw)
 
 
 # -- strict TOML type and range validation ----------------------------------
@@ -2719,6 +2417,8 @@ def test_append_client_and_token_hash_dotted_ids_round_trip(tmp_path):
         textwrap.dedent(
             """\
             # operator comment, must be preserved
+            config-version = 2
+
             [targets."site.a"]
             transport = "direct"
             remote_host = "127.0.0.1"
@@ -2731,7 +2431,7 @@ def test_append_client_and_token_hash_dotted_ids_round_trip(tmp_path):
     )
     tok = tmp_path / "tokens.toml"
     append_token_hash(tok, "ci.bot", "plain", create=True)
-    append_client(cfg, "ci.bot", ("site.a",), "Bot")
+    append_client(cfg, "ci.bot", label="Bot", access={"site.a": {"max-jobs": 1}})
     text = cfg.read_text()
     assert "# operator comment, must be preserved" in text
     assert '[clients."ci.bot"]' in text

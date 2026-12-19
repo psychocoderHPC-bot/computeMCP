@@ -272,7 +272,11 @@ def _manual_nodes_count(options: Mapping[str, Any]) -> int | None:
 
 
 def _configured_max_nodes(target: TargetConfig) -> int:
-    """Largest node count the target/queues can request (legacy default 1)."""
+    """Largest configured node count for the target/queues.
+
+    When neither ``allocation.max-nodes`` nor a queue profile supplies a bound,
+    the absolute ``MAX_ALLOCATION_NODES`` ceiling applies.
+    """
     candidates: list[int] = []
     allocation = target.allocation
     if (
@@ -306,7 +310,7 @@ def _configured_max_nodes(target: TargetConfig) -> int:
                     ):
                         max_nodes = min(max_nodes, profile_max)
                     candidates.append(max_nodes)
-    return max(candidates) if candidates else 1
+    return max(candidates) if candidates else MAX_ALLOCATION_NODES
 
 
 def _effective_stage_tasks_per_node(
@@ -332,8 +336,7 @@ def manual_resource_owners(options: Mapping[str, Any]) -> dict[str, str]:
 
     A stage option in one of the calculated resource families (nodes, GPU,
     CPU, memory, exclusive) owns that field: it suppresses the implicit sbatch
-    default and renders verbatim.  Legacy targets keep that reported
-    suppression behavior; managed policy targets reject it (see
+    default and renders verbatim.  Managed policy targets reject it (see
     :func:`validate_managed_stages`) because the resolved plan is
     authoritative.
     """
@@ -1036,9 +1039,9 @@ def compute_plan(
       count (initially CPU-only targets).
     - ``full``/``exclusive``: the complete configured per-node capacities, with
       the exclusivity intent only for ``exclusive``.
-    - ``max-nodes`` bounds the requested node count.  Without it a target
-      keeps the legacy single-node ceiling of 1; named queue profiles supply
-      their own effective bound.
+    - ``max-nodes`` bounds the requested node count when configured; named
+      queue profiles supply their effective bound through the derived target
+      allocation.
     - ``MAX_ALLOCATION_NODES`` is the absolute ceiling for every target.
     """
     allocation = target.allocation
@@ -1075,19 +1078,10 @@ def compute_plan(
     configured_max_nodes = (
         allocation.max_nodes if allocation is not None else None
     )
-    max_nodes = (
-        configured_max_nodes if configured_max_nodes is not None else 1
-    )
-    if nodes > max_nodes:
-        if configured_max_nodes is None:
-            raise ConfigError(
-                f"target {target.name!r}: requested {nodes} nodes exceed "
-                f"max-nodes = 1; multi-node allocation requires "
-                f"allocation.max-nodes or a queue profile"
-            )
+    if configured_max_nodes is not None and nodes > configured_max_nodes:
         raise ConfigError(
             f"target {target.name!r}: requested {nodes} nodes exceed "
-            f"max-nodes = {max_nodes}"
+            f"max-nodes = {configured_max_nodes}"
         )
 
     validate_conflicts(target, nodes=nodes)

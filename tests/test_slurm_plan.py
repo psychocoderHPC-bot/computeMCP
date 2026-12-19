@@ -2,13 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Legacy non-policy allocation/plan rendering and managed submit binding tests.
+"""Canonical v2 allocation/plan rendering and managed submit binding tests.
 
-The v1 policy queue/site-default plan suite was removed with the v1 policy
-schema; config v2 queue/environment plan coverage lives in test_slurm_plan_v2.py
-and test_slurm_policy_v2.py.  These tests keep the base legacy non-policy
-target plan, verification, test-only protocol stripping and submit binding
-coverage plus the v2 managed-stage manual-option rejection.
+Config v2 queue/environment plan coverage also lives in test_slurm_plan_v2.py
+and test_slurm_policy_v2.py.  These tests keep plan verification, test-only
+rendering and submit binding coverage plus managed-stage option rejection.
 """
 
 from __future__ import annotations
@@ -44,46 +42,95 @@ PIN_A = "SHA256:" + "A" * 43
 
 
 def legacy_raw() -> dict:
-    """Base legacy non-policy Slurm target (no config v2 policy tables)."""
+    """Canonical config v2 Slurm target with one queue and environment."""
+    pin = "SHA256:" + "A" * 43
     return {
-        "clients": {"A": {"token": "tok", "targets": ["legacy"]}},
+        "config-version": 2,
+        "resource_pools": {
+            "pool": {
+                "max-active-jobs": 4,
+                "max-total-nodes": 4,
+                "max-total-gpus": 16,
+                "max-total-cpus": 384,
+                "max-total-memory": "1200000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
+        "clients": {
+            "A": {
+                "token": "tok",
+                "access": {
+                    "legacy": {
+                        "max-jobs": 1,
+                        "queues": {
+                            "q1": {"environments": ["dev"], "max-jobs": 1}
+                        },
+                    }
+                },
+            }
+        },
         "targets": {
             "legacy": {
-                "transport": "direct",
+                "transport": "tunnel",
+                "ssh_targets": ["legacy"],
                 "user": "agent",
+                "client_key": "/tmp/does-not-exist-key",
                 "container": {
                     "runtime": "apptainer",
                     "storage-root": "/scratch/agent/computemcp",
                     "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
                 },
+                "bundle": {"source": "computemcp-container"},
                 "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
+                    "multi-node": "full",
                     "max-nodes": 2,
                 },
                 "slurm": {
+                    "resource-pool": "pool",
+                    "default-queue": "q1",
                     "sbatch": {
+                        "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                        },
+                    },
+                    "srun": {
+                        "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
+                    },
+                },
+                "queues": {
+                    "q1": {
                         "partition": "gpu",
                         "account": "proj",
                         "qos": "normal",
-                        "time": "01:00:00",
-                        "ntasks-per-node": 1,
-                    },
-                    "sbatch-map": {
-                        "nodes": "nodes",
-                        "gpus-per-node": "gres",
-                        "cpus-per-node": "cpus-per-task",
-                        "memory-per-node": "mem",
-                    },
-                    "srun": {"ntasks-per-node": 1},
-                    "srun-map": {
-                        "nodes": "nodes",
-                        "cpus-per-node": "cpus-per-task",
-                    },
+                        "default-environment": "dev",
+                        "default-time": "01:00:00",
+                        "limits": {"nodes": 2, "time": "12:00:00"},
+                        "environments": {
+                            "dev": {
+                                "architecture": "x86_64",
+                                "root_mode": "fakeroot",
+                                "host_key_sha256": pin,
+                            }
+                        },
+                    }
                 },
             }
         },
     }
+
 
 
 def v2_stage_raw(stages: dict) -> dict:
@@ -124,17 +171,22 @@ def v2_stage_raw(stages: dict) -> dict:
                 "slurm": {
                     "resource-pool": "pool",
                     "default-queue": "q1",
-                    "sbatch": {"ntasks-per-node": 1},
-                    "sbatch-map": {
-                        "nodes": "nodes",
-                        "gpus-per-node": "gres",
-                        "cpus-per-node": "cpus-per-task",
-                        "memory-per-node": "mem",
+                    "sbatch": {
+                        "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                        },
                     },
-                    "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-                    "srun-map": {
-                        "nodes": "nodes",
-                        "cpus-per-node": "cpus-per-task",
+                    "srun": {
+                        "ntasks-per-node": 1,
+                        "cpu-bind": "none",
+                        "mapping": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
                     },
                 },
                 "queues": {
@@ -144,11 +196,7 @@ def v2_stage_raw(stages: dict) -> dict:
                         "qos": "normal",
                         "default-environment": "dev",
                         "default-time": "01:00:00",
-                        "max-time": "12:00:00",
-                        "max-nodes": 2,
-                        "max-gpus-per-node": 4,
-                        "max-cpus-per-node": 48,
-                        "max-mem-per-node": "300000M",
+                        "limits": {"nodes": 2, "time": "12:00:00"},
                         "environments": {
                             "dev": {
                                 "architecture": "x86_64",
@@ -215,15 +263,20 @@ def replace_rendered(rendered, **changes):
 )
 def test_c04_managed_manual_resource_owner_rejected_for_every_family(key, value):
     stages = {
-        "sbatch": {"ntasks-per-node": 1, key: value},
-        "sbatch-map": {
-            "nodes": "nodes",
-            "gpus-per-node": "gres",
-            "cpus-per-node": "cpus-per-task",
-            "memory-per-node": "mem",
+        "sbatch": {
+            "ntasks-per-node": 1,
+            key: value,
+            "mapping": {
+                "nodes": "nodes",
+                "gpus-per-node": "gres",
+                "cpus-per-node": "cpus-per-task",
+                "memory-per-node": "mem",
+            },
         },
-        "srun": {"ntasks-per-node": 1},
-        "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+        "srun": {
+            "ntasks-per-node": 1,
+            "mapping": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+        },
     }
     with pytest.raises(ConfigError, match="not permitted|manual option"):
         parse_config(v2_stage_raw(stages))
@@ -232,6 +285,16 @@ def test_c04_managed_manual_resource_owner_rejected_for_every_family(key, value)
 def _worked_example_toml() -> str:
     return textwrap.dedent(
         """
+        [resource_pools.pool]
+        max-active-jobs = 4
+        max-total-nodes = 4
+        max-total-gpus = 16
+        max-total-cpus = 384
+        max-total-memory = "1200000M"
+        max-submissions-per-minute = 10
+        max-inspections-per-minute = 30
+        max-tests-per-minute = 4
+
         [targets.rosi-long]
         ssh_targets = ["rosi"]
         job_transport = "mux"
@@ -242,11 +305,20 @@ def _worked_example_toml() -> str:
         sharing = "exclusive"
         auto_connect = false
         provision_timeout = 960.0
-        root_mode = "clean"
+        root_mode = "fakeroot"
         home_base = "/scratch/operator/rosi-long/home"
 
         [targets.rosi-long.bundle]
         source = "computemcp-container"
+
+        [targets.rosi-long.container]
+        runtime = "apptainer"
+        storage-root = "/scratch/operator/rosi-long"
+        image = "docker://ubuntu:24.04"
+        gpus = ["nvidia"]
+        host-home = "/scratch/operator/rosi-long/home"
+        sandbox = true
+        build-location = "compute"
 
         [targets.rosi-long.node]
         cpus = 96
@@ -258,14 +330,14 @@ def _worked_example_toml() -> str:
         multi-node = "full"
         max-nodes = 1
 
+        [targets.rosi-long.slurm]
+        resource-pool = "pool"
+        default-queue = "q1"
+
         [targets.rosi-long.slurm.sbatch]
-        partition = "gpu-long"
-        account = "proj-a"
-        qos = "normal"
-        time = "01:00:00"
         ntasks-per-node = 1
 
-        [targets.rosi-long.slurm.sbatch-map]
+        [targets.rosi-long.slurm.sbatch.mapping]
         nodes = "nodes"
         gpus-per-node = "gres"
         cpus-per-node = "cpus-per-task"
@@ -275,21 +347,26 @@ def _worked_example_toml() -> str:
         ntasks-per-node = 1
         cpu-bind = "none"
 
-        [targets.rosi-long.slurm.srun-map]
+        [targets.rosi-long.slurm.srun.mapping]
         nodes = "nodes"
         cpus-per-node = "cpus-per-task"
 
-        [targets.rosi-long.container]
-        runtime = "apptainer"
-        storage-root = "/scratch/operator/rosi-long"
-        image = "docker://ubuntu:24.04"
-        gpus = ["nvidia"]
-        host-home = "/scratch/operator/rosi-long/home"
-        sandbox = true
-        build-location = "compute"
+        [targets.rosi-long.queues.q1]
+        partition = "gpu-long"
+        account = "proj-a"
+        qos = "normal"
+        default-environment = "dev"
+        default-time = "01:00:00"
+
+        [targets.rosi-long.queues.q1.limits]
+        nodes = 1
+        time = "12:00:00"
+
+        [targets.rosi-long.queues.q1.environments.dev]
+        root_mode = "fakeroot"
+        host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         """
     )
-
 
 @pytest.mark.parametrize(
     ("gpus", "cpus", "mem"),
@@ -303,14 +380,19 @@ def test_c05_worked_example_from_include_renders_1_2_4_gpus(
     (systems / "rosi-long.toml").write_text(_worked_example_toml())
     root = tmp_path / "gateway.toml"
     root.write_text(
+        'config-version = 2\n'
         'include = ["systems/rosi-long.toml"]\n\n'
         "[clients.ci]\n"
-        'token = "ci-secret"\n'
-        'targets = ["rosi-long"]\n'
+        'token = "ci-secret"\n\n'
+        "[clients.ci.access.rosi-long]\n"
+        "max-jobs = 1\n\n"
+        "[clients.ci.access.rosi-long.queues.q1]\n"
+        'environments = ["dev"]\n'
+        "max-jobs = 1\n"
     )
     cfg = load_config(root)
     assert cfg.include_paths == (str(systems / "rosi-long.toml"),)
-    assert cfg.targets["rosi-long"].slurm_policy is None
+    assert cfg.targets["rosi-long"].slurm_policy is not None
     snapshot = cfg.policy_snapshot
     assert snapshot is not None
     plan = resolve_effective_plan(
@@ -477,81 +559,32 @@ def test_test_only_rendering_mandatory_flag_identical_options_and_script():
     verify_rendered_plan(plan, test_only)
 
 
-def test_test_only_removes_submission_only_protocol_flags():
-    # A legacy target may carry protocol options in its configured stages; the
-    # test-only variant strips those families and keeps allocation options.
-    legacy = {
-        "clients": {"A": {"token": "tok", "targets": ["legacy"]}},
-        "targets": {
-            "legacy": {
-                "transport": "direct",
-                "user": "agent",
-                "container": {
-                    "runtime": "apptainer",
-                    "storage-root": "/scratch/agent/computemcp",
-                    "image": "docker://ubuntu:24.04",
-                },
-                "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
-                "allocation": {
-                    "single-node": "gpu-proportional",
-                    "max-nodes": 1,
-                },
-                "slurm": {
-                    "sbatch": {
-                        "partition": "gpu",
-                        "account": "proj",
-                        "qos": "normal",
-                        "time": "01:00:00",
-                        "ntasks-per-node": 1,
-                        "job-name": "fixed-name",
-                        "comment": "fixed-comment",
-                        "output": "/tmp/out.log",
-                        "error": "/tmp/err.log",
-                    },
-                    "sbatch-map": {
-                        "nodes": "nodes",
-                        "gpus-per-node": "gres",
-                        "cpus-per-node": "cpus-per-task",
-                        "memory-per-node": "mem",
-                    },
-                    "srun": {"ntasks-per-node": 1},
-                    "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
-                },
-            }
-        },
-    }
-    _, snap = snapshot_for(legacy)
-    plan = plan_for(snap, target="legacy", queue=None)
-    submit = plan.rendered
-    for prefix in (
-        "--job-name=",
-        "--comment=",
-        "--output=",
-        "--error=",
+def test_managed_stage_rejects_submission_only_protocol_options():
+    # Managed config v2 stages reject options owned by the submit renderer;
+    # there is no legacy config path that accepts them.
+    for key, value in (
+        ("job-name", "fixed-name"),
+        ("comment", "fixed-comment"),
+        ("output", "/tmp/out.log"),
+        ("error", "/tmp/err.log"),
     ):
-        assert any(a.startswith(prefix) for a in submit.sbatch_argv)
+        raw = legacy_raw()
+        raw["targets"]["legacy"]["slurm"]["sbatch"][key] = value
+        with pytest.raises(ConfigError, match="not permitted|submission-only"):
+            parse_config(raw)
+
+
+def test_test_only_strips_protocol_flags_from_canonical_plan():
+    _, snap = snapshot_for()
+    plan = plan_for(snap, overrides={"gpus-per-node": 2})
+    submit = plan.rendered
     test_only = render_plan(plan, mode="test_only")
+    assert submit.sbatch_argv[-1] == "--parsable"
     assert test_only.sbatch_argv[-1] == "--test-only"
-    for arg in test_only.sbatch_argv:
-        for forbidden in (
-            "--parsable",
-            "--job-name",
-            "--comment",
-            "--output",
-            "--error",
-        ):
-            assert not arg.startswith(forbidden)
-    expected_allocation = tuple(
-        arg
-        for arg in submit.sbatch_argv
-        if not arg.startswith(
-            ("--parsable", "--job-name", "--comment", "--output", "--error")
-        )
-    )
-    assert test_only.sbatch_argv[:-1] == expected_allocation
+    assert "--parsable" not in test_only.sbatch_argv
+    assert test_only.sbatch_argv[:-1] == submit.sbatch_argv[:-1]
     assert test_only.srun_argv == submit.srun_argv
     verify_rendered_plan(plan, test_only)
-
 
 def test_test_only_verify_rejects_protocol_tampering():
     _, snap = snapshot_for()
@@ -691,7 +724,7 @@ def test_plan_summary_is_sanitized_deterministic_and_structured():
     assert "sbatch_script" not in summary
     for forbidden in ("stdout", "stderr", "diagnostics", "scheduler_output"):
         assert forbidden not in summary
-    assert summary["queue"] is None
+    assert summary["queue"] == "q1"
     assert summary["partition"] == "gpu"
     assert summary["association"]["account"] == "proj"
     assert summary["resources"] == {
@@ -858,10 +891,11 @@ def test_cr2_managed_settings_path_validation():
             managed_settings_path({**settings, **bad})
 
 
-def test_legacy_plan_multinode_total_ntasks_uses_node_count():
+def test_canonical_plan_multinode_total_ntasks_uses_node_count():
     raw = legacy_raw()
     raw["targets"]["legacy"]["slurm"]["sbatch"].pop("ntasks-per-node")
     raw["targets"]["legacy"]["slurm"]["sbatch"]["ntasks"] = 2
+    raw["targets"]["legacy"]["queues"]["q1"]["environments"]["dev"]["nodes"] = 2
     _, snap = snapshot_for(raw)
     plan = plan_for(snap, overrides={"nodes": 2})
     assert "--ntasks=2" in plan.rendered.sbatch_argv
@@ -874,10 +908,10 @@ def test_legacy_plan_multinode_total_ntasks_uses_node_count():
         plan_for(snap, overrides={"nodes": 1})
 
 
-def test_legacy_plan_multinode_total_ntasks_one_is_not_per_node():
+def test_canonical_plan_multinode_total_ntasks_one_is_not_per_node():
     raw = legacy_raw()
     raw["targets"]["legacy"]["slurm"]["sbatch"].pop("ntasks-per-node")
     raw["targets"]["legacy"]["slurm"]["sbatch"]["ntasks"] = 1
-    _, snap = snapshot_for(raw)
-    with pytest.raises(PolicyError, match="divisible"):
-        plan_for(snap, overrides={"nodes": 2})
+    raw["targets"]["legacy"]["queues"]["q1"]["environments"]["dev"]["nodes"] = 2
+    with pytest.raises(ConfigError, match="divisible"):
+        parse_config(raw)

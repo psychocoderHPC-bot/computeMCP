@@ -371,8 +371,6 @@ class QueueEnvironment:
                 f"environment {self.name!r}: build-location must be 'login' or 'compute'"
             )
         build_location = self.build_location.strip().lower()
-        if build_location == "compute-node":
-            build_location = "compute"
         if build_location not in ("login", "compute"):
             raise ConfigError(
                 f"environment {self.name!r}: build-location must be 'login' or 'compute'"
@@ -1271,7 +1269,7 @@ def _compute_policy_revision(
     pools: Mapping[str, ResourcePoolPolicy],
     draft_defaults: DraftDefaults,
     pagination: PaginationPolicy,
-    config_version: int = 1,
+    config_version: int = 2,
     presets: ResolvedPresetPolicy | None = None,
 ) -> PolicyRevision:
     canonical = {
@@ -1287,7 +1285,6 @@ def _compute_policy_revision(
             client_id: {
                 "targets": sorted(client.targets),
                 "allow_all": client.allow_all,
-                "job_limits": dict(sorted(client.job_limits.items())),
                 "policy": _canonical_client_policy(clients[client_id]),
             }
             for client_id, client in sorted(config.clients.items())
@@ -1336,7 +1333,7 @@ class CapabilitySet:
     helper_protocol: int = HELPER_PROTOCOL_VERSION
     capability_version: int = CAPABILITY_VERSION
     queue_environments: bool = False
-    config_versions: tuple[int, ...] = (1, 2)
+    config_versions: tuple[int, ...] = (2,)
     environment_support: bool = False
     presets: Mapping[str, object] = field(default_factory=_empty_map)
 
@@ -1369,10 +1366,14 @@ class PolicySnapshot:
     pools: Mapping[str, ResourcePoolPolicy]
     draft_defaults: DraftDefaults
     pagination: PaginationPolicy
-    config_version: int = 1
+    config_version: int = 2
     presets: ResolvedPresetPolicy = field(
         default_factory=ResolvedPresetPolicy.empty
     )
+
+    def __post_init__(self) -> None:
+        if type(self.config_version) is not int or self.config_version != 2:
+            raise ConfigError("PolicySnapshot config_version must be 2")
 
     def capabilities(
         self,
@@ -1410,11 +1411,11 @@ def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
         )
     draft_defaults = getattr(config, "draft_defaults", None) or DraftDefaults()
     pagination = getattr(config, "pagination", None) or PaginationPolicy()
-    config_version = getattr(config, "config_version", 1)
+    config_version = getattr(config, "config_version", 2)
     if isinstance(config_version, bool) or not isinstance(config_version, int):
         raise ConfigError("config_version must be an integer")
-    if config_version not in (1, 2):
-        raise ConfigError(f"unsupported config_version {config_version!r}")
+    if config_version != 2:
+        raise ConfigError(f"unsupported config_version {config_version!r}; only 2 is supported")
     base_revision = _compute_policy_revision(
         config,
         targets,
@@ -1515,7 +1516,7 @@ class PlanInput:
     request_id: str | None = None
     environment: str | None = None
     # Canonical names of explicitly supplied wire fields ("queue",
-    # "environment", "walltime", "overrides.nodes", ...).  Empty means legacy
+    # "environment", "walltime", "overrides.nodes", ...).  Empty means
     # programmatic callers; presence is then inferred from non-None fields and
     # override keys.  An authoritative non-empty set keeps explicit nulls from
     # being silently treated as omitted.
@@ -1619,7 +1620,7 @@ class EffectivePlan:
     defaults_origin: Mapping[str, str] = field(default_factory=_empty_map)
     requested_selectors: Mapping[str, object] = field(default_factory=_empty_map)
     # Frozen concrete queue ceilings for authorized canonical v2 runnable
-    # previews.  None for legacy/v1 plans, stubs and synthetic test probes.
+    # previews.  None for stubs and synthetic test probes.
     # Not an input to any signed plan digest or rendered argv.
     queue_limits: Mapping[str, object] | None = field(
         default=None, repr=False, compare=False
@@ -1835,10 +1836,9 @@ def request_supplied_fields(request: PlanInput) -> frozenset[str]:
     """Return the authoritative set of explicitly supplied request fields.
 
     A non-empty ``PlanInput.supplied`` is authoritative.  An empty/frozenset
-    (legacy programmatic callers) infers presence from non-None fields and
-    override keys.  Canonical wire names are ``queue``, ``environment``,
-    ``walltime`` and ``overrides.<key>``; bare override keys are tolerated on
-    input for compatibility.
+    (programmatic callers) infers presence from non-None fields and override
+    keys.  Canonical wire names are ``queue``, ``environment``, ``walltime``
+    and ``overrides.<key>``; bare override keys are tolerated on input.
     """
     if not isinstance(request, PlanInput):
         raise _invalid_request("request must be a PlanInput object")
@@ -1942,7 +1942,7 @@ def _authorize_target(
     if client_config is None:
         raise PolicyDenied("target access denied")
     allowed = client_config.may_access(target)
-    if not allowed and snapshot.config_version == 2:
+    if not allowed:
         client_policy = snapshot.clients.get(principal)
         if client_policy is not None and target in client_policy.access:
             allowed = True
@@ -1982,8 +1982,6 @@ def _preset_grant_anchor_ok(
     resolved: ResolvedPreset,
     grant: PresetGrant | None,
 ) -> bool:
-    if snapshot.config_version != 2:
-        return False
     if grant is None or grant.client_id != principal or grant.alias != resolved.alias:
         return False
     if (
@@ -2357,7 +2355,7 @@ def policy_enables_managed_submit(
     """Whether a target policy selects managed submission/shared semantics.
 
     A config v2 canonical target has queues (and usually a resource pool or
-    fixed queues); an empty policy preserves the legacy target behavior.
+    fixed queues).
     """
     if policy is None:
         return False
@@ -3550,10 +3548,10 @@ def build_setup_digest_for(
     included: the queue ``compute`` hooks for a compute-node build and the
     queue ``login`` hooks for a login build.  Non-selected hooks (runtime-only
     for that build location) are deliberately excluded so editing them does not
-    force an image rebuild.  A legacy profile without queue provision-env uses
-    the target bundle ``provision-env`` lines for the login stage.
+    force an image rebuild.  A profile without queue provision-env uses the
+    target bundle ``provision-env`` lines for the login stage.
     """
-    stage = "compute-node" if build_location == "compute-node" else build_location
+    stage = build_location
     if stage not in ("login", "compute"):
         raise PlanInvalid("build_location must be login or compute")
     provision_env = getattr(profile, "provision_env", None) if profile is not None else None
@@ -4830,7 +4828,7 @@ def _capabilities_v2(
         helper_protocol=HELPER_PROTOCOL_VERSION,
         capability_version=CAPABILITY_VERSION,
         queue_environments=True,
-        config_versions=(1, 2),
+        config_versions=(2,),
         environment_support=environment_support,
         presets=presets_view,
     )
@@ -4847,51 +4845,22 @@ def _capabilities(
     if target_config is None:
         raise _not_found()
     client_config = snapshot.config.clients.get(principal)
+    client_policy = _client_policy_for(snapshot, principal)
     if client_config is None or not (
-        client_config.may_access(target)
-        or (
-            snapshot.config_version == 2
-            and target in (_client_policy_for(snapshot, principal).access)
-        )
+        client_config.may_access(target) or target in client_policy.access
     ):
         raise PolicyDenied("target access denied")
     policy = _target_policy_for(snapshot, target)
-    client_policy = _client_policy_for(snapshot, principal)
-    if policy.queues and snapshot.config_version != 2:
-        raise UnsupportedFeature(
-            "managed Slurm queues require 'config-version = 2' in the entry "
-            "config file"
-        )
-    if snapshot.config_version == 2 and policy.queues:
-        return _capabilities_v2(
-            snapshot,
-            principal,
-            target,
-            target_config,
-            client_config,
-            policy,
-            client_policy,
-            environment_support=environment_support,
-        )
-    # Legacy / non-queue targets expose only the historical preview/submit
-    # surface; all queue, inspection, draft and grant features require config v2.
-    return CapabilitySet(
-        target=target,
-        policy_revision=snapshot.revision,
-        operations=frozenset({"preview", "submit"}),
-        inspect_operations=frozenset(),
-        queue_profiles=MappingProxyType({}),
-        drafts=False,
-        scheduler_test=False,
-        shared_create=False,
-        shared_queue=None,
-        helper_protocol=HELPER_PROTOCOL_VERSION,
-        capability_version=CAPABILITY_VERSION,
-        queue_environments=False,
-        config_versions=(1, 2),
+    return _capabilities_v2(
+        snapshot,
+        principal,
+        target,
+        target_config,
+        client_config,
+        policy,
+        client_policy,
         environment_support=environment_support,
     )
-
 
 def _check_test_policy_common(
     test_policy: TestPolicy,
@@ -4906,7 +4875,7 @@ def _check_test_policy_common(
         association.use_site_account or association.use_site_qos
     ) and not site_default_authorized:
         # Only an explicit queue-profile site-default selection authorizes the
-        # scheduler default for tests; inferred legacy omissions stay denied.
+        # scheduler default for tests; inferred omissions stay denied.
         raise PolicyDenied("scheduler testing is not permitted for this association")
     if test_policy.pairs is not None:
         allowed_pairs = set(test_policy.pairs)
@@ -4963,55 +4932,7 @@ def _check_test_policy_common(
         raise PlanInvalid("test request exceeds permitted bounds")
 
 
-def _legacy_association_and_partition(
-    target_config: TargetConfig,
-) -> tuple[Association, str, int, Mapping[str, SlurmStageConfig]]:
-    slurm = target_config.slurm
-    if slurm is None:
-        stages: Mapping[str, SlurmStageConfig] = MappingProxyType({})
-        return (
-            Association(
-                account=None,
-                use_site_account=True,
-                qos=None,
-                use_site_qos=True,
-            ),
-            "",
-            0,
-            stages,
-        )
-    stages = MappingProxyType({"sbatch": slurm.sbatch, "srun": slurm.srun})
-    sbatch = slurm.sbatch
-    account = sbatch.account
-    qos_raw = sbatch.options.get("qos")
-    qos = qos_raw if isinstance(qos_raw, str) and qos_raw else None
-    partition_raw = sbatch.options.get("partition")
-    partition = (
-        partition_raw if isinstance(partition_raw, str) else ""
-    )
-    walltime_minutes = 0
-    time_raw = sbatch.options.get("time")
-    if isinstance(time_raw, str):
-        try:
-            walltime_minutes = parse_duration_minutes_exact(
-                time_raw, where="target time"
-            )
-        except ConfigError:
-            walltime_minutes = 0
-    return (
-        Association(
-            account=account,
-            use_site_account=account is None,
-            qos=qos,
-            use_site_qos=qos is None,
-        ),
-        partition,
-        walltime_minutes,
-        stages,
-    )
-
-
-def _legacy_node_shape(target_config: TargetConfig, *, strict: bool) -> NodeShape:
+def _target_node_shape(target_config: TargetConfig, *, strict: bool) -> NodeShape:
     node = target_config.node
     if node is None:
         return NodeShape(cpus=0, gpus=0, memory_mib=0)
@@ -5026,49 +4947,6 @@ def _legacy_node_shape(target_config: TargetConfig, *, strict: bool) -> NodeShap
                 raise
             memory = 0
     return NodeShape(cpus=cpus, gpus=gpus, memory_mib=memory)
-
-
-def _compute_legacy_values(
-    target_config: TargetConfig,
-    normalized_overrides: Mapping[str, object],
-) -> dict[str, object]:
-    try:
-        allocation_module.validate_conflicts(target_config)
-        resolved = allocation_module.compute_plan(
-            target_config, dict(normalized_overrides)
-        )
-    except ConfigError as exc:
-        raise PlanInvalid(str(exc)) from exc
-    except AssertionError as exc:
-        raise PlanInvalid("the effective plan does not render to valid flags") from exc
-    association, partition, configured_minutes, stages = _legacy_association_and_partition(
-        target_config
-    )
-    node_shape = _legacy_node_shape(target_config, strict=False)
-    nodes = resolved.nodes
-    if nodes <= 0:
-        raise PlanInvalid("requested node count is out of range")
-    gpus_per = resolved.gpus_per_node if resolved.gpus_per_node is not None else 0
-    cpus_per = resolved.cpus_per_node if resolved.cpus_per_node is not None else 0
-    mem_per = resolved.memory_per_node_mib if resolved.memory_per_node_mib is not None else 0
-    total_gpus = nodes * gpus_per
-    total_cpus = nodes * cpus_per
-    total_memory = nodes * mem_per
-    return {
-        "resolved": resolved,
-        "resources": ResourceVector(
-            nodes=nodes,
-            gpus=total_gpus,
-            cpus=total_cpus,
-            memory_mib=total_memory,
-        ),
-        "allocation_mode": resolved.mode,
-        "association": association,
-        "partition": partition,
-        "node_shape": node_shape,
-        "configured_walltime_minutes": configured_minutes,
-        "stages": stages,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -5672,15 +5550,9 @@ def resolve_effective_plan(
     target_policy = _target_policy_for(snapshot, resolution.physical_target)
     client_policy = _client_policy_for(snapshot, request.principal)
     profiled = bool(target_policy.queues)
-    if profiled and snapshot.config_version != 2:
+    if not profiled:
         raise UnsupportedFeature(
-            "managed Slurm queues require 'config-version = 2' in the entry "
-            "config file"
-        )
-    canonical = snapshot.config_version == 2 and profiled
-    if not canonical and effective_request.environment is not None:
-        raise _invalid_request(
-            "environment selection is not supported for this target"
+            "managed Slurm plans require a config v2 canonical queue target"
         )
     if is_alias:
         resolved_preset = resolution.resolved_preset
@@ -5709,7 +5581,7 @@ def resolve_effective_plan(
     intent_digest = _intent_digest_for(
         effective_request,
         normalized,
-        include_environment=canonical,
+        include_environment=True,
         selector=selector_value,
         preset_alias=preset_alias_value,
         preset_binding_digest=preset_binding_digest_value,
@@ -5717,77 +5589,39 @@ def resolve_effective_plan(
         preset_parent_chain=preset_parent_chain_value,
     )
 
-    if canonical:
-        fields, shared = _resolve_canonical_plan(
-            snapshot,
-            effective_request,
-            mode,
-            normalized,
-            target_config,
-            target_policy,
-            client_policy,
-            client_config,
-            scope=scope,
-        )
-        queue_value = fields["queue"]
-        partition = fields["partition"]
-        association = fields["association"]
-        node_shape = fields["node_shape"]
-        resources = fields["resources"]
-        allocation_mode = fields["allocation_mode"]
-        stages = fields["stages"]
-        resolved = fields["resolved"]
-        derived = fields["derived"]
-        walltime_minutes = fields["walltime_minutes"]
-        environment_value = fields["environment"]
-        deployment_id = fields["deployment_id"]
-        deployment_digest = fields["deployment_digest"]
-        recipe_build_revision = fields["recipe_build_revision"]
-        container_user = fields["container_user"]
-        root_mode_value = fields["root_mode"]
-        clean_image = fields["clean_image"]
-        image_digest = fields["image_digest"]
-        home_base = fields["home_base"]
-        defaults_origin = fields["defaults_origin"]
-        requested_selectors = _requested_selectors_for(effective_request)
-        queue_limits_value = fields.get("queue_limits")
-    else:
-        # Legacy unprofiled target path (versionless non-policy Slurm/Docker
-        # targets and v2 non-Slurm targets).  No queue policy is synthesized.
-        if effective_request.queue is not None:
-            raise _not_found()
-        if mode == "test":
-            raise PolicyDenied("scheduler testing is not enabled")
-        values = _compute_legacy_values(target_config, overrides)
-        partition = values["partition"]
-        association = values["association"]
-        node_shape = values["node_shape"]
-        resources = values["resources"]
-        allocation_mode = values["allocation_mode"]
-        stages = values["stages"]
-        resolved = values["resolved"]
-        derived = target_config
-        configured_minutes = values["configured_walltime_minutes"]
-        if requested_minutes is not None:
-            walltime_minutes = int(requested_minutes)
-        elif isinstance(configured_minutes, int) and configured_minutes > 0:
-            walltime_minutes = configured_minutes
-        else:
-            walltime_minutes = 0
-        queue_value = None
-        environment_value = None
-        deployment_id = None
-        deployment_digest = None
-        recipe_build_revision = None
-        container_user = None
-        root_mode_value = None
-        clean_image = None
-        image_digest = None
-        home_base = None
-        defaults_origin = _empty_map()
-        requested_selectors = _empty_map()
-        queue_limits_value = None
-        shared = effective_request.kind == "shared"
+    fields, shared = _resolve_canonical_plan(
+        snapshot,
+        effective_request,
+        mode,
+        normalized,
+        target_config,
+        target_policy,
+        client_policy,
+        client_config,
+        scope=scope,
+    )
+    queue_value = fields["queue"]
+    partition = fields["partition"]
+    association = fields["association"]
+    node_shape = fields["node_shape"]
+    resources = fields["resources"]
+    allocation_mode = fields["allocation_mode"]
+    stages = fields["stages"]
+    resolved = fields["resolved"]
+    derived = fields["derived"]
+    walltime_minutes = fields["walltime_minutes"]
+    environment_value = fields["environment"]
+    deployment_id = fields["deployment_id"]
+    deployment_digest = fields["deployment_digest"]
+    recipe_build_revision = fields["recipe_build_revision"]
+    container_user = fields["container_user"]
+    root_mode_value = fields["root_mode"]
+    clean_image = fields["clean_image"]
+    image_digest = fields["image_digest"]
+    home_base = fields["home_base"]
+    defaults_origin = fields["defaults_origin"]
+    requested_selectors = _requested_selectors_for(effective_request)
+    queue_limits_value = fields.get("queue_limits")
 
     runtime = (
         target_config.container.runtime
@@ -6254,7 +6088,7 @@ def _check_plan_consistency(
 ) -> None:
     if not isinstance(resolved, ResolvedPlan) or not isinstance(target, TargetConfig):
         raise PlanInvalid("effective plan is not renderable")
-    shape = _legacy_node_shape(target, strict=managed)
+    shape = _target_node_shape(target, strict=managed)
     if (
         shape.cpus != plan.node_shape.cpus
         or shape.gpus != plan.node_shape.gpus
@@ -7107,8 +6941,8 @@ def _verify_rendered_against_plan(
         else allocation_module.manual_resource_owners(srun_stage.options)
     )
 
-    # Fixed resource requests must match the resolved per-node values (legacy
-    # manual-owner suppression stays allowed only on unprofiled targets).
+    # Fixed resource requests must match the resolved per-node values
+    # (manual-owner suppression is allowed only for unmanaged plans).
     if "nodes" not in sbatch_owners:
         node_matches = _matches(sbatch_items, "nodes")
         if len(node_matches) != 1:

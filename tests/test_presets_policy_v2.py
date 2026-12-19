@@ -64,7 +64,45 @@ from compute_mcp.slurm_policy import (
     _reconstruct_target_and_resolved,
 )
 
-from test_slurm_draft_v2 import base_v2_raw
+import test_slurm_draft_v2 as _draft_fixture
+
+_FLAT_TO_NESTED_KEYS = {
+    "max-nodes": "nodes",
+    "max-time": "time",
+    "max-gpus-per-node": "gpus-per-node",
+    "max-cpus-per-node": "cpus-per-node",
+    "max-mem-per-node": "mem-per-node",
+}
+
+
+def _canonicalize_raw(raw: dict) -> dict:
+    for target in raw.get("targets", {}).values():
+        if not isinstance(target, dict):
+            continue
+        slurm = target.get("slurm")
+        if isinstance(slurm, dict):
+            for stage in ("sbatch", "srun"):
+                mapping = slurm.pop(f"{stage}-map", None)
+                if mapping is not None:
+                    slurm.setdefault(stage, {})["mapping"] = mapping
+        for queue in target.get("queues", {}).values():
+            if not isinstance(queue, dict) or "limits" in queue:
+                continue
+            flat = {
+                key: queue.pop(key)
+                for key in list(queue)
+                if key in _FLAT_TO_NESTED_KEYS
+            }
+            if flat:
+                queue["limits"] = {
+                    _FLAT_TO_NESTED_KEYS[key]: value
+                    for key, value in flat.items()
+                }
+    return raw
+
+
+def base_v2_raw() -> dict:
+    return _canonicalize_raw(_draft_fixture.base_v2_raw())
 
 PIN_A = "SHA256:" + "A" * 43
 PIN_C = "SHA256:" + "C" * 43
@@ -219,11 +257,13 @@ def _cpu_only_raw() -> dict:
     target["allocation"]["max-nodes"] = 1
     queue = target["queues"]["q-v100"]
     queue["node"] = {"cpus": 16, "gpus": 0, "memory": "64000M"}
-    queue["max-nodes"] = 1
-    queue["max-gpus-per-node"] = 0
-    queue["max-cpus-per-node"] = 16
-    queue["max-mem-per-node"] = "64000M"
-    queue["max-time"] = "04:00:00"
+    queue["limits"] = {
+        "nodes": 1,
+        "time": "04:00:00",
+        "gpus-per-node": 0,
+        "cpus-per-node": 16,
+        "mem-per-node": "64000M",
+    }
     queue["default-time"] = "01:00:00"
     queue["allocation"] = {
         "single-node": "cpu-proportional",
@@ -241,11 +281,13 @@ def _cpu_only_raw() -> dict:
     queue["environments"] = copy.deepcopy(cpu_env)
     h100 = target["queues"]["q-h100"]
     h100["node"] = {"cpus": 16, "gpus": 0, "memory": "64000M"}
-    h100["max-nodes"] = 1
-    h100["max-gpus-per-node"] = 0
-    h100["max-cpus-per-node"] = 16
-    h100["max-mem-per-node"] = "64000M"
-    h100["max-time"] = "04:00:00"
+    h100["limits"] = {
+        "nodes": 1,
+        "time": "04:00:00",
+        "gpus-per-node": 0,
+        "cpus-per-node": 16,
+        "mem-per-node": "64000M",
+    }
     h100["default-time"] = "01:00:00"
     h100["allocation"] = {
         "single-node": "cpu-proportional",
@@ -1179,7 +1221,7 @@ def test_open_alias_intersects_direct_authorization_and_queue_lock():
 def test_open_and_fixed_candidates_match_discovery_capabilities_and_preview():
     raw = _base_raw()
     h100 = raw["targets"]["rosi"]["queues"]["q-h100"]
-    h100["max-nodes"] = 2
+    h100["limits"]["nodes"] = 2
     h100_env = h100["environments"]["development"]
     for partial_key in ("gpus-per-node", "cpus-per-node", "mem-per-node"):
         h100_env.pop(partial_key, None)

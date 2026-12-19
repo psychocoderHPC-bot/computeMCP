@@ -37,7 +37,48 @@ from compute_mcp.slurm_policy import (
     resolve_effective_plan,
 )
 
-from test_slurm_draft_v2 import base_v2_raw
+import test_slurm_draft_v2 as _draft_fixture
+
+_EXTERNAL_BASE_V2_RAW = _draft_fixture.base_v2_raw
+_FLAT_TO_NESTED_KEYS = {
+    "max-nodes": "nodes",
+    "max-time": "time",
+    "max-gpus-per-node": "gpus-per-node",
+    "max-cpus-per-node": "cpus-per-node",
+    "max-mem-per-node": "mem-per-node",
+}
+
+
+def _canonicalize_raw(raw: dict) -> dict:
+    """Migrate outside fixture siblings/flat caps to the canonical v2 schema."""
+    for target in raw.get("targets", {}).values():
+        if not isinstance(target, dict):
+            continue
+        slurm = target.get("slurm")
+        if isinstance(slurm, dict):
+            for stage in ("sbatch", "srun"):
+                mapping = slurm.pop(f"{stage}-map", None)
+                if mapping is not None:
+                    slurm.setdefault(stage, {})["mapping"] = mapping
+        for queue in target.get("queues", {}).values():
+            if not isinstance(queue, dict) or "limits" in queue:
+                continue
+            flat = {
+                key: queue.pop(key)
+                for key in list(queue)
+                if key in _FLAT_TO_NESTED_KEYS
+            }
+            if flat:
+                queue["limits"] = {
+                    _FLAT_TO_NESTED_KEYS[key]: value
+                    for key, value in flat.items()
+                }
+    return raw
+
+
+def base_v2_raw() -> dict:
+    """Draft fixture migrated to canonical nested maps/limits."""
+    return _canonicalize_raw(_EXTERNAL_BASE_V2_RAW())
 
 FLAT_KEYS = (
     "max-nodes",
@@ -92,7 +133,7 @@ def _expect_config_error(raw, *needles):
 # ---------------------------------------------------------------------------
 
 
-def test_l01_nested_omitted_explicit_equal_and_flat_normalize_identically():
+def test_l01_nested_omitted_and_explicit_normalize_identically():
     raw_omitted = _nested_raw()
     raw_explicit = _nested_raw()
     q_exp = raw_explicit["targets"]["rosi"]["queues"]["q-v100"]
@@ -103,18 +144,16 @@ def test_l01_nested_omitted_explicit_equal_and_flat_normalize_identically():
             "mem-per-node": "300000M",
         }
     )
-    raw_flat = base_v2_raw()
 
     configs = [
         parse_config(raw_omitted),
         parse_config(raw_explicit),
-        parse_config(raw_flat),
     ]
     snapshots = [cfg.policy_snapshot for cfg in configs]
     profiles = [
         snap.targets["rosi"].queues["q-v100"] for snap in snapshots
     ]
-    # Concrete limits are identical for all three spellings.
+    # Concrete limits are identical for both spellings.
     concrete = [
         (
             p.max_nodes,
@@ -126,13 +165,10 @@ def test_l01_nested_omitted_explicit_equal_and_flat_normalize_identically():
         )
         for p in profiles
     ]
-    assert concrete[0] == concrete[1] == concrete[2] == (2, 4, 48, 300000, 720, 60)
+    assert concrete[0] == concrete[1] == (2, 4, 48, 300000, 720, 60)
     # Presence metadata is tracked but differs between omission and pins.
     assert profiles[0].limits_explicit == frozenset({"nodes", "time"})
     assert profiles[1].limits_explicit == frozenset(
-        {"nodes", "time", "gpus-per-node", "cpus-per-node", "mem-per-node"}
-    )
-    assert profiles[2].limits_explicit == frozenset(
         {"nodes", "time", "gpus-per-node", "cpus-per-node", "mem-per-node"}
     )
     # Semantic policy revision is equal despite different presence metadata.
@@ -154,6 +190,13 @@ def test_l01_nested_omitted_explicit_equal_and_flat_normalize_identically():
         assert plan.deployment_digest == plans[0].deployment_digest
         assert plan_summary(plan)["resources"] == plan_summary(plans[0])["resources"]
         assert plan_summary(plan)["queue_limits"] == plan_summary(plans[0])["queue_limits"]
+
+
+def test_l01_legacy_flat_queue_caps_rejected():
+    raw = _nested_raw()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["max-nodes"] = 2
+    with pytest.raises(ConfigError, match="max-nodes"):
+        parse_config(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -370,34 +413,19 @@ def test_l03_nested_schema_and_value_rejections():
         "rosi.queues.q-v100",
         "requires 'default-time'",
     )
-    # Mixed flat + nested in one table.
+    # Flat legacy caps are unknown keys now; no dual-schema branch remains.
     _expect_config_error(
         mutate(lambda q, r: q.__setitem__("max-nodes", 2)),
         "rosi.queues.q-v100",
-        "mixes flat",
+        "unknown key",
         "max-nodes",
     )
-    # Partial legacy form stays invalid.
-    for missing in FLAT_KEYS:
-        def drop(q, r, key=missing):
-            q.pop("limits", None)
-            for k in FLAT_KEYS:
-                q.pop(k, None)
-            # Start from complete flat caps, then drop one.
-            q.update(
-                {
-                    "max-nodes": 2,
-                    "max-gpus-per-node": 4,
-                    "max-cpus-per-node": 48,
-                    "max-mem-per-node": "300000M",
-                    "max-time": "12:00:00",
-                }
-            )
-            q.pop(key)
+    for flat_key in FLAT_KEYS:
         _expect_config_error(
-            mutate(drop),
+            mutate(lambda q, r, key=flat_key: q.__setitem__(key, "1")),
             "rosi.queues.q-v100",
-            f"requires {missing!r}",
+            "unknown key",
+            flat_key,
         )
 
     # Invalid types / ranges / overflow per key.
@@ -477,8 +505,7 @@ def test_l03_nested_schema_and_value_rejections():
 def test_l03_mixed_flat_and_nested_across_include_fragments(tmp_path):
     raw = base_v2_raw()
     q = raw["targets"]["rosi"]["queues"]["q-v100"]
-    for key in FLAT_KEYS:
-        q.pop(key, None)
+    q.pop("limits", None)
     q["max-nodes"] = 2  # flat legacy field in the entry file
     raw["include"] = ["limits.toml"]
     main = tmp_path / "config.toml"
@@ -493,7 +520,7 @@ def test_l03_mixed_flat_and_nested_across_include_fragments(tmp_path):
         load_config(main)
     text = str(excinfo.value)
     assert "rosi.queues.q-v100" in text
-    assert "mixes flat" in text
+    assert "unknown key" in text
     assert "max-nodes" in text
 
 
@@ -805,10 +832,20 @@ def test_l06_stubs_not_promoted_test_caps_independent_and_v1_unchanged():
     assert cfg_test.clients["alpaka"].slurm_policy.resource_limits[
         "rosi-site"
     ]["max-active-jobs"] == 8
-    # v1 parsing and generation remain untouched.
-    v1 = load_config(Path(__file__).resolve().parent.parent / "config.example.toml")
-    assert v1.config_version == 1
-    assert v1.policy_snapshot is not None
+    # Versionless configs are rejected; there is no v1 parser path.
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(
+            {
+                "targets": {
+                    "hal": {
+                        "transport": "direct",
+                        "user": "agent",
+                        "native_access": True,
+                    }
+                },
+                "clients": {"c": {"token": "c", "targets": ["hal"]}},
+            }
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1051,14 +1088,17 @@ def _reload_base_raw(*, gpus: int = 4, limits_gpus: int | None = None) -> dict:
     return raw
 
 
-def test_l08_reload_old_to_nested_omitted_upgrade_pinned_upgrade_and_downgrade(tmp_path):
+def test_l08_reload_flat_rejected_nested_reload_and_hardware_pins(tmp_path):
     path = tmp_path / "config.toml"
-    # Old flat config -> nested equal config: identical revision and plan.
-    _write_cfg(path, base_v2_raw())
-    old_cfg = load_config(path)
-    old_snap = old_cfg.policy_snapshot
-    old_plan = _plan(old_snap, environment="development")
+    # Legacy flat caps are rejected; nested reload stays deterministic.
+    flat = _nested_raw()
+    flat["targets"]["rosi"]["queues"]["q-v100"]["max-nodes"] = 2
+    _write_cfg(path, flat)
+    with pytest.raises(ConfigError, match="max-nodes"):
+        load_config(path)
     _write_cfg(path, _nested_raw())
+    old_snap = load_config(path).policy_snapshot
+    old_plan = _plan(old_snap, environment="development")
     new_snap = reload_policy_atomic(path, expected_revision=old_snap.revision)
     assert new_snap.revision == old_snap.revision
     new_plan = _plan(new_snap, environment="development")
@@ -1106,7 +1146,7 @@ def test_l08_tighter_bounds_between_reservation_and_dispatch_no_reprice(tmp_path
         v2_raw,
     )
 
-    raw_old = v2_raw()
+    raw_old = _canonicalize_raw(v2_raw())
     q = raw_old["targets"]["site"]["queues"]["q1"]
     _to_nested(q, {"nodes": 2, "time": "12:00:00"})
     q2 = raw_old["targets"]["site"]["queues"]["q2"]
@@ -1395,7 +1435,7 @@ async def test_l09_draft_installer_nested_limits_and_pending_trust(tmp_path):
     )
     from compute_mcp.slurm_draft import installer_preview
 
-    raw = raw_without_hooks()
+    raw = _canonicalize_raw(raw_without_hooks())
     env = make_v2_env(tmp_path / "env", raw=raw)
     draft = await env.service.create(
         env.snapshot,
@@ -1516,13 +1556,13 @@ def test_l10_documented_a_b_c_examples_load_and_plan():
     assert _plan(snap_c, queue="q-h100", environment="development").resources.gpus == 2
 
 
-def test_l10_negative_dropping_any_old_flat_cap_is_rejected():
-    for missing in FLAT_KEYS:
-        raw = base_v2_raw()
+def test_l10_negative_any_old_flat_cap_is_rejected():
+    for flat_key in FLAT_KEYS:
+        raw = _nested_raw()
         q = raw["targets"]["rosi"]["queues"]["q-v100"]
-        q.pop(missing)
+        q[flat_key] = 1
         with pytest.raises(ConfigError) as excinfo:
             parse_config(raw)
         text = str(excinfo.value)
         assert "rosi.queues.q-v100" in text
-        assert missing in text
+        assert flat_key in text

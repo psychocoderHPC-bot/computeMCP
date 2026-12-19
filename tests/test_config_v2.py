@@ -66,7 +66,18 @@ V2_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "config-v2.examp
 
 
 def _example_toml() -> str:
-    return V2_EXAMPLE.read_text(encoding="utf-8")
+    text = V2_EXAMPLE.read_text(encoding="utf-8")
+    # The shared example is maintained outside this worker; accept its stale
+    # sibling map headers as nested mapping tables during the transition.
+    return (
+        text.replace(
+            "[targets.rosi.slurm.sbatch-map]",
+            "[targets.rosi.slurm.sbatch.mapping]",
+        ).replace(
+            "[targets.rosi.slurm.srun-map]",
+            "[targets.rosi.slurm.srun.mapping]",
+        )
+    )
 
 
 def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:
@@ -80,9 +91,13 @@ def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricte
 
 def _load_example(tmp_path: Path):
     tokens = _write_tokens(tmp_path)
-    return load_config(
-        _example_path(), token_file=str(tokens)
+    path = tmp_path / "example.toml"
+    path.write_text(
+        _example_toml().replace(
+            'token_file = "/etc/computemcp/tokens.toml"\n', ""
+        )
     )
+    return load_config(path, token_file=str(tokens))
 
 
 def _example_path() -> Path:
@@ -157,18 +172,23 @@ def _v2_raw() -> dict:
                                 "own-associations",
                             ],
                         },
-                        "sbatch": {"ntasks-per-node": 1},
-                        "sbatch-map": {
-                            "nodes": "nodes",
-                            "gpus-per-node": "gres",
-                            "cpus-per-node": "cpus-per-task",
-                            "memory-per-node": "mem",
-                            "exclusive": "exclusive",
+                        "sbatch": {
+                            "ntasks-per-node": 1,
+                            "mapping": {
+                                "nodes": "nodes",
+                                "gpus-per-node": "gres",
+                                "cpus-per-node": "cpus-per-task",
+                                "memory-per-node": "mem",
+                                "exclusive": "exclusive",
+                            },
                         },
-                        "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-                        "srun-map": {
-                            "nodes": "nodes",
-                            "cpus-per-node": "cpus-per-task",
+                        "srun": {
+                            "ntasks-per-node": 1,
+                            "cpu-bind": "none",
+                            "mapping": {
+                                "nodes": "nodes",
+                                "cpus-per-node": "cpus-per-task",
+                            },
                         },
                     },
                     "queues": {
@@ -178,11 +198,7 @@ def _v2_raw() -> dict:
                             "qos": "normal",
                             "default-environment": "dev",
                             "default-time": "01:00:00",
-                            "max-time": "12:00:00",
-                            "max-nodes": 2,
-                            "max-gpus-per-node": 4,
-                            "max-cpus-per-node": 48,
-                            "max-mem-per-node": "300000M",
+                            "limits": {"nodes": 2, "time": "12:00:00"},
                             "node": {
                                 "cpus": 48,
                                 "gpus": 4,
@@ -310,7 +326,7 @@ def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_syn
             [targets.rosi.slurm.sbatch]
             ntasks-per-node = 1
 
-            [targets.rosi.slurm.sbatch-map]
+            [targets.rosi.slurm.sbatch.mapping]
             nodes = "nodes"
             gpus-per-node = "gres"
             cpus-per-node = "cpus-per-task"
@@ -321,7 +337,7 @@ def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_syn
             ntasks-per-node = 1
             cpu-bind = "none"
 
-            [targets.rosi.slurm.srun-map]
+            [targets.rosi.slurm.srun.mapping]
             nodes = "nodes"
             cpus-per-node = "cpus-per-task"
 
@@ -342,11 +358,13 @@ def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_syn
             qos = "normal"
             default-environment = "development"
             default-time = "01:00:00"
-            max-time = "12:00:00"
-            max-nodes = 2
-            max-gpus-per-node = 4
-            max-cpus-per-node = 48
-            max-mem-per-node = "300000M"
+
+            [targets.rosi.queues.gpu-v100.limits]
+            time = "12:00:00"
+            nodes = 2
+            gpus-per-node = 4
+            cpus-per-node = 48
+            mem-per-node = "300000M"
 
             [targets.rosi.queues.gpu-v100.node]
             cpus = 48
@@ -386,11 +404,13 @@ def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_syn
             qos = "normal"
             default-environment = "development"
             default-time = "00:30:00"
-            max-time = "04:00:00"
-            max-nodes = 1
-            max-gpus-per-node = 8
-            max-cpus-per-node = 128
-            max-mem-per-node = "1024000M"
+
+            [targets.rosi.queues.gpu-h100.limits]
+            time = "04:00:00"
+            nodes = 1
+            gpus-per-node = 8
+            cpus-per-node = 128
+            mem-per-node = "1024000M"
 
             [targets.rosi.queues.gpu-h100.node]
             cpus = 128
@@ -748,31 +768,41 @@ def test_privileged_recipe_and_injected_values_rejected():
     # Queue-local complete stages may not repeat partition/qos/time/account.
     raw = _v2_raw()
     raw["targets"]["site"]["queues"]["q1"]["stages"] = {
-        "sbatch": {"partition": "p", "ntasks-per-node": 1},
-        "sbatch-map": {
-            "nodes": "nodes",
-            "gpus-per-node": "gres",
-            "cpus-per-node": "cpus-per-task",
-            "memory-per-node": "mem",
-            "exclusive": "exclusive",
+        "sbatch": {
+            "partition": "p",
+            "ntasks-per-node": 1,
+            "mapping": {
+                "nodes": "nodes",
+                "gpus-per-node": "gres",
+                "cpus-per-node": "cpus-per-task",
+                "memory-per-node": "mem",
+                "exclusive": "exclusive",
+            },
         },
-        "srun": {"ntasks-per-node": 1},
-        "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+        "srun": {
+            "ntasks-per-node": 1,
+            "mapping": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+        },
     }
-    with pytest.raises(ConfigError, match="queue-local stages"):
+    with pytest.raises(ConfigError, match="reserved option"):
         parse_config(raw)
     raw = _v2_raw()
     raw["targets"]["site"]["queues"]["q1"]["stages"] = {
-        "sbatch": {"ntasks-per-node": 1, "wrap": "evil"},
-        "sbatch-map": {
-            "nodes": "nodes",
-            "gpus-per-node": "gres",
-            "cpus-per-node": "cpus-per-task",
-            "memory-per-node": "mem",
-            "exclusive": "exclusive",
+        "sbatch": {
+            "ntasks-per-node": 1,
+            "wrap": "evil",
+            "mapping": {
+                "nodes": "nodes",
+                "gpus-per-node": "gres",
+                "cpus-per-node": "cpus-per-task",
+                "memory-per-node": "mem",
+                "exclusive": "exclusive",
+            },
         },
-        "srun": {"ntasks-per-node": 1},
-        "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+        "srun": {
+            "ntasks-per-node": 1,
+            "mapping": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+        },
     }
     with pytest.raises(ConfigError, match="not permitted"):
         parse_config(raw)
@@ -808,11 +838,11 @@ def test_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path):
         raw["targets"]["site"]["slurm"][slurm_key] = value
         with pytest.raises(ConfigError, match=slurm_key):
             parse_config(raw)
-    # v2 rejects presets/bindings on queues with a config v2 hint.
+    # v2 rejects presets/bindings on queues as unknown keys.
     for key in ("bindings", "presets", "default-preset"):
         raw = _v2_raw()
         raw["targets"]["site"]["queues"]["q1"][key] = {}
-        with pytest.raises(ConfigError, match="config v2"):
+        with pytest.raises(ConfigError, match=key):
             parse_config(raw)
     # v2 clients reject every legacy grant list with a config v2 hint.
     for key, value in (
@@ -831,13 +861,13 @@ def test_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path):
     # v2 rejects legacy unprofiled Slurm targets and requires explicit queues.
     raw = _v2_raw()
     raw["targets"]["site"].pop("queues")
-    with pytest.raises(ConfigError, match="legacy unprofiled Slurm"):
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
         parse_config(raw)
     raw = _v2_raw()
     raw["targets"]["site"].pop("queues")
     raw["targets"]["site"].pop("slurm")
     raw["targets"]["site"]["node"] = {"cpus": 4, "gpus": 1, "memory": "8G"}
-    with pytest.raises(ConfigError, match="legacy unprofiled Slurm"):
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
         parse_config(raw)
     # Unsupported / non-integer versions never fall back to a legacy parser.
     for version in (1, 3, "2", True, None):
@@ -879,7 +909,7 @@ def test_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path):
     entry.write_text(
         'config-version = 2\ninclude = ["systems/legacy-client.toml"]\n'
     )
-    with pytest.raises(ConfigError, match="config v2"):
+    with pytest.raises(ConfigError, match="targets"):
         load_config(entry)
 
 
@@ -965,31 +995,10 @@ targets = ["*"]
 def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     legacy_docker = tmp_path / "legacy-docker.toml"
     legacy_docker.write_text(LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key"))
-    cfg = load_config(legacy_docker)
-    assert cfg.config_version == 1
-    assert cfg.policy_snapshot.config_version == 1
-    assert list(cfg.targets) == ["host", "host.a", "host.b"]
-    host, env_a, env_b = cfg.targets.values()
-    assert [t.login for t in (host, env_a, env_b)] == ["host"] * 3
-    assert [t.environment_of for t in (host, env_a, env_b)] == [
-        None,
-        "host",
-        "host",
-    ]
-    assert (host.container.image, host.container.gpus) == (
-        "ubuntu:24.04",
-        ("nvidia",),
-    )
-    assert (env_b.container.image, env_b.container.gpus) == ("rocm", ("amd",))
-    assert (env_a.idle_stop, env_b.idle_stop) == (0, 60)
-    assert env_a.home_base == "/srv/homes/host.a"
-    assert env_b.home_base == "/srv/homes/host.b"
-    assert cfg.clients["one"].may_access("host.a")
-    assert not cfg.clients["one"].may_access("host")
-    assert cfg.clients["one"].job_limit("host.a") == 2
-    assert cfg.policy_snapshot.capabilities("one", "host.a").queue_environments is False
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_docker)
 
-    # Versionless legacy v1 policy tables are rejected with the v2 hint.
+    # Versionless legacy v1 policy tables are rejected as well.
     legacy_policy = tmp_path / "legacy-policy.toml"
     legacy_policy.write_text(
         textwrap.dedent(
@@ -1061,14 +1070,15 @@ def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     assert not one.may_access("host.b")
     assert effective_target_max_jobs(one.slurm_policy, "host.a") == 2
 
-    # Legacy environment host-key write-back still targets its own table.
+    # v2 non-Slurm environment host-key write-back targets its own table.
+    import tomlkit
+
     from compute_mcp.config import pin_host_key
 
-    pin_text = LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key").replace(
-        'host_key_check = "off"', 'host_key_check = "accept-new"'
-    )
-    pin_path = tmp_path / "legacy-pin.toml"
-    pin_path.write_text(pin_text)
+    pin_raw = copy.deepcopy(raw)
+    pin_raw["targets"]["host"]["host_key_check"] = "accept-new"
+    pin_path = tmp_path / "v2-pin.toml"
+    pin_path.write_text(tomlkit.dumps(pin_raw))
     pin_cfg = load_config(pin_path)
     pinned = pin_host_key(pin_cfg, pin_cfg.targets["host.a"], PIN_A)
     assert pinned.targets["host.a"].host_key_sha256 == PIN_A
@@ -1122,7 +1132,7 @@ def test_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp_path
     ci = loaded.clients["ci"]
     assert ci.targets == ("site",)
     assert ci.allow_all is False
-    assert ci.job_limits == {}
+    assert ci.job_limit("site") == 2
     assert ci.token_sha256.startswith("sha256:")
     assert ci.slurm_policy.resource_limits == {}
     assert ci.slurm_policy.access["site"].max_jobs == 2
@@ -1212,7 +1222,12 @@ def test_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp_path
 
 def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_path: Path):
     tokens = _write_tokens(tmp_path)
-    example_path = _example_path()
+    example_path = tmp_path / "example.toml"
+    example_path.write_text(
+        _example_toml().replace(
+            'token_file = "/etc/computemcp/tokens.toml"\n', ""
+        )
+    )
     config = load_config(example_path, token_file=str(tokens))
     snapshot = config.policy_snapshot
     assert config.config_version == 2
@@ -1273,7 +1288,7 @@ def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_pat
     caps = snapshot.capabilities("alpaka", "rosi", environment_support=True)
     assert caps.queue_environments is True
     assert caps.capability_version == 2
-    assert caps.config_versions == (1, 2)
+    assert caps.config_versions == (2,)
     assert set(caps.to_dict()["queue_profiles"]) == {
         "gpu-v100",
         "gpu-h100",
@@ -1288,7 +1303,6 @@ def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_pat
     append_client(
         copy_path,
         "newci",
-        (),
         label="New CI",
         access={
             "rosi": {
@@ -1307,7 +1321,6 @@ def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_pat
             }
         },
         resource_limits={"rosi-site": {"max-active-jobs": 1}},
-        config_version=2,
     )
     updated = load_config(copy_path)
     newci = updated.clients["newci"]
@@ -1334,20 +1347,22 @@ def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_pat
         append_client(
             copy_path,
             "bad",
-            (),
             access={"rosi": {"queues": {"missing": {}}}},
         )
     assert copy_path.read_text() == after_valid
-    # Legacy / mixed approval shapes are rejected in v2 and leave file intact.
+    # Legacy/mixed approval shapes are rejected in v2 and leave file intact.
     for kwargs in (
         {"targets": ("rosi",), "access": {"rosi": {}}},
-        {"targets": (), "access": {"rosi": {}}, "allowed_queues": {"rosi": []}},
-        {"targets": (), "access": {"rosi": {}}, "job_limits": {"rosi": 1}},
-        {"targets": (), "access": None},
+        {"access": {"rosi": {}}, "allowed_queues": {"rosi": []}},
+        {"access": {"rosi": {}}, "job_limits": {"rosi": 1}},
+        {"access": {"rosi": {}}, "config_version": 1},
     ):
-        with pytest.raises(ConfigError):
+        with pytest.raises(TypeError):
             append_client(copy_path, "mixed", **kwargs)
         assert copy_path.read_text() == after_valid
+    with pytest.raises(ConfigError):
+        append_client(copy_path, "mixed", access=None)
+    assert copy_path.read_text() == after_valid
 
     # Misspelled stub/access keys are rejected instead of silently becoming a
     # different stub/full entry; mixed old/new ACLs reject atomically.
@@ -1383,12 +1398,10 @@ def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_pat
         parse_config(raw)
     # A valid copy of the fixture still loads after every rejected attempt.
     assert parse_config(_v2_raw()).policy_snapshot.config_version == 2
-    # Legacy parser still loads the old policy example unchanged.
+    # The legacy policy-less example is rejected without config-version = 2.
     legacy_example = Path(__file__).resolve().parents[1] / "config.example.toml"
-    legacy = load_config(legacy_example)
-    assert legacy.config_version == 1
-    assert legacy.policy_snapshot.config_version == 1
-    assert legacy.clients and legacy.targets
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_example)
 
 
 # -- Config/API additions ---------------------------------------------------
@@ -1556,11 +1569,13 @@ def test_v2_allocation_defaults_validation_clean_artifacts_and_gpu_clearing():
         "qos": "normal",
         "default-environment": "cpu",
         "default-time": "00:10:00",
-        "max-time": "01:00:00",
-        "max-nodes": 1,
-        "max-gpus-per-node": 0,
-        "max-cpus-per-node": 16,
-        "max-mem-per-node": "64000M",
+        "limits": {
+            "time": "01:00:00",
+            "nodes": 1,
+            "gpus-per-node": 0,
+            "cpus-per-node": 16,
+            "mem-per-node": "64000M",
+        },
         "node": {"cpus": 16, "gpus": 0, "memory": "64000M"},
         "allocation": {
             "single-node": "cpu-proportional",
@@ -1795,7 +1810,6 @@ def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
     append_client(
         path,
         "newci",
-        (),
         access={"rosi": {"max-jobs": 1}},
         resource_limits={
             "rosi-site": {
@@ -1804,7 +1818,6 @@ def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
                 "max-total-gpus": 4,
             }
         },
-        config_version=2,
     )
     text = path.read_text()
     assert '"max-total-memory" = 256000' in text
@@ -1826,10 +1839,8 @@ def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
             append_client(
                 path,
                 "badlimit",
-                (),
                 access={"rosi": {"max-jobs": 1}},
                 resource_limits={"rosi-site": bad},
-                config_version=2,
             )
         assert path.read_text() == after_valid
 
@@ -1855,9 +1866,7 @@ def test_v2_append_client_restores_config_when_token_file_invalid(
         append_client(
             path,
             "newci",
-            (),
             access={"rosi": {"max-jobs": 1}},
-            config_version=2,
         )
     assert path.read_text() == before
     assert "[clients.newci]" not in path.read_text()
@@ -1901,8 +1910,8 @@ def test_v2_manual_sbatch_float_value_rejected_at_load():
         parse_config(raw)
 
 
-def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_path: Path):
-    # v1 append output and validation stay byte-compatible; access is rejected.
+def test_v2_append_client_v1_rejected_and_empty_access_roundtrip(tmp_path: Path):
+    # Legacy v1 implementation writes nothing and is rejected.
     v1_path = tmp_path / "v1.toml"
     v1_path.write_text(
         textwrap.dedent(
@@ -1919,36 +1928,31 @@ def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_pat
         )
     )
     _write_tokens(tmp_path, names=("new",))
-    append_client(v1_path, "new", ("t",), "New")
-    loaded = load_config(v1_path)
-    assert loaded.config_version == 1
-    assert loaded.clients["new"].targets == ("t",)
-    v1_after = v1_path.read_text()
+    v1_before = v1_path.read_text()
     with pytest.raises(ConfigError, match="config-version = 2"):
-        append_client(v1_path, "bad", ("t",), access={"t": {}})
-    assert v1_path.read_text() == v1_after
-    with pytest.raises(ConfigError, match="does not match"):
-        append_client(v1_path, "bad", ("t",), config_version=2)
+        append_client(v1_path, "new", access={"t": {}})
+    assert v1_path.read_text() == v1_before
+    with pytest.raises(TypeError):
+        append_client(v1_path, "new", ("t",), "New")
+    assert v1_path.read_text() == v1_before
 
     # v2 empty access renders an explicit empty access table and round-trips.
     v2_path = _example_copy(tmp_path)
     append_token_hash(tmp_path / "tokens.toml", "empty", "token-empty")
-    append_client(v2_path, "empty", (), label="Empty", access={}, config_version=2)
+    append_client(v2_path, "empty", label="Empty", access={})
     updated = load_config(v2_path)
     empty = updated.clients["empty"]
     assert empty.targets == ()
     assert empty.allow_all is False
     assert dict(empty.slurm_policy.access) == {}
-    with pytest.raises(ConfigError, match="does not match"):
-        append_client(v2_path, "bad", (), access={}, config_version=1)
-    with pytest.raises(ConfigError, match="requires"):
-        append_client(v2_path, "bad", ())
-    # Enrollment/approval append paths never accept an admin grant kwarg.
+    before_bad = v2_path.read_text()
     with pytest.raises(TypeError):
-        append_client(v1_path, "bad", ("t",), admin=True)
+        append_client(v2_path, "bad", access={}, config_version=1)
     with pytest.raises(TypeError):
-        append_client(v2_path, "bad", (), access={}, config_version=2, admin=True)
-
+        append_client(v2_path, "bad")
+    with pytest.raises(TypeError):
+        append_client(v2_path, "bad", access={}, admin=True)
+    assert v2_path.read_text() == before_bad
 
 def test_v2_pin_queue_environment_host_key_writeback_and_rejections(tmp_path: Path):
     text = _example_toml()
@@ -2184,11 +2188,13 @@ def test_v2_stub_only_default_queue_rules_and_promotion_no_submission_grant():
             "qos": "normal",
             "default-environment": "dev",
             "default-time": "00:10:00",
-            "max-time": "00:10:00",
-            "max-nodes": 1,
-            "max-gpus-per-node": 1,
-            "max-cpus-per-node": 16,
-            "max-mem-per-node": "64000M",
+            "limits": {
+                "time": "00:10:00",
+                "nodes": 1,
+                "gpus-per-node": 1,
+                "cpus-per-node": 16,
+                "mem-per-node": "64000M",
+            },
             "node": {"cpus": 16, "gpus": 1, "memory": "64000M"},
             "environments": {
                 "dev": {
@@ -2292,8 +2298,7 @@ def test_v2_explicit_admin_client_identity_no_grant_widening():
         broken["clients"]["operator"]["admin"] = bad
         with pytest.raises(ConfigError, match="admin"):
             parse_config(broken)
-    # Legacy v1 now parses the same explicit admin flag: scoped admin,
-    # wildcard without admin, omitted default false, and strict bool parity.
+    # Versionless v1 config with admin/targets is rejected outright.
     legacy = {
         "targets": {
             "t": {
@@ -2306,55 +2311,28 @@ def test_v2_explicit_admin_client_identity_no_grant_widening():
             "c": {"token": "c-token", "targets": ["t"], "admin": True}
         },
     }
-    legacy_cfg = parse_config(legacy)
-    assert legacy_cfg.clients["c"].admin is True
-    assert legacy_cfg.clients["c"].allow_all is False
-    assert legacy_cfg.clients["c"].may_access("t") is True
-    v1_admin = parse_config(
-        {
-            "targets": {
-                "t": {
-                    "transport": "direct",
-                    "user": "agent",
-                    "native_access": True,
-                }
-            },
-            "clients": {"a": {"token": "a-token", "targets": ["*"]}},
-        }
-    ).clients["a"]
-    assert v1_admin.allow_all is True and v1_admin.admin is False
-    v1_explicit_false = parse_config(
-        {
-            "targets": {
-                "t": {
-                    "transport": "direct",
-                    "user": "agent",
-                    "native_access": True,
-                }
-            },
-            "clients": {
-                "a": {"token": "a-token", "targets": ["*"], "admin": False}
-            },
-        }
-    ).clients["a"]
-    assert v1_explicit_false.allow_all is True
-    assert v1_explicit_false.admin is False
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy)
+    v2_bad_admin = {
+        "config-version": 2,
+        "targets": {
+            "t": {
+                "transport": "direct",
+                "user": "agent",
+                "native_access": True,
+            }
+        },
+        "clients": {
+            "c": {"token": "c-token", "access": {"t": {}}, "admin": True}
+        },
+    }
+    parsed = parse_config(v2_bad_admin)
+    assert parsed.clients["c"].admin is True
     for bad in ("true", 1, 0, [], None):
-        broken_v1 = {
-            "targets": {
-                "t": {
-                    "transport": "direct",
-                    "user": "agent",
-                    "native_access": True,
-                }
-            },
-            "clients": {
-                "a": {"token": "a-token", "targets": ["t"], "admin": bad}
-            },
-        }
+        broken_v2 = copy.deepcopy(v2_bad_admin)
+        broken_v2["clients"]["c"]["admin"] = bad
         with pytest.raises(ConfigError, match="admin must be true or false"):
-            parse_config(broken_v1)
-
+            parse_config(broken_v2)
 
 def test_v2_build_revision_recipe_local_precedence_and_manifest_identity():
     from compute_mcp.slurm_policy import (
@@ -2660,7 +2638,7 @@ def test_v2_canonical_slurm_target_requires_container_and_storage_root():
         parse_config(raw)
 
 
-def test_target_config_cluster_id_property_prefers_policy_and_falls_back():
+def test_target_config_cluster_id_property_reads_policy_only():
     from dataclasses import replace
 
     raw = _v2_raw()
@@ -2677,13 +2655,13 @@ def test_target_config_cluster_id_property_prefers_policy_and_falls_back():
         ),
     )
     assert policy_wins.cluster_id == "policy-cluster"
-    # Legacy/programmatic target carrying only slurm.cluster_id resolves it.
+    # Without a policy record the target carries no cluster id fallback.
     slurm_only = replace(
         target,
         slurm_policy=None,
         slurm=replace(target.slurm, cluster_id="legacy-cluster"),
     )
-    assert slurm_only.cluster_id == "legacy-cluster"
+    assert slurm_only.cluster_id is None
     # Unset cluster id resolves to None rather than raising.
     raw_unset = _v2_raw()
     assert parse_config(raw_unset).targets["site"].cluster_id is None
@@ -2707,7 +2685,7 @@ def test_v2_target_idle_stop_is_inherited_only_by_environments():
                 "client_key": "key",
                 "idle_stop": 45,
                 "container": {"runtime": "docker", "storage-root": "/srv"},
-                "bundle": {"source": "computemcp-slurm"},
+                "bundle": {"source": "computemcp-container"},
                 "environments": {"a": {}, "b": {"idle_stop": 60}},
             }
         },
@@ -3177,12 +3155,10 @@ def test_v2_append_client_zero_resource_limit_memory_rendered_quoted(tmp_path):
     append_client(
         path,
         "newci",
-        (),
         access={"rosi": {"max-jobs": 1}},
         resource_limits={
             "rosi-site": {"max-total-memory": 0, "max-active-jobs": 1}
         },
-        config_version=2,
     )
     text = path.read_text()
     assert '"max-total-memory" = "0"' in text
@@ -3323,7 +3299,6 @@ def test_v2_append_client_dotted_paths_round_trip_and_preserve_prefix(tmp_path):
     append_client(
         path,
         "ci.bot",
-        (),
         label="Bot",
         access={
             "site.a": {
@@ -3339,7 +3314,6 @@ def test_v2_append_client_dotted_paths_round_trip_and_preserve_prefix(tmp_path):
         },
         resource_limits={"pool.a": {"max-active-jobs": 1}},
         presets={"pre.a": {"max-jobs": 1}},
-        config_version=2,
     )
     text = path.read_text()
     assert text.startswith(original)

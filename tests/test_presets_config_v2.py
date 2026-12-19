@@ -90,7 +90,7 @@ fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
 [targets.rosi.slurm.sbatch]
 ntasks-per-node = 1
 
-[targets.rosi.slurm.sbatch-map]
+[targets.rosi.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -101,7 +101,7 @@ exclusive = "exclusive"
 ntasks-per-node = 1
 cpu-bind = "none"
 
-[targets.rosi.slurm.srun-map]
+[targets.rosi.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 
@@ -111,11 +111,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.limits]
+time = "12:00:00"
+nodes = 2
+gpus-per-node = 4
+cpus-per-node = 48
+mem-per-node = "300000M"
 
 [targets.rosi.queues.gpu-v100.node]
 cpus = 48
@@ -142,11 +144,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "00:30:00"
-max-time = "04:00:00"
-max-nodes = 1
-max-gpus-per-node = 8
-max-cpus-per-node = 128
-max-mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.limits]
+time = "04:00:00"
+nodes = 1
+gpus-per-node = 8
+cpus-per-node = 128
+mem-per-node = "1024000M"
 
 [targets.rosi.queues.gpu-h100.node]
 cpus = 128
@@ -765,7 +769,7 @@ def test_p01_legacy_request_and_v1_preset_tables_rejected():
         with pytest.raises(ConfigError):
             parse_config(raw)
 
-    # Config v1 rejects both new v2 preset table families explicitly.
+    # Versionless legacy configs, including preset tables, are rejected.
     v1 = {
         "server": {"listen": "127.0.0.1", "port": 2222},
         "auth": {},
@@ -781,7 +785,8 @@ def test_p01_legacy_request_and_v1_preset_tables_rejected():
         },
         "clients": {"alpaka": {"token": "secret", "targets": ["hal"]}},
     }
-    assert parse_config(copy.deepcopy(v1)).clients["alpaka"].may_access("hal")
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(copy.deepcopy(v1))
     bad = copy.deepcopy(v1)
     bad["presets"] = {"rosi": {"target": "hal"}}
     with pytest.raises(ConfigError, match="config-version = 2"):
@@ -1383,14 +1388,6 @@ def test_p05_admin_flag_never_widens_preset_or_queue_rights():
 def test_queue_limits_nested_schema_is_consumed_by_preset_validation():
     raw = _raw()
     queue = raw["targets"]["rosi"]["queues"]["gpu-v100"]
-    for key in (
-        "max-nodes",
-        "max-gpus-per-node",
-        "max-cpus-per-node",
-        "max-mem-per-node",
-        "max-time",
-    ):
-        queue.pop(key)
     queue["limits"] = {
         "nodes": 2,
         "time": "12:00:00",
@@ -1471,7 +1468,6 @@ def test_p12_append_client_v2_presets_render_validate_and_preserve(tmp_path: Pat
     append_client(
         path,
         "newci",
-        (),
         label="New CI",
         access={
             "rosi": {
@@ -1484,7 +1480,6 @@ def test_p12_append_client_v2_presets_render_validate_and_preserve(tmp_path: Pat
                 },
             }
         },
-        config_version=2,
         presets={
             "rosi-short": {"max-jobs": 1},
             "rosi.quick": {"max-jobs": 1},
@@ -1523,11 +1518,10 @@ def test_p12_append_client_v2_presets_render_validate_and_preserve(tmp_path: Pat
         call = {
             "label": "Bad",
             "access": {"rosi": {"max-jobs": 2}},
-            "config_version": 2,
         }
         call.update(kwargs)
         with pytest.raises(ConfigError):
-            append_client(path, "badclient", (), **call)
+            append_client(path, "badclient", **call)
         assert path.read_text() == after_valid
         assert "badclient" not in path.read_text()
 
@@ -1535,9 +1529,7 @@ def test_p12_append_client_v2_presets_render_validate_and_preserve(tmp_path: Pat
     append_client(
         path,
         "plainci",
-        (),
         access={"rosi": {"max-jobs": 1}},
-        config_version=2,
     )
     final = load_config(path)
     assert dict(final.clients["plainci"].preset_grants) == {}
@@ -1558,6 +1550,14 @@ def test_p12_append_client_v1_rejects_presets_and_preserves_file(tmp_path: Path)
     )
     path = _write(tmp_path, "legacy.toml", v1_text)
     with pytest.raises(ConfigError, match="config-version = 2"):
+        append_client(
+            path,
+            "new",
+            access={"hal": {}},
+            presets={"short": {"max-jobs": 1}},
+        )
+    assert path.read_text() == v1_text
+    with pytest.raises(TypeError):
         append_client(
             path,
             "new",

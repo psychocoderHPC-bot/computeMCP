@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Per-client, per-target private-job quota configuration.
+"""Per-client, per-target private-job quota configuration (config v2 only).
 
-These tests cover the configuration foundation only: parsing ``job_limits``,
-the effective-limit accessor, the approval helper, and writing limits through
+These tests cover the access-tree limit accessors, rejection of removed v1
+job-limit configuration, the approval helper, and writing grants through
 ``append_client``.  Quota enforcement and reservation are out of scope.
 """
 
@@ -19,14 +19,12 @@ import pytest
 
 from compute_mcp.auth import AuthError, Authenticator, hash_token
 from compute_mcp.config import (
-    DEFAULT_JOB_LIMIT,
     ClientConfig,
     ConfigError,
     append_client,
     append_token_hash,
     load_config,
     parse_config,
-    parse_job_limits,
     reload_policy_atomic,
 )
 from compute_mcp.enrollment import EnrollmentManager
@@ -57,17 +55,17 @@ native_access = true
 """
 
 
-def _raw(job_limits=None, targets=("hal",), allow_all=False):
-    client = {
-        "token": "agent-token",
-        "targets": ["*"] if allow_all else list(targets),
-    }
-    if job_limits is not None:
-        client["job_limits"] = job_limits
+def _raw() -> dict:
     return {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
         "auth": {},
-        "clients": {"agent": client},
+        "clients": {
+            "agent": {
+                "token": "agent-token",
+                "access": {"hal": {"max-jobs": 3}},
+            }
+        },
         "targets": {
             "hal": {
                 "transport": "direct",
@@ -81,108 +79,94 @@ def _raw(job_limits=None, targets=("hal",), allow_all=False):
     }
 
 
+def _v1_raw(**client_extra) -> dict:
+    raw = _raw()
+    raw.pop("config-version")
+    raw["clients"]["agent"] = {
+        "token": "agent-token",
+        "targets": ["hal"],
+        **client_extra,
+    }
+    return raw
+
+
 # -- effective limit ---------------------------------------------------------
 
-def test_client_config_default_limit_is_one():
-    client = ClientConfig(client_id="a", token_sha256="sha256:x", targets=("hal",))
-    assert client.job_limit("hal") == DEFAULT_JOB_LIMIT == 1
-    assert client.job_limit("anything-else") == 1
+def test_client_config_default_limit_is_zero_without_access():
+    from compute_mcp.slurm_policy import ClientSlurmPolicy
 
-
-def test_client_config_configured_limit_and_zero():
     client = ClientConfig(
         client_id="a",
         token_sha256="sha256:x",
         targets=("hal",),
-        job_limits={"hal": 0},
+        slurm_policy=ClientSlurmPolicy(),
     )
     assert client.job_limit("hal") == 0
+    assert client.job_limit("anything-else") == 0
+
+
+def test_client_config_configured_limit_and_zero():
+    from compute_mcp.slurm_policy import ClientSlurmPolicy, TargetAccess
+
+    client = ClientConfig(
+        client_id="a",
+        token_sha256="sha256:x",
+        targets=("hal", "other"),
+        slurm_policy=ClientSlurmPolicy(
+            access={
+                "hal": TargetAccess(max_jobs=0),
+                "other": TargetAccess(max_jobs=3),
+            }
+        ),
+    )
+    assert client.job_limit("hal") == 0
+    assert client.job_limit("other") == 3
 
 
 # -- config parsing ----------------------------------------------------------
 
-def test_job_limits_inline_table_parsed():
-    cfg = parse_config(_raw(job_limits={"hal": 3}))
-    assert cfg.clients["agent"].job_limits == {"hal": 3}
-    assert cfg.clients["agent"].job_limit("hal") == 3
-
-
-def test_job_limits_nested_table_parsed(config_loader):
-    cfg = config_loader(
-        f"""
-        [clients.agent]
-        token = "agent-token"
-        targets = ["hal"]
-
-        [clients.agent.job_limits]
-        hal = 2
-        """ + TARGET_BLOCK
-    )
-    assert cfg.clients["agent"].job_limits == {"hal": 2}
-    assert cfg.clients["agent"].job_limit("hal") == 2
-
-
-def test_job_limits_absent_defaults_to_one():
+def test_v2_access_tree_sets_job_limit():
     cfg = parse_config(_raw())
-    assert cfg.clients["agent"].job_limits == {}
-    assert cfg.clients["agent"].job_limit("hal") == 1
-
-
-def test_job_limits_unknown_target_rejected():
-    with pytest.raises(ConfigError, match="unknown target"):
-        parse_config(_raw(job_limits={"nope": 1}))
-
-
-def test_job_limits_unauthorized_target_rejected():
-    raw = _raw(job_limits={"other": 1})
-    raw["targets"]["other"] = dict(raw["targets"]["hal"])
-    with pytest.raises(ConfigError, match="not in the client's targets list"):
-        parse_config(raw)
-
-
-def test_job_limits_admin_wildcard_may_name_any_configured_target():
-    raw = _raw(job_limits={"hal": 0}, allow_all=True)
-    cfg = parse_config(raw)
-    assert cfg.clients["agent"].job_limit("hal") == 0
+    assert cfg.config_version == 2
+    assert cfg.clients["agent"].job_limit("hal") == 3
+    assert not hasattr(cfg.clients["agent"], "job_limits")
 
 
 @pytest.mark.parametrize(
-    "value", [-1, True, False, 1.5, "2", [1], {"n": 1}, None]
+    ("extra", "needle"),
+    [
+        ({"job_limits": {"hal": 2}}, "job_limits"),
+        ({"job_limits": 3}, "job_limits"),
+        ({"targets": ["hal"]}, "targets"),
+        ({"allowed_queues": {"hal": ["q"]}}, "allowed_queues"),
+        ({"queue_limits": {"hal": {"q": 1}}}, "queue_limits"),
+        ({"slurm_discovery": {"hal": ["p"]}}, "slurm_discovery"),
+        ({"slurm_tests": {"hal": ["p"]}}, "slurm_tests"),
+        ({"shared_create": {"hal": True}}, "shared_create"),
+    ],
 )
-def test_job_limits_invalid_value_rejected(value):
-    with pytest.raises(ConfigError, match="non-negative integer"):
-        parse_config(_raw(job_limits={"hal": value}))
+def test_v1_client_job_limits_and_grants_rejected_in_v2(extra, needle):
+    raw = _raw()
+    raw["clients"]["agent"].update(extra)
+    with pytest.raises(ConfigError, match=needle):
+        parse_config(raw)
 
 
-def test_job_limits_must_be_a_table():
-    with pytest.raises(ConfigError, match="job_limits must be a table"):
-        parse_config(_raw(job_limits=3))
-
-
-# -- CLI-style parser --------------------------------------------------------
-
-def test_parse_job_limits_pairs():
-    assert parse_job_limits(["hal=2", "fwk394=0"]) == {"hal": 2, "fwk394": 0}
-
-
-def test_parse_job_limits_last_duplicate_wins():
-    assert parse_job_limits(["hal=2", "hal=0"]) == {"hal": 0}
-
-
-def test_parse_job_limits_absent_is_empty():
-    assert parse_job_limits(None) == {}
-    assert parse_job_limits([]) == {}
-
-
-@pytest.mark.parametrize("entry", ["hal", "=2", "hal=", "hal=two", "hal=-1"])
-def test_parse_job_limits_invalid_entry_rejected(entry):
-    with pytest.raises(ConfigError):
-        parse_job_limits([entry])
-
-
-def test_parse_job_limits_invalid_target_name_rejected():
-    with pytest.raises(ConfigError):
-        parse_job_limits(["bad target=1"])
+def test_versionless_and_unknown_client_config_rejected():
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(_v1_raw(job_limits={"hal": 2}))
+    raw = _raw()
+    raw["clients"]["agent"]["job_limits"] = {"hal": 2}
+    with pytest.raises(ConfigError, match="job_limits"):
+        parse_config(raw)
+    raw = _raw()
+    raw["unknown_top_level"] = {"legacy": True}
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(raw)
+    raw = _raw()
+    raw["clients"]["agent"]["unknown_client_key"] = "ignored"
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(raw)
 
 
 # -- append_client -----------------------------------------------------------
@@ -194,9 +178,13 @@ def _seed_config(tmp_path: Path) -> tuple[Path, Path]:
         textwrap.dedent(
             """
             # operator comment, must be preserved
+            config-version = 2
+
             [clients.ci]
             token = "ci-secret"
-            targets = ["hal"]
+
+            [clients.ci.access.hal]
+            max-jobs = 1
             """
         )
         + TARGET_BLOCK
@@ -204,91 +192,65 @@ def _seed_config(tmp_path: Path) -> tuple[Path, Path]:
     return cfg, tokens
 
 
-def test_append_client_writes_job_limits_and_reloads(tmp_path):
+def test_append_client_v1_calls_and_legacy_kwargs_rejected(tmp_path):
     cfg, tokens = _seed_config(tmp_path)
     append_token_hash(tokens, "newci", "plain", create=True)
-    append_client(cfg, "newci", ("hal",), job_limits={"hal": 2})
-    text = cfg.read_text()
-    assert "# operator comment, must be preserved" in text
-    assert 'job_limits = { "hal" = 2 }' in text
-    loaded = load_config(cfg, token_file=str(tokens))
-    assert loaded.clients["newci"].job_limit("hal") == 2
+    before = cfg.read_text()
+    with pytest.raises(TypeError):
+        append_client(cfg, "newci", ("hal",), job_limits={"hal": 2})
+    assert cfg.read_text() == before
+    with pytest.raises(TypeError):
+        append_client(
+            cfg,
+            "newci",
+            access={"hal": {}},
+            allowed_queues={"hal": ["q1"]},
+        )
+    assert cfg.read_text() == before
+    with pytest.raises(TypeError):
+        append_client(
+            cfg,
+            "newci",
+            access={"hal": {}},
+            config_version=1,
+        )
+    assert cfg.read_text() == before
 
 
-def test_append_client_multi_target_job_limits_are_sorted(tmp_path):
-    cfg, tokens = _seed_config(tmp_path)
-    cfg.write_text(
-        cfg.read_text()
-        + '\n[targets.secondTarget]\ntransport = "direct"\nuser = "agent"\n'
-        'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
-        "native_access = true\n"
+def test_append_client_requires_config_version_two(tmp_path):
+    v1 = tmp_path / "v1.toml"
+    v1.write_text(
+        textwrap.dedent(
+            """
+            [clients.ci]
+            token = "ci-secret"
+            targets = ["hal"]
+            """
+        )
+        + TARGET_BLOCK
     )
+    before = v1.read_text()
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        append_client(v1, "newci", access={"hal": {}})
+    assert v1.read_text() == before
+
+
+def test_append_client_v2_access_roundtrip(tmp_path):
+    cfg, tokens = _seed_config(tmp_path)
     append_token_hash(tokens, "newci", "plain", create=True)
     append_client(
         cfg,
         "newci",
-        ("hal", "secondTarget"),
-        job_limits={"secondTarget": 0, "hal": 3},
+        label="New CI",
+        access={"hal": {"max-jobs": 2}},
     )
     text = cfg.read_text()
-    assert 'job_limits = { "hal" = 3, "secondTarget" = 0 }' in text
+    assert "# operator comment, must be preserved" in text
+    assert "job_limits" not in text
+    assert "allowed_queues" not in text
     loaded = load_config(cfg, token_file=str(tokens))
-    assert loaded.clients["newci"].job_limits == {"hal": 3, "secondTarget": 0}
-
-
-def test_append_client_job_limits_unknown_target_rejected(tmp_path):
-    cfg, _ = _seed_config(tmp_path)
-    before = cfg.read_text()
-    with pytest.raises(ConfigError, match="unknown target"):
-        append_client(cfg, "newci", ("hal",), job_limits={"nope": 1})
-    assert cfg.read_text() == before
-
-
-def test_append_client_job_limits_unauthorized_target_rejected(tmp_path):
-    cfg, _ = _seed_config(tmp_path)
-    cfg.write_text(
-        cfg.read_text()
-        + '\n[targets.other]\ntransport = "direct"\nuser = "agent"\n'
-        'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
-        "native_access = true\n"
-    )
-    before = cfg.read_text()
-    with pytest.raises(ConfigError, match="not in client"):
-        append_client(cfg, "newci", ("hal",), job_limits={"other": 1})
-    assert cfg.read_text() == before
-
-
-@pytest.mark.parametrize("value", [-1, True, 1.5, "2"])
-def test_append_client_job_limits_invalid_value_rejected(tmp_path, value):
-    cfg, _ = _seed_config(tmp_path)
-    before = cfg.read_text()
-    with pytest.raises(ConfigError, match="non-negative integer"):
-        append_client(cfg, "newci", ("hal",), job_limits={"hal": value})
-    assert cfg.read_text() == before
-
-
-# ---------------------------------------------------------------------------
-# Legacy non-policy config compatibility
-# ---------------------------------------------------------------------------
-
-def test_c01_legacy_config_keeps_permissive_unknown_and_empty_grants():
-    raw = _raw(job_limits={"hal": 2})
-    raw["unknown_top_level"] = {"legacy": True}
-    raw["clients"]["agent"]["unknown_client_key"] = "ignored"
-    cfg = parse_config(raw)
-    assert cfg.config_version == 1
-    assert cfg.targets["hal"].slurm_policy is None
-    policy = cfg.clients["agent"].slurm_policy
-    assert policy.access == {}
-    assert policy.resource_limits == {}
-    assert cfg.clients["agent"].job_limit("hal") == 2
-    snapshot = cfg.policy_snapshot
-    assert snapshot is not None
-    caps = snapshot.capabilities("agent", "hal")
-    assert caps.queue_profiles == {}
-    assert caps.drafts is False
-    assert caps.scheduler_test is False
-    assert caps.shared_create is False
+    assert loaded.clients["newci"].job_limit("hal") == 2
+    assert dict(loaded.clients["newci"].slurm_policy.access).keys() == {"hal"}
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +514,6 @@ def test_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
 
     auth = Authenticator(loaded.clients)
     alpaka = auth.authenticate_bearer("Bearer alpaka-v2-token")
-    assert alpaka.uses_v2_access is True
     assert alpaka.job_limit("rosi") == 2
     assert alpaka.allowed_queues("rosi") == frozenset(
         {"gpu-v100", "gpu-h100", "cpu-new", "next"}
@@ -577,10 +538,8 @@ def test_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
     append_client(
         config,
         "restricted",
-        (),
         label="Development only",
         access=_v2_restricted_access(),
-        config_version=2,
     )
     updated = load_config(config, token_file=str(tokens))
     auth.replace_clients(updated.clients)
@@ -637,11 +596,9 @@ def test_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
     append_client(
         config,
         "newci",
-        (),
-        pending.label,
+        label=pending.label,
         access=kwargs["access"],
         resource_limits=kwargs["resource_limits"],
-        config_version=2,
     )
     after_approval = load_config(config, token_file=str(tokens))
     newci = Authenticator(after_approval.clients).authenticate_bearer(
@@ -673,11 +630,10 @@ def test_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
         append_client(
             config,
             "bad",
-            (),
             access={"rosi": {"queues": {"missing": {}}}},
         )
     assert config.read_text() == before_bad
-    with pytest.raises(ConfigError):
+    with pytest.raises(TypeError):
         append_client(
             config,
             "bad",
@@ -686,11 +642,10 @@ def test_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
             config_version=2,
         )
     assert config.read_text() == before_bad
-    with pytest.raises(ConfigError):
+    with pytest.raises(TypeError):
         append_client(
             config,
             "bad",
-            (),
             access={"rosi": {}},
             allowed_queues={"rosi": ["gpu-v100"]},
         )
@@ -960,7 +915,6 @@ def test_v2_split_include_aliases_dotted_access_wildcard_and_no_secrets(
     append_client(
         main,
         "ci2",
-        (),
         access={
             "rosi": {
                 "max-jobs": 1,
@@ -970,7 +924,6 @@ def test_v2_split_include_aliases_dotted_access_wildcard_and_no_secrets(
             }
         },
         resource_limits={"rosi-site": {"max-active-jobs": 1}},
-        config_version=2,
     )
     loaded = load_config(main, token_file=str(tokens))
     ci = Authenticator(loaded.clients).authenticate_bearer(
@@ -1017,7 +970,7 @@ def test_v2_split_include_aliases_dotted_access_wildcard_and_no_secrets(
             "ci", {"rosi": {"queues": {"*": {"environments": ["*"]}}}}
         )
     with pytest.raises(ConfigError):
-        append_client(main, "bad", (), access={"rosi": {"queues": {"*": {}}}})
+        append_client(main, "bad", access={"rosi": {"queues": {"*": {}}}})
     from compute_mcp.enrollment import EnrollmentError
 
     mgr = EnrollmentManager()

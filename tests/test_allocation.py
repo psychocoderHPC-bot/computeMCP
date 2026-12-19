@@ -198,12 +198,14 @@ def test_cpu_proportional_uses_default_cpus_without_capacity():
     assert plan.defaults_used is True
 
 
-def test_legacy_target_rejects_multi_node_without_explicit_max_nodes():
-    """An unchanged legacy target keeps the single-node safety ceiling."""
+def test_unconfigured_max_nodes_has_no_legacy_single_node_ceiling():
+    """Without allocation.max-nodes only the absolute ceiling applies."""
     target = make_target(node=ROSI_NODE)
-    for nodes in (2, 5000):
-        with pytest.raises(ConfigError, match="exceed max-nodes = 1"):
-            compute_plan(target, {"nodes": nodes})
+    plan = compute_plan(target, {"nodes": 2})
+    assert plan.nodes == 2
+    assert plan.mode == "full"
+    with pytest.raises(ConfigError, match="supported maximum of 100000"):
+        compute_plan(target, {"nodes": 100001})
 
 
 def test_multi_node_uses_full_by_default():
@@ -451,12 +453,13 @@ def test_conflicts_between_mapping_and_manual_options(calculated, manual_key, re
 @pytest.mark.parametrize("key", ("ntasks-per-node", "ntasks"))
 def test_cpus_mapping_requires_one_task_per_node(key):
     target = make_target(
+        alloc=AllocationConfig(max_nodes=1),
         slurm=SlurmConfig(
             sbatch=SlurmStageConfig(
                 options={key: 2}, mapping={"cpus-per-node": "cpus-per-task"}
             ),
             srun=SlurmStageConfig(),
-        )
+        ),
     )
     with pytest.raises(ConfigError, match="one task per node"):
         validate_conflicts(target)

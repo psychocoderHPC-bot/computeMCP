@@ -43,6 +43,10 @@ from compute_mcp.config import (  # noqa: E402
     load_config,
     parse_config,
 )
+from compute_mcp.slurm_policy import (  # noqa: E402
+    ClientSlurmPolicy,
+    TargetAccess,
+)
 
 # Plaintext tokens used by the shared identity fixtures.  They never reach a
 # real config file; ``ClientConfig`` stores only the hash.
@@ -83,13 +87,21 @@ def minimal_target() -> dict:
 
 @pytest.fixture
 def minimal_raw(minimal_target: dict) -> dict:
-    """A complete, valid raw config table with the minimal target."""
+    """A complete, valid raw config v2 table with the minimal target."""
     return {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
         "auth": {},
         "clients": {
-            "agent": {"token": AGENT_TOKEN, "targets": ["hal"]},
-            "admin": {"token": ADMIN_TOKEN, "targets": ["*"], "admin": True},
+            "agent": {
+                "token": AGENT_TOKEN,
+                "access": {"hal": {"max-jobs": 1}},
+            },
+            "admin": {
+                "token": ADMIN_TOKEN,
+                "access": {"hal": {"max-jobs": 1}},
+                "admin": True,
+            },
         },
         "targets": {"hal": dict(minimal_target)},
     }
@@ -123,12 +135,17 @@ def client_configs() -> dict[str, ClientConfig]:
             client_id="agent",
             token_sha256=hash_token(AGENT_TOKEN),
             targets=("hal",),
+            slurm_policy=ClientSlurmPolicy(
+                access={"hal": TargetAccess(max_jobs=1)}
+            ),
+            config_version=2,
         ),
         "admin": ClientConfig(
             client_id="admin",
             token_sha256=hash_token(ADMIN_TOKEN),
             allow_all=True,
             admin=True,
+            config_version=2,
         ),
     }
 

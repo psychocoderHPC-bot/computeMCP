@@ -11,7 +11,7 @@ import secrets
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .config import DEFAULT_JOB_LIMIT, ClientConfig, ConfigError
+from .config import CONFIG_VERSION_V2, ClientConfig, ConfigError
 from .slurm_policy import (
     ClientSlurmPolicy,
     effective_access_summary,
@@ -35,27 +35,8 @@ def _default_client_slurm_policy() -> "ClientSlurmPolicy":
 
 
 def is_v2_client_config(client: ClientConfig) -> bool:
-    """Whether ``client`` was built by the config v2 access-tree loader.
-
-    Loaded clients carry an explicit ``config_version`` marker so an
-    admin-only v1 client with no targets/grants is not mistaken for an
-    empty-access v2 client.  Hand-built ``ClientConfig`` values without the
-    marker fall back to the historical shape check: config v2 clients carry
-    only ``slurm_policy.access`` (plus optional pool ``resource_limits``), and
-    the empty-access shape is recognised so ``job_limit`` reports the effective
-    v2 value (0) rather than the legacy default (1).
-    """
-    explicit_version = getattr(client, "config_version", None)
-    if explicit_version is not None:
-        return explicit_version == 2
-    if client.slurm_policy.access:
-        return True
-    return (
-        not client.allow_all
-        and not client.admin
-        and not client.job_limits
-        and not client.targets
-    )
+    """Whether ``client`` is a config v2 client (all supported configs are)."""
+    return getattr(client, "config_version", CONFIG_VERSION_V2) == CONFIG_VERSION_V2
 
 
 def hash_token(token: str) -> str:
@@ -72,65 +53,42 @@ class Client:
     allow_all: bool
     targets: frozenset[str]
     label: str | None = None
-    # Effective per-target private-job limits (see ``ClientConfig``).  Only the
-    # accessor below is the public contract for quota code.
-    job_limits: dict[str, int] = field(default_factory=dict)
     # Frozen per-client Slurm grants/limits (see ``ClientConfig.slurm_policy``).
     # It is carried on the authenticated principal so admission and capability
     # code receive exactly the grants that were active at authentication time.
-    # Missing/empty maps deny all named queues, discovery and tests; the
-    # default keeps every existing ``Client(...)`` constructor valid.
+    # Missing/empty maps deny all named queues, discovery and tests.
     slurm_policy: "ClientSlurmPolicy" = field(
         default_factory=_default_client_slurm_policy
     )
-    # Config schema version the principal was loaded from.  ``1`` preserves the
-    # legacy accessors; ``2`` selects the effective values of the access tree.
-    config_version: int = 1
+    # Config schema version; only config v2 is supported.
+    config_version: int = CONFIG_VERSION_V2
     # Explicit gateway administrator identity.  Authorizes the administrator
     # routes and never implies ``allow_all``, target, queue or environment
-    # access; ``allow_all`` likewise never grants administration.  Enrollment
-    # never sets this flag.
+    # access.  Enrollment never sets this flag.
     admin: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.config_version) is not int or self.config_version != CONFIG_VERSION_V2:
+            raise ConfigError("Client config_version must be 2")
 
     @property
     def is_admin(self) -> bool:
         return bool(self.admin)
 
-    @property
-    def uses_v2_access(self) -> bool:
-        """True when this principal carries a config v2 access tree."""
-        return self.config_version == 2 or bool(self.slurm_policy.access)
-
     def _target_access(self, target: str):
-        access = self.slurm_policy.access.get(target)
-        return access
+        return self.slurm_policy.access.get(target)
 
     def job_limit(self, target: str) -> int:
-        """Effective private-job limit for ``target``.
-
-        Config v2 returns the access tree's effective target max-jobs (0 for
-        a target without an access entry).  Legacy clients keep the documented
-        behaviour: a configured ``job_limits`` value wins, an absent key
-        resolves to one private Slurm job.  ``0`` disables private submissions.
-        """
-        if self.uses_v2_access:
-            return _effective_target_max_jobs(self.slurm_policy, target)
-        return self.job_limits.get(target, DEFAULT_JOB_LIMIT)
+        """Effective private-job limit from the v2 access tree (0 if ungranted)."""
+        return _effective_target_max_jobs(self.slurm_policy, target)
 
     def effective_target_max_jobs(self, target: str) -> int:
-        """Unified effective target max-jobs (v2 access tree or legacy limit)."""
-        if self.uses_v2_access:
-            return _effective_target_max_jobs(self.slurm_policy, target)
-        return self.job_limit(target)
+        """Effective target max-jobs from the v2 access tree."""
+        return _effective_target_max_jobs(self.slurm_policy, target)
 
     # -- additive Slurm grant accessors ----------------------------------
     def allowed_queues(self, target: str) -> frozenset[str]:
-        """Visible queue aliases for ``target`` (never hidden names).
-
-        Config v2 returns only explicitly listed access queues (including
-        discovery-only empty entries); a legacy non-policy client has no queue
-        grants and returns an empty set.
-        """
+        """Visible queue aliases for ``target`` (never hidden names)."""
         access = self._target_access(target)
         return frozenset(access.queues if access is not None else ())
 
@@ -142,35 +100,23 @@ class Client:
         access = self._target_access(target)
         return bool(access is not None and queue in access.queues)
 
-    def queue_limit(self, target: str, queue: str) -> int | None:
-        """Effective queue max-jobs (v2) or ``None`` for legacy clients.
-
-        For config v2 this is always the effective value ``min(queue, target)``
-        (0 when the queue is not granted), never an inherited ``None``.
-        """
-        if not self.uses_v2_access:
-            return None
+    def queue_limit(self, target: str, queue: str) -> int:
+        """Effective queue max-jobs ``min(queue, target)`` (0 when ungranted)."""
         return _effective_queue_max_jobs(self.slurm_policy, target, queue)
 
     def environments(self, target: str, queue: str) -> frozenset[str]:
-        """Environment names granted on ``queue`` (empty for hidden/legacy)."""
-        if not self.uses_v2_access:
-            return frozenset()
+        """Environment names granted on ``queue`` (empty when hidden)."""
         return _queue_environments_granted(self.slurm_policy, target, queue)
 
     def may_use_queue_environment(
         self, target: str, queue: str, environment: str
     ) -> bool:
-        if not self.uses_v2_access:
-            return False
         return _environment_granted(
             self.slurm_policy, target, queue, environment
         )
 
     def environment_limit(self, target: str, environment: str) -> int | None:
-        """Target-wide config v2 environment cap (``None`` when unlimited)."""
-        if not self.uses_v2_access:
-            return None
+        """Target-wide environment cap (``None`` when unlimited)."""
         return _environment_limit(self.slurm_policy, target, environment)
 
     def environment_limits(self, target: str) -> dict[str, int]:
@@ -181,32 +127,17 @@ class Client:
 
     def queue_test(self, target: str, queue: str) -> bool:
         """Whether the bounded scheduler-test grant exists on ``queue``."""
-        if not self.uses_v2_access:
-            return False
         entry = _queue_access(self.slurm_policy, target, queue)
         return bool(entry is not None and entry.test)
 
     def queue_associations(self, target: str, queue: str) -> bool:
         """Whether own-account association inspection is granted on ``queue``."""
-        if not self.uses_v2_access:
-            return False
         entry = _queue_access(self.slurm_policy, target, queue)
         return bool(entry is not None and entry.associations)
 
     def may_shared_use(self, target: str, queue: str) -> bool:
         """Whether attaching to the fixed shared job on ``queue`` is granted."""
-        if not self.uses_v2_access:
-            return False
         return _shared_use_granted(self.slurm_policy, target, queue)
-
-    def slurm_discovery(self, target: str) -> frozenset[str]:
-        # Config v2 carries discovery in the access tree/inspect.fields and
-        # exposes no legacy partition grant list.
-        return frozenset()
-
-    def slurm_tests(self, target: str) -> frozenset[str]:
-        # Config v2 uses ``queue_test``; legacy partition test maps are gone.
-        return frozenset()
 
     def may_shared_create(self, target: str) -> bool:
         """Raw explicit shared-creation grant; queue/profile rules still apply."""
@@ -353,9 +284,8 @@ class Authenticator:
             allow_all=client.allow_all,
             targets=frozenset(client.targets),
             label=client.label,
-            job_limits=dict(client.job_limits),
             slurm_policy=client.slurm_policy,
-            config_version=2 if is_v2_client_config(client) else 1,
+            config_version=CONFIG_VERSION_V2,
             admin=bool(getattr(client, "admin", False)),
         )
 
@@ -368,8 +298,7 @@ class Authenticator:
             allow_all=client.allow_all,
             targets=frozenset(client.targets),
             label=client.label,
-            job_limits=dict(client.job_limits),
             slurm_policy=client.slurm_policy,
-            config_version=2 if is_v2_client_config(client) else 1,
+            config_version=CONFIG_VERSION_V2,
             admin=bool(getattr(client, "admin", False)),
         )
