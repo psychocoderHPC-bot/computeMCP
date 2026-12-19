@@ -628,6 +628,12 @@ def test_sinfo_hidden_partition_requires_all_flag(fake_slurm_env):
     explicit = env.run("sinfo", "-h", "-N", "-p", "secret", "-o", "%N|%P")
     assert explicit.returncode == 0, explicit.stderr
     assert "n1|secret" in explicit.stdout
+    conflict = env.run(
+        "sinfo", "-h", "-N", "-a", "-p", "secret", "-o", "%N|%P"
+    )
+    assert conflict.returncode == 1
+    assert "Conflicting options, -a and -p" in conflict.stderr
+    assert conflict.stdout == ""
 
 
 def test_squeue_all_reveals_hidden_partition_without_jobs_filter(
