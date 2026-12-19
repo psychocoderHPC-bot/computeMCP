@@ -321,7 +321,6 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
             "--confirm-digest",
         },
         "approve": {
-            "--job-limit",
             "--resource-limit",
         },
     }
@@ -330,6 +329,7 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
         missing = flags - available
         assert not missing, f"{command} missing flags {sorted(missing)}"
     removed_approve_flags = {
+        "--job-limit",
         "--allowed-queue",
         "--queue-limit",
         "--slurm-discovery",

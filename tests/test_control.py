@@ -685,7 +685,7 @@ def test_parser_accepts_job_surface_commands():
         ["job-stop", "J7"],
         ["job-release", "J7", "--reason", "operator checked",
          "--scheduler-evidence", "squeue: no row", "--confirm-absent"],
-        ["approve", "req", "--job-limit", "frontier=2"],
+        ["approve", "req", "--access-target", "rosi=max-jobs=1"],
     ):
         args = parser.parse_args(base + argv)
         assert args.command == argv[0]
@@ -1242,19 +1242,11 @@ async def test_control_job_list_human_table(monkeypatch, capsys):
     assert "pending" in out
 
 
-async def test_control_approve_sends_job_limits(monkeypatch):
-    calls, _ = await _run_control(
-        monkeypatch,
-        ["approve", "req", "--job-limit", "frontier=2", "--job-limit", "juwels=0"],
-        {"request_id": "req", "client_id": "alpaka"},
-    )
-    assert calls == [
-        (
-            "POST",
-            "/v1/enroll-requests/req/approve",
-            {"job_limits": {"frontier": 2, "juwels": 0}},
-        ),
-    ]
+def test_control_approve_rejects_removed_job_limit_flag():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["--config", "x.toml", "approve", "req", "--job-limit", "frontier=2"]
+        )
 
 
 async def test_control_approve_without_limits_sends_no_body(monkeypatch):
@@ -1266,11 +1258,11 @@ async def test_control_approve_without_limits_sends_no_body(monkeypatch):
     assert calls == [("POST", "/v1/enroll-requests/req/approve", None)]
 
 
-async def test_control_approve_invalid_job_limit_exits(monkeypatch):
+async def test_control_approve_invalid_access_grant_exits(monkeypatch):
     with pytest.raises(SystemExit):
         await _run_control(
             monkeypatch,
-            ["approve", "req", "--job-limit", "frontier=-1"],
+            ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
             {"request_id": "req", "client_id": "alpaka"},
         )
 
@@ -1284,8 +1276,8 @@ async def test_control_approve_invalid_job_limit_exits(monkeypatch):
         ["approve", "--", "-abc_def"],
         ["approve", "--request-id", "-abc_def"],
         ["approve", "--request-id=-abc_def"],
-        ["approve", "-abc_def", "--job-limit", "frontier=2"],
-        ["approve", "--job-limit", "frontier=2", "-abc_def"],
+        ["approve", "-abc_def", "--access-target", "rosi=max-jobs=1"],
+        ["approve", "--access-target", "rosi=max-jobs=1", "-abc_def"],
     ],
 )
 def test_parser_approve_accepts_leading_dash_request_id(argv):
@@ -1311,17 +1303,17 @@ async def test_control_approve_leading_dash_request_id_paths(monkeypatch):
         ]
 
 
-async def test_control_approve_leading_dash_with_job_limit(monkeypatch):
+async def test_control_approve_leading_dash_with_access_grant(monkeypatch):
     calls, _ = await _run_control(
         monkeypatch,
-        ["approve", "-abc_def", "--job-limit", "frontier=2"],
+        ["approve", "-abc_def", "--access-target", "rosi=max-jobs=1"],
         {"request_id": "-abc_def", "client_id": "alpaka"},
     )
     assert calls == [
         (
             "POST",
             "/v1/enroll-requests/-abc_def/approve",
-            {"job_limits": {"frontier": 2}},
+            {"access": {"rosi": {"max-jobs": 1}}},
         )
     ]
 

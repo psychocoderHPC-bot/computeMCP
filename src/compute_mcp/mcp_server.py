@@ -802,7 +802,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         Optional `queue` and `environment` select an authorized managed queue
         and queue-local environment on a config v2 canonical target; optional
         `walltime` requests a managed duration. Omitting all selectors keeps
-        the legacy non-policy target payload byte-for-byte.
+        only the base job fields and lets the gateway apply target defaults.
         `root_mode` is `fakeroot` or `clean`. `clean_home` selects a home
         subdirectory for a private job. `request_id` is an idempotency key.
         Queues and environments hidden from this client return the same
@@ -896,7 +896,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         relay launch on the first allocated node only (per-node container steps
         and system MPI are deferred). Optional
         `queue`/`environment`/`walltime` select a managed config v2 target;
-        omitting them preserves the legacy non-policy preview. `kind` must be
+        omitting them previews the target defaults without selector fields.
+        `kind` must be
         `private` or `shared`. A preview never opens a route, allocates
         capacity, creates a job or changes configuration. Queue-local
         environments are resolved by the gateway policy; hidden names are
@@ -1117,8 +1118,8 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Returns projected `state`, raw sanitized `reason` code,
         `estimated_start` (may be null), `observed_at`, `unavailable`/`stale`
-        flags and a safe `suggestion`. Optional `environment` filters a v2
-        schema-3 job by its queue-local environment; a different or hidden
+        flags and a safe `suggestion`. Optional `environment` filters a
+        schema-3/4 job by its queue-local environment; a different or hidden
         environment returns the same not-found answer as an absent job. A
         foreign job id and an unknown job id return the identical not-found
         error; this tool never exposes another principal's job or account data

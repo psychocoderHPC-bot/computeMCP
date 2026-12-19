@@ -41,7 +41,6 @@ from .config import (
     GatewayConfig,
     default_config_path,
     load_config,
-    parse_job_limits,
     validate_target_name,
 )
 from .factor import FactorPromptError, prompt_factor
@@ -197,10 +196,6 @@ def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
             value = raw
         resource_limits.setdefault(pool, {})[key] = value
     return resource_limits or None
-
-
-def _has_job_limit_flag(args: argparse.Namespace) -> bool:
-    return bool(getattr(args, "job_limit", None))
 
 
 _ACCESS_FLAG_ATTRS = (
@@ -735,13 +730,6 @@ def build_parser() -> argparse.ArgumentParser:
         "use --request-id=ID when the id begins with '-')",
     )
     p.add_argument(
-        "--job-limit", dest="job_limit", action="append", default=None,
-        metavar="TARGET=N",
-        help="per-target private-job limit for a legacy (config v1) approved "
-        "client (repeatable), e.g. --job-limit frontier=2 --job-limit "
-        "juwels=0; config v2 approvals use the access tree instead",
-    )
-    p.add_argument(
         "--resource-limit", dest="resource_limits", action="append", default=None,
         metavar="POOL:KEY=VALUE",
         help="config v2 client resource-pool limit, used with access flags "
@@ -750,8 +738,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--access-json", "--access", dest="access_json", default=None,
         metavar="JSON",
-        help="config v2 access tree as a JSON object (cannot mix with "
-        "--job-limit or other --access-* flags)",
+        help="access tree as a JSON object (cannot mix with other "
+        "--access-* flags)",
     )
     p.add_argument(
         "--access-target", dest="access_target", action="append", default=None,
@@ -1120,7 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("job_id")
     p.add_argument(
         "--environment", default=None, metavar="ENVIRONMENT",
-        help="config v2 environment filter for a schema-3 job",
+        help="environment filter for a schema-3/4 job",
     )
 
     p = sub.add_parser(
@@ -1254,7 +1242,7 @@ class Control:
         """Issue a new-route Slurm request with a stable structured error.
 
         New routes return bounded structured error bodies (code/message/
-        retry_after).  Legacy ``request``/``job_request`` behavior and error
+        retry_after).  The base ``request``/``job_request`` behavior and error
         text stay unchanged.
         """
         assert self._session is not None
@@ -1316,11 +1304,7 @@ def _config_preset_aliases(config: GatewayConfig) -> set[str]:
                 elif isinstance(key, str):
                     aliases.add(key)
     raw = getattr(config, "raw", None)
-    if (
-        getattr(config, "config_version", 1) == 2
-        and isinstance(raw, Mapping)
-        and isinstance(raw.get("presets"), Mapping)
-    ):
+    if isinstance(raw, Mapping) and isinstance(raw.get("presets"), Mapping):
         aliases.update(str(key) for key in raw["presets"])
     return aliases
 
@@ -1351,8 +1335,6 @@ def _is_alias_selector(config: GatewayConfig, target: str) -> bool:
 
 def _is_managed_v2_target(config: GatewayConfig, target: str) -> bool:
     """Whether ``target`` selects managed config v2 preview semantics."""
-    if getattr(config, "config_version", 1) != 2:
-        return False
     snapshot = getattr(config, "policy_snapshot", None)
     if snapshot is not None:
         from .slurm_policy import policy_enables_managed_submit
@@ -1529,14 +1511,10 @@ async def _run(args: argparse.Namespace) -> int:
             _emit(args, body, _render_enrollments)
         elif cmd == "approve":
             access_present = _has_access_grant_flags(args)
-            if access_present and _has_job_limit_flag(args):
-                raise SystemExit(
-                    "cannot mix config v2 access grant flags with --job-limit"
-                )
             resource_limits = _parse_resource_limits(args)
             if not access_present and resource_limits is not None:
                 raise SystemExit(
-                    "--resource-limit requires config v2 access grant flags"
+                    "--resource-limit requires access grant flags"
                 )
             payload: dict = {}
             if access_present:
@@ -1553,17 +1531,9 @@ async def _run(args: argparse.Namespace) -> int:
                 payload["access"] = normalized["access"]
                 if normalized.get("resource_limits"):
                     payload["resource_limits"] = normalized["resource_limits"]
-            else:
-                try:
-                    limits = parse_job_limits(args.job_limit)
-                except ConfigError as exc:
-                    raise SystemExit(str(exc)) from None
-                if limits:
-                    payload["job_limits"] = limits
-            for key in ("access", "job_limits"):
                 _reject_alias_target_keys(
                     config,
-                    payload.get(key),
+                    payload.get("access"),
                     command="approve",
                     client_id=getattr(args, "client", None),
                 )
@@ -1725,7 +1695,7 @@ async def _run(args: argparse.Namespace) -> int:
                 # Strictly offline: only the read-only preview endpoint is
                 # called; no route open, scheduler RPC or config mutation.
                 # Alias previews use the structured error path so a
-                # preset_locked conflict surfaces its code/path; legacy direct
+                # preset_locked conflict surfaces its code/path; non-alias
                 # calls keep their historical error text.
                 if alias_target:
                     body = await _structured_request(control,
@@ -1741,8 +1711,8 @@ async def _run(args: argparse.Namespace) -> int:
                     )
                 _emit_preview(args, body)
             else:
-                # Preserve the exact legacy error/output contract for calls
-                # that do not use the new managed queue/environment selectors
+                # Preserve the exact error/output contract for calls
+                # that do not use the managed queue/environment selectors
                 # or an alias selector.
                 if (
                     alias_target
@@ -2031,7 +2001,7 @@ def _preview_body(
     overrides plus the requested private root mode and clean home, and the
     optional managed queue/environment/walltime selectors. A 2FA factor and a
     submit idempotency id are never part of a preview. Managed shared dry-runs
-    carry ``kind = "shared"``; legacy targets keep the byte-for-byte body.
+    carry ``kind = "shared"``; calls without selectors keep the base body.
     """
     return build_plan_body(
         overrides=overrides,
@@ -2125,7 +2095,7 @@ def _job_lines(job: dict) -> list[str]:
         f"terminal_reason: {job.get('terminal_reason') or '-'}",
     ]
     # Additive readiness fields when present in the payload/record.  Preserve
-    # existing output for legacy records that do not carry them.
+    # existing output for records that do not carry them.
     rendered_readiness: set[str] = set()
     for key in (
         "scheduler_running",
@@ -2548,7 +2518,7 @@ def _emit_status(args, body: dict) -> None:
             f"{t.get('local_port') or '-':<7} {t.get('sharing', 'unknown'):<10} "
             f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0)}"
         )
-    # Additive v2 access/usage summary; legacy payloads omit these keys and
+    # Additive v2 access/usage summary; payloads that omit these keys keep
     # keep the exact pre-existing table output.
     for t in body["targets"]:
         rights = t.get("effective_rights")

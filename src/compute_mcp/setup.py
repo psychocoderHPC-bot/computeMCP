@@ -6,14 +6,13 @@
 
 ``computeMCP-gateway --bootstrap`` creates the initial configuration (server,
 auth, one client, and optionally one or more targets) and writes a hashed client
-token. Pass ``--config-version 2`` to generate config v2; the default stays the
-base legacy non-policy schema. ``computeMCP-gatewayctl --add-target`` appends a
-target to an existing configuration.
+token.  Every generated entry file carries ``config-version = 2``; config v1 is
+not supported.  ``computeMCP-gatewayctl --add-target`` appends a target to an
+existing config-version = 2 configuration.
 
-Config v1 output stays limited to the base legacy non-policy target and client
-schema.  Slurm policy, queues, environments, presets, queue limits, resource
-pools, inspection and accounting are config v2 features and require
-``config-version = 2`` in the generated entry configuration.
+Slurm policy, queues, queue-local environments, presets, queue limits, resource
+pools, inspection and accounting are config v2 features of every generated
+target and client configuration.
 
 The wizard is deliberately dependency-free: it writes the same TOML the loader
 validates, re-reads and validates it before declaring success, and rolls back an
@@ -214,6 +213,7 @@ class TargetAnswers:
     client_key: str = ""
     client_public_key: str = ""
     agent_path: str | None = None
+    container_user: str | None = None
     host_key_sha256: str | None = None
     host_key_check: str = "on"
     host_key_algorithms: tuple[str, ...] = ()
@@ -256,8 +256,7 @@ class TargetAnswers:
     sbatch_time: str | None = None
     sbatch_account: str | None = None
     srun_cpu_bind: str | None = None
-    # Optional config v2 Slurm policy fields.  Base legacy targets
-    # (``config_version=1``) reject these with a config v2 hint.
+    # Optional config v2 Slurm policy fields.
     cluster_id: str | None = None
     resource_pool: str | None = None
     default_queue: str | None = None
@@ -268,10 +267,9 @@ class TargetAnswers:
     inspect_max_output_bytes: int | None = None
     inspect_cache_seconds: int | None = None
     discovery_fields: tuple[str, ...] = ()
-    # Config schema used when rendering this target.  ``1`` renders the base
-    # legacy non-policy target; ``2`` renders canonical config v2 queue-local
-    # environments (never emitting config-version in an include fragment).
-    config_version: int = 1
+    # Config schema used when rendering this target.  Config v2 is the only
+    # supported schema; include fragments never carry config-version.
+    config_version: int = CONFIG_VERSION_V2
     environment_recipes: tuple[QueueEnvironmentAnswers, ...] = ()
     extra: dict = field(default_factory=dict)
 
@@ -695,6 +693,14 @@ def _validate_gpu_vendors(value: str) -> str | None:
     return None
 
 
+def _validate_container_user(value: str) -> str | None:
+    if not value or not CONTAINER_USER_RE.match(value) or value == "root":
+        return (
+            "endpoint account must match '^[a-z_][a-z0-9_-]*$' and must not be root"
+        )
+    return None
+
+
 def _validate_account(value: str) -> str | None:
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         return "account must not contain whitespace or control characters"
@@ -834,7 +840,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("user", "", "route/login account; empty defers to the SSH config"),
     ("client_key", "~/.ssh/computemcp_container", "private endpoint key path"),
     ("client_public_key", "~/.ssh/computemcp_container.pub", "public key for agent auth"),
-    ("agent_path", "SSH_AUTH_SOCK", "SSH agent socket; omitted keeps legacy auth"),
+    ("agent_path", "SSH_AUTH_SOCK", "SSH agent socket; omitted disables agent auth"),
     (
         "host_key_sha256",
         "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT",
@@ -1016,19 +1022,6 @@ TARGET_ENV_LOCAL_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("mem-per-node", "64000M", "default memory per node"),
     ("walltime", "00:10:00", "default walltime"),
 )
-TARGET_ENV_LEGACY_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("image", "docker://ubuntu:24.04", "base image reference"),
-    ("gpus", ["nvidia"], "GPU vendors"),
-    ("host-home", "$HOME/computemcp/home", "host home for this environment"),
-    ("sandbox", False, "informational sandbox flag"),
-    ("build-location", "login", "login or compute"),
-    ("cpus", 4, "Docker CPU limit"),
-    ("memory", "20G", "Docker memory limit"),
-    ("auto_connect", False, "connect this environment at gateway start"),
-    ("host_key_sha256", "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT", "environment pin"),
-    ("idle_stop", 0.0, "stop after idle seconds; 0 disables"),
-    ("node_info", [], "free-form operator hints for agents"),
-)
 RESOURCE_POOL_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("max-active-jobs", 8, "simultaneous active jobs in the pool"),
     ("max-total-nodes", 8, "aggregate node ceiling"),
@@ -1065,14 +1058,6 @@ PAGINATION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("max", 500, "maximum page size"),
     ("cursor-ttl-seconds", 600, "cursor lifetime seconds"),
     ("cursor-max-offset", 10000, "maximum cursor offset"),
-)
-CLIENT_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
-    ("token_hash", "sha256:REPLACE_WITH_64_HEX", "hashed token instead of inline token"),
-    ("targets", ["REPLACE_WITH_TARGET"], "target list; wildcard grants target access only"),
-    ("label", "project label", "display label"),
-    ("admin", False, "explicit operator administrator; never implied by targets"),
-    ("job_limits", {}, "per-target private job caps"),
 )
 CLIENT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
@@ -1132,12 +1117,10 @@ SCHEMA_OPTIONAL_KEYS: dict[str, tuple[tuple[str, object, str], ...]] = {
     "target_queue_v2_provision": TARGET_QUEUE_V2_PROVISION_OPTIONALS,
     "target_env_recipe": TARGET_ENV_RECIPE_OPTIONALS,
     "target_env_local": TARGET_ENV_LOCAL_OPTIONALS,
-    "target_env_legacy": TARGET_ENV_LEGACY_OPTIONALS,
     "resource_pool": RESOURCE_POOL_OPTIONALS,
     "resource_pool_partition": RESOURCE_POOL_PARTITION_OPTIONALS,
     "drafts": DRAFTS_OPTIONALS,
     "pagination": PAGINATION_OPTIONALS,
-    "client_v1": CLIENT_V1_OPTIONALS,
     "client_v2": CLIENT_V2_OPTIONALS,
     "client_access_target": CLIENT_ACCESS_TARGET_OPTIONALS,
     "client_access_queue": CLIENT_ACCESS_QUEUE_OPTIONALS,
@@ -1304,6 +1287,8 @@ def _v2_queue_limits_lines(
         if profile.node_gpus is not None
         else profile.max_gpus_per_node
     )
+    if default_gpus is None:
+        default_gpus = 0
     default_cpus = (
         profile.node_cpus
         if profile.node_cpus is not None
@@ -1853,7 +1838,7 @@ def render_v2_queue_block(
         )
     else:
         node_gpus_hint = (
-            profile.max_gpus_per_node if profile.max_gpus_per_node is not None else 1
+            profile.max_gpus_per_node if profile.max_gpus_per_node is not None else 0
         )
         node_cpus_hint = (
             profile.max_cpus_per_node if profile.max_cpus_per_node is not None else 24
@@ -2330,7 +2315,7 @@ def render_effective_rights(snapshot, principal: str) -> str:
 
 
 _COMMENTED_POOL_SNIPPET = [
-    "# Config v2 resource pool policy (comments only; add config-version = 2).",
+    "# Config v2 resource pool policy (comments only).",
     "# Required for named queues and tests; optional partition narrowing follows;",
     "# omitted dimensions inherit the pool value.",
     "# [resource_pools.rosi-site]",
@@ -2343,7 +2328,7 @@ _COMMENTED_POOL_SNIPPET = [
 
 def _commented_drafts_snippet() -> list[str]:
     return [
-        "# Optional config v2 global draft defaults (comments only; add config-version = 2).",
+        "# Optional config v2 global draft defaults (comments only).",
         "# [drafts]",
         *_commented_defaults(DRAFTS_OPTIONALS),
     ]
@@ -2351,7 +2336,7 @@ def _commented_drafts_snippet() -> list[str]:
 
 def _commented_pagination_snippet() -> list[str]:
     return [
-        "# Optional config v2 inspection/job pagination defaults (comments only; add config-version = 2).",
+        "# Optional config v2 inspection/job pagination defaults (comments only).",
         "# [pagination]",
         *_commented_defaults(PAGINATION_OPTIONALS),
     ]
@@ -2433,17 +2418,17 @@ def _commented_v2_preset_snippet(
 def render_target_block(
     answers: TargetAnswers, *, config_version: int | None = None
 ) -> str:
-    """Render one target as a commented TOML block ending in a newline.
+    """Render one config v2 target as a commented TOML block ending in a newline.
 
-    ``config_version`` defaults to ``answers.config_version``.  Version 1 is
-    the base legacy non-policy target schema and rejects the config v2 policy
-    fields.  Version 2 renders the canonical queue-local environment schema
-    without ever writing ``config-version`` into an include fragment (the entry
-    file owns that key).
+    Config v2 is the only supported schema and renders canonical queue-local
+    environments without ever writing ``config-version`` into an include
+    fragment (the entry file owns that key).
     """
     version = answers.config_version if config_version is None else config_version
-    if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
-        raise ConfigError(f"unsupported target config_version {version!r}")
+    if isinstance(version, bool) or version != CONFIG_VERSION_V2:
+        raise ConfigError(
+            f"unsupported target config_version {version!r}; config v2 is required"
+        )
     if answers.home_base:
         _validate_safe_absolute_path_text(
             answers.home_base, what=f"target {answers.name!r} home_base"
@@ -2453,7 +2438,6 @@ def render_target_block(
             answers.container_storage_root,
             what=f"target {answers.name!r} container.storage-root",
         )
-    v2 = version == CONFIG_VERSION_V2
     policy_fields = [
         name
         for name, present in (
@@ -2471,13 +2455,6 @@ def render_target_block(
         )
         if present
     ]
-    if not v2 and policy_fields:
-        raise ConfigError(
-            f"target {answers.name!r} uses config v2 policy field(s) "
-            f"{', '.join(policy_fields)}; base legacy targets cannot carry "
-            "policy. Set config_version=2 and write config-version = 2 in the "
-            "entry file"
-        )
     policy_active = bool(policy_fields)
     lines: list[str] = ["", f"[{_toml_key_path(('targets', answers.name))}]"]
     if answers.transport == "direct":
@@ -2498,6 +2475,13 @@ def render_target_block(
         lines.append(f"user = {_toml_str(answers.user)}")
     if answers.client_key:
         lines.append(f"client_key = {_toml_str(answers.client_key)}")
+    if answers.container_user is not None:
+        if _validate_container_user(answers.container_user):
+            raise ConfigError(
+                f"target {answers.name!r} container_user must match "
+                "'^[a-z_][a-z0-9_-]*$' and must not be 'root'"
+            )
+        lines.append(f"container_user = {_toml_str(answers.container_user)}")
     if answers.client_public_key:
         lines.append(f"client_public_key = {_toml_str(answers.client_public_key)}")
     if answers.agent_path:
@@ -2545,6 +2529,7 @@ def render_target_block(
         for key, present in (
             ("user", bool(answers.user)),
             ("client_key", bool(answers.client_key)),
+            ("container_user", answers.container_user is not None),
             ("client_public_key", bool(answers.client_public_key)),
             ("agent_path", bool(answers.agent_path)),
             ("host_key_sha256", bool(answers.host_key_sha256)),
@@ -2644,7 +2629,7 @@ def render_target_block(
         or answers.srun_cpu_bind
         or policy_active
     )
-    if slurm_configured and v2 and not answers.queue_profiles:
+    if slurm_configured and not answers.queue_profiles:
         # Comments-only v2 Slurm defaults: the active target stays non-Slurm
         # (loadable) until the operator uncomments a coherent queue block.
         if policy_active:
@@ -2669,7 +2654,7 @@ def render_target_block(
         )
         return "\n".join(lines) + "\n"
     if slurm_configured:
-        queues_own_nodes = v2 and bool(answers.queue_profiles) and all(
+        queues_own_nodes = bool(answers.queue_profiles) and all(
             profile.stub
             or (
                 profile.node_cpus is not None
@@ -2725,27 +2710,64 @@ def render_target_block(
             TARGET_ALLOCATION_OPTIONALS, skip=tuple(allocation_active)
         )
 
-        if v2 and (
+        if (
             answers.resource_pool
             or answers.default_queue
             or answers.shared_queue
+            or answers.queue_profiles
         ):
             lines.append("")
             lines.append(
                 f"[{_toml_key_path(('targets', answers.name, 'slurm'))}]"
             )
+            slurm_active: set[str] = set()
             if answers.resource_pool:
                 lines.append(
                     f"resource-pool = {_toml_str(_literal(answers.resource_pool, 'resource pool name'))}"
                 )
+                slurm_active.add("resource-pool")
             if answers.default_queue:
                 lines.append(
                     f"default-queue = {_toml_str(validate_target_name(answers.default_queue))}"
                 )
+                slurm_active.add("default-queue")
             if answers.shared_queue:
                 lines.append(
                     f"shared-queue = {_toml_str(validate_target_name(answers.shared_queue))}"
                 )
+                slurm_active.add("shared-queue")
+            if answers.cluster_id:
+                slurm_active.add("cluster_id")
+            runnable_example = answers.default_queue or next(
+                (profile.name for profile in answers.queue_profiles if not profile.stub),
+                None,
+            )
+            first_profile = next(
+                (profile.name for profile in answers.queue_profiles), "short"
+            )
+            slurm_comments: list[tuple[str, object, str]] = []
+            for key, value, hint in TARGET_SLURM_V2_OPTIONALS:
+                if key == "default-queue":
+                    value = runnable_example or first_profile
+                elif key == "shared-queue":
+                    if runnable_example is None:
+                        continue
+                    value = runnable_example
+                slurm_comments.append((key, value, hint))
+            lines += _commented_defaults(
+                slurm_comments, skip=tuple(slurm_active)
+            )
+            if not answers.inspect_operations:
+                lines.append("")
+                lines.append(
+                    "# Optional config v2 Slurm inspection policy (comments only):"
+                )
+                lines.append(
+                    "# ["
+                    + _toml_key_path(('targets', answers.name, 'slurm', 'inspect'))
+                    + "]"
+                )
+                lines += _commented_defaults(TARGET_INSPECT_V2_OPTIONALS)
 
         lines.append("")
         lines.append(
@@ -2790,68 +2812,58 @@ def render_target_block(
             f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'srun-map'))}]"
         )
         lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
-        if v2:
-            if not answers.resource_pool:
+        if not answers.resource_pool:
+            raise ConfigError(
+                "config v2 canonical Slurm targets require a resource pool"
+            )
+        if any(not profile.stub for profile in answers.queue_profiles) and not answers.default_queue:
+            raise ConfigError(
+                "config v2 with a full queue requires default_queue"
+            )
+        if answers.discovery_fields and not answers.inspect_operations:
+            raise ConfigError(
+                "config v2 inspect fields require inspect_operations"
+            )
+        recipe_names: list[str] = []
+        for recipe in answers.environment_recipes:
+            if not isinstance(recipe, QueueEnvironmentAnswers):
                 raise ConfigError(
-                    "config v2 canonical Slurm targets require a resource pool"
+                    "environment_recipes entries must be QueueEnvironmentAnswers"
                 )
-            if any(not profile.stub for profile in answers.queue_profiles) and not answers.default_queue:
+            recipe_name = validate_target_name(recipe.name)
+            if recipe_name in recipe_names:
                 raise ConfigError(
-                    "config v2 with a full queue requires default_queue"
+                    f"duplicate environment recipe {recipe_name!r}"
                 )
-            if answers.discovery_fields and not answers.inspect_operations:
-                raise ConfigError(
-                    "config v2 inspect fields require inspect_operations"
-                )
-            recipe_names: list[str] = []
-            for recipe in answers.environment_recipes:
-                if not isinstance(recipe, QueueEnvironmentAnswers):
-                    raise ConfigError(
-                        "environment_recipes entries must be QueueEnvironmentAnswers"
-                    )
-                recipe_name = validate_target_name(recipe.name)
-                if recipe_name in recipe_names:
-                    raise ConfigError(
-                        f"duplicate environment recipe {recipe_name!r}"
-                    )
-                recipe_names.append(recipe_name)
-            for recipe in answers.environment_recipes:
-                lines.append("")
-                lines.extend(
-                    render_v2_environment_recipe_block(answers.name, recipe)
-                    .rstrip("\n")
-                    .splitlines()
-                )
-            if answers.inspect_operations:
-                lines.append("")
-                lines.extend(
-                    render_inspect_block(
-                        answers.name,
-                        answers.inspect_operations,
-                        timeout_seconds=answers.inspect_timeout_seconds,
-                        max_output_bytes=answers.inspect_max_output_bytes,
-                        cache_seconds=answers.inspect_cache_seconds,
-                        fields=answers.discovery_fields or None,
-                    )
-                    .rstrip("\n")
-                    .splitlines()
-                )
-            for profile in answers.queue_profiles:
-                lines.append("")
-                lines.extend(
-                    render_v2_queue_block(answers.name, profile)
-                    .rstrip("\n")
-                    .splitlines()
-                )
-        else:
+            recipe_names.append(recipe_name)
+        for recipe in answers.environment_recipes:
             lines.append("")
-            lines.append(
-                "# Base legacy target: Slurm policy, queues, environments,"
+            lines.extend(
+                render_v2_environment_recipe_block(answers.name, recipe)
+                .rstrip("\n")
+                .splitlines()
             )
-            lines.append(
-                "# inspection, presets and resource pools require config-version = 2"
+        if answers.inspect_operations:
+            lines.append("")
+            lines.extend(
+                render_inspect_block(
+                    answers.name,
+                    answers.inspect_operations,
+                    timeout_seconds=answers.inspect_timeout_seconds,
+                    max_output_bytes=answers.inspect_max_output_bytes,
+                    cache_seconds=answers.inspect_cache_seconds,
+                    fields=answers.discovery_fields or None,
+                )
+                .rstrip("\n")
+                .splitlines()
             )
-            lines.append("# in the entry file; see docs/config-v2.md.")
+        for profile in answers.queue_profiles:
+            lines.append("")
+            lines.extend(
+                render_v2_queue_block(answers.name, profile)
+                .rstrip("\n")
+                .splitlines()
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -3159,8 +3171,8 @@ def render_gateway_config(
     port: int,
     allow_enrollment: bool,
     client_id: str,
-    client_targets: tuple[str, ...],
-    client_label: str | None,
+    client_targets: tuple[str, ...] = (),
+    client_label: str | None = None,
     token_file: str | None,
     include: list[str] | None = None,
     client_grants: Mapping[str, object] | None = None,
@@ -3175,94 +3187,61 @@ def render_gateway_config(
     preset_example_queue: str | None = None,
     preset_example_environment: str | None = None,
 ) -> str:
-    """Render the whole gateway configuration as commented TOML.
+    """Render a config v2 gateway configuration as commented TOML.
 
     Targets live in their own include files (see :func:`target_relative_path`);
-    the main file only lists them under ``include``.
-
-    Config v1 (the default when ``config_version`` is omitted) renders the
-    base legacy non-policy configuration: clients carry a ``targets`` list and
-    no Slurm policy, queue, inspection, preset or resource-pool fields.  Policy
-    arguments (``client_grants``, ``resource_pools``, presets, access trees)
-    require ``config_version=2`` and are rejected for v1.
-
-    Config v2 (``config_version=2``) writes ``config-version = 2`` in this
-    entry file only.  Clients carry no ``targets`` list; ``client_access`` is
-    the operator-approved access tree rendered as ``[clients.<id>.access.*]``
-    tables and omitted access renders an active empty access table (which
-    grants nothing) plus concrete commented examples.  ``client_resource_limits``
-    renders the v2 per-pool budgets.  Legacy grant maps are rejected; no token
-    or secret is ever rendered.
+    the main file only lists them under ``include`` and always writes
+    ``config-version = 2``.  Clients carry no ``targets`` list;
+    ``client_access`` is the operator-approved access tree rendered as
+    ``[clients.<id>.access.*]`` tables and omitted access renders an active
+    empty access table (which grants nothing) plus concrete commented examples.
+    ``client_resource_limits`` renders the v2 per-pool budgets.
+    ``client_grants`` grant maps and non-empty ``client_targets`` are rejected;
+    no token or secret is ever rendered.
 
     ``client_admin`` is rendered as an explicit ``admin = true/false`` boolean
-    in both schemas (default ``false``).  Bootstrap sets it for the operator
-    client; wildcard target access never implies administrator privileges.
+    (default ``false``).  Bootstrap sets it for the operator client; wildcard
+    target access never implies administrator privileges.
 
     Optional keyword-only ``preset_definitions`` and ``client_presets`` render
     strict config v2 ``[presets.<alias>]`` definitions and
     ``[clients.<id>.presets.<alias>]`` grants for an existing validated config;
-    both are rejected for config v1, and omitted or malformed input is never
-    synthesized or dropped.  Default output without active presets is unchanged
-    and bootstrap never creates active preset aliases automatically.  The
-    optional ``preset_example_*`` names anchor the commented preset and client
-    discovery examples to a real target/queue/environment when known; they are
-    only rendered as comments and grant nothing.
+    omitted or malformed input is never synthesized or dropped.  Default output
+    without active presets is unchanged and bootstrap never creates active
+    preset aliases automatically.  The optional ``preset_example_*`` names
+    anchor the commented preset and client discovery examples to a real
+    target/queue/environment when known; they are only rendered as comments and
+    grant nothing.
     """
     if type(client_admin) is not bool:
         raise ConfigError("client_admin must be true or false")
-    version = 1 if config_version is None else config_version
-    if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
-        raise ConfigError(f"unsupported config_version {version!r}")
-    v2 = version == CONFIG_VERSION_V2
+    version = CONFIG_VERSION_V2 if config_version is None else config_version
+    if isinstance(version, bool) or version != CONFIG_VERSION_V2:
+        raise ConfigError(
+            f"unsupported config_version {version!r}; config v2 is required"
+        )
     preset_defs: dict[str, object] = {}
     raw_preset_tables: dict[str, Mapping[str, object]] = {}
     preset_grants: list[tuple[str, int]] = []
-    if v2:
-        if client_grants is not None:
-            raise ConfigError(
-                "config v2 rejects client_grants; use client_access"
-            )
-        if client_targets:
-            raise ConfigError(
-                "config v2 clients do not carry target lists; express grants "
-                "in client_access (pass client_targets=())"
-            )
-        if preset_definitions is not None:
-            preset_defs, raw_preset_tables = (
-                _normalize_preset_definitions_for_setup(preset_definitions)
-            )
-        if client_presets is not None:
-            preset_grants = _normalize_client_presets_for_setup(
-                client_id,
-                client_presets,
-                preset_defs if preset_definitions is not None else None,
-            )
-    else:
-        if client_grants is not None:
-            raise ConfigError(
-                "client_grants is not supported for config v1; policy grants "
-                "require config_version=2 and client_access"
-            )
-        if resource_pools is not None:
-            raise ConfigError(
-                "resource_pools requires config_version=2"
-            )
-        if client_access is not None:
-            raise ConfigError(
-                "client_access requires config_version=2"
-            )
-        if client_resource_limits is not None:
-            raise ConfigError(
-                "client_resource_limits requires config_version=2"
-            )
-        if preset_definitions is not None:
-            raise ConfigError(
-                "preset_definitions requires config_version=2"
-            )
-        if client_presets is not None:
-            raise ConfigError(
-                "client_presets requires config_version=2"
-            )
+    if client_grants is not None:
+        raise ConfigError(
+            "config v2 rejects client_grants; use client_access"
+        )
+    if client_targets:
+        raise ConfigError(
+            "config v2 clients do not carry target lists; express grants "
+            "in client_access (pass client_targets=())"
+        )
+    if preset_definitions is not None:
+        preset_defs, raw_preset_tables = (
+            _normalize_preset_definitions_for_setup(preset_definitions)
+        )
+    if client_presets is not None:
+        preset_grants = _normalize_client_presets_for_setup(
+            client_id,
+            client_presets,
+            preset_defs if preset_definitions is not None else None,
+        )
     lines = [
         "# computeMCP gateway configuration.",
         "#",
@@ -3270,10 +3249,9 @@ def render_gateway_config(
         "# separate file under systems/, included below.  Edit freely; the",
         "# gateway validates the file on start and on reload.",
     ]
-    if v2:
-        lines.append("#")
-        lines.append("# Config v2: queue-local environments and client access trees.")
-        lines.append("config-version = 2")
+    lines.append("#")
+    lines.append("# Config v2: queue-local environments and client access trees.")
+    lines.append("config-version = 2")
     if include:
         lines.append("")
         lines.append("include = [")
@@ -3317,80 +3295,65 @@ def render_gateway_config(
         else "explicit operator flag; wildcard targets or access never imply admin"
     )
     admin_line = f"admin = {'true' if client_admin else 'false'}  # {admin_hint}"
-    if v2:
-        if client_label:
-            lines.append(f"label = {_toml_str(client_label)}")
-        lines.append(admin_line)
+    if client_label:
+        lines.append(f"label = {_toml_str(client_label)}")
+    lines.append(admin_line)
+    lines += _commented_defaults(
+        [
+            entry
+            for entry in CLIENT_V2_OPTIONALS
+            if entry[0] in ("label", "token_hash")
+        ],
+        skip=("label",) if client_label else (),
+    )
+    lines.extend(
+        _render_client_resource_limits_lines(
+            client_id, client_resource_limits
+        )
+    )
+    if not client_access:
+        lines.append(
+            f"[{_toml_key_path(('clients', client_id, 'access'))}]"
+        )
+        example_pool = (
+            resource_pools[0].name
+            if resource_pools
+            else "rosi-site"
+        )
         lines.extend(
-            _render_client_resource_limits_lines(
-                client_id, client_resource_limits
+            _commented_v2_client_access_snippet(
+                client_id,
+                include_resource_limits=client_resource_limits is None,
+                target_name=preset_example_target or "rosi",
+                queue_name=preset_example_queue or "short",
+                environment_name=preset_example_environment or "development",
+                pool_name=example_pool,
             )
         )
-        if not client_access:
-            lines.append(
-                f"[{_toml_key_path(('clients', client_id, 'access'))}]"
-            )
-            example_pool = (
-                resource_pools[0].name
-                if resource_pools
-                else "rosi-site"
-            )
-            lines.extend(
-                _commented_v2_client_access_snippet(
-                    client_id,
-                    include_resource_limits=client_resource_limits is None,
-                    target_name=preset_example_target or "rosi",
-                    queue_name=preset_example_queue or "short",
-                    environment_name=preset_example_environment or "development",
-                    pool_name=example_pool,
-                )
-            )
-        else:
-            lines.append("")
-            lines.extend(render_v2_access_lines(client_id, client_access))
-        if preset_grants:
-            lines.append("")
-            lines.extend(_render_client_presets_lines(client_id, preset_grants))
     else:
-        lines.append(f"targets = {_toml_array(client_targets)}")
-        if client_label:
-            lines.append(f"label = {_toml_str(client_label)}")
-        lines.append(admin_line)
-        client_comment_keys = {"label", "token_hash", "job_limits"}
-        lines += _commented_defaults(
-            [
-                entry
-                for entry in CLIENT_V1_OPTIONALS
-                if entry[0] in client_comment_keys
-            ],
-            skip=("label",) if client_label else (),
-        )
         lines.append("")
-        lines.append(
-            "# Config v2 policy grants, queues, environments and resource pools"
-        )
-        lines.append(
-            "# require config-version = 2 in this entry file; see docs/config-v2.md."
-        )
+        lines.extend(render_v2_access_lines(client_id, client_access))
+    if preset_grants:
+        lines.append("")
+        lines.extend(_render_client_presets_lines(client_id, preset_grants))
     lines.append("")
     lines.extend(_commented_drafts_snippet())
     lines.append("")
     lines.extend(_commented_pagination_snippet())
-    if v2:
-        lines.append("")
-        lines.extend(
-            _commented_v2_preset_snippet(
-                client_id,
-                target_name=preset_example_target or "rosi",
-                queue_name=preset_example_queue or "gpu-v100",
-                environment_name=preset_example_environment or "development",
-                reserved_aliases=(
-                    *preset_defs,
-                    *(alias for alias, _max_jobs in preset_grants),
-                ),
-            )
+    lines.append("")
+    lines.extend(
+        _commented_v2_preset_snippet(
+            client_id,
+            target_name=preset_example_target or "rosi",
+            queue_name=preset_example_queue or "gpu-v100",
+            environment_name=preset_example_environment or "development",
+            reserved_aliases=(
+                *preset_defs,
+                *(alias for alias, _max_jobs in preset_grants),
+            ),
         )
-    if v2 and resource_pools is not None:
+    )
+    if resource_pools is not None:
         for pool in resource_pools:
             if not isinstance(pool, ResourcePoolAnswers):
                 raise ConfigError("resource_pools entries must be ResourcePoolAnswers")
@@ -3452,9 +3415,9 @@ def write_target_file(
     """Write a target's include file and return its path.
 
     The file lives in a ``systems/`` subdirectory so a target name can never
-    collide with the main config or the token file.  ``config_version`` lets a
-    caller match the schema of the existing entry configuration; it is not
-    written into the include file.
+    collide with the main config or the token file.  Config v2 is the only
+    supported schema and ``config-version`` is never written into the include
+    file.
     """
     systems_dir = config_dir / SYSTEMS_DIRNAME
     systems_dir.mkdir(parents=True, exist_ok=True)
@@ -3508,19 +3471,20 @@ def collect_target(
     wizard: Wizard,
     existing: set[str],
     *,
-    config_version: int = 1,
+    config_version: int | None = CONFIG_VERSION_V2,
     existing_resource_pools: tuple[str, ...] = (),
 ) -> TargetAnswers:
     """Ask every question for one target; optional block when applicable.
 
-    ``config_version=1`` asks only the base legacy non-policy target questions.
-    ``config_version=2`` (bootstrap with config v2 or adding to a config v2
-    entry file) also asks for the canonical queue/local-environment fields
-    (operator-confirmed) so the rendered include file matches the active
-    schema.
+    Config v2 is the only supported schema, so a Slurm target always asks for
+    the canonical queue and queue-local environment fields.
     """
-    if isinstance(config_version, bool) or config_version not in (1, CONFIG_VERSION_V2):
-        raise WizardAbort(f"unsupported config version {config_version!r}")
+    if config_version is None:
+        config_version = CONFIG_VERSION_V2
+    if isinstance(config_version, bool) or config_version != CONFIG_VERSION_V2:
+        raise WizardAbort(
+            f"unsupported config version {config_version!r}; config v2 is required"
+        )
     existing_lower = {name.lower() for name in existing}
 
     def unique_name(value: str) -> str | None:
@@ -3610,6 +3574,12 @@ def collect_target(
             required=False,
         )
         answers.user = _normalize_user(remote_user)
+        # Direct targets dial the endpoint sshd directly, so they need an
+        # active endpoint key like tunnel targets; render the wizard default
+        # instead of leaving authentication unconfigured.
+        answers.client_key = str(
+            Path.home() / ".ssh" / "computemcp_container"
+        )
 
     host_key = wizard.ask(
         "Container host-key fingerprint",
@@ -3708,6 +3678,31 @@ def collect_target(
             "  No container configured: rendering native_access = true for "
             "unsandboxed host access."
         )
+        host_user = answers.user or session_user
+        if host_user and _validate_container_user(host_user) is None:
+            answers.container_user = host_user
+        else:
+            default_host_user = (
+                session_user
+                if session_user and _validate_container_user(session_user) is None
+                else None
+            )
+            answers.container_user = wizard.ask(
+                "Native host account",
+                description="non-root host account exec/PTY/SFTP run as "
+                "(container_user); the route user is never used for the "
+                "endpoint dial",
+                default=default_host_user,
+                validator=_validate_container_user,
+            )
+        if not (
+            answers.client_key
+            or answers.client_public_key
+            or answers.agent_path
+        ):
+            answers.client_key = str(
+                Path.home() / ".ssh" / "computemcp_container"
+            )
 
     # A bundle needs tunnel transport and a public identity (validated by the
     # loader); only offer it where it can actually work.  The shipped bundle is
@@ -3840,12 +3835,10 @@ def collect_target(
                 description="step CPU binding; 'none' keeps scheduler defaults",
                 default="none",
             )
-    if answers.use_slurm and config_version == CONFIG_VERSION_V2:
+    if answers.use_slurm:
         wizard.section("Slurm queue (config v2)")
         if answers.node_cpus is None:
             answers.node_cpus = 24
-        if answers.node_gpus is None:
-            answers.node_gpus = 1
         if not answers.node_memory:
             answers.node_memory = "64000M"
         if not answers.allocation_single:
@@ -3987,9 +3980,15 @@ def _first_target_preset_example(
 def _run_targets(
     wizard: Wizard,
     *,
-    config_version: int = 1,
+    config_version: int | None = CONFIG_VERSION_V2,
     existing_resource_pools: tuple[str, ...] = (),
 ) -> list[TargetAnswers]:
+    if config_version is None:
+        config_version = CONFIG_VERSION_V2
+    if isinstance(config_version, bool) or config_version != CONFIG_VERSION_V2:
+        raise WizardAbort(
+            f"unsupported config version {config_version!r}; config v2 is required"
+        )
     targets: list[TargetAnswers] = []
     wanted = wizard.confirm(
         "Set up a target now?",
@@ -4022,26 +4021,24 @@ def run_bootstrap(
     answers: object | None = None,
     resource_pools: Sequence[ResourcePoolAnswers] | None = None,
 ) -> int:
-    """Create a new gateway configuration interactively or from answers.
+    """Create a new config v2 gateway configuration interactively or from answers.
 
-    ``config_version=2`` writes the canonical queue-local environment schema
-    with an operator-approved (or empty, grant-nothing) access tree.  Omitted
-    or ``1`` renders the base legacy non-policy target and client schema, which
-    rejects policy/queue/environment/preset/resource-pool fields.
+    Bootstrap always writes ``config-version = 2`` with the canonical
+    queue-local environment schema and an operator-approved (or empty,
+    grant-nothing) access tree.  ``config_version`` may be omitted or ``2``;
+    config v1 is rejected.
 
     ``answers`` supplies an ordered answer sequence/file for deterministic
     non-interactive generation (the same validators and renderers run).  When a
-    config v2 target names a resource pool not passed in ``resource_pools``,
-    bootstrap renders a default pool table so the generated config loads
-    immediately; existing configs still need the explicit pool limits.
+    target names a resource pool not passed in ``resource_pools``, bootstrap
+    renders a default pool table so the generated config loads immediately;
+    existing configs still need the explicit pool limits.
     """
-    version = 1 if config_version is None else config_version
-    if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
-        raise WizardAbort(f"unsupported config version {version!r}")
-    if version != CONFIG_VERSION_V2 and client_access is not None:
-        raise WizardAbort("client_access requires config_version=2")
-    if version != CONFIG_VERSION_V2 and resource_pools is not None:
-        raise WizardAbort("resource_pools requires config_version=2")
+    version = CONFIG_VERSION_V2 if config_version is None else config_version
+    if isinstance(version, bool) or version != CONFIG_VERSION_V2:
+        raise WizardAbort(
+            f"unsupported config version {version!r}; config v2 is required"
+        )
     if wizard is not None and answers is not None:
         raise WizardAbort("pass either wizard or answers, not both")
     if wizard is None:
@@ -4084,9 +4081,8 @@ def run_bootstrap(
     # own token through the handshake, so bootstrap mints no project token.
     client_id = "admin"
     client_label = "operator"
-    client_targets = ("*",)
 
-    targets = _run_targets(wizard, config_version=version)
+    targets = _run_targets(wizard, config_version=CONFIG_VERSION_V2)
 
     token = new_token()
     include = [target_relative_path(t.name) for t in targets]
@@ -4096,47 +4092,33 @@ def run_bootstrap(
             if not isinstance(pool, ResourcePoolAnswers):
                 raise WizardAbort("resource_pools entries must be ResourcePoolAnswers")
             rendered_pools.append(pool)
-    if version == CONFIG_VERSION_V2:
-        pool_names = {pool.name for pool in rendered_pools}
-        for target in targets:
-            if target.resource_pool and target.resource_pool not in pool_names:
-                rendered_pools.append(
-                    ResourcePoolAnswers(name=target.resource_pool)
-                )
-                pool_names.add(target.resource_pool)
-    if version == CONFIG_VERSION_V2:
-        example_target, example_queue, example_environment = (
-            _first_target_preset_example(targets)
-        )
-        text = render_gateway_config(
-            listen=listen,
-            port=port,
-            allow_enrollment=allow_enrollment,
-            client_id=client_id,
-            client_targets=(),
-            client_label=client_label,
-            token_file=str(token_path),
-            include=include,
-            config_version=2,
-            client_access=client_access if client_access is not None else {},
-            client_admin=True,
-            resource_pools=rendered_pools or None,
-            preset_example_target=example_target,
-            preset_example_queue=example_queue,
-            preset_example_environment=example_environment,
-        )
-    else:
-        text = render_gateway_config(
-            listen=listen,
-            port=port,
-            allow_enrollment=allow_enrollment,
-            client_id=client_id,
-            client_targets=client_targets,
-            client_label=client_label,
-            token_file=str(token_path),
-            include=include,
-            client_admin=True,
-        )
+    pool_names = {pool.name for pool in rendered_pools}
+    for target in targets:
+        if target.resource_pool and target.resource_pool not in pool_names:
+            rendered_pools.append(
+                ResourcePoolAnswers(name=target.resource_pool)
+            )
+            pool_names.add(target.resource_pool)
+    example_target, example_queue, example_environment = (
+        _first_target_preset_example(targets)
+    )
+    text = render_gateway_config(
+        listen=listen,
+        port=port,
+        allow_enrollment=allow_enrollment,
+        client_id=client_id,
+        client_targets=(),
+        client_label=client_label,
+        token_file=str(token_path),
+        include=include,
+        config_version=CONFIG_VERSION_V2,
+        client_access=client_access if client_access is not None else {},
+        client_admin=True,
+        resource_pools=rendered_pools or None,
+        preset_example_target=example_target,
+        preset_example_queue=example_queue,
+        preset_example_environment=example_environment,
+    )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -4175,9 +4157,7 @@ def run_bootstrap(
         _atomic_write(operator_token_path, token + "\n", mode=0o600)
         for target in targets:
             written_targets.append(
-                write_target_file(
-                    path.parent, target, config_version=version
-                )
+                write_target_file(path.parent, target, config_version=CONFIG_VERSION_V2)
             )
         _atomic_write(path, text, mode=0o600)
         load_config(path, token_file=None)
@@ -4228,14 +4208,12 @@ def run_add_target(
     wizard: Wizard | None = None,
     answers: object | None = None,
 ) -> int:
-    """Add one target to an existing configuration as its own include file.
+    """Add one target to an existing config v2 configuration as an include file.
 
-    The existing entry file's schema version (base legacy v1 or config v2) is
-    detected and the new include fragment is rendered in that schema; a v1
-    entry accepts only base non-policy targets while v2 accepts canonical queue
-    targets.  Existing clients and grants are never modified.  ``answers``
-    supplies an ordered answer sequence/file for deterministic non-interactive
-    generation.
+    The entry file must declare ``config-version = 2``; config v1 is rejected.
+    The new include fragment is rendered in config v2, existing clients and
+    grants are never modified, and ``answers`` supplies an ordered answer
+    sequence/file for deterministic non-interactive generation.
     """
     if wizard is not None and answers is not None:
         raise WizardAbort("pass either wizard or answers, not both")
@@ -4246,21 +4224,37 @@ def run_add_target(
         raise WizardAbort(
             f"{path} does not exist; run 'computeMCP-gateway --bootstrap' first"
         )
-    config = load_config(path, token_file=None)
-    version = getattr(config, "config_version", 1)
+    try:
+        raw_entry = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise WizardAbort(
+            f"{path} is not a readable config-version = 2 configuration: {exc}"
+        ) from exc
+    if raw_entry.get("config-version") != CONFIG_VERSION_V2:
+        raise WizardAbort(
+            f"{path} is not a config-version = 2 configuration; "
+            "config v2 is required"
+        )
+    try:
+        config = load_config(path, token_file=None)
+    except ConfigError as exc:
+        raise WizardAbort(
+            f"{path} is not a valid config-version = 2 configuration: {exc}"
+        ) from exc
+    if getattr(config, "config_version", None) != CONFIG_VERSION_V2:
+        raise WizardAbort(
+            f"{path} is not a config-version = 2 configuration; "
+            "config v2 is required"
+        )
     existing_pools = set(getattr(config, "resource_pools", {}))
     answers = collect_target(
         wizard,
         set(config.targets),
-        config_version=version,
+        config_version=CONFIG_VERSION_V2,
         existing_resource_pools=tuple(existing_pools),
     )
     new_pool: ResourcePoolAnswers | None = None
-    if (
-        version == CONFIG_VERSION_V2
-        and answers.resource_pool
-        and answers.resource_pool not in existing_pools
-    ):
+    if answers.resource_pool and answers.resource_pool not in existing_pools:
         # A v2 config may have no pool yet; synthesize the same safe default
         # table bootstrap uses so the appended queue target loads immediately.
         new_pool = ResourcePoolAnswers(name=answers.resource_pool)
@@ -4270,7 +4264,7 @@ def run_add_target(
     target_path: Path | None = None
     try:
         target_path = write_target_file(
-            path.parent, answers, config_version=version
+            path.parent, answers, config_version=CONFIG_VERSION_V2
         )
         if new_pool is not None:
             _append_resource_pool_block(path, new_pool)

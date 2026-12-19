@@ -430,18 +430,18 @@ def build_plan_body(
 ) -> dict[str, object] | None:
     """Build the preview/sbatch/shared body with the managed selectors added.
 
-    The override key stays ``set`` so legacy non-policy gateway payload
-    contracts are byte-for-byte preserved when the managed options are
-    omitted.  ``queue``, ``environment`` and ``walltime`` select a managed
-    config v2 target; the gateway rejects them clearly on a legacy target.
+    The override key stays ``set`` so gateway payloads keep the closed set
+    field when overrides are present.  ``queue``, ``environment`` and
+    ``walltime`` select a managed config v2 queue and environment on the
+    target.
 
     ``supplied`` carries the caller's authoritative set of explicitly supplied
     field names (for example from MCP presence-aware argument models).  A
     supplied field with ``None`` is serialized as explicit JSON null rather
     than silently omitted, so a gateway lock check can reject null instead of
-    treating it as absent.  Existing callers that omit ``supplied`` keep the
-    legacy omit-when-None behavior.  ``preserve_overrides`` forwards known
-    override values and their types unchanged (including an explicit null
+    treating it as absent.  Callers that omit ``supplied`` keep the
+    omit-when-None behavior.  ``preserve_overrides`` forwards known override
+    values and their types unchanged (including an explicit null
     ``overrides``) so the gateway performs lock-aware validation.
     """
     supplied_names = frozenset(supplied) if supplied is not None else frozenset()

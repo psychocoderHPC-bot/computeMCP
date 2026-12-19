@@ -21,6 +21,7 @@ import pytest
 from compute_mcp.auth import hash_token
 from compute_mcp.config import ConfigError, load_config
 from compute_mcp.setup import (
+    QueueEnvironmentAnswers,
     QueueProfileAnswers,
     ResourcePoolAnswers,
     TargetAnswers,
@@ -122,6 +123,33 @@ def _full_target():
         sbatch_time="02:00:00",
         sbatch_account="proj",
         srun_cpu_bind="none",
+        resource_pool="rosi-site",
+        default_queue="gpu-v100",
+        queue_profiles=(
+            QueueProfileAnswers(
+                name="gpu-v100",
+                partition="gpu",
+                account="proj",
+                qos="normal",
+                max_nodes=4,
+                max_gpus_per_node=4,
+                max_cpus_per_node=24,
+                max_mem_per_node="378000M",
+                max_time="02:00:00",
+                default_time="00:30:00",
+                default_environment="development",
+                environments=(
+                    QueueEnvironmentAnswers(
+                        name="development",
+                        image="docker://ubuntu:24.04",
+                        gpus=("nvidia",),
+                        architecture="x86_64",
+                        gpus_per_node=4,
+                        container_user="developer",
+                    ),
+                ),
+            ),
+        ),
     )
 
 
@@ -153,15 +181,19 @@ def test_render_config_loads(tmp_path):
         port=2222,
         allow_enrollment=True,
         client_id="alpaka",
-        client_targets=("*",),
+        client_targets=(),
         client_label=None,
         token_file=str(tokens),
         include=[target_relative_path("rosi")],
+        client_access={},
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
     )
     config_path = tmp_path / "config.toml"
     config_path.write_text(text)
     cfg = load_config(config_path)
     t = cfg.targets["rosi"]
+    assert cfg.config_version == 2
+    assert "config-version = 2" in text
     assert t.node.cpus == 24
     assert t.node.gpus == 4
     assert t.container.runtime == "apptainer"
@@ -169,7 +201,8 @@ def test_render_config_loads(tmp_path):
     assert t.bundle.source == "computemcp-container"
     assert t.allocation.single_node == "gpu-proportional"
     assert t.slurm.sbatch.account == "proj"
-    assert cfg.clients["alpaka"].allow_all is True
+    assert cfg.clients["alpaka"].allow_all is False
+    assert cfg.clients["alpaka"].slurm_policy.access == {}
 
 
 def test_render_gateway_config_admin_defaults_false_and_operator_explicit(tmp_path):
@@ -183,42 +216,39 @@ def test_render_gateway_config_admin_defaults_false_and_operator_explicit(tmp_pa
         client_label=None,
         token_file=str(token_path),
     )
-    v1_default = render_gateway_config(
-        **base, client_targets=("*",)
+    default_text = render_gateway_config(
+        **base, client_targets=(), client_access={}
     )
-    assert "admin = false" in v1_default
-    assert "admin = true" not in v1_default
-    v1_text = tmp_path / "v1.toml"
-    v1_text.write_text(render_gateway_config(**base, client_targets=("*",), client_admin=True))
-    cfg = load_config(v1_text, token_file=str(token_path))
-    assert cfg.clients["alpaka"].allow_all is True
-    assert cfg.clients["alpaka"].admin is True
-    v1_explicit_false = tmp_path / "v1-false.toml"
-    v1_explicit_false.write_text(v1_default)
-    cfg_false = load_config(v1_explicit_false, token_file=str(token_path))
-    assert cfg_false.clients["alpaka"].allow_all is True
-    assert cfg_false.clients["alpaka"].admin is False
-    assert cfg_false.clients["alpaka"].may_access("anything") is True
-    v2_text = tmp_path / "v2.toml"
-    v2_text.write_text(
-        render_gateway_config(
-            **base, client_targets=(), config_version=2,
-            client_access={}, client_admin=True,
-        )
-    )
-    v2_cfg = load_config(v2_text, token_file=str(token_path))
-    assert v2_cfg.clients["alpaka"].admin is True
-    assert v2_cfg.clients["alpaka"].allow_all is False
-    v2_default = tmp_path / "v2-default.toml"
-    v2_default.write_text(
-        render_gateway_config(
-            **base, client_targets=(), config_version=2, client_access={}
-        )
-    )
-    assert load_config(v2_default, token_file=str(token_path)).clients["alpaka"].admin is False
-    with pytest.raises(ConfigError):
-        render_gateway_config(**base, client_targets=("*",), client_admin="true")
+    assert "config-version = 2" in default_text
+    assert "admin = false" in default_text
+    assert "admin = true" not in default_text
+    default_config = tmp_path / "default.toml"
+    default_config.write_text(default_text)
+    cfg_default = load_config(default_config, token_file=str(token_path))
+    assert cfg_default.clients["alpaka"].admin is False
+    assert cfg_default.clients["alpaka"].allow_all is False
+    assert cfg_default.clients["alpaka"].slurm_policy.access == {}
 
+    admin_config = tmp_path / "admin.toml"
+    admin_config.write_text(
+        render_gateway_config(
+            **base, client_targets=(), client_access={}, client_admin=True
+        )
+    )
+    cfg_admin = load_config(admin_config, token_file=str(token_path))
+    assert cfg_admin.clients["alpaka"].admin is True
+    assert cfg_admin.clients["alpaka"].allow_all is False
+
+    with pytest.raises(ConfigError):
+        render_gateway_config(**base, client_targets=("*",), client_admin=True)
+    with pytest.raises(ConfigError, match="config v2"):
+        render_gateway_config(
+            **base, client_targets=(), client_access={}, config_version=1
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            **base, client_targets=(), client_access={}, client_admin="true"
+        )
 
 def test_bootstrap_v2_operator_is_explicit_admin_only(tmp_path):
     config_path = tmp_path / "config.toml"
@@ -260,6 +290,7 @@ def test_render_direct_target_loads(tmp_path):
         client_label="dev",
         token_file=str(tokens),
         include=[target_relative_path("hal")],
+        client_access={},
     )
     config_path = tmp_path / "config.toml"
     config_path.write_text(text)
@@ -310,10 +341,11 @@ def _write_and_render(tmp_path, answers):
         port=2222,
         allow_enrollment=True,
         client_id="alpaka",
-        client_targets=("*",),
+        client_targets=(),
         client_label=None,
         token_file=str(token_path),
         include=[target_relative_path(answers.name)],
+        client_access={},
     )
     config_path.write_text(text)
     write_target_file(tmp_path, answers)
@@ -382,6 +414,23 @@ def test_slurm_target_commented_defaults_include_mappings():
             use_slurm=True,
             container_runtime="apptainer",
             container_storage_root="/scratch/u/computemcp",
+            resource_pool="rosi-site",
+            default_queue="gpu",
+            queue_profiles=(
+                QueueProfileAnswers(
+                    name="gpu",
+                    partition="gpu",
+                    account="proj",
+                    qos="normal",
+                    default_environment="development",
+                    environments=(
+                        QueueEnvironmentAnswers(
+                            name="development",
+                            image="docker://ubuntu:24.04",
+                        ),
+                    ),
+                ),
+            ),
         )
     )
     assert '# account = ""' in minimal
@@ -405,6 +454,33 @@ def test_slurm_commented_defaults_load_when_uncommented():
         use_slurm=True,
         container_runtime="apptainer",
         container_storage_root="/scratch/u/computemcp",
+        node_cpus=24,
+        node_gpus=4,
+        node_memory="378000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="exclusive",
+        allocation_max_nodes=1,
+        sbatch_partition="gpu",
+        sbatch_time="02:00:00",
+        sbatch_account="proj",
+        srun_cpu_bind="none",
+        resource_pool="rosi-site",
+        default_queue="gpu",
+        queue_profiles=(
+            QueueProfileAnswers(
+                name="gpu",
+                partition="gpu",
+                account="proj",
+                qos="normal",
+                default_environment="development",
+                environments=(
+                    QueueEnvironmentAnswers(
+                        name="development",
+                        image="docker://ubuntu:24.04",
+                    ),
+                ),
+            ),
+        ),
     )):
         block = render_target_block(answers)
         lines = block.splitlines()
@@ -435,8 +511,27 @@ def test_slurm_commented_defaults_load_when_uncommented():
         from compute_mcp.config import parse_config
 
         raw = tomllib.loads(candidate)
-        # parse_config takes a full gateway config; wrap target with a client.
-        raw["clients"] = {"ci": {"token": "secret", "targets": [answers.name]}}
+        # parse_config takes a full gateway config; wrap target with a v2
+        # client and the referenced resource pool.
+        raw["config-version"] = 2
+        raw["resource_pools"] = {
+            "rosi-site": {
+                "max-active-jobs": 1,
+                "max-total-nodes": 1,
+                "max-total-gpus": 1,
+                "max-total-cpus": 1,
+                "max-total-memory": "1024M",
+                "max-submissions-per-minute": 1,
+                "max-inspections-per-minute": 1,
+                "max-tests-per-minute": 1,
+            }
+        }
+        raw["clients"] = {
+            "ci": {
+                "token": "secret",
+                "access": {answers.name: {"max-jobs": 1}},
+            }
+        }
         cfg = parse_config(raw)
         assert cfg.targets[answers.name].slurm.sbatch.mapping == mapping
 
@@ -521,28 +616,8 @@ def _exhaustive_targets():
             interactive_auth=True,
             auto_connect=False,
         ),
-        # (f) full Slurm target (node, allocation, sbatch, srun)
-        TargetAnswers(
-            name="rosi",
-            ssh_targets=("rosi",),
-            user="agent",
-            client_key="/home/u/.ssh/k",
-            host_key_sha256="SHA256:" + "a" * 40,
-            auto_connect=False,
-            container_runtime="apptainer",
-            container_storage_root="/scratch/u/computemcp",
-            bundle=True,
-            node_cpus=24,
-            node_gpus=4,
-            node_memory="378000M",
-            allocation_single="gpu-proportional",
-            allocation_multi="exclusive",
-            allocation_max_nodes=4,
-            sbatch_partition="gpu",
-            sbatch_time="02:00:00",
-            sbatch_account="proj",
-            srun_cpu_bind="none",
-        ),
+        # (f) full config v2 Slurm target (node, allocation, queues)
+        _full_target(),
     ]
 
 
@@ -550,23 +625,38 @@ def _target_option_lines(text):
     """Commented option lines of a rendered target, counting occurrences.
 
     A prose comment line (file prologue, inline notes) is not ``# key = value``
-    and is skipped; an option line uncommented from within the file that
-    defines it belongs to the table open at its position, so each table key is
-    only exercised once.
+    and is skipped; only option lines belonging to the active table are
+    returned (commented subtable blocks are exercised as whole blocks by the
+    other sweep).  Each table key is exercised once.
     """
     lines: list[tuple[str, tuple[str, str]]] = []
     table = ""
+    comment_table = ""
     seen: set[tuple[str, str]] = set()
     for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# ["):
+            match = re.match(r"#\s+\[([^\]]+)\]$", stripped)
+            if match:
+                comment_table = match.group(1).strip()
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            table = stripped[1:-1]
+            comment_table = table
+            continue
         if line.startswith("# "):
             body = line[2:]
             key, sep, _value = body.partition(" = ")
-            if sep and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", key):
+            if (
+                sep
+                and comment_table == table
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", key)
+            ):
                 if (table, key) not in seen:
                     seen.add((table, key))
                     lines.append((line, (table, key)))
-        elif line.startswith("[") and line.endswith("]"):
-            table = line[1:-1]
+            continue
+        comment_table = table
     return lines
 
 
@@ -608,10 +698,16 @@ def test_every_commented_default_loads_when_uncommented(tmp_path):
                 port=2222,
                 allow_enrollment=True,
                 client_id="alpaka",
-                client_targets=("*",),
+                client_targets=(),
                 client_label=None,
                 token_file=str(token_path),
                 include=[target_relative_path(answers.name)],
+                client_access={},
+                resource_pools=(
+                    [ResourcePoolAnswers(name="rosi-site")]
+                    if answers.queue_profiles
+                    else None
+                ),
             )
         )
         target_path = write_target_file(config_path.parent, answers)
@@ -622,22 +718,35 @@ def test_every_commented_default_loads_when_uncommented(tmp_path):
             load_config(config_path)
         except ConfigError as exc:
             failures.append(f"target {answers.name}: base config does not load: {exc}")
-        for line in _main_config_option_lines(main_text):
+        main_lines, main_candidates = _active_table_commented_options(main_text)
+        for index, _raw, key, table in main_candidates:
             exercised += 1
-            variant = main_text.replace(line, line[2:], 1)
-            config_path.write_text(variant)
+            variant = main_lines.copy()
+            variant[index] = main_lines[index].lstrip()[1:].lstrip()
+            config_path.write_text("\n".join(variant) + "\n")
             try:
                 load_config(config_path)
             except ConfigError as exc:
                 failures.append(
-                    f"main config ({answers.name}): {line!r}\n"
+                    f"main config ({answers.name}) [{table}] {key}\n"
                     f"    {_classify(exc) if _looks_like_toml_error(exc) else 'rejected: ' + str(exc)}"
                 )
             finally:
                 config_path.write_text(main_text)
         # Target file: every table-scoped option line exactly once.
         original_text = target_path.read_text()
+        table_keys = _collect_table_keys(original_text)
         for line, where in _target_option_lines(original_text):
+            key = where[1]
+            active_keys = table_keys.get(where[0], {}).get("active", set())
+            if key in ("use-site-account", "use-site-qos") and (
+                "account" in active_keys or "qos" in active_keys
+            ):
+                continue
+            if key == "mem" and "queues" in original_text:
+                continue
+            if key in ("clean-image", "image-digest") and 'root_mode = "clean"' not in original_text:
+                continue
             exercised += 1
             variant = original_text.replace(line, line[2:], 1)
             target_path.write_text(variant)
@@ -682,9 +791,10 @@ def test_route_fingerprint_placeholder_is_valid_toml(tmp_path):
     config_path.write_text(
         render_gateway_config(
             listen="127.0.0.1", port=2222, allow_enrollment=False,
-            client_id="alpaka", client_targets=("*",), client_label=None,
+            client_id="alpaka", client_targets=(), client_label=None,
             token_file=str(token_path),
             include=[target_relative_path("rosi")],
+            client_access={},
         )
     )
     path = write_target_file(tmp_path, _discovery_target())
@@ -821,6 +931,8 @@ def _bootstrap_answers(job_transport="direct"):
         job_transport,                         # job transport (direct default)
         "y",                                   # slurm description
         "24", "4", "378000M", "gpu-proportional", "exclusive", "4", "gpu", "02:00:00", "proj", "none",
+        "gpu-v100", "gpu", "proj", "normal", "development",
+        "docker://ubuntu:24.04", "04:00:00", "00:30:00", "rosi-site",
         "n",                                   # no more targets
     ]
 
@@ -839,9 +951,11 @@ def test_bootstrap_writes_config_and_hashed_token(tmp_path):
     assert set(cfg.targets) == {"rosi"}
     # Bootstrap mints only the operator token, not a per-project one.
     assert set(cfg.clients) == {"admin"}
-    assert cfg.clients["admin"].allow_all
+    assert cfg.clients["admin"].allow_all is False
+    assert cfg.clients["admin"].slurm_policy.access == {}
     assert cfg.clients["admin"].admin is True
     assert "admin = true" in config_path.read_text()
+    assert "config-version = 2" in config_path.read_text()
 
 
 def test_bootstrap_writes_slurm_account(tmp_path):
@@ -875,16 +989,21 @@ def test_bootstrap_slurm_gpus_blank_omits_node_gpus_and_loads(tmp_path):
     answers = list(_bootstrap_answers())
     idx = answers.index("24")
     answers[idx + 1] = ""
+    answers[answers.index("gpu-proportional")] = "cpu-proportional"
     config_path = tmp_path / "config.toml"
     rc = run_bootstrap(config_path, wizard=_wizard(answers))
     assert rc == 0
     cfg = load_config(config_path)
     assert cfg.targets["rosi"].node.cpus == 24
     assert cfg.targets["rosi"].node.gpus is None
+    assert cfg.targets["rosi"].allocation.single_node == "cpu-proportional"
     text = (tmp_path / "systems" / "rosi.toml").read_text()
-    node = tomllib.loads(text)["targets"]["rosi"].get("node", {})
-    assert "gpus" not in node
+    raw = tomllib.loads(text)["targets"]["rosi"]
+    assert "gpus" not in raw.get("node", {})
+    assert "gpus-per-node" not in raw["queues"]["gpu-v100"]["environments"]["development"]
     assert "# gpus = 4" in text  # commented discovery default only
+    profile = cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"]
+    assert profile.environments["development"].gpus_per_node is None
 
 
 def test_render_target_rejects_non_positive_node_gpus():
@@ -915,7 +1034,8 @@ def test_bootstrap_omits_slurm_account_when_empty(tmp_path):
     assert rc == 0
     target_path = tmp_path / "systems" / "rosi.toml"
     text = target_path.read_text()
-    active = [line for line in text.splitlines() if not line.startswith("#")]
+    sbatch_section = text.split("[targets.rosi.slurm.sbatch]", 1)[1].split("\n[", 1)[0]
+    active = [line for line in sbatch_section.splitlines() if not line.startswith("#")]
     assert "account" not in "\n".join(active)
     assert '# account = ""' in text
     assert "[targets.rosi.slurm.sbatch]" in text
@@ -1299,10 +1419,11 @@ def test_collect_target_unpinned_host_key_round_trip(tmp_path, answer, policy):
             port=2222,
             allow_enrollment=True,
             client_id="alpaka",
-            client_targets=("*",),
+            client_targets=(),
             client_label=None,
             token_file=str(token_path),
             include=[target_relative_path(answers.name)],
+            client_access={},
         )
     )
     write_target_file(tmp_path, answers)
@@ -1336,7 +1457,7 @@ def test_collect_target_empty_user_is_omitted():
     assert answers.user == ""
     block = render_target_block(answers)
     active = [line for line in block.splitlines() if not line.startswith("#")]
-    assert "user = " not in "\n".join(active)
+    assert not any(line.startswith("user = ") for line in active)
 
 
 def test_no_slurm_question_without_bundle():
@@ -1571,6 +1692,12 @@ def _write_and_load(toml_dir, answers):
             client_label=None,
             token_file=str(token_path),
             include=[target_relative_path(answers.name)],
+            client_access={},
+            resource_pools=(
+                [ResourcePoolAnswers(name=answers.resource_pool)]
+                if answers.resource_pool
+                else None
+            ),
         )
     )
     write_target_file(toml_dir, answers)
@@ -1820,24 +1947,8 @@ def test_setup_v2_client_resource_limits_zero_memory_rendered_quoted(zero):
 
 
 def test_setup_target_node_memory_integer_round_trips(tmp_path):
-    answers = TargetAnswers(
-        name="rosi",
-        ssh_targets=("rosi",),
-        user="agent",
-        client_key="/k",
-        host_key_sha256="SHA256:" + "a" * 40,
-        auto_connect=False,
-        container_runtime="apptainer",
-        container_storage_root="/scratch/u/computemcp",
-        bundle=True,
-        use_slurm=True,
-        node_cpus=8,
-        node_gpus=1,
-        node_memory=1024,
-        allocation_single="gpu-proportional",
-        allocation_max_nodes=1,
-        sbatch_time="00:30:00",
-    )
+    answers = _full_target()
+    answers.node_memory = 1024
     cfg, target_path = _write_and_load(tmp_path, answers)
     assert 'memory = "1024M"' in target_path.read_text()
     assert cfg.targets["rosi"].node.memory == "1024M"
@@ -2450,8 +2561,34 @@ def test_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
     assert "token" not in snippet
 
 
+def _comments_only_target():
+    return TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/home/u/.ssh/computemcp_container",
+        host_key_sha256="SHA256:" + "a" * 40,
+        bundle=True,
+        use_slurm=True,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia", "amd"),
+        node_cpus=24,
+        node_gpus=4,
+        node_memory="378000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="exclusive",
+        allocation_max_nodes=4,
+        sbatch_partition="gpu",
+        sbatch_time="02:00:00",
+        sbatch_account="proj",
+        srun_cpu_bind="none",
+    )
+
+
 def test_v2_comments_only_defaults_load_and_uncomment_as_valid_config(tmp_path):
-    answers = _full_target()
+    answers = _comments_only_target()
     block = render_target_file(answers, config_version=2)
     assert not any(
         line.startswith("config-version") for line in block.splitlines()
@@ -2648,7 +2785,7 @@ def test_v2_add_target_detects_config_version_and_preserves_grants(tmp_path):
     assert not (tmp_path / "systems" / "broken.toml").exists()
 
 
-def test_v2_effective_rights_unknown_principal_and_legacy_render_preserved(tmp_path):
+def test_v2_effective_rights_unknown_principal_and_include_render(tmp_path):
     from compute_mcp.setup import render_effective_rights
 
     answers = _v2_target_answers(with_gpu_hidden=True)
@@ -2683,24 +2820,20 @@ def test_v2_effective_rights_unknown_principal_and_legacy_render_preserved(tmp_p
     assert "reasons=stub_not_runnable" in rights
     assert "host_key_sha256" not in rights
     assert "token" not in rights
-    # Legacy v1 rendering stays non-policy: no active config-version, queues or
-    # policy tables; the config-version = 2 requirement is only a comment.
-    legacy = render_target_file(_full_target())
+    # A config v2 include fragment carries no config-version key and renders
+    # the active queue-local environment schema.
+    rendered = render_target_file(_full_target())
     assert not [
         line
-        for line in legacy.splitlines()
+        for line in rendered.splitlines()
         if line.strip().startswith("config-version")
         and not line.lstrip().startswith("#")
     ]
-    assert "require config-version = 2" in legacy
-    assert "slurm.queues" not in legacy
-    assert "slurm.discovery" not in legacy
-    parsed_legacy = tomllib.loads(legacy)
-    assert "queues" not in parsed_legacy["targets"]["rosi"]
-    assert set(parsed_legacy["targets"]["rosi"]["slurm"]) == {
-        "sbatch",
-        "srun",
-    }
+    parsed_rendered = tomllib.loads(rendered)
+    target_table = parsed_rendered["targets"]["rosi"]
+    assert "queues" in target_table
+    assert target_table["slurm"]["resource-pool"] == "rosi-site"
+    assert target_table["slurm"]["default-queue"] == "gpu-v100"
 
 
 # ---------------------------------------------------------------------------
@@ -2824,16 +2957,18 @@ def test_presets_setup_renderer_optional_v2_roundtrip_and_default_stable(tmp_pat
     }
 
 
-def test_presets_setup_renderer_rejects_v1_malformed_and_unsupported_inputs(tmp_path):
+def test_presets_setup_renderer_rejects_v1_malformed_and_unsupported_inputs_v2_only(tmp_path):
     from compute_mcp.setup import render_v2_access_block
 
     base = _preset_render_base(tmp_path)
-    v1 = dict(**base, client_targets=("*",))
-    valid_definition = {"rosi-short": {"target": "rosi"}}
-    with pytest.raises(ConfigError, match="config_version=2"):
-        render_gateway_config(**v1, preset_definitions=valid_definition)
-    with pytest.raises(ConfigError, match="config_version=2"):
-        render_gateway_config(**v1, client_presets={"rosi-short": {"max-jobs": 1}})
+    with pytest.raises(ConfigError, match="config v2"):
+        render_gateway_config(
+            **base,
+            client_targets=(),
+            client_access={},
+            config_version=1,
+            preset_definitions={"rosi-short": {"target": "rosi"}},
+        )
 
     v2 = dict(
         **base,
@@ -2998,16 +3133,6 @@ def _discovery_corpus(tmp_path):
     tokens.write_text(
         '[tokens]\n"alpaka" = "' + hash_token("alpaka-token") + '"\n'
     )
-    v1_main = render_gateway_config(
-        listen="127.0.0.1",
-        port=2222,
-        allow_enrollment=False,
-        client_id="alpaka",
-        client_targets=("*",),
-        client_label=None,
-        token_file=str(tokens),
-        include=[target_relative_path("rosi")],
-    )
     v2_default_main = render_gateway_config(
         listen="127.0.0.1",
         port=2222,
@@ -3017,7 +3142,6 @@ def _discovery_corpus(tmp_path):
         client_label=None,
         token_file=str(tokens),
         include=[target_relative_path("rosi")],
-        config_version=2,
         client_access={},
         resource_pools=[ResourcePoolAnswers(name="rosi-site")],
     )
@@ -3029,28 +3153,15 @@ def _discovery_corpus(tmp_path):
         client_targets=(),
         client_label="Alpaka",
         token_file=str(tokens),
-        config_version=2,
         client_access=_v2_grants(),
         client_resource_limits={"rosi-site": {"max-active-jobs": 2}},
     )
-    v2_comments_only_target = TargetAnswers(
-        name="rosi",
-        ssh_targets=("rosi",),
-        user="agent",
-        client_key="/k",
-        host_key_sha256="SHA256:" + "a" * 40,
-        auto_connect=False,
-        container_runtime="apptainer",
-        container_storage_root="/scratch/u/computemcp",
-        bundle=True,
-        use_slurm=True,
-    )
+    v2_comments_only_target = _comments_only_target()
     return {
-        "v1_main": v1_main,
-        "v1_full_target": render_target_file(_full_target()),
-        "v1_plain_target": render_target_file(_discovery_target()),
         "v2_main": v2_default_main,
         "v2_active_main": v2_active_main,
+        "v2_full_target": render_target_file(_full_target(), config_version=2),
+        "v2_plain_target": render_target_file(_discovery_target(), config_version=2),
         "v2_target": render_target_file(
             _v2_target_answers(with_gpu_hidden=True), config_version=2
         ),
@@ -3058,7 +3169,6 @@ def _discovery_corpus(tmp_path):
             v2_comments_only_target, config_version=2
         ),
     }
-
 
 def _has_manifest_key(text, key, default):
     leaf = key.split(".")[-1]
@@ -3351,7 +3461,6 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
     # preferred-out inline token spelling (token_file is rendered instead);
     # preset definitions/grants appear as concrete commented TOML.
     generated_skip = {
-        ("client_v1", "token"),
         ("client_v2", "token"),
     }
     missing_generated = []
@@ -3379,19 +3488,10 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
             assert not overlap, f"{path.name} table {table}: {sorted(overlap)}"
 
     # No hidden admin/native defaults.
-    assert "admin = true" not in corpus["v1_main"]
-    assert "admin = false" in corpus["v1_main"]
-    assert "native_access = true" not in corpus["v1_plain_target"]
-    assert "# native_access = false" in corpus["v1_plain_target"]
-    parsed_v1_example = tomllib.loads(
-        (Path(__file__).resolve().parents[1] / "config.example.toml").read_text()
-    )
-    active_admins = [
-        client_id
-        for client_id, client in parsed_v1_example["clients"].items()
-        if client.get("admin") is True
-    ]
-    assert active_admins == ["admin"]
+    assert "admin = true" not in corpus["v2_main"]
+    assert "admin = false" in corpus["v2_main"]
+    assert "native_access = true" not in corpus["v2_plain_target"]
+    assert "# native_access = false" in corpus["v2_plain_target"]
     parsed_v2_example = tomllib.loads(
         (Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml").read_text()
     )
@@ -3433,7 +3533,7 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
     assert '# mem-per-node = "300000M"' in v2_example_text
 
 
-def test_exhaustive_active_table_uncomment_sweep_v1_v2_and_examples(tmp_path):
+def test_exhaustive_active_table_uncomment_sweep_v2_and_examples(tmp_path):
     """Every commented option in an active table loads when uncommented alone.
 
     Contextually exclusive alternatives (use-site account/QoS next to named
@@ -3445,8 +3545,8 @@ def test_exhaustive_active_table_uncomment_sweep_v1_v2_and_examples(tmp_path):
     exercised = 0
     failures = []
     target_cases = [
-        (_full_target(), 1),
-        (_discovery_target(), 1),
+        (_full_target(), 2),
+        (_discovery_target(), 2),
         (_v2_target_answers(with_gpu_hidden=True), 2),
     ]
     for answers, version in target_cases:
@@ -3459,14 +3559,16 @@ def test_exhaustive_active_table_uncomment_sweep_v1_v2_and_examples(tmp_path):
             port=2222,
             allow_enrollment=False,
             client_id="alpaka",
-            client_targets=("*",) if version == 1 else (),
+            client_targets=(),
             client_label=None,
             token_file=str(tokens),
             include=[target_relative_path(answers.name)],
             config_version=version,
-            client_access={} if version == 2 else None,
+            client_access={},
             resource_pools=(
-                [ResourcePoolAnswers(name="rosi-site")] if version == 2 else None
+                [ResourcePoolAnswers(name=answers.resource_pool)]
+                if answers.resource_pool
+                else None
             ),
         )
         config_path = work / "config.toml"
@@ -3502,34 +3604,31 @@ def test_exhaustive_active_table_uncomment_sweep_v1_v2_and_examples(tmp_path):
     work.mkdir()
     tokens = work / "tokens.toml"
     tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
-    for version in (1, 2):
-        main_text = render_gateway_config(
-            listen="127.0.0.1",
-            port=2222,
-            allow_enrollment=False,
-            client_id="alpaka",
-            client_targets=("*",) if version == 1 else (),
-            client_label=None,
-            token_file=str(tokens),
-            config_version=version,
-            client_access={} if version == 2 else None,
-            resource_pools=(
-                [ResourcePoolAnswers(name="rosi-site")] if version == 2 else None
-            ),
-        )
-        config_path = work / "config.toml"
-        original = main_text
-        lines, candidates = _active_table_commented_options(original)
-        for index, _raw, key, table in candidates:
-            exercised += 1
-            config_path.write_text(original)
-            variant = lines.copy()
-            variant[index] = lines[index].lstrip()[1:].lstrip()
-            config_path.write_text("\n".join(variant) + "\n")
-            try:
-                load_config(config_path, token_file=str(tokens))
-            except ConfigError as exc:
-                failures.append(f"main v{version} [{table}] {key}: {exc}")
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        config_version=2,
+        client_access={},
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+    )
+    config_path = work / "config.toml"
+    original = main_text
+    lines, candidates = _active_table_commented_options(original)
+    for index, _raw, key, table in candidates:
+        exercised += 1
+        config_path.write_text(original)
+        variant = lines.copy()
+        variant[index] = lines[index].lstrip()[1:].lstrip()
+        config_path.write_text("\n".join(variant) + "\n")
+        try:
+            load_config(config_path, token_file=str(tokens))
+        except ConfigError as exc:
+            failures.append(f"main v2 [{table}] {key}: {exc}")
     # Shipped v2 example: every active-table commented option loads alone.
     work = tmp_path / "example"
     work.mkdir()
@@ -3971,54 +4070,167 @@ def test_v2_example_commented_blocks_load_with_real_loader(tmp_path):
 # Dotted TOML key path writers (literal keys, never nested tables)
 # ---------------------------------------------------------------------------
 
-def test_dotted_v1_target_and_client_round_trip_and_preserve_hints(tmp_path):
-    target = TargetAnswers(
-        name="site.a",
-        ssh_targets=("site",),
-        user="agent",
-        client_key="/home/u/.ssh/k",
-        host_key_sha256="SHA256:" + "a" * 40,
-        bundle=True,
-        container_runtime="apptainer",
-        container_storage_root="/scratch/u/computemcp",
-    )
-    block = render_target_block(target)
-    assert '[targets."site.a"]' in block
-    assert '[targets."site.a".bundle]' in block
-    assert '# container_user = "ubuntu"' in block
-    parsed = tomllib.loads(block)
-    assert set(parsed["targets"]) == {"site.a"}
-    assert "site" not in parsed["targets"]
-    assert "bundle" in parsed["targets"]["site.a"]
-
+def test_setup_v2_only_rejects_v1_versions(tmp_path):
     token_path = tmp_path / "tokens.toml"
-    token_path.write_text(
-        '[tokens]\n"ci.bot" = "sha256:' + "b" * 64 + '"\n'
-    )
-    main = render_gateway_config(
+    token_path.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    base = dict(
         listen="127.0.0.1",
         port=2222,
         allow_enrollment=False,
-        client_id="ci.bot",
-        client_targets=("site.a",),
-        client_label="Bot",
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
         token_file=str(token_path),
-        include=[target_relative_path("site.a")],
+        client_access={},
     )
-    assert '[clients."ci.bot"]' in main
-    assert "# Config v2 policy grants" in main
-    parsed_main = tomllib.loads(main)
-    assert set(parsed_main["clients"]) == {"ci.bot"}
-    assert "ci" not in parsed_main["clients"]
+    with pytest.raises(ConfigError, match="config v2"):
+        render_gateway_config(**base, config_version=1)
+    with pytest.raises(ConfigError, match="config v2"):
+        render_target_block(TargetAnswers(name="hal", native_access=True), config_version=1)
+    with pytest.raises(WizardAbort, match="config v2"):
+        collect_target(_wizard([]), set(), config_version=1)
+    with pytest.raises(ConfigError, match="config v2"):
+        write_target_file(
+            tmp_path, TargetAnswers(name="hal", native_access=True), config_version=1
+        )
 
+    minimal = ["127.0.0.1", "2222", "n", "n"]
+    with pytest.raises(WizardAbort, match="config v2"):
+        run_bootstrap(
+            tmp_path / "bad1" / "config.toml",
+            config_version=1,
+            wizard=_wizard(minimal),
+        )
+    with pytest.raises(WizardAbort, match="config v2"):
+        run_bootstrap(
+            tmp_path / "bad3" / "config.toml",
+            config_version=3,
+            wizard=_wizard(minimal),
+        )
+    default_path = tmp_path / "default" / "config.toml"
+    assert run_bootstrap(default_path, wizard=_wizard(minimal)) == 0
+    assert "config-version = 2" in default_path.read_text()
+    assert load_config(default_path).config_version == 2
+    explicit_path = tmp_path / "explicit" / "config.toml"
+    assert run_bootstrap(
+        explicit_path, config_version=2, wizard=_wizard(minimal)
+    ) == 0
+    assert "config-version = 2" in explicit_path.read_text()
+
+    legacy_path = tmp_path / "legacy-config.toml"
+    legacy_path.write_text(
+        'config-version = 1\n[server]\nlisten = "127.0.0.1"\nport = 2222\n'
+    )
+    with pytest.raises(WizardAbort, match="config-version = 2"):
+        run_add_target(legacy_path, wizard=_wizard([]))
+    missing_version = tmp_path / "versionless-config.toml"
+    missing_version.write_text(
+        '[server]\nlisten = "127.0.0.1"\nport = 2222\n'
+    )
+    with pytest.raises(WizardAbort, match="config-version = 2"):
+        run_add_target(missing_version, wizard=_wizard([]))
+
+
+def test_v2_add_target_cpu_only_blank_gpu_omits_node_and_env_gpus(tmp_path):
     config_path = tmp_path / "config.toml"
-    config_path.write_text(main)
-    write_target_file(tmp_path, target)
-    assert (tmp_path / "systems" / "site.a.toml").exists()
-    cfg = load_config(config_path, token_file=str(token_path))
-    assert set(cfg.targets) == {"site.a"}
-    assert set(cfg.clients) == {"ci.bot"}
-    assert cfg.clients["ci.bot"].may_access("site.a")
+    run_bootstrap(
+        config_path,
+        wizard=_wizard(["127.0.0.1", "2222", "n", "n"]),
+    )
+    answers = [
+        "hal2", "tunnel", "hal2", "agent", "/home/u/.ssh/k", "",
+        "n", "n",
+        "y", "apptainer", "/scratch/u/computemcp2", "docker://ubuntu:24.04", "",
+        "y", "",
+        "y", "direct", "y",
+        "24", "", "378000M", "cpu-proportional", "exclusive", "1",
+        "cpu", "01:00:00", "", "",
+        "cpu2", "cpu", "proj", "normal", "development",
+        "docker://ubuntu:24.04", "00:30:00", "00:10:00", "hal-site",
+    ]
+    assert run_add_target(config_path, wizard=_wizard(answers)) == 0
+    cfg = load_config(config_path)
+    assert cfg.config_version == 2
+    target = cfg.targets["hal2"]
+    assert target.node.cpus == 24
+    assert target.node.gpus is None
+    assert target.allocation.single_node == "cpu-proportional"
+    target_text = (tmp_path / "systems" / "hal2.toml").read_text()
+    raw = tomllib.loads(target_text)["targets"]["hal2"]
+    assert "gpus" not in raw.get("node", {})
+    env = raw["queues"]["cpu2"]["environments"]["development"]
+    assert "gpus-per-node" not in env
+    profile = cfg.policy_snapshot.targets["hal2"].queues["cpu2"]
+    assert profile.environments["development"].gpus_per_node is None
+    assert cfg.targets["hal2"].slurm_policy.resource_pool == "hal-site"
+    assert "[resource_pools.hal-site]" in config_path.read_text()
+
+
+def test_native_direct_wizard_generates_usable_target_fields(tmp_path):
+    answers = collect_target(
+        _wizard(
+            ["plain", "direct", "10.0.0.5", "22222", "agent", "accept-new", "n", "n", "n"]
+        ),
+        set(),
+    )
+    assert answers.native_access is True
+    assert answers.container_user == "agent"
+    assert answers.client_key
+    block = render_target_block(answers)
+    active = [line for line in block.splitlines() if not line.startswith("#")]
+    assert 'native_access = true' in active
+    assert 'container_user = "agent"' in active
+    assert any(line.startswith("client_key = ") for line in active)
+    assert 'host_key_check = "accept-new"' in active
+    cfg, _target_path = _write_and_load(tmp_path, answers)
+    target = cfg.targets["plain"]
+    assert target.native_access is True
+    assert target.container_user == "agent"
+    assert target.client_key == answers.client_key
+    assert target.transport.kind == "direct"
+    assert target.transport.remote_port == 22222
+    assert target.container is None and target.bundle is None
+
+
+def test_v2_active_queue_and_client_comment_coverage(tmp_path):
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    plain_answers = TargetAnswers(
+        **{**answers.__dict__, "inspect_operations": (), "discovery_fields": ()}
+    )
+    target_text = render_target_file(plain_answers, config_version=2)
+    for line in (
+        "# cluster_id =",
+        "# shared-queue =",
+        "# [targets.rosi.slurm.inspect]",
+        "# operations =",
+        "# fields =",
+        "# timeout-seconds =",
+        "# max-output-bytes =",
+        "# cache-seconds =",
+        "# accounting-lookback-seconds =",
+    ):
+        assert line in target_text, line
+    # An active inspect table keeps its configured keys active and still
+    # documents the remaining unset options as comments.
+    active_inspect_text = render_target_file(answers, config_version=2)
+    assert "[targets.rosi.slurm.inspect]" in active_inspect_text
+    assert "operations = [" in active_inspect_text
+    assert "# accounting-lookback-seconds =" in active_inspect_text
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        client_access={},
+    )
+    assert "# token_hash =" in main_text
+    assert "# token_hash =" in main_text.split("[clients.alpaka]", 1)[1]
 
 
 def test_dotted_v2_setup_renderers_round_trip_and_preserve_hints(tmp_path):
