@@ -2863,10 +2863,10 @@ def _failure_cost(kind):
 
 def _inspect_sinfo(filters, timeout_s, max_output_bytes):
     # ``sinfo -a`` includes hidden partitions so configured queues do not
-    # silently disappear from partition discovery/inventory.
+    # silently disappear from partition discovery/inventory. Slurm rejects
+    # ``-a`` combined with ``-p``; partition filters are applied to the parsed
+    # rows client-side.
     args = ["-h", "-N", "-a", "-o", UNIFIED_SINFO_FORMAT]
-    if filters["partition"] is not None:
-        args.extend(["-p", filters["partition"]])
     if filters.get("cluster") is not None:
         # sinfo rows carry no cluster column; scope the federated query to the
         # requested cluster instead of ignoring the filter and returning rows

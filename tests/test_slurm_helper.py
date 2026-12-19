@@ -911,8 +911,6 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
         "-a",
         "-o",
         "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
-        "-p",
-        "gpu-long",
     ]
     assert invocation["stdin_b64"] == ""
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
@@ -948,6 +946,22 @@ def test_inspect_discover_partitions_reserves_cost_two_and_dedups_exact_rows(
     assert scheduler.invocations("scontrol") == []
     assert scheduler.invocations("sbatch") == []
     assert scheduler.invocations("scancel") == []
+
+
+def test_inspect_filtered_partition_excludes_decoy_rows_client_side(
+    scheduler,
+):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request("discover_partitions", {"partition": "gpu-debug"})
+    )
+    assert result["status"] == "ok", result
+    assert [row["partition"] for row in result["records"]] == ["gpu-debug"]
+    assert [row["node"] for row in result["records"]] == ["gpu-node2"]
+    assert result["records"][0]["partition_node_count"] == 1
+    argv = scheduler.invocations("sinfo")[-1]["argv"]
+    assert "-a" in argv
+    assert "-p" not in argv
 
 
 def test_inspect_rejects_injection_and_unresolved_queue_filter(
@@ -1412,7 +1426,8 @@ def test_inspect_jobs_diagnose_partitions_and_associations_thread_cluster_filter
     assert result["status"] == "ok", result
     sinfo_argv = scheduler.invocations("sinfo")[-1]["argv"]
     assert sinfo_argv[-1] == "--clusters=site-c"
-    assert "-p" in sinfo_argv and "gpu-long" in sinfo_argv
+    assert "-a" in sinfo_argv
+    assert "-p" not in sinfo_argv
 
     _proc, result = scheduler.call(
         inspect_request("discover_partitions", {"cluster": "site-d"})
@@ -4002,6 +4017,22 @@ def test_inspect_hidden_partition_and_hidden_partition_job_with_fake_slurm(
     partitions = call(inspect_request("partitions"))
     assert partitions["status"] == "ok", partitions
     assert [row["partition"] for row in partitions["records"]] == ["secret"]
+
+    filtered_partitions = call(
+        inspect_request("partitions", {"partition": "secret"})
+    )
+    assert filtered_partitions["status"] == "ok", filtered_partitions
+    assert [
+        row["partition"] for row in filtered_partitions["records"]
+    ] == ["secret"]
+
+    filtered_discover = call(
+        inspect_request("discover_partitions", {"partition": "secret"})
+    )
+    assert filtered_discover["status"] == "ok", filtered_discover
+    assert [
+        row["partition"] for row in filtered_discover["records"]
+    ] == ["secret"]
 
     jobs = call(inspect_request("jobs"))
     assert jobs["status"] == "ok", jobs

@@ -1452,9 +1452,10 @@ change the allocation charge.
   `stop` runs. The holder is recorded in the job state directory and exits
   when the instance disappears or the runtime pid file shows exit.
 - `INSPECT` runs `sinfo -a` and `squeue --all` so hidden partitions and states
-  stay visible; the old helper `--jobs --all --states=all` query is removed. A configured `cluster_id` scopes `sacct` accounting and
-  `sacctmgr` `own_associations` queries only; it never threads through
-  `sinfo`/`squeue` discovery, `partitions` or jobs inventory. `jobs` and
+  stay visible; `sinfo` partition filters are applied client-side because Slurm
+  rejects `-a` combined with `-p`. A configured `cluster_id` scopes `sacct`
+  accounting and `sacctmgr` `own_associations` queries only; it never threads
+  through `sinfo`/`squeue` discovery, `partitions` or jobs inventory. `jobs` and
   `diagnose` forward `--clusters=<cluster>` only for an unambiguous cluster
   observed on a federated durable record; mixed or missing clusters stay
   unscoped.

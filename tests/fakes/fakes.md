@@ -325,6 +325,8 @@ format tokens (use `--format`/`-o`, with or without `--noheader`/`-h`):
 Partition filters (`-p`/`--partition`) select matching rows. Partitions
 configured with `add_partition(..., hidden=True)` are omitted from the default
 view unless `-a`/`--all` (or an explicit `-p` naming that partition) is given.
+Combining `-a`/`--all` with `-p`/`--partition` fails with Slurm's conflicting
+options error and exit 1.
 With configured partitions, `--clusters`/`-M` scopes rows to partitions whose
 config `cluster` matches (defaulting to the fake's local cluster); an
 unconfigured partition row is emitted only when the local cluster is selected.

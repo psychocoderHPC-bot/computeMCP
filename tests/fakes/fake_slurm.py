@@ -1674,6 +1674,21 @@ def _cmd_sinfo(state_dir, argv):
         _last(options, "a", False)
     )
     partition = _last(options, "partition")
+    if show_all and partition:
+        _append_log(
+            state_dir,
+            "sinfo",
+            argv,
+            result="error",
+            exit_code=1,
+            error="conflicting options -a and -p",
+            partition=str(partition),
+        )
+        sys.stderr.write(
+            "sinfo: error: Conflicting options, -a and -p, specified. "
+            "Please choose one or the other.\n"
+        )
+        return 1
     fmt = _last(options, "format")
     clusters_arg = _last(options, "clusters") or _last(options, "cluster")
     selected_clusters = None

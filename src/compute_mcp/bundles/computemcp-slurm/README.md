@@ -36,7 +36,9 @@ version, a non-JSON frame or an unknown operation returns `"unsupported"`
 without running any scheduler command. `--version`, `--capabilities` and
 `--help` expose the fixed interface; there is no generic `EXEC` operation.
 
-* Requests use only typed fields. `INSPECT` uses fixed `sinfo -h -N -a`,
+* Requests use only typed fields. `INSPECT` uses fixed `sinfo -h -N -a`
+  (partition filters are applied to parsed rows client-side because Slurm
+  rejects `-a` with `-p`),
   `squeue -h -o ... -u <user> --all` (optional `-j`/`-p`; hidden partitions and
   states are visible), `sacct -X -n -P -j <id> -u <user>` and `sacctmgr -n -P
   show assoc where user=<user>` templates. A validated `cluster` filter scopes
