@@ -2084,10 +2084,13 @@ def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
         "changed_start_ticks",
         "boot_id",
         "remote_lease_expired",
+        "null_start_ticks_expired",
+        "malformed_start_ticks_expired",
+        "proc_unavailable_expired",
     ],
 )
 def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
-    tmp_path, branch
+    tmp_path, branch, monkeypatch
 ):
     raw = _single_limit_raw()
     _cfg, snapshot = snapshot_for(raw)
@@ -2123,6 +2126,15 @@ def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
             lease["start_ticks"] = lease["start_ticks"] + 1
         elif branch == "boot_id":
             lease["boot_id"] = "previous-boot-id"
+        elif branch == "null_start_ticks_expired":
+            lease["start_ticks"] = None
+            lease["lease_until"] = time.time() - 60.0
+        elif branch == "malformed_start_ticks_expired":
+            lease["start_ticks"] = "malformed"
+            lease["lease_until"] = time.time() - 60.0
+        elif branch == "proc_unavailable_expired":
+            monkeypatch.setattr(jobs, "_proc_start_ticks", lambda pid: None)
+            lease["lease_until"] = time.time() - 60.0
         else:
             lease["host"] = "remote-host"
             lease["lease_until"] = time.time() - 60.0
@@ -2157,3 +2169,225 @@ def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
     assert reconciled.slurm_job_id is None
     assert reconciled.charged is True
     assert scheduler.submit_calls == 0
+
+# ---------------------------------------------------------------------------
+# Round3 jobs fixes: active conflicts, crash-consistent late ack reopen
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_active_conflict_tracks_both_ids_and_retains_charge_until_both_terminal(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "active-conflict")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="active-conflict-1",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert admitted.status == "reserved"
+    job_id = admitted.record.job_id
+    decision = store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    assert decision.status == jobs.ADMISSION_RESERVED
+    first = store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+    assert first.state == jobs.PENDING
+
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=103.0)
+    assert conflict.state == jobs.SUBMISSION_UNKNOWN
+    assert conflict.uncertainty_code == "scheduler_id_conflict"
+    assert conflict.charged is True
+    assert conflict.slurm_job_id == "4242"
+    assert conflict.conflicting_slurm_job_ids == ("9999",)
+    submission = store.load_submission(job_id)
+    assert submission["conflicting_slurm_job_id"] == "9999"
+    assert submission["conflicting_slurm_job_ids"] == ["9999"]
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "PENDING"
+    scheduler.states["9999"] = "PENDING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+
+    await manager.reconcile_job(job_id)
+    both_active = store.load_record(job_id)
+    assert both_active.state != jobs.TERMINAL
+    assert both_active.charged is True
+    assert both_active.uncertainty_code == "scheduler_id_conflict"
+    assert scheduler.query_calls >= 2
+    assert quota.counted("A", "rosi") == 1
+
+    # The first scheduler id terminating must not release the second job.
+    scheduler.states["4242"] = "COMPLETED"
+    await manager.reconcile_job(job_id)
+    one_terminal = store.load_record(job_id)
+    assert one_terminal.state != jobs.TERMINAL
+    assert one_terminal.charged is True
+    assert one_terminal.slurm_job_id == "9999"
+    assert "4242" in one_terminal.conflicting_slurm_job_ids
+    assert "4242" in one_terminal.resolved_slurm_job_ids
+    assert quota.counted("A", "rosi") == 1
+
+    scheduler.states["9999"] = "COMPLETED"
+    await manager.reconcile_job(job_id)
+    finished = store.load_record(job_id)
+    assert finished.state == jobs.TERMINAL
+    assert finished.charged is False
+    assert quota.counted("A", "rosi") == 0
+    terminal = store.load_terminal(job_id)
+    assert terminal["slurm_job_id"] == "9999"
+    assert "4242" in terminal["conflicting_slurm_job_ids"]
+    assert "4242" in terminal["resolved_slurm_job_ids"]
+
+
+@pytest.mark.asyncio
+async def test_active_conflict_unverifiable_second_id_requires_operator_resolution(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "active-conflict-unknown")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="active-conflict-unknown",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+    store.record_ack(job_id, "9999", "cluster-2", now=103.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "COMPLETED"
+    # 9999 has no observable scheduler row -> unavailable/inconclusive.
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    await manager.reconcile_job(job_id)
+    record = store.load_record(job_id)
+    assert record.state != jobs.TERMINAL
+    assert record.charged is True
+    assert record.slurm_job_id == "9999"
+    assert record.uncertainty_code == "scheduler_id_conflict"
+    assert quota.counted("A", "rosi") == 1
+    with pytest.raises(jobs.JobError):
+        store.operator_release(
+            job_id,
+            reason="cannot prove absent",
+            operator="admin",
+            scheduler_evidence="squeue empty",
+            confirmed_absent=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_terminal_late_ack_crash_before_record_save_recovers_charge(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "late-ack-crash")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="late-ack-crash-1",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    released = store.operator_release(
+        job_id, reason="operator absent", operator="admin", now=101.0
+    )
+    assert released.state == jobs.TERMINAL and released.charged is False
+
+    def crash_record_save(record, *, now=None):
+        raise SimulatedCrash("record_ack_job_json")
+
+    monkeypatch.setattr(store, "save_record", crash_record_save)
+    with pytest.raises(SimulatedCrash):
+        store.record_ack(job_id, "8888", "cluster-1", now=102.0)
+    monkeypatch.undo()
+    # job.json stayed terminal but scheduler/submission evidence is durable,
+    # so reconciliation reopens the accepted id and retains the charge.
+    assert store.load_record(job_id).state == jobs.TERMINAL
+    scheduler = ManagedScheduler()
+    scheduler.states["8888"] = "PENDING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    await manager.reconcile_job(job_id)
+    recovered = store.load_record(job_id)
+    assert recovered.state == jobs.PENDING
+    assert recovered.slurm_job_id == "8888"
+    assert recovered.charged is True
+    assert quota.counted("A", "rosi") == 1
+    scheduler.states["8888"] = "COMPLETED"
+    await manager.reconcile_job(job_id)
+    finished = store.load_record(job_id)
+    assert finished.state == jobs.TERMINAL
+    assert finished.charged is False
+    assert quota.counted("A", "rosi") == 0
+
+
+@pytest.mark.asyncio
+async def test_terminal_conflicting_ack_crash_before_record_save_recovers_both_ids(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "conflict-ack-crash")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="conflict-ack-crash-1",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+    terminal = store.record_terminal(
+        job_id, "scheduler_completed", scheduler_state="COMPLETED", now=103.0
+    )
+    assert terminal.state == jobs.TERMINAL and terminal.charged is False
+
+    def crash_record_save(record, *, now=None):
+        raise SimulatedCrash("conflicting_ack_job_json")
+
+    monkeypatch.setattr(store, "save_record", crash_record_save)
+    with pytest.raises(SimulatedCrash):
+        store.record_ack(job_id, "9999", "cluster-2", now=104.0)
+    monkeypatch.undo()
+    assert store.load_record(job_id).state == jobs.TERMINAL
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["9999"] = "PENDING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    await manager.reconcile_job(job_id)
+    recovered = store.load_record(job_id)
+    assert recovered.state != jobs.TERMINAL
+    assert recovered.charged is True
+    assert recovered.slurm_job_id == "9999"
+    assert "4242" in recovered.conflicting_slurm_job_ids
+    assert "4242" in recovered.resolved_slurm_job_ids
+    assert quota.counted("A", "rosi") == 1
+    scheduler.states["9999"] = "COMPLETED"
+    await manager.reconcile_job(job_id)
+    finished = store.load_record(job_id)
+    assert finished.state == jobs.TERMINAL
+    assert finished.charged is False
+    assert quota.counted("A", "rosi") == 0

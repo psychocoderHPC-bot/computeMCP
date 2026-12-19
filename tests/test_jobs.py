@@ -351,6 +351,53 @@ def test_lock_live_local_pid_not_stale_after_lease_expiry(tmp_path):
     assert store.lock_is_stale(job_id) is True
 
 
+def test_lock_unverifiable_start_ticks_honor_expired_lease(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    for bad_ticks in (None, "not-an-int", True):
+        expired = _lock_payload(
+            pid=os.getpid(),
+            start_ticks=bad_ticks,
+            lease_until=time.time() - 1,
+        )
+        lock_path.write_text(json.dumps(expired), encoding="utf-8")
+        assert store.lock_is_stale(job_id) is True
+        acquired = store.acquire_lock(job_id, timeout=0.5)
+        acquired.release()
+        # A still-valid lease remains authoritative even when start ticks
+        # cannot be verified.
+        live_lease = _lock_payload(
+            pid=os.getpid(),
+            start_ticks=bad_ticks,
+            lease_until=time.time() + 60,
+        )
+        lock_path.write_text(json.dumps(live_lease), encoding="utf-8")
+        assert store.lock_is_stale(job_id) is False
+
+
+def test_lock_unavailable_proc_start_ticks_honors_expired_lease(
+    tmp_path, monkeypatch
+):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    lock_path.write_text(
+        json.dumps(
+            _lock_payload(
+                pid=os.getpid(),
+                start_ticks=12345,
+                lease_until=time.time() - 1,
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(jobs, "_proc_start_ticks", lambda pid: None)
+    assert store.lock_is_stale(job_id) is True
+
+
 def test_lock_renew_keeps_ownership(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
@@ -722,22 +769,46 @@ def test_managed_record_methods_are_idempotent_and_hold_charge(tmp_path):
     assert repeat.state == jobs.PENDING
     assert repeat.slurm_job_id == "4242"
     assert repeat.charged is True
-    # Conflicting scheduler evidence marks uncertainty and keeps the charge.
+    # Conflicting scheduler evidence on an active record quarantines it as a
+    # charged conflict state and preserves both accepted scheduler ids.
     conflict = store.record_ack(job_id, "9999", "cluster-1", now=12.0)
+    assert conflict.state == jobs.SUBMISSION_UNKNOWN
     assert conflict.uncertainty_code == "scheduler_id_conflict"
     assert conflict.charged is True
     assert conflict.slurm_job_id == "4242"
+    assert conflict.conflicting_slurm_job_ids == ("9999",)
+    assert (
+        store.load_submission(job_id)["conflicting_slurm_job_id"] == "9999"
+    )
 
     uncertain = store.record_uncertain(job_id, code="lost_reply", now=13.0)
     assert uncertain.charged is True
     assert uncertain.uncertainty_code == "lost_reply"
 
-    terminal = store.record_terminal(
+    # The first terminal observation retains the charge and keeps tracking the
+    # other accepted scheduler id.
+    first_terminal = store.record_terminal(
         job_id, "scheduler_completed", scheduler_state="COMPLETED", now=14.0
+    )
+    assert first_terminal.state != jobs.TERMINAL
+    assert first_terminal.charged is True
+    assert first_terminal.slurm_job_id == "9999"
+    assert first_terminal.conflicting_slurm_job_ids == ("4242",)
+    assert first_terminal.resolved_slurm_job_ids == ("4242",)
+    assert first_terminal.uncertainty_code == "scheduler_id_conflict"
+    assert store.load_terminal(job_id) is None
+
+    terminal = store.record_terminal(
+        job_id,
+        "scheduler_completed",
+        scheduler_state="COMPLETED",
+        slurm_job_id="9999",
+        now=14.5,
     )
     assert terminal.state == jobs.TERMINAL
     assert terminal.charged is False
     assert store.load_terminal(job_id)["authoritative"] is True
+    assert "4242" in store.load_terminal(job_id)["resolved_slurm_job_ids"]
     # Repeated terminal observations do not double-release or rewrite evidence.
     terminal_again = store.record_terminal(job_id, "other", now=15.0)
     assert terminal_again.charged is False

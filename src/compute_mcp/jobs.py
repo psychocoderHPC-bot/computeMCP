@@ -357,6 +357,14 @@ class RequestIdConflict(JobError):
         self.request_id = request_id
 
 
+class _ExistingRequest(Exception):
+    """Internal signal that a durable request-id replay won the race."""
+
+    def __init__(self, record: "JobRecord") -> None:
+        super().__init__(record.job_id)
+        self.record = record
+
+
 class SchedulerRejected(Exception):
     """Raised by a :class:`Scheduler` when submission was *definitely* refused.
 
@@ -729,6 +737,9 @@ class JobRecord:
     preset_binding_digest: str | None = None
     preset_lock_digest: str | None = None
     preset_parent_chain: tuple[str, ...] = ()
+    # -- additive scheduler conflict tracking fields ------------------------
+    conflicting_slurm_job_ids: tuple[str, ...] = ()
+    resolved_slurm_job_ids: tuple[str, ...] = ()
     # -- additive compatibility fields (schema 1/2/3/4) ---------------------
     revision: int = 0
     scheduler_status: str | None = None
@@ -767,6 +778,24 @@ class JobRecord:
         self.preset_parent_chain = _coerce_preset_parent_chain(
             self.preset_parent_chain
         )
+        for attr in ("conflicting_slurm_job_ids", "resolved_slurm_job_ids"):
+            value = getattr(self, attr)
+            if value is None:
+                value = ()
+            if isinstance(value, list):
+                value = tuple(value)
+            if not isinstance(value, tuple):
+                raise JobError(f"{attr} must be a tuple of scheduler ids")
+            cleaned_ids: list[str] = []
+            for item in value:
+                if not isinstance(item, str) or not _valid_slurm_id(item):
+                    raise JobError(
+                        f"{attr} entries must be numeric scheduler ids"
+                    )
+                normalized = item.strip()
+                if normalized not in cleaned_ids:
+                    cleaned_ids.append(normalized)
+            setattr(self, attr, tuple(cleaned_ids))
         if self.schema_version < 4:
             if (
                 self.selector is not None
@@ -1075,6 +1104,8 @@ class JobRecord:
             "plan_digest": self.plan_digest,
             "policy_revision": self.policy_revision,
             "scheduler_binding": self.scheduler_binding,
+            "conflicting_slurm_job_ids": list(self.conflicting_slurm_job_ids),
+            "resolved_slurm_job_ids": list(self.resolved_slurm_job_ids),
             "charged": self.charged,
             "uncertainty_code": self.uncertainty_code,
             "owner_bucket": self.owner_bucket,
@@ -1166,6 +1197,14 @@ class JobRecord:
                 "plan_digest": None,
                 "policy_revision": None,
                 "scheduler_binding": correlation_token,
+                "conflicting_slurm_job_ids": payload.get(
+                    "conflicting_slurm_job_ids"
+                )
+                or (),
+                "resolved_slurm_job_ids": payload.get(
+                    "resolved_slurm_job_ids"
+                )
+                or (),
                 "charged": bool(payload.get("charged", True)),
                 "uncertainty_code": None,
                 "owner_bucket": str(payload["owner_client_id"]),
@@ -1200,6 +1239,14 @@ class JobRecord:
                 "policy_revision": payload.get("policy_revision"),
                 "scheduler_binding": payload.get("scheduler_binding")
                 or correlation_token,
+                "conflicting_slurm_job_ids": payload.get(
+                    "conflicting_slurm_job_ids"
+                )
+                or (),
+                "resolved_slurm_job_ids": payload.get(
+                    "resolved_slurm_job_ids"
+                )
+                or (),
                 "charged": bool(payload.get("charged", True)),
                 "uncertainty_code": payload.get("uncertainty_code"),
                 "owner_bucket": payload.get("owner_bucket")
@@ -3585,6 +3632,47 @@ class JobStore:
             identity=f"shared:{target}:{owner}",
         )
 
+    def request_lock_path(
+        self, owner_client_id: str, request_id: str
+    ) -> Path:
+        """Lockfile path serializing one owner's request-id admission."""
+        if not isinstance(owner_client_id, str) or not owner_client_id:
+            raise JobError("request lock owner must be a non-empty string")
+        if not isinstance(request_id, str) or not request_id:
+            raise JobError("request lock request_id must be a non-empty string")
+        digest = hashlib.sha256(
+            f"{owner_client_id}\x00{request_id}".encode(
+                "utf-8", "surrogatepass"
+            )
+        ).hexdigest()[:32]
+        return self.locks_dir / f"request-{digest}.lock"
+
+    def request_lock(
+        self,
+        owner_client_id: str,
+        request_id: str,
+        *,
+        timeout: float = 10.0,
+        lease_seconds: float = 60.0,
+        poll_interval: float = 0.01,
+    ) -> _FileLock:
+        """Cross-process guard for one (owner, request_id) idempotency key.
+
+        The legacy submission path checks the durable request id inside this
+        lock so two gateway processes cannot both pass a stale absence check
+        and persist/schedule duplicate jobs.
+        """
+        path = self.request_lock_path(owner_client_id, request_id)
+        self._ensure_dir(self.locks_dir)
+        digest = path.stem
+        return self._acquire_file_lock(
+            path,
+            timeout=timeout,
+            lease_seconds=lease_seconds,
+            poll_interval=poll_interval,
+            identity=f"request:{digest}",
+        )
+
     # -- pool guard and managed admission ---------------------------------
 
     def pool_lock_path(self, pool_id: str) -> Path:
@@ -3670,6 +3758,10 @@ class JobStore:
             "pool_id": record.pool_id,
             "owner_bucket": record.owner_bucket,
             "scheduler_binding": record.scheduler_binding,
+            "conflicting_slurm_job_ids": list(
+                record.conflicting_slurm_job_ids
+            ),
+            "resolved_slurm_job_ids": list(record.resolved_slurm_job_ids),
             "settings_path": record.settings_path,
             "rendered_sbatch_script_digest": (
                 record.rendered_sbatch_script_digest
@@ -3712,6 +3804,12 @@ class JobStore:
                 "pool_id": record.pool_id,
                 "owner_bucket": record.owner_bucket,
                 "scheduler_binding": record.scheduler_binding,
+                "conflicting_slurm_job_ids": list(
+                    record.conflicting_slurm_job_ids
+                ),
+                "resolved_slurm_job_ids": list(
+                    record.resolved_slurm_job_ids
+                ),
                 "environment": record.environment,
                 "deployment_id": record.deployment_id,
                 "deployment_identity": dict(record.deployment_identity),
@@ -3971,13 +4069,25 @@ class JobStore:
             record = self.load_record(job_id)
             if record.state == TERMINAL:
                 return record
-            if record.slurm_job_id:
+            if record.slurm_job_id or record.conflicting_slurm_job_ids:
                 raise JobError(
                     "job has a scheduler id; reconcile or cancel instead"
                 )
             persisted = self.load_scheduler(job_id)
-            if persisted is not None and _valid_slurm_id(
-                persisted.get("slurm_job_id")
+            persisted_conflict_ids = (
+                persisted.get("conflicting_slurm_job_ids")
+                if isinstance(persisted, Mapping)
+                else None
+            )
+            if persisted is not None and (
+                _valid_slurm_id(persisted.get("slurm_job_id"))
+                or (
+                    isinstance(persisted_conflict_ids, (list, tuple))
+                    and any(
+                        _valid_slurm_id(item)
+                        for item in persisted_conflict_ids
+                    )
+                )
             ):
                 raise JobError(
                     "job has a persisted scheduler id; reconcile instead"
@@ -4453,7 +4563,20 @@ class JobStore:
                             )
                         pool_records.append(record)
                     elif record.pool_id == pool_id:
-                        if record.legacy or record.resources is None:
+                        record_canonical = _canonical_v2_target(
+                            snapshot, record.target
+                        )
+                        if (
+                            record.legacy
+                            or record.resources is None
+                            or (
+                                (record_canonical or canonical_v2)
+                                and (
+                                    record.schema_version < 3
+                                    or record.environment is None
+                                )
+                            )
+                        ):
                             return Admission(
                                 ADMISSION_DENIED, code="pool_state_unpriced"
                             )
@@ -5158,10 +5281,57 @@ class JobStore:
         validate_job_id(job_id)
         if not _valid_slurm_id(str(slurm_job_id)):
             raise JobError(f"invalid scheduler job id: {slurm_job_id!r}")
+
+        def save_reopened(
+            record: JobRecord,
+            scheduler_payload: Mapping[str, Any],
+            submission_updates: Mapping[str, Any] | None = None,
+            terminal_payload: Mapping[str, Any] | None = None,
+        ) -> None:
+            # Persist the reopened/reclassified job.json first: after this the
+            # durable charge/identity is authoritative.  If that write fails
+            # (crash injection / ENOSPC), still best-effort publish the
+            # scheduler/submission evidence so reconciliation can reopen the
+            # record conservatively from durable late/conflict-ack files.
+            try:
+                self.save_record(record)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    self.save_scheduler(record.job_id, scheduler_payload)
+                if submission_updates is not None:
+                    with contextlib.suppress(Exception):
+                        self._update_submission(
+                            record, now=when, **dict(submission_updates)
+                        )
+                raise
+            self.save_scheduler(record.job_id, scheduler_payload)
+            if submission_updates is not None:
+                self._update_submission(
+                    record, now=when, **dict(submission_updates)
+                )
+            if terminal_payload is not None:
+                self.save_terminal(record.job_id, terminal_payload)
+
         outer = self.load_record(job_id)
         with self._record_guard(outer):
             record = self.load_record(job_id)
             sid = str(slurm_job_id).strip()
+            known_ids = _known_scheduler_ids(record)
+
+            # Duplicate acknowledgement for any already-tracked scheduler id.
+            # Never let a repeated primary/conflict ack erase conflict state
+            # while another accepted id is still tracked.
+            if sid in known_ids:
+                if record.state == TERMINAL:
+                    if record.slurm_job_id == sid:
+                        return record
+                    if _record_has_conflict_ids(record):
+                        return record
+                elif _record_has_conflict_ids(
+                    record
+                ) or record.uncertainty_code == "scheduler_id_conflict":
+                    return record
+
             if record.slurm_job_id and record.slurm_job_id != sid:
                 if record.state == TERMINAL:
                     # A different accepted id arrived after this record was
@@ -5169,8 +5339,19 @@ class JobStore:
                     # the record as an uncertain charged conflict owned by
                     # reconciliation so the second accepted job cannot leak
                     # untracked/uncharged; preserve the old terminal evidence.
-                    old_sid = record.slurm_job_id
+                    old_sid = str(record.slurm_job_id)
+                    all_ids = list(_known_scheduler_ids(record))
+                    if sid not in all_ids:
+                        all_ids.append(sid)
+                    resolved = set(record.resolved_slurm_job_ids)
+                    resolved.add(old_sid)
                     record.slurm_job_id = sid
+                    record.conflicting_slurm_job_ids = tuple(
+                        item for item in all_ids if item != sid
+                    )
+                    record.resolved_slurm_job_ids = tuple(
+                        item for item in all_ids if item in resolved
+                    )
                     if cluster is not None:
                         record.cluster = cluster
                     record.state = SUBMISSION_UNKNOWN
@@ -5182,26 +5363,30 @@ class JobStore:
                     record.scheduler_status = None
                     record.scheduler_code = None
                     record.updated_at = when
-                    self.save_scheduler(
-                        record.job_id,
-                        {
-                            "slurm_job_id": record.slurm_job_id,
-                            "cluster": record.cluster,
-                            "scheduler_state": record.scheduler_state,
-                            "managed_job_id": record.job_id,
-                            "scheduler_binding": record.scheduler_binding,
-                            "late_ack": True,
-                            "conflicting_ack": True,
-                            "previous_slurm_job_id": old_sid,
-                            "updated_at": when,
-                        },
-                    )
+                    record.revision += 1
                     existing_terminal = self.load_terminal(record.job_id)
                     old_terminal_evidence = (
                         dict(existing_terminal)
                         if isinstance(existing_terminal, Mapping)
                         else None
                     )
+                    scheduler_payload = {
+                        "slurm_job_id": record.slurm_job_id,
+                        "cluster": record.cluster,
+                        "scheduler_state": record.scheduler_state,
+                        "managed_job_id": record.job_id,
+                        "scheduler_binding": record.scheduler_binding,
+                        "late_ack": True,
+                        "conflicting_ack": True,
+                        "previous_slurm_job_id": old_sid,
+                        "conflicting_slurm_job_ids": list(
+                            record.conflicting_slurm_job_ids
+                        ),
+                        "resolved_slurm_job_ids": list(
+                            record.resolved_slurm_job_ids
+                        ),
+                        "updated_at": when,
+                    }
                     submission_updates: dict[str, Any] = {
                         "status": "unknown",
                         "dispatch_state": "late_ack",
@@ -5211,6 +5396,12 @@ class JobStore:
                         "conflict_ack": True,
                         "previous_slurm_job_id": old_sid,
                         "conflicting_slurm_job_id": old_sid,
+                        "conflicting_slurm_job_ids": list(
+                            record.conflicting_slurm_job_ids
+                        ),
+                        "resolved_slurm_job_ids": list(
+                            record.resolved_slurm_job_ids
+                        ),
                         "uncertainty_code": "scheduler_id_conflict",
                         "dispatch_lease": None,
                     }
@@ -5218,9 +5409,7 @@ class JobStore:
                         submission_updates[
                             "superseded_terminal"
                         ] = old_terminal_evidence
-                    self._update_submission(
-                        record, now=when, **submission_updates
-                    )
+                    terminal_payload: dict[str, Any] | None = None
                     if old_terminal_evidence is not None:
                         superseded = dict(old_terminal_evidence)
                         superseded.update(
@@ -5231,22 +5420,71 @@ class JobStore:
                                 "superseded_at": when,
                             }
                         )
-                        self.save_terminal(record.job_id, superseded)
-                    record.revision += 1
-                    self.save_record(record)
+                        terminal_payload = superseded
+                    save_reopened(
+                        record,
+                        scheduler_payload,
+                        submission_updates,
+                        terminal_payload,
+                    )
                     return record
-                record.uncertainty_code = "scheduler_id_conflict"
-                record.updated_at = when
-                self._update_submission(
-                    record,
-                    now=when,
-                    status="unknown",
-                    conflicting_slurm_job_id=sid,
-                    dispatch_lease=None,
+
+                # Active record received a second accepted scheduler id.  Keep
+                # both ids durable and quarantine as a charged conflict state:
+                # reconciliation verifies every unresolved id before release.
+                all_ids = list(known_ids)
+                if sid not in all_ids:
+                    all_ids.append(sid)
+                resolved = set(record.resolved_slurm_job_ids)
+                record.conflicting_slurm_job_ids = tuple(
+                    item for item in all_ids if item != record.slurm_job_id
                 )
+                record.resolved_slurm_job_ids = tuple(
+                    item for item in all_ids if item in resolved
+                )
+                record.state = SUBMISSION_UNKNOWN
+                record.charged = True
+                record.uncertainty_code = "scheduler_id_conflict"
+                record.terminal_reason = None
+                record.terminal_at = None
+                record.scheduler_state = None
+                record.scheduler_status = None
+                record.scheduler_code = None
+                record.updated_at = when
                 record.revision += 1
-                self.save_record(record)
+                scheduler_payload = {
+                    "slurm_job_id": record.slurm_job_id,
+                    "cluster": record.cluster,
+                    "scheduler_state": record.scheduler_state,
+                    "managed_job_id": record.job_id,
+                    "scheduler_binding": record.scheduler_binding,
+                    "conflicting_ack": True,
+                    "conflicting_slurm_job_id": sid,
+                    "conflicting_slurm_job_ids": list(
+                        record.conflicting_slurm_job_ids
+                    ),
+                    "resolved_slurm_job_ids": list(
+                        record.resolved_slurm_job_ids
+                    ),
+                    "updated_at": when,
+                }
+                submission_updates = {
+                    "status": "unknown",
+                    "dispatch_state": "conflict",
+                    "accepted_at": when,
+                    "conflicting_slurm_job_id": sid,
+                    "conflicting_slurm_job_ids": list(
+                        record.conflicting_slurm_job_ids
+                    ),
+                    "resolved_slurm_job_ids": list(
+                        record.resolved_slurm_job_ids
+                    ),
+                    "uncertainty_code": "scheduler_id_conflict",
+                    "dispatch_lease": None,
+                }
+                save_reopened(record, scheduler_payload, submission_updates)
                 return record
+
             if record.state == TERMINAL:
                 if record.slurm_job_id == sid:
                     # Duplicate acknowledgement for an already-persisted
@@ -5256,7 +5494,17 @@ class JobStore:
                 # terminal (for example an operator release raced the submit).
                 # Quarantine the accepted id in an uncertain non-terminal state
                 # so reconciliation owns it and the charge is retained.
+                all_ids = list(_known_scheduler_ids(record))
+                if sid not in all_ids:
+                    all_ids.append(sid)
+                resolved = set(record.resolved_slurm_job_ids)
                 record.slurm_job_id = sid
+                record.conflicting_slurm_job_ids = tuple(
+                    item for item in all_ids if item != sid
+                )
+                record.resolved_slurm_job_ids = tuple(
+                    item for item in all_ids if item in resolved
+                )
                 if cluster is not None:
                     record.cluster = cluster
                 record.state = SUBMISSION_UNKNOWN
@@ -5268,30 +5516,39 @@ class JobStore:
                 record.scheduler_status = None
                 record.scheduler_code = None
                 record.updated_at = when
-                self.save_scheduler(
-                    record.job_id,
-                    {
-                        "slurm_job_id": record.slurm_job_id,
-                        "cluster": record.cluster,
-                        "scheduler_state": record.scheduler_state,
-                        "managed_job_id": record.job_id,
-                        "scheduler_binding": record.scheduler_binding,
-                        "late_ack": True,
-                        "updated_at": when,
-                    },
-                )
-                self._update_submission(
-                    record,
-                    now=when,
-                    status="unknown",
-                    dispatch_state="late_ack",
-                    slurm_job_id=record.slurm_job_id,
-                    accepted_at=when,
-                    late_ack=True,
-                    uncertainty_code="accepted_after_terminal",
-                    dispatch_lease=None,
-                )
+                record.revision += 1
                 existing_terminal = self.load_terminal(record.job_id)
+                scheduler_payload = {
+                    "slurm_job_id": record.slurm_job_id,
+                    "cluster": record.cluster,
+                    "scheduler_state": record.scheduler_state,
+                    "managed_job_id": record.job_id,
+                    "scheduler_binding": record.scheduler_binding,
+                    "late_ack": True,
+                    "conflicting_slurm_job_ids": list(
+                        record.conflicting_slurm_job_ids
+                    ),
+                    "resolved_slurm_job_ids": list(
+                        record.resolved_slurm_job_ids
+                    ),
+                    "updated_at": when,
+                }
+                submission_updates = {
+                    "status": "unknown",
+                    "dispatch_state": "late_ack",
+                    "slurm_job_id": record.slurm_job_id,
+                    "accepted_at": when,
+                    "late_ack": True,
+                    "uncertainty_code": "accepted_after_terminal",
+                    "conflicting_slurm_job_ids": list(
+                        record.conflicting_slurm_job_ids
+                    ),
+                    "resolved_slurm_job_ids": list(
+                        record.resolved_slurm_job_ids
+                    ),
+                    "dispatch_lease": None,
+                }
+                terminal_payload = None
                 if isinstance(existing_terminal, Mapping):
                     superseded = dict(existing_terminal)
                     superseded.update(
@@ -5302,10 +5559,15 @@ class JobStore:
                             "superseded_at": when,
                         }
                     )
-                    self.save_terminal(record.job_id, superseded)
-                record.revision += 1
-                self.save_record(record)
+                    terminal_payload = superseded
+                save_reopened(
+                    record,
+                    scheduler_payload,
+                    submission_updates,
+                    terminal_payload,
+                )
                 return record
+
             record.slurm_job_id = sid
             if cluster is not None:
                 record.cluster = cluster
@@ -5388,11 +5650,25 @@ class JobStore:
         with self._record_guard(outer):
             record = self.load_record(job_id)
             if record.state == TERMINAL:
-                if record.charged:
+                if record.charged and not (
+                    _record_has_conflict_ids(record)
+                    and _unresolved_scheduler_ids(record)
+                ):
                     record.charged = False
                     record.updated_at = when
                     record.revision += 1
                     self.save_record(record)
+                return record
+            if _record_has_conflict_ids(
+                record
+            ) and _unresolved_scheduler_ids(record):
+                # A single rejection cannot release a record that tracks other
+                # accepted scheduler ids.
+                record.charged = True
+                record.uncertainty_code = "scheduler_id_conflict"
+                record.updated_at = when
+                record.revision += 1
+                self.save_record(record)
                 return record
             transition(record, TERMINAL, reason=reason, now=when)
             record.charged = False
@@ -5429,26 +5705,99 @@ class JobStore:
         slurm_job_id: str | None = None,
         now: float | None = None,
     ) -> JobRecord:
-        """Persist authoritative terminal evidence and release the charge once."""
+        """Persist authoritative terminal evidence and release the charge once.
+
+        When a scheduler-id conflict is tracked, one terminal observation is
+        folded into the durable conflict state and the charge is retained until
+        every accepted id is terminal/proven absent.
+        """
         when = _now() if now is None else float(now)
         validate_job_id(job_id)
         outer = self.load_record(job_id)
         with self._record_guard(outer):
             record = self.load_record(job_id)
             if record.state == TERMINAL:
-                if record.charged:
+                if record.charged and not (
+                    _record_has_conflict_ids(record)
+                    and _unresolved_scheduler_ids(record)
+                ):
                     record.charged = False
                     record.updated_at = when
                     record.revision += 1
                     self.save_record(record)
                 return record
-            if slurm_job_id is not None:
-                record.slurm_job_id = str(slurm_job_id)
+            explicit_sid = str(slurm_job_id) if slurm_job_id is not None else None
+            if explicit_sid is not None and record.slurm_job_id is None:
+                record.slurm_job_id = explicit_sid
             if scheduler_state is not None:
                 record.scheduler_state = (
                     normalize_scheduler_state(scheduler_state)
                     or scheduler_state
                 )
+            target_sid = (
+                explicit_sid
+                if explicit_sid is not None
+                else record.slurm_job_id
+            )
+            track_conflict = _record_has_conflict_ids(record) or (
+                explicit_sid is not None
+                and record.slurm_job_id is not None
+                and explicit_sid != record.slurm_job_id
+            )
+            if explicit_sid is not None and record.slurm_job_id is not None and explicit_sid != record.slurm_job_id:
+                known = list(_known_scheduler_ids(record))
+                if explicit_sid not in known:
+                    known.append(explicit_sid)
+                record.conflicting_slurm_job_ids = tuple(
+                    item for item in known if item != record.slurm_job_id
+                )
+            if track_conflict:
+                final = _promote_resolved_primary(
+                    record, resolved_ids=(target_sid,)
+                )
+                if not final:
+                    record.charged = True
+                    record.uncertainty_code = "scheduler_id_conflict"
+                    record.updated_at = when
+                    record.revision += 1
+                    self.save_record(record)
+                    other_id = (
+                        record.conflicting_slurm_job_ids[-1]
+                        if record.conflicting_slurm_job_ids
+                        else None
+                    )
+                    self.save_scheduler(
+                        record.job_id,
+                        {
+                            "slurm_job_id": record.slurm_job_id,
+                            "cluster": record.cluster,
+                            "scheduler_state": record.scheduler_state,
+                            "managed_job_id": record.job_id,
+                            "scheduler_binding": record.scheduler_binding,
+                            "conflicting_slurm_job_ids": list(
+                                record.conflicting_slurm_job_ids
+                            ),
+                            "resolved_slurm_job_ids": list(
+                                record.resolved_slurm_job_ids
+                            ),
+                            "updated_at": when,
+                        },
+                    )
+                    self._update_submission(
+                        record,
+                        now=when,
+                        status="unknown",
+                        conflicting_slurm_job_id=other_id,
+                        conflicting_slurm_job_ids=list(
+                            record.conflicting_slurm_job_ids
+                        ),
+                        resolved_slurm_job_ids=list(
+                            record.resolved_slurm_job_ids
+                        ),
+                        uncertainty_code="scheduler_id_conflict",
+                        dispatch_lease=None,
+                    )
+                    return record
             transition(
                 record,
                 TERMINAL,
@@ -5458,25 +5807,36 @@ class JobStore:
             )
             record.charged = False
             record.uncertainty_code = None
-            self.save_terminal(
-                record.job_id,
-                {
-                    "state": record.state,
-                    "reason": record.terminal_reason,
-                    "scheduler_state": record.scheduler_state,
-                    "slurm_job_id": record.slurm_job_id,
-                    "at": record.terminal_at,
-                    "authoritative": True,
-                },
-            )
-            self._update_submission(
-                record,
-                now=when,
-                status="terminal",
-                dispatch_state="terminal",
-                terminal_reason=record.terminal_reason,
-                dispatch_lease=None,
-            )
+            terminal_payload: dict[str, Any] = {
+                "state": record.state,
+                "reason": record.terminal_reason,
+                "scheduler_state": record.scheduler_state,
+                "slurm_job_id": record.slurm_job_id,
+                "at": record.terminal_at,
+                "authoritative": True,
+            }
+            if record.conflicting_slurm_job_ids or record.resolved_slurm_job_ids:
+                terminal_payload["conflicting_slurm_job_ids"] = list(
+                    record.conflicting_slurm_job_ids
+                )
+                terminal_payload["resolved_slurm_job_ids"] = list(
+                    record.resolved_slurm_job_ids
+                )
+            self.save_terminal(record.job_id, terminal_payload)
+            update_fields: dict[str, Any] = {
+                "status": "terminal",
+                "dispatch_state": "terminal",
+                "terminal_reason": record.terminal_reason,
+                "dispatch_lease": None,
+            }
+            if record.conflicting_slurm_job_ids or record.resolved_slurm_job_ids:
+                update_fields["conflicting_slurm_job_ids"] = list(
+                    record.conflicting_slurm_job_ids
+                )
+                update_fields["resolved_slurm_job_ids"] = list(
+                    record.resolved_slurm_job_ids
+                )
+            self._update_submission(record, now=when, **update_fields)
             record.revision += 1
             self.save_record(record)
             return record
@@ -5525,6 +5885,7 @@ class JobStore:
             return True
         if not math.isfinite(float(lease)):
             return True
+        current = time.time() if now is None else now
         host = payload.get("host")
         if host == socket.gethostname():
             boot = payload.get("boot_id")
@@ -5539,17 +5900,24 @@ class JobStore:
                 return True
             recorded_ticks = payload.get("start_ticks")
             live_ticks = _proc_start_ticks(pid)
-            if (
-                isinstance(recorded_ticks, int)
-                and live_ticks is not None
-                and recorded_ticks != live_ticks
-            ):
-                return True
-            # A live local process with matching start ticks still owns the
-            # lock even when its wall-clock lease expired (long refresh/sbatch
-            # operations).  Only a dead/recycled pid or another boot is stale.
-            return False
-        current = time.time() if now is None else now
+            recorded_valid = isinstance(recorded_ticks, int) and not isinstance(
+                recorded_ticks, bool
+            )
+            live_valid = isinstance(live_ticks, int) and not isinstance(
+                live_ticks, bool
+            )
+            if recorded_valid and live_valid:
+                if recorded_ticks != live_ticks:
+                    return True
+                # A live local process with matching start ticks still owns the
+                # lock even when its wall-clock lease expired (long
+                # refresh/sbatch operations).  Only a dead/recycled pid or
+                # another boot is stale.
+                return False
+            # Start ticks are missing/malformed (or /proc is unavailable), so
+            # local pid liveness cannot grant indefinite authority.  Fall back
+            # to the durable lease deadline.
+            return float(lease) <= current
         return float(lease) <= current
 
     @staticmethod
@@ -6147,13 +6515,16 @@ class QuotaManager:
         job_id: str,
         *,
         persist: Callable[[], None] | None = None,
+        recheck: Callable[[], None] | None = None,
     ) -> str | None:
         """Reserve a slot before submission; returns the quota category.
 
         ``persist`` runs *inside* the cross-process guard, so the durable
         submission intent becomes visible before another process can re-read
         the records and claim the same last slot.  A failing ``persist`` rolls
-        the reservation back and re-raises.
+        the reservation back and re-raises.  ``recheck`` runs after the guard
+        refreshes the durable snapshot and before capacity is consumed, so an
+        idempotent replay returns before quota is checked/persisted.
         """
         if kind not in KINDS:
             raise ValueError(f"invalid job kind: {kind!r}")
@@ -6161,9 +6532,13 @@ class QuotaManager:
             if self._snapshot is not None and self._guard is not None:
                 with self._guard(client_id, target):
                     self._restore_locked(self._snapshot())
+                    if recheck is not None:
+                        recheck()
                     return self._reserve_and_persist(
                         client_id, target, kind, job_id, persist
                     )
+            if recheck is not None:
+                recheck()
             return self._reserve_and_persist(client_id, target, kind, job_id, persist)
 
     def _reserve_and_persist(
@@ -6383,6 +6758,93 @@ def _valid_slurm_id(value: str | None) -> bool:
     return bool(value) and bool(re.match(r"^[0-9]+$", str(value)))
 
 
+def _ordered_scheduler_ids(values: Iterable[Any]) -> tuple[str, ...]:
+    ordered: list[str] = []
+    for value in values:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not _valid_slurm_id(text):
+            continue
+        if text not in ordered:
+            ordered.append(text)
+    return tuple(ordered)
+
+
+def _known_scheduler_ids(record: "JobRecord") -> tuple[str, ...]:
+    """Every durable scheduler id associated with a record (incl. resolved)."""
+    return _ordered_scheduler_ids(
+        (
+            record.slurm_job_id,
+            *record.conflicting_slurm_job_ids,
+            *record.resolved_slurm_job_ids,
+        )
+    )
+
+
+def _unresolved_scheduler_ids(record: "JobRecord") -> tuple[str, ...]:
+    resolved = set(record.resolved_slurm_job_ids)
+    return tuple(
+        sid for sid in _known_scheduler_ids(record) if sid not in resolved
+    )
+
+
+def _unresolved_other_scheduler_ids(record: "JobRecord") -> tuple[str, ...]:
+    primary = record.slurm_job_id
+    resolved = set(record.resolved_slurm_job_ids)
+    return tuple(
+        sid
+        for sid in _known_scheduler_ids(record)
+        if sid != primary and sid not in resolved
+    )
+
+
+def _record_has_conflict_ids(record: "JobRecord") -> bool:
+    return bool(record.conflicting_slurm_job_ids or record.resolved_slurm_job_ids)
+
+
+def _promote_resolved_primary(
+    record: "JobRecord",
+    *,
+    resolved_ids: Iterable[Any],
+) -> bool:
+    """Fold known terminal ids into conflict state; return True if done.
+
+    Keeps every scheduler id associated with the record durable while ensuring
+    ``slurm_job_id`` names an unresolved id.  Returns ``True`` only when all
+    known ids are resolved terminal.
+    """
+    known = list(_known_scheduler_ids(record))
+    resolved = set(record.resolved_slurm_job_ids)
+    for value in resolved_ids:
+        if value is None:
+            continue
+        sid = str(value).strip()
+        if _valid_slurm_id(sid):
+            if sid not in known:
+                known.append(sid)
+            resolved.add(sid)
+    record.resolved_slurm_job_ids = tuple(
+        sid for sid in known if sid in resolved
+    )
+    unresolved = [sid for sid in known if sid not in resolved]
+    if not unresolved:
+        record.conflicting_slurm_job_ids = tuple(
+            sid for sid in known if sid != record.slurm_job_id
+        )
+        return True
+    current_primary = record.slurm_job_id
+    if current_primary in unresolved:
+        new_primary = current_primary
+    else:
+        new_primary = unresolved[0]
+    record.slurm_job_id = new_primary
+    record.conflicting_slurm_job_ids = tuple(
+        sid for sid in known if sid != new_primary
+    )
+    return False
+
+
 def _submission_is_unsent(submission: Mapping[str, Any] | None) -> bool:
     """Whether a durable submission proves that ``sbatch`` was never called.
 
@@ -6458,6 +6920,17 @@ def _submission_dispatch_in_flight(
             return False
         if not isinstance(lease, Mapping):
             return True
+        current = time.time() if now is None else float(now)
+
+        def _lease_is_active() -> bool:
+            lease_until = lease.get("lease_until")
+            if (
+                isinstance(lease_until, bool)
+                or not isinstance(lease_until, (int, float))
+            ):
+                return True
+            return float(lease_until) > current
+
         host = lease.get("host")
         if host == socket.gethostname():
             boot = lease.get("boot_id")
@@ -6473,21 +6946,21 @@ def _submission_dispatch_in_flight(
                 return False
             recorded_ticks = lease.get("start_ticks")
             live_ticks = _proc_start_ticks(pid)
-            if (
-                isinstance(recorded_ticks, int)
-                and live_ticks is not None
-                and recorded_ticks != live_ticks
-            ):
-                return False
-            return True
-        lease_until = lease.get("lease_until")
-        current = time.time() if now is None else float(now)
-        if (
-            isinstance(lease_until, bool)
-            or not isinstance(lease_until, (int, float))
-        ):
-            return True
-        return float(lease_until) > current
+            recorded_valid = isinstance(recorded_ticks, int) and not isinstance(
+                recorded_ticks, bool
+            )
+            live_valid = isinstance(live_ticks, int) and not isinstance(
+                live_ticks, bool
+            )
+            if recorded_valid and live_valid:
+                if recorded_ticks != live_ticks:
+                    return False
+                return True
+            # A live local pid with unverifiable/missing start ticks cannot own
+            # the gate past the durable lease deadline.  Honor the deadline so
+            # crash recovery and operator release are not blocked forever.
+            return _lease_is_active()
+        return _lease_is_active()
     authorized_at = submission.get("authorized_at")
     if (
         isinstance(authorized_at, (int, float))
@@ -6750,6 +7223,13 @@ class JobManager:
 
     def _persist_intent(self, record: JobRecord, request: JobRequest) -> None:
         """Write the pre-submit intent; called inside the quota guard."""
+        existing = self.store.find_by_request_id(
+            request.request_id, request.client_id
+        )
+        if existing is not None and existing.job_id != record.job_id:
+            if _record_signature(existing) != _request_signature_of(request):
+                raise RequestIdConflict(request.request_id)
+            raise _ExistingRequest(existing)
         if request.settings:
             self.store.write_settings(record.job_id, request.settings)
         self.store.save_submission(
@@ -6771,13 +7251,17 @@ class JobManager:
             "home": record.home,
             "status": status,
             "slurm_job_id": record.slurm_job_id,
+            "conflicting_slurm_job_ids": list(
+                record.conflicting_slurm_job_ids
+            ),
+            "resolved_slurm_job_ids": list(record.resolved_slurm_job_ids),
             "updated_at": self._now(),
         }
 
     def _scheduler_payload(
         self, record: JobRecord, state: str | None, *, now: float | None = None
     ) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "slurm_job_id": record.slurm_job_id,
             "cluster": record.cluster,
             "scheduler_state": state,
@@ -6785,6 +7269,14 @@ class JobManager:
             "scheduler_binding": record.scheduler_binding,
             "updated_at": self._now() if now is None else float(now),
         }
+        if record.conflicting_slurm_job_ids or record.resolved_slurm_job_ids:
+            payload["conflicting_slurm_job_ids"] = list(
+                record.conflicting_slurm_job_ids
+            )
+            payload["resolved_slurm_job_ids"] = list(
+                record.resolved_slurm_job_ids
+            )
+        return payload
 
     def _persist_terminal(self, record: JobRecord, reason: str) -> JobRecord:
         """Persist a definitive terminal outcome under CAS (legacy path)."""
@@ -6792,6 +7284,12 @@ class JobManager:
 
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state != TERMINAL:
+                if _record_has_conflict_ids(
+                    current
+                ) and _unresolved_scheduler_ids(current):
+                    current.charged = True
+                    current.uncertainty_code = "scheduler_id_conflict"
+                    return current
                 transition(current, TERMINAL, reason=reason, now=when)
                 current.charged = False
                 current.uncertainty_code = None
@@ -6857,36 +7355,53 @@ class JobManager:
         signature = _request_signature_of(request)
 
         async with self._submit_lock:
-            existing = self.store.find_by_request_id(
-                request.request_id, request.client_id
-            )
-            if existing is not None:
-                if _record_signature(existing) != signature:
-                    raise RequestIdConflict(request.request_id)
-                return existing
+            with self.store.request_lock(
+                request.client_id, request.request_id
+            ):
+                def recheck() -> None:
+                    existing = self.store.find_by_request_id(
+                        request.request_id, request.client_id
+                    )
+                    if existing is None:
+                        return
+                    if _record_signature(existing) != signature:
+                        raise RequestIdConflict(request.request_id)
+                    raise _ExistingRequest(existing)
 
-            job_id = new_job_id()
-            record = JobRecord(
-                job_id=job_id,
-                request_id=request.request_id,
-                owner_client_id=request.client_id,
-                target=request.target,
-                kind=request.kind,
-                parameters=dict(request.parameters),
-                root_mode=request.root_mode,
-                base_digest=request.base_digest,
-                home=request.home,
-                state=SUBMITTING,
-                created_at=self._now(),
-                updated_at=self._now(),
-            )
-            await self.quota.reserve(
-                record.owner_client_id,
-                record.target,
-                record.kind,
-                job_id,
-                persist=lambda: self._persist_intent(record, request),
-            )
+                existing = self.store.find_by_request_id(
+                    request.request_id, request.client_id
+                )
+                if existing is not None:
+                    if _record_signature(existing) != signature:
+                        raise RequestIdConflict(request.request_id)
+                    return existing
+
+                job_id = new_job_id()
+                record = JobRecord(
+                    job_id=job_id,
+                    request_id=request.request_id,
+                    owner_client_id=request.client_id,
+                    target=request.target,
+                    kind=request.kind,
+                    parameters=dict(request.parameters),
+                    root_mode=request.root_mode,
+                    base_digest=request.base_digest,
+                    home=request.home,
+                    state=SUBMITTING,
+                    created_at=self._now(),
+                    updated_at=self._now(),
+                )
+                try:
+                    await self.quota.reserve(
+                        record.owner_client_id,
+                        record.target,
+                        record.kind,
+                        job_id,
+                        persist=lambda: self._persist_intent(record, request),
+                        recheck=recheck,
+                    )
+                except _ExistingRequest as replay:
+                    return replay.record
 
         # The reservation and intent are durable; submission happens outside
         # the idempotency lock so distinct requests can overlap.
@@ -6897,7 +7412,8 @@ class JobManager:
             rejected = self._persist_terminal(
                 record, f"scheduler_rejected: {exc}"
             )
-            await self.quota.release(record.job_id, definitive=True)
+            if rejected.state == TERMINAL:
+                await self.quota.release(record.job_id, definitive=True)
             raise SubmissionRejected(rejected, exc) from exc
         except asyncio.CancelledError:
             self.store.record_uncertain(
@@ -7364,6 +7880,420 @@ class JobManager:
             )
         return update.record
 
+    async def _query_scheduler_for_id(
+        self, record: JobRecord, slurm_job_id: str
+    ) -> SchedulerObservation:
+        query_record = replace(record, slurm_job_id=slurm_job_id)
+        return await self._query_scheduler(query_record)
+
+    def _merge_conflict_ids_from_evidence(self, record: JobRecord) -> JobRecord:
+        """Fold durable conflict ids from submission/scheduler files.
+
+        Covers a crash between auxiliary evidence and the record write from an
+        older writer as well as any legacy partial state.  Records with no
+        unaccounted durable id are returned untouched.
+        """
+        if record.state == TERMINAL:
+            return record
+        when = self._now()
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state == TERMINAL:
+                return None
+            candidates: list[Any] = []
+            submission = self.store.load_submission(current.job_id)
+            if isinstance(submission, Mapping):
+                raw_ids = submission.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    candidates.extend(raw_ids)
+                candidates.append(submission.get("conflicting_slurm_job_id"))
+                if submission.get("conflict_ack") or submission.get(
+                    "uncertainty_code"
+                ) == "scheduler_id_conflict":
+                    candidates.append(submission.get("slurm_job_id"))
+            scheduler = self.store.load_scheduler(current.job_id)
+            if isinstance(scheduler, Mapping):
+                raw_ids = scheduler.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    candidates.extend(raw_ids)
+                candidates.append(scheduler.get("conflicting_slurm_job_id"))
+                if scheduler.get("late_ack") or scheduler.get(
+                    "conflicting_ack"
+                ):
+                    candidates.append(scheduler.get("previous_slurm_job_id"))
+                    candidates.append(scheduler.get("slurm_job_id"))
+            known = list(_known_scheduler_ids(current))
+            new_ids = [
+                sid
+                for sid in _ordered_scheduler_ids(candidates)
+                if sid not in known
+            ]
+            if not new_ids:
+                return None
+            all_ids = list(known)
+            for sid in new_ids:
+                if sid not in all_ids:
+                    all_ids.append(sid)
+            if not _valid_slurm_id(current.slurm_job_id):
+                current.slurm_job_id = all_ids[0]
+            current.conflicting_slurm_job_ids = tuple(
+                sid for sid in all_ids if sid != current.slurm_job_id
+            )
+            resolved = set(current.resolved_slurm_job_ids)
+            current.resolved_slurm_job_ids = tuple(
+                sid for sid in all_ids if sid in resolved
+            )
+            current.charged = True
+            current.uncertainty_code = "scheduler_id_conflict"
+            if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                current.state = SUBMISSION_UNKNOWN
+            elif current.state != STOPPING:
+                current.state = SUBMISSION_UNKNOWN
+            return current
+
+        update = self.store.mutate_record(
+            record.job_id,
+            expected_revision=record.revision,
+            mutate=mutate,
+            now=when,
+        )
+        return update.record
+
+    def _reopen_terminal_from_late_ack(self, record: JobRecord) -> JobRecord:
+        """Reopen a terminal record when durable late/conflicting ack files
+        prove an unaccounted accepted scheduler id.
+
+        This is the defensive half of the crash-consistency fix: writers save
+        the reopened job.json before auxiliary evidence, and reconciliation
+        also repairs any older crash state that left TERMINAL/charged=False in
+        job.json beside late-ack scheduler/submission/terminal files.
+        """
+        if record.state != TERMINAL:
+            return record
+        when = self._now()
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state != TERMINAL:
+                return None
+            accepted_candidates: list[Any] = []
+            submission = self.store.load_submission(current.job_id)
+            if isinstance(submission, Mapping):
+                if submission.get("late_ack") is True:
+                    accepted_candidates.append(submission.get("slurm_job_id"))
+                if submission.get("conflict_ack") is True or submission.get(
+                    "uncertainty_code"
+                ) == "scheduler_id_conflict":
+                    accepted_candidates.append(
+                        submission.get("conflicting_slurm_job_id")
+                    )
+                    accepted_candidates.append(submission.get("slurm_job_id"))
+                raw_ids = submission.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    accepted_candidates.extend(raw_ids)
+            scheduler = self.store.load_scheduler(current.job_id)
+            if isinstance(scheduler, Mapping):
+                if scheduler.get("late_ack") is True or scheduler.get(
+                    "conflicting_ack"
+                ):
+                    accepted_candidates.append(scheduler.get("slurm_job_id"))
+                    accepted_candidates.append(
+                        scheduler.get("previous_slurm_job_id")
+                    )
+                accepted_candidates.append(
+                    scheduler.get("conflicting_slurm_job_id")
+                )
+                raw_ids = scheduler.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    accepted_candidates.extend(raw_ids)
+            terminal = self.store.load_terminal(current.job_id)
+            if isinstance(terminal, Mapping) and terminal.get("superseded") is True:
+                accepted_candidates.append(
+                    terminal.get("late_slurm_job_id")
+                )
+                accepted_candidates.append(
+                    terminal.get("conflicting_slurm_job_id")
+                )
+            known = list(_known_scheduler_ids(current))
+            candidates = _ordered_scheduler_ids(accepted_candidates)
+            new_ids = [sid for sid in candidates if sid not in known]
+            current_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            if current_id is None:
+                new_ids = list(candidates)
+            elif not new_ids:
+                return None
+            if not new_ids:
+                return None
+            all_ids = list(known)
+            for sid in new_ids:
+                if sid not in all_ids:
+                    all_ids.append(sid)
+            old_resolved = set(current.resolved_slurm_job_ids)
+            if current_id is not None and _valid_slurm_id(current_id):
+                old_resolved.add(current_id)
+            new_primary = new_ids[0]
+            current.slurm_job_id = new_primary
+            current.conflicting_slurm_job_ids = tuple(
+                sid for sid in all_ids if sid != new_primary
+            )
+            current.resolved_slurm_job_ids = tuple(
+                sid for sid in all_ids if sid in old_resolved
+            )
+            current.state = SUBMISSION_UNKNOWN
+            current.charged = True
+            current.terminal_reason = None
+            current.terminal_at = None
+            current.scheduler_state = None
+            current.scheduler_status = None
+            current.scheduler_code = None
+            current.uncertainty_code = (
+                "accepted_after_terminal"
+                if current_id is None
+                else "scheduler_id_conflict"
+            )
+            current.updated_at = when
+            return current
+
+        update = self.store.mutate_record(
+            record.job_id,
+            expected_revision=record.revision,
+            mutate=mutate,
+            now=when,
+        )
+        return update.record
+
+    async def _reconcile_conflict_ids(self, record: JobRecord) -> JobRecord:
+        """Verify every unresolved scheduler id of a conflict record.
+
+        Only terminal observations resolve an id; unavailable/ambiguous
+        observations keep the charge and uncertainty.  The charge is released
+        only after every tracked id is resolved terminal.
+        """
+        known = list(_known_scheduler_ids(record))
+        resolved = set(record.resolved_slurm_job_ids)
+        pending_ids = [sid for sid in known if sid not in resolved]
+        observations: dict[str, SchedulerObservation] = {}
+        for sid in pending_ids:
+            observations[sid] = await self._query_scheduler_for_id(record, sid)
+        when = self._now()
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state == TERMINAL:
+                return None
+            current_known = list(_known_scheduler_ids(current))
+            current_resolved = set(current.resolved_slurm_job_ids)
+            terminal_states: dict[str, str] = {}
+            for sid, observation in observations.items():
+                state = scheduler_observation_state(observation)
+                if state is not None and scheduler_state_is_terminal(state):
+                    current_resolved.add(sid)
+                    terminal_states[sid] = state
+            unresolved = [
+                sid for sid in current_known if sid not in current_resolved
+            ]
+            if not unresolved:
+                primary = (
+                    current.slurm_job_id
+                    if current.slurm_job_id in current_known
+                    else (current_known[0] if current_known else None)
+                )
+                if primary is not None:
+                    current.slurm_job_id = primary
+                current.conflicting_slurm_job_ids = tuple(
+                    sid for sid in current_known if sid != current.slurm_job_id
+                )
+                current.resolved_slurm_job_ids = tuple(
+                    sid for sid in current_known if sid in current_resolved
+                )
+                final_state = terminal_states.get(primary)
+                if final_state is None and terminal_states:
+                    final_state = next(iter(terminal_states.values()))
+                if final_state is None:
+                    final_state = current.scheduler_state
+                current.scheduler_state = final_state
+                reason = (
+                    f"scheduler_{final_state.lower()}"
+                    if final_state
+                    else "scheduler_conflict_resolved"
+                )
+                transition(
+                    current,
+                    TERMINAL,
+                    reason=reason,
+                    scheduler_state=final_state,
+                    now=when,
+                )
+                current.charged = False
+                current.uncertainty_code = None
+                scheduler_payload = self._scheduler_payload(
+                    current, final_state, now=when
+                )
+                if current_known:
+                    scheduler_payload["slurm_job_ids"] = current_known
+                self.store.save_scheduler(current.job_id, scheduler_payload)
+                terminal_payload: dict[str, Any] = {
+                    "state": current.state,
+                    "reason": current.terminal_reason,
+                    "scheduler_state": final_state,
+                    "slurm_job_id": current.slurm_job_id,
+                    "at": current.terminal_at,
+                    "authoritative": True,
+                }
+                if current_known:
+                    terminal_payload["conflicting_slurm_job_ids"] = list(
+                        current.conflicting_slurm_job_ids
+                    )
+                    terminal_payload["resolved_slurm_job_ids"] = list(
+                        current.resolved_slurm_job_ids
+                    )
+                    terminal_payload["slurm_job_ids"] = current_known
+                self.store.save_terminal(current.job_id, terminal_payload)
+                self.store._update_submission(
+                    current,
+                    now=when,
+                    status="terminal",
+                    dispatch_state="terminal",
+                    terminal_reason=current.terminal_reason,
+                    dispatch_lease=None,
+                )
+                return current
+
+            active_unresolved = [
+                sid
+                for sid in unresolved
+                if sid in observations
+                and scheduler_observation_state(observations[sid]) is not None
+            ]
+            if current.slurm_job_id in unresolved:
+                new_primary = current.slurm_job_id
+            else:
+                new_primary = next(
+                    (sid for sid in unresolved if sid in active_unresolved),
+                    unresolved[0],
+                )
+            current.slurm_job_id = new_primary
+            current.conflicting_slurm_job_ids = tuple(
+                sid for sid in current_known if sid != new_primary
+            )
+            current.resolved_slurm_job_ids = tuple(
+                sid for sid in current_known if sid in current_resolved
+            )
+            observation = observations.get(new_primary)
+            state = (
+                scheduler_observation_state(observation)
+                if observation is not None
+                else None
+            )
+            if observation is not None:
+                current.scheduler_status = observation.status
+                current.scheduler_code = observation.code or None
+            conflict_persists = len(unresolved) > 1
+            if state is not None:
+                current.scheduler_state = state
+                if scheduler_state_is_terminal(state):
+                    pass
+                elif current.state == STOPPING:
+                    pass
+                elif state in SCHEDULER_PENDING_STATES:
+                    if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                        transition(
+                            current,
+                            PENDING,
+                            scheduler_state=state,
+                            now=when,
+                        )
+                elif state in SCHEDULER_RUNNING_STATES:
+                    if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                        transition(
+                            current,
+                            PENDING,
+                            scheduler_state=state,
+                            now=when,
+                        )
+                    if current.state == PENDING:
+                        transition(
+                            current,
+                            STARTING,
+                            scheduler_state=state,
+                            now=when,
+                        )
+                    if current.scheduler_running_at is None:
+                        current.scheduler_running_at = when
+                    ready = self.store.load_ready(current.job_id)
+                    if current.state == STARTING and ready is not None:
+                        ready_generation = ready.get("generation")
+                        stale_ready = (
+                            isinstance(ready_generation, int)
+                            and not isinstance(ready_generation, bool)
+                            and ready_generation < current.generation
+                        )
+                        if not stale_ready:
+                            self._apply_ready_payload(current, ready)
+                            transition(
+                                current,
+                                READY,
+                                scheduler_state=state,
+                                now=when,
+                            )
+                            current.auth_verified = False
+                            current.auth_verified_at = None
+            if conflict_persists:
+                current.uncertainty_code = "scheduler_id_conflict"
+            elif state is not None and (
+                state in SCHEDULER_PENDING_STATES
+                or state in SCHEDULER_RUNNING_STATES
+            ):
+                if current.uncertainty_code in (
+                    "accepted_after_terminal",
+                    "scheduler_id_conflict",
+                ):
+                    current.uncertainty_code = None
+            elif state is None and current.uncertainty_code in (
+                "accepted_after_terminal",
+                "scheduler_id_conflict",
+            ):
+                current.uncertainty_code = "scheduler_id_conflict"
+            self.store.save_scheduler(
+                current.job_id,
+                self._scheduler_payload(current, state, now=when),
+            )
+            other_id = next(
+                (
+                    sid
+                    for sid in current.conflicting_slurm_job_ids
+                    if sid != new_primary
+                ),
+                None,
+            )
+            self.store._update_submission(
+                current,
+                now=when,
+                uncertainty_code=current.uncertainty_code,
+                conflicting_slurm_job_id=other_id,
+                conflicting_slurm_job_ids=list(
+                    current.conflicting_slurm_job_ids
+                ),
+                resolved_slurm_job_ids=list(current.resolved_slurm_job_ids),
+            )
+            return current
+
+        update = self.store.mutate_record(
+            record.job_id,
+            expected_revision=record.revision,
+            mutate=mutate,
+            now=when,
+        )
+        updated = update.record
+        if update.applied:
+            if updated.state == TERMINAL:
+                await self.quota.release(updated.job_id, definitive=True)
+            else:
+                await self.quota.mark(updated.job_id, updated.state)
+        return updated
+
     # -- observation --------------------------------------------------------
 
     async def poll(self, job_id: str) -> JobRecord:
@@ -7371,9 +8301,19 @@ class JobManager:
         validate_job_id(job_id)
         loaded = self.store.load_record(job_id)
         if loaded.state == TERMINAL:
-            return loaded
+            reopened = self._reopen_terminal_from_late_ack(loaded)
+            if reopened.state == TERMINAL:
+                return reopened
+            loaded = reopened
+            await self.quota.mark(loaded.job_id, loaded.state)
+        if _record_has_conflict_ids(
+            loaded
+        ) or loaded.uncertainty_code == "scheduler_id_conflict":
+            loaded = self._merge_conflict_ids_from_evidence(loaded)
         if not loaded.slurm_job_id:
             return loaded
+        if _record_has_conflict_ids(loaded):
+            return await self._reconcile_conflict_ids(loaded)
         observation = await self._query_scheduler(loaded)
         return await self._apply_scheduler_state(loaded, observation)
 
@@ -7412,6 +8352,11 @@ class JobManager:
             if self._observation_identity(current) != expected_identity:
                 return None
             if current.state == TERMINAL:
+                return None
+            if _record_has_conflict_ids(current):
+                # Never release a conflicted record from a single-id
+                # observation; the conflict reconciliation path must verify
+                # every unresolved accepted id first.
                 return None
             current.scheduler_state = state
             current.scheduler_status = observation.status
@@ -7714,8 +8659,15 @@ class JobManager:
         self, record: JobRecord, report: ReconciliationReport
     ) -> None:
         if record.state == TERMINAL:
-            report.terminal += 1
-            return
+            reopened = self._reopen_terminal_from_late_ack(record)
+            if reopened.state == TERMINAL:
+                report.terminal += 1
+                return
+            record = reopened
+            await self.quota.mark(record.job_id, record.state)
+            report.recovered += 1
+
+        record = self._merge_conflict_ids_from_evidence(record)
 
         if not record.slurm_job_id:
             # Close the window between persisting scheduler.json and job.json.
@@ -7863,6 +8815,23 @@ class JobManager:
                 await self.quota.mark(record.job_id, record.state)
                 report.uncertain += 1
                 return
+
+        if _record_has_conflict_ids(
+            record
+        ) or record.uncertainty_code == "scheduler_id_conflict":
+            record = self._merge_conflict_ids_from_evidence(record)
+        if _record_has_conflict_ids(record):
+            updated = await self._reconcile_conflict_ids(record)
+            if updated.state == TERMINAL:
+                report.terminal += 1
+            elif updated.state in (
+                SUBMITTING,
+                SUBMISSION_UNKNOWN,
+            ) or updated.uncertainty_code == "scheduler_id_conflict":
+                report.uncertain += 1
+            else:
+                report.active += 1
+            return
 
         observation = await self._query_scheduler(record)
         if scheduler_observation_state(observation) is None:

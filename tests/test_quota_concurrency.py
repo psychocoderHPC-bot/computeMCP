@@ -1091,3 +1091,83 @@ async def test_restore_counts_schema3_private_and_skips_shared_records():
     assert quota.counted("A", "site") == 6
     # Internal buckets use canonical tuple keys, never ambiguous strings.
     assert QuotaManager._bucket("A", "site") == ("A", "site")
+
+# ---------------------------------------------------------------------------
+# Round3: legacy request-id idempotency across two JobManager instances
+# ---------------------------------------------------------------------------
+
+
+def test_q02_two_jobmanagers_same_request_id_legacy_submit_once(
+    tmp_path, monkeypatch
+):
+    state = tmp_path / "state"
+    barrier = threading.Barrier(2, timeout=10)
+    results: list[JobRecord] = []
+    errors: list[BaseException] = []
+    result_lock = threading.Lock()
+
+    class ThreadScheduler:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._next = 1000
+            self.submit_calls = 0
+
+        def submit(self, record: JobRecord) -> str:
+            with self._lock:
+                self.submit_calls += 1
+                self._next += 1
+                return str(self._next)
+
+        def query(self, record_or_slurm_job_id) -> str | None:
+            return "PENDING"
+
+        def cancel(self, record_or_slurm_job_id) -> None:
+            return None
+
+    scheduler = ThreadScheduler()
+    original_find = jobs.JobStore.find_by_request_id
+
+    def slow_find(self, request_id, owner_client_id=None):
+        result = original_find(self, request_id, owner_client_id)
+        if result is None:
+            time.sleep(0.1)
+        return result
+
+    monkeypatch.setattr(jobs.JobStore, "find_by_request_id", slow_find)
+    request = JobRequest(
+        client_id="agent",
+        target="hal",
+        request_id="legacy-race",
+        parameters={"nodes": 1},
+    )
+
+    def worker() -> None:
+        try:
+            store = JobStore(state)
+            quota = QuotaManager(
+                {"agent": {"hal": 10}},
+                snapshot=store.scan,
+                guard=store.quota_lock,
+            )
+            manager = JobManager(store, scheduler, quota)
+            barrier.wait(timeout=10)
+            record = asyncio.run(manager.submit(request))
+            with result_lock:
+                results.append(record)
+        except BaseException as exc:  # noqa: BLE001
+            with result_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert len(results) == 2
+    assert len({record.job_id for record in results}) == 1
+    assert scheduler.submit_calls == 1
+    records = JobStore(state).scan()
+    assert len(records) == 1
+    assert records[0].state == jobs.PENDING

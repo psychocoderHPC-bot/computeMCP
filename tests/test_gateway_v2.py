@@ -3600,3 +3600,64 @@ async def test_gateway_v2_refresh_stop_revalidate_operator_gate_after_reload(
             gw._stop_locked = original_stop_locked  # type: ignore[assignment]
             await client.close()
             await gw.stop()
+
+async def test_gateway_v2_preview_submit_parity_nonmember_legacy_pool_record(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["resource_pools"]["other-site"] = copy.deepcopy(
+        raw["resource_pools"]["rosi-site"]
+    )
+    other_target = copy.deepcopy(raw["targets"]["rosi"])
+    other_target["slurm"]["resource-pool"] = "other-site"
+    other_target["container"]["storage-root"] = (
+        "/scratch/operator/computemcp-other"
+    )
+    raw["targets"]["other"] = other_target
+    env = await open_gateway(
+        tmp_path, raw=raw, admin=True, state_name="state-stale-pool-member"
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        stale = jobcore.JobRecord(
+            job_id="job-" + "f" * 32,
+            request_id="stale-pool-member",
+            owner_client_id="alpaka",
+            target="other",
+            kind="private",
+            schema_version=2,
+            state=jobcore.PENDING,
+            charged=True,
+            pool_id="rosi-site",
+            partition="gpu-v100-int",
+            queue="q-v100",
+            resources=ResourceVector(
+                nodes=1, gpus=1, cpus=12, memory_mib=75000
+            ),
+            walltime_minutes=120,
+        )
+        env.gw.job_store.save_record(stale)
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        assert preview_body["quota_remaining"]["pool"]["unavailable"] is True
+        assert preview_body["quota_available"] is False
+        submit = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "nonmember-pool",
+            },
+        )
+        assert submit.status == 503, await submit.text()
+        assert (await submit.json())["code"] == "pool_state_unpriced"
+        assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()

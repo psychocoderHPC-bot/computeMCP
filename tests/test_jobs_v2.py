@@ -2725,3 +2725,53 @@ def test_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_tra
         snapshot, final_req, final_plan, now=4000.0
     )
     assert admitted.status == "reserved"
+
+@pytest.mark.parametrize(
+    "schema_version,environment",
+    [(2, None), (3, None)],
+)
+def test_pool_admission_fails_closed_on_canonical_nonmember_legacy_pool_record(
+    tmp_path, schema_version, environment
+):
+    raw = v2_raw()
+    raw["resource_pools"]["other-pool"] = copy.deepcopy(
+        raw["resource_pools"]["pool"]
+    )
+    other_target = copy.deepcopy(raw["targets"]["site"])
+    other_target["slurm"]["resource-pool"] = "other-pool"
+    raw["targets"]["other"] = other_target
+    _, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "stale-pool-member")
+    # The record's target is canonical config-v2 but is no longer a member of
+    # the recorded pool; pre-v3/None-environment history must block admission
+    # exactly like preview marks the pool unavailable.
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="stale-pool-member",
+        owner_client_id="A",
+        target="other",
+        kind="private",
+        schema_version=schema_version,
+        state=jobs.PENDING,
+        charged=True,
+        pool_id="pool",
+        partition="p1",
+        queue="q1",
+        environment=environment,
+        resources=ResourceVector(
+            nodes=1, gpus=1, cpus=12, memory_mib=75000
+        ),
+        walltime_minutes=120,
+    )
+    store.save_record(record)
+    new_req = request(
+        "A", queue="q1", environment="dev", request_id="after-stale-pool"
+    )
+    new_plan = resolve_effective_plan(snapshot, new_req, mode="submit")
+    denied = store.reserve_intent(snapshot, new_req, new_plan, now=10.0)
+    assert denied.status == "denied"
+    assert denied.code == "pool_state_unpriced"
+    # Draining the inconsistent history restores admission.
+    store.record_terminal(record.job_id, "operator_cleanup", now=11.0)
+    admitted = store.reserve_intent(snapshot, new_req, new_plan, now=12.0)
+    assert admitted.status == "reserved"
