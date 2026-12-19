@@ -41,7 +41,7 @@ from compute_mcp.config import (
     TransportConfig,
 )
 from compute_mcp.gateway import Gateway, InteractiveAuthRequired
-from compute_mcp.ssh_backend import make_factor_prompter
+from compute_mcp.ssh_backend import SSHBackend, make_factor_prompter
 from compute_mcp.tunnel import (
     TunnelError,
     TunnelManager,
@@ -790,6 +790,185 @@ def _assert_route_rejected_without_side_effects(
 
 
 # ---------------------------------------------------------------------------
+# Container-hop dial spies
+# ---------------------------------------------------------------------------
+class _DialSpy:
+    """Record the auth arguments handed to the route and container SSH hops.
+
+    Password/keyboard-interactive server counters alone cannot prove a factor
+    was not forwarded: AsyncSSH offers publickey first, succeeds, and never
+    invokes a forwarded prompter.  This spy records the actual prompter,
+    passphrase and effective interactive flag at both the container dial
+    primitive and every connect_ssh call, so forwarding a factor to a key-only
+    container fails even when publickey wins.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        import compute_mcp.ssh_backend as ssh_backend_module
+
+        self.container_calls: list[dict] = []
+        self.connect_calls: list[dict] = []
+
+        original_dial = SSHBackend._dial
+
+        async def recording_dial(
+            backend,
+            target,
+            host,
+            port,
+            prompter=None,
+            passphrase=None,
+            username=None,
+            sock=None,
+        ):
+            self.container_calls.append(
+                {
+                    "target": target.name,
+                    "host": host,
+                    "port": port,
+                    "interactive_auth": target.interactive_auth,
+                    "prompter": prompter,
+                    "passphrase": passphrase,
+                    "username": username,
+                    "sock": sock is not None,
+                }
+            )
+            return await original_dial(
+                backend,
+                target,
+                host,
+                port,
+                prompter,
+                passphrase,
+                username,
+                sock,
+            )
+
+        original_connect_ssh = ssh_backend_module.connect_ssh
+
+        async def recording_connect_ssh(host, **kwargs):
+            factory = kwargs.get("client_factory")
+            client = factory() if callable(factory) else None
+            self.connect_calls.append(
+                {
+                    "name": kwargs.get("name"),
+                    "host": host,
+                    "port": kwargs.get("port"),
+                    "username": kwargs.get("username"),
+                    "interactive": bool(kwargs.get("interactive", False)),
+                    "passphrase": kwargs.get("passphrase"),
+                    "client_prompter": getattr(client, "_prompter", None),
+                }
+            )
+            return await original_connect_ssh(host, **kwargs)
+
+        monkeypatch.setattr(SSHBackend, "_dial", recording_dial)
+        monkeypatch.setattr(
+            ssh_backend_module, "connect_ssh", recording_connect_ssh
+        )
+
+
+def _assert_route_login_received_prompter(connect_calls, login_port) -> None:
+    """The configured route login may receive the per-request prompter."""
+    route_calls = [call for call in connect_calls if call["port"] == login_port]
+    assert route_calls, "route login SSH dial was not observed"
+    assert any(
+        call["interactive"] is True
+        and call["client_prompter"] is not None
+        for call in route_calls
+    ), "configured route login did not receive the factor prompter"
+
+
+def _assert_key_only_container_hops(
+    container_dials, connect_calls, container_ports
+) -> None:
+    """Fail if a prompter/factor reached any key-only container hop."""
+    container_ports = set(container_ports)
+    assert container_dials, "container dial spy recorded no container dials"
+    assert {call["port"] for call in container_dials} == container_ports
+    for call in container_dials:
+        assert call["interactive_auth"] is True, (
+            f"container target {call['target']!r} did not opt in for the "
+            "route, so the key-only check would be vacuous"
+        )
+        assert call["prompter"] is None, (
+            f"container hop {call['target']!r} "
+            f"({call['host']}:{call['port']}) received a factor prompter"
+        )
+        assert call["passphrase"] is None, (
+            f"container hop {call['target']!r} "
+            f"({call['host']}:{call['port']}) received a factor passphrase"
+        )
+    container_connect_calls = [
+        call for call in connect_calls if call["port"] in container_ports
+    ]
+    assert {call["port"] for call in container_connect_calls} == container_ports
+    for call in container_connect_calls:
+        assert call["interactive"] is False, (
+            f"container hop {call['name']!r} "
+            f"({call['host']}:{call['port']}) enabled interactive auth"
+        )
+        assert call["passphrase"] is None, (
+            f"container hop {call['name']!r} "
+            f"({call['host']}:{call['port']}) received a factor passphrase"
+        )
+        assert call["client_prompter"] is None, (
+            f"container hop {call['name']!r} "
+            f"({call['host']}:{call['port']}) built a client with a prompter"
+        )
+
+
+def test_container_hop_spy_rejects_forwarded_factor_synthetic() -> None:
+    """Synthetic regression: a forwarded prompter/factor trips the assertion."""
+    good_dial = {
+        "target": "host.a",
+        "host": "127.0.0.1",
+        "port": 2201,
+        "interactive_auth": True,
+        "prompter": None,
+        "passphrase": None,
+        "username": None,
+        "sock": False,
+    }
+    good_connect = {
+        "name": "host.a",
+        "host": "127.0.0.1",
+        "port": 2201,
+        "username": "ubuntu",
+        "interactive": False,
+        "passphrase": None,
+        "client_prompter": None,
+    }
+    _assert_key_only_container_hops([good_dial], [good_connect], {2201})
+    for bad_dial, bad_connect in (
+        ({**good_dial, "prompter": object()}, good_connect),
+        ({**good_dial, "passphrase": "SECRET"}, good_connect),
+        (good_dial, {**good_connect, "interactive": True}),
+        (good_dial, {**good_connect, "passphrase": "SECRET"}),
+        (good_dial, {**good_connect, "client_prompter": object()}),
+    ):
+        with pytest.raises(AssertionError):
+            _assert_key_only_container_hops(
+                [bad_dial], [bad_connect], {2201}
+            )
+
+    route_connect = {
+        "name": "login",
+        "host": "127.0.0.1",
+        "port": 2222,
+        "username": "agent",
+        "interactive": True,
+        "passphrase": "SECRET",
+        "client_prompter": object(),
+    }
+    _assert_route_login_received_prompter([route_connect], 2222)
+    with pytest.raises(AssertionError):
+        _assert_route_login_received_prompter(
+            [{**route_connect, "client_prompter": None}], 2222
+        )
+
+
+# ---------------------------------------------------------------------------
 # 1. Wrong password on a real login server
 # ---------------------------------------------------------------------------
 async def test_wrong_password_route_auth_fails_closed_no_listener_channel_or_provision(
@@ -1436,6 +1615,7 @@ async def test_positive_shared_login_reuse_and_container_hop_stays_key_only(
         "host.b": env_target("host.b", container_b),
     }
     gateway = Gateway(_gateway_config(targets))
+    dial_spy = _DialSpy(monkeypatch)
     try:
         # First environment logs in with one factor and provisions its endpoint.
         result = await asyncio.wait_for(
@@ -1486,6 +1666,31 @@ async def test_positive_shared_login_reuse_and_container_hop_stays_key_only(
         assert container_b.state["kbdint_attempts"] == []
         assert container_b.state["kbdint_challenges"] == 0
         assert container_b.state["pubkey_attempts"] >= 1
+
+        # The configured route login received the prompter, while neither
+        # container hop was handed a prompter, factor passphrase, or
+        # interactive auth.  Server counters alone miss this because
+        # publickey succeeds before AsyncSSH would consult a forwarded factor.
+        _assert_route_login_received_prompter(dial_spy.connect_calls, login.port)
+        _assert_key_only_container_hops(
+            dial_spy.container_calls,
+            dial_spy.connect_calls,
+            {runtime_a.local_port, runtime_b.local_port},
+        )
+        assert {call["target"] for call in dial_spy.container_calls} == {
+            "host.a",
+            "host.b",
+        }
+        for name, runtime in (("host.a", runtime_a), ("host.b", runtime_b)):
+            container_calls = [
+                call
+                for call in dial_spy.connect_calls
+                if call["name"] == name
+            ]
+            assert container_calls
+            assert {call["port"] for call in container_calls} == {
+                runtime.local_port
+            }
     finally:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(gateway.stop(), 15.0)
