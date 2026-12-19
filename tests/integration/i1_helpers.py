@@ -194,7 +194,7 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                     "max-nodes": 2,
                 },
                 "bundle": {
-                    "source": "computemcp-slurm",
+                    "source": "computemcp-container",
                     "deploy-dir": "/scratch/agent/bundle",
                 },
                 "container": {
@@ -209,22 +209,20 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                     "default-queue": "short",
                     "shared-queue": "short",
                     "sbatch": {
-                        "partition": "gpu",
-                        "account": "proj",
-                        "qos": "normal",
-                        "time": "01:00:00",
                         "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                        },
                     },
-                    "sbatch-map": {
-                        "nodes": "nodes",
-                        "gpus-per-node": "gres",
-                        "cpus-per-node": "cpus-per-task",
-                        "memory-per-node": "mem",
-                    },
-                    "srun": {"ntasks-per-node": 1},
-                    "srun-map": {
-                        "nodes": "nodes",
-                        "cpus-per-node": "cpus-per-task",
+                    "srun": {
+                        "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
                     },
                     "inspect": {
                         "operations": [
@@ -251,11 +249,13 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                         "qos": "debug",
                         "default-environment": "development",
                         "default-time": "00:10:00",
-                        "max-nodes": 1,
-                        "max-gpus-per-node": 1,
-                        "max-cpus-per-node": 24,
-                        "max-mem-per-node": "64000M",
-                        "max-time": "00:30:00",
+                        "limits": {
+                            "nodes": 1,
+                            "gpus-per-node": 1,
+                            "cpus-per-node": 24,
+                            "mem-per-node": "64000M",
+                            "time": "00:30:00",
+                        },
                         "test": {
                             "pairs": [
                                 {"account": "proj", "qos": "debug"}
@@ -276,11 +276,13 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                         "qos": "normal",
                         "default-environment": "development",
                         "default-time": "01:00:00",
-                        "max-nodes": 2,
-                        "max-gpus-per-node": 4,
-                        "max-cpus-per-node": 64,
-                        "max-mem-per-node": "64000M",
-                        "max-time": "08:00:00",
+                        "limits": {
+                            "nodes": 2,
+                            "gpus-per-node": 4,
+                            "cpus-per-node": 64,
+                            "mem-per-node": "64000M",
+                            "time": "08:00:00",
+                        },
                         "test": {
                             "pairs": [
                                 {"account": "proj", "qos": "normal"}
@@ -301,11 +303,13 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                         "qos": "normal",
                         "default-environment": "development",
                         "default-time": "00:30:00",
-                        "max-nodes": 1,
-                        "max-gpus-per-node": 4,
-                        "max-cpus-per-node": 64,
-                        "max-mem-per-node": "64000M",
-                        "max-time": "01:00:00",
+                        "limits": {
+                            "nodes": 1,
+                            "gpus-per-node": 4,
+                            "cpus-per-node": 64,
+                            "mem-per-node": "64000M",
+                            "time": "01:00:00",
+                        },
                         "test": {
                             "pairs": [
                                 {"account": "proj-a", "qos": "normal"}
@@ -378,7 +382,7 @@ def discovery_source_raw() -> dict:
                 "cluster_id": "source-cluster",
                 "home_base": "/scratch/agent/source-home",
                 "bundle": {
-                    "source": "computemcp-slurm",
+                    "source": "computemcp-container",
                     "deploy-dir": "/scratch/agent/bundle",
                 },
                 "container": {
@@ -389,7 +393,7 @@ def discovery_source_raw() -> dict:
                 },
                 "slurm": {
                     "resource-pool": "source-pool",
-                    "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},
+                    "sbatch": {"ntasks-per-node": 1},
                     "srun": {"ntasks-per-node": 1},
                     "inspect": {
                         "operations": [
@@ -426,7 +430,7 @@ def redaction_source_raw() -> dict:
         "cluster_id": "source-cluster",
         "job_transport": "direct",
         "bundle": {
-            "source": "computemcp-slurm",
+            "source": "computemcp-container",
             "deploy-dir": "/scratch/operator/bundle",
             "provision-env": ["module load secretmod"],
         },
@@ -441,7 +445,7 @@ def redaction_source_raw() -> dict:
         },
         "slurm": {
             "resource-pool": "source-pool",
-            "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},
+            "sbatch": {"ntasks-per-node": 1},
             "srun": {"ntasks-per-node": 1},
             "inspect": {
                 "operations": [
@@ -1883,7 +1887,17 @@ def default_fake_slurm_partitions(fake_slurm) -> None:
 
 
 def worked_example_toml() -> str:
-    return """[targets.rosi-long]
+    return """[resource_pools.rosi-long-pool]
+max-active-jobs = 4
+max-total-nodes = 2
+max-total-gpus = 8
+max-total-cpus = 128
+max-total-memory = "512000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+[targets.rosi-long]
 ssh_targets = ["rosi"]
 job_transport = "mux"
 user = "agent"
@@ -1893,7 +1907,7 @@ host_key_algorithms = ["ssh-ed25519"]
 sharing = "exclusive"
 auto_connect = false
 provision_timeout = 960.0
-root_mode = "clean"
+root_mode = "fakeroot"
 home_base = "/scratch/operator/rosi-long/home"
 
 [targets.rosi-long.bundle]
@@ -1909,14 +1923,14 @@ single-node = "gpu-proportional"
 multi-node = "full"
 max-nodes = 1
 
+[targets.rosi-long.slurm]
+resource-pool = "rosi-long-pool"
+default-queue = "gpu-long"
+
 [targets.rosi-long.slurm.sbatch]
-partition = "gpu-long"
-account = "proj-a"
-qos = "normal"
-time = "01:00:00"
 ntasks-per-node = 1
 
-[targets.rosi-long.slurm.sbatch-map]
+[targets.rosi-long.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -1926,7 +1940,7 @@ memory-per-node = "mem"
 ntasks-per-node = 1
 cpu-bind = "none"
 
-[targets.rosi-long.slurm.srun-map]
+[targets.rosi-long.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 
@@ -1937,5 +1951,24 @@ image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
 host-home = "/scratch/operator/rosi-long/home"
 sandbox = true
-build-location = "compute"
+build-location = "login"
+
+[targets.rosi-long.queues.gpu-long]
+partition = "gpu-long"
+account = "proj-a"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+
+[targets.rosi-long.queues.gpu-long.limits]
+nodes = 1
+time = "01:00:00"
+gpus-per-node = 4
+cpus-per-node = 96
+mem-per-node = "256000M"
+
+[targets.rosi-long.queues.gpu-long.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 """

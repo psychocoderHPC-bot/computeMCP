@@ -105,18 +105,23 @@ def v2_raw() -> dict:
                             "operations": ["partitions", "jobs"],
                             "fields": ["own-associations"],
                         },
-                        "sbatch": {"ntasks-per-node": 1},
-                        "sbatch-map": {
-                            "nodes": "nodes",
-                            "gpus-per-node": "gres",
-                            "cpus-per-node": "cpus-per-task",
-                            "memory-per-node": "mem",
-                            "exclusive": "exclusive",
+                        "sbatch": {
+                            "ntasks-per-node": 1,
+                            "mapping": {
+                                "nodes": "nodes",
+                                "gpus-per-node": "gres",
+                                "cpus-per-node": "cpus-per-task",
+                                "memory-per-node": "mem",
+                                "exclusive": "exclusive",
+                            },
                         },
-                        "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-                        "srun-map": {
-                            "nodes": "nodes",
-                            "cpus-per-node": "cpus-per-task",
+                        "srun": {
+                            "ntasks-per-node": 1,
+                            "cpu-bind": "none",
+                            "mapping": {
+                                "nodes": "nodes",
+                                "cpus-per-node": "cpus-per-task",
+                            },
                         },
                     },
                     "queues": {
@@ -126,11 +131,13 @@ def v2_raw() -> dict:
                             "qos": "normal",
                             "default-environment": "dev",
                             "default-time": "01:00:00",
-                            "max-time": "12:00:00",
-                            "max-nodes": 2,
-                            "max-gpus-per-node": 4,
-                            "max-cpus-per-node": 48,
-                            "max-mem-per-node": "300000M",
+                            "limits": {
+                                "nodes": 2,
+                                "time": "12:00:00",
+                                "gpus-per-node": 4,
+                                "cpus-per-node": 48,
+                                "mem-per-node": "300000M",
+                            },
                             "node": {
                                 "cpus": 48,
                                 "gpus": 4,
@@ -159,11 +166,13 @@ def v2_raw() -> dict:
                             "qos": "normal",
                             "default-environment": "dev",
                             "default-time": "01:00:00",
-                            "max-time": "12:00:00",
-                            "max-nodes": 1,
-                            "max-gpus-per-node": 8,
-                            "max-cpus-per-node": 128,
-                            "max-mem-per-node": "1024000M",
+                            "limits": {
+                                "nodes": 1,
+                                "time": "12:00:00",
+                                "gpus-per-node": 8,
+                                "cpus-per-node": 128,
+                                "mem-per-node": "1024000M",
+                            },
                             "node": {
                                 "cpus": 128,
                                 "gpus": 8,

@@ -139,7 +139,7 @@ def _target(name="frontier", *, auto_connect=False):
             sbatch=SlurmStageConfig(options={"ntasks-per-node": 1}),
             srun=SlurmStageConfig(),
         ),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="/tmp/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="/tmp/cmcp"),
     )
 
 
@@ -458,7 +458,7 @@ def managed_raw() -> dict:
                     "max-nodes": 2,
                 },
                 "bundle": {
-                    "source": "computemcp-slurm",
+                    "source": "computemcp-container",
                     "deploy-dir": "/scratch/agent/bundle",
                 },
                 "container": {
@@ -473,10 +473,6 @@ def managed_raw() -> dict:
                     "default-queue": "short",
                     "shared-queue": "short",
                     "sbatch": {
-                        "partition": "gpu",
-                        "account": "proj",
-                        "qos": "normal",
-                        "time": "01:00:00",
                         "ntasks-per-node": 1,
                         "mapping": {
                             "nodes": "nodes",
@@ -1309,7 +1305,7 @@ async def test_d03_e01_draft_test_only_grants_and_three_identities(tmp_path):
 
 async def test_d03_unsupported_site_never_falls_back_and_direct_mux_v3(tmp_path):
     # Old helper protocol (2) -> capabilities unavailable, zero RPC.
-    old = await open_managed_gateway(tmp_path, helper_protocol=2, state_name="state-old")
+    old = await open_managed_gateway(tmp_path, mode="direct", helper_protocol=2, state_name="state-old")
     try:
         client = await managed_client(old.gw)
         resp = await client.get(

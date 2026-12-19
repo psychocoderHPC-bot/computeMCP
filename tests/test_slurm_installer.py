@@ -67,7 +67,7 @@ default-queue = "gpu-long"
 [targets.rosi-long.slurm.sbatch]
 ntasks-per-node = 1
 
-[targets.rosi-long.slurm.sbatch-map]
+[targets.rosi-long.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -76,7 +76,7 @@ memory-per-node = "mem"
 [targets.rosi-long.slurm.srun]
 ntasks-per-node = 1
 
-[targets.rosi-long.slurm.srun-map]
+[targets.rosi-long.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 
@@ -84,12 +84,14 @@ cpus-per-node = "cpus-per-task"
 partition = "gpu-long"
 account = "proj-a"
 qos = "normal"
-max-nodes = 1
-max-gpus-per-node = 4
-max-cpus-per-node = 64
-max-mem-per-node = "64000M"
-max-time = "01:00:00"
 default-time = "00:10:00"
+
+[targets.rosi-long.queues.gpu-long.limits]
+nodes = 1
+gpus-per-node = 4
+cpus-per-node = 64
+mem-per-node = "64000M"
+time = "01:00:00"
 
 [targets.rosi-long.queues.gpu-long.environments.default]
 architecture = "x86_64"
@@ -146,22 +148,20 @@ def config_raw() -> dict:
                     "resource-pool": "rosi-pool",
                     "default-queue": "q",
                     "sbatch": {
-                        "partition": "gpu-debug",
-                        "account": "proj",
-                        "qos": "normal",
-                        "time": "00:10:00",
                         "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                        },
                     },
-                    "sbatch-map": {
-                        "nodes": "nodes",
-                        "gpus-per-node": "gres",
-                        "cpus-per-node": "cpus-per-task",
-                        "memory-per-node": "mem",
-                    },
-                    "srun": {"ntasks-per-node": 1},
-                    "srun-map": {
-                        "nodes": "nodes",
-                        "cpus-per-node": "cpus-per-task",
+                    "srun": {
+                        "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
                     },
                 },
                 "queues": {
@@ -169,11 +169,13 @@ def config_raw() -> dict:
                         "partition": "gpu-debug",
                         "account": "proj",
                         "qos": "normal",
-                        "max-nodes": 1,
-                        "max-gpus-per-node": 1,
-                        "max-cpus-per-node": 24,
-                        "max-mem-per-node": "64000M",
-                        "max-time": "00:10:00",
+                        "limits": {
+                            "nodes": 1,
+                            "gpus-per-node": 1,
+                            "cpus-per-node": 24,
+                            "mem-per-node": "64000M",
+                            "time": "00:10:00",
+                        },
                         "default-time": "00:10:00",
                         "node": {"cpus": 24, "gpus": 1, "memory": "64000M"},
                         "environments": {
@@ -332,7 +334,7 @@ def test_d05_installer_apply_atomic_idempotent_and_no_acl_write(tmp_path):
     assert "rosi-long" in loaded.targets
     # ACLs are never edited automatically: the client entry is unchanged.
     assert loaded.clients["A"].targets == before_loaded.clients["A"].targets
-    assert loaded.clients["A"].job_limits == before_loaded.clients["A"].job_limits
+    assert loaded.clients["A"].slurm_policy.access == before_loaded.clients["A"].slurm_policy.access
     assert "rosi-long" not in loaded.clients["A"].targets
     assert leftovers(tmp_path) == []
 

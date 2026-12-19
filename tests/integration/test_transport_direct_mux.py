@@ -538,50 +538,18 @@ async def test_t03_old_helper_v2_new_ops_unsupported_legacy_works_never_downgrad
 async def test_t03_v2_gateway_v3_helper_bad_version_unknown_frame_timeout_cancel(
     tmp_path,
 ):
-    # (a) v2 gateway peer + v3 helper negotiates 2: legacy relay works, new
-    # typed ops are explicitly unsupported without calling the helper.
+    # (a) A protocol-2 mux peer is rejected during negotiation; no typed or
+    # helper operation is attempted and the historical relay alias is gone.
     harness = MuxTestHarness(max_sessions=1, protocol=3, timeout=5.0)
     await harness.open_route("rosi")
-    session = await harness.open_mux(route="rosi", protocol=2)
-    H.managed_helper_results(harness.helper)
-    transport = SlurmOpsTransport(session_provider=lambda target: session)
-    cfg = parse_config(_managed_raw(tmp_path))
-    gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
-
-    async def opener(target, route, factor=None, generation=0):
-        return H.ManagedTunnel(mux=session, route=route)
-
-    gw.route_opener = opener
-    await gw.open_target("rosi")
-    try:
-        async with H.running_client(gw) as client:
-            headers = H.auth(H.A_TOKEN)
-            resp = await client.post(
-                "/v1/targets/rosi/slurm",
-                headers=headers,
-                json={"operation": "partitions", "queue": "short"},
-            )
-            assert resp.status == 200, await resp.text()
-            assert (await resp.json())["unavailable"] is True
-            resp = await client.post(
-                "/v1/targets/rosi/sbatch-test",
-                headers=headers,
-                json={"queue": "short"},
-            )
-            assert resp.status == 200, await resp.text()
-            assert (await resp.json())["status"] == "unsupported"
-            assert harness.helper.requests == []
-            assert harness.helper.real_submissions == 0
-            # Legacy relay stream still opens and echoes through the same mux.
-            stream = session.open_stream(kind="legacy", request_id="legacy-1")
-            stream.send(b"relay")
-            assert stream.recv() == b"relay"
-            stream.close()
-            assert harness.second_session_detected is False
-            assert harness.leaked_streams == 0
-    finally:
-        await gw.stop()
-        await harness.close()
+    with pytest.raises(UnsupportedProtocolError):
+        await harness.open_mux(route="rosi", protocol=2)
+    assert harness.helper.requests == []
+    assert harness.helper.real_submissions == 0
+    assert harness.commands == []
+    assert harness.sessions_opened == 0
+    await harness.disconnect("rosi")
+    await harness.close()
 
     # (b) Bad version handshake fails closed without invoking the helper.
     bad = MuxTestHarness(max_sessions=1, protocol=1, timeout=5.0)

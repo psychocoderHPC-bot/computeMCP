@@ -908,16 +908,11 @@ TARGET_ALLOCATION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("max-nodes", 4, "upper bound for requested nodes"),
 )
 TARGET_SLURM_STAGE_SBATCH_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("partition", "REPLACE_WITH_PARTITION_NAME", "default sbatch partition"),
-    ("time", "02:00:00", "manual walltime option"),
-    ("account", "", "scheduler account; empty omits --account"),
-    ("qos", "normal", "manual QoS option"),
     ("mem", "100G", "fixed memory option; conflicts with memory mapping"),
     ("ntasks-per-node", 1, "one task per node for cpu mapping"),
 )
 TARGET_SLURM_STAGE_SRUN_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("ntasks-per-node", 1, "one task per node for cpu mapping"),
-    ("account", "", "scheduler account; empty omits --account"),
     ("cpu-bind", "none", "step CPU binding; none keeps scheduler defaults"),
 )
 TARGET_MAPPING_OPTIONALS: tuple[tuple[str, object, str], ...] = (
@@ -1949,8 +1944,17 @@ def render_v2_queue_block(
         "# both sbatch and srun are required when stages is provided):",
         f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'sbatch'))}]",
         "# ntasks-per-node = 1",
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'sbatch', 'mapping'))}]",
+        '# nodes = "nodes"',
+        '# gpus-per-node = "gres"',
+        '# cpus-per-node = "cpus-per-task"',
+        '# memory-per-node = "mem"',
+        '# exclusive = "exclusive"',
         f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'srun'))}]",
         "# ntasks-per-node = 1",
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'srun', 'mapping'))}]",
+        '# nodes = "nodes"',
+        '# cpus-per-node = "cpus-per-task"',
     ]
     if profile.provision_env_login or profile.provision_env_compute:
         lines.append("")
@@ -2175,12 +2179,8 @@ def _commented_v2_policy_snippet(
         "# cache-seconds = 30",
         "# accounting-lookback-seconds = 86400",
         f"# [{_toml_key_path(('targets', target, 'slurm', 'sbatch'))}]",
-        '# partition = "gpu-debug"',
-        '# time = "00:30:00"',
-        '# account = "proj"',
-        '# qos = "debug"',
         "# ntasks-per-node = 1",
-        f"# [{_toml_key_path(('targets', target, 'slurm', 'sbatch-map'))}]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'sbatch', 'mapping'))}]",
         '# nodes = "nodes"',
         '# gpus-per-node = "gres"',
         '# cpus-per-node = "cpus-per-task"',
@@ -2188,9 +2188,8 @@ def _commented_v2_policy_snippet(
         '# exclusive = "exclusive"',
         f"# [{_toml_key_path(('targets', target, 'slurm', 'srun'))}]",
         "# ntasks-per-node = 1",
-        '# account = ""',
         '# cpu-bind = "none"',
-        f"# [{_toml_key_path(('targets', target, 'slurm', 'srun-map'))}]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'srun', 'mapping'))}]",
         '# nodes = "nodes"',
         '# cpus-per-node = "cpus-per-task"',
         f"# [{_toml_key_path(('targets', target, 'environments', 'development'))}]",
@@ -2773,18 +2772,10 @@ def render_target_block(
         lines.append(
             f"[{_toml_key_path(('targets', answers.name, 'slurm', 'sbatch'))}]"
         )
-        sbatch_active = set()
-        if answers.sbatch_partition:
-            lines.append(f"partition = {_toml_str(answers.sbatch_partition)}")
-            sbatch_active.add("partition")
-        if answers.sbatch_time:
-            lines.append(f"time = {_toml_str(answers.sbatch_time)}")
-            sbatch_active.add("time")
-        if answers.sbatch_account:
-            lines.append(f"account = {_toml_str(answers.sbatch_account)}")
-            sbatch_active.add("account")
+        # Queue-owned partition/account/qos/time never live on the base stage
+        # in config v2; queue profiles render the scheduler controls.
         lines.append("ntasks-per-node = 1")
-        sbatch_active.add("ntasks-per-node")
+        sbatch_active = {"ntasks-per-node"}
         lines += _commented_defaults(
             TARGET_SLURM_STAGE_SBATCH_OPTIONALS, skip=tuple(sbatch_active)
         )
@@ -2792,7 +2783,7 @@ def render_target_block(
         # the fields it names; these entries describe the implicit sbatch
         # defaults the gateway emits when a mapping field is omitted.
         lines.append(
-            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'sbatch-map'))}]"
+            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'sbatch', 'mapping'))}]"
         )
         lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
 
@@ -2809,7 +2800,7 @@ def render_target_block(
             TARGET_SLURM_STAGE_SRUN_OPTIONALS, skip=tuple(srun_active)
         )
         lines.append(
-            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'srun-map'))}]"
+            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'srun', 'mapping'))}]"
         )
         lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
         if not answers.resource_pool:

@@ -110,7 +110,7 @@ def _target(name="frontier", *, clean_home=None, home_base=None):
             sbatch=SlurmStageConfig(options={"ntasks-per-node": 1}),
             srun=SlurmStageConfig(),
         ),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="/tmp/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="/tmp/cmcp"),
         clean_home=clean_home,
         home_base=home_base,
     )

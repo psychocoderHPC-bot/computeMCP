@@ -1459,7 +1459,7 @@ _TYPED_OPS = (
     "ATTACH",
     "DETACH",
 )
-_MIN_MUX_PROTOCOL = 2
+_MIN_MUX_PROTOCOL = 3
 
 
 class SessionLimitExceeded(RuntimeError):

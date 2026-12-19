@@ -151,12 +151,8 @@ cache-seconds = 30
 
 [targets.rosi.slurm.sbatch]
 ntasks-per-node = 1
-# partition = "gpu-v100-int"  # base default sbatch partition
-# time = "01:00:00"  # manual walltime option
-# account = "project123"  # scheduler account; empty omits --account
-# qos = "normal"  # manual QoS option
 
-[targets.rosi.slurm.sbatch-map]
+[targets.rosi.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -166,9 +162,8 @@ exclusive = "exclusive"
 [targets.rosi.slurm.srun]
 ntasks-per-node = 1
 cpu-bind = "none"
-# account = ""  # scheduler account; empty omits --account
 
-[targets.rosi.slurm.srun-map]
+[targets.rosi.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 # gpus-per-node = "gres"  # gres or gpus-per-node

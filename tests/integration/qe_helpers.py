@@ -146,7 +146,7 @@ cache-seconds = 30
 [targets.rosi.slurm.sbatch]
 ntasks-per-node = 1
 
-[targets.rosi.slurm.sbatch-map]
+[targets.rosi.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -157,7 +157,7 @@ exclusive = "exclusive"
 ntasks-per-node = 1
 cpu-bind = "none"
 
-[targets.rosi.slurm.srun-map]
+[targets.rosi.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 
@@ -175,11 +175,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.limits]
+time = "12:00:00"
+nodes = 2
+gpus-per-node = 4
+cpus-per-node = 48
+mem-per-node = "300000M"
 
 [targets.rosi.queues.gpu-v100.node]
 cpus = 48
@@ -214,11 +216,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "00:30:00"
-max-time = "04:00:00"
-max-nodes = 1
-max-gpus-per-node = 8
-max-cpus-per-node = 128
-max-mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.limits]
+time = "04:00:00"
+nodes = 1
+gpus-per-node = 8
+cpus-per-node = 128
+mem-per-node = "1024000M"
 
 [targets.rosi.queues.gpu-h100.node]
 cpus = 128
@@ -299,11 +303,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.limits]
+time = "12:00:00"
+nodes = 2
+gpus-per-node = 4
+cpus-per-node = 48
+mem-per-node = "300000M"
 
 [targets.rosi.queues.gpu-v100.node]
 cpus = 48
@@ -345,11 +351,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "00:30:00"
-max-time = "04:00:00"
-max-nodes = 1
-max-gpus-per-node = 8
-max-cpus-per-node = 128
-max-mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.limits]
+time = "04:00:00"
+nodes = 1
+gpus-per-node = 8
+cpus-per-node = 128
+mem-per-node = "1024000M"
 
 [targets.rosi.queues.gpu-h100.node]
 cpus = 128
@@ -546,7 +554,7 @@ cache-seconds = 30
 [targets.rosi.slurm.sbatch]
 ntasks-per-node = 1
 
-[targets.rosi.slurm.sbatch-map]
+[targets.rosi.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -557,7 +565,7 @@ exclusive = "exclusive"
 ntasks-per-node = 1
 cpu-bind = "none"
 
-[targets.rosi.slurm.srun-map]
+[targets.rosi.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 """
@@ -1091,30 +1099,6 @@ async def open_qe_gateway(
     )
 
 
-def add_legacy_schema2_record(store, *, request_id="legacy-history", owner="alpaka"):
-    """Persist an active pre-v3 legacy record on a canonical v2 pool."""
-    record = JobRecord(
-        job_id="job-" + "0" * 32,
-        request_id=request_id,
-        owner_client_id=owner,
-        target="rosi",
-        kind="private",
-        schema_version=2,
-        state="pending",
-        pool_id="rosi-site",
-        partition="gpu-v100-int",
-        queue="gpu-v100",
-        environment=None,
-        resources=SimpleNamespace(
-            nodes=1, gpus=1, cpus=12, memory_mib=75000
-        ),
-        walltime_minutes=120,
-        charged=True,
-    )
-    store.save_record(record)
-    return record
-
-
 def assert_no_secrets(
     text: str,
     *,
@@ -1182,7 +1166,6 @@ __all__ = [
     "QETransport",
     "QETunnel",
     "STORAGE_ROOT",
-    "add_legacy_schema2_record",
     "assert_no_secrets",
     "auth",
     "bundle_fixture_support",

@@ -91,7 +91,7 @@ async def test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach(
             caps = await caps_resp.json()
             assert caps["capability_version"] == 2
             assert caps["queue_environments"] is True
-            assert caps["config_versions"] == [1, 2]
+            assert caps["config_versions"] == [2]
             assert caps["environment_support"] is True
             assert set(caps["queue_profiles"]["q1"]["environments"]) == {
                 "dev",

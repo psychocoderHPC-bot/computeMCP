@@ -177,7 +177,7 @@ async def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_
             assert caps["version"] == 1
             assert caps["capability_version"] == 2
             assert caps["queue_environments"] is True
-            assert caps["config_versions"] == [1, 2]
+            assert caps["config_versions"] == [2]
             assert caps["environment_support"] is True
             assert set(caps["queue_profiles"]) == {
                 "gpu-v100",
@@ -646,9 +646,12 @@ async def test_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_http_mc
     h100.update(
         {
             "partition": "cpu",
-            "max-gpus-per-node": 0,
-            "max-cpus-per-node": 64,
-            "max-mem-per-node": "64000M",
+            "limits": {
+                **h100.get("limits", {}),
+                "gpus-per-node": 0,
+                "cpus-per-node": 64,
+                "mem-per-node": "64000M",
+            },
             "node": {"cpus": 64, "gpus": 0, "memory": "64000M"},
             "allocation": {
                 "single-node": "cpu-proportional",
@@ -1323,13 +1326,9 @@ async def test_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typo_leg
             }
         },
     }
-    legacy_cfg = parse_config(legacy_raw)
-    assert legacy_cfg.config_version == 1
-    assert legacy_cfg.policy_snapshot.config_version == 1
-    assert "host.a" in legacy_cfg.targets
-    assert legacy_cfg.clients["one"].job_limit("host.a") == 2
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy_raw)
     legacy_file = tmp_path / "legacy.toml"
     H.write_config(legacy_file, legacy_raw)
-    loaded_legacy = load_config(legacy_file)
-    assert loaded_legacy.config_version == 1
-    assert loaded_legacy.targets == legacy_cfg.targets
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_file)

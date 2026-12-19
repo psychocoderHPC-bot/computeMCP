@@ -3528,7 +3528,7 @@ async def test_stop_target_runs_bundle_stop_when_close_command_unset(monkeypatch
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     gw.config = dataclasses.replace(
         gw.config, targets={**gw.config.targets, "hal": target}
@@ -3899,7 +3899,7 @@ def test_build_provision_env_includes_derived_public_key_for_bundle(tmp_path):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     plan = compute_plan(target)
     sbatch, srun = render_args(target, plan)
@@ -3937,7 +3937,7 @@ def test_build_provision_env_joins_bundle_provision_env(tmp_path):
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
         bundle=BundleConfig(
-            source="computemcp-slurm",
+            source="computemcp-container",
             provision_env=("module load apptainer", "source /etc/profile.d/spack.sh"),
         ),
     )
@@ -3972,7 +3972,7 @@ def test_env_configured_includes_bundle_only_target():
         client_key="/home/user/.ssh/key",
         host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
         container=ContainerConfig(runtime="apptainer", storage_root="/scratch/b"),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     assert Gateway._env_configured(target) is True
 
@@ -4555,7 +4555,7 @@ def _bundle_target(**overrides):
 
     base = _tunnel_target(
         container=ContainerConfig(runtime="docker", storage_root="/scratch/hal"),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     if overrides:
         base = dataclasses.replace(base, **overrides)
@@ -4570,7 +4570,7 @@ def test_bundle_target_without_provision_command_uses_helper_argv():
     assert target.provision_command == ()
     argv = provision_argv(target, "provision")
     assert argv and argv[0] == "bash"
-    assert argv[-1] == "provision"
+    assert argv[-1] == "submit"
     assert "computemcp-provision.sh" in argv[1]
     # It is the helper, not an empty argv, that makes the tunnel gate run.
     assert argv != (

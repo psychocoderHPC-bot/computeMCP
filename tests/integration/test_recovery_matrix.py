@@ -716,8 +716,8 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
             disk_job = await resp.json()
             assert _helper_ops(env.helper, "SUBMIT") == 2
 
-            # (c) Legacy active record on a pooled target fails closed until
-            # drained.
+            # (c) Unsupported pre-v3 record on disk fails closed as corrupt
+            # until removed; no legacy record shape is accepted.
             legacy_id = jobs.new_job_id()
             legacy_payload = {
                 "version": 1,
@@ -748,9 +748,9 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
                 json={"queue": "short", "request_id": "q05-priced"},
             )
             assert resp.status == 503, await resp.text()
-            assert (await resp.json())["code"] == "pool_state_unpriced"
-            # Remove the legacy fixture and finish the priced job so lower-cap
-            # reload starts from a clean pool.
+            assert (await resp.json())["code"] == "state_corrupt"
+            # Remove the unsupported fixture and finish the priced job so
+            # lower-cap reload starts from a clean pool.
             legacy_dir.joinpath("job.json").unlink()
             legacy_dir.rmdir()
             disk_record = store.load_record(disk_job["job_id"])

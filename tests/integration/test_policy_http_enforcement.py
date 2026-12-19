@@ -34,11 +34,13 @@ async def test_p01_exact_bound_and_one_over_http_preview_sbatch_cli_mcp_costs_ze
         "qos": "normal",
         "default-environment": "development",
         "default-time": "01:00:00",
-        "max-nodes": 2,
-        "max-gpus-per-node": 4,
-        "max-cpus-per-node": 64,
-        "max-mem-per-node": "64000M",
-        "max-time": "02:00:00",
+        "limits": {
+            "nodes": 2,
+            "gpus-per-node": 4,
+            "cpus-per-node": 64,
+            "mem-per-node": "64000M",
+            "time": "02:00:00",
+        },
         "allocation": {
             "single-node": "full",
             "multi-node": "full",

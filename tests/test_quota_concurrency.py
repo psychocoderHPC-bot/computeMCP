@@ -56,7 +56,7 @@ def base_managed_raw(*, alias: bool = False) -> dict:
             "container_user": "ubuntu",
             "client_key": "/tmp/does-not-exist-key",
             "cluster_id": "cluster-1",
-            "bundle": {"source": "computemcp-slurm"},
+            "bundle": {"source": "computemcp-container"},
             "container": {
                 "runtime": "apptainer",
                 "storage-root": "/scratch/agent/computemcp",
@@ -75,20 +75,22 @@ def base_managed_raw(*, alias: bool = False) -> dict:
                 "default-queue": queue,
                 "shared-queue": queue,
                 "sbatch": {
-                    "partition": partition,
-                    "account": "proj",
-                    "qos": "normal",
-                    "time": "01:00:00",
                     "ntasks-per-node": 1,
+                    "mapping": {
+                        "nodes": "nodes",
+                        "gpus-per-node": "gres",
+                        "cpus-per-node": "cpus-per-task",
+                        "memory-per-node": "mem",
+                    },
                 },
-                "sbatch-map": {
-                    "nodes": "nodes",
-                    "gpus-per-node": "gres",
-                    "cpus-per-node": "cpus-per-task",
-                    "memory-per-node": "mem",
+                "srun": {
+                    "ntasks-per-node": 1,
+                    "cpu-bind": "none",
+                    "mapping": {
+                        "nodes": "nodes",
+                        "cpus-per-node": "cpus-per-task",
+                    },
                 },
-                "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-                "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
             },
             "queues": {
                 queue: {
@@ -96,11 +98,13 @@ def base_managed_raw(*, alias: bool = False) -> dict:
                     "account": "proj",
                     "qos": "normal" if partition == "gpu" else "debug",
                     "default-environment": "dev",
-                    "max-nodes": 2 if queue != "short" else 1,
-                    "max-gpus-per-node": 4 if queue != "short" else 1,
-                    "max-cpus-per-node": 96 if queue != "short" else 24,
-                    "max-mem-per-node": "256000M" if queue != "short" else "64000M",
-                    "max-time": "08:00:00" if queue != "short" else "00:30:00",
+                    "limits": {
+                        "nodes": 2 if queue != "short" else 1,
+                        "gpus-per-node": 4 if queue != "short" else 1,
+                        "cpus-per-node": 96 if queue != "short" else 24,
+                        "mem-per-node": "256000M" if queue != "short" else "64000M",
+                        "time": "08:00:00" if queue != "short" else "00:30:00",
+                    },
                     "default-time": "01:00:00" if queue != "short" else "00:10:00",
                     "environments": {
                         "dev": {
@@ -126,7 +130,7 @@ def base_managed_raw(*, alias: bool = False) -> dict:
         "container_user": "ubuntu",
         "client_key": "/tmp/does-not-exist-key",
         "cluster_id": "cluster-1",
-        "bundle": {"source": "computemcp-slurm"},
+        "bundle": {"source": "computemcp-container"},
         "container": {
             "runtime": "apptainer",
             "storage-root": "/scratch/agent/computemcp",
@@ -145,20 +149,22 @@ def base_managed_raw(*, alias: bool = False) -> dict:
             "default-queue": "short",
             "shared-queue": "short",
             "sbatch": {
-                "partition": "gpu",
-                "account": "proj",
-                "qos": "normal",
-                "time": "01:00:00",
                 "ntasks-per-node": 1,
+                "mapping": {
+                    "nodes": "nodes",
+                    "gpus-per-node": "gres",
+                    "cpus-per-node": "cpus-per-task",
+                    "memory-per-node": "mem",
+                },
             },
-            "sbatch-map": {
-                "nodes": "nodes",
-                "gpus-per-node": "gres",
-                "cpus-per-node": "cpus-per-task",
-                "memory-per-node": "mem",
+            "srun": {
+                "ntasks-per-node": 1,
+                "cpu-bind": "none",
+                "mapping": {
+                    "nodes": "nodes",
+                    "cpus-per-node": "cpus-per-task",
+                },
             },
-            "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-            "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
         },
         "queues": {
             "short": {
@@ -166,11 +172,13 @@ def base_managed_raw(*, alias: bool = False) -> dict:
                 "account": "proj",
                 "qos": "debug",
                 "default-environment": "dev",
-                "max-nodes": 1,
-                "max-gpus-per-node": 1,
-                "max-cpus-per-node": 24,
-                "max-mem-per-node": "64000M",
-                "max-time": "00:30:00",
+                "limits": {
+                    "nodes": 1,
+                    "gpus-per-node": 1,
+                    "cpus-per-node": 24,
+                    "mem-per-node": "64000M",
+                    "time": "00:30:00",
+                },
                 "default-time": "00:10:00",
                 "environments": {
                     "dev": {
@@ -187,11 +195,13 @@ def base_managed_raw(*, alias: bool = False) -> dict:
                 "account": "proj",
                 "qos": "normal",
                 "default-environment": "dev",
-                "max-nodes": 2,
-                "max-gpus-per-node": 4,
-                "max-cpus-per-node": 96,
-                "max-mem-per-node": "256000M",
-                "max-time": "08:00:00",
+                "limits": {
+                    "nodes": 2,
+                    "gpus-per-node": 4,
+                    "cpus-per-node": 96,
+                    "mem-per-node": "256000M",
+                    "time": "08:00:00",
+                },
                 "default-time": "01:00:00",
                 "environments": {
                     "dev": {

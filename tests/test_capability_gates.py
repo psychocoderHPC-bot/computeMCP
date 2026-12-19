@@ -56,7 +56,7 @@ def _deploy_dir(tmp_path: Path, mutate=None) -> Path:
 def _target_config(tmp_path: Path, deploy_dir: Path):
     raw = managed_raw()
     raw["targets"]["rosi"]["bundle"] = {
-        "source": "computemcp-slurm",
+        "source": "computemcp-container",
         "deploy-dir": str(deploy_dir),
     }
     return parse_config(copy.deepcopy(raw))
@@ -104,11 +104,12 @@ async def test_old_deployed_manifest_missing_or_false_capability_rejected(
     assert local.managed_binding_v1 is True
     assert local.stdout_stderr_separated is True
 
-    # The deployed manifest at deploy-dir is authoritative and lacks it.
+    # The deployed manifest at deploy-dir is authoritative; a manifest missing
+    # a required current capability is rejected as unavailable, never trusted.
     deployed = await transport.deployed_capabilities(target)
     assert deployed.managed_binding_v1 is False
-    assert deployed.stdout_stderr_separated is True
-    assert deployed.available is True
+    assert deployed.available is False
+    assert deployed.operations == frozenset()
 
     gw = Gateway(
         cfg, state_root=tmp_path / "state", slurm_transport=transport
@@ -264,8 +265,9 @@ async def test_deployed_manifest_cache_does_not_alias_reused_connection_id(
     box["conn"] = first
     first_caps = await transport.deployed_capabilities(target)
     if first_kind == "old_manifest":
-        assert first_caps.available is True
+        assert first_caps.available is False
         assert first_caps.managed_binding_v1 is False
+        assert first_caps.operations == frozenset()
     else:
         assert first_caps.available is False
         assert first_caps.reason == "unsupported_capability"

@@ -589,11 +589,13 @@ async def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit_gr
         "qos": "normal",
         "default-environment": "runtime",
         "default-time": "00:10:00",
-        "max-time": "00:10:00",
-        "max-nodes": 1,
-        "max-gpus-per-node": 1,
-        "max-cpus-per-node": 16,
-        "max-mem-per-node": "64000M",
+        "limits": {
+            "nodes": 1,
+            "time": "00:10:00",
+            "gpus-per-node": 1,
+            "cpus-per-node": 16,
+            "mem-per-node": "64000M",
+        },
         "allocation": {
             "single-node": "gpu-proportional",
             "multi-node": "full",

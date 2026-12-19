@@ -17,12 +17,20 @@ from compute_mcp.control import (
 
 
 def make_config(targets=None, **server):
+    targets = targets or {}
     raw = {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222, **server},
         "clients": {
-            "admin": {"token": "x", "targets": ["*"], "admin": True}
+            "admin": {
+                "token": "x",
+                "admin": True,
+                "access": {
+                    name: {"max-jobs": 1} for name in targets
+                },
+            }
         },
-        "targets": targets or {},
+        "targets": targets,
     }
     return parse_config(raw)
 
@@ -1922,7 +1930,7 @@ def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
 
     config = tmp_path / "config.toml"
     config.write_text(
-        'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
+        'config-version = 2\nclients = { admin = { token = "x", admin = true, access = { rosi = { max-jobs = 1 } } } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
         'remote_port = 2222\nuser = "agent"\nnative_access = true\n',
         encoding="utf-8",
@@ -2141,16 +2149,18 @@ async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
         """
+        config-version = 2
+
         [server]
         allow_enrollment = true
 
         [clients.wild]
         token = "wild-token"
-        targets = ["*"]
+        access = { hal = { max-jobs = 1 } }
 
         [clients.operator]
         token = "operator-token"
-        targets = ["*"]
+        access = { hal = { max-jobs = 1 } }
         admin = true
 
         [targets.hal]
@@ -2198,7 +2208,7 @@ async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys
         out = capsys.readouterr().out
         assert "wild" in out
         assert "reloaded" in out
-        assert "allow_all: True" in out
+        assert "allow_all: False" in out
         assert "admin:     False" in out
         assert "admin:     True" in out
     finally:
@@ -2218,13 +2228,15 @@ async def test_gatewayctl_sessions_scopes_and_admin_filters_real_gateway(
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
         """
+        config-version = 2
+
         [clients.wild]
         token = "wild-token"
-        targets = ["*"]
+        access = { hal = { max-jobs = 1 } }
 
         [clients.operator]
         token = "operator-token"
-        targets = ["*"]
+        access = { hal = { max-jobs = 1 } }
         admin = true
 
         [targets.hal]

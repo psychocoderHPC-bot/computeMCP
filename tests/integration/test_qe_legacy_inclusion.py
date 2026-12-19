@@ -1,17 +1,16 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Legacy inclusion: old loader, Docker, shared jobs and regression coverage.
+"""Config v2 inclusion: v1 rejection, non-Slurm dotted environments, coverage.
 
-Confirms the versionless v1 loader, dotted environment expansion, legacy pins,
-idle policy/home isolation, Docker runtime and shared-job reuse are unchanged,
-and that representative legacy regression tests remain present.
+Config v2 is mandatory.  Versionless legacy configs and v1 policy schemas are
+rejected, while non-Slurm targets keep dotted environment expansion, legacy
+host-key write-back, Docker runtime and client access semantics under v2.
 """
 
 from __future__ import annotations
 
 import copy
-import json
 from pathlib import Path
 
 import pytest
@@ -22,7 +21,44 @@ from compute_mcp.config import ConfigError, load_config, parse_config, pin_host_
 H = Q.H
 REPO = Path(__file__).resolve().parents[2]
 
-LEGACY_DOCKER_CONFIG = """\
+V2_DOCKER_CONFIG = """\
+config-version = 2
+
+[targets.host]
+user = "me"
+ssh_targets = ["host"]
+client_key = "{key}"
+host_key_check = "off"
+node_info = ["64 cores"]
+home_base = "/srv/homes/"
+
+[targets.host.container]
+runtime = "docker"
+storage-root = "/srv/computemcp"
+image = "ubuntu:24.04"
+gpus = ["nvidia"]
+
+[targets.host.bundle]
+source = "computemcp-container"
+
+[targets.host.environments.a]
+
+[targets.host.environments.b]
+image = "rocm"
+gpus = ["amd"]
+idle_stop = 60
+
+[clients.one]
+token = "one"
+access = {{ "host.a" = {{ max-jobs = 2 }} }}
+
+[clients.all]
+token = "all"
+admin = true
+access = {{ "host.b" = {{ max-jobs = 1 }} }}
+"""
+
+V1_DOCKER_CONFIG = """\
 [targets.host]
 user = "me"
 ssh_targets = ["host"]
@@ -59,17 +95,26 @@ admin = true
 """
 
 
-async def test_legacy_loader_unprofiled_environment_docker_shared_unchanged(
+async def test_v2_unprofiled_environment_docker_shared_and_v1_rejected(
     tmp_path,
 ):
-    # 1. Versionless legacy Docker/unprofiled environment behavior unchanged.
+    # Versionless v1 configs are rejected with the v2 requirement.
     legacy_docker = tmp_path / "legacy-docker.toml"
     legacy_docker.write_text(
-        LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key"), encoding="utf-8"
+        V1_DOCKER_CONFIG.format(key=tmp_path / "key"), encoding="utf-8"
     )
-    cfg = load_config(legacy_docker)
-    assert cfg.config_version == 1
-    assert cfg.policy_snapshot.config_version == 1
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_docker)
+
+    # Non-Slurm dotted environments keep their expansion and runtime shape
+    # under config v2.
+    v2_docker = tmp_path / "v2-docker.toml"
+    v2_docker.write_text(
+        V2_DOCKER_CONFIG.format(key=tmp_path / "key"), encoding="utf-8"
+    )
+    cfg = load_config(v2_docker)
+    assert cfg.config_version == 2
+    assert cfg.policy_snapshot.config_version == 2
     assert list(cfg.targets) == ["host", "host.a", "host.b"]
     host, env_a, env_b = cfg.targets.values()
     assert [t.login for t in (host, env_a, env_b)] == ["host"] * 3
@@ -85,28 +130,26 @@ async def test_legacy_loader_unprofiled_environment_docker_shared_unchanged(
     assert host.container.runtime == "docker"
     assert (env_b.container.image, env_b.container.gpus) == ("rocm", ("amd",))
     assert (env_a.idle_stop, env_b.idle_stop) == (0, 60)
-    # Legacy dotted environment addressing/home isolation is unchanged.
     assert env_a.home_base == "/srv/homes/host.a"
     assert env_b.home_base == "/srv/homes/host.b"
     assert cfg.clients["one"].may_access("host.a")
     assert not cfg.clients["one"].may_access("host")
     assert cfg.clients["one"].job_limit("host.a") == 2
     caps = cfg.policy_snapshot.capabilities("one", "host.a")
-    assert caps.queue_environments is False
-    assert caps.config_versions == (1, 2)
+    assert caps.config_versions == (2,)
 
-    # Legacy host-key write-back still targets the dotted environment table.
-    pin_text = LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key").replace(
+    # Host-key write-back still targets the dotted environment table.
+    pin_text = V2_DOCKER_CONFIG.format(key=tmp_path / "key").replace(
         'host_key_check = "off"', 'host_key_check = "accept-new"'
     )
-    pin_path = tmp_path / "legacy-pin.toml"
+    pin_path = tmp_path / "v2-pin.toml"
     pin_path.write_text(pin_text, encoding="utf-8")
     pin_cfg = load_config(pin_path)
     pinned = pin_host_key(pin_cfg, pin_cfg.targets["host.a"], Q.PIN_A)
     assert pinned.targets["host.a"].host_key_sha256 == Q.PIN_A
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == Q.PIN_A
 
-    # 2. Removed v1 policy schema fails closed with a config-version = 2 hint.
+    # Removed v1 policy schema fails closed with a config-version = 2 hint.
     legacy_policy = tmp_path / "legacy-policy.toml"
     legacy_policy.write_text(
         """\
@@ -146,7 +189,7 @@ shared_create = { rosi = true }
     with pytest.raises(ConfigError, match="config-version = 2"):
         load_config(legacy_policy)
 
-    # A versionless legacy non-policy client/target stays parseable.
+    # A versionless legacy non-policy client/target is also rejected.
     legacy_simple = tmp_path / "legacy-simple.toml"
     legacy_simple.write_text(
         """\
@@ -168,15 +211,13 @@ image = "docker://ubuntu:24.04"
 """,
         encoding="utf-8",
     )
-    simple_cfg = load_config(legacy_simple)
-    assert simple_cfg.config_version == 1
-    assert simple_cfg.policy_snapshot.config_version == 1
-    assert simple_cfg.clients["one"].job_limit("host") == 2
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_simple)
 
 
-def test_legacy_parser_and_regression_coverage_intact():
-    # Representative old non-policy configs still load through the versionless
-    # parser (legacy Slurm target without queues, dotted Docker environments).
+def test_v1_legacy_parser_rejection_and_regression_coverage_intact():
+    # Versionless legacy targets (including unprofiled Slurm shapes) are
+    # rejected rather than silently parsed.
     legacy_raws = (
         {
             "clients": {
@@ -202,9 +243,8 @@ def test_legacy_parser_and_regression_coverage_intact():
         },
     )
     for raw in legacy_raws:
-        cfg = parse_config(copy.deepcopy(raw))
-        assert cfg.config_version == 1
-        assert cfg.policy_snapshot.config_version == 1
+        with pytest.raises(ConfigError, match="config-version = 2"):
+            parse_config(copy.deepcopy(raw))
 
     # Removed v1 policy keys fail closed with a config-version = 2 hint.
     v1_policy = {
@@ -243,8 +283,9 @@ def test_legacy_parser_and_regression_coverage_intact():
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(copy.deepcopy(v1_policy))
 
-    # The negative v2 marker check still prevents legacy silent acceptance.
+    # A v2 marker does not license legacy v1 policy/client fields.
     mixed = copy.deepcopy(v1_policy)
+    mixed["config-version"] = 2
     mixed["clients"]["A"]["access"] = {"rosi": {}}
     with pytest.raises(ConfigError):
         parse_config(mixed)

@@ -124,9 +124,14 @@ async def running_legacy_gateway(tmp_path):
 def legacy_config():
     return parse_config(
         {
+            "config-version": 2,
             "server": {"listen": "127.0.0.1", "port": 2222},
             "clients": {
-                "admin": {"token": "x", "targets": ["*"], "admin": True}
+                "admin": {
+                    "token": "x",
+                    "admin": True,
+                    "access": {"rosi": {"max-jobs": 1}},
+                }
             },
             "targets": {
                 "rosi": {
@@ -326,7 +331,7 @@ async def test_legacy_payload_preserved_and_preset_flag_removed(
         assert client.calls == []
 
 
-async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
+async def test_clean_start_policy_body_and_routes_reject_without_legacy_hint(
     tmp_path, monkeypatch, capsys
 ):
     async with running_legacy_gateway(tmp_path) as (_gateway, base):
@@ -344,7 +349,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
             )
             assert status == 400, body
             assert payload["code"] == "invalid_request", body
-            assert "config-version = 2" in payload["message"], body
+            assert "requires a managed Slurm target" in payload["message"], body
 
         status, payload = await _raw_post(
             base, "/v1/targets/rosi/shared",
@@ -352,7 +357,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
         )
         assert status == 400
         assert payload["code"] == "invalid_request"
-        assert "config-version = 2" in payload["message"]
+        assert "requires a managed Slurm target" in payload["message"]
 
         for path, body in (
             ("/v1/targets/rosi/slurm", {"operation": "partitions"}),
@@ -362,9 +367,9 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
             status, payload = await _raw_post(base, path, body, token="x")
             assert status == 409, path
             assert payload["code"] == "unsupported", path
-            assert "config-version = 2" in payload["message"], path
+            assert "requires a canonical Slurm target" in payload["message"], path
 
-        # CLI and MCP surfaces forward the same hint without retrying.
+        # CLI and MCP surfaces forward the same rejection without retrying.
         with pytest.raises(SystemExit) as excinfo:
             await _run_cli(
                 monkeypatch,
@@ -373,7 +378,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
                  "--dry-run"],
                 token="x",
             )
-        assert "config-version = 2" in str(excinfo.value)
+        assert "requires a managed Slurm target" in str(excinfo.value)
 
         capsys.readouterr()
         with pytest.raises(SystemExit) as excinfo:
@@ -386,7 +391,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
         assert excinfo.value.code == 1
         inspect_err = capsys.readouterr().err
         assert "unsupported" in inspect_err
-        assert "config-version = 2" in inspect_err
+        assert "requires a canonical Slurm target" in inspect_err
 
         preview_error = await _call_mcp_error(
             base,
@@ -394,7 +399,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
             {"target": "rosi", "queue": "q-v100"},
             token="x",
         )
-        assert "config-version = 2" in str(preview_error)
+        assert "requires a managed Slurm target" in str(preview_error)
         slurm_error = await _call_mcp_error(
             base,
             "computeMCP_slurm",
@@ -402,7 +407,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
             token="x",
         )
         assert "unsupported" in str(slurm_error)
-        assert "config-version = 2" in str(slurm_error)
+        assert "requires a canonical Slurm target" in str(slurm_error)
 
 
 async def test_unsupported_gateway_fails_closed_never_drops_flags_and_submits(

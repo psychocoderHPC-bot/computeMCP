@@ -160,7 +160,7 @@ fields = ["node-shapes"]
 [targets.site.slurm.sbatch]
 ntasks-per-node = 1
 
-[targets.site.slurm.sbatch-map]
+[targets.site.slurm.sbatch.mapping]
 nodes = "nodes"
 gpus-per-node = "gres"
 cpus-per-node = "cpus-per-task"
@@ -171,7 +171,7 @@ exclusive = "exclusive"
 ntasks-per-node = 1
 cpu-bind = "none"
 
-[targets.site.slurm.srun-map]
+[targets.site.slurm.srun.mapping]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 
@@ -187,11 +187,13 @@ account = "project123"
 qos = "normal"
 default-environment = "dev"
 default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
+
+[targets.site.queues.q1.limits]
+nodes = 2
+time = "12:00:00"
+gpus-per-node = 4
+cpus-per-node = 48
+mem-per-node = "300000M"
 
 [targets.site.queues.q1.node]
 cpus = 48
@@ -215,11 +217,13 @@ account = "project123"
 qos = "normal"
 default-environment = "dev"
 default-time = "01:00:00"
-max-time = "04:00:00"
-max-nodes = 1
-max-gpus-per-node = 8
-max-cpus-per-node = 128
-max-mem-per-node = "1024000M"
+
+[targets.site.queues.q2.limits]
+nodes = 1
+time = "04:00:00"
+gpus-per-node = 8
+cpus-per-node = 128
+mem-per-node = "1024000M"
 
 [targets.site.queues.q2.node]
 cpus = 128

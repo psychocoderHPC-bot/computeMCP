@@ -1559,7 +1559,7 @@ def _render_v2_target_fragment(
         lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
     if sbatch_map:
         lines.append("")
-        lines.append(f"[targets.{target}.slurm.sbatch-map]")
+        lines.append(f"[targets.{target}.slurm.sbatch.mapping]")
         for key, value in sbatch_map.items():
             lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
     lines.append("")
@@ -1568,7 +1568,7 @@ def _render_v2_target_fragment(
         lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
     if srun_map:
         lines.append("")
-        lines.append(f"[targets.{target}.slurm.srun-map]")
+        lines.append(f"[targets.{target}.slurm.srun.mapping]")
         for key, value in srun_map.items():
             lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
     if recipe_table is not None:

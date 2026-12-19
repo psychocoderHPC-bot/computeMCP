@@ -11,6 +11,7 @@ import pytest
 
 from compute_mcp.config import (
     BundleConfig,
+    ConfigError,
     SSHConfig,
     TargetConfig,
     TransportConfig,
@@ -538,6 +539,9 @@ async def test_connect_uses_proxy_jump_from_legacy_and_v2_configs(
                 }
             },
         }
+        with pytest.raises(ConfigError, match="config-version = 2"):
+            parse_config(raw)
+        return
     else:
         raw = {
             "config-version": 2,
@@ -807,7 +811,8 @@ async def test_open_for_route_forwards_static_when_no_provisioning(monkeypatch):
 
 async def test_native_access_opt_in_config_opens_static_forward(monkeypatch):
     raw = {
-        "clients": {"c": {"token": "secret", "targets": ["native"]}},
+        "config-version": 2,
+        "clients": {"c": {"token": "secret", "access": {"native": {}}}},
         "targets": {
             "native": {
                 "ssh_targets": ["native"],
@@ -886,7 +891,7 @@ async def test_bundle_target_deploys_and_runs_derived_argv(monkeypatch):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
 
     commands: list[str] = []
@@ -930,7 +935,7 @@ async def test_bundle_target_deploys_and_runs_derived_argv(monkeypatch):
         assert deployed == ["/scratch/agent/computemcp/bundle"]
         provision = next(c for c in commands if "computemcp-provision.sh" in c)
         assert shlex.split(provision)[-1].endswith(
-            "/scratch/agent/computemcp/bundle/computemcp-provision.sh provision"
+            "/scratch/agent/computemcp/bundle/computemcp-provision.sh submit"
         )
         assert tunnel.provisioned_endpoint == ("cn9", 4321)
     finally:
@@ -954,7 +959,7 @@ async def test_close_command_derives_bundle_stop_when_unset(monkeypatch):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
 
     seen: list[str] = []
@@ -992,7 +997,7 @@ async def test_close_command_bundle_prefixes_provision_env():
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
 
     seen: list[str] = []
@@ -1735,7 +1740,7 @@ async def test_open_job_route_runs_the_helper_from_the_resolved_bundle_dir(
     target = dataclasses.replace(
         make_target("t", ("route",)),
         job_transport="mux",
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
     )
     conn = _FakeConn(("login", 22))
     started = []
@@ -1775,7 +1780,7 @@ async def test_open_job_route_direct_deploys_bundle_without_helper(monkeypatch):
     """Direct job transport deploys stage files but starts no mux helper."""
     target = dataclasses.replace(
         make_target("t", ("route",)),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
     )
     assert target.job_transport == "direct"
     conn = _FakeConn(("login", 22))
@@ -1899,7 +1904,7 @@ async def test_open_job_route_records_resolved_deploy_dir_for_typed_transport(
     target = dataclasses.replace(
         make_target("t", ("route",)),
         job_transport="mux",
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
     )
     conn = _FakeConn(("login", 22))
     started = []
@@ -1940,7 +1945,7 @@ async def test_open_job_route_records_resolved_deploy_dir_for_typed_transport(
 async def test_open_job_route_direct_records_resolved_deploy_dir(monkeypatch):
     target = dataclasses.replace(
         make_target("t", ("route",)),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
     )
     assert target.job_transport == "direct"
     conn = _FakeConn(("login", 22))

@@ -133,24 +133,106 @@ SUBMIT_ARGV_NO_ACCOUNT_QOS = tuple(
 )
 SETTINGS_STATE_DIR = "/scratch/agent/rosi/state/jobs/job-1"
 SETTINGS_PATH = SETTINGS_STATE_DIR + "/srun-rosi.settings"
-MANAGED_SETTINGS = {
-    "COMPUTEMCP_SYSTEM": "rosi",
-    "COMPUTEMCP_STORAGE_ROOT": "/scratch/agent",
-    "COMPUTEMCP_STATE_DIR": SETTINGS_STATE_DIR,
-    "COMPUTEMCP_JOB_ID": "job-1",
-    "COMPUTEMCP_JOB_KIND": "private",
-    "COMPUTEMCP_CLIENT_ID": "agent",
-    "COMPUTEMCP_ROOT_MODE": "fakeroot",
-    "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
-    "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
-    "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
-    "COMPUTEMCP_NODES": "1",
-    "COMPUTEMCP_CPUS_PER_NODE": "24",
-    "COMPUTEMCP_GPUS_PER_NODE": "1",
-    "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
-    "COMPUTEMCP_SBATCH_ARGS": "",
-    "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
-}
+SETTINGS_QUEUE = "q1"
+SETTINGS_ENVIRONMENT = "dev"
+SETTINGS_GENERATION = "a" * 64
+SETTINGS_RECIPE_REVISION = "sha256:" + SETTINGS_GENERATION
+SETTINGS_DEPLOYMENT_ID = (
+    "rosi/queues/" + SETTINGS_QUEUE + "/environments/" + SETTINGS_ENVIRONMENT
+)
+
+
+def _managed_settings_for_storage(
+    storage_root: str, job_id: str = "job-1"
+) -> dict[str, str]:
+    from compute_mcp.slurm_policy import (
+        build_helper_revision,
+        build_setup_digest_from_hooks,
+    )
+
+    state_dir = f"{storage_root}/rosi/state/jobs/{job_id}"
+    environment_dir = f"{storage_root}/{SETTINGS_DEPLOYMENT_ID}"
+    image_dir = f"{environment_dir}/images/{SETTINGS_GENERATION}"
+    return {
+        "COMPUTEMCP_SYSTEM": "rosi",
+        "COMPUTEMCP_STORAGE_ROOT": storage_root,
+        "COMPUTEMCP_STATE_DIR": state_dir,
+        "COMPUTEMCP_JOB_ID": job_id,
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "agent",
+        "COMPUTEMCP_QUEUE": SETTINGS_QUEUE,
+        "COMPUTEMCP_ENVIRONMENT": SETTINGS_ENVIRONMENT,
+        "COMPUTEMCP_DEPLOYMENT_ID": SETTINGS_DEPLOYMENT_ID,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": SETTINGS_RECIPE_REVISION,
+        "COMPUTEMCP_ENVIRONMENT_DIR": environment_dir,
+        "COMPUTEMCP_IMAGE_DIR": image_dir,
+        "COMPUTEMCP_SANDBOX_DIR": f"{image_dir}/sandbox",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": (
+            f"{environment_dir}/writable/{SETTINGS_GENERATION}/agents/agent/sandbox"
+        ),
+        "COMPUTEMCP_HOME_BASE": f"{environment_dir}/home",
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+        "COMPUTEMCP_SSH_USER": "ubuntu",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_BUILD_REVISION": "0",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST": build_setup_digest_from_hooks(
+            "login", ()
+        ),
+        "COMPUTEMCP_BUILD_HELPER_REVISION": build_helper_revision(),
+        "COMPUTEMCP_GPU_VENDORS": "",
+        "COMPUTEMCP_NODES": "1",
+        "COMPUTEMCP_CPUS_PER_NODE": "24",
+        "COMPUTEMCP_GPUS_PER_NODE": "1",
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
+        "COMPUTEMCP_SBATCH_ARGS": "",
+        "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+    }
+
+
+MANAGED_SETTINGS = _managed_settings_for_storage("/scratch/agent")
+
+
+def _write_deployment_manifest(settings: dict[str, str]) -> None:
+    from compute_mcp.slurm_policy import source_identity_for
+
+    image_dir = Path(settings["COMPUTEMCP_IMAGE_DIR"])
+    image_dir.mkdir(parents=True, exist_ok=True)
+    runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME", "")
+    image = settings.get("COMPUTEMCP_IMAGE", "")
+    manifest = {
+        "format_version": 2,
+        "target": settings["COMPUTEMCP_SYSTEM"],
+        "queue": settings["COMPUTEMCP_QUEUE"],
+        "environment": settings["COMPUTEMCP_ENVIRONMENT"],
+        "deployment_id": settings["COMPUTEMCP_DEPLOYMENT_ID"],
+        "generation": image_dir.name,
+        "recipe_build_revision": settings["COMPUTEMCP_RECIPE_BUILD_REVISION"],
+        "root_mode": settings["COMPUTEMCP_ROOT_MODE"],
+        "container_user": settings["COMPUTEMCP_SSH_USER"],
+        "gpus": [
+            value
+            for value in settings.get("COMPUTEMCP_GPU_VENDORS", "").split(",")
+            if value
+        ],
+        "runtime": runtime,
+        "image": image,
+        "architecture": settings.get("COMPUTEMCP_ARCHITECTURE", ""),
+        "build_location": settings.get("COMPUTEMCP_BUILD_LOCATION", "login"),
+        "build_manifest_version": 2,
+        "source_identity": source_identity_for(
+            settings["COMPUTEMCP_ROOT_MODE"], image=image
+        ),
+        "source_identity_verified": False,
+        "build_setup_digest": settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        "build_helper_revision": settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        "build_revision": settings["COMPUTEMCP_BUILD_REVISION"],
+    }
+    (image_dir / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
 
 
 def _target(tmp_path: Path, *, deploy_dir: str = "/scratch/agent/bundle") -> TargetConfig:
@@ -166,7 +248,7 @@ def _target(tmp_path: Path, *, deploy_dir: str = "/scratch/agent/bundle") -> Tar
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
         bundle=BundleConfig(
-            source="computemcp-slurm", deploy_dir=deploy_dir
+            source="computemcp-container", deploy_dir=deploy_dir
         ),
     )
 
@@ -450,7 +532,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
     )
     target = _target(tmp_path, deploy_dir=str(bundle_dir))
     connection = _LocalHelperConnection()
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     client = SlurmOpsTransport(
         target,
         connection=connection,
@@ -738,6 +820,10 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
         "settings",
         "settings_path",
         "timeout_s",
+        "partition",
+        "cluster",
+        "site_user",
+        "accounting_lookback_seconds",
         "use_site_account",
         "use_site_qos",
     }
@@ -855,44 +941,24 @@ async def test_t02_direct_max_sessions_one_never_opens_second_session(mux_harnes
 # ---------------------------------------------------------------------------
 
 
-async def test_t03_v2_session_returns_unsupported_without_remote_commands(
+async def test_t03_v2_session_is_rejected_without_remote_commands(
     mux_harness_factory,
 ):
+    from fakes.slurm_ops import UnsupportedProtocolError
+
     harness = mux_harness_factory("old-helper", protocol=2)
     await harness.open_route("login")
-    mux = await harness.open_mux(route="login")
-    assert mux.negotiated_protocol == 2
-    assert mux.capabilities == frozenset()
-    client = SlurmOpsTransport("rosi", session=mux)
-    caps = client.capabilities("rosi")
-    assert caps.available is False
-    assert caps.operations == frozenset()
-    assert caps.reason == "unsupported_protocol"
-    assert await client.capabilities("rosi") == caps
-
-    for call in (
-        lambda: client.inspect("rosi", _inspect("t03-inspect")),
-        lambda: client.test_only("rosi", _test_only("t03-test")),
-        lambda: client.lifecycle("rosi", _submit("t03-submit")),
-    ):
-        result = await call()
-        assert result.status == "unsupported"
-        assert result.code in ("unsupported_protocol", "unsupported_capability")
-        assert result.remote_cost == 0
-    # No helper invocation and no recorded remote command for unsupported ops.
+    with pytest.raises(UnsupportedProtocolError):
+        await harness.open_mux(route="login")
+    # Protocol-2 peers are rejected during negotiation: no helper invocation,
+    # no typed request and no recorded remote command.
     assert harness.helper.requests == []
     assert harness.helper.real_submissions == 0
     assert harness.helper.submission_requests == 0
     assert harness.commands == []
-
-    # Legacy relay streams remain usable on the v2 peer.
-    stream = mux.open_stream(kind="legacy", request_id="legacy-1")
-    stream.send(b"relay-bytes")
-    assert stream.recv() == b"relay-bytes"
-    stream.close()
     await harness.disconnect("login")
     await harness.close()
-    harness.assert_clean()
+    harness.assert_clean(allow=("bad_version",))
 
 
 async def test_t03_direct_old_helper_capability_returns_unsupported_without_call(
@@ -964,7 +1030,7 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
     from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
     from test_gateway_multijob import managed_raw
 
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     helper_source = (
         Path(bundle_module.__file__).resolve().parent
         / "bundles"
@@ -1059,8 +1125,8 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
 
 
 async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
-    manifest = load_bundle_manifest("computemcp-slurm")
-    contents = load_bundle("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
+    contents = load_bundle("computemcp-container")
     assert contents.manifest == manifest
     assert manifest.helper == "computemcp-slurm-ops.py"
     assert manifest.helper_protocol == 1
@@ -1145,7 +1211,8 @@ async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
     assert payload["op"] == "INSPECT"
     assert payload["protocol_version"] == 1
     assert payload["request_id"] == "t04-inspect"
-    assert "cluster" not in payload["filters"]
+    assert payload["filters"]["partition"] == "gpu-long"
+    assert payload["filters"]["cluster"] is None
 
 
 async def test_transport_inspect_honors_manifest_inspect_kinds_and_empty_fails_closed(
@@ -1153,7 +1220,7 @@ async def test_transport_inspect_honors_manifest_inspect_kinds_and_empty_fails_c
 ):
     import dataclasses
 
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     target = _target(tmp_path)
     calls: list[dict] = []
 
@@ -1260,7 +1327,7 @@ async def test_inspect_filters_cluster_payload_validation(tmp_path):
 
 
 def test_t04_manifest_validation_rejects_revision_and_file_mismatch():
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     raw = json.loads(
         (
             Path(bundle_module.__file__).resolve().parent
@@ -1269,24 +1336,24 @@ def test_t04_manifest_validation_rejects_revision_and_file_mismatch():
             / "bundle-manifest.json"
         ).read_text(encoding="utf-8")
     )
-    names, data = bundle_module._read_bundle_files("computemcp-slurm")
-    assert bundle_module._parse_manifest("computemcp-slurm", names, data).helper_protocol == 1
+    names, data = bundle_module._read_bundle_files("computemcp-container")
+    assert bundle_module._parse_manifest("computemcp-container", names, data).helper_protocol == 1
     bad = dict(raw)
     bad["helper_protocol"] = 2
     bad_data = dict(data)
     bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
     with pytest.raises(bundle_module.BundleError):
-        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+        bundle_module._parse_manifest("computemcp-container", names, bad_data)
     bad_files = dict(raw)
     bad_files["files"] = [name for name in names if name != "computemcp-mux.py"]
     bad_data["bundle-manifest.json"] = json.dumps(bad_files).encode("utf-8")
     with pytest.raises(bundle_module.BundleError):
-        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+        bundle_module._parse_manifest("computemcp-container", names, bad_data)
     bad_helper = dict(raw)
     bad_helper["helper"] = "other.py"
     bad_data["bundle-manifest.json"] = json.dumps(bad_helper).encode("utf-8")
     with pytest.raises(bundle_module.BundleError):
-        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+        bundle_module._parse_manifest("computemcp-container", names, bad_data)
 
 
 # ---------------------------------------------------------------------------
@@ -2007,7 +2074,7 @@ async def test_d04_test_only_path_never_touches_job_manager_or_submits(
     assert helper.test_only_without_flag == 0
 
     # Managed test_plan also uses the dedicated TEST_ONLY op.
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     plan = SimpleNamespace(
         plan_digest=PLAN_DIGEST,
         partition="gpu-long",
@@ -2186,37 +2253,31 @@ async def test_t02_transport_client_uses_v3_mux_typed_streams_end_to_end():
             await server
 
 
-async def test_t03_transport_client_v2_mux_peer_returns_unsupported_no_frames():
-    mux_a, mux_b = await _socket_mux_pair(
-        left_kwargs={"version": 3, "min_version": 2},
-        right_kwargs={"version": 2, "min_version": 2},
-    )
-    sent_open = []
-    original_send = mux_a._enqueue_control
-
-    def recording_enqueue(frame_type, payload=b"", **kwargs):
-        from compute_mcp.mux import FrameType
-
-        if frame_type is FrameType.OPEN:
-            sent_open.append(payload)
-        return original_send(frame_type, payload, **kwargs)
-
-    mux_a._enqueue_control = recording_enqueue
+async def test_t03_transport_client_v2_mux_peer_is_rejected():
+    left, right = socket.socketpair()
+    left.setblocking(False)
+    right.setblocking(False)
+    left_reader, left_writer = await asyncio.open_connection(sock=left)
+    right_reader, right_writer = await asyncio.open_connection(sock=right)
     try:
-        assert mux_a.negotiated_version == 2
-        target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
-        client = SlurmOpsTransport(target, mux=mux_a)
-        caps = client.capabilities(target)
-        assert caps.available is False
-        assert caps.reason == "unsupported_protocol"
-        assert caps.operations == frozenset()
-        result = await client.test_only(target, _test_only("old-mux-test"))
-        assert result.status == "unsupported"
-        assert result.code == "unsupported_protocol"
-        assert sent_open == []
+        with pytest.raises(ValueError, match="protocol version must be >= 3"):
+            Multiplexer(
+                right_reader,
+                right_writer,
+                initiator=False,
+                version=2,
+                min_version=2,
+            )
+        with pytest.raises(ValueError, match="protocol version must be >= 3"):
+            Multiplexer(
+                left_reader,
+                left_writer,
+                initiator=True,
+                min_version=2,
+            )
     finally:
-        await mux_a.close()
-        await mux_b.close()
+        left_writer.close()
+        right_writer.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2269,14 +2330,7 @@ exit 0
 def _managed_settings_for_path(root: Path, job_id: str = "job-1"):
     storage_root = str(root)
     state_dir = f"{storage_root}/rosi/state/jobs/{job_id}"
-    settings = dict(MANAGED_SETTINGS)
-    settings.update(
-        {
-            "COMPUTEMCP_STORAGE_ROOT": storage_root,
-            "COMPUTEMCP_STATE_DIR": state_dir,
-            "COMPUTEMCP_JOB_ID": job_id,
-        }
-    )
+    settings = _managed_settings_for_storage(storage_root, job_id)
     return settings, state_dir + "/srun-rosi.settings"
 
 
@@ -2509,6 +2563,7 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
     settings, settings_path = _managed_settings_for_path(
         tmp_path / "store"
     )
+    _write_deployment_manifest(settings)
     from compute_mcp.slurm_policy import bind_job_script as _bind_job_script
 
     bound_submit_script = _bind_job_script(
@@ -2721,7 +2776,7 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
         await relay.stop()
 
 
-async def test_t03_real_v2_mux_helper_negotiates_legacy_and_refuses_typed(
+async def test_t03_real_v2_mux_helper_is_rejected_at_handshake(
     tmp_path,
 ):
     bundle_dir = _real_bundle_dir()
@@ -2740,45 +2795,13 @@ async def test_t03_real_v2_mux_helper_negotiates_legacy_and_refuses_typed(
         (sys.executable, str(v2_helper)),
         limits=MuxLimits(handshake_timeout=10.0),
     )
-    relay = _PtyRelay()
     try:
-        assert await transport.start() == 2
-        mux = transport.mux
-        assert mux.negotiated_version == 2
-        assert mux.negotiated_capabilities == frozenset()
-        target = _target(tmp_path, deploy_dir=str(bundle_dir))
-        client = SlurmOpsTransport(target, mux=transport)
-        caps = client.capabilities(target)
-        assert caps.available is False
-        assert caps.reason == "unsupported_protocol"
-        assert caps.operations == frozenset()
-        for call in (
-            client.inspect(target, _inspect("t03-real-inspect")),
-            client.test_only(target, _test_only("t03-real-test")),
-            client.lifecycle(target, _submit("t03-real-submit")),
-        ):
-            result = await call
-            assert result.status == "unsupported"
-            assert result.code == "unsupported_protocol"
-            assert result.remote_cost == 0
-        assert _read_tool_log(log_path) == []
-
-        await relay.start()
-        stream = await transport.open_stream(
-            "job-legacy", f"127.0.0.1:{relay.port}", timeout=10.0
-        )
-        await stream.write(b"legacy\n")
-        assert await _read_stream_exact(stream, 7) == b"legacy\n"
-        await stream.close()
-        assert await asyncio.wait_for(stream.read(16), 5.0) == b""
-        assert connection.session_attempts == 1
-        assert connection.sessions_opened == 1
-        assert connection.second_session is False
+        with pytest.raises(MuxTransportError):
+            await transport.start()
         assert _read_tool_log(log_path) == []
     finally:
         with contextlib.suppress(Exception):
             await transport.close()
-        await relay.stop()
 
 
 def test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest():
@@ -2786,10 +2809,10 @@ def test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest():
     text = (bundle_dir / "computemcp-mux.py").read_text(encoding="utf-8")
     ast.parse(text, filename="computemcp-mux.py", feature_version=(3, 8))
     assert "PROTOCOL_VERSION = 3" in text
-    assert "MIN_PROTOCOL_VERSION = 2" in text
-    manifest = load_bundle_manifest("computemcp-slurm")
+    assert "MIN_PROTOCOL_VERSION = 3" in text
+    manifest = load_bundle_manifest("computemcp-container")
     assert "computemcp-mux.py" in manifest.files
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     assert dict(contents.files)["computemcp-mux.py"].decode("utf-8") == text
 
 
@@ -3073,6 +3096,10 @@ async def test_observe_binding_direct_payload_is_additive_protocol1():
         "scheduler_id": None,
         "correlation_token": "tok-abc123",
         "rounded_walltime_minutes": None,
+        "partition": None,
+        "cluster": None,
+        "site_user": None,
+        "accounting_lookback_seconds": None,
     }
 
     captured.clear()
@@ -3135,23 +3162,15 @@ async def test_observe_binding_accounting_lookback_payload_and_validation():
         )
         assert rejected.status == "rejected"
         assert rejected.code == "invalid_accounting_lookback"
-    # The additive OBSERVE field is not accepted on SUBMIT/CANCEL.
-    wrong_op = await client.lifecycle(
+    # The wire always carries the additive field; CANCEL (non-OBSERVE)
+    # rejects a non-null lookback as an unknown field and makes no RPC.
+    submit_with_lookback = await client.lifecycle(
         target,
-        LifecycleRequest(
-            request_id="observe-lookback-submit",
-            op="SUBMIT",
-            accounting_lookback_seconds=3600,
-            sbatch_argv=SUBMIT_ARGV,
-            sbatch_script=TRUSTED_SCRIPT,
-            renderer_revision=RENDERER_REVISION,
-            constraints=TEST_CONSTRAINTS,
-            settings=MANAGED_SETTINGS,
-            settings_path=SETTINGS_PATH,
-        ),
+        _submit("observe-lookback-submit", accounting_lookback_seconds=3600),
     )
-    assert wrong_op.status == "rejected"
-    assert wrong_op.code == "unknown_field"
+    assert submit_with_lookback.status == "ok", submit_with_lookback
+    assert captured[-1]["accounting_lookback_seconds"] == 3600
+    before = len(captured)
     cancel = await client.lifecycle(
         target,
         LifecycleRequest(
@@ -3425,18 +3444,20 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
         plan_digest=PLAN_DIGEST,
     )
     payload = captured[-1]
-    assert "partition" not in payload
-    assert "cluster" not in payload
-    assert "site_user" not in payload
+    assert payload["partition"] is None
+    assert payload["cluster"] is None
+    assert payload["site_user"] is None
+    assert payload["accounting_lookback_seconds"] is None
 
-    # New binding fields are rejected for SUBMIT and malformed values never
-    # reach the helper.
+    # Binding fields are carried on every lifecycle wire frame; malformed
+    # values never reach the helper.
     before = len(captured)
     submit = await client.lifecycle(
         target, _submit("rem03-submit", partition="gpu-debug")
     )
-    assert submit.status == "rejected"
-    assert submit.code == "unknown_field"
+    assert submit.status == "ok", submit
+    assert captured[-1]["partition"] == "gpu-debug"
+    before = len(captured)
     for fields, code in (
         ({"partition": "bad partition"}, "invalid_partition"),
         ({"cluster": "bad cluster"}, "invalid_cluster"),
@@ -3475,7 +3496,7 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
 async def test_transport_capabilities_and_v2_nodelist_rows(
     tmp_path,
 ):
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True

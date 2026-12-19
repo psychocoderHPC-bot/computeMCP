@@ -754,7 +754,7 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
             owner_client_id="A",
             target="rosi",
             kind="private",
-            schema_version=2,
+            schema_version=3,
             state=jobs_mod.READY,
             slurm_job_id="55555",
             queue="short",
@@ -817,7 +817,7 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
             owner_client_id="A",
             target="rosi",
             kind="private",
-            schema_version=2,
+            schema_version=3,
             state=jobs_mod.STARTING,
             slurm_job_id="55555",
             queue="short",
@@ -856,7 +856,7 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
 
 
 async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     assert manifest.bundle_revision == 1
     assert manifest.helper_protocol == 1
     assert "ATTACH" in manifest.operations

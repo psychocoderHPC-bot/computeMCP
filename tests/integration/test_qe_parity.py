@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import textwrap
+
+import pytest
 from pathlib import Path
 
 import qe_helpers as Q
@@ -379,11 +381,22 @@ async def test_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
         assert view_help.returncode == 0, (view, view_help.stderr)
         assert "--environment" in view_help.stdout, view
 
-    # The shipped legacy example stays valid as a base non-policy v1 config.
-    example_cfg = load_config(REPO / "config.example.toml")
-    assert example_cfg.config_version == 1
+    # The shipped v1 example is rejected by the config-v2-only loader; the
+    # v2 example remains the loadable reference configuration.
+    from compute_mcp.config import ConfigError
+
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(REPO / "config.example.toml")
+    example_tokens = tmp_path / "example-tokens.toml"
+    example_tokens.write_text(
+        '[tokens]\nalpaka = "synthetic-v2-alpaka"\n'
+        'restricted = "synthetic-v2-restricted"\n',
+        encoding="utf-8",
+    )
+    example_cfg = load_config(
+        REPO / "examples" / "config-v2.example.toml",
+        token_file=str(example_tokens),
+    )
+    assert example_cfg.config_version == 2
     assert example_cfg.clients and example_cfg.targets
     assert example_cfg.policy_snapshot is not None
-    assert all(
-        target.slurm_policy is None for target in example_cfg.targets.values()
-    )

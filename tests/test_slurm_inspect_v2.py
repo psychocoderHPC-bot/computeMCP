@@ -2620,7 +2620,8 @@ async def test_accounting_cluster_uses_config_fallback_and_expectation(
     )
     from compute_mcp.slurm_policy import TargetSlurmPolicy
 
-    # Config-only fallback: policy cluster unset, target slurm cluster set.
+    # Policy cluster unset: accounting falls back to the record's observed
+    # federated cluster (no hidden legacy config-only cluster alias).
     raw = base_v2_raw()
     raw["targets"]["rosi"]["cluster_id"] = "testcluster"
     snap = snapshot_for(raw)
@@ -2633,6 +2634,7 @@ async def test_accounting_cluster_uses_config_fallback_and_expectation(
         environment="development",
         sid="530",
     )
+    rec.cluster = "testcluster"
 
     def handler(target, request):
         assert request.kind == "accounting"

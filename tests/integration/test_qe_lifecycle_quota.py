@@ -478,7 +478,7 @@ async def test_replay_reload_lost_ack_revoked_cleanup_and_rollback(
         await env.gw.stop()
 
 
-async def test_pending_preupgrade_migration_unsupported_history_and_cleanup(
+async def test_preupgrade_schema2_record_rejected_fail_closed_and_cleanup(
     tmp_path,
 ):
     raw = _admin_operator_raw()
@@ -495,41 +495,35 @@ async def test_pending_preupgrade_migration_unsupported_history_and_cleanup(
     )
     try:
         async with Q.running_client(env.gw) as client:
-            legacy = Q.add_legacy_schema2_record(
-                env.gw.job_store,
-                request_id="legacy-history",
-                owner="alpaka",
+            store = env.gw.job_store
+            legacy_id = "job-" + "0" * 32
+            legacy_payload = {
+                "version": 2,
+                "schema_version": 2,
+                "job_id": legacy_id,
+                "request_id": "legacy-history",
+                "owner_client_id": "alpaka",
+                "target": "rosi",
+                "kind": "private",
+                "state": "pending",
+                "slurm_job_id": "8888",
+                "cluster": "rosi-site",
+                "scheduler_state": "PENDING",
+                "correlation_token": "cmcp-legacy-history",
+                "remote_state": "target",
+                "pool_id": "rosi-site",
+                "partition": "gpu-v100-int",
+                "queue": "gpu-v100",
+                "charged": True,
+            }
+            legacy_dir = store.jobs_dir / legacy_id
+            legacy_dir.mkdir()
+            (legacy_dir / "job.json").write_text(
+                json.dumps(legacy_payload), encoding="utf-8"
             )
-            # Old record remains readable and charged, never relabeled.
-            stored = env.gw.job_store.load_record(legacy.job_id)
-            assert stored.schema_version == 2
-            assert stored.environment is None
-            assert stored.charged is True
-
-            # Canonical replay of the old request id fails closed.
-            replay_old = await _submit(
-                client,
-                "token-alpaka",
-                queue="gpu-v100",
-                environment="development",
-                request_id="legacy-history",
-            )
-            assert replay_old.status == 409, await replay_old.text()
-            assert (await replay_old.json())["code"] == "unsupported_history"
-            assert env.transport.submits == []
-            assert env.gw.job_store.load_record(legacy.job_id).schema_version == 2
-
-            # Unmapped historical charge blocks new admissions (503) until
-            # operator cleanup, with no live dispatch.
-            preview = await client.post(
-                "/v1/targets/rosi/preview",
-                headers=Q.auth("token-alpaka"),
-                json={"queue": "gpu-v100", "environment": "development"},
-            )
-            assert preview.status == 200, await preview.text()
-            preview_body = await preview.json()
-            assert preview_body["quota_available"] is False
-            assert preview_body["quota_remaining"]["pool"]["unavailable"] is True
+            # Pre-v3 schema-2 records are rejected, never migrated/relabelled.
+            with pytest.raises(jobcore.JobError):
+                store.load_record(legacy_id)
             blocked = await _submit(
                 client,
                 "token-alpaka",
@@ -538,22 +532,11 @@ async def test_pending_preupgrade_migration_unsupported_history_and_cleanup(
                 request_id="after-migration",
             )
             assert blocked.status == 503, await blocked.text()
-            assert (await blocked.json())["code"] == "pool_state_unpriced"
+            assert (await blocked.json())["code"] == "state_corrupt"
             assert env.transport.submits == []
-
-            # Authorized operator cleanup drains the historical charge once.
-            operator = env.gw._operator_client()
-            assert operator.is_admin is True and operator.allow_all is False
-            cleaned = env.gw.job_store.record_terminal(
-                legacy.job_id, "operator_cleanup"
-            )
-            assert cleaned.state == jobcore.TERMINAL
-            assert cleaned.charged is False
-            assert cleaned.schema_version == 2
-            again = env.gw.job_store.record_terminal(
-                legacy.job_id, "operator_cleanup"
-            )
-            assert again.charged is False
+            # Removing the unsupported record restores clean admission.
+            (legacy_dir / "job.json").unlink()
+            legacy_dir.rmdir()
             admitted = await _submit(
                 client,
                 "token-alpaka",
@@ -916,7 +899,7 @@ async def test_preview_status_unavailable_not_zero_usage_and_admission_blocked(
                 json.dumps(
                     {
                         "version": 2,
-                        "schema_version": 2,
+                        "schema_version": 3,
                         "job_id": unreadable_id,
                         "request_id": "unreadable",
                         "owner_client_id": "alpaka",

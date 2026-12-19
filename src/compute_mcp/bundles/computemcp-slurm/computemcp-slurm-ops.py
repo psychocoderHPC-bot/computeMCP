@@ -5314,6 +5314,7 @@ def _handle_cancel(obj, fields):
         "partition",
         "cluster",
         "site_user",
+        "accounting_lookback_seconds",
     }
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)

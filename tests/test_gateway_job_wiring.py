@@ -499,7 +499,7 @@ def _target(login: _Login, container_pin: str, client_key: str, deploy_dir: str)
             sbatch=SlurmStageConfig(options={"ntasks-per-node": 1}),
             srun=SlurmStageConfig(),
         ),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir=deploy_dir),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir=deploy_dir),
     )
 
 
@@ -1333,7 +1333,7 @@ async def _managed_gateway_env(
         "host-home": str(tmp_path / "home"),
     }
     target["bundle"] = {
-        "source": "computemcp-slurm",
+        "source": "computemcp-container",
         "deploy-dir": str(bundle_dir),
     }
     target["job_transport"] = "direct"

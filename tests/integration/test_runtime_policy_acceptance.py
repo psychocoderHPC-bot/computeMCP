@@ -770,7 +770,8 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
         await env.gw.stop()
 
     pin = "SHA256:" + "A" * 43
-    legacy_raw = {
+    scoped_raw = {
+        "config-version": 2,
         "targets": {
             "frontier": {
                 "transport": "direct",
@@ -792,17 +793,20 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
         "clients": {
             "agent": {
                 "token": "agent-token",
-                "targets": ["frontier", "gpu03"],
+                "access": {
+                    "frontier": {"max-jobs": 1},
+                    "gpu03": {"max-jobs": 1},
+                },
             },
             "scoped-admin": {
                 "token": "scoped-token",
-                "targets": ["frontier"],
                 "admin": True,
+                "access": {"frontier": {"max-jobs": 1}},
             },
         },
     }
-    legacy_path = tmp_path / "legacy.toml"
-    H.write_config(legacy_path, legacy_raw)
+    legacy_path = tmp_path / "scoped.toml"
+    H.write_config(legacy_path, scoped_raw)
     gateway = Gateway(load_config(legacy_path), state_root=tmp_path / "legacy-state")
     try:
         async with H.running_client(gateway) as client:
@@ -813,8 +817,8 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
                     headers=H.auth("scoped-token"),
                     json={"revision": 1},
                 )
-                assert denied.status == 403, (path, await denied.text())
-                assert (await denied.json())["code"] == "operation_denied"
+                assert denied.status == 404, (path, await denied.text())
+                assert (await denied.json())["code"] == "not_found"
                 malformed = await client.post(
                     path,
                     headers={
@@ -823,7 +827,7 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
                     },
                     data="{not-json",
                 )
-                assert malformed.status == 403, (path, await malformed.text())
+                assert malformed.status == 404, (path, await malformed.text())
     finally:
         await gateway.stop()
 

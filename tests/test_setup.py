@@ -200,7 +200,11 @@ def test_render_config_loads(tmp_path):
     assert t.container.gpus == ("nvidia", "amd")
     assert t.bundle.source == "computemcp-container"
     assert t.allocation.single_node == "gpu-proportional"
-    assert t.slurm.sbatch.account == "proj"
+    assert t.slurm.sbatch.account is None
+    assert (
+        cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"].association.account
+        == "proj"
+    )
     assert cfg.clients["alpaka"].allow_all is False
     assert cfg.clients["alpaka"].slurm_policy.access == {}
 
@@ -397,13 +401,13 @@ def test_slurm_target_commented_defaults_include_mappings():
     assert "# [targets.rosi.node]" not in block  # active node values exist
     assert "# default-gpus = 1" in block
     assert "# default-cpus = 4" in block
-    assert "# [targets.rosi.slurm.sbatch-map]" in block
+    assert "# [targets.rosi.slurm.sbatch.mapping]" in block
     assert '# gpus-per-node = "gres"' in block
     assert '# nodes = "nodes"' in block
     assert '# cpus-per-node = "cpus-per-task"' in block
     assert '# memory-per-node = "mem"' in block
     assert '# exclusive = "exclusive"' in block
-    assert "# [targets.rosi.slurm.srun-map]" in block
+    assert "# [targets.rosi.slurm.srun.mapping]" in block
     minimal = render_target_block(
         TargetAnswers(
             name="rosi",
@@ -433,14 +437,14 @@ def test_slurm_target_commented_defaults_include_mappings():
             ),
         )
     )
-    assert '# account = ""' in minimal
+    assert 'account = "proj"' in minimal
     assert "[targets.rosi.node]" in minimal
     assert "# cpus = 24" in minimal
     assert '# memory = "378000M"' in minimal
     assert '# single-node = "gpu-proportional"' in minimal
     assert '# multi-node = "full"' in minimal
     assert "# max-nodes = 4" in minimal
-    assert "# time = \"02:00:00\"" in minimal
+    assert '# mem = "100G"' in minimal
     assert '# cpu-bind = "none"' in minimal
 
 
@@ -487,7 +491,7 @@ def test_slurm_commented_defaults_load_when_uncommented():
         out = []
         uncomment_next = False
         for line in lines:
-            if line.strip() == f"# [targets.{answers.name}.slurm.sbatch-map]":
+            if line.strip() == f"# [targets.{answers.name}.slurm.sbatch.mapping]":
                 out.append(line[2:])
                 uncomment_next = True
                 continue
@@ -499,7 +503,7 @@ def test_slurm_commented_defaults_load_when_uncommented():
             out.append(line)
         candidate = "\n".join(out) + "\n"
         parsed = tomllib.loads(candidate)
-        mapping = parsed["targets"][answers.name]["slurm"]["sbatch-map"]
+        mapping = parsed["targets"][answers.name]["slurm"]["sbatch"]["mapping"]
         assert mapping == {
             "gpus-per-node": "gres",
             "nodes": "nodes",
@@ -965,7 +969,11 @@ def test_bootstrap_writes_slurm_account(tmp_path):
     text = target_path.read_text()
     assert 'account = "proj"' in text
     cfg = load_config(config_path)
-    assert cfg.targets["rosi"].slurm.sbatch.account == "proj"
+    assert cfg.targets["rosi"].slurm.sbatch.account is None
+    assert (
+        cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"].association.account
+        == "proj"
+    )
     # The wizard's default job transport is direct and omits the active key.
     assert cfg.targets["rosi"].job_transport == "direct"
     active = [line for line in text.splitlines() if not line.startswith("#")]
@@ -1035,12 +1043,14 @@ def test_bootstrap_omits_slurm_account_when_empty(tmp_path):
     target_path = tmp_path / "systems" / "rosi.toml"
     text = target_path.read_text()
     sbatch_section = text.split("[targets.rosi.slurm.sbatch]", 1)[1].split("\n[", 1)[0]
-    active = [line for line in sbatch_section.splitlines() if not line.startswith("#")]
-    assert "account" not in "\n".join(active)
-    assert '# account = ""' in text
+    assert "account" not in sbatch_section
     assert "[targets.rosi.slurm.sbatch]" in text
     cfg = load_config(config_path)
     assert cfg.targets["rosi"].slurm.sbatch.account is None
+    assert (
+        cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"].association.account
+        == "proj"
+    )
 
 
 def test_bootstrap_enables_enrollment_by_default(tmp_path):
@@ -4292,7 +4302,7 @@ def test_dotted_v2_setup_renderers_round_trip_and_preserve_hints(tmp_path):
         '[targets."site.a".queues."gpu.a".provision-env]',
         '[targets."site.a".queues."gpu.a".test]',
         '[targets."site.a".queues."gpu.a".environments."env.a"]',
-        '# [targets."site.a".slurm.sbatch-map]',
+        '# [targets."site.a".slurm.sbatch.mapping]',
         '# [targets."site.a".queues."gpu.a".stages.sbatch]',
         '# [targets."site.a".queues."gpu.a".stages.srun]',
     ):
@@ -4430,7 +4440,7 @@ def test_add_target_dotted_v2_names_append_pool_and_preserve_hints(tmp_path):
     assert "# [resource_pools.rosi-site]" in main_text
     assert '[targets."site.a".queues."q.a"]' in target_text
     assert '[targets."site.a".queues."q.a".environments."env.a"]' in target_text
-    assert '# [targets."site.a".slurm.sbatch-map]' in target_text
+    assert '# [targets."site.a".slurm.sbatch.mapping]' in target_text
     parsed_main = tomllib.loads(main_text)
     assert set(parsed_main["resource_pools"]) == {"pool.a"}
     parsed_target = tomllib.loads(target_text)

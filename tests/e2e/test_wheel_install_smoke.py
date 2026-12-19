@@ -173,14 +173,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     assert manifest["remote_costs"]["DETACH"] == 1
     for filename in manifest["files"]:
         assert (bundle_dir / filename).is_file(), filename
-    for legacy in manifest["legacy_actions"]:
-        assert legacy in (bundle_dir / "computemcp-provision.sh").read_text(
-            encoding="utf-8"
-        ) or legacy in (bundle_dir / "computemcp-job.sh").read_text(
-            encoding="utf-8"
-        ) or legacy in (bundle_dir / "computemcp-container.sh").read_text(
-            encoding="utf-8"
-        ) or legacy == "shell"
+    assert "legacy_actions" not in manifest
     helper_text = (bundle_dir / "computemcp-slurm-ops.py").read_text(
         encoding="utf-8"
     )

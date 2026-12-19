@@ -161,172 +161,31 @@ class LegacyProvisioner:
 @pytest.mark.parametrize(
     "shape", ["flat", "included", "docker", "direct", "mux"]
 )
-async def test_c01_legacy_flat_included_docker_direct_mux_control_mcp_http_unchanged(
+async def test_c01_legacy_flat_included_docker_direct_mux_rejected(
     tmp_path, shape
 ):
+    # Legacy v1 target shapes are rejected by the config-v2-only loader; no
+    # gateway/runtime legacy acceptance path remains.
     config_path = _write_legacy_config(tmp_path, shape)
-    cfg = load_config(config_path)
-    target = cfg.targets["hal"]
-    assert target.slurm_policy is None
-    assert cfg.clients["agent"].job_limits == {"hal": 1}
-    gw = Gateway(cfg, state_root=tmp_path / "state")
-    expected_sbatch = [
-        "--account=proj",
-        "--partition=gpu",
-        "--qos=normal",
-        "--time=00:10:00",
-        "--ntasks-per-node=1",
-        "--nodes=1",
-        "--gres=gpu:2",
-        "--cpus-per-task=32",
-        "--mem=32000M",
-    ]
-    expected_srun = [
-        "--ntasks-per-node=1",
-        "--cpu-bind=none",
-        "--nodes=1",
-        "--cpus-per-task=32",
-    ]
-    try:
-        async with H.running_client(gw) as client:
-            base = H.server_url(client)
-            # Legacy HTTP status/targets contract plus additive capabilities.
-            resp = await client.get("/v1/targets/hal", headers=H.auth("agent-token"))
-            assert resp.status == 200, await resp.text()
-            status = await resp.json()
-            for key in ("name", "state", "node_info", "agent", "sharing"):
-                assert key in status, key
-            assert status["slurm_capabilities"]["queue_profiles"] == {}
-            resp = await client.post(
-                "/v1/targets/hal/preview",
-                headers=H.auth("agent-token"),
-                json={"set": {"gpus-per-node": 2}, "clean_home": "bench"},
-            )
-            assert resp.status == 200, await resp.text()
-            preview = await resp.json()
-            for key in (
-                "target",
-                "connected",
-                "planned",
-                "sbatch_args",
-                "srun_args",
-                "provision_env",
-                "root_mode",
-                "home",
-                "clean_home",
-                "shared_reuse",
-                "settings_conflict",
-                "quota_available",
-                "would_emit",
-            ):
-                assert key in preview, key
-            assert "queue" not in preview
-            assert preview["sbatch_args"] == expected_sbatch
-            assert preview["srun_args"] == expected_srun
-            assert preview["root_mode"] == "clean"
-            assert preview["home"].endswith("bench")
-            assert preview["quota_available"] is (None if shape == "direct" else True)
-            assert preview["shared_reuse"] is False
-
-            # MCP preview returns the identical legacy body.
-            mcp_preview = await H.mcp_call(
-                base,
-                "agent-token",
-                "computeMCP_job_preview",
-                {
-                    "target": "hal",
-                    "overrides": {"gpus-per-node": 2},
-                    "clean_home": "bench",
-                },
-            )
-            assert mcp_preview == preview
-            # Legacy gatewayctl dry-run uses only /preview and renders the
-            # same plan; no allocation or config write.
-            cli = await H.run_gatewayctl(
-                base,
-                "agent-token",
-                config_path,
-                "--json",
-                "target-sbatch",
-                "hal",
-                "--set",
-                "gpus-per-node=2",
-                "--clean-home",
-                "bench",
-                "--dry-run",
-            )
-            assert cli.returncode == 0, cli.stderr
-            cli_body = json.loads(cli.stdout)
-            assert cli_body["sbatch_args"] == expected_sbatch
-            assert cli_body["srun_args"] == expected_srun
-            assert cli_body["root_mode"] == "clean"
-            assert cli_body["home"] == preview["home"]
-            assert len(gw.job_store.scan()) == 0 if gw.job_store else True
-            assert "agent-token" not in cli.stdout
-    finally:
-        await gw.stop()
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(config_path)
 
 
 async def test_c01_legacy_job_limits_roots_shared_and_response_contracts_unchanged(
     tmp_path,
 ):
+    # The legacy client job_limits/targets shape is rejected (no silent v1
+    # acceptance or gateway legacy shared/private path).
     raw = _legacy_raw("flat")
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(copy.deepcopy(raw))
+    raw_with_version = copy.deepcopy(raw)
+    raw_with_version["config-version"] = 2
+    with pytest.raises(ConfigError):
+        parse_config(raw_with_version)
     config_path = H.write_config(tmp_path / "config.toml", raw)
-    cfg = load_config(config_path)
-    provisioner = LegacyProvisioner()
-    gw = Gateway(cfg, state_root=tmp_path / "state", provisioner=provisioner)
-
-    async def opener(target, route, factor=None, generation=0):
-        return H.ManagedTunnel(mux=None, route=route, deploy_dir="/tmp/cmcp")
-
-    gw.route_opener = opener
-    try:
-        opened = await gw.open_target("hal")
-        assert opened["state"] == "connected"
-        assert provisioner.submit_calls == 0
-        async with H.running_client(gw) as client:
-            # Legacy get-or-create shared job behavior is preserved.
-            resp = await client.post(
-                "/v1/targets/hal/shared", headers=H.auth("agent-token"), json={}
-            )
-            assert resp.status == 200, await resp.text()
-            first = await resp.json()
-            job_id = first["job"]["job_id"]
-            assert provisioner.submit_calls == 1
-            resp = await client.post(
-                "/v1/targets/hal/shared", headers=H.auth("agent-token"), json={}
-            )
-            assert resp.status == 200, await resp.text()
-            second = await resp.json()
-            assert second["job"]["job_id"] == job_id
-            assert provisioner.submit_calls == 1
-
-            # Private job limit (1) unchanged and local unknown-job text intact.
-            resp = await client.post(
-                "/v1/targets/hal/sbatch",
-                headers=H.auth("agent-token"),
-                json={"request_id": "legacy-1"},
-            )
-            assert resp.status == 200, await resp.text()
-            private = await resp.json()
-            assert private["kind"] == "own"
-            assert provisioner.submit_calls == 2
-            resp = await client.post(
-                "/v1/targets/hal/sbatch",
-                headers=H.auth("agent-token"),
-                json={"request_id": "legacy-2"},
-            )
-            assert resp.status == 429, await resp.text()
-            assert "quota" in (await resp.text()).lower()
-            resp = await client.get(
-                "/v1/jobs/job-" + "0" * 32, headers=H.auth("agent-token")
-            )
-            assert resp.status == 404
-            assert (await resp.text()).strip() == "job not found"
-            # Legacy raw parameters/wrap still accepted on unprofiled targets.
-            gw.quota.reset("agent", "hal") if hasattr(gw.quota, "reset") else None
-    finally:
-        await gw.stop()
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(config_path)
 
 
 async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
@@ -623,11 +482,13 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
             "qos": "normal",
             "default-environment": "development",
             "default-time": "00:20:00",
-            "max-nodes": 1,
-            "max-gpus-per-node": 0,
-            "max-cpus-per-node": 64,
-            "max-mem-per-node": "64000M",
-            "max-time": "02:00:00",
+            "limits": {
+                "nodes": 1,
+                "gpus-per-node": 0,
+                "cpus-per-node": 64,
+                "mem-per-node": "64000M",
+                "time": "02:00:00",
+            },
             "node": {"cpus": 64, "gpus": 0, "memory": "64000M"},
             "allocation": {
                 "single-node": "cpu-proportional",
@@ -635,16 +496,20 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
                 "max-nodes": 1,
             },
             "stages": {
-                "sbatch": {"ntasks-per-node": 1},
-                "sbatch-map": {
-                    "nodes": "nodes",
-                    "cpus-per-node": "cpus-per-task",
-                    "memory-per-node": "mem",
+                "sbatch": {
+                    "ntasks-per-node": 1,
+                    "mapping": {
+                        "nodes": "nodes",
+                        "cpus-per-node": "cpus-per-task",
+                        "memory-per-node": "mem",
+                    },
                 },
-                "srun": {"ntasks-per-node": 1},
-                "srun-map": {
-                    "nodes": "nodes",
-                    "cpus-per-node": "cpus-per-task",
+                "srun": {
+                    "ntasks-per-node": 1,
+                    "mapping": {
+                        "nodes": "nodes",
+                        "cpus-per-node": "cpus-per-task",
+                    },
                 },
             },
             "environments": {"development": {}},
@@ -713,18 +578,22 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
             }
             alt_raw["targets"]["rosi"]["slurm"]["default-queue"] = "long"
             alt_raw["targets"]["rosi"]["queues"]["long"]["stages"] = {
-                "sbatch": {"ntasks-per-node": 1},
-                "sbatch-map": {
-                    "nodes": "nodes",
-                    "gpus-per-node": "gpus-per-node",
-                    "cpus-per-node": "cpus-per-task",
-                    "memory-per-node": "mem",
+                "sbatch": {
+                    "ntasks-per-node": 1,
+                    "mapping": {
+                        "nodes": "nodes",
+                        "gpus-per-node": "gpus-per-node",
+                        "cpus-per-node": "cpus-per-task",
+                        "memory-per-node": "mem",
+                    },
                 },
-                "srun": {"ntasks-per-node": 1},
-                "srun-map": {
-                    "nodes": "nodes",
-                    "gpus-per-node": "gres",
-                    "cpus-per-node": "cpus-per-task",
+                "srun": {
+                    "ntasks-per-node": 1,
+                    "mapping": {
+                        "nodes": "nodes",
+                        "gpus-per-node": "gres",
+                        "cpus-per-node": "cpus-per-task",
+                    },
                 },
             }
             alt_env = await H.open_managed(
@@ -779,15 +648,21 @@ async def test_c05_worked_example_include_preview_cli_mcp_renders_1_2_4_gpus(
     )
     config_path = tmp_path / "gateway.toml"
     config_path.write_text(
+        'config-version = 2\n'
         'include = ["systems/rosi-long.toml"]\n\n'
         "[clients.ci]\n"
         'token = "ci-secret"\n'
-        'targets = ["rosi-long"]\n',
+        '[clients.ci.access.rosi-long]\n'
+        "max-jobs = 2\n"
+        '[clients.ci.access.rosi-long.queues.gpu-long]\n'
+        'environments = ["development"]\n'
+        "max-jobs = 2\n",
         encoding="utf-8",
     )
     cfg = load_config(config_path)
     assert cfg.include_paths == (str(systems / "rosi-long.toml"),)
-    assert cfg.targets["rosi-long"].slurm_policy is None
+    assert cfg.targets["rosi-long"].slurm_policy is not None
+    assert "gpu-long" in cfg.targets["rosi-long"].slurm_policy.queues
     gw = Gateway(cfg, state_root=tmp_path / "state")
     try:
         async with H.running_client(gw) as client:
@@ -825,19 +700,28 @@ async def test_c05_worked_example_include_preview_cli_mcp_renders_1_2_4_gpus(
                 resp = await client.post(
                     "/v1/targets/rosi-long/preview",
                     headers=H.auth("ci-secret"),
-                    json={"set": {"gpus-per-node": gpus}},
+                    json={
+                        "queue": "gpu-long",
+                        "environment": "development",
+                        "overrides": {"gpus-per-node": gpus},
+                    },
                 )
                 assert resp.status == 200, await resp.text()
                 body = await resp.json()
-                assert body["planned"]["plan"]["cpus_per_node"] == cpus
-                assert body["planned"]["plan"]["memory_per_node_mib"] == mem
+                assert body["resources"]["cpus"] == cpus
+                assert body["resources"]["memory_mib"] == mem
                 assert " ".join(body["sbatch_args"]) == sbatch_text
                 assert " ".join(body["srun_args"]) == srun_text
                 mcp = await H.mcp_call(
                     base,
                     "ci-secret",
                     "computeMCP_job_preview",
-                    {"target": "rosi-long", "overrides": {"gpus-per-node": gpus}},
+                    {
+                        "target": "rosi-long",
+                        "queue": "gpu-long",
+                        "environment": "development",
+                        "overrides": {"gpus-per-node": gpus},
+                    },
                 )
                 assert " ".join(mcp["sbatch_args"]) == sbatch_text
                 assert " ".join(mcp["srun_args"]) == srun_text
@@ -848,6 +732,10 @@ async def test_c05_worked_example_include_preview_cli_mcp_renders_1_2_4_gpus(
                     "--json",
                     "target-sbatch",
                     "rosi-long",
+                    "--queue",
+                    "gpu-long",
+                    "--environment",
+                    "development",
                     "--set",
                     f"gpus-per-node={gpus}",
                     "--dry-run",
