@@ -1544,7 +1544,8 @@ principal/target/partition, and the draft store keeps a per-principal index
 with 3600 s prune grace after expiry/revocation. Optional top-level
 `[pagination]` keys: `default` (100), `max` (500), `cursor-ttl-seconds` (600),
 `cursor-max-offset` (10000). `pagination.max` must be at least
-`pagination.default` and at most 500 (enforced at load). Inspection
+`pagination.default` and at most 500, and `pagination.cursor-max-offset`
+must be positive (values `<= 0` are rejected at load). Inspection
 `timeout-seconds` must be 1..120 and `max-output-bytes` 1..1048576 at load.
 Drafts require an explicit state root (no temporary fallback); corrupt attempt
 state fails `rate_state_unavailable`; `@site-default` is the only test-policy

@@ -59,7 +59,8 @@ without running any scheduler command. `--version`, `--capabilities` and
   match the config v2 managed-stage allowlist; unsupported names (for example
   `requeue`, `mail-type`, `chdir`, `uid`, `gid`, `bind`) are rejected as
   `forbidden_option`/`constraint_mismatch`.  `SUBMIT` additionally requires the
-  additive `sbatch_argv`/`sbatch_script` fields, `--parsable`, the canonical
+  additive `sbatch_argv`/`sbatch_script` fields, the validated plan
+  `constraints` mapping and `partition` binding, `--parsable`, the canonical
   job name `computemcp-<managed_job_id>`, a matching
   `--comment=<correlation_token>`, the exact allowlisted per-job `settings`
   mapping, `settings_path` and `renderer_revision`.  SUBMIT binds partition,

@@ -299,6 +299,7 @@ def _submit(request_id: str = "req-submit", **overrides) -> LifecycleRequest:
         sbatch_script=TRUSTED_SCRIPT,
         renderer_revision=RENDERER_REVISION,
         constraints=TEST_CONSTRAINTS,
+        partition=TEST_CONSTRAINTS.partition,
         settings=MANAGED_SETTINGS,
         settings_path=SETTINGS_PATH,
         timeout_s=30,
@@ -3118,6 +3119,14 @@ async def test_cr2_transport_rejects_invalid_settings_and_binding():
         (
             _submit("bad-timeout", timeout_s=0),
             "invalid_timeout",
+        ),
+        (
+            _submit("missing-constraints", constraints=None),
+            "missing_constraints",
+        ),
+        (
+            _submit("missing-partition", partition=None),
+            "partition_required",
         ),
     ]
     for request, code in bad_cases:

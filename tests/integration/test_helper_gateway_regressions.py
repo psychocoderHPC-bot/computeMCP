@@ -677,6 +677,73 @@ async def test_test_only_estimate_status_gateway_http_cli(
         await env.gw.stop()
 
 
+async def test_real_helper_cluster_mismatch_retains_charged_uncertain_binding(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    env = await _setup(tmp_path / "env", fake_slurm)
+    try:
+        async with H.running_client(env.gw) as client:
+            # Mismatched cluster ack plus a scheduler-accepted scancel: the
+            # helper reports cancel_requested=true AND cancel_unproven=true.
+            fake_slurm.set_command_behavior(
+                "sbatch",
+                mode="raw",
+                stdout="12345;foreigncluster\n",
+                stderr="",
+                exit_code=0,
+            )
+            fake_slurm.set_command_behavior(
+                "scancel",
+                mode="raw",
+                stdout="",
+                stderr="",
+                exit_code=0,
+            )
+            before_scancel = len(fake_slurm.records("scancel"))
+            before_sbatch = len(_sbatch_records(fake_slurm, real=True))
+            resp = await _submit_http(client, "cluster-mismatch-foreign")
+            assert resp.status == 503, await resp.text()
+            assert (
+                len(_sbatch_records(fake_slurm, real=True)) == before_sbatch + 1
+            )
+            records = [
+                rec
+                for rec in env.gw.job_store.scan()
+                if rec.request_id == "cluster-mismatch-foreign"
+            ]
+            assert len(records) == 1
+            record = records[0]
+            assert record.charged is True
+            assert record.slurm_job_id == "12345"
+            assert record.cluster == "foreigncluster"
+            assert record.uncertainty_code == "cluster_mismatch"
+            assert record.state != jobcore.TERMINAL
+            # Helper attempted the safe cluster-scoped scancel and reported it;
+            # because cancel_unproven=true the gateway also attempts CANCEL
+            # rather than treating scancel acceptance as terminal proof.
+            scancel_calls = fake_slurm.records("scancel")[before_scancel:]
+            assert any(
+                "--clusters=foreigncluster" in rec.argv and "12345" in rec.argv
+                for rec in scancel_calls
+            ), [rec.argv for rec in scancel_calls]
+            helper_ops = [
+                json.loads(call["stdin"]).get("op")
+                for call in env.runner.calls
+            ]
+            assert "CANCEL" in helper_ops
+            state_dir = Path(record.settings["COMPUTEMCP_STATE_DIR"])
+            assert not (state_dir / "jobid").exists()
+            assert not (state_dir / "cluster").exists()
+            await env.gw._ensure_jobs().reconcile_job(record.job_id)
+            still = env.gw.job_store.load_record(record.job_id)
+            assert still.charged is True
+            assert still.slurm_job_id == "12345"
+            assert still.state != jobcore.TERMINAL
+    finally:
+        await env.gw.stop()
+
+
 async def test_submit_timeout_is_unknown_single_invocation(
     tmp_path, fake_slurm_env
 ):

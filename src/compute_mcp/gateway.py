@@ -3832,6 +3832,7 @@ class Gateway:
             if (
                 record.get("cancel_ok") is False
                 or record.get("cancel_proven") is False
+                or record.get("cancel_unproven") is True
                 or record.get("cancel_unavailable") is True
                 or record.get("cancel_rejected") is True
             ):

@@ -2807,21 +2807,14 @@ def _build_lifecycle_payload(
             raise _RequestRejected("invalid_renderer_revision")
         if renderer_revision != manifest.renderer_revision:
             raise _RequestRejected("renderer_revision_mismatch")
-        use_site_account = False
-        use_site_qos = False
-        constraints_given = request.constraints is not None
-        constraints_payload: dict[str, object] | None = None
-        if constraints_given:
-            constraints = _constraints_dict(request.constraints)
-            constraints_payload = dict(constraints)
-            use_site_account = bool(constraints["use_site_account"])
-            use_site_qos = bool(constraints["use_site_qos"])
-            # A plan always carries a resolved physical partition.  Derive
-            # the binding field from the plan constraints when a direct
-            # caller omits the additive partition field so the helper always
-            # verifies the rendered --partition value.
-            if partition_extra is None:
-                partition_extra = constraints["partition"]
+        if request.constraints is None:
+            raise _RequestRejected("missing_constraints")
+        if partition_extra is None:
+            raise _RequestRejected("partition_required")
+        constraints = _constraints_dict(request.constraints)
+        constraints_payload = dict(constraints)
+        use_site_account = bool(constraints["use_site_account"])
+        use_site_qos = bool(constraints["use_site_qos"])
         argv = _argv_list(request.sbatch_argv)
         if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
             raise _RequestRejected("test_only_not_allowed")
@@ -2858,10 +2851,9 @@ def _build_lifecycle_payload(
         payload["cluster"] = cluster_extra
         payload["site_user"] = site_user_extra
         payload["accounting_lookback_seconds"] = accounting_lookback_seconds
-        if constraints_given:
-            payload["constraints"] = constraints_payload
-            payload["use_site_account"] = use_site_account
-            payload["use_site_qos"] = use_site_qos
+        payload["constraints"] = constraints_payload
+        payload["use_site_account"] = use_site_account
+        payload["use_site_qos"] = use_site_qos
         return payload
     # ATTACH / DETACH
     if plan_digest is None:

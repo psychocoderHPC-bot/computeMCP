@@ -3330,9 +3330,9 @@ def _validate_submit_argv(options, request):
     if options.get("job-name") != expected_job_name:
         raise RequestRejected("constraint_mismatch")
     expected_partition = request.get("partition")
-    if expected_partition is not None and (
-        options.get("partition") != expected_partition
-    ):
+    if expected_partition is None:
+        raise RequestRejected("partition_required")
+    if options.get("partition") != expected_partition:
         raise RequestRejected("constraint_mismatch")
 
 
@@ -4841,34 +4841,32 @@ def _handle_submit(obj, fields):
         raise RequestRejected("invalid_scheduler_id")
     timeout_s = _validate_lifecycle_timeout(obj)
     submit_deadline = time.monotonic() + timeout_s
-    constraints = None
-    if "constraints" in obj:
-        constraints = _validate_test_constraints(obj.get("constraints"))
+    if "constraints" not in obj or obj.get("constraints") is None:
+        raise RequestRejected("missing_constraints")
+    constraints = _validate_test_constraints(obj.get("constraints"))
+    if fields["partition"] is None:
+        raise RequestRejected("partition_required")
     use_site_account = obj.get("use_site_account", False)
     use_site_qos = obj.get("use_site_qos", False)
     if type(use_site_account) is not bool or type(use_site_qos) is not bool:
         raise RequestRejected("invalid_constraints")
-    if constraints is not None:
-        if (
-            "use_site_account" in obj
-            and use_site_account != constraints["use_site_account"]
-        ) or (
-            "use_site_qos" in obj
-            and use_site_qos != constraints["use_site_qos"]
-        ):
-            raise RequestRejected("constraint_mismatch")
-        use_site_account = constraints["use_site_account"]
-        use_site_qos = constraints["use_site_qos"]
+    if (
+        "use_site_account" in obj
+        and use_site_account != constraints["use_site_account"]
+    ) or (
+        "use_site_qos" in obj
+        and use_site_qos != constraints["use_site_qos"]
+    ):
+        raise RequestRejected("constraint_mismatch")
+    use_site_account = constraints["use_site_account"]
+    use_site_qos = constraints["use_site_qos"]
     script = _decode_base64_script(obj.get("sbatch_script"))
     argv = obj.get("sbatch_argv")
     options = parse_sbatch_options(argv, SUBMIT_SBATCH_OPTIONS, mode="submit")
-    effective_fields = dict(fields)
-    if constraints is not None and effective_fields["partition"] is None:
-        effective_fields["partition"] = constraints["partition"]
     _validate_submit_argv(
         options,
         {
-            **effective_fields,
+            **fields,
             "use_site_account": use_site_account,
             "use_site_qos": use_site_qos,
         },
@@ -4886,11 +4884,8 @@ def _handle_submit(obj, fields):
         ),
     )
     _validate_submit_render_args(argv, settings)
-    _validate_submit_settings_match(options, settings, effective_fields)
-    if constraints is not None:
-        _verify_submit_constraints(
-            options, constraints, effective_fields
-        )
+    _validate_submit_settings_match(options, settings, fields)
+    _verify_submit_constraints(options, constraints, fields)
     try:
         expected = _expected_bound_script(settings_path)
     except Unsupported as exc:

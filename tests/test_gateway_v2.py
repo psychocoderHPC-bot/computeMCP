@@ -5269,6 +5269,7 @@ async def test_helper_inconclusive_cluster_mismatch_proven_cancel_rejects(
                     "cancel_requested": True,
                     "cancel_status": "ok",
                     "cancel_code": "cancel_requested",
+                    "cancel_unproven": False,
                 }
             ],
         )
@@ -5297,6 +5298,70 @@ async def test_helper_inconclusive_cluster_mismatch_proven_cancel_rejects(
         records = env.gw.job_store.scan()
         assert all(record.charged is False for record in records)
         assert all(record.state == jobcore.TERMINAL for record in records)
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_helper_inconclusive_cluster_mismatch_unproven_cancel_keeps_charged(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        # Exact shape returned by the real helper's safe scancel attempt:
+        # scancel was accepted, but acceptance is not terminal proof.
+        return SimpleNamespace(
+            status="inconclusive",
+            code="cluster_mismatch",
+            records=[
+                {
+                    "scheduler_id": "77779",
+                    "cluster": "othercluster",
+                    "cancel_attempted": True,
+                    "cancel_requested": True,
+                    "cancel_status": "ok",
+                    "cancel_code": "cancel_requested",
+                    "cancel_unproven": True,
+                    "charged": True,
+                    "uncertain": True,
+                }
+            ],
+        )
+
+    async def unavailable_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="unavailable", code="scancel_unavailable", records=()
+        )
+
+    transport.submit_plan = inconclusive_submit
+    transport.cancel_job = unavailable_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "helper-unproven-cancel",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "77779"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
+        assert record.state != jobcore.TERMINAL
+        assert transport.cancel_calls
+        assert transport.cancel_calls[0]["cluster"] == "othercluster"
     finally:
         await client.close()
         await env.gw.stop()

@@ -536,9 +536,11 @@ cursor-ttl-seconds = 600
 cursor-max-offset = 10000
 ```
 
-`min-interval-seconds`, `process-kill-grace-seconds`, `max-stale-display-seconds`
-and `cursor-max-offset` accept zero. `process-kill-grace-seconds = 0` is
-honored exactly (no substitution of the 2 s default) by TEST_ONLY processes.
+`min-interval-seconds`, `process-kill-grace-seconds` and
+`max-stale-display-seconds` accept zero, while `pagination.cursor-max-offset`
+requires a positive integer (`<= 0` is rejected at config load).
+`process-kill-grace-seconds = 0` is honored exactly (no substitution of the
+2 s default) by TEST_ONLY processes.
 `pagination.default` and `pagination.max` accept positive integers with
 `pagination.max <= 500` and `pagination.max >= pagination.default`; 100 and 500
 are the defaults and `PaginationPolicy` is configurable within that enforced

@@ -611,6 +611,8 @@ def submit_request(**overrides):
         sbatch_script="__BOUND__",
         settings=None,
         settings_path=None,
+        partition="gpu-long",
+        constraints=dict(TEST_CONSTRAINTS),
     )
     request.update(overrides)
     return request
@@ -2159,7 +2161,16 @@ def test_submit_site_default_account_and_qos_never_fabricates_options(
         None,
     )
     request = submit_request(
-        argv=argv, use_site_account=True, use_site_qos=True
+        argv=argv,
+        use_site_account=True,
+        use_site_qos=True,
+        constraints={
+            **TEST_CONSTRAINTS,
+            "account": None,
+            "qos": None,
+            "use_site_account": True,
+            "use_site_qos": True,
+        },
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
@@ -2237,6 +2248,27 @@ def test_observe_and_cancel_reject_site_default_fields_as_unknown(scheduler):
             assert result["status"] == "rejected"
             assert result["code"] == "unknown_field"
     assert scheduler.invocations() == []
+
+
+def test_v2_submit_requires_constraints_and_partition_fail_closed(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;testcluster\n", exit_code=0
+    )
+    for mutate, code in (
+        (lambda req: req.pop("constraints"), "missing_constraints"),
+        (lambda req: req.__setitem__("constraints", None), "missing_constraints"),
+        (lambda req: req.pop("partition"), "partition_required"),
+        (lambda req: req.__setitem__("partition", None), "partition_required"),
+    ):
+        request = submit_request()
+        mutate(request)
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", result
+        assert result["code"] == code, result
+        assert result["remote_cost"] == 0
+        assert result["records"] == []
+        assert scheduler.invocations() == []
+        assert scheduler.provision_entries() == []
 
 
 BINDING_SQUEUE_LINE = (
