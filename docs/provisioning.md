@@ -28,11 +28,10 @@ Every example lives under
 
 ### 1.1 Select the bundle
 
-Add a `[targets.X.bundle]` block. The two declared bundle identifiers resolve
-to the same shipped package (`src/compute_mcp/bundles/computemcp-slurm/`):
-
-- `source = "computemcp-container"` (canonical).
-- `source = "computemcp-slurm"` (legacy alias; same payload).
+Add a `[targets.X.bundle]` block. The only declared bundle identifier is
+`source = "computemcp-container"` for the shipped package
+(`src/compute_mcp/bundles/computemcp-slurm/`); the old `computemcp-slurm`
+bundle alias is rejected.
 
 All other configuration is placed in the surrounding target block:
 `[targets.X]`, `[targets.X.node]`, `[targets.X.allocation]`,
@@ -81,7 +80,7 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 
 | Key | Type | Behavior |
 | --- | --- | --- |
-| `source` | string | `computemcp-container` or legacy alias `computemcp-slurm`. Both map to the same shipped directory. |
+| `source` | string | `computemcp-container` only; the old alias is rejected. |
 | `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...`; other prefixes and control characters are rejected. Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
 | `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
@@ -140,69 +139,49 @@ only one channel per connection uses the optional `job_transport = "mux"`,
 where a login-node `computemcp-mux.py` multiplexes those per-job relays over
 the single outer channel.
 
-Federated accounting projections include `Cluster`, and `sacct` is scoped with
-`--clusters=<cluster>` when a route/record cluster is known and `--local`
-otherwise, with rows filtered by cluster. Fixed `INSPECT` templates scope
-`sinfo` and `squeue` with `--clusters=<cluster>` and `sacctmgr` with
-`where cluster=<cluster>` when a cluster filter is supplied, and the gateway
-threads route/policy or unambiguous single-record clusters through partitions,
-discovery, jobs and diagnose while mixed/missing identities stay unscoped. If
-the tracked id was lost, shell recovery persists the recovered cluster and
-refuses a recovered cluster that conflicts with the tracked cluster. The legacy
-helper rebuilds `squeue` arguments on each state query with the current
-cluster, queries the tracked id with `--jobs --all --states=all` and a user
-check so hidden partitions and states are visible, treats only bounded
-invalid-job-id stderr as absence, and consults `sacct` before declaring an id
-absent; terminal rows use accounting fallback. Legacy `cancel` distinguishes a
-job that is terminal or proven absent from both views (idempotent no-op, no
-`scancel`) from a state/recovery query failure (non-zero refusal), propagates a
-non-zero `scancel` exit status, and never reports cancellation when
-verification fails; legacy `provision` reuses an active hidden job, refuses a
-non-reusable active state, and resubmits only a terminal or proven-absent id.
-The helper time parser accepts single
-minutes above 59, `minutes:seconds`, `hours:minutes:seconds` and day forms
+Federated accounting projections include `Cluster`. A configured route/config
+`cluster_id` scopes `sacct` accounting and `sacctmgr` `own_associations`
+queries (`--clusters=<cluster>` or `where cluster=<cluster>`); it never threads
+through `sinfo`/`squeue` discovery, `partitions`, `discover_partitions` or jobs
+inventory, which stay unscoped. `jobs` and `diagnose` forward
+`--clusters=<cluster>` only for an unambiguous observed durable record.
+`INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions and states
+remain visible. Known-ID `OBSERVE` accounting uses exact `-j`, user and cluster
+with no lookback; only no-ID binding recovery uses the configured
+`accounting-lookback-seconds` window. Managed array/step rows fail closed while
+unrelated valid rows are ignored; the shared scheduler state vocabulary treats
+unknown states as non-terminal. The helper time parser accepts single minutes
+above 59, `minutes:seconds`, `hours:minutes:seconds` and day forms
 (`days-hours[:minutes[:seconds]]`) with post-dash day fields as hours and
-non-zero seconds rejected. A signaled or negative-return-code
-sbatch/test-only run is inconclusive `submit_outcome_uncertain`; a completed
-non-zero test-only exit remains rejected. Protected scheduler-id matching is
-exact or array/step-prefix on the first delimited job-id field only. Container
-start stops a started Apptainer instance or newly started Docker container
-when the post-start banner fails, and `computemcp-job.sh` marks start as
-attempted before invoking `container.sh`.
+non-zero seconds rejected. A signaled or negative-return-code sbatch/test-only
+run is inconclusive `submit_outcome_uncertain`; a completed non-zero test-only
+exit remains rejected. Protected scheduler-id matching is exact or
+array/step-prefix on the first delimited job-id field only. Container start
+stops a started Apptainer instance or newly started Docker container when the
+post-start banner fails, and `computemcp-job.sh` marks start as attempted
+before invoking `container.sh`. A direct v2 container start holds the
+writable-sandbox lock through a detached lock holder that inherits the open
+descriptor until stop/exit; login `prepare`/`configure` acquire the same lock
+before generation, build, configure or home writes, so a concurrent writer
+exits 75 without changing writable, home or template files.
 
-Legacy `observe` reports `STATE pending|starting|ready|terminal`, plus
-`STATE unavailable` when a squeue or accounting state query fails (never
-terminal). Requeue, signal, stage, reservation-hold, suspend, canceling,
-power-up, `SPECIAL_EXIT` and unknown native states stay `starting` so a
-transient state or future Slurm token never releases quota; only a proven
-absent row from successful queries (or no `sacct` installed after a successful
-empty `squeue`) is terminal. Legacy `provision` reuses only a tracked
-`PENDING`/`RUNNING`/`CONFIGURING` job, refuses reuse and resubmission on a state
-query failure, and resubmits on proven absence. When `sbatch --parsable`
-returns a federation cluster, legacy observe/cancel (`--clusters=<cluster>`),
-accounting, relay and shell `srun` all carry the tracked cluster
-(`computemcp-relay.py` accepts `--cluster`/`--clusters`); the attach reuse key
-includes it. Login hooks run once at helper startup before Slurm/prerequisite
-detection and for `attach`/`shell`.
-
-The bundle ships the legacy helpers (`computemcp-provision.sh`,
+The bundle ships the fixed helpers (`computemcp-provision.sh`,
 `computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`,
-`computemcp-mux.py`) plus the fixed typed operations helper
-`computemcp-slurm-ops.py`, `bundle-manifest.json` and its `README.md`. Deploy
-them side by side. The legacy helper stages and old helper/gateway
-combinations are unchanged. Managed profiles, inspection, drafts and
-`sbatch --test-only` use the typed operations helper through fixed argv or mux
-protocol version 3 (minimum compatible version 2) over the same route; see
+`computemcp-mux.py`, and the typed operations helper
+`computemcp-slurm-ops.py`), `bundle-manifest.json` and its `README.md`.
+Managed profiles, inspection, drafts and `sbatch --test-only` use the typed
+operations helper through fixed argv or mux protocol version 3 with minimum
+protocol 3 over the same route; see
 [slurm-managed-queues.md](slurm-managed-queues.md). The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
 `computemcp-slurm-ops-parser-v4` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-`sinfo-delimited-v2`), `inspect_kinds`, and additive capabilities `environment_support`,
-`managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
-`build_manifest_v2`; it participates in the bundle content digest so an
-upgraded bundle is redeployed on the next connect. Parser v4 uses
-unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in job
-names/comments cannot shift fields, isolates malformed ordinary rows with
+`sinfo-delimited-v2`), `inspect_kinds`, and additive capabilities
+`environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+`test_only_estimate` and `build_manifest_v2`; it participates in the bundle
+content digest so an upgraded bundle is redeployed on the next connect. Parser
+v4 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
+job names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed identities fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits
 GRES/features only outside parentheses. Mux honors a validated `timeout_s` for
@@ -210,27 +189,26 @@ every typed operation and uses the 900 s provision default when managed
 lifecycle requests, including `OBSERVE` and `CANCEL`, omit it; gateway callers
 pass a 905 s client deadline (helper 900 s plus 5 s mux grace), and the
 transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent.
-The gateway reads the deployed
-`bundle-manifest.json` over the route connection with a fixed bounded remote
-`head -c 262145 -- <quoted path>` read (one byte past the 256 KiB helper
-response bound, so missing, empty or oversized manifests fail closed without
-unbounded buffering) and applies operation-specific capability/parser gates
-(`managed_binding_v1` for managed known-ID observe/cancel,
-`stdout_stderr_separated` for typed inspection/TEST_ONLY/managed results,
-`test_only_estimate` for TEST_ONLY, `build_manifest_v2` for new builds,
-`renderer_revision` and `inspect_kinds` equality, and
-`parser_version`/`parser_versions` plus response parser versions where
-applicable); helper `--capabilities` remains an operator diagnostic. An
+The gateway reads the deployed `bundle-manifest.json` over the route connection
+with a fixed bounded remote `head -c 262145 -- <quoted path>` read (one byte
+past the 256 KiB helper response bound, so missing, empty or oversized
+manifests fail closed without unbounded buffering) and applies
+operation-specific capability/parser gates (`managed_binding_v1` for managed
+known-ID observe/cancel, `stdout_stderr_separated` for typed
+inspection/TEST_ONLY/managed results, `test_only_estimate` for TEST_ONLY,
+`build_manifest_v2` for new builds, `renderer_revision` and `inspect_kinds`
+equality, and `parser_version`/`parser_versions` plus response parser versions
+where applicable); helper `--capabilities` remains an operator diagnostic. An
 explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
-widens it. An old
-manifest/helper without parser v4 or `managed_binding_v1` fails closed and
+widens it. A helper without parser v4 or `managed_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
-typed `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE` and `CANCEL` streams on the
-existing single channel; a version-2 peer keeps legacy relay and reports typed
-operations as unsupported. The helper drains stdout/stderr concurrently under
-one byte/time budget, parses machine records only from stdout and sanitizes
-stderr into bounded diagnostics. The gateway's state root needs no storage
-shared with the login node; see [operations.md](operations.md).
+the typed streams `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`,
+`ATTACH` and `DETACH` on the existing single channel; protocol 2 peers and
+legacy mux aliases/actions are rejected. The helper drains stdout/stderr
+concurrently under one byte/time budget, parses machine records only from
+stdout and sanitizes stderr into bounded diagnostics. The gateway's state root
+needs no storage shared with the login node; see
+[operations.md](operations.md).
 
 ### 1.3.1 Apptainer prerequisites
 
@@ -238,7 +216,7 @@ shared with the login node; see [operations.md](operations.md).
 `start`, so a broken install fails with a direct message instead of an opaque
 later error.
 
-- **Apptainer 1.x or newer.** The helper rejects legacy Singularity (major
+- **Apptainer 1.x or newer.** The helper rejects old Singularity (major
   version `0`). If `apptainer --version` is unparseable it logs a warning and
   continues, because a site wrapper may hide the real output.
 - **Working `--fakeroot`.** This needs one of: the root user, a setuid-root
@@ -262,10 +240,10 @@ is recorded and a later change is reported as a warning.
   HPC cluster.
 - **CPU-only targets** set `allocation.single-node = "cpu-proportional"`,
   optionally `allocation.default-cpus = N`.
-- **`allocation.default-gpus`** is accepted but currently inert: the
-  allocation mode itself fixes the per-node GPU count (one in
-  `gpu-proportional`, the full node capacity in `full` / `exclusive`).
-  Do not set it to change the request.
+- **`allocation.default-gpus`** and **`allocation.default-cpus`** are active
+  queue allocation defaults in config v2 and participate in planning, preview
+  and rendering. They override the mode's implicit GPU/CPU default where the
+  planner consults queue allocation defaults.
 
 ### 1.5 Slurm blocks
 
@@ -275,19 +253,17 @@ cluster. Their full semantics are documented in
 
 - `[targets.X.node]` - per-node capacity (`cpus`, `gpus`, `memory`).
 - `[targets.X.allocation]` - mode and defaults
-  (`single-node`, `multi-node`, `default-cpus`, `max-nodes`).
+  (`single-node`, `multi-node`, `default-gpus`, `default-cpus`, `max-nodes`).
 - `[targets.X.slurm.sbatch]` / `.srun` - manual scheduler options plus
-  `account`. Managed config v2 `sbatch` stages accept only the provisioning
-  helper allocation allowlist (valid names such as `requeue`, `mail-type` and
-  `chdir` fail load/preview/plan), while `srun` and base legacy non-policy
-  `sbatch` keep free-form option names. A total `ntasks` is divided by the node
-  count and must divide evenly to one task per node when `cpus-per-node` maps
-  to `cpus-per-task`; see
+  `account`. Managed `sbatch` stages accept only the provisioning helper
+  allocation allowlist (valid names such as `requeue`, `mail-type` and `chdir`
+  fail load/preview/plan), and `srun` uses the same managed schema. A total
+  `ntasks` is divided by the node count and must divide evenly to one task per
+  node when `cpus-per-node` maps to `cpus-per-task`; see
   [configuration.md](configuration.md#11-slurm-stages-sbatch-srun-and-their-maps).
-- `[targets.X.slurm.sbatch.mapping]` / `.srun.mapping` (preferred) or the
-  legacy `[targets.X.slurm.sbatch-map]` / `.srun-map` for mappings from the
-  gateway-computed plan to scheduler flags. Both spellings merge per key, and
-  a key with different values in both is a load error. The `sbatch` stage also
+- `[targets.X.slurm.sbatch.mapping]` / `.srun.mapping` for mappings from the
+  gateway-computed plan to scheduler flags; sibling `*-map` tables are
+  rejected. The `sbatch` stage also
   emits implicit defaults for fields the mapping does not name (see
   [`../examples/slurm-gpu-apptainer.toml`](../examples/slurm-gpu-apptainer.toml)
   for a concrete combination, and
@@ -304,13 +280,12 @@ described in [config-v2.md](config-v2.md) and section 5 below.
 ### 1.6 Multi-node allocations
 
 The gateway computes the allocation plan whenever a request carries `N > 1`
-nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`. A legacy
-target without an explicit `allocation.max-nodes` keeps the single-node ceiling
-of 1; multi-node requires an explicit `allocation.max-nodes` or a queue-profile
-bound. The gateway exports the configured ceiling as `COMPUTEMCP_MAX_NODES`
-(default 1), and both the legacy provisioning helper and the typed SUBMIT path
-reject a node count above that ceiling before any scheduler call; the absolute
-hardware/safety limit is 100000. Multi-node admission is not multi-node
+nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`.
+`allocation.max-nodes` and request-time node counts are bounded to 100000 at
+load and request time; a queue-profile bound also applies. The gateway exports
+the configured ceiling as `COMPUTEMCP_MAX_NODES`, and the provisioning helper
+and typed SUBMIT path reject a node count above that ceiling before any
+scheduler call. Multi-node admission is not multi-node
 container launch: the allocation reserves and charges all requested nodes,
 while the existing provisioning lifecycle starts the container and relay on
 the first allocated node only; per-node container steps and system MPI remain
@@ -327,7 +302,9 @@ deferred. CLI preview/submit/status and MCP results carry the additive
   compute partition) so a login-node-built image would not run on a
   compute node. Only meaningful for Apptainer: the Docker runtime pulls the
   image on the node where it starts, so `build-location` is orthogonal for
-  Docker. `compute` **requires Slurm**: the build happens inside the
+  Docker. `compute` **requires Slurm**; when Slurm is absent the helper emits a
+  warning and falls back to building on the login/route node. On Slurm, the
+  build happens inside the
   allocation, and there is no allocation on a non-Slurm host.
 
 ### 1.8 Non-Slurm Docker hosts
@@ -465,14 +442,12 @@ remove the pin. Run `computeMCP-gatewayctl reload` to apply the edit.
 
 - It must be a list of strings, in `argv` form (the gateway quotes each
   element with `shlex.quote` before echoing into the remote shell). There is
-  no shell interpolation; write the script to accept positional arguments and
-  pass them here.
-- The first positional argument is the target name. No other positional
-  arguments are passed.
-- The `COMPUTEMCP_*` variables in [section 3](#3-environment-transport-contract) (the environment transport contract) are **only** exported when at
-  least one of `[node]`, `[allocation]`, `[slurm]`, `[container]`, `[bundle]`
-  is present. If a manual target has **only** `provision_command` and none of
-  those blocks, the command runs without any `COMPUTEMCP_*` exports.
+  no shell interpolation; the elements are passed verbatim in order, so put
+  any script arguments you need directly in the argv list.
+- The configured argv is executed verbatim (each element shell-quoted); the
+  gateway adds no positional target-name argument. The target identity is
+  supplied in the environment through `COMPUTEMCP_SYSTEM`.
+- The `COMPUTEMCP_*` variables in [section 3](#3-environment-transport-contract) (the environment transport contract) accompany the command; `COMPUTEMCP_SYSTEM` always carries the target name, including for an explicit manual `provision_command`.
 
 ### 2.6 `connect_command` for recovery - see [section 4.2](#42-connect_command-recovery)
 
@@ -552,18 +527,23 @@ The gateway exports the resolved plan and the container description as
 manual `provision_command`, over the authenticated route connection.
 
 The table below lists every variable the **gateway** emits. A few other
-variables are consumed by the bundle helper but set **by the helper**
-(`COMPUTEMCP_STATE_DIR`, `COMPUTEMCP_SANDBOX_DIR`, `COMPUTEMCP_CONTAINER_PORT`,
-`COMPUTEMCP_SSH_WAIT_SECONDS`, `COMPUTEMCP_FORWARD_PORT`); they are not part of
-the gateway → provisioner contract. An operator can nevertheless pre-set
-`COMPUTEMCP_FORWARD_PORT` to pin the relay port.
+variables are consumed by the bundle helper but set by the helper for
+helpers that build older direct stages (`COMPUTEMCP_STATE_DIR`, default
+`COMPUTEMCP_SANDBOX_DIR`, `COMPUTEMCP_CONTAINER_PORT`,
+`COMPUTEMCP_SSH_WAIT_SECONDS`, `COMPUTEMCP_FORWARD_PORT`). On config v2
+managed targets the gateway owns the protected paths: `COMPUTEMCP_SANDBOX_DIR`
+is always the immutable generation template (`<image-dir>/sandbox`) and
+`COMPUTEMCP_WRITABLE_SANDBOX_DIR` is the selected private/shared writable copy
+(`<writable-root>/.../sandbox`). Helpers validate both paths and never treat
+the template as writable; an operator can pre-set `COMPUTEMCP_FORWARD_PORT` to
+pin the relay port.
 
 ### 3.1 Always (plan path)
 
 | Variable | Value |
 | --- | --- |
 | `COMPUTEMCP_NODES` | Plan node count (concrete integer). |
-| `COMPUTEMCP_MAX_NODES` | Configured node ceiling (concrete integer; defaults to the legacy single-node ceiling 1). The helper and typed SUBMIT reject a node count above it. |
+| `COMPUTEMCP_MAX_NODES` | Configured node ceiling (concrete integer, at most 100000). The helper and typed SUBMIT reject a node count above it. |
 | `COMPUTEMCP_CPUS_PER_NODE` | Plan value or empty. |
 | `COMPUTEMCP_GPUS_PER_NODE` | Plan value or empty. |
 | `COMPUTEMCP_MEMORY_PER_NODE_MIB` | Plan value or empty. |
@@ -657,7 +637,7 @@ Semantic rule (**mandatory**):
 | Config reload that **modifies** an existing target | **No** (the target is marked `needs_refresh`; release happens on the next refresh / stop) |
 
 Recovery rule: refresh only runs while the target connection is live. After
-route loss, use `target-open` (multi-job) or `target-connect` (legacy) to
+route loss, use `target-open` (multi-job) or `target-connect` to
 establish a connection; a half-dead target with no tracked job just calls
 `provision_command` again (the job is no longer resolvable by name and an
 orphaned Slurm allocation typically times out or is picked up by the
@@ -746,16 +726,18 @@ D/home/shared/                                         default shared home
 
 - `T.home_base`, when set, resolves once to
   `<home_base>/<target>/queues/<queue>/environments/<environment>` instead of
-  `D/home`; it never stacks a legacy dotted-environment suffix. Components are
-  validated against traversal and symlink escapes. Homes are keyed by
-  authenticated client, persist across jobs and generations, and are never
-  copied, chowned or deleted by rebuilds. `clean_home` is a safe relative
-  subdirectory below the private home; shared jobs reject it. The frozen
-  deployment identity includes `container.host_home` and target `clean_home`
-  as well as the pin, `home_base` and `storage-root`; rotating either reports
-  `settings_conflict`/`shared_profile_conflict` while an old shared job stays
-  active, and prior frozen identities lacking those fields fail closed for
-  shared reuse and reconstruction.
+  `D/home`. Components are validated against traversal and symlink escapes.
+  Homes are keyed by authenticated client, persist across jobs and generations,
+  and are never copied, chowned or deleted by rebuilds. `clean_home` is a safe
+  relative subdirectory below the private home; shared jobs reject it. The
+  frozen deployment identity stores the actual fields (target, queue,
+  environment, partition, generation, runtime, image/GPU/build/architecture,
+  account/root/clean inputs, pin, storage/home and resolved paths, recipe build
+  revision, container key), not the requested effective resource vector.
+  `container.host_home` and target `clean_home` are normalized policy inputs;
+  rotating either reports `settings_conflict`/`shared_profile_conflict` while
+  an old shared job stays active, and prior frozen identities lacking those
+  fields fail closed for shared reuse and reconstruction.
 - Container account precedence is local environment > same-named recipe >
   target `container_user` > gateway `COMPUTEMCP_SSH_USER` > `ubuntu`. The route
   login `user` is unchanged. The effective account must be a valid non-root
@@ -768,7 +750,10 @@ D/home/shared/                                         default shared home
   prepare and configure acquire the writable-sandbox lock before generation,
   build, configure or home writes and honor an inherited held-lock descriptor,
   so a second concurrent writer exits 75 before build/start and leaves
-  writable, home and template files unchanged. The Dropbear host key is
+  writable, home and template files unchanged. A direct v2 container start
+  holds the writable-sandbox lock through a detached lock holder that inherits
+  the open descriptor until the container exits or `stop` runs; the holder
+  exits when the instance disappears or the runtime pid file shows exit. The Dropbear host key is
   generated inside the staging build sandbox, immediately moved to
   operator-only `<image-dir>/identity/dropbear_ed25519_host_key` (`0700`
   directory, `0600` regular non-symlink key) and deleted from the sandbox; the
@@ -835,8 +820,7 @@ D/home/shared/                                         default shared home
   deployment digest while generation reuse stays possible; old jobs reattach
   only through their stored identity. The helper advertises
   `build_manifest_v2`; old frozen settings without all three
-  `COMPUTEMCP_BUILD_*` keys stay legacy v1 manifest compatible for old-job
-  reattach, while mixed/partial sets fail closed.
+  `COMPUTEMCP_BUILD_*` keys fail closed as mixed/partial sets.
 - Host-key trust: route trust is separate from container deployment trust.
   Queue-local environments own `host_key_sha256` (never inherited from target
   or recipe). `host_key_check = "accept-new"` with no target pin/known_hosts
@@ -892,14 +876,14 @@ D/home/shared/                                         default shared home
   `build_manifest_v2`, `managed_binding_v1`, a matching `renderer_revision`,
   an exact `inspect_kinds` set or matching parser v4 contracts as required by
   the operation, canonical actions fail closed with `unsupported` /
-  `unsupported_capability` and no numeric/legacy fallback.
+  `unsupported_capability` and no numeric fallback.
 - Queue limits and locked presets are operator config only and require no
-  helper/mux/bundle protocol change. Config v2 is required for all managed
-  Slurm policy; there is no migration tool, so write config v2 fresh. Setup
+  helper/mux/bundle protocol change. Config v2 is required for every gateway
+  configuration; there is no migration tool, so write config v2 fresh. Setup
   and drafts write nested `[targets.T.queues.Q.limits]` tables only: setup
   preserves explicit pins (the wizard keeps omitted per-node caps omitted) and
-  drafts write computed caps explicitly. The complete five-key flat form stays
-  readable, while mixed/partial forms are rejected. Preset definitions and
+  drafts write computed caps explicitly. Flat or sibling cap forms stay
+  rejected. Preset definitions and
   client grants live only in the v2 entry/root include layer and
   `[clients.<id>]`; setup can
   render them optionally, config writers/pin/append paths preserve them or fail
@@ -925,17 +909,19 @@ D/home/shared/                                         default shared home
   over-long paths before writing; `--bootstrap` snapshots existing config,
   token, `operator.token` and target include files and restores overwritten
   content/mode on failure, removing only files created by that run, including
-  with `--force` and malformed token files. Every rendered memory quantity is
-  an exact whole-MiB quantity emitted as canonical quoted `"<MiB>M"`
-  (pool/partition, queue limits/node, test policy, environment, target node
-  and commented node hint); zero pool-partition and client `resource_limits`
-  memory is rendered as the quoted string `"0"` and round-trips through the
-  loader, while queue/test memory caps require at least 1 MiB. Resource-limit
+  with `--force` and malformed token files. Every rendered pool/partition/queue/test/node memory quantity is an exact
+  whole-MiB quantity emitted as canonical quoted `"<MiB>M"` (pool/partition,
+  queue limits/node, test policy, environment, target node and commented node
+  hint); positive client `resource_limits.max-total-memory` renders as integer
+  MiB, and zero pool-partition/client memory renders as the quoted string
+  `"0"` and round-trips through the loader, while queue/test memory caps
+  require at least 1 MiB. Resource-limit
   writers accept zero
   or whole-MiB memory strings for `max-total-memory`, reject unknown dimensions,
-  validate literal pool names and cap integer counts at the policy count bound;
-  effective pool limits take the minimum across pool maximum, partition cap and
-  client `resource_limits`. Target and queue-local `.node.memory` must be
+  validate literal pool names and cap integer counts at the pool maximum and
+  policy count bound; a client value above a partition cap is accepted and
+  clamped, with effective limits taking `min(pool maximum, partition cap, client
+  resource_limits)`. Target and queue-local `.node.memory` must be
   non-empty memory strings (a bare TOML integer is rejected), and manual Slurm option
   values reject floats, tables, dates, `null` and arrays containing bool or
   float at config load and render. Client-append writers restore the original
@@ -946,10 +932,12 @@ D/home/shared/                                         default shared home
   Config writers quote literal dotted identifiers as TOML key components and
   update a root `include` key even when it is indented, multiline without a
   trailing comma, or basic/literal quoted.
-  `computeMCP-gateway --bootstrap --config-version 2` selects config v2; the
-  default remains the base legacy non-policy schema.
+  `computeMCP-gateway --bootstrap` always writes config v2 with
+  `config-version = 2` and explicit access trees.
 - Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
-  (default 86400, range 1..2592000) forwarded only to OBSERVE. Sites enabling
+  (default 86400, range 1..2592000) forwarded only to no-ID OBSERVE binding
+recovery; known-ID accounting uses exact `-j` user/cluster with no lookback.
+Sites enabling
   recovery must set `AccountingStoreFlags=job_comment` so `sacct` retains the
   binding comment and run the `TZ=UTC` / zone-less `sacct` canary; an
   out-of-window job fails closed as `binding_not_found` with the charge kept.
@@ -964,16 +952,16 @@ cluster match), gateway helper environment wiring
 (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
 `COMPUTEMCP_SLURM_CONF`), `HOME` derivation and stripped inherited `SLURM_*`,
 `AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
-federated `sacct` `--clusters`/`--local` scoping, `sinfo`/`squeue`
-`--clusters=<cluster>` and `sacctmgr where cluster=<cluster>` filtering through
-all INSPECT operations, the `Cluster` column and
-recovery conflict handling, `container.host_home` and target `clean_home`
+federated `sacct` `--clusters`/`--local` scoping, accounting/`own_associations`
+cluster scoping, unscoped `sinfo -a`/`squeue --all` discovery, the `Cluster`
+column and recovery conflict handling, `container.host_home` and target `clean_home`
 deployment identity rotation with shared-reuse conflict and fail-closed prior
 identities,
-writable-sandbox locks during login prepare and configure, filesystem flock
-support with token/inode fencing and live-local-pid lease authority, the
-legacy helper `--jobs --all --states=all` query and accounting fallback on
-hidden partitions/states, OBSERVE/CANCEL 905 s client deadline, container
+writable-sandbox locks during login prepare and configure plus the detached
+holder for direct container starts, filesystem flock support with token/inode
+fencing and live-local-pid lease authority, hidden partition/state visibility
+and array/step fail-closed handling, known-ID exact accounting versus no-ID
+lookback recovery, OBSERVE/CANCEL 905 s client deadline, container
 POST-start cleanup and minimal-`PATH`
 failure propagation, parser v4 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
 corrected suffix flags with planned and degraded capacity, sinfo row isolation
