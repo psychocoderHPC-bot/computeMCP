@@ -1185,7 +1185,7 @@ def test_cross_process_mutate_record_compare_and_set(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R3-MED1: shared creation is not gated by private target/queue/env slots
+# shared creation is not gated by private target/queue/environment slots
 # ---------------------------------------------------------------------------
 
 
@@ -1265,7 +1265,7 @@ def test_shared_creation_allowed_with_private_slots_full_and_preview_parity(
 
 
 # ---------------------------------------------------------------------------
-# R2-MED6: stop rechecks durable terminal state around awaits
+# stop rechecks durable terminal state around awaits
 # ---------------------------------------------------------------------------
 
 

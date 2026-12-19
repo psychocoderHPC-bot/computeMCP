@@ -3182,6 +3182,70 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
         await env3.harness.close()
 
 
+async def test_job_release_conflicts_while_dispatch_lease_is_live(tmp_path):
+    env = await open_managed_gateway(tmp_path, open_route=False)
+    try:
+        gw = env.gw
+        auth_client = gw.auth.authenticate_bearer("Bearer tok-a")
+        plan_input = gw._managed_plan_input(
+            "rosi",
+            auth_client,
+            kind="private",
+            queue="short",
+            request_id="release-inflight",
+        )
+        snapshot = gw._policy_snapshot()
+        from compute_mcp.slurm_policy import resolve_effective_plan
+
+        plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+        manager = gw._ensure_jobs()
+        admission = manager.store.reserve_intent(
+            snapshot,
+            plan_input,
+            plan,
+            now=manager._now(),
+            settings_factory=gw._managed_settings_factory,
+        )
+        assert admission.status == "reserved"
+        decision = manager.store.authorize_dispatch(
+            admission.record.job_id,
+            admission.dispatch_token or "",
+            snapshot,
+            now=manager._now(),
+        )
+        assert decision.status == jobs.ADMISSION_RESERVED
+        job_id = admission.record.job_id
+        before = manager.store.load_submission(job_id)
+        assert jobs._submission_dispatch_in_flight(before) is True
+        http = await managed_client(gw)
+        try:
+            conflict = await http.post(
+                f"/v1/jobs/{job_id}/release",
+                headers=auth("tok-admin"),
+                json={
+                    "reason": "operator claims absent",
+                    "confirm_absent": True,
+                    "scheduler_evidence": "squeue/sacct: no row",
+                },
+            )
+            assert conflict.status == 409, await conflict.text()
+            assert (await conflict.json())["code"] == "conflict"
+            record = gw.job_store.load_record(job_id)
+            assert record.state == jobs.SUBMITTING
+            assert record.slurm_job_id is None
+            assert record.charged is True
+            after = manager.store.load_submission(job_id)
+            assert after["dispatch_lease"]["dispatch_owner"] == (
+                before["dispatch_lease"]["dispatch_owner"]
+            )
+            assert env.helper.submission_requests == 0
+        finally:
+            await http.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
 async def test_job4_uncertain_submit_wakes_monitor_for_lone_no_id_record(
     tmp_path,
 ):

@@ -1277,7 +1277,7 @@ def test_alias_quota_race_cross_process_reserves_exactly_once(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R2-MED5: malformed schema-4 records fail closed on load
+# malformed schema-4 records fail closed on load
 # ---------------------------------------------------------------------------
 
 
@@ -1358,7 +1358,7 @@ def test_schema4_from_dict_rejects_missing_token_binding_and_target_metadata(
 
 
 # ---------------------------------------------------------------------------
-# R2-HIGH3: retargeted alias keeps stored jobs visible and isolates counters
+# retargeted alias keeps stored jobs visible and isolates counters
 # ---------------------------------------------------------------------------
 
 

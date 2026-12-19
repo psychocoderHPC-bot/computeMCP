@@ -756,7 +756,7 @@ def managed_helper_results(
 
 
 # ---------------------------------------------------------------------------
-# CR2-capable fake helper/harness (ADD ATTACH/DETACH without editing fakes)
+# Managed-lifecycle-capable fake helper/harness (ADD ATTACH/DETACH without editing fakes)
 # ---------------------------------------------------------------------------
 
 _LIFECYCLE_CAPABILITIES = (
@@ -771,7 +771,7 @@ _LIFECYCLE_CAPABILITIES = (
 
 
 class LifecycleRecordingSlurmHelper(RecordingSlurmHelper):
-    """Recording helper that also accepts CR2 ``ATTACH``/``DETACH`` ops."""
+    """Recording helper that also accepts ``ATTACH``/``DETACH`` ops."""
 
     def __init__(
         self,
@@ -1620,7 +1620,7 @@ def make_managed_bundle_with_stub(
 ) -> Path:
     """Copy the shipped bundle and replace its login provision script.
 
-    The stub exercises the CR2 helper protocol (prepare writes a protected
+    The stub exercises the managed helper protocol (prepare writes a protected
     per-job settings file; attach publishes ready/container.port and a relay
     ENDPOINT; detach is a no-op) without running a real container runtime.
     """

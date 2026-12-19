@@ -2070,7 +2070,7 @@ class LifecycleRequest:
     scheduler_id: str | None = None
     correlation_token: str | None = None
     rounded_walltime_minutes: int | None = None
-    # CR1 additive SUBMIT fields (helper protocol 1 schema).  The optional
+    # Additive SUBMIT fields (helper protocol 1 schema).  The optional
     # renderer_revision/constraints fields let callers carry the rendered plan
     # context for local validation; the v1 helper rejects them as unknown
     # fields on the wire, so the client validates them locally and transmits
@@ -2079,7 +2079,7 @@ class LifecycleRequest:
     sbatch_script: bytes | str | None = None
     renderer_revision: str | None = None
     constraints: TestConstraints | Mapping[str, object] | None = None
-    # CR2 additive managed lifecycle fields.
+    # Additive managed lifecycle fields.
     settings: Mapping[str, str] | None = None
     settings_path: str | None = None
     timeout_s: int | None = None

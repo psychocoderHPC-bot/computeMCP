@@ -585,7 +585,7 @@ def test_test_only_verify_rejects_protocol_tampering():
 
 
 # ---------------------------------------------------------------------------
-# verify_rendered_plan invariants and CR2 submit binding
+# verify_rendered_plan invariants and bound submit rendering
 # ---------------------------------------------------------------------------
 
 def test_verify_rendered_plan_checks_fixed_options_mappings_uniqueness_bounds():

@@ -2611,7 +2611,7 @@ def test_helper_gres_parser_distinguishes_count_from_type():
 
 
 # ---------------------------------------------------------------------------
-# CR2 managed lifecycle: settings preparation, attach/detach, fail-closed
+# Managed lifecycle: settings preparation, attach/detach, fail-closed
 # ---------------------------------------------------------------------------
 
 

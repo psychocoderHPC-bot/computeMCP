@@ -710,7 +710,7 @@ class JobRecord:
     uncertainty_code: str | None = None
     owner_bucket: str | None = None
     shared: bool = False
-    # -- additive CR2 frozen managed binding/settings fields ---------------
+    # -- additive frozen managed binding/settings fields -------------------
     settings: dict[str, str] = field(default_factory=dict)
     settings_path: str | None = None
     rendered_sbatch_argv: tuple[str, ...] = ()
@@ -729,7 +729,7 @@ class JobRecord:
     preset_binding_digest: str | None = None
     preset_lock_digest: str | None = None
     preset_parent_chain: tuple[str, ...] = ()
-    # -- additive remediation fields (schema 1/2/3/4 compatible) ------------
+    # -- additive compatibility fields (schema 1/2/3/4) ---------------------
     revision: int = 0
     scheduler_status: str | None = None
     scheduler_code: str | None = None

@@ -112,7 +112,7 @@ _ALLOWED_OVERRIDE_KEYS = (
     "mem-per-node",
     "mode",
 )
-#: Canonical managed submission binding (CR2).  The helper requires
+#: Canonical managed submission binding.  The helper requires
 #: ``--comment=<correlation_token>`` and a trusted script bound to the protected
 #: per-job settings path; the bonded rendering is the only wire-valid SUBMIT
 #: argv for managed targets.
@@ -1572,7 +1572,7 @@ class RenderedPlan:
     renderer_revision: str
     plan_digest: str
     mode: str | None = None
-    # Additive CR2 per-job binding fields.  ``None`` for a plan template or a
+    # Additive per-job binding fields.  ``None`` for a plan template or a
     # test-only rendering; all three are set on a canonical managed submission.
     managed_job_id: str | None = None
     correlation_token: str | None = None

@@ -5663,14 +5663,62 @@ async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
             json={"reason": "operator cleanup"},
         )
         assert denied.status == 404, await denied.text()
+        denied_body = await denied.text()
         missing = await client.post(
             "/v1/jobs/" + "job-" + "0" * 32 + "/release",
             headers=auth("scoped-token"),
             json={"reason": "operator cleanup"},
         )
         assert missing.status == 404
+        # Foreign-denied and unknown job ids produce the same 404 body.
+        assert await missing.text() == denied_body
         assert store.load_record(job_id).state != jobcore.TERMINAL
         assert store.load_submission(job_id)["status"] == "intent"
+
+        # The administrator target ACL is authorized before body validation:
+        # malformed or non-object JSON from a scoped admin still returns the
+        # same 404 instead of a 400 parse error.
+        json_headers = {**auth("scoped-token"), "Content-Type": "application/json"}
+        for kwargs in (
+            {"data": "{not-json", "headers": json_headers},
+            {"json": [], "headers": auth("scoped-token")},
+        ):
+            rejected = await client.post(
+                f"/v1/jobs/{job_id}/release", **kwargs
+            )
+            assert rejected.status == 404, await rejected.text()
+            assert await rejected.text() == denied_body
+        assert store.load_record(job_id).state != jobcore.TERMINAL
+
+        # An in-ACL target admin reaches body validation and gets 400 for
+        # malformed JSON, a non-object body, and missing/blank reasons.
+        admin_headers = {
+            **auth("target-admin-token"),
+            "Content-Type": "application/json",
+        }
+        malformed = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=admin_headers,
+            data="{not-json",
+        )
+        assert malformed.status == 400, await malformed.text()
+        assert (await malformed.json())["code"] == "invalid_request"
+        non_object = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("target-admin-token"),
+            json=[],
+        )
+        assert non_object.status == 400, await non_object.text()
+        assert (await non_object.json())["code"] == "invalid_request"
+        for payload in ({}, {"reason": "   "}, {"reason": None}):
+            bad_reason = await client.post(
+                f"/v1/jobs/{job_id}/release",
+                headers=auth("target-admin-token"),
+                json=payload,
+            )
+            assert bad_reason.status == 400, await bad_reason.text()
+            assert (await bad_reason.json())["code"] == "invalid_request"
+        assert store.load_record(job_id).state != jobcore.TERMINAL
 
         allowed = await client.post(
             f"/v1/jobs/{job_id}/release",

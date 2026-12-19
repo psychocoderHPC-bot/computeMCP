@@ -17,6 +17,7 @@ import errno
 import json
 import multiprocessing
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -1687,7 +1688,7 @@ def test_terminal_state_fixtures_requeue_delayed_accounting_release_once(
 
 
 # ---------------------------------------------------------------------------
-# R2-HIGH1: in-flight submit gate and late ack quarantine
+# In-flight submit gate and late acknowledgement quarantine
 # ---------------------------------------------------------------------------
 
 
@@ -1843,7 +1844,7 @@ async def test_late_ack_reopens_released_terminal_record_for_reconciliation(
 
 
 # ---------------------------------------------------------------------------
-# R15: authorization save failure and reconcile/authorization interleaving
+# Authorization save failure and reconcile/authorization interleaving
 # ---------------------------------------------------------------------------
 
 
@@ -2074,3 +2075,85 @@ def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
     lease = submission.get("dispatch_lease")
     assert isinstance(lease, dict) and lease.get("dispatch_owner")
     assert jobs._submission_dispatch_in_flight(submission) is True
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "dead_pid",
+        "changed_start_ticks",
+        "boot_id",
+        "remote_lease_expired",
+    ],
+)
+def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
+    tmp_path, branch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+
+    def seed_stale_submission(request_id):
+        request = PlanInput(
+            principal="A",
+            target="rosi",
+            queue="short",
+            request_id=request_id,
+        )
+        plan = resolve_effective_plan(snapshot, request, mode="submit")
+        admission = store.reserve_intent(snapshot, request, plan, now=100.0)
+        assert admission.status == "reserved"
+        decision = store.authorize_dispatch(
+            admission.record.job_id,
+            admission.dispatch_token,
+            snapshot,
+            now=101.0,
+        )
+        assert decision.status == jobs.ADMISSION_RESERVED
+        job_id = admission.record.job_id
+        submission = store.load_submission(job_id)
+        assert jobs._submission_dispatch_in_flight(submission) is True
+        lease = dict(submission["dispatch_lease"])
+        if branch == "dead_pid":
+            lease["pid"] = 2_000_000_000
+        elif branch == "changed_start_ticks":
+            assert isinstance(lease.get("start_ticks"), int)
+            lease["start_ticks"] = lease["start_ticks"] + 1
+        elif branch == "boot_id":
+            lease["boot_id"] = "previous-boot-id"
+        else:
+            lease["host"] = "remote-host"
+            lease["lease_until"] = time.time() - 60.0
+        submission["dispatch_lease"] = lease
+        store.save_submission(job_id, submission)
+        assert (
+            jobs._submission_dispatch_in_flight(store.load_submission(job_id))
+            is False
+        )
+        return job_id
+
+    release_id = seed_stale_submission(f"stale-release-{branch}")
+    released = asyncio.run(
+        manager.operator_release(
+            release_id,
+            reason="dispatch process is gone",
+            operator="admin",
+            scheduler_evidence="squeue/sacct: no row",
+            confirmed_absent=True,
+        )
+    )
+    assert released.state == jobs.TERMINAL
+    assert released.terminal_reason == "operator_released_absent"
+    assert released.charged is False
+    assert store.load_submission(release_id)["status"] == "released"
+
+    reconcile_id = seed_stale_submission(f"stale-reconcile-{branch}")
+    report = asyncio.run(manager.reconcile_job(reconcile_id))
+    assert report.uncertain == 1
+    reconciled = store.load_record(reconcile_id)
+    assert reconciled.state == jobs.SUBMISSION_UNKNOWN
+    assert reconciled.slurm_job_id is None
+    assert reconciled.charged is True
+    assert scheduler.submit_calls == 0

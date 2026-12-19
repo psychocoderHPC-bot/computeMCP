@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1381,7 +1382,7 @@ async def test_legacy_scheduler_string_adapter_still_receives_scoped_id(tmp_path
 
 
 def test_corrupt_empty_and_unreadable_lock_files_are_stale_and_recovered(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
@@ -1406,17 +1407,32 @@ def test_corrupt_empty_and_unreadable_lock_files_are_stale_and_recovered(
         assert not lock_path.exists()
 
     # Unreadable lock content is corrupt (not missing) and recovers.
+    # Simulate the read failure so the test also runs as root.
     lock_path.write_text(json.dumps({"token": "unreadable"}), encoding="utf-8")
-    os.chmod(lock_path, 0o000)
+    unreadable_stat = os.lstat(lock_path)
+    original_open = open
+
+    def guarded_open(file, *args, **kwargs):
+        if Path(file) == lock_path:
+            try:
+                current = os.lstat(lock_path)
+            except FileNotFoundError:
+                current = None
+            if current is not None and (
+                current.st_dev,
+                current.st_ino,
+            ) == (unreadable_stat.st_dev, unreadable_stat.st_ino):
+                raise PermissionError(errno.EACCES, "Permission denied", str(file))
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    assert store.lock_is_stale(job_id) is True
+    acquired = store.acquire_lock(job_id, timeout=0.5)
     try:
-        if os.access(lock_path, os.R_OK):
-            pytest.skip("test requires a non-root user")
-        assert store.lock_is_stale(job_id) is True
-        acquired = store.acquire_lock(job_id, timeout=0.5)
-        acquired.release()
+        assert store.lock_is_stale(job_id) is False
     finally:
-        if lock_path.exists():
-            os.chmod(lock_path, 0o600)
+        acquired.release()
+    assert not lock_path.exists()
 
 
 def test_stale_lock_cleanup_is_inode_safe_when_instance_replaced(tmp_path):

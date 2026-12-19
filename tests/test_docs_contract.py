@@ -44,6 +44,7 @@ NEW_CLI_COMMANDS = (
     "target-draft",
     "target-sbatch-test",
     "job-diagnose",
+    "job-release",
     "draft-export",
     "installer-preview",
     "installer-apply",
@@ -295,6 +296,7 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
         },
         "slurm-inspect": {"--queue", "--job-id", "--partition", "--cursor"},
         "job-diagnose": set(),
+        "job-release": {"--reason", "--scheduler-evidence", "--confirm-absent"},
         "draft-export": {
             "--revision",
             "--owner",
@@ -346,6 +348,9 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
         "--draft-id",
         "--revision",
         "--expected-revision",
+        "--reason",
+        "--scheduler-evidence",
+        "--confirm-absent",
     ):
         assert flag in operations
 
@@ -1372,3 +1377,31 @@ def test_no_review_migration_or_v1_policy_leftovers_in_docs_examples_and_config(
             assert not re.search(_COMMIT_SHA_PATTERN, line), (
                 f"{where}: internal commit SHA in tracked doc/config: {line.strip()}"
             )
+
+
+_SOURCE_TEST_REVIEW_PATTERNS = (
+    r"review[- ]remediation",
+    r"/tmp/alpaka",
+    r"\bDEF-\d+\b",
+    r"\bcm-slurm-\d+\b",
+    r"\bR[0-9]+\b",
+    r"\bCR[12]\b",
+)
+
+
+def test_no_review_round_labels_in_source_and_tests():
+    self_path = Path(__file__).resolve()
+    paths = [
+        *sorted((REPO / "src").rglob("*.py")),
+        *sorted((REPO / "tests").rglob("*.py")),
+    ]
+    for path in paths:
+        if path.resolve() == self_path:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            for pattern in _SOURCE_TEST_REVIEW_PATTERNS:
+                assert not re.search(pattern, line), (
+                    f"{path.relative_to(REPO)}:{line_no}: review-round "
+                    f"label matching {pattern!r}: {line.strip()}"
+                )

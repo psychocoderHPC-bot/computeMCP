@@ -70,11 +70,36 @@ def make_target(name, ssh_targets, host_key="SHA256:abcdefghijklmnopqrstuvwxyz01
     )
 
 
+def _free_port_block(width):
+    """Return the base of ``width`` currently free consecutive loopback ports."""
+    for _ in range(200):
+        with socket.socket() as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            base = probe_sock.getsockname()[1]
+        if base + width - 1 > 65535:
+            continue
+        held = []
+        try:
+            for port in range(base, base + width):
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", port))
+                held.append(sock)
+        except OSError:
+            continue
+        finally:
+            for sock in held:
+                sock.close()
+        return base
+    raise RuntimeError("no free loopback port block available")
+
+
 def test_allocate_loopback_port_avoids_reserved():
-    ssh = SSHConfig(internal_port_min=31000, internal_port_max=31005)
+    base = _free_port_block(6)
+    ssh = SSHConfig(internal_port_min=base, internal_port_max=base + 5)
     reserved = set()
     ports = [allocate_loopback_port(ssh, reserved) for _ in range(6)]
     assert len(set(ports)) == 6
+    assert set(ports) <= set(range(base, base + 6))
     with pytest.raises(TunnelError):
         allocate_loopback_port(ssh, reserved)
 

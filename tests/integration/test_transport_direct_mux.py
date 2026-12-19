@@ -153,7 +153,7 @@ async def test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell
 async def test_t01_real_helper_submit_protocol_flags_effective_argv(
     tmp_path, fake_slurm_env
 ):
-    """T01 real bundled helper SUBMIT carries CR2 protocol flags and binding.
+    """T01 real bundled helper SUBMIT carries managed protocol flags and binding.
 
     The shipped helper enforces the canonical --comment/--job-name/--parsable
     argv and a prepare-created protected settings file before invoking sbatch.
@@ -351,7 +351,7 @@ async def test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_p
             assert job["state"] == "pending"
             assert env.helper.real_submissions == 1
             assert env.helper.submission_requests == 1
-            # CR2: the persisted binding carries canonical protocol flags and
+            # The persisted binding carries canonical protocol flags and
             # frozen per-job settings under the target storage root.
             record = env.gw.job_store.load_record(job_id)
             assert record.has_managed_binding is True

@@ -2739,7 +2739,7 @@ def test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest():
 
 
 # ---------------------------------------------------------------------------
-# CR2: managed binding settings and ATTACH/DETACH typed transport
+# Managed binding settings and ATTACH/DETACH typed transport
 # ---------------------------------------------------------------------------
 
 
