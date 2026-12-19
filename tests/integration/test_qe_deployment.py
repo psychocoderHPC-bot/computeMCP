@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE07/QE08/QE16/QE17/QE18 deployment path, account, root and home tests.
+"""Deployment path, account, root and home tests.
 
 Combines the real config loader, a real Gateway TestServer (HTTP, gatewayctl
 MCP surfaces), the direct/mux managed transport harness and the shipped
@@ -276,12 +276,12 @@ def _shell_env_from_settings(settings: dict, tools, tmp_path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# QE07
+# Isolated deployments, pin rotation, reattach
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
-async def test_qe07_same_recipe_two_queues_pin_rotation_generation_reattach_direct_mux(
+async def test_same_recipe_two_queues_pin_rotation_generation_reattach_direct_mux(
     tmp_path, mode
 ):
     path, _cfg, _target, tokens = _fixture(tmp_path)
@@ -458,11 +458,11 @@ async def test_qe07_same_recipe_two_queues_pin_rotation_generation_reattach_dire
 
 
 # ---------------------------------------------------------------------------
-# QE08
+# Hooks, build separation and side-effect freedom
 # ---------------------------------------------------------------------------
 
 
-async def test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hooks(
+async def test_login_compute_hooks_build_paths_preview_test_never_runs_hooks(
     tmp_path,
 ):
     path, cfg, target, tokens = _fixture_with_q1_test(tmp_path / "cfg")
@@ -542,7 +542,7 @@ async def test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hook
                 json={
                     "queue": "q1",
                     "environment": "dev",
-                    "request_id": "qe08-submit",
+                    "request_id": "submit-1",
                 },
             )
             assert submit.status == 200, await submit.text()
@@ -623,7 +623,7 @@ async def test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hook
         tools_dir,
         {
             "protocol_version": 1,
-            "request_id": "qe08-inspect",
+            "request_id": "inspect-1",
             "op": "INSPECT",
             "kind": "partitions",
             "filters": {
@@ -642,7 +642,7 @@ async def test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hook
         tools_dir,
         {
             "protocol_version": 1,
-            "request_id": "qe08-test",
+            "request_id": "test-1",
             "op": "TEST_ONLY",
             "plan_digest": D.PLAN_DIGEST,
             "renderer_revision": "computemcp-slurm-renderer-v1",
@@ -741,11 +741,11 @@ async def test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hook
 
 
 # ---------------------------------------------------------------------------
-# QE16
+# Account precedence and manifest binding
 # ---------------------------------------------------------------------------
 
 
-async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fail_closed(
+async def test_container_account_precedence_two_accounts_route_unchanged_fail_closed(
     tmp_path, monkeypatch
 ):
     path, cfg, target, tokens = _fixture(tmp_path / "cfg")
@@ -1054,7 +1054,7 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
             },
         )
 
-    attached = attach("qe16-attach-ok", wire_settings)
+    attached = attach("attach-ok", wire_settings)
     assert attached["status"] == "ok", attached
     assert attached["code"] == "attached"
     tampered = dict(manifest_payload)
@@ -1062,7 +1062,7 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
     Path(layout.manifest_path).write_text(
         json.dumps(tampered, sort_keys=True) + "\n", encoding="utf-8"
     )
-    mismatched = attach("qe16-attach-tampered", wire_settings)
+    mismatched = attach("attach-tampered", wire_settings)
     assert mismatched["status"] == "unavailable", mismatched
     assert mismatched["code"] == "deployment_mismatch"
     Path(layout.manifest_path).write_text(
@@ -1070,7 +1070,7 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
     )
     other_account = dict(wire_settings)
     other_account["COMPUTEMCP_SSH_USER"] = "runner"
-    account_mismatch = attach("qe16-attach-account", other_account)
+    account_mismatch = attach("attach-account", other_account)
     assert account_mismatch["status"] == "unavailable", account_mismatch
     assert account_mismatch["code"] == "deployment_mismatch"
     Path(layout.manifest_path).unlink()
@@ -1079,7 +1079,7 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
         tools,
         {
             "protocol_version": 1,
-            "request_id": "qe16-detach",
+            "request_id": "detach-1",
             "op": "DETACH",
             "plan_digest": D.PLAN_DIGEST,
             "managed_job_id": "job-1",
@@ -1098,11 +1098,11 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
 
 
 # ---------------------------------------------------------------------------
-# QE17
+# home_base, clean_home, shared, traversal and rebuild
 # ---------------------------------------------------------------------------
 
 
-async def test_qe17_home_base_clean_home_shared_clean_home_traversal_rebuild(
+async def test_home_base_clean_home_shared_clean_home_traversal_rebuild(
     tmp_path,
 ):
     path, cfg, target, tokens = _fixture(tmp_path / "cfg")
@@ -1338,7 +1338,7 @@ async def test_qe17_home_base_clean_home_shared_clean_home_traversal_rebuild(
             # Rebuild keeps persistent home data under the same home path.
             for record in env.gw.job_store.scan():
                 env.gw.job_store.record_terminal(
-                    record.job_id, "qe17_cleanup"
+                    record.job_id, "cleanup-1"
                 )
             rebuild_text = B._config_text(
                 tmp_path / "cfg", dev_image="docker://ubuntu:24.04-v2"
@@ -1420,11 +1420,11 @@ async def test_qe17_home_base_clean_home_shared_clean_home_traversal_rebuild(
 
 
 # ---------------------------------------------------------------------------
-# QE18
+# Clean vs fakeroot, digest and isolation
 # ---------------------------------------------------------------------------
 
 
-async def test_qe18_clean_fakeroot_override_digest_immutable_isolation_concurrency(
+async def test_clean_fakeroot_override_digest_immutable_isolation_concurrency(
     tmp_path,
 ):
     path, cfg, target, tokens = _fixture(tmp_path / "cfg")
@@ -1887,7 +1887,7 @@ async def test_job_dial_target_captures_final_ssh_username_direct_mux_reload_evi
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
-async def test_qe16_pending_trust_job_refused_then_operator_binds_once_direct_mux_restart(
+async def test_pending_trust_job_refused_then_operator_binds_once_direct_mux_restart(
     tmp_path, mode
 ):
     path, cfg, _target, tokens = _fixture(

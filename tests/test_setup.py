@@ -1896,7 +1896,7 @@ def test_render_target_block_rejects_invalid_deployment_paths(field, value):
 
 
 # ---------------------------------------------------------------------------
-# Config v2 renderers, comments-only defaults, wizard add-target (QE01/QE04/QE22/QE23)
+# Config v2 renderers, comments-only defaults, wizard add-target
 # ---------------------------------------------------------------------------
 
 def _v2_target_answers(*, with_gpu_hidden: bool = False):
@@ -2046,7 +2046,7 @@ def _v2_grants():
     }
 
 
-def test_qe23_v2_wizard_renderers_roundtrip_exact_grants_and_no_secrets(tmp_path):
+def test_v2_wizard_renderers_roundtrip_exact_grants_and_no_secrets(tmp_path):
     from compute_mcp.config import load_config
     from compute_mcp.setup import (
         QueueEnvironmentAnswers,
@@ -2167,7 +2167,7 @@ def test_qe23_v2_wizard_renderers_roundtrip_exact_grants_and_no_secrets(tmp_path
     assert "alpaka-v2-token" not in render_v2_access_block("empty", _v2_grants())
 
 
-def test_qe23_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
+def test_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
     from compute_mcp.setup import (
         QueueEnvironmentAnswers,
         render_v2_access_block,
@@ -2450,7 +2450,7 @@ def test_qe23_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_pa
     assert "token" not in snippet
 
 
-def test_qe22_v2_comments_only_defaults_load_and_uncomment_as_valid_config(tmp_path):
+def test_v2_comments_only_defaults_load_and_uncomment_as_valid_config(tmp_path):
     answers = _full_target()
     block = render_target_file(answers, config_version=2)
     assert not any(
@@ -2547,7 +2547,7 @@ def test_qe22_v2_comments_only_defaults_load_and_uncomment_as_valid_config(tmp_p
     assert "token =" not in target_text
 
 
-def test_qe23_v2_add_target_detects_config_version_and_preserves_grants(tmp_path):
+def test_v2_add_target_detects_config_version_and_preserves_grants(tmp_path):
     answers = _v2_target_answers(with_gpu_hidden=True)
     write_target_file(tmp_path, answers, config_version=2)
     tokens = tmp_path / "tokens.toml"
@@ -2648,7 +2648,7 @@ def test_qe23_v2_add_target_detects_config_version_and_preserves_grants(tmp_path
     assert not (tmp_path / "systems" / "broken.toml").exists()
 
 
-def test_qe04_v2_effective_rights_unknown_principal_and_legacy_render_preserved(tmp_path):
+def test_v2_effective_rights_unknown_principal_and_legacy_render_preserved(tmp_path):
     from compute_mcp.setup import render_effective_rights
 
     answers = _v2_target_answers(with_gpu_hidden=True)
@@ -3409,9 +3409,10 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
     assert "docs/acceptance-matrix.md" not in (
         Path(__file__).resolve().parents[1] / "config.example.toml"
     ).read_text()
-    assert "QE01-QE23" not in (
-        Path(__file__).resolve().parents[1] / "config.example.toml"
-    ).read_text()
+    assert not re.search(
+        r"\bQE\d{2}\b",
+        (Path(__file__).resolve().parents[1] / "config.example.toml").read_text(),
+    )
 
     # The v2 example uses nested limits (no active flat caps) and keeps the
     # optional per-node ceilings discoverable as comments.

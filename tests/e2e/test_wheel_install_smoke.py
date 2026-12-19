@@ -23,12 +23,17 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def _run(argv, *, cwd=None, timeout=180):
+    env = dict(os.environ)
+    # Run the installed wheel in a clean interpreter environment; an inherited
+    # PYTHONPATH=src would shadow the venv package and defeat the smoke test.
+    env.pop("PYTHONPATH", None)
     return subprocess.run(
         [str(item) for item in argv],
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
 
 

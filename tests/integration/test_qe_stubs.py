@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE09/QE19/QE20 discovery-stub, offline draft and test-only tests.
+"""Discovery-stub, offline draft and test-only tests.
 
 The real loader, a real Gateway TestServer, gatewayctl subprocesses and MCP
 tools all run against a fake typed Slurm transport.  Stub drafts never emit a
@@ -106,11 +106,11 @@ def _assert_draft_artifacts(artifacts: dict, *, destination: str | None = None):
 
 
 # ---------------------------------------------------------------------------
-# QE09
+# Discovery stubs, drafts and pending trust
 # ---------------------------------------------------------------------------
 
 
-async def test_qe09_discoverable_non_submittable_draft_canonical_pending_trust_no_install_grants(
+async def test_discoverable_non_submittable_draft_canonical_pending_trust_no_install_grants(
     tmp_path,
 ):
     raw = _stub_raw()
@@ -228,11 +228,11 @@ async def test_qe09_discoverable_non_submittable_draft_canonical_pending_trust_n
 
 
 # ---------------------------------------------------------------------------
-# QE19
+# Empty stubs and environment selection
 # ---------------------------------------------------------------------------
 
 
-async def test_qe19_empty_stub_with_without_client_entry_no_allocation_test_implicit_env(
+async def test_empty_stub_with_without_client_entry_no_allocation_test_implicit_env(
     tmp_path,
 ):
     raw = _stub_raw()
@@ -444,11 +444,11 @@ async def test_qe19_empty_stub_with_without_client_entry_no_allocation_test_impl
 
 
 # ---------------------------------------------------------------------------
-# QE20
+# Stub test grants and activation
 # ---------------------------------------------------------------------------
 
 
-async def test_qe20_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit_grant(
+async def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit_grant(
     tmp_path,
 ):
     raw = _stub_raw()

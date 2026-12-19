@@ -1141,7 +1141,7 @@ def test_plan_summary_surfaces_account_per_stage():
 
 
 # ---------------------------------------------------------------------------
-# C04 / QE03: typed defaults merge, origins, explicit clearing and legacy parity
+# C04: typed defaults merge, origins, explicit clearing and legacy parity
 # ---------------------------------------------------------------------------
 
 def test_c04_merge_plan_defaults_precedence_and_origins():

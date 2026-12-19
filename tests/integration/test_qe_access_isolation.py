@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE04 access isolation, dotted aliases, wildcard and cache/pagination tests.
+"""Access isolation, dotted aliases, wildcard and cache/pagination tests.
 
 Two principals share one real Gateway TestServer backed by a real config file
 loader.  Queue-local and inherited environments, hidden names, dotted aliases,
@@ -20,7 +20,7 @@ import qe_helpers as Q
 H = Q.H
 
 
-async def test_qe04_two_users_inherited_dotted_wildcard_cache_pagination_no_disclosure(
+async def test_two_users_inherited_dotted_wildcard_cache_pagination_no_disclosure(
     tmp_path,
 ):
     raw = Q.v2_raw()

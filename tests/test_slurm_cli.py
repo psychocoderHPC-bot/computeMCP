@@ -1369,7 +1369,7 @@ def test_draft_export_writes_operator_artifacts_and_refuses_overwrite(
 
 
 def test_legacy_builder_payloads_unchanged_when_v2_arguments_omitted():
-    """C01/QE15 regression: v2 selectors are strictly additive."""
+    """C01 regression: v2 selectors are strictly additive."""
     from compute_mcp.slurm_cli import (
         build_draft_body,
         build_inspection_body,

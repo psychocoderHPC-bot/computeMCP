@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Gateway HTTP acceptance coverage for config v2 queue-local environments.
+"""Gateway HTTP coverage for config v2 queue-local environments.
 
-Named acceptance scenarios for QE01, QE02, QE03 (HTTP preview/render), QE04
-(policy HTTP), QE06 (concurrent gateway admission), QE13, QE14 (gateway parity
-and audit), QE15, QE16, QE18, QE19, QE20, QE21, QE22 and QE23.  Everything is
+Covers loader/capability/status, HTTP preview/render, policy HTTP isolation,
+concurrent gateway admission, replay and uncertainty, parity and audit, legacy
+contracts, account/root identity, discovery stubs, drafts and test-only
+grants, quota caps, split includes and enrollment approval.  Everything is
 offline: temporary configs/stores, synthetic fixtures and a fake typed Slurm
 transport.  No real scheduler, container, SSH route or network is contacted.
 """
@@ -350,11 +351,11 @@ def _jsonable(value):
 
 
 # ---------------------------------------------------------------------------
-# QE01 / QE02 / QE23: loader, capabilities, status, default environment
+# loader, capabilities, status, default environment
 # ---------------------------------------------------------------------------
 
 
-async def test_qe01_qe02_qe23_gateway_capabilities_status_default_env_and_hidden_names(
+async def test_gateway_capabilities_status_default_env_and_hidden_names(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -363,7 +364,7 @@ async def test_qe01_qe02_qe23_gateway_capabilities_status_default_env_and_hidden
     config_path.chmod(0o600)
     cfg = load_config(config_path)
     assert cfg.config_version == 2
-    # QE23: loader round-trips every grant and limit.
+    # loader round-trips every grant and limit.
     assert cfg.clients["alpaka"].slurm_policy.access["rosi"].max_jobs == 2
     q_v100 = cfg.clients["alpaka"].slurm_policy.access["rosi"].queues["q-v100"]
     assert set(q_v100.environments) == {"development", "benchmark"}
@@ -482,7 +483,7 @@ async def test_qe01_qe02_qe23_gateway_capabilities_status_default_env_and_hidden
         await client.close()
         await env.gw.stop()
 
-    # QE02: exactly one local environment is the implicit default.
+    # exactly one local environment is the implicit default.
     single = gateway_raw()
     del single["targets"]["rosi"]["queues"]["q-h100"]["default-environment"]
     single_env = await open_gateway(tmp_path, raw=single, state_name="state-single")
@@ -500,7 +501,7 @@ async def test_qe01_qe02_qe23_gateway_capabilities_status_default_env_and_hidden
         await single_client.close()
         await single_env.gw.stop()
 
-    # QE02: an unauthorized default fails closed and never falls back.
+    # an unauthorized default fails closed and never falls back.
     unauthorized = gateway_raw()
     unauthorized["clients"]["restricted"]["access"]["rosi"]["queues"]["q-v100"] = {
         "environments": ["benchmark"],
@@ -532,7 +533,7 @@ async def test_qe01_qe02_qe23_gateway_capabilities_status_default_env_and_hidden
         await unauth_client.close()
         await unauth_env.gw.stop()
 
-    # QE02: multiple environments without a default are rejected at load.
+    # multiple environments without a default are rejected at load.
     missing_default = gateway_raw()
     del missing_default["targets"]["rosi"]["queues"]["q-v100"][
         "default-environment"
@@ -549,11 +550,11 @@ async def test_qe01_qe02_qe23_gateway_capabilities_status_default_env_and_hidden
 
 
 # ---------------------------------------------------------------------------
-# QE03: HTTP preview/render table, CPU-only, over-cap, full-node conflicts
+# HTTP preview/render table, CPU-only, over-cap, full-node conflicts
 # ---------------------------------------------------------------------------
 
 
-async def test_qe03_preview_render_table_cpu_only_caps_and_full_node_conflicts_http(
+async def test_preview_render_table_cpu_only_caps_and_full_node_conflicts_http(
     tmp_path,
 ):
     env = await open_gateway(tmp_path)
@@ -724,11 +725,11 @@ async def test_qe03_preview_render_table_cpu_only_caps_and_full_node_conflicts_h
 
 
 # ---------------------------------------------------------------------------
-# QE04: policy HTTP isolation, cache, wildcard and hidden disclosure
+# policy HTTP isolation, cache, wildcard and hidden disclosure
 # ---------------------------------------------------------------------------
 
 
-async def test_qe04_policy_http_two_users_environment_isolation_cache_and_no_disclosure(
+async def test_policy_http_two_users_environment_isolation_cache_and_no_disclosure(
     tmp_path,
 ):
     env = await open_gateway(tmp_path)
@@ -852,11 +853,11 @@ async def test_qe04_policy_http_two_users_environment_isolation_cache_and_no_dis
 
 
 # ---------------------------------------------------------------------------
-# QE06: concurrent gateway admission for the last queue slot
+# concurrent gateway admission for the last queue slot
 # ---------------------------------------------------------------------------
 
 
-async def test_qe06_gateway_concurrent_environment_admission_one_dispatch_after_restart(
+async def test_gateway_concurrent_environment_admission_one_dispatch_after_restart(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -942,11 +943,11 @@ async def test_qe06_gateway_concurrent_environment_admission_one_dispatch_after_
 
 
 # ---------------------------------------------------------------------------
-# QE21: caps inheritance, zero disables starts, lower caps, V100/H100 race
+# caps inheritance, zero disables starts, lower caps, V100/H100 race
 # ---------------------------------------------------------------------------
 
 
-async def test_qe21_gateway_caps_inheritance_zero_lower_caps_and_h100_limit(
+async def test_gateway_caps_inheritance_zero_lower_caps_and_h100_limit(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -1113,11 +1114,11 @@ async def test_qe21_gateway_caps_inheritance_zero_lower_caps_and_h100_limit(
 
 
 # ---------------------------------------------------------------------------
-# QE13: replay across reload, uncertainty, revocation and operator cleanup
+# replay across reload, uncertainty, revocation and operator cleanup
 # ---------------------------------------------------------------------------
 
 
-async def test_qe13_gateway_replay_reload_uncertainty_revocation_and_cleanup(
+async def test_gateway_replay_reload_uncertainty_revocation_and_cleanup(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -1309,11 +1310,11 @@ async def test_qe13_gateway_replay_reload_uncertainty_revocation_and_cleanup(
 
 
 # ---------------------------------------------------------------------------
-# QE14: HTTP parity with the resolver/inspection services and structured audit
+# HTTP parity with the resolver/inspection services and structured audit
 # ---------------------------------------------------------------------------
 
 
-async def test_qe14_gateway_http_parity_filtered_inventory_and_audit(
+async def test_gateway_http_parity_filtered_inventory_and_audit(
     tmp_path, caplog
 ):
     env = await open_gateway(tmp_path)
@@ -1419,12 +1420,12 @@ async def test_qe14_gateway_http_parity_filtered_inventory_and_audit(
             "/v1/targets/rosi/preview",
             headers={
                 **auth("tok-alpaka"),
-                "X-Correlation-ID": "corr-qe14-1",
+                "X-Correlation-ID": "corr-1",
             },
             json={"queue": "q-v100", "environment": "development"},
         )
         assert resp.status == 200
-        assert resp.headers.get("X-Correlation-ID") == "corr-qe14-1"
+        assert resp.headers.get("X-Correlation-ID") == "corr-1"
         records = [
             json.loads(rec.getMessage().split(" ", 1)[1])
             for rec in caplog.records
@@ -1433,7 +1434,7 @@ async def test_qe14_gateway_http_parity_filtered_inventory_and_audit(
         assert records
         audit = records[-1]
         assert audit["event"] == "slurm_audit"
-        assert audit["correlation_id"] == "corr-qe14-1"
+        assert audit["correlation_id"] == "corr-1"
         assert audit["operation"] == "preview"
         assert audit["environment"] == "development"
         assert audit["deployment_id"].endswith(
@@ -1454,7 +1455,7 @@ async def test_qe14_gateway_http_parity_filtered_inventory_and_audit(
             "/v1/targets/rosi/sbatch",
             headers={
                 **auth("tok-alpaka"),
-                "X-Correlation-ID": "corr-qe14-submit",
+                "X-Correlation-ID": "corr-submit",
             },
             json={
                 "queue": "q-v100",
@@ -1470,7 +1471,7 @@ async def test_qe14_gateway_http_parity_filtered_inventory_and_audit(
             if rec.getMessage().startswith("slurm_audit ")
         ]
         audit = records[-1]
-        assert audit["correlation_id"] == "corr-qe14-submit"
+        assert audit["correlation_id"] == "corr-submit"
         assert audit["operation"] == "sbatch"
         assert audit["environment"] == "benchmark"
         assert audit["deployment_id"] == submitted["deployment_id"]
@@ -1524,7 +1525,7 @@ async def test_target_sbatch_disconnected_canonical_route_returns_route_closed(
 
 
 # ---------------------------------------------------------------------------
-# QE15: legacy v1 / unprofiled gateway contract and environment rejection
+# legacy v1 / unprofiled gateway contract and environment rejection
 # ---------------------------------------------------------------------------
 
 
@@ -1557,7 +1558,7 @@ def _legacy_unprofiled_gateway() -> Gateway:
     return Gateway(cfg, state_root=None)
 
 
-async def test_qe15_legacy_gateway_preview_unknown_fields_and_environment_selector(
+async def test_legacy_gateway_preview_unknown_fields_and_environment_selector(
     tmp_path,
 ):
     gw = _legacy_unprofiled_gateway()
@@ -1611,11 +1612,11 @@ async def test_qe15_legacy_gateway_preview_unknown_fields_and_environment_select
 
 
 # ---------------------------------------------------------------------------
-# QE16 / QE18: accounts, clean/fakeroot fixed identity, fail-closed reattach
+# accounts, clean/fakeroot fixed identity, fail-closed reattach
 # ---------------------------------------------------------------------------
 
 
-async def test_qe16_qe18_gateway_account_precedence_clean_fakeroot_and_reattach(
+async def test_gateway_account_precedence_clean_fakeroot_and_reattach(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -1832,11 +1833,11 @@ async def test_qe16_qe18_gateway_account_precedence_clean_fakeroot_and_reattach(
 
 
 # ---------------------------------------------------------------------------
-# QE19 / QE20: stubs, discovery, offline drafts, test-only grants, promotion
+# stubs, discovery, offline drafts, test-only grants, promotion
 # ---------------------------------------------------------------------------
 
 
-async def test_qe19_qe20_gateway_stub_rights_draft_test_only_and_promotion(
+async def test_gateway_stub_rights_draft_test_only_and_promotion(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -1982,7 +1983,7 @@ async def test_qe19_qe20_gateway_stub_rights_draft_test_only_and_promotion(
         await client.close()
         await env.gw.stop()
 
-    # QE20: promoting the stub to a full queue grants no client submission.
+    # promoting the stub to a full queue grants no client submission.
     promoted_raw = raw_with_next_runnable()
     promoted_raw["targets"]["rosi"]["queues"]["q-v100"]["provision-env"][
         "compute"
@@ -2020,11 +2021,11 @@ async def test_qe19_qe20_gateway_stub_rights_draft_test_only_and_promotion(
 
 
 # ---------------------------------------------------------------------------
-# QE22: split includes, secrets, ambiguous alias, wildcard and unpriced history
+# split includes, secrets, ambiguous alias, wildcard and unpriced history
 # ---------------------------------------------------------------------------
 
 
-async def test_qe22_gateway_split_includes_no_secret_disclosure_and_unpriced_history(
+async def test_gateway_split_includes_no_secret_disclosure_and_unpriced_history(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -2174,11 +2175,11 @@ async def test_qe22_gateway_split_includes_no_secret_disclosure_and_unpriced_his
 
 
 # ---------------------------------------------------------------------------
-# QE23: v2 enrollment approval round-trip, mixing rejection and atomic reload
+# v2 enrollment approval round-trip, mixing rejection and atomic reload
 # ---------------------------------------------------------------------------
 
 
-async def test_qe23_gateway_enrollment_access_roundtrip_mixing_and_reload(
+async def test_gateway_enrollment_access_roundtrip_mixing_and_reload(
     tmp_path,
 ):
     raw = gateway_raw()

@@ -1112,11 +1112,11 @@ def test_v2_shared_accounting_separate_from_private_and_requirements(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# QE06: concurrent last queue slot, single bucket, same pool after restart
+# concurrent last queue slot, single bucket, same pool after restart
 # ---------------------------------------------------------------------------
 
 
-def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_after_restart(
+def test_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_after_restart(
     tmp_path,
 ):
     raw = v2_raw()
@@ -1130,8 +1130,8 @@ def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_afte
         tmp_path,
         raw,
         [
-            ("A", "q1", "dev", "qe06-dev"),
-            ("A", "q1", "bench", "qe06-bench"),
+            ("A", "q1", "dev", "env-dev"),
+            ("A", "q1", "bench", "env-bench"),
         ],
     )
     log_lines = results[-1]["_log_lines"]
@@ -1172,7 +1172,7 @@ def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_afte
     manager, scheduler, store = make_manager(state)
     # q2 still fits in target/queue caps, so same-pool accounting must allow
     # exactly one more physical job; the next one is denied by the pool cap.
-    q2_req = request("A", queue="q2", environment="dev", request_id="qe06-q2-a")
+    q2_req = request("A", queue="q2", environment="dev", request_id="q2-a")
     q2_plan = resolve_effective_plan(snapshot, q2_req, mode="submit")
     accepted = asyncio.run(
         manager.submit_managed(
@@ -1181,7 +1181,7 @@ def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_afte
     )
     assert accepted.state == jobs.PENDING
     q2_req_b = request(
-        "A", queue="q2", environment="dev", request_id="qe06-q2-b"
+        "A", queue="q2", environment="dev", request_id="q2-b"
     )
     q2_plan_b = resolve_effective_plan(snapshot, q2_req_b, mode="submit")
     with pytest.raises(AdmissionDenied) as excinfo:
@@ -1196,11 +1196,11 @@ def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_afte
 
 
 # ---------------------------------------------------------------------------
-# QE13: replay, reload, migration, lost ack, crash, revocation, rollback
+# replay, reload, migration, lost ack, crash, revocation, rollback
 # ---------------------------------------------------------------------------
 
 
-def test_qe13_replay_reload_omitted_default_and_changed_intent(tmp_path):
+def test_replay_reload_omitted_default_and_changed_intent(tmp_path):
     raw = v2_raw()
     _, snap_before = snapshot_for(raw)
     manager, scheduler, store = make_manager(tmp_path / "state")
@@ -1324,7 +1324,7 @@ def test_qe13_replay_reload_omitted_default_and_changed_intent(tmp_path):
     assert len(JobStore(tmp_path / "state").scan()) == 2
 
 
-def test_qe13_lost_ack_crash_recovery_no_duplicate_and_operator_cleanup(tmp_path):
+def test_lost_ack_crash_recovery_no_duplicate_and_operator_cleanup(tmp_path):
     raw = v2_raw()
     _, snapshot = snapshot_for(raw)
     scheduler = LostAckScheduler()
@@ -1445,7 +1445,7 @@ def test_qe13_lost_ack_crash_recovery_no_duplicate_and_operator_cleanup(tmp_path
     assert crash_store.load_record(recovered_crash.job_id).environment == "dev"
 
 
-def test_qe13_revoked_pending_rollback_migration_and_cleanup(tmp_path):
+def test_revoked_pending_rollback_migration_and_cleanup(tmp_path):
     raw = v2_raw()
     access = raw["clients"]["A"]["access"]["site"]
     access["max-jobs"] = 1
@@ -1625,11 +1625,11 @@ def test_qe13_revoked_pending_rollback_migration_and_cleanup(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# QE21: caps, restart, lower caps, omission inherits, zero disables
+# caps, restart, lower caps, omission inherits, zero disables
 # ---------------------------------------------------------------------------
 
 
-def test_qe21_caps_restart_lower_caps_and_one_each(tmp_path):
+def test_caps_restart_lower_caps_and_one_each(tmp_path):
     raw = v2_raw()
     _, snapshot = snapshot_for(raw)
     manager, scheduler, store = make_manager(tmp_path / "caps")
@@ -1762,7 +1762,7 @@ def test_qe21_caps_restart_lower_caps_and_one_each(tmp_path):
     assert scheduler4.submit_calls == 2
 
 
-def test_qe21_omission_inherits_and_zero_disables(tmp_path):
+def test_omission_inherits_and_zero_disables(tmp_path):
     # Omitted queue max-jobs inherits the target cap (2).
     raw = v2_raw()
     del raw["clients"]["A"]["access"]["site"]["queues"]["q1"]["max-jobs"]
@@ -1964,7 +1964,7 @@ def test_environment_limit_is_target_wide_across_queues(tmp_path):
     assert admitted_q2.queue == "q2"
 
 
-def test_qe21_race_v100_envs_and_h100_last_slot(tmp_path):
+def test_race_v100_envs_and_h100_last_slot(tmp_path):
     # Two concurrent V100 environments both fit the example target/queue cap
     # of 2 (development + benchmark).
     raw_v100 = v2_raw()
@@ -2029,11 +2029,11 @@ def test_qe21_race_v100_envs_and_h100_last_slot(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# QE22: split includes, dotted grants, wildcards, aliases, unpriced/secret
+# split includes, dotted grants, wildcards, aliases, unpriced/secret
 # ---------------------------------------------------------------------------
 
 
-def test_qe22_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
+def test_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
     # Split canonical config across includes loaded through the real loader.
     raw = v2_raw()
     systems = tmp_path / "systems"

@@ -273,11 +273,11 @@ async def _run_control(monkeypatch, argv: list[str], response: dict):
 
 
 # ---------------------------------------------------------------------------
-# QE12: legacy preservation, canonical preset rejection, unsupported gateway
+# legacy preservation, canonical preset rejection, unsupported gateway
 # ---------------------------------------------------------------------------
 
 
-async def test_qe12_legacy_payload_preserved_and_preset_flag_removed(
+async def test_legacy_payload_preserved_and_preset_flag_removed(
     monkeypatch, capsys
 ):
     async with running_gateway() as (gateway, base):
@@ -405,7 +405,7 @@ async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
         assert "config-version = 2" in str(slurm_error)
 
 
-async def test_qe12_unsupported_gateway_fails_closed_never_drops_flags_and_submits(
+async def test_unsupported_gateway_fails_closed_never_drops_flags_and_submits(
     monkeypatch, capsys
 ):
     async with running_gateway() as (gateway, base):
@@ -514,11 +514,11 @@ async def test_qe12_unsupported_gateway_fails_closed_never_drops_flags_and_submi
 
 
 # ---------------------------------------------------------------------------
-# QE14: CLI/HTTP/MCP parity, filtered inventory and documented help
+# CLI/HTTP/MCP parity, filtered inventory and documented help
 # ---------------------------------------------------------------------------
 
 
-async def test_qe14_cli_http_mcp_parity_plans_costs_errors_and_filtered_inventory(
+async def test_cli_http_mcp_parity_plans_costs_errors_and_filtered_inventory(
     tmp_path, monkeypatch, capsys
 ):
     async with real_gateway(tmp_path) as (env, base):
@@ -696,7 +696,7 @@ async def test_qe14_cli_http_mcp_parity_plans_costs_errors_and_filtered_inventor
 
 
 
-def test_qe14_documented_help_surface_lists_v2_commands_flags_and_tools(capsys):
+def test_documented_help_surface_lists_v2_commands_flags_and_tools(capsys):
     for command, needles in (
         (
             "slurm-inspect",
@@ -751,7 +751,7 @@ def test_qe14_documented_help_surface_lists_v2_commands_flags_and_tools(capsys):
         assert needle in shim_help, needle
 
 
-async def test_qe14_mcp_schemas_expose_environment_additively():
+async def test_mcp_schemas_expose_environment_additively():
     from compute_mcp.mcp_server import MCP_TOOL_NAMES
 
     server = build_server(None)

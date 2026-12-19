@@ -150,6 +150,8 @@ def _markdown_files() -> list[Path]:
         REPO / "README.md",
         *sorted((REPO / "docs").glob("*.md")),
         REPO / "skills" / "computeMCP" / "SKILL.md",
+        BUNDLE / "README.md",
+        REPO / "tests" / "fakes" / "fakes.md",
     ]
 
 
@@ -1172,6 +1174,17 @@ def test_docs_cover_binding_readiness_and_release_checks():
         "first allocated node only",
         "no-replace",
         "tz=utc",
+        "state_inconsistent",
+        "stale_policy",
+        "authorization_failed",
+        "scheduler_id_conflict",
+        "dispatch_owner",
+        "905",
+        "cancelled",
+        "--states=all",
+        "writable lock",
+        "host_home",
+        "clean_home",
     ):
         assert phrase in config_lower, f"docs/config-v2.md omits {phrase}"
     for version in parser_versions:
@@ -1203,6 +1216,19 @@ def test_docs_cover_binding_readiness_and_release_checks():
         "nodelist",
         "array/step",
         "profile.d/modules.sh",
+        "state_inconsistent",
+        "stale_policy",
+        "authorization_failed",
+        "scheduler_id_conflict",
+        "dispatch_owner",
+        "905",
+        "--starttime",
+        "--all",
+        "--states=all",
+        "writable lock",
+        "holder",
+        "host_home",
+        "clean_home",
     ):
         assert phrase in managed, f"slurm-managed-queues.md omits {phrase}"
     for version in parser_versions:
@@ -1220,6 +1246,12 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "endpoint_published",
             "authenticated_ready",
             "state_corrupt",
+            "state_inconsistent",
+            "stale_policy",
+            "authorization_failed",
+            "scheduler_id_conflict",
+            "dispatch_owner",
+            "905",
             "multi_node_scope",
             "dropbear_ed25519_host_key",
             "profile.d/modules.sh",
@@ -1228,6 +1260,12 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "adopt_pending_job_host_key",
             "build_manifest_v2",
             "state_corrupt",
+            "state_inconsistent",
+            "stale_policy",
+            "authorization_failed",
+            "scheduler_id_conflict",
+            "dispatch_owner",
+            "905",
             "multi_node_scope",
             "managed_binding_v1",
             "build-revision",
@@ -1265,6 +1303,10 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "profile.d/modules.sh",
             "multi_node_scope",
             "scheduler_running",
+            "authorization_failed",
+            "scheduler_id_conflict",
+            "dispatch_owner",
+            "905",
         ),
         REPO / "docs" / "operations.md": (
             "adopt_pending_job_host_key",
@@ -1272,6 +1314,12 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "endpoint_published",
             "authenticated_ready",
             "state_corrupt",
+            "state_inconsistent",
+            "stale_policy",
+            "authorization_failed",
+            "scheduler_id_conflict",
+            "dispatch_owner",
+            "905",
             "build-revision",
             "build_manifest_v2",
             "dropbear_ed25519_host_key",
@@ -1283,6 +1331,11 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "managed_binding_v1",
             "adopt_pending_job_host_key",
             "scheduler_running",
+            "stale_policy",
+            "authorization_failed",
+            "scheduler_id_conflict",
+            "dispatch_owner",
+            "905",
             "multi_node_scope",
             "build_manifest_v2",
             "dropbear_ed25519_host_key",
@@ -1301,6 +1354,12 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "pending_trust",
             "adopt_pending_job_host_key",
             "state_corrupt",
+            "state_inconsistent",
+            "stale_policy",
+            "authorization_failed",
+            "scheduler_id_conflict",
+            "dispatch_owner",
+            "905",
             "dropbear_ed25519_host_key",
             "profile.d/modules.sh",
             "build manifest v2",
@@ -1359,6 +1418,8 @@ def test_no_review_migration_or_v1_policy_leftovers_in_docs_examples_and_config(
         REPO / "config.example.toml",
         REPO / "examples" / "README.md",
         *sorted((REPO / "examples").glob("*.toml")),
+        BUNDLE / "README.md",
+        REPO / "tests" / "fakes" / "fakes.md",
     ]
     for path in paths:
         if not path.is_file():
@@ -1384,6 +1445,7 @@ _SOURCE_TEST_REVIEW_PATTERNS = (
     r"/tmp/alpaka",
     r"\bDEF-\d+\b",
     r"\bcm-slurm-\d+\b",
+    r"\bQE\d{2}\b",
     r"\bR[0-9]+\b",
     r"\bCR[12]\b",
 )
@@ -1394,6 +1456,9 @@ def test_no_review_round_labels_in_source_and_tests():
     paths = [
         *sorted((REPO / "src").rglob("*.py")),
         *sorted((REPO / "tests").rglob("*.py")),
+        *sorted(BUNDLE.glob("*.sh")),
+        BUNDLE / "README.md",
+        REPO / "tests" / "fakes" / "fakes.md",
     ]
     for path in paths:
         if path.resolve() == self_path:

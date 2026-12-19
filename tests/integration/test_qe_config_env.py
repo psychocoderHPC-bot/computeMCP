@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE01/QE02/QE03/QE05/QE23 end-to-end config, plan and approval tests.
+"""End-to-end config, plan and approval tests.
 
 Every test writes real TOML config/include/token files, loads them through the
 real loader, runs a real Gateway behind an in-process aiohttp TestServer, and
@@ -30,11 +30,11 @@ H = Q.H
 
 
 # ---------------------------------------------------------------------------
-# QE01
+# Example fixtures, target precedence and clients
 # ---------------------------------------------------------------------------
 
 
-async def test_qe01_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_synthetic_targets(
+async def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_synthetic_targets(
     tmp_path,
 ):
     fixture = Q.examples_a_d_fixture(tmp_path)
@@ -294,11 +294,11 @@ async def test_qe01_examples_a_d_load_two_queues_three_deployments_recipe_preced
 
 
 # ---------------------------------------------------------------------------
-# QE02
+# Environment defaults and fail-closed selection
 # ---------------------------------------------------------------------------
 
 
-async def test_qe02_environment_default_implicit_failure_no_fallback_http_cli_mcp(
+async def test_environment_default_implicit_failure_no_fallback_http_cli_mcp(
     tmp_path,
 ):
     # 1. Exactly one environment may omit default-environment (implicit).
@@ -442,11 +442,11 @@ async def test_qe02_environment_default_implicit_failure_no_fallback_http_cli_mc
 
 
 # ---------------------------------------------------------------------------
-# QE03
+# Plans, CPU-only, caps and HTTP/CLI/MCP parity
 # ---------------------------------------------------------------------------
 
 
-async def test_qe03_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_http_mcp_no_submit(
+async def test_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_http_mcp_no_submit(
     tmp_path,
 ):
     raw = Q.v2_raw()
@@ -600,7 +600,7 @@ async def test_qe03_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_ht
                 submit = await client.post(
                     "/v1/targets/rosi/sbatch",
                     headers=Q.auth("token-alpaka"),
-                    json={**bad, "request_id": "qe03-over-cap"},
+                    json={**bad, "request_id": "over-cap"},
                 )
                 assert submit.status == 422, (bad, await submit.text())
                 assert (await submit.json())["code"] == "plan_invalid"
@@ -631,7 +631,7 @@ async def test_qe03_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_ht
                     "queue": "gpu-v100",
                     "environment": "development",
                     "overrides": {"gpus-per-node": 5},
-                    "request_id": "qe03-mcp-over",
+                    "request_id": "mcp-over",
                 },
             )
             assert "plan_invalid" in str(over_mcp)
@@ -752,11 +752,11 @@ async def test_qe03_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_ht
 
 
 # ---------------------------------------------------------------------------
-# QE05
+# Privileged keys, injected values and reload
 # ---------------------------------------------------------------------------
 
 
-async def test_qe05_privileged_local_keys_injected_params_mixed_schema_atomic_reload(
+async def test_privileged_local_keys_injected_params_mixed_schema_atomic_reload(
     tmp_path,
     monkeypatch,
 ):
@@ -972,7 +972,7 @@ async def test_qe05_privileged_local_keys_injected_params_mixed_schema_atomic_re
                     "queue": "gpu-v100",
                     "environment": "development",
                     "overrides": {"wrap": "evil"},
-                    "request_id": "qe05-wrap",
+                    "request_id": "wrap-1",
                 },
             )
             assert "wrap" in str(mcp_bad).lower() or "invalid" in str(mcp_bad).lower()
@@ -1024,17 +1024,17 @@ async def test_qe05_privileged_local_keys_injected_params_mixed_schema_atomic_re
 
 
 # ---------------------------------------------------------------------------
-# QE23
+# v2 approval, reload, stubs and legacy
 # ---------------------------------------------------------------------------
 
 
-async def test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typo_legacy(
+async def test_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typo_legacy(
     tmp_path,
     monkeypatch,
 ):
     import compute_mcp.enrollment as enrollment_module
 
-    request_ids = iter(("secret-qe23", "req-qe23", "enrolled-token-qe23"))
+    request_ids = iter(("secret-enroll", "req-enroll", "enrolled-token"))
 
     def fake_new_token(nbytes=9):
         return next(request_ids)
@@ -1104,14 +1104,14 @@ async def test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typ
             )
             assert created.status == 200, await created.text()
             enrollment = await created.json()
-            assert enrollment["request_id"] == "req-qe23"
+            assert enrollment["request_id"] == "req-enroll"
             secret = enrollment["poll_secret"]
 
             # Mixing old/new ACLs is rejected before any token/config write.
             tokens_before = written.tokens_path.read_text(encoding="utf-8")
             config_before = written.config_path.read_text(encoding="utf-8")
             mixing = await client.post(
-                "/v1/enroll-requests/req-qe23/approve",
+                "/v1/enroll-requests/req-enroll/approve",
                 headers=Q.auth("token-operator"),
                 json={
                     "access": {
@@ -1138,7 +1138,7 @@ async def test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typ
                 "token-operator",
                 written.config_path,
                 "approve",
-                "req-qe23",
+                "req-enroll",
                 "--access-target",
                 "rosi=max-jobs=1",
                 "--access-environment",
@@ -1151,7 +1151,7 @@ async def test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typ
             assert cli.returncode == 0, cli.stderr
             assert "token-operator" not in cli.stdout and "token-operator" not in cli.stderr
             polled = await client.get(
-                "/v1/enroll/req-qe23",
+                "/v1/enroll/req-enroll",
                 headers={"X-Enroll-Secret": secret},
             )
             assert polled.status == 200, await polled.text()

@@ -447,10 +447,10 @@ def cpu_only_queue() -> StubQueueProfile:
 
 
 # ---------------------------------------------------------------------------
-# QE03: Example E plan table and exact rendered arguments
+# Example E plan table and exact rendered arguments
 # ---------------------------------------------------------------------------
 
-def test_qe03_example_e_table_exact_plans_and_rendered_argv():
+def test_example_e_table_exact_plans_and_rendered_argv():
     queue = example_e_queue()
     base_sbatch = (
         "--account=project123",
@@ -596,7 +596,7 @@ def test_qe03_example_e_table_exact_plans_and_rendered_argv():
         assert plan.srun_argv == srun
 
 
-def test_qe03_example_e_cpu_only_queue_no_gpu_request_or_flags():
+def test_example_e_cpu_only_queue_no_gpu_request_or_flags():
     queue = cpu_only_queue()
     env = queue.environments["cpu"]
     assert env.gpus == ()
@@ -663,10 +663,10 @@ def test_qe03_example_e_cpu_only_queue_no_gpu_request_or_flags():
 
 
 # ---------------------------------------------------------------------------
-# QE03: over-cap override rejection before remote submission
+# over-cap override rejection before remote submission
 # ---------------------------------------------------------------------------
 
-def test_qe03_over_cap_override_rejected_before_submit():
+def test_over_cap_override_rejected_before_submit():
     queue = example_e_queue()
     spy = SubmitSpy()
     rejected = [
@@ -690,7 +690,7 @@ def test_qe03_over_cap_override_rejected_before_submit():
         assert spy.calls == 0
 
 
-def test_qe03_boundary_requests_within_caps_are_accepted():
+def test_boundary_requests_within_caps_are_accepted():
     queue = example_e_queue()
     spy = SubmitSpy()
     one = spy.submit(
@@ -709,10 +709,10 @@ def test_qe03_boundary_requests_within_caps_are_accepted():
 
 
 # ---------------------------------------------------------------------------
-# QE03: full-node/exclusive conflicts and partial-default rejection
+# full-node/exclusive conflicts and partial-default rejection
 # ---------------------------------------------------------------------------
 
-def test_qe03_full_node_conflicts_and_multi_partial_defaults_rejected():
+def test_full_node_conflicts_and_multi_partial_defaults_rejected():
     queue = example_e_queue()
     spy = SubmitSpy()
     for overrides in (
@@ -765,7 +765,7 @@ def test_qe03_full_node_conflicts_and_multi_partial_defaults_rejected():
     assert spy.calls == 0
 
 
-def test_qe03_multi_node_exclusive_clears_partials_and_renders_exclusive():
+def test_multi_node_exclusive_clears_partials_and_renders_exclusive():
     queue = example_e_queue(multi_node="exclusive")
     spy = SubmitSpy()
     plan = spy.submit(queue, "development", overrides={"nodes": 2})
@@ -810,10 +810,10 @@ def test_qe03_multi_node_exclusive_clears_partials_and_renders_exclusive():
 
 
 # ---------------------------------------------------------------------------
-# QE03: defaults origin/precedence and explicit clearing through the interface
+# defaults origin/precedence and explicit clearing through the interface
 # ---------------------------------------------------------------------------
 
-def test_qe03_defaults_origins_precedence_walltime_and_clearing():
+def test_defaults_origins_precedence_walltime_and_clearing():
     queue = replace(
         example_e_queue(),
         allocation=AllocationConfig(
@@ -920,10 +920,10 @@ def test_qe03_defaults_origins_precedence_walltime_and_clearing():
 
 
 # ---------------------------------------------------------------------------
-# QE03: ResourceVector charging per node * nodes
+# ResourceVector charging per node * nodes
 # ---------------------------------------------------------------------------
 
-def test_qe03_resource_vector_charges_per_node_times_nodes():
+def test_resource_vector_charges_per_node_times_nodes():
     queue = example_e_queue()
     single = resolve_stub_plan(queue, "benchmark")
     assert single.resources == ResourceVector(
@@ -954,7 +954,7 @@ def test_qe03_resource_vector_charges_per_node_times_nodes():
 
 
 # ---------------------------------------------------------------------------
-# QE03 / C05: canonical v2 policy path uses the same renderer and verifier as stubs
+# C05: canonical v2 policy path uses the same renderer and verifier as stubs
 # ---------------------------------------------------------------------------
 
 def _canonical_example_a_raw() -> dict:
@@ -1064,7 +1064,7 @@ def _canonical_example_a_raw() -> dict:
     }
 
 
-def test_qe03_stub_render_matches_policy_render_verify_for_equivalent_canonical():
+def test_stub_render_matches_policy_render_verify_for_equivalent_canonical():
     snapshot = parse_config(_canonical_example_a_raw()).policy_snapshot
     assert snapshot is not None
     queue = example_e_queue()

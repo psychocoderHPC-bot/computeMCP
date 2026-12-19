@@ -288,8 +288,9 @@ terminal state) and hides jobs in partitions configured with
 `add_partition(..., hidden=True)` and states listed in the optional
 `squeue_hidden_states` config key (for example `["SUSPENDED"]`). Explicit
 `-j/--jobs`, `-a/--all`, or `-p/--partition` for the job's partition reveal a
-hidden-partition row; `-j` also reveals a configured hidden state. `-t all`
-keeps terminal rows rather than skipping them. `--user`, `--clusters`
+hidden-partition row. Configured hidden states are revealed by `-j/--jobs`,
+`-a/--all`, or `-t all`/`--states=all`. `-t all` keeps terminal rows rather
+than skipping them. `--user`, `--clusters`
 (`-M`), `--partition`, `--name`, and `--jobs` filter rows as documented.
 Unknown `-j` ids still fail by default; `set_squeue_missing_job_mode("empty")`
 selects the legacy empty-success variant.

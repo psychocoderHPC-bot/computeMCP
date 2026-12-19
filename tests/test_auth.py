@@ -424,7 +424,7 @@ def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
         client.slurm_policy.access["rosi"] = None  # type: ignore[index]
 
 
-# -- config v2 access-tree accessors (QE04 / QE22 / QE23) --------------------
+# -- config v2 access-tree accessors -----------------------------------------
 
 def _v2_client_policy(**overrides):
     from compute_mcp.slurm_policy import QueueAccess, TargetAccess
@@ -499,7 +499,7 @@ def _v2_auth():
     )
 
 
-def test_qe04_v2_authenticated_client_access_tree_helpers_and_hidden_names():
+def test_v2_authenticated_client_access_tree_helpers_and_hidden_names():
     auth = _v2_auth()
     client = auth.authenticate_bearer("Bearer alpaka-v2")
     assert client.uses_v2_access is True
@@ -565,7 +565,7 @@ def test_qe04_v2_authenticated_client_access_tree_helpers_and_hidden_names():
     assert summary["rosi"]["queues"]["gpu-v100"]["shared_use"] is True
 
 
-def test_qe04_v2_empty_access_and_hidden_target_non_disclosure():
+def test_v2_empty_access_and_hidden_target_non_disclosure():
     auth = Authenticator(
         {
             "empty": ClientConfig(
@@ -601,7 +601,7 @@ def test_qe04_v2_empty_access_and_hidden_target_non_disclosure():
     }
 
 
-def test_qe04_legacy_client_access_helpers_remain_safe():
+def test_legacy_client_access_helpers_remain_safe():
     auth = Authenticator(
         {
             "alpaka": ClientConfig(

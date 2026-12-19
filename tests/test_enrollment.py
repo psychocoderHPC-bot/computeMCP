@@ -163,7 +163,7 @@ def test_c02_approve_without_grants_keeps_empty_grant_shape():
     assert pending.client_grant_kwargs() == {}
 
 
-# -- config v2 access-tree approval (QE22 / QE23) -----------------------------
+# -- config v2 access-tree approval -------------------------------------------
 
 def _v2_access():
     return {
@@ -185,7 +185,7 @@ def _v2_access():
     }
 
 
-def test_qe23_approve_v2_access_tree_sets_grants_without_legacy_fields():
+def test_approve_v2_access_tree_sets_grants_without_legacy_fields():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", ("rosi",), "New CI", "10.0.0.1")
     assert pending.access is None
@@ -283,7 +283,7 @@ def test_approve_v2_resource_limits_rejects_invalid_memory_and_dimensions():
         )
 
 
-def test_qe22_approve_v2_access_empty_tree_grants_nothing():
+def test_approve_v2_access_empty_tree_grants_nothing():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", (), None, None)
     mgr.approve(pending.request_id, access={})
@@ -295,7 +295,7 @@ def test_qe22_approve_v2_access_empty_tree_grants_nothing():
     }
 
 
-def test_qe23_approve_v2_access_normalizes_underscore_and_dotted_aliases():
+def test_approve_v2_access_normalizes_underscore_and_dotted_aliases():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", ("site.dev",), None, None)
     mgr.approve(
@@ -368,7 +368,7 @@ def test_qe23_approve_v2_access_normalizes_underscore_and_dotted_aliases():
         {"rosi": {"queues": {"gpu-v100": {"environment": ["development"]}}}},
     ],
 )
-def test_qe23_approve_v2_access_invalid_shape_fails_atomically(bad_access):
+def test_approve_v2_access_invalid_shape_fails_atomically(bad_access):
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", ("rosi",), None, None)
     with pytest.raises(EnrollmentError):
@@ -403,7 +403,7 @@ def test_qe23_approve_v2_access_invalid_shape_fails_atomically(bad_access):
         {"job_limits": {}, "allowed_queues": {}},
     ],
 )
-def test_qe23_approve_v2_access_rejects_mixing_legacy_fields(legacy_kwargs):
+def test_approve_v2_access_rejects_mixing_legacy_fields(legacy_kwargs):
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", ("rosi",), None, None)
     with pytest.raises(EnrollmentError):
@@ -416,7 +416,7 @@ def test_qe23_approve_v2_access_rejects_mixing_legacy_fields(legacy_kwargs):
     assert not hasattr(pending, "allowed_queues")
 
 
-def test_qe23_approve_v2_access_does_not_mix_with_existing_legacy_pending():
+def test_approve_v2_access_does_not_mix_with_existing_legacy_pending():
     # Removed legacy grant fields are rejected before any state change.
     mgr = EnrollmentManager()
     pending, _ = mgr.create("legacy", ("rosi",), None, None)
@@ -459,7 +459,7 @@ def test_qe23_approve_v2_access_does_not_mix_with_existing_legacy_pending():
     assert other.resource_limits == {"rosi-site": {"max-active-jobs": 1}}
 
 
-def test_qe22_v2_pending_creates_no_authority_and_terminal_states_preserved():
+def test_v2_pending_creates_no_authority_and_terminal_states_preserved():
     mgr = EnrollmentManager()
     pending, secret = mgr.create("newci", ("rosi",), None, None)
     assert pending.access is None

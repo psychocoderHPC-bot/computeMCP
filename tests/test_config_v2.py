@@ -246,10 +246,10 @@ def _v2_raw() -> dict:
     )
 
 
-# -- QE01 -------------------------------------------------------------------
+# -- Examples A-D fixture loading and target precedence ----------------
 
 
-def test_qe01_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_synthetic_targets(
+def test_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_synthetic_targets(
     tmp_path: Path,
 ):
     systems = tmp_path / "systems"
@@ -589,10 +589,10 @@ def test_qe01_examples_a_d_load_two_queues_three_deployments_recipe_precedence_n
     assert target_access(alpaka, "rosi").queues["gpu-h100"].max_jobs == 1
 
 
-# -- QE02 -------------------------------------------------------------------
+# -- Environment default selection and fail-closed fallback --------------
 
 
-def test_qe02_environment_default_selection_and_fail_closed_no_fallback():
+def test_environment_default_selection_and_fail_closed_no_fallback():
     # Exactly one environment may be the implicit default.
     raw = _v2_raw()
     q1 = raw["targets"]["site"]["queues"]["q1"]
@@ -656,7 +656,7 @@ def test_qe02_environment_default_selection_and_fail_closed_no_fallback():
     assert explicit.environment == "bench"
 
 
-# -- QE05 -------------------------------------------------------------------
+# -- Privileged keys, injected values, mixed schemas and reload ---------
 
 
 @pytest.mark.parametrize(
@@ -688,14 +688,14 @@ def test_qe02_environment_default_selection_and_fail_closed_no_fallback():
         "unknown-key",
     ],
 )
-def test_qe05_privileged_queue_local_environment_keys_rejected(key):
+def test_privileged_queue_local_environment_keys_rejected(key):
     raw = _v2_raw()
     raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"][key] = "value"
     with pytest.raises(ConfigError):
         parse_config(raw)
 
 
-def test_qe05_privileged_recipe_and_injected_values_rejected():
+def test_privileged_recipe_and_injected_values_rejected():
     for key, value in (
         ("host_key_sha256", PIN_A),
         ("host-home", "/host/home"),
@@ -796,7 +796,7 @@ def test_qe05_privileged_recipe_and_injected_values_rejected():
         parse_config(raw)
 
 
-def test_qe05_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path):
+def test_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path):
     # v2 rejects legacy slurm placement with migration hints.
     for slurm_key, value in (
         ("queues", {"q": {}}),
@@ -883,7 +883,7 @@ def test_qe05_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path)
         load_config(entry)
 
 
-def test_qe05_atomic_reload_keeps_previous_snapshot_and_rejects_invalid(tmp_path: Path):
+def test_atomic_reload_keeps_previous_snapshot_and_rejects_invalid(tmp_path: Path):
     path = _example_copy(tmp_path)
     config = load_config(path)
     snapshot = config.policy_snapshot
@@ -923,7 +923,7 @@ def test_qe05_atomic_reload_keeps_previous_snapshot_and_rejects_invalid(tmp_path
         reload_policy_atomic(path, expected_revision=original_revision)
 
 
-# -- QE15 -------------------------------------------------------------------
+# -- Legacy Docker pin and v1 policy rejection ---------------------------
 
 
 LEGACY_DOCKER_CONFIG = """\
@@ -962,7 +962,7 @@ targets = ["*"]
 """
 
 
-def test_qe15_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
+def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     legacy_docker = tmp_path / "legacy-docker.toml"
     legacy_docker.write_text(LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key"))
     cfg = load_config(legacy_docker)
@@ -1075,10 +1075,10 @@ def test_qe15_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == PIN_A
 
 
-# -- QE22 -------------------------------------------------------------------
+# -- Split includes, credentials, wildcards, aliases and mixed ACLs ------
 
 
-def test_qe22_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp_path: Path):
+def test_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp_path: Path):
     systems = tmp_path / "systems"
     systems.mkdir()
     raw = _v2_raw()
@@ -1207,10 +1207,10 @@ def test_qe22_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp
         parse_config(raw)
 
 
-# -- QE23 -------------------------------------------------------------------
+# -- Complete v2 roundtrip, writers, approvals, stubs and legacy ---------
 
 
-def test_qe23_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_path: Path):
+def test_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_path: Path):
     tokens = _write_tokens(tmp_path)
     example_path = _example_path()
     config = load_config(example_path, token_file=str(tokens))

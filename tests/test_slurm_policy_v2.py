@@ -586,9 +586,9 @@ def _replace_client_policy(
     return updated
 
 
-# -- QE01 -------------------------------------------------------------------
+# -- Example A-D fixtures and recipe precedence ---------------------------
 
-def test_qe01_examples_a_d_complete_fixture_recipe_precedence_no_synthetic_targets():
+def test_examples_a_d_complete_fixture_recipe_precedence_no_synthetic_targets():
     config, snapshot, target = _fixture()
     validate_target_policy(target)
     assert snapshot.config_version == 2
@@ -706,9 +706,9 @@ def test_qe01_examples_a_d_complete_fixture_recipe_precedence_no_synthetic_targe
             )
 
 
-# -- QE02 -------------------------------------------------------------------
+# -- Environment default selection and fail-closed fallback --------------
 
-def test_qe02_environment_default_implicit_and_failure_no_fallback():
+def test_environment_default_implicit_and_failure_no_fallback():
     _cfg, snapshot, _target = _fixture()
     # Omitted queue and environment select the configured defaults.
     plan = _plan(snapshot)
@@ -796,9 +796,9 @@ def test_qe02_environment_default_implicit_and_failure_no_fallback():
     )
 
 
-# -- QE03 -------------------------------------------------------------------
+# -- Example E plan table, CPU-only queues and node conflicts ------------
 
-def test_qe03_example_e_table_cpu_only_caps_full_node_conflicts_no_remote(
+def test_example_e_table_cpu_only_caps_full_node_conflicts_no_remote(
     monkeypatch,
 ):
     import socket
@@ -975,9 +975,9 @@ def test_qe03_example_e_table_cpu_only_caps_full_node_conflicts_no_remote(
         _plan(snap_cpu, queue="cpu", overrides={"gpus-per-node": 1})
 
 
-# -- QE04 -------------------------------------------------------------------
+# -- Access isolation, inherited environments, dotted/wildcard ----------
 
-def test_qe04_two_users_local_inherited_envs_dotted_wildcard_hidden_no_disclosure():
+def test_two_users_local_inherited_envs_dotted_wildcard_hidden_no_disclosure():
     cfg, snapshot, _target = _fixture()
     caps_a = snapshot.capabilities("alpaka", "rosi")
     caps_r = snapshot.capabilities("restricted", "rosi")
@@ -1096,7 +1096,7 @@ def test_qe04_two_users_local_inherited_envs_dotted_wildcard_hidden_no_disclosur
     ) == frozenset({"development"})
 
 
-# -- QE05 -------------------------------------------------------------------
+# -- Privileged keys, injected values and target validation guards -------
 
 @pytest.mark.parametrize(
     "key",
@@ -1121,7 +1121,7 @@ def test_qe04_two_users_local_inherited_envs_dotted_wildcard_hidden_no_disclosur
         "default-environment",
     ],
 )
-def test_qe05_privileged_local_keys_and_injected_values_rejected(key):
+def test_privileged_local_keys_and_injected_values_rejected(key):
     with pytest.raises(ConfigError):
         resolve_queue_environment(
             "development",
@@ -1131,7 +1131,7 @@ def test_qe05_privileged_local_keys_and_injected_values_rejected(key):
         )
 
 
-def test_qe05_clean_root_container_user_and_validate_target_guards(monkeypatch):
+def test_clean_root_container_user_and_validate_target_guards(monkeypatch):
     # Injected shell/option text is rejected in every editable field.
     for local in (
         {"image": "ubuntu:24.04 --wrap=evil"},
@@ -1278,9 +1278,9 @@ def test_qe05_clean_root_container_user_and_validate_target_guards(monkeypatch):
         )
 
 
-# -- QE14 -------------------------------------------------------------------
+# -- Policy parity, costs, summaries and disclosure ----------------------
 
-def test_qe14_policy_equal_plans_costs_summaries_and_no_protected_disclosure():
+def test_policy_equal_plans_costs_summaries_and_no_protected_disclosure():
     _cfg, snapshot, _target = _fixture()
     first = _plan(snapshot, queue="gpu-v100", environment="benchmark")
     second = _plan(snapshot, queue="gpu-v100", environment="benchmark")
@@ -1377,9 +1377,9 @@ def test_qe14_policy_equal_plans_costs_summaries_and_no_protected_disclosure():
     ]["gpus_per_node"] == 2
 
 
-# -- QE19 -------------------------------------------------------------------
+# -- Empty stubs, guessed aliases and defaults ---------------------------
 
-def test_qe19_empty_stub_guessed_alias_defaults_shared_and_no_allocation():
+def test_empty_stub_guessed_alias_defaults_shared_and_no_allocation():
     _cfg, snapshot, _target = _fixture()
     caps_a = snapshot.capabilities("alpaka", "rosi")
     assert caps_a.queue_profiles["cpu-new"]["stub"] is True
@@ -1502,9 +1502,9 @@ def test_qe19_empty_stub_guessed_alias_defaults_shared_and_no_allocation():
         )
 
 
-# -- QE20 -------------------------------------------------------------------
+# -- Stub test grants, hidden associations and activation ---------------
 
-def test_qe20_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
+def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
     _cfg, snapshot, _target = _fixture()
     probe = _plan(snapshot, queue="next", mode="test")
     assert probe.rendered.mode == "test_only"
@@ -1659,9 +1659,9 @@ def test_qe20_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
         _plan(snap6, principal="alpaka", queue="next")
 
 
-# -- QE21 -------------------------------------------------------------------
+# -- Caps inheritance, zero queues and summaries -------------------------
 
-def test_qe21_caps_inheritance_zero_queue_parent_shared_and_summary():
+def test_caps_inheritance_zero_queue_parent_shared_and_summary():
     cfg, snapshot, _target = _fixture()
     assert effective_target_max_jobs(_alpaka_policy(), "rosi") == 2
     assert effective_queue_max_jobs(_alpaka_policy(), "rosi", "gpu-v100") == 2
@@ -1868,9 +1868,9 @@ def test_qe21_caps_inheritance_zero_queue_parent_shared_and_summary():
     ).shared is True
 
 
-# -- QE22 -------------------------------------------------------------------
+# -- Alias isolation, wildcards, revisions and deployment identity -------
 
-def test_qe22_alias_isolation_wildcards_revision_and_deployment_identity():
+def test_alias_isolation_wildcards_revision_and_deployment_identity():
     cfg, snapshot, target = _fixture()
     policy = snapshot.targets["rosi"]
     # Duplicate physical aliases require a logical alias; never union grants.
@@ -2022,9 +2022,9 @@ def test_qe22_alias_isolation_wildcards_revision_and_deployment_identity():
         _plan(snapshot, queue="rosi.development")
 
 
-# -- QE23 -------------------------------------------------------------------
+# -- Fixture roundtrip, capabilities, immutability and legacy parser -----
 
-def test_qe23_fixture_roundtrip_capability_immutability_and_legacy_parser():
+def test_fixture_roundtrip_capability_immutability_and_legacy_parser():
     config, snapshot, target = _fixture()
     validate_target_policy(target)
     assert snapshot.config_version == 2

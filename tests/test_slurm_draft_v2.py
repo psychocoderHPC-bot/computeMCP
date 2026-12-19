@@ -4,10 +4,10 @@
 # SPDX-License-Identifier: ISC
 """Config v2 draft, stub draft, test-only and installer tests.
 
-Named acceptance coverage for QE09, QE19 and QE20 draft/stub/test-only/installer
-portions.  Everything is offline: fake transport, recording helper, temporary
-config roots and synthetic fixture values only.  Every test fails if any path
-invokes JobManager/JobStore admission or submits a real job.
+Covers draft/stub/test-only/installer portions.  Everything is offline: fake
+transport, recording helper, temporary config roots and synthetic fixture
+values only.  Every test fails if any path invokes JobManager/JobStore
+admission or submits a real job.
 """
 
 from __future__ import annotations
@@ -621,11 +621,11 @@ def raw_with_next_runnable() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# QE09
+# Stub drafts, pending trust and discovery
 # ---------------------------------------------------------------------------
 
 
-async def test_qe09_stub_draft_canonical_local_config_pending_trust_no_install_or_grant(tmp_path):
+async def test_stub_draft_canonical_local_config_pending_trust_no_install_or_grant(tmp_path):
     env = make_v2_env(tmp_path)
     revision_before = env.snapshot.revision
     draft = await env.service.create(
@@ -772,11 +772,11 @@ async def test_qe09_stub_draft_canonical_local_config_pending_trust_no_install_o
 
 
 # ---------------------------------------------------------------------------
-# QE19
+# Empty stubs and environment selection
 # ---------------------------------------------------------------------------
 
 
-async def test_qe19_empty_stubs_two_empty_entries_distinct_and_guesses_fail_closed(tmp_path):
+async def test_empty_stubs_two_empty_entries_distinct_and_guesses_fail_closed(tmp_path):
     env = make_v2_env(tmp_path)
     calls_before = len(env.transport.inspect_calls)
 
@@ -880,11 +880,11 @@ async def test_qe19_empty_stubs_two_empty_entries_distinct_and_guesses_fail_clos
 
 
 # ---------------------------------------------------------------------------
-# QE20
+# Stub test grants and activation
 # ---------------------------------------------------------------------------
 
 
-async def test_qe20_stub_test_grant_only_authorized_test_probe_no_submission(tmp_path):
+async def test_stub_test_grant_only_authorized_test_probe_no_submission(tmp_path):
     env = make_v2_env(tmp_path)
     passed = await env.service.test_queue(
         env.snapshot, "alpaka", "rosi", "next", now=env.clock.now()
@@ -984,7 +984,7 @@ async def test_qe20_stub_test_grant_only_authorized_test_probe_no_submission(tmp
     assert_no_job_records(env.store)
 
 
-async def test_qe20_promotion_to_runnable_grants_no_submission_and_unsupported_site(tmp_path):
+async def test_promotion_to_runnable_grants_no_submission_and_unsupported_site(tmp_path):
     # Promote the stub queue to a full runnable queue without changing the
     # client's test-only access entry: no submission rights may appear.
     raw = raw_with_next_runnable()
@@ -1062,7 +1062,7 @@ async def test_qe20_promotion_to_runnable_grants_no_submission_and_unsupported_s
 
 
 # ---------------------------------------------------------------------------
-# v2 draft + installer artifacts (QE09 trust pending, separate ACL patch)
+# v2 draft + installer artifacts (trust pending, separate ACL patch)
 # ---------------------------------------------------------------------------
 
 

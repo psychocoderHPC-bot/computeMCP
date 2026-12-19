@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Config v2 (queue-local environment) inspection acceptance tests (N1F).
+"""Config v2 (queue-local environment) inspection tests (N1F).
 
-Named acceptance coverage for the inspection service portions of QE04, QE09,
-QE14 (filtered inventory), QE19 and QE20: access-tree authorization, stub
-visibility, environment selection/defaults, physical partition filtering,
-duplicate-alias ambiguity, cache/cursor isolation and sanitized metadata.
-Everything is offline and uses StubTransport/FakeClock with configs loaded
-through the real v2 parser.
+Covers access-tree authorization, stub visibility, filtered inventory,
+environment selection/defaults, physical partition filtering, duplicate-alias
+ambiguity, cache/cursor isolation and sanitized metadata.  Everything is
+offline and uses StubTransport/FakeClock with configs loaded through the real
+v2 parser.
 """
 
 from __future__ import annotations
@@ -611,11 +610,11 @@ def _assert_no_protected_fields(payload):
 
 
 # ---------------------------------------------------------------------------
-# QE04: two users, environment scopes, dotted/wildcard, cache/pagination
+# two users, environment scopes, dotted/wildcard, cache/pagination
 # ---------------------------------------------------------------------------
 
 
-async def test_qe04_two_users_inherited_local_envs_dotted_wildcard_cache_pagination_no_disclosure(
+async def test_two_users_inherited_local_envs_dotted_wildcard_cache_pagination_no_disclosure(
     tmp_path,
 ):
     snap = snapshot_for()
@@ -934,7 +933,7 @@ async def test_qe04_two_users_inherited_local_envs_dotted_wildcard_cache_paginat
     )
 
 
-async def test_qe04_duplicate_physical_aliases_reject_ambiguous_selector_never_union(
+async def test_duplicate_physical_aliases_reject_ambiguous_selector_never_union(
     tmp_path,
 ):
     raw = base_v2_raw()
@@ -1078,7 +1077,7 @@ async def test_qe04_duplicate_physical_aliases_reject_ambiguous_selector_never_u
     )
 
 
-async def test_qe04_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosure(
+async def test_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosure(
     tmp_path,
 ):
     snap = snapshot_for()
@@ -1338,11 +1337,11 @@ async def test_diagnose_accepts_helper_known_other_and_unknown_states(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# QE09: discoverable non-submittable partition (inventory side)
+# discoverable non-submittable partition (inventory side)
 # ---------------------------------------------------------------------------
 
 
-async def test_qe09_discoverable_non_submittable_inventory_no_default_env_or_grants(
+async def test_discoverable_non_submittable_inventory_no_default_env_or_grants(
     tmp_path,
 ):
     snap = snapshot_for()
@@ -1430,11 +1429,11 @@ async def test_qe09_discoverable_non_submittable_inventory_no_default_env_or_gra
 
 
 # ---------------------------------------------------------------------------
-# QE14: filtered inventory parity
+# filtered inventory parity
 # ---------------------------------------------------------------------------
 
 
-async def test_qe14_inventory_parity_equal_filtered_inventory_across_entry_shapes(
+async def test_inventory_parity_equal_filtered_inventory_across_entry_shapes(
     tmp_path,
 ):
     snap = snapshot_for()
@@ -1578,11 +1577,11 @@ async def test_qe14_inventory_parity_equal_filtered_inventory_across_entry_shape
 
 
 # ---------------------------------------------------------------------------
-# QE19: empty stubs with and without matching client entries
+# empty stubs with and without matching client entries
 # ---------------------------------------------------------------------------
 
 
-async def test_qe19_empty_stub_with_without_client_entry_no_allocation_test_implicit_env(
+async def test_empty_stub_with_without_client_entry_no_allocation_test_implicit_env(
     tmp_path,
 ):
     snap = snapshot_for()
@@ -1726,11 +1725,11 @@ async def test_qe19_empty_stub_with_without_client_entry_no_allocation_test_impl
 
 
 # ---------------------------------------------------------------------------
-# QE20: stub test grant, hidden associations, activation after config
+# stub test grant, hidden associations, activation after config
 # ---------------------------------------------------------------------------
 
 
-async def test_qe20_stub_test_grant_missing_pair_hidden_association_activation_no_submission(
+async def test_stub_test_grant_missing_pair_hidden_association_activation_no_submission(
     tmp_path,
 ):
     snap = snapshot_for()

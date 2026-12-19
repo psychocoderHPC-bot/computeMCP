@@ -4,12 +4,12 @@
 """Queue-local environment deployment tests.
 
 Exercises the real shipped shell helpers and typed helper against fake
-container/scheduler harnesses and temporary roots.  Covers QE07 (isolated
-deployments, pin/generation, frozen reattach), QE08 (hooks/build separation,
-no side effects in validation/TEST_ONLY), QE16 (two accounts, mismatched
-manifest/SIF fail-closed), QE17 (home_base, clients, shared/clean_home,
-traversal, persistence/rebuild) and QE18 (clean vs fakeroot, digest/materialize,
-base unchanged, private writable isolation, concurrent writer lock).
+container/scheduler harnesses and temporary roots.  Covers isolated
+deployments, pin/generation, frozen reattach, hooks/build separation, no side
+effects in validation/TEST_ONLY, two accounts, mismatched manifest/SIF
+fail-closed, home_base, clients, shared/clean_home, traversal,
+persistence/rebuild, clean vs fakeroot, digest/materialize, base unchanged,
+private writable isolation and concurrent writer lock.
 """
 
 from __future__ import annotations
@@ -317,10 +317,10 @@ def _helper_run(bundle_dir: Path, tools_dir: Path, request: dict):
     return json.loads(lines[0].decode("utf-8"))
 
 
-# -- QE08: validation/TEST_ONLY side-effect freedom + hook separation -------
+# -- validation/TEST_ONLY side-effect freedom + hook separation -----------
 
 
-def test_qe08_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
+def test_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
     tmp_path,
 ):
     bundle_dir = tmp_path / "bundle"
@@ -399,7 +399,7 @@ def test_qe08_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
     assert payload["protocol_version"] == 1
 
 
-def test_qe08_distinct_login_compute_hooks_apply_only_in_their_stage(
+def test_distinct_login_compute_hooks_apply_only_in_their_stage(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)
@@ -471,10 +471,10 @@ def test_qe08_distinct_login_compute_hooks_apply_only_in_their_stage(
     assert not login_marker.exists(), "login hook re-ran on the compute node"
 
 
-# -- QE17: home_base, clean_home, shared, traversal, persistence/rebuild -----
+# -- home_base, clean_home, shared, traversal, persistence/rebuild ---------
 
 
-def test_qe17_home_base_clean_home_shared_traversal_mount_and_rebuild(tmp_path):
+def test_home_base_clean_home_shared_traversal_mount_and_rebuild(tmp_path):
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
     tools = _make_tools(tmp_path)
@@ -610,10 +610,10 @@ def test_qe17_home_base_clean_home_shared_traversal_mount_and_rebuild(tmp_path):
     assert (home_path / "data.txt").read_text(encoding="utf-8") == "persistent\n"
 
 
-# -- QE18: fakeroot isolation/concurrency + clean SIF strictness ------------
+# -- fakeroot isolation/concurrency + clean SIF strictness ----------------
 
 
-def test_qe18_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
+def test_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
     tools = _make_tools(tmp_path)
@@ -697,7 +697,7 @@ def test_qe18_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
     assert "architecture" in arch.stderr.lower()
 
 
-def test_qe18_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
+def test_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
     """prepare/configure must take <writable>.lock before touching sandbox/home."""
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
@@ -765,7 +765,7 @@ def test_qe18_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path)
     assert normal.returncode == 0, normal.stderr
 
 
-def test_qe18_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
+def test_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
     """A direct v2 apptainer start keeps <writable>.lock until the container ends."""
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
@@ -820,7 +820,7 @@ def test_qe18_direct_start_retains_writable_lock_for_container_lifetime(tmp_path
         raise AssertionError("writable lock was not released after container exit")
 
 
-def test_qe18_prepare_takes_writable_lock_before_home_mutations(tmp_path):
+def test_prepare_takes_writable_lock_before_home_mutations(tmp_path):
     """A refused prepare must not create or chmod a fresh host-home/clean-home."""
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
@@ -869,7 +869,7 @@ def test_qe18_prepare_takes_writable_lock_before_home_mutations(tmp_path):
         lock_file.close()
 
 
-def test_qe18_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrade(
+def test_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrade(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)
@@ -1012,7 +1012,7 @@ def test_qe18_clean_sif_materialization_digest_missing_base_unchanged_and_no_dow
         )
 
 
-# -- QE07 / QE16: helper SUBMIT/ATTACH manifest binding & account mismatch ---
+# -- helper SUBMIT/ATTACH manifest binding & account mismatch -------------
 
 
 def _helper_bundle(tmp_path: Path):
@@ -1164,7 +1164,7 @@ def _submit_request(
     }
 
 
-def test_qe07_qe16_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
+def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)

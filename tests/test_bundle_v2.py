@@ -368,10 +368,10 @@ def test_manifest_environment_support_additive_and_legacy_defaults(monkeypatch):
     assert old_caps.to_dict()["environment_support"] is False
 
 
-# -- QE02 / paths -----------------------------------------------------------
+# -- paths ----------------------------------------------------------------
 
 
-def test_qe02_layout_paths_home_base_components_and_client_isolation(tmp_path):
+def test_layout_paths_home_base_components_and_client_isolation(tmp_path):
     path, config, target = _load(tmp_path)
     layout_q1 = environment_deployment_layout(
         target, "q1", "dev", principal="alpaka", kind="private"
@@ -461,10 +461,10 @@ def test_qe02_layout_paths_home_base_components_and_client_isolation(tmp_path):
         )
 
 
-# -- QE07 pin rotation / generation / frozen reattach payload ---------------
+# -- pin rotation / generation / frozen reattach payload -----------------
 
 
-def test_qe07_same_recipe_pin_rotation_stale_generation_and_transport_payload(
+def test_same_recipe_pin_rotation_stale_generation_and_transport_payload(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)
@@ -711,10 +711,10 @@ def test_qe07_same_recipe_pin_rotation_stale_generation_and_transport_payload(
         assert payload["settings_path"] == settings_path
 
 
-# -- QE08 settings builder / preview sanitizer ------------------------------
+# -- settings builder / preview sanitizer --------------------------------
 
 
-def test_qe08_login_compute_hooks_settings_paths_preview_and_side_effects(tmp_path):
+def test_login_compute_hooks_settings_paths_preview_and_side_effects(tmp_path):
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
     settings = environment_settings_for_plan(target, plan)
@@ -789,10 +789,10 @@ def test_qe08_login_compute_hooks_settings_paths_preview_and_side_effects(tmp_pa
         )
 
 
-# -- QE16 account precedence / reload mismatch ------------------------------
+# -- account precedence / reload mismatch --------------------------------
 
 
-def test_qe16_two_container_accounts_route_unchanged_and_mismatch_rejected(
+def test_two_container_accounts_route_unchanged_and_mismatch_rejected(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)
@@ -942,7 +942,7 @@ def test_manifest_v2_fields_and_mutable_tag_no_false_verification(
     assert pinned["source_identity_verified"] is True
 
 
-def test_qe07_running_job_resolves_original_generation_after_rebuild(tmp_path):
+def test_running_job_resolves_original_generation_after_rebuild(tmp_path):
     path, config, target = _load(tmp_path)
     old_plan = _plan(config, queue="q1")
     old_settings = environment_settings_for_plan(target, old_plan)

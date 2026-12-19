@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE14 CLI/HTTP/MCP parity, filtered inventory and packaged help surface.
+"""CLI/HTTP/MCP parity, filtered inventory and packaged help surface.
 
 A single real config file and real Gateway TestServer are exercised through
 the HTTP client, the gatewayctl subprocess, the computeMCP-slurm shim and the
@@ -22,7 +22,7 @@ H = Q.H
 REPO = Path(__file__).resolve().parents[2]
 
 
-async def test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
+async def test_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
     tmp_path,
 ):
     written = Q.write_v2_config(tmp_path / "cfg", Q.v2_raw())

@@ -59,7 +59,7 @@ admin = true
 """
 
 
-async def test_qe15_legacy_loader_unprofiled_environment_docker_shared_unchanged(
+async def test_legacy_loader_unprofiled_environment_docker_shared_unchanged(
     tmp_path,
 ):
     # 1. Versionless legacy Docker/unprofiled environment behavior unchanged.

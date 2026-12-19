@@ -292,7 +292,7 @@ def test_c01_legacy_config_keeps_permissive_unknown_and_empty_grants():
 
 
 # ---------------------------------------------------------------------------
-# Config v2 access approval / wizard / rotation / reload (QE01/QE04/QE22/QE23)
+# Config v2 access approval / wizard / rotation / reload
 # ---------------------------------------------------------------------------
 
 
@@ -517,7 +517,7 @@ def _write_v2_config(tmp_path, *, promote_cpu_new=False, access=None):
     return config, tokens, text
 
 
-def test_qe23_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
+def test_v2_wizard_load_approval_roundtrip_rotation_reload_no_widening(
     tmp_path,
 ):
     from compute_mcp.setup import (
@@ -796,7 +796,7 @@ def _resolve_v2_preview(snapshot, principal, queue, environment=None):
     )
 
 
-def test_qe22_v2_split_include_aliases_dotted_access_wildcard_and_no_secrets(
+def test_v2_split_include_aliases_dotted_access_wildcard_and_no_secrets(
     tmp_path,
 ):
     from compute_mcp.setup import (

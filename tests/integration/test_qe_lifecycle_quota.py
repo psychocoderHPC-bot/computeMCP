@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE06/QE13/QE21 concurrency, lifecycle replay and quota cap tests.
+"""Concurrency, lifecycle replay and quota cap tests.
 
 Real config files, real Gateway TestServer endpoints, real gatewayctl/MCP
 surfaces and durable state roots are used throughout.  Concurrency is ordered
@@ -73,11 +73,11 @@ async def _submit(
 
 
 # ---------------------------------------------------------------------------
-# QE06
+# Concurrent envs, queue slots and dispatch buckets
 # ---------------------------------------------------------------------------
 
 
-async def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_after_restart(
+async def test_concurrent_envs_last_queue_slot_one_dispatch_bucket_after_restart(
     tmp_path,
 ):
     raw = Q.v2_raw()
@@ -238,11 +238,11 @@ async def test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_after_re
 
 
 # ---------------------------------------------------------------------------
-# QE13
+# Replay, reload, lost ack, revocation and cleanup
 # ---------------------------------------------------------------------------
 
 
-async def test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback(
+async def test_replay_reload_lost_ack_revoked_cleanup_and_rollback(
     tmp_path,
 ):
     raw = _admin_operator_raw()
@@ -478,7 +478,7 @@ async def test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback(
         await env.gw.stop()
 
 
-async def test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup(
+async def test_pending_preupgrade_migration_unsupported_history_and_cleanup(
     tmp_path,
 ):
     raw = _admin_operator_raw()
@@ -569,11 +569,11 @@ async def test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup
 
 
 # ---------------------------------------------------------------------------
-# QE21
+# Caps, races, restart, lower caps and inheritance
 # ---------------------------------------------------------------------------
 
 
-async def test_qe21_race_v100_envs_h100_caps_restart_lower_caps_inherit_zero(
+async def test_race_v100_envs_h100_caps_restart_lower_caps_inherit_zero(
     tmp_path,
 ):
     # 1. Omitted queue cap inherits target cap; two V100 env jobs fit, third
