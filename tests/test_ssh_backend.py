@@ -1525,3 +1525,35 @@ async def test_inflight_job_dial_racing_disconnect_cannot_cache_stale(monkeypatc
     assert fresh.is_closed() is False
     assert backend.known_jobs() == [("A", 1)]
     assert dialed == [("127.0.0.1", 2222), ("127.0.0.1", 2222)]
+
+
+def test_tools_dir_owner_and_write_bits_validated(tmp_path, monkeypatch):
+    import os
+    import stat as stat_module
+
+    import compute_mcp.ssh_backend as ssh_backend
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    env = ssh_backend.helper_environment(tools_dir=str(tools))
+    assert env["COMPUTEMCP_SLURM_TOOLS_DIR"] == str(tools)
+
+    os.chmod(tools, 0o777)
+    with pytest.raises(ssh_backend.HelperUnavailable):
+        ssh_backend.helper_environment(tools_dir=str(tools))
+    os.chmod(tools, 0o755)
+
+    real_stat = os.stat
+    fake = SimpleNamespace(
+        st_mode=stat_module.S_IFDIR | 0o755,
+        st_uid=12345,
+    )
+    monkeypatch.setattr(
+        ssh_backend.os,
+        "stat",
+        lambda path, *args, **kwargs: fake
+        if str(path) == str(tools)
+        else real_stat(path, *args, **kwargs),
+    )
+    with pytest.raises(ssh_backend.HelperUnavailable):
+        ssh_backend.helper_environment(tools_dir=str(tools))

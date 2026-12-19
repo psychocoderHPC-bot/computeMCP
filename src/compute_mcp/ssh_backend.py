@@ -23,6 +23,7 @@ import re
 import shlex
 import signal
 import socket
+import stat as stat_module
 from dataclasses import dataclass, field
 from typing import Awaitable, Mapping, Protocol
 
@@ -329,6 +330,32 @@ def _validate_helper_tools_dir(value) -> str:
     ):
         raise HelperUnavailable(
             "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
+        )
+    # Gateway-side best-effort check when the configured path is visible on
+    # this host (shared filesystem or local adapter).  A path that exists only
+    # on the remote login host is validated there by the helper; if it is
+    # visible here, require a real directory owned by us/root without group or
+    # world write permission so a world-writable directory can never inject
+    # scheduler wrappers into the trusted PATH.
+    try:
+        info = os.stat(value)
+    except FileNotFoundError:
+        return value
+    except OSError as exc:
+        raise HelperUnavailable(
+            f"COMPUTEMCP_SLURM_TOOLS_DIR cannot be inspected: {exc}"
+        ) from None
+    if not stat_module.S_ISDIR(info.st_mode):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_TOOLS_DIR must be a directory"
+        )
+    if info.st_uid not in (0, os.geteuid()):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_TOOLS_DIR must be owned by the current user or root"
+        )
+    if info.st_mode & 0o022:
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_TOOLS_DIR must not be group- or world-writable"
         )
     return value
 

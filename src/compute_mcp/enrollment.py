@@ -573,6 +573,41 @@ class EnrollmentManager:
         self._prune_terminal_history()
         return request, request.token or ""
 
+    def begin_deny(self, request_id: str) -> PendingEnrollment:
+        """Reserve a request for operator denial without mutating its status.
+
+        The gateway uses this to serialize file cleanup for an approved but
+        uncollected request against concurrent poll/consume and other
+        enrollment operations.  Callers must finish with :meth:`finish_deny`
+        or abort with :meth:`abort_deny`.
+        """
+        self._expire()
+        if request_id in self._claimed:
+            raise EnrollmentBusy("enrollment request is being processed")
+        request = self._requests.get(request_id)
+        if request is None:
+            raise EnrollmentError("unknown enrollment request")
+        if request.status in (PENDING, APPROVED):
+            self._claimed.add(request_id)
+        return request
+
+    def finish_deny(self, request_id: str) -> PendingEnrollment:
+        """Complete a denial previously reserved by :meth:`begin_deny`."""
+        request = self._requests.get(request_id)
+        if request is None:
+            self._claimed.discard(request_id)
+            raise EnrollmentError("unknown enrollment request")
+        if request.status in (PENDING, APPROVED):
+            request.status = DENIED
+            request.token = None
+        self._claimed.discard(request_id)
+        self._prune_terminal_history()
+        return request
+
+    def abort_deny(self, request_id: str) -> None:
+        """Release a denial reservation after a failed cleanup/rollback."""
+        self._claimed.discard(request_id)
+
     def deny(self, request_id: str) -> PendingEnrollment:
         """Permanently reject a pending (or not-yet-collected) request.
 
@@ -595,7 +630,7 @@ class EnrollmentManager:
 
     def consume(self, request: PendingEnrollment) -> str | None:
         """Return the approved token exactly once, then clear it from memory."""
-        if request.status != APPROVED:
+        if request.status != APPROVED or request.request_id in self._claimed:
             return None
         token = request.token
         request.token = None

@@ -25,6 +25,7 @@ import importlib.resources
 import inspect
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -2967,6 +2968,82 @@ def _parse_remote_mapping(
     )
 
 
+def _reject_json_float(text: str):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+def _remote_json_body(text: str) -> object:
+    """Decode one helper JSON response, tolerating leading shell start-up lines.
+
+    Direct helper invocation goes through the account's remote shell, so a
+    site start-up file can print a banner before the helper's JSON.  Strict
+    full-buffer JSON stays the primary path; when it fails, decode the last
+    complete JSON object that reaches the end of the output.  Leading lines are
+    never interpreted as part of the response, and trailing content is
+    rejected, so malformed or truncated output still fails closed.
+    """
+    def _loads(candidate: str) -> object:
+        return json.loads(
+            candidate,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_reject_json_float,
+        )
+
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("empty helper response")
+    try:
+        return _loads(stripped)
+    except (ValueError, json.JSONDecodeError):
+        pass
+
+    # Candidate JSON starts are line beginnings that open an object (plus the
+    # both compact single-line and pretty-printed shapes).  We try the latest
+    # starts first so startup output preceding the helper response is ignored.
+    starts: list[int] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped_line = line.lstrip()
+        if stripped_line.startswith("{"):
+            starts.append(offset + (len(line) - len(stripped_line)))
+        else:
+            brace = line.find("{")
+            if brace >= 0:
+                starts.append(offset + brace)
+        offset += len(line)
+    if text.startswith("{") and 0 not in starts:
+        starts.append(0)
+    end = len(text.rstrip())
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_reject_json_float,
+    )
+    for pos in reversed(starts[-512:]):
+        if pos >= end:
+            continue
+        candidate = text[pos:end]
+        if any(
+            ord(ch) < 0x20 and ch not in ("\t", "\n", "\r")
+            or ord(ch) == 0x7F
+            for ch in candidate
+        ):
+            continue
+        try:
+            body, consumed = decoder.raw_decode(candidate)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if consumed != len(candidate):
+            continue
+        if isinstance(body, Mapping):
+            return body
+    raise ValueError("no complete helper JSON response at end of output")
+
+
 def _parse_remote_response(
     data: bytes | str,
     *,
@@ -2984,19 +3061,9 @@ def _parse_remote_response(
             code="output_truncated",
             parser_version="transport",
         )
-    if any(byte < 0x09 or (0x0D < byte < 0x20) for byte in raw):
-        return RemoteResult(
-            status="inconclusive",
-            code="malformed_response",
-            parser_version="transport",
-        )
     try:
         text = raw.decode("utf-8")
-        body = json.loads(
-            text,
-            object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=_reject_json_constant,
-        )
+        body = _remote_json_body(text)
     except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
         return RemoteResult(
             status="inconclusive",
@@ -3120,6 +3187,7 @@ class TransportClient:
         self._request_id_factory = request_id_factory
         self._inspect_sems: dict[object, asyncio.Semaphore] = {}
         self._test_sems: dict[object, asyncio.Semaphore] = {}
+        self._lifecycle_sems: dict[object, asyncio.Semaphore] = {}
         self._active_streams: dict[str, object] = {}
         self._active_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_requests: set[str] = set()
@@ -3781,9 +3849,17 @@ class TransportClient:
     # -- dispatch --------------------------------------------------------
 
     def _semaphores(self, key: object, bucket: str) -> asyncio.Semaphore:
-        table = self._inspect_sems if bucket == "inspect" else self._test_sems
+        if bucket == "inspect":
+            table = self._inspect_sems
+            limit = 4
+        elif bucket == "test_only":
+            table = self._test_sems
+            limit = 1
+        else:
+            table = self._lifecycle_sems
+            limit = 4
         if key not in table:
-            table[key] = asyncio.Semaphore(4 if bucket == "inspect" else 1)
+            table[key] = asyncio.Semaphore(limit)
         return table[key]
 
     async def _dispatch(
@@ -3857,11 +3933,7 @@ class TransportClient:
         if caps is not None and op not in caps:
             return _reject("unsupported_capability", status="unsupported")
 
-        sem = (
-            self._semaphores(("session", id(session)), bucket)
-            if bucket in ("inspect", "test_only")
-            else None
-        )
+        sem = self._semaphores(("session", id(session)), bucket)
 
         async def _invoke():
             request = getattr(session, "request", None)
@@ -3951,11 +4023,7 @@ class TransportClient:
         )
         if op not in frozenset(caps):
             return _reject("unsupported_capability", status="unsupported")
-        sem = (
-            self._semaphores(id(multiplexer), bucket)
-            if bucket in ("inspect", "test_only")
-            else None
-        )
+        sem = self._semaphores(id(multiplexer), bucket)
 
         async def _perform() -> bytes:
             if sem is not None:
@@ -4111,11 +4179,7 @@ class TransportClient:
             else:
                 runner = run_helper
 
-        sem = (
-            self._semaphores(("connection", id(connection)), bucket)
-            if bucket in ("inspect", "test_only")
-            else None
-        )
+        sem = self._semaphores(("connection", id(connection)), bucket)
 
         async def _invoke():
             if sem is not None:
@@ -4346,6 +4410,7 @@ class SlurmOpsTransport(TransportClient):
         settings: Mapping[str, str] | None = None,
         settings_path: str | None = None,
         timeout_s: int | None = None,
+        cluster: str | None = None,
         timeout=None,
     ) -> RemoteResult:
         try:
@@ -4377,6 +4442,7 @@ class SlurmOpsTransport(TransportClient):
                 settings=settings,
                 settings_path=settings_path,
                 timeout_s=timeout_s,
+                cluster=cluster,
             )
         except _RequestRejected as exc:
             return _reject(exc.code, status=exc.status)

@@ -168,11 +168,14 @@ _AUDITED_SUFFIXES = (
     "/sbatch-test",
     "/sbatch",
     "/diagnose",
+    "/cancel",
+    "/detach",
     "/shared",
     "/open",
     "/connect",
     "/refresh",
 )
+_AUDIT_RESOURCE_KEYS = ("nodes", "gpus", "cpus", "memory_mib")
 _POLICY_BODY_KEYS = (
     "queue",
     "environment",
@@ -319,6 +322,7 @@ POLICY_STATUS_CODES = {
     "expected_revision_required": 400,
     "apply_failed": 500,
     "shared_profile_conflict": 409,
+    "cluster_mismatch": 409,
 }
 
 
@@ -333,6 +337,14 @@ def _correlation_for(request: web.Request) -> str:
 
 
 def _operation_from_path(path: str) -> str | None:
+    if path == "/v1/exec":
+        return "exec"
+    if path == "/v1/reload":
+        return "reload"
+    if path.startswith("/v1/sessions"):
+        return "sessions"
+    if path.startswith("/v1/files"):
+        return "files"
     for suffix in _AUDITED_SUFFIXES:
         if path.endswith(suffix):
             return suffix.lstrip("/")
@@ -370,6 +382,7 @@ def _seed_audit_context(request: web.Request) -> None:
             "target": target,
             "operation": operation,
             "outcome": "unknown",
+            "started_monotonic": time.monotonic(),
         }
     except Exception:  # noqa: BLE001 - synthetic request in unit tests
         return
@@ -392,6 +405,27 @@ def _sanitize_audit_scheduler_evidence(value: object) -> str | None:
             + "..."
         )
     return cleaned
+
+
+def _audit_resources(value: object) -> dict[str, int] | None:
+    if not isinstance(value, Mapping):
+        return None
+    resources: dict[str, int] = {}
+    for key in _AUDIT_RESOURCE_KEYS:
+        item = value.get(key)
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        resources[key] = item
+    return resources or None
+
+
+def _set_audit_context(request: Any, **values: Any) -> None:
+    context = _request_get(request, "audit_context")
+    if not isinstance(context, dict):
+        return
+    for key, value in values.items():
+        if value is not None and value != "":
+            context[key] = value
 
 
 def _audit_request(
@@ -438,8 +472,22 @@ def _audit_request(
             value = _sanitize_audit_scheduler_evidence(value)
         if value is not None and value != "":
             payload[key] = value
-    if isinstance(context.get("duration_ms"), (int, float)):
-        payload["duration_ms"] = context["duration_ms"]
+    resources = _audit_resources(
+        extra.get("resources")
+        if extra.get("resources") is not None
+        else context.get("resources")
+    )
+    if resources is not None:
+        payload["resources"] = resources
+    started = context.get("started_monotonic")
+    if not isinstance(started, (int, float)):
+        started = _request_get(request, "_audit_started_at")
+    if isinstance(started, (int, float)):
+        payload["duration_ms"] = max(
+            0, int(round((time.monotonic() - float(started)) * 1000))
+        )
+    elif isinstance(context.get("duration_ms"), (int, float)):
+        payload["duration_ms"] = max(0, int(round(context["duration_ms"])))
     request["_audited"] = True
     log.info(
         "slurm_audit %s",
@@ -487,6 +535,120 @@ def _restore_file_snapshot(path: Path, snapshot: tuple[bool, str, int | None]) -
         path.unlink()
     except FileNotFoundError:
         pass
+
+
+def _remove_appended_client(path: Path, client_id: str) -> bool:
+    """Remove one appended ``[clients.<id>]`` table from the entry config."""
+    import tomllib
+
+    import tomlkit
+
+    from .config import _atomic_write
+
+    original = path.read_text(encoding="utf-8")
+    try:
+        raw = tomllib.loads(original)
+        document = tomlkit.parse(original)
+    except Exception as exc:
+        raise ConfigError(str(exc)) from exc
+    changed = False
+    if "clients" in document:
+        clients = document["clients"]
+        try:
+            present = client_id in clients
+        except TypeError:
+            present = False
+        if present:
+            del clients[client_id]
+            changed = True
+        if (
+            changed
+            and hasattr(clients, "__len__")
+            and len(clients) == 0
+            and not raw.get("clients")
+        ):
+            del document["clients"]
+    if not changed:
+        return False
+    updated = document.as_string()
+    try:
+        reparsed = tomllib.loads(updated)
+    except Exception as exc:
+        raise ConfigError(str(exc)) from exc
+    expected = dict(raw)
+    expected_clients = dict(raw.get("clients") or {})
+    expected_clients.pop(client_id, None)
+    if expected_clients:
+        expected["clients"] = expected_clients
+    else:
+        expected.pop("clients", None)
+    if reparsed != expected:
+        raise ConfigError(
+            "cannot safely remove the appended enrollment client block"
+        )
+    if path.read_text(encoding="utf-8") != original:
+        raise ConfigError(
+            "configuration changed while removing the enrollment client"
+        )
+    mode = path.stat().st_mode & 0o777
+    _atomic_write(path, updated, mode=mode)
+    return True
+
+
+def _remove_token_entry(path: Path, client_id: str) -> bool:
+    """Remove one ``client_id`` token hash from a TOML token file."""
+    if not path.exists():
+        return False
+    import tomllib
+
+    import tomlkit
+
+    from .config import _atomic_write
+
+    original = path.read_text(encoding="utf-8")
+    try:
+        raw = tomllib.loads(original)
+        document = tomlkit.parse(original)
+    except Exception as exc:
+        raise ConfigError(str(exc)) from exc
+    if "tokens" in raw:
+        table_raw = raw["tokens"]
+        if not isinstance(table_raw, dict):
+            raise ConfigError(f"{path}: token file must contain a [tokens] table")
+        if client_id not in table_raw:
+            return False
+        table = document["tokens"]
+        if client_id not in table:
+            return False
+        del table[client_id]
+        expected = dict(raw)
+        expected_tokens = dict(table_raw)
+        expected_tokens.pop(client_id, None)
+        expected["tokens"] = expected_tokens
+    else:
+        if not isinstance(raw, dict) or client_id not in raw:
+            return False
+        if client_id not in document:
+            return False
+        del document[client_id]
+        expected = dict(raw)
+        expected.pop(client_id, None)
+    updated = document.as_string()
+    try:
+        reparsed = tomllib.loads(updated)
+    except Exception as exc:
+        raise ConfigError(str(exc)) from exc
+    if reparsed != expected:
+        raise ConfigError(
+            "cannot safely remove the enrollment token entry"
+        )
+    if path.read_text(encoding="utf-8") != original:
+        raise ConfigError(
+            "token file changed while removing the enrollment token"
+        )
+    mode = path.stat().st_mode & 0o777
+    _atomic_write(path, updated, mode=mode)
+    return True
 
 
 def _policy_status(code: str | None) -> int:
@@ -545,12 +707,14 @@ def _structured_error(
     retry_after: int | None = None,
     path: str | None = None,
     reason: str | None = None,
+    include_correlation_id: bool = True,
 ) -> web.Response:
     body: dict[str, Any] = {
         "code": code,
         "message": message,
-        "correlation_id": correlation_id,
     }
+    if include_correlation_id:
+        body["correlation_id"] = correlation_id
     headers = {CORRELATION_HEADER: correlation_id}
     safe_path = _safe_preset_error_path(path)
     if safe_path is not None:
@@ -579,6 +743,13 @@ def _reject_json_constant(token: str):
     raise ValueError(f"non-finite JSON number {token}")
 
 
+def _reject_json_float(token: str):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {token}")
+    return value
+
+
 def _decode_closed_json(raw: bytes) -> dict[str, Any]:
     if not raw.strip():
         return {}
@@ -591,6 +762,7 @@ def _decode_closed_json(raw: bytes) -> dict[str, Any]:
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
+            parse_float=_reject_json_float,
         )
     except Exception as exc:
         raise PolicyError(
@@ -1251,7 +1423,10 @@ def _settings_signature(
 
 
 def _public_job(
-    record: "jobcore.JobRecord", *, include_owner: bool = False
+    record: "jobcore.JobRecord",
+    *,
+    include_owner: bool = False,
+    detached: bool = False,
 ) -> dict[str, Any]:
     """The caller-facing view of a job; relay ports stay gateway-internal."""
     readiness = jobcore.job_readiness(record)
@@ -1278,10 +1453,12 @@ def _public_job(
         "scheduler_running": readiness.scheduler_running,
         "endpoint_published": readiness.endpoint_published,
         "authenticated_ready": readiness.authenticated_ready,
+        "detached": bool(detached),
         "readiness": {
             "scheduler_running": readiness.scheduler_running,
             "endpoint_published": readiness.endpoint_published,
             "authenticated_ready": readiness.authenticated_ready,
+            "detached": bool(detached),
             "state": readiness.state,
         },
     }
@@ -1442,6 +1619,13 @@ class Gateway:
         self._job_poll_wake = asyncio.Event()
         self._job_monitor_task: asyncio.Task | None = None
         self._shared_locks: dict[str, asyncio.Lock] = {}
+        self._detached_jobs: dict[str, int] = {}
+
+    # Shutdown / target-stop detaches run concurrently under one short bound;
+    # the shared-profile file lease is renewed while remote I/O holds it.
+    SHUTDOWN_DETACH_TIMEOUT_S = 5.0
+    SHARED_LOCK_LEASE_SECONDS = 60.0
+    SHARED_LOCK_RENEW_INTERVAL_S = 20.0
 
     # -- helpers -----------------------------------------------------------
     def _config_with_transport_override(
@@ -2332,7 +2516,59 @@ class Gateway:
             plan.resources.cpus,
             plan.resources.memory_mib,
         )
-        return values == wanted
+        if values != wanted:
+            return False
+        # Shareable profile fingerprint: the persisted settings carry the
+        # rendered stage argv template (association, manual stage options and
+        # mapped values) generated for this shared record.  A changed queue
+        # account/QoS or stage option after reload changes those argv even when
+        # the resource vector stays identical; never silently reuse the old
+        # job for a different profile.  The policy revision is deliberately not
+        # compared here (the fingerprint is shareable-profile data).
+        settings = getattr(record, "settings", None)
+        if not isinstance(settings, Mapping):
+            return False
+        stored_sbatch = settings.get("COMPUTEMCP_SBATCH_ARGS")
+        stored_srun = settings.get("COMPUTEMCP_SRUN_ARGS")
+        if not isinstance(stored_sbatch, str) or not isinstance(
+            stored_srun, str
+        ):
+            return False
+        try:
+            summary = slurm_plan_summary(plan)
+            args = summary.get("args")
+            if not isinstance(args, Mapping):
+                return False
+            plan_sbatch = args.get("sbatch")
+            plan_srun = args.get("srun")
+            if not isinstance(plan_sbatch, (list, tuple)) or not isinstance(
+                plan_srun, (list, tuple)
+            ):
+                return False
+            plan_sbatch_text = "\n".join(str(item) for item in plan_sbatch)
+            plan_srun_text = "\n".join(str(item) for item in plan_srun)
+        except Exception:  # noqa: BLE001 - fail closed on unrenderable profile
+            return False
+        if (
+            stored_sbatch != plan_sbatch_text
+            or stored_srun != plan_srun_text
+        ):
+            return False
+        association = getattr(plan, "association", None)
+        if association is None:
+            return False
+        stored_renderer = getattr(record, "rendered_renderer_revision", None)
+        plan_rendered = getattr(plan, "rendered", None)
+        plan_renderer = getattr(plan_rendered, "renderer_revision", None)
+        if (
+            isinstance(stored_renderer, str)
+            and stored_renderer
+            and isinstance(plan_renderer, str)
+            and plan_renderer
+            and stored_renderer != plan_renderer
+        ):
+            return False
+        return True
 
     def _quota_remaining(
         self, snapshot, principal: str, plan, *, records: Any = None
@@ -3266,6 +3502,11 @@ class Gateway:
         ):
             raise jobcore.SchedulerRejected("managed_binding_mismatch")
         timeout_s = self._managed_timeout_seconds(target_cfg)
+        expected_cluster = jobcore.target_config_cluster_id(target_cfg)
+        if isinstance(expected_cluster, str):
+            expected_cluster = expected_cluster.strip() or None
+        else:
+            expected_cluster = None
         transport = self._slurm_transport()
         request_id = "submit-" + uuid.uuid4().hex
         try:
@@ -3282,16 +3523,31 @@ class Gateway:
                         settings=record.settings,
                         settings_path=record.settings_path,
                         timeout_s=timeout_s,
+                        cluster=expected_cluster,
                         timeout=float(timeout_s) + 10.0,
                     )
                 except TypeError:
-                    outcome = submit_plan(
-                        target_cfg,
-                        plan,
-                        managed_job_id=record.job_id,
-                        correlation_token=record.correlation_token,
-                        request_id=request_id,
-                    )
+                    try:
+                        outcome = submit_plan(
+                            target_cfg,
+                            plan,
+                            managed_job_id=record.job_id,
+                            correlation_token=record.correlation_token,
+                            request_id=request_id,
+                            rendered=rendered,
+                            settings=record.settings,
+                            settings_path=record.settings_path,
+                            timeout_s=timeout_s,
+                            timeout=float(timeout_s) + 10.0,
+                        )
+                    except TypeError:
+                        outcome = submit_plan(
+                            target_cfg,
+                            plan,
+                            managed_job_id=record.job_id,
+                            correlation_token=record.correlation_token,
+                            request_id=request_id,
+                        )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -3315,6 +3571,7 @@ class Gateway:
                         settings=record.settings,
                         settings_path=record.settings_path,
                         timeout_s=timeout_s,
+                        cluster=expected_cluster,
                     ),
                     timeout=float(timeout_s) + 10.0,
                 )
@@ -3335,8 +3592,33 @@ class Gateway:
                 sid = first.get("scheduler_id") or first.get("slurm_job_id")
                 cluster = first.get("cluster")
                 if isinstance(sid, str) and sid.isdigit():
-                    if isinstance(cluster, str) and cluster:
-                        return f"{sid};{cluster}"
+                    returned_cluster = (
+                        cluster.strip()
+                        if isinstance(cluster, str) and cluster.strip()
+                        else None
+                    )
+                    expected_cluster = jobcore.target_config_cluster_id(
+                        target_cfg
+                    )
+                    if (
+                        isinstance(expected_cluster, str)
+                        and expected_cluster.strip()
+                        and returned_cluster is not None
+                        and returned_cluster != expected_cluster.strip()
+                    ):
+                        # The scheduler accepted the job on a cluster that the
+                        # configured binding cannot address later.  Best-effort
+                        # cancel with the returned scheduler cluster, then fail
+                        # the submission clearly before persisting a bound job.
+                        await self._cancel_mismatched_submission(
+                            target_cfg,
+                            record,
+                            sid,
+                            returned_cluster,
+                        )
+                        raise jobcore.SchedulerRejected("cluster_mismatch")
+                    if returned_cluster is not None:
+                        return f"{sid};{returned_cluster}"
                     return sid
             raise RuntimeError("managed submit acknowledgment malformed")
         if status in ("rejected", "unsupported"):
@@ -3344,6 +3626,71 @@ class Gateway:
         raise RuntimeError(
             f"managed submit {status}: {code}".strip()
         )
+
+    async def _cancel_mismatched_submission(
+        self,
+        target_cfg: TargetConfig,
+        record: "jobcore.JobRecord",
+        scheduler_id: str,
+        cluster: str,
+    ) -> None:
+        """Best-effort cleanup when sbatch returned an unexpected cluster."""
+        transport = self._slurm_transport()
+        request_id = "cancel-mismatch-" + uuid.uuid4().hex
+        kwargs: dict[str, Any] = {
+            "request_id": request_id,
+            "managed_job_id": record.job_id,
+            "scheduler_id": scheduler_id,
+            "plan_digest": record.plan_digest,
+            "correlation_token": record.correlation_token,
+            "partition": record.partition,
+            "cluster": cluster,
+            "site_user": (
+                target_cfg.user if isinstance(target_cfg.user, str) else None
+            ),
+            "timeout": 15.0,
+        }
+        try:
+            cancel = getattr(transport, "cancel_job", None)
+            if callable(cancel):
+                try:
+                    outcome = cancel(target_cfg, **kwargs)
+                except TypeError:
+                    fallback = {
+                        key: value
+                        for key, value in kwargs.items()
+                        if value is not None
+                    }
+                    outcome = cancel(target_cfg, **fallback)
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return
+                from .bundle import LifecycleRequest
+
+                payload = dict(kwargs)
+                timeout = payload.pop("timeout")
+                payload.pop("request_id", None)
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(op="CANCEL", **payload),
+                    timeout=timeout,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            if str(getattr(outcome, "status", "")) != "ok":
+                log.warning(
+                    "job %s: mismatch cleanup cancel status=%s code=%s",
+                    record.job_id,
+                    getattr(outcome, "status", ""),
+                    getattr(outcome, "code", ""),
+                )
+        except Exception as exc:  # noqa: BLE001 - original mismatch still wins
+            log.warning(
+                "job %s: mismatch cleanup cancel failed: %s",
+                record.job_id,
+                type(exc).__name__,
+            )
 
     async def _managed_attach_dispatch(
         self, record: "jobcore.JobRecord"
@@ -4009,6 +4356,27 @@ class Gateway:
     def _shared_lock(self, name: str) -> asyncio.Lock:
         return self._shared_locks.setdefault(name, asyncio.Lock())
 
+    def _job_is_detached(self, record: "jobcore.JobRecord") -> bool:
+        generation = self._detached_jobs.get(record.job_id)
+        if generation is None:
+            return False
+        if (
+            generation != record.generation
+            or record.state != jobcore.READY
+        ):
+            self._detached_jobs.pop(record.job_id, None)
+            return False
+        return True
+
+    def _job_public(
+        self, record: "jobcore.JobRecord", *, include_owner: bool = False
+    ) -> dict[str, Any]:
+        return _public_job(
+            record,
+            include_owner=include_owner,
+            detached=self._job_is_detached(record),
+        )
+
     # -- job state helpers -------------------------------------------------
     @staticmethod
     def _is_multijob(target: TargetConfig) -> bool:
@@ -4579,6 +4947,8 @@ class Gateway:
             # Fail closed: never dial a managed endpoint whose frozen
             # settings/binding is missing or incomplete.
             raise JobNotReady(record.job_id, "incomplete_binding")
+        if self._job_is_detached(record):
+            record = await self._reattach_detached_job(record)
         last_stale: StaleConnectionError | None = None
         for attempt_no in range(2):
             async with self._lock(record.target):
@@ -4644,6 +5014,67 @@ class Gateway:
             f"target {record.target!r}: config changed during job connection"
         )
 
+    async def _reattach_detached_job(
+        self, record: "jobcore.JobRecord"
+    ) -> "jobcore.JobRecord":
+        """Re-attach a detached ready job before the next exec/file/PTY use."""
+        manager = self._ensure_jobs()
+        previous = record
+        await self._job_route_tunnel(record.target)
+        async with self._job_poll_lock(record.job_id):
+            try:
+                current = manager.store.load_record(record.job_id)
+            except Exception:  # noqa: BLE001 - record vanished or corrupted
+                self._detached_jobs.pop(record.job_id, None)
+                raise JobNotReady(record.job_id, "relay_detached") from None
+            if (
+                current.state != jobcore.READY
+                or not self._record_is_managed(current)
+                or not self._managed_record_complete(current)
+            ):
+                self._detached_jobs.pop(record.job_id, None)
+                raise JobNotReady(current.job_id, "relay_detached")
+            payload = await self._managed_attach_dispatch(current)
+            if not payload or not payload.get("relay_endpoint"):
+                raise JobNotReady(current.job_id, "relay_detached")
+            try:
+                updated = await manager.reattach_ready(
+                    current.job_id,
+                    node=payload.get("node"),
+                    container_endpoint=payload.get("container_endpoint"),
+                    relay_endpoint=payload.get("relay_endpoint"),
+                    relay_pid=payload.get("relay_pid"),
+                    generation=payload.get("generation"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "job %s: could not publish detached reattach endpoint: %s",
+                    current.job_id,
+                    exc,
+                )
+                raise JobNotReady(current.job_id, "relay_detached") from None
+            self._detached_jobs.pop(updated.job_id, None)
+            self._detached_jobs.pop(previous.job_id, None)
+            with contextlib.suppress(Exception):
+                await self._close_job_forward(updated.job_id)
+            with contextlib.suppress(Exception):
+                await self.backend.disconnect_job(updated.job_id)
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(
+                    updated.job_id, reason="job reattached"
+                )
+            with contextlib.suppress(Exception):
+                await self.files.close_job(updated.job_id)
+            log.info(
+                "job %s: reattached after detach on route %s at %s "
+                "(generation %d)",
+                updated.job_id,
+                updated.target,
+                updated.relay_endpoint,
+                updated.generation,
+            )
+            return updated
+
     async def _reattach_ready_jobs(self, name: str) -> None:
         """Recover active jobs after their route connection was re-established.
 
@@ -4700,6 +5131,7 @@ class Gateway:
                         exc,
                     )
                     continue
+                self._detached_jobs.pop(updated.job_id, None)
                 log.info(
                     "job %s: reattached on route %s at %s (generation %d)",
                     updated.job_id,
@@ -4863,6 +5295,7 @@ class Gateway:
         is rejected instead of silently running against the target container.
         """
         target_name = _query_required_string(request, "target")
+        _set_audit_context(request, target=target_name)
         raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         alias_record = None
@@ -4877,6 +5310,7 @@ class Gateway:
                 raise web.HTTPBadRequest(
                     text="'job_id' is only valid on a Slurm job target"
                 )
+            _set_audit_context(request, job_id=alias_record.job_id)
             return alias_record.job_id
         client.require_target(target_name)
         if not self._file_is_job_scoped(target_name):
@@ -4885,7 +5319,9 @@ class Gateway:
                     text="'job_id' is only valid on a Slurm job target"
                 )
             return None
-        return self._resolve_file_job_id(client, target_name, raw_job_id)
+        job_id = self._resolve_file_job_id(client, target_name, raw_job_id)
+        _set_audit_context(request, job_id=job_id)
+        return job_id
 
     def _resolve_clean_home(
         self,
@@ -4992,12 +5428,21 @@ class Gateway:
                 await self._job_monitor_task
             self._job_monitor_task = None
         self.tunnels.keep_logins()
+        multijob_names = [
+            name
+            for name in list(self.runtimes)
+            if (target := self.config.targets.get(name)) is not None
+            and self._is_multijob(target)
+        ]
+        if multijob_names:
+            with contextlib.suppress(Exception):
+                await self._detach_managed_jobs(multijob_names)
         for name in list(self.runtimes):
             target = self.config.targets.get(name)
             if target is not None and self._is_multijob(target):
                 # Slurm teardown detaches: no close_command and no scancel.
                 with contextlib.suppress(Exception):
-                    await self._detach_slurm_target(name)
+                    await self._detach_slurm_target(name, detach_jobs=False)
             else:
                 with contextlib.suppress(Exception):
                     await self.stop_target(name)
@@ -5019,24 +5464,70 @@ class Gateway:
             else:
                 await self.ensure_connected(name)
 
-    async def _detach_managed_jobs_for_target(self, name: str) -> None:
+    async def _detach_managed_jobs(
+        self,
+        names: Sequence[str] | set[str] | tuple[str, ...],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Detach managed jobs for *names* concurrently under one overall bound."""
         if self.job_store is None:
             return
-        try:
-            records = list(self.job_store.scan())
-        except Exception:  # noqa: BLE001 - teardown must not be blocked
+        wanted = set(names)
+        if not wanted:
             return
-        for record in records:
-            if record.target != name or not self._record_is_managed(record):
-                continue
-            if record.state not in (jobcore.STARTING, jobcore.READY):
-                continue
-            with contextlib.suppress(Exception):
-                await self._managed_detach_dispatch(record)
+        try:
+            records = [
+                record
+                for record in self.job_store.scan()
+                if record.target in wanted
+                and self._record_is_managed(record)
+                and record.state in (jobcore.STARTING, jobcore.READY)
+            ]
+        except Exception:  # noqa: BLE001 - teardown must not be blocked by disk
+            return
+        if not records:
+            return
 
-    async def _detach_slurm_target(self, name: str) -> None:
+        async def _detach_one(record: "jobcore.JobRecord") -> None:
+            try:
+                detached = await self._managed_detach_dispatch(record)
+            except Exception:  # noqa: BLE001 - best effort shutdown detach
+                return
+            if detached:
+                self._detached_jobs[record.job_id] = record.generation
+
+        tasks = [asyncio.create_task(_detach_one(record)) for record in records]
+        bound = (
+            float(timeout)
+            if timeout is not None
+            else float(self.SHUTDOWN_DETACH_TIMEOUT_S)
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=max(0.0, bound),
+            )
+        except asyncio.TimeoutError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _detach_managed_jobs_for_target(
+        self, name: str, *, timeout: float | None = None
+    ) -> None:
+        await self._detach_managed_jobs(
+            (name,), timeout=timeout
+        )
+
+    async def _detach_slurm_target(
+        self, name: str, *, detach_jobs: bool = True
+    ) -> None:
         """Close the route for a Slurm target without signalling the scheduler."""
-        await self._detach_managed_jobs_for_target(name)
+        if detach_jobs:
+            await self._detach_managed_jobs_for_target(name)
         async with self._lock(name):
             await self._stop_locked(name)
         await self.backend.disconnect(name)
@@ -5406,17 +5897,21 @@ class Gateway:
 
     # -- state machine -----------------------------------------------------
     async def ensure_connected(self, name: str) -> TargetRuntime:
-        multijob = False
+        route_only = False
         reopened = False
         async with self._lock(name):
             target = self._target(name)
             runtime = self.runtimes[name]
-            if self._is_multijob(target):
-                # Recovery for the durable job path is route-open only.  It
-                # must never run the legacy provision command (which can submit
-                # outside the registry/quota) and must never scancel an existing
-                # job.
-                multijob = True
+            # Any canonical/policy-enabled Slurm target (including a bundle-less
+            # route-only stub) is route-open only here.  It must never fall
+            # through to the legacy provision path: provision_command could
+            # allocate or start a container outside queue/pool admission and
+            # the durable job registry.
+            policy_target = self._policy_enabled_target(name)
+            if self._is_multijob(target) or self._route_only_slurm_target(
+                target
+            ) or policy_target:
+                route_only = True
                 was_live = self._target_connected_live(target, runtime)
                 await self._open_slurm_route_locked(target, runtime, None)
                 reopened = not was_live and self._target_connected_live(
@@ -5442,7 +5937,7 @@ class Gateway:
                     runtime,
                     overrides=(runtime.resolved_overrides or None),
                 )
-        if multijob:
+        if route_only:
             self._ensure_jobs()
             if reopened:
                 await self._reattach_ready_jobs(name)
@@ -5457,6 +5952,15 @@ class Gateway:
         *,
         overrides: dict[str, Any] | None = None,
     ) -> TargetRuntime:
+        if self._policy_enabled_target(target.name) or self._route_only_slurm_target(
+            target
+        ):
+            # Defense in depth: legacy provisioning must never run for a managed
+            # Slurm target, even if a caller reaches _connect_locked directly.
+            raise PolicyError(
+                "unsupported",
+                "legacy provisioning is disabled for managed Slurm targets",
+            )
         if self._needs_factor(target, factor):
             # Fail closed before dialing.  Without a factor the route login is
             # guaranteed to fail, and every such attempt counts as a failed
@@ -7755,6 +8259,29 @@ class Gateway:
         prepared = self._config_with_transport_override(new_config)
         snapshot = self._snapshot_for(prepared)
         previous_targets = dict(self.config.targets)
+        previous_clients = dict(self.config.clients)
+        revoked_clients: list[str] = []
+        for client_id, old_client in previous_clients.items():
+            new_client = prepared.clients.get(client_id)
+            if new_client is None:
+                revoked_clients.append(client_id)
+                continue
+            old_grants = (
+                old_client.allow_all,
+                old_client.targets,
+                old_client.admin,
+                old_client.slurm_policy,
+                old_client.preset_grants,
+            )
+            new_grants = (
+                new_client.allow_all,
+                new_client.targets,
+                new_client.admin,
+                new_client.slurm_policy,
+                new_client.preset_grants,
+            )
+            if old_grants != new_grants:
+                revoked_clients.append(client_id)
         preliminary_removed = [
             name for name in self.runtimes if name not in prepared.targets
         ]
@@ -7911,7 +8438,15 @@ class Gateway:
                 else:
                     runtime.applied_target = prepared.targets[name]
                     runtime.needs_refresh = True
-
+            # Grant removal / client removal terminates already-open PTY
+            # sessions for that principal; their next write/read sees a closed
+            # session, and every new request re-authenticates against the new
+            # access tree.  Token-only rotation keeps existing sessions.
+            for client_id in revoked_clients:
+                with contextlib.suppress(Exception):
+                    await self.sessions.close_all_for_client(
+                        client_id, reason="access changed"
+                    )
         return report
 
     @staticmethod
@@ -8318,8 +8853,43 @@ class Gateway:
         manager = self._ensure_jobs()
         async with self._shared_lock(name):
             file_lock = await asyncio.to_thread(
-                manager.store.shared_lock, name, client.client_id
+                manager.store.shared_lock,
+                name,
+                client.client_id,
+                lease_seconds=self.SHARED_LOCK_LEASE_SECONDS,
             )
+            renew_stop = asyncio.Event()
+
+            async def _renew_shared_lock() -> None:
+                try:
+                    while True:
+                        try:
+                            await asyncio.wait_for(
+                                renew_stop.wait(),
+                                timeout=self.SHARED_LOCK_RENEW_INTERVAL_S,
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                        else:
+                            return
+                        try:
+                            await asyncio.to_thread(
+                                file_lock.renew,
+                                self.SHARED_LOCK_LEASE_SECONDS,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning(
+                                "shared lock renewal lost for target %s: %s",
+                                name,
+                                type(exc).__name__,
+                            )
+                            return
+                except asyncio.CancelledError:
+                    raise
+
+            renew_task = asyncio.create_task(_renew_shared_lock())
             try:
                 existing = None
                 mismatched = None
@@ -8336,7 +8906,7 @@ class Gateway:
                         mismatched = current
                 if existing is not None:
                     result = self.public_status(name, client=client)
-                    result["job"] = _public_job(existing)
+                    result["job"] = self._job_public(existing)
                     result["job_id"] = existing.job_id
                     return result
                 if mismatched is not None:
@@ -8395,6 +8965,12 @@ class Gateway:
                                 "stale_policy",
                                 "policy revision changed before dispatch",
                             ) from exc
+                        if msg == "cluster_mismatch":
+                            raise PolicyError(
+                                "cluster_mismatch",
+                                "scheduler cluster returned by sbatch does not "
+                                "match the configured cluster_id",
+                            ) from exc
                         if msg.startswith("unsupported") or msg in (
                             "operator_action_required",
                             "managed_plan_unavailable",
@@ -8408,10 +8984,14 @@ class Gateway:
                     self._unregister_managed_plan(key)
                 self._wake_job_monitor()
                 result = self.public_status(name, client=client)
-                result["job"] = _public_job(record)
+                result["job"] = self._job_public(record)
                 result["job_id"] = record.job_id
                 return result
             finally:
+                renew_stop.set()
+                renew_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renew_task
                 await asyncio.to_thread(file_lock.release)
 
     async def target_shared(
@@ -8556,6 +9136,12 @@ class Gateway:
                         "stale_policy",
                         "policy revision changed before dispatch",
                     ) from exc
+                if msg == "cluster_mismatch":
+                    raise PolicyError(
+                        "cluster_mismatch",
+                        "scheduler cluster returned by sbatch does not match "
+                        "the configured cluster_id",
+                    ) from exc
                 if msg.startswith("unsupported") or msg in (
                     "operator_action_required",
                     "managed_plan_unavailable",
@@ -8573,7 +9159,7 @@ class Gateway:
         finally:
             self._unregister_managed_plan(key)
         self._wake_job_monitor()
-        return _public_job(record)
+        return self._job_public(record)
 
     async def target_sbatch(
         self,
@@ -8693,9 +9279,11 @@ class Gateway:
                 if not self._job_record_visible(client, record):
                     continue
             if record.kind == "shared":
-                visible.append(_public_job(record))
+                visible.append(self._job_public(record))
             elif client.is_admin or record.owner_client_id == client.client_id:
-                visible.append(_public_job(record, include_owner=client.is_admin))
+                visible.append(
+                    self._job_public(record, include_owner=client.is_admin)
+                )
         visible.sort(key=lambda item: item["created_at"])
         if filter_selector is not None and require_visible_record and not visible:
             raise PolicyError(
@@ -8795,7 +9383,9 @@ class Gateway:
         await self._cleanup_job_resources(
             record.job_id, reason="job detached", detach=False
         )
-        return _public_job(self.job_store.load_record(record.job_id))
+        current = self.job_store.load_record(record.job_id)
+        self._detached_jobs[current.job_id] = current.generation
+        return self._job_public(current)
 
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
         record = self._authorized_job(client, job_id, admin_control=True)
@@ -8809,8 +9399,9 @@ class Gateway:
         # The cancellation is authoritative: this job's sessions, SFTP state
         # and cached connection go away; other jobs are untouched.
         await self._cleanup_job_resources(updated.job_id, reason="job stopped")
+        self._detached_jobs.pop(updated.job_id, None)
         self._wake_job_monitor()
-        return _public_job(updated)
+        return self._job_public(updated)
 
     # -- HTTP handlers -----------------------------------------------------
     @staticmethod
@@ -9166,12 +9757,16 @@ class Gateway:
 
     def _auth(self, request: web.Request) -> Client:
         try:
-            return self.auth.authenticate_bearer(request.headers.get("Authorization"))
+            client = self.auth.authenticate_bearer(
+                request.headers.get("Authorization")
+            )
         except AuthError as exc:
             raise web.HTTPUnauthorized(
                 text=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
+        _set_audit_context(request, principal=client.client_id)
+        return client
 
     async def h_list_targets(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -9427,6 +10022,8 @@ class Gateway:
                 environment=result.get("environment"),
                 deployment_id=result.get("deployment_id"),
                 plan_digest=result.get("plan_digest"),
+                policy_revision=result.get("policy_revision"),
+                resources=result.get("resources"),
             )
             return _bounded_json_response(
                 result, correlation_id=request.get("correlation_id")
@@ -9542,6 +10139,8 @@ class Gateway:
                 queue=(job or {}).get("queue"),
                 environment=(job or {}).get("environment"),
                 deployment_id=(job or {}).get("deployment_id"),
+                policy_revision=(job or {}).get("policy_revision"),
+                resources=(job or {}).get("resources"),
                 job_id=result.get("job_id"),
             )
             return _bounded_json_response(
@@ -9659,6 +10258,8 @@ class Gateway:
                 environment=result.get("environment"),
                 deployment_id=result.get("deployment_id"),
                 plan_digest=result.get("plan_digest"),
+                policy_revision=result.get("policy_revision"),
+                resources=result.get("resources"),
                 job_id=result.get("job_id"),
             )
             return _bounded_json_response(
@@ -9756,7 +10357,15 @@ class Gateway:
         self._ensure_snapshot_current(snapshot)
         payload = page.to_dict()
         if page.unavailable:
-            outcome, code = "unavailable", "unavailable"
+            target_cfg = self.config.targets.get(name)
+            runtime = self.runtimes.get(name)
+            if (
+                target_cfg is not None
+                and runtime is not None
+                and not self._target_connected_live(target_cfg, runtime)
+            ):
+                payload["code"] = "route_not_connected"
+            outcome, code = "unavailable", payload.get("code", "unavailable")
         elif page.stale:
             outcome, code = "stale", "stale"
         else:
@@ -10048,6 +10657,26 @@ class Gateway:
             raise PolicyError(
                 "invalid_request", "'include_entry' must be a string"
             )
+        if apply:
+            expected_revision = body.get("expected_revision")
+            if expected_revision is None:
+                raise PolicyError(
+                    "expected_revision_required",
+                    "installer apply requires an explicit expected_revision",
+                )
+            if not isinstance(expected_revision, str) or not expected_revision:
+                raise PolicyError(
+                    "invalid_request",
+                    "'expected_revision' must be a non-empty string",
+                )
+            confirm_digest = body.get("confirm_digest")
+            if confirm_digest is not None and not isinstance(
+                confirm_digest, str
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'confirm_digest' must be a string",
+                )
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
         revision_obj, artifacts = draft.export_artifacts(
@@ -10056,28 +10685,21 @@ class Gateway:
             source_target=name,
             snapshot=snapshot,
         )
+        if artifacts.unresolved:
+            # An unresolved/blocking draft decision (including a provenance
+            # block for a client-proposed association) cannot be installed or
+            # previewed as a finished operator artifact, even with a matching
+            # digest supplied by hand.
+            raise PolicyError(
+                "unresolved_artifact",
+                "redacted or unresolved draft artifacts cannot be installed",
+            )
         if not self.config.config_path:
             raise PolicyError(
                 "config_not_found", "no config path is recorded"
             )
         try:
             if apply:
-                expected_revision = body.get("expected_revision")
-                if expected_revision is None:
-                    expected_revision = str(snapshot.revision)
-                if not isinstance(expected_revision, str) or not expected_revision:
-                    raise PolicyError(
-                        "invalid_request",
-                        "'expected_revision' must be a non-empty string",
-                    )
-                confirm_digest = body.get("confirm_digest")
-                if confirm_digest is not None and not isinstance(
-                    confirm_digest, str
-                ):
-                    raise PolicyError(
-                        "invalid_request",
-                        "'confirm_digest' must be a string",
-                    )
                 result = installer_apply(
                     self.config.config_path,
                     artifacts.toml_fragment,
@@ -10165,7 +10787,15 @@ class Gateway:
             raise
         self._ensure_snapshot_current(snapshot)
         if mapping.get("unavailable"):
-            outcome, code = "unavailable", "unavailable"
+            target_cfg = self.config.targets.get(record.target)
+            runtime = self.runtimes.get(record.target)
+            if (
+                target_cfg is not None
+                and runtime is not None
+                and not self._target_connected_live(target_cfg, runtime)
+            ):
+                mapping["code"] = "route_not_connected"
+            outcome, code = "unavailable", mapping.get("code", "unavailable")
         else:
             outcome, code = "success", ""
         self._audit_success(
@@ -10200,17 +10830,33 @@ class Gateway:
             record = await self.wait_job(record.job_id, timeout=timeout)
         else:
             record = await self.refresh_job_if_stale(record.job_id)
-        return web.json_response(_public_job(record))
+        return web.json_response(self._job_public(record))
 
     async def h_cancel_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         job_id = request.match_info["job_id"]
-        return web.json_response(await self.cancel_job(client, job_id))
+        result = await self.cancel_job(client, job_id)
+        _set_audit_context(
+            request,
+            target=result.get("target"),
+            job_id=result.get("job_id"),
+            policy_revision=result.get("policy_revision"),
+            resources=result.get("resources"),
+        )
+        return web.json_response(result)
 
     async def h_detach_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         job_id = request.match_info["job_id"]
-        return web.json_response(await self.detach_job(client, job_id))
+        result = await self.detach_job(client, job_id)
+        _set_audit_context(
+            request,
+            target=result.get("target"),
+            job_id=result.get("job_id"),
+            policy_revision=result.get("policy_revision"),
+            resources=result.get("resources"),
+        )
+        return web.json_response(result)
 
     async def h_release_job(self, request: web.Request) -> web.Response:
         """Operator-only release of a proven-unsent or confirmed-absent job.
@@ -10263,7 +10909,7 @@ class Gateway:
                 "invalid_request", "confirm_absent must be a boolean"
             )
         if record.state == jobcore.TERMINAL:
-            return web.json_response(_public_job(record))
+            return web.json_response(self._job_public(record))
         if record.slurm_job_id:
             raise PolicyError(
                 "conflict",
@@ -10294,7 +10940,7 @@ class Gateway:
             record = store.load_record(record.job_id)
             if record.state == jobcore.TERMINAL:
                 self._wake_job_monitor()
-                return web.json_response(_public_job(record))
+                return web.json_response(self._job_public(record))
             if record.slurm_job_id:
                 raise PolicyError(
                     "conflict",
@@ -10343,7 +10989,7 @@ class Gateway:
             unsent_before_dispatch=unsent_before_dispatch,
             unsent=unsent_before_dispatch,
         )
-        return web.json_response(_public_job(released))
+        return web.json_response(self._job_public(released))
 
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -10354,16 +11000,19 @@ class Gateway:
             raise PolicyError(
                 "invalid_request", "'target' and 'command' are required"
             )
+        _set_audit_context(request, target=name)
         raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         route_name = name
         alias_record = None
+        emitted_job_id = None
         if self._selector_is_alias(snapshot, name) or raw_job_id:
             alias_record = self._authorized_alias_job(
                 client, name, raw_job_id
             )
         if alias_record is not None:
             route_name = alias_record.target
+            emitted_job_id = alias_record.job_id
             target = self.config.targets.get(route_name)
             if target is None or not self._is_multijob(target):
                 raise web.HTTPBadRequest(
@@ -10391,6 +11040,7 @@ class Gateway:
                     raise web.HTTPNotFound(
                         text=JOB_ACCESS_DENIED_MESSAGE
                     ) from None
+                emitted_job_id = record.job_id
                 try:
                     target, conn = await self._job_connection_provider(
                         route_name, record.job_id
@@ -10409,6 +11059,9 @@ class Gateway:
                     )
                 target, conn = await self._connection_provider(route_name)
                 job_scoped = False
+        _set_audit_context(
+            request, target=route_name, job_id=emitted_job_id
+        )
         timeout = (
             _body_number(
                 body,
@@ -10509,6 +11162,9 @@ class Gateway:
         finally:
             if token is not None:
                 self._session_client.reset(token)
+        _set_audit_context(
+            request, target=session.target, job_id=session.job_id
+        )
         return web.json_response(
             {
                 "session_id": session.id,
@@ -10776,19 +11432,28 @@ class Gateway:
         self._enrollment_enabled()
         request_id = request.match_info["request"]
         secret = request.headers.get("X-Enroll-Secret", "")
-        try:
-            pending = self.enrollments.get(request_id, secret)
-        except EnrollmentError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        if pending.status == PENDING:
-            return web.json_response({"status": PENDING})
-        if pending.status == APPROVED:
-            token = self.enrollments.consume(pending)
-            return web.json_response(
-                {"status": APPROVED, "client_id": pending.client_id, "token": token}
-            )
-        # DENIED / CONSUMED / EXPIRED are all terminal for the requester.
-        return web.json_response({"status": pending.status})
+        async with self._enrollment_lock:
+            try:
+                pending = self.enrollments.get(request_id, secret)
+            except EnrollmentError as exc:
+                raise web.HTTPNotFound(text=str(exc)) from exc
+            if pending.status == PENDING:
+                return web.json_response({"status": PENDING})
+            if pending.status == APPROVED:
+                token = self.enrollments.consume(pending)
+                if token is None:
+                    raise web.HTTPConflict(
+                        text="enrollment request is being processed"
+                    )
+                return web.json_response(
+                    {
+                        "status": APPROVED,
+                        "client_id": pending.client_id,
+                        "token": token,
+                    }
+                )
+            # DENIED / CONSUMED / EXPIRED are all terminal for the requester.
+            return web.json_response({"status": pending.status})
 
     @staticmethod
     def _body_enroll_grants(body: dict) -> dict[str, object]:
@@ -10929,6 +11594,61 @@ class Gateway:
         )
         return pending
 
+    async def deny_enrollment(self, request_id: str) -> PendingEnrollment:
+        """Deny an enrollment request and atomically undo an approved grant.
+
+        A pending request is denied in memory.  An approved-but-uncollected
+        request already appended ``[clients.<id>]`` and a token hash to the
+        configuration files; denial removes both under the enrollment lock and
+        reloads the active configuration before marking the request denied, so
+        a pre-approved token cannot authenticate afterwards.  A consumed
+        request already received its token and is left consumed.
+        """
+        pending = self.enrollments.begin_deny(request_id)
+        try:
+            if pending.status != APPROVED:
+                return self.enrollments.finish_deny(request_id)
+            path = self.config.config_path
+            if not path:
+                return self.enrollments.finish_deny(request_id)
+            config_path = Path(path)
+            token_path = Path(
+                self.config.token_file
+                or str(config_path.parent / "tokens.toml")
+            )
+            async with self._enrollment_lock:
+                config_snapshot = _snapshot_file(config_path)
+                token_snapshot = _snapshot_file(token_path)
+                reloaded = False
+                try:
+                    _remove_appended_client(config_path, pending.client_id)
+                    _remove_token_entry(token_path, pending.client_id)
+                    await self.reload()
+                    reloaded = True
+                except Exception:
+                    try:
+                        _restore_file_snapshot(config_path, config_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of config for enrollment deny %s failed",
+                            request_id,
+                        )
+                    try:
+                        _restore_file_snapshot(token_path, token_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of token for enrollment deny %s failed",
+                            request_id,
+                        )
+                    if reloaded or pending.client_id in self.config.clients:
+                        with contextlib.suppress(Exception):
+                            await self.reload()
+                    raise
+            return self.enrollments.finish_deny(request_id)
+        except BaseException:
+            self.enrollments.abort_deny(request_id)
+            raise
+
     async def h_enroll_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         client.require_admin()
@@ -11011,7 +11731,9 @@ class Gateway:
         client = self._auth(request)
         client.require_admin()
         try:
-            pending = self.enrollments.deny(request.match_info["request"])
+            pending = await self.deny_enrollment(
+                request.match_info["request"]
+            )
         except EnrollmentBusy as exc:
             raise web.HTTPConflict(text=str(exc)) from exc
         except EnrollmentError as exc:
@@ -11031,6 +11753,7 @@ class Gateway:
         """
         target_name = _query_required_string(request, "target")
         client.require_target(target_name)
+        _set_audit_context(request, target=target_name)
         target, conn = await self._connection_provider(target_name)
         owned = target.connect_mode == "dedicated"
         try:
@@ -11536,7 +12259,11 @@ class Gateway:
                 print(f"usage: {cmd} <job-id>")
                 return True
             if cmd == "job":
-                print(_public_job(self._authorized_job(self._operator_client(), args[0])))
+                print(
+                    self._job_public(
+                        self._authorized_job(self._operator_client(), args[0])
+                    )
+                )
             else:
                 print(await self.cancel_job(self._operator_client(), args[0]))
         elif cmd in ("reconnect", "stop"):
@@ -11653,7 +12380,7 @@ class Gateway:
             if action != "deny":
                 print("only deny is available in the console")
                 return
-            pending = self.enrollments.deny(request_id)
+            pending = await self.deny_enrollment(request_id)
             print(f"denied {pending.request_id}")
         except (ConfigError, EnrollmentError) as exc:
             print(f"error: {exc}")
@@ -11749,12 +12476,54 @@ def _http_code_for(exc: web.HTTPException) -> str:
     return "error"
 
 
+def _is_new_structured_route(request: web.Request) -> bool:
+    """Whether *request* targets a new managed route with JSON error contract."""
+    path = getattr(request, "path", "") or ""
+    if not isinstance(path, str):
+        return False
+    if path.startswith("/v1/targets/"):
+        parts = path.strip("/").split("/")
+        if len(parts) >= 4:
+            suffix = parts[3]
+            if suffix in (
+                "preview",
+                "sbatch",
+                "shared",
+                "open",
+                "slurm",
+                "slurm-capabilities",
+                "sbatch-test",
+                "drafts",
+            ):
+                return True
+        # Explicit GET for a draft revision is a new route too.
+        if len(parts) >= 5 and parts[3] == "drafts":
+            return True
+        return False
+    if path.startswith("/v1/jobs/"):
+        parts = path.strip("/").split("/")
+        if len(parts) >= 4 and parts[3] in (
+            "diagnose",
+            "cancel",
+            "detach",
+            "release",
+        ):
+            return True
+        try:
+            wait = request.query.get("wait")
+        except Exception:  # noqa: BLE001 - synthetic request
+            wait = None
+        return len(parts) >= 3 and wait is not None
+    return False
+
+
 @web.middleware
 async def _error_middleware(request: web.Request, handler):
     correlation_id = _correlation_for(request)
     try:
         request["correlation_id"] = correlation_id
         request["_audited"] = False
+        request["_audit_started_at"] = time.monotonic()
     except Exception:  # noqa: BLE001 - synthetic request in unit tests
         pass
     _seed_audit_context(request)
@@ -11782,6 +12551,30 @@ async def _error_middleware(request: web.Request, handler):
         except Exception:  # noqa: BLE001 - header is best-effort
             pass
         return exc
+
+    def _structured_http_error(exc: web.HTTPException) -> web.Response:
+        status = int(exc.status or 500)
+        code = _http_code_for(exc)
+        if status == 401:
+            code = "unauthorized"
+        message = getattr(exc, "text", None) or getattr(exc, "reason", None) or code
+        response = _structured_error(
+            code=code,
+            message=str(message),
+            status=status,
+            correlation_id=correlation_id,
+            include_correlation_id=False,
+        )
+        try:
+            for header, value in exc.headers.items():
+                if header.lower() in ("content-type", "content-length"):
+                    continue
+                response.headers.setdefault(header, value)
+        except Exception:  # noqa: BLE001 - header copy is best-effort
+            pass
+        response.headers.setdefault(CORRELATION_HEADER, correlation_id)
+        _audit_error(code, status)
+        return response
 
     try:
         response = await handler(request)
@@ -11824,10 +12617,49 @@ async def _error_middleware(request: web.Request, handler):
         _audit_error(code, status)
         return response
     except web.HTTPException as exc:
+        if _is_new_structured_route(request):
+            if _request_get(request, "_audited"):
+                # A handler audited the attempt; still return the structured
+                # error body instead of aiohttp's plain-text default.
+                status = int(exc.status or 500)
+                code = "unauthorized" if status == 401 else _http_code_for(exc)
+                message = (
+                    getattr(exc, "text", None)
+                    or getattr(exc, "reason", None)
+                    or code
+                )
+                response = _structured_error(
+                    code=code,
+                    message=str(message),
+                    status=status,
+                    correlation_id=correlation_id,
+                    include_correlation_id=False,
+                )
+                try:
+                    for header, value in exc.headers.items():
+                        if header.lower() in ("content-type", "content-length"):
+                            continue
+                        response.headers.setdefault(header, value)
+                except Exception:  # noqa: BLE001
+                    pass
+                response.headers.setdefault(CORRELATION_HEADER, correlation_id)
+                return response
+            return _structured_http_error(exc)
         if not _request_get(request, "_audited"):
             _audit_error(_http_code_for(exc), int(exc.status or 500))
         raise _with_header(exc)
     except AuthError as exc:
+        if _is_new_structured_route(request):
+            _audit_error("unauthorized", 401)
+            response = _structured_error(
+                code="unauthorized",
+                message=str(exc),
+                status=401,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            response.headers.setdefault("WWW-Authenticate", "Bearer")
+            return response
         _audit_error("unauthorized", 401)
         raise _with_header(web.HTTPUnauthorized(text=str(exc))) from exc
     except ForbiddenTarget:
@@ -11907,12 +12739,42 @@ async def _error_middleware(request: web.Request, handler):
             )
             _audit_error(code, status)
             return response
+        if _is_new_structured_route(request):
+            response = _structured_error(
+                code=code,
+                message=str(exc),
+                status=503,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            _audit_error(code, 503)
+            return response
         _audit_error(code, 503)
         raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc
     except jobcore.JobError as exc:
+        if _is_new_structured_route(request):
+            response = _structured_error(
+                code="invalid_request",
+                message=str(exc),
+                status=400,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            _audit_error("invalid_request", 400)
+            return response
         _audit_error("invalid_request", 400)
         raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
     except ConfigError as exc:
+        if _is_new_structured_route(request):
+            response = _structured_error(
+                code="invalid_request",
+                message=str(exc),
+                status=400,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            _audit_error("invalid_request", 400)
+            return response
         _audit_error("invalid_request", 400)
         raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
 

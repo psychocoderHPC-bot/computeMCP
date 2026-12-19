@@ -22,6 +22,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -891,3 +892,100 @@ def test_t04_load_bundle_rejects_missing_or_mismatched_manifest(monkeypatch):
     monkeypatch.setattr(bundle_module, "_read_bundle_files", without_manifest)
     with pytest.raises(BundleError, match="bundle-manifest.json"):
         load_bundle("computemcp-container")
+
+
+async def test_remote_response_tolerates_leading_shell_startup_output():
+    from compute_mcp.bundle import _parse_remote_response
+
+    response = json.dumps(
+        {
+            "status": "ok",
+            "code": "ok",
+            "records": [{"partition": "gpu"}],
+            "observed_at": None,
+            "parser_version": "p",
+            "remote_cost": 1,
+        }
+    ).encode("utf-8")
+    parsed = _parse_remote_response(
+        b"site banner from .bashrc\n" + response,
+        expected_request_id=None,
+    )
+    assert parsed.status == "ok"
+    assert parsed.code == "ok"
+    assert parsed.records[0]["partition"] == "gpu"
+
+    # Leading JSON-looking startup output must not spoof the helper response;
+    # the last complete object reaching the end wins.
+    spoof = b'{"status":"ok","code":"spoof","records":[],"observed_at":null,"parser_version":"p","remote_cost":0}\n'
+    parsed2 = _parse_remote_response(spoof + response)
+    assert parsed2.status == "ok"
+    assert parsed2.records[0]["partition"] == "gpu"
+
+    # Trailing content / malformed output still fails closed.
+    trailing = _parse_remote_response(response + b"\ntrailing")
+    assert trailing.status == "inconclusive"
+    assert trailing.code == "malformed_response"
+    malformed = _parse_remote_response(b"\x01\x02not-json")
+    assert malformed.status == "inconclusive"
+    assert malformed.code == "malformed_response"
+
+
+async def test_lifecycle_helper_concurrency_is_bounded():
+    from compute_mcp.bundle import LifecycleRequest, SlurmOpsTransport
+
+    active = 0
+    max_active = 0
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            active -= 1
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps(
+                {
+                    "status": "ok",
+                    "code": "ok",
+                    "records": [],
+                    "observed_at": None,
+                    "parser_version": "p",
+                    "remote_cost": 0,
+                }
+            ).encode("utf-8"),
+            stderr=b"",
+        )
+
+    client = SlurmOpsTransport(
+        "site",
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    results = await asyncio.gather(
+        *[
+            client.lifecycle(
+                "site",
+                LifecycleRequest(
+                    request_id=f"obs-{i}",
+                    op="OBSERVE",
+                    scheduler_id="123",
+                ),
+                timeout=5.0,
+            )
+            for i in range(12)
+        ]
+    )
+    assert all(result.status == "ok" for result in results)
+    assert 1 < max_active <= 4, max_active

@@ -3854,3 +3854,926 @@ async def test_gateway_v2_preview_submit_parity_nonmember_legacy_pool_record(
     finally:
         await client.close()
         await env.gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# Gateway and enrollment hardening regressions
+# ---------------------------------------------------------------------------
+
+
+def _route_only_stub_raw() -> dict:
+    return {
+        "config-version": 2,
+        "resource_pools": {
+            "pool": {
+                "max-active-jobs": 4,
+                "max-total-nodes": 4,
+                "max-total-gpus": 4,
+                "max-total-cpus": 16,
+                "max-total-memory": "64000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
+        "targets": {
+            "site": {
+                "ssh_targets": ["site"],
+                "user": "site-login",
+                "container_user": "ubuntu",
+                "client_key": "/home/operator/.ssh/computemcp",
+                "route_host_key_sha256": PIN_A,
+                "host_key_check": "on",
+                "job_transport": "mux",
+                "home_base": HOME_BASE,
+                "root_mode": "fakeroot",
+                "provision_command": ["/bin/sh", "-c", "echo legacy-provision"],
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": STORAGE_ROOT,
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "build-location": "login",
+                },
+                "slurm": {
+                    "resource-pool": "pool",
+                    "sbatch": {"ntasks-per-node": 1},
+                    "srun": {"ntasks-per-node": 1},
+                },
+                "queues": {"q-stub": {}},
+            }
+        },
+        "clients": {
+            "ci": {
+                "token": "ci-token",
+                "access": {
+                    "site": {
+                        "max-jobs": 1,
+                        "queues": {"q-stub": {}},
+                    }
+                },
+            },
+            "admin": {
+                "token": "admin-token",
+                "admin": True,
+                "access": {
+                    "site": {
+                        "max-jobs": 1,
+                        "queues": {"q-stub": {}},
+                    }
+                },
+            },
+        },
+    }
+
+
+async def test_canonical_stub_provision_command_never_runs_legacy_path(
+    tmp_path,
+):
+    raw = _route_only_stub_raw()
+    env = await open_gateway(
+        tmp_path, raw=raw, transport=FakeTransport(), open_route=False
+    )
+    target = env.gw.config.targets["site"]
+    assert env.gw._is_multijob(target) is False
+    assert env.gw._route_only_slurm_target(target) is True
+    legacy_calls = []
+
+    async def forbidden_connect(*args, **kwargs):
+        legacy_calls.append(("legacy_connect", args, kwargs))
+        raise AssertionError("legacy provisioning path must not run")
+
+    env.gw._connect_locked = forbidden_connect
+    runtime = await env.gw.ensure_connected("site")
+    assert runtime.state == "connected"
+    assert legacy_calls == []
+
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # HTTP exec/session/file routes also stay on the route-open path and
+        # never touch the legacy connect/provision command.
+        for path, payload in (
+            ("/v1/exec", {"target": "site", "command": "true"}),
+            ("/v1/sessions", {"target": "site"}),
+        ):
+            resp = await client.post(
+                path, headers=auth("ci-token"), json=payload
+            )
+            assert resp.status != 200
+        resp = await client.get(
+            "/v1/files/list",
+            headers=auth("ci-token"),
+            params={"target": "site", "path": "/"},
+        )
+        assert resp.status != 200
+        assert legacy_calls == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_shared_profile_fingerprint_detects_association_and_stage_conflict(
+    tmp_path, monkeypatch
+):
+    cases = []
+
+    def mutate_account(raw):
+        raw["targets"]["rosi"]["queues"]["q-v100"]["account"] = "project456"
+
+    def mutate_qos(raw):
+        raw["targets"]["rosi"]["queues"]["q-v100"]["qos"] = "debug"
+
+    def mutate_stage(raw):
+        raw["targets"]["rosi"]["slurm"]["sbatch"]["constraint"] = "gpu"
+
+    cases = [("account", mutate_account), ("qos", mutate_qos), ("stage", mutate_stage)]
+    for label, mutate in cases:
+        raw = shared_raw()
+        env = await open_gateway(
+            tmp_path, raw=raw, admin=True, state_name=f"state-j12-{label}"
+        )
+        client = await http_client(env.gw, env.gw.create_app())
+        try:
+            created = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json={},
+            )
+            assert created.status == 200, await created.text()
+            job_id = (await created.json())["job_id"]
+            preview = await client.post(
+                "/v1/targets/rosi/preview",
+                headers=auth("tok-alpaka"),
+                json={"kind": "shared"},
+            )
+            assert preview.status == 200, await preview.text()
+            assert (await preview.json())["shared_reuse"] == job_id
+
+            mutated = copy.deepcopy(raw)
+            mutate(mutated)
+            await env.gw.apply_config(parse_config(mutated))
+
+            changed = await client.post(
+                "/v1/targets/rosi/preview",
+                headers=auth("tok-alpaka"),
+                json={"kind": "shared"},
+            )
+            assert changed.status == 200, (label, await changed.text())
+            changed_body = await changed.json()
+            assert changed_body["shared_reuse"] is False, label
+            assert changed_body["settings_conflict"] is True, label
+            conflict = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json={},
+            )
+            assert conflict.status == 409, (label, await conflict.text())
+            assert (await conflict.json())["code"] == "shared_profile_conflict"
+            assert len(env.transport.submits) == 1
+        finally:
+            await client.close()
+            await env.gw.stop()
+
+
+async def test_shared_profile_lease_renews_during_remote_submit(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import jobs as jobcore
+
+    raw = shared_raw()
+    transport = FakeTransport(delay=0.12)
+    env = await open_gateway(tmp_path, raw=raw, admin=True, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    renewals = []
+    original_renew = jobcore._FileLock.renew
+
+    def spy_renew(self, lease_seconds=60.0):
+        renewals.append((self.path.name, lease_seconds))
+        return original_renew(self, lease_seconds)
+
+    monkeypatch.setattr(jobcore._FileLock, "renew", spy_renew)
+    monkeypatch.setattr(Gateway, "SHARED_LOCK_RENEW_INTERVAL_S", 0.02)
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/shared", headers=auth("tok-alpaka"), json={}
+        )
+        assert resp.status == 200, await resp.text()
+        assert renewals, "shared profile lease was not renewed during submit"
+        assert all(seconds == 60.0 for _name, seconds in renewals)
+        store = env.gw._ensure_jobs().store
+        assert not store.shared_lock_path("rosi").exists()
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+def _ready_managed_record(store, job_id: str, *, generation: int = 0):
+    record = store.load_record(job_id)
+    ready = dataclasses.replace(
+        record,
+        state=jobcore.READY,
+        slurm_job_id=record.slurm_job_id or "55554",
+        relay_endpoint="127.0.0.1:43210",
+        relay_host="127.0.0.1",
+        relay_port=43210,
+        container_endpoint="127.0.0.1:2222",
+        node="n1",
+        generation=generation,
+        ready_at=record.updated_at,
+    )
+    store.save_record(ready)
+    return ready
+
+
+async def test_detached_substate_and_reattach_on_next_use(tmp_path, caplog):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["environments"]["development"][
+        "host_key_sha256"
+    ] = PIN_A
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        submitted = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "detach-reattach",
+            },
+        )
+        assert submitted.status == 200, await submitted.text()
+        job_id = (await submitted.json())["job_id"]
+        store = env.gw._ensure_jobs().store
+        record = _ready_managed_record(store, job_id)
+
+        detach = await client.post(
+            f"/v1/jobs/{job_id}/detach", headers=auth("tok-alpaka")
+        )
+        assert detach.status == 200, await detach.text()
+        detached_body = await detach.json()
+        assert detached_body["state"] == "ready"
+        assert detached_body["detached"] is True
+        status = await client.get(
+            f"/v1/jobs/{job_id}", headers=auth("tok-alpaka")
+        )
+        assert (await status.json())["detached"] is True
+
+        class _Conn:
+            pass
+
+        async def fake_job_connection(*args, **kwargs):
+            return _Conn()
+
+        async def fake_run(conn, command, **kwargs):
+            return SimpleNamespace(exit_status=0, stdout=b"ok\n", stderr=b"")
+
+        env.gw.backend.job_connection = fake_job_connection
+        env.gw.backend.run = fake_run
+        executes_before = len(env.transport.attach_calls)
+        caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+        caplog.clear()
+        exec_resp = await client.post(
+            "/v1/exec",
+            headers={
+                **auth("tok-alpaka"),
+                "X-Correlation-ID": "corr-reattach-exec",
+            },
+            json={
+                "target": "rosi",
+                "job_id": job_id,
+                "command": "true",
+            },
+        )
+        assert exec_resp.status == 200, await exec_resp.text()
+        assert (await exec_resp.json())["stdout"] == "ok\n"
+        assert len(env.transport.attach_calls) == executes_before + 1
+        current = store.load_record(job_id)
+        assert current.generation == record.generation + 1
+        after = await client.get(
+            f"/v1/jobs/{job_id}", headers=auth("tok-alpaka")
+        )
+        assert (await after.json())["detached"] is False
+
+        audits = [
+            json.loads(rec.getMessage().split(" ", 1)[1])
+            for rec in caplog.records
+            if rec.getMessage().startswith("slurm_audit ")
+        ]
+        exec_audit = [
+            item
+            for item in audits
+            if item.get("correlation_id") == "corr-reattach-exec"
+            and item.get("operation") == "exec"
+        ]
+        assert exec_audit, audits
+        assert exec_audit[-1]["target"] == "rosi"
+        assert exec_audit[-1]["job_id"] == job_id
+        assert isinstance(exec_audit[-1].get("duration_ms"), int)
+        assert exec_audit[-1]["duration_ms"] >= 0
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_three_stalled_detaches_are_concurrent_and_bounded(
+    tmp_path, monkeypatch
+):
+    raw = gateway_raw()
+    raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 8
+    raw["clients"]["alpaka"]["access"]["rosi"]["max-jobs"] = 4
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"]["q-v100"]["max-jobs"] = 4
+    transport = FakeTransport()
+    env = await open_gateway(tmp_path, raw=raw, admin=True, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    started = 0
+    never = asyncio.Event()
+
+    async def stalled_detach(target, **kwargs):
+        nonlocal started
+        started += 1
+        await never.wait()
+        return SimpleNamespace(status="ok", code="detached", records=())
+
+    transport.detach_job = stalled_detach
+    monkeypatch.setattr(Gateway, "SHUTDOWN_DETACH_TIMEOUT_S", 0.2)
+    try:
+        job_ids = []
+        for i in range(3):
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-alpaka"),
+                json={
+                    "queue": "q-v100",
+                    "environment": "development",
+                    "request_id": f"detach-stall-{i}",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_ids.append((await resp.json())["job_id"])
+        store = env.gw._ensure_jobs().store
+        for job_id in job_ids:
+            _ready_managed_record(store, job_id)
+
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        await env.gw.stop()
+        elapsed = loop.time() - started_at
+        assert started == 3, "detaches did not start concurrently"
+        assert elapsed < 1.5, elapsed
+        never.set()
+    finally:
+        never.set()
+        await client.close()
+
+
+async def test_disconnected_route_returns_route_not_connected_code(
+    tmp_path,
+):
+    raw = gateway_raw()
+    cfg = parse_config(raw)
+    gw = Gateway(cfg, state_root=tmp_path / "state")
+    client = await http_client(gw, gw.create_app())
+    try:
+        for operation, body in (
+            ("partitions", {"operation": "partitions", "environment": "development"}),
+            ("jobs", {"operation": "jobs", "environment": "development"}),
+        ):
+            resp = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=auth("tok-alpaka"),
+                json=body,
+            )
+            assert resp.status == 200, (operation, await resp.text())
+            payload = await resp.json()
+            assert payload["unavailable"] is True, operation
+            assert payload["code"] == "route_not_connected", operation
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_scheduler_cluster_mismatch_rejected_at_submit(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    original_submit = transport.submit_plan
+    seen_clusters = []
+
+    async def mismatched_submit(target, plan, **kwargs):
+        seen_clusters.append(kwargs.get("cluster"))
+        outcome = await original_submit(target, plan, **kwargs)
+        outcome.records[0]["cluster"] = "othercluster"
+        return outcome
+
+    transport.submit_plan = mismatched_submit
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "cluster-mismatch",
+            },
+        )
+        assert resp.status == 409, await resp.text()
+        body = await resp.json()
+        assert body["code"] == "cluster_mismatch"
+        assert seen_clusters == ["testcluster"]
+        assert len(transport.submits) == 1
+        assert len(transport.cancel_calls) == 1
+        assert transport.cancel_calls[0]["cluster"] == "othercluster"
+        records = env.gw.job_store.scan()
+        assert all(record.charged is False for record in records)
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_partition_pool_cap_http_denial_zero_helper_calls(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["resource_pools"]["rosi-site"]["partitions"] = {
+        "gpu-v100-int": {"max-active-jobs": 1}
+    }
+    raw["clients"]["alpaka"]["access"]["rosi"]["max-jobs"] = 2
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"]["q-v100"][
+        "max-jobs"
+    ] = 2
+    env = await open_gateway(tmp_path, raw=raw)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        first = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "part-cap-1",
+            },
+        )
+        assert first.status == 200, await first.text()
+        assert len(env.transport.submits) == 1
+        denied = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "part-cap-2",
+            },
+        )
+        assert denied.status == 409, await denied.text()
+        assert (await denied.json())["code"] == "partition_quota_exceeded"
+        assert len(env.transport.submits) == 1
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+class _DummyProcess:
+    def __init__(self):
+        self.stdout = self
+        self.stdin = self
+        self.channel = self
+        self.exit_status = None
+        self.terminated = 0
+        self._event = asyncio.Event()
+
+    async def read(self, size=-1):
+        await self._event.wait()
+        return b""
+
+    def write(self, data):
+        return None
+
+    def change_terminal_size(self, columns, rows):
+        return None
+
+    def terminate(self):
+        self.terminated += 1
+        self._event.set()
+
+    async def wait_closed(self):
+        await self._event.wait()
+
+
+async def test_open_session_closed_and_file_requests_refused_after_revoke(
+    tmp_path,
+):
+    raw = gateway_raw()
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        async def fake_create_session(conn, cwd, columns, rows):
+            return _DummyProcess()
+
+        async def fake_provider(name):
+            return env.gw.config.targets[name], object()
+
+        env.gw.backend.create_session = fake_create_session
+        env.gw.sessions.provider = fake_provider
+        session = await env.gw.sessions.create(
+            "alpaka",
+            env.gw.config.targets["rosi"],
+            None,
+            80,
+            24,
+        )
+        assert not session.closed
+        session_id = session.id
+
+        revoked = copy.deepcopy(raw)
+        revoked["clients"]["alpaka"]["access"]["rosi"].pop("queues", None)
+        await env.gw.apply_config(parse_config(revoked))
+        assert session.closed is True
+        assert env.gw.sessions.count_for_client("alpaka") == 0
+        with pytest.raises(Exception):
+            await env.gw.sessions.write(session_id, "alpaka", "echo hi\n")
+
+        # New session/file/exec requests are refused with hidden 404s.
+        for method, path, payload in (
+            ("POST", "/v1/sessions", {"target": "rosi"}),
+            ("POST", "/v1/exec", {"target": "rosi", "command": "true"}),
+            ("GET", "/v1/files/list?target=rosi&path=/", None),
+        ):
+            if method == "GET":
+                resp = await client.get(path, headers=auth("tok-alpaka"))
+            else:
+                resp = await client.post(
+                    path, headers=auth("tok-alpaka"), json=payload
+                )
+            assert resp.status == 404, (path, resp.status, await resp.text())
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_enrollment_deny_approved_uncollected_removes_client_and_token(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["server"] = {"allow_enrollment": True}
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text("[tokens]\n", encoding="utf-8")
+    raw["auth"] = {"token_file": str(tokens)}
+    raw["clients"]["admin"] = {
+        "token": "tok-admin",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    env = await open_gateway(
+        tmp_path,
+        cfg=cfg,
+        admin=True,
+        config_path=config_path,
+        open_route=False,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        created = await client.post(
+            "/v1/enroll",
+            json={"client_id": "denyci", "label": "Deny CI"},
+        )
+        assert created.status == 200, await created.text()
+        enrollment = await created.json()
+        request_id = enrollment["request_id"]
+        secret = enrollment["poll_secret"]
+        approved = await client.post(
+            f"/v1/enroll-requests/{request_id}/approve",
+            headers=auth("tok-admin"),
+            json={
+                "access": {
+                    "rosi": {
+                        "max-jobs": 1,
+                        "queues": {
+                            "q-v100": {
+                                "environments": ["development"],
+                                "max-jobs": 1,
+                            }
+                        },
+                    }
+                }
+            },
+        )
+        assert approved.status == 200, await approved.text()
+        pending = env.gw.enrollments.get_by_id(request_id)
+        token = pending.token
+        assert token
+        assert "denyci" in config_path.read_text(encoding="utf-8")
+        assert "denyci" in tokens.read_text(encoding="utf-8")
+        accepted = await client.get(
+            "/v1/targets/rosi", headers=auth(token)
+        )
+        assert accepted.status == 200, await accepted.text()
+
+        denied = await client.post(
+            f"/v1/enroll-requests/{request_id}/deny",
+            headers=auth("tok-admin"),
+        )
+        assert denied.status == 200, await denied.text()
+        assert (await denied.json())["status"] == "denied"
+
+        assert "denyci" not in config_path.read_text(encoding="utf-8")
+        assert "denyci" not in tokens.read_text(encoding="utf-8")
+        reloaded = load_config(config_path)
+        assert "denyci" not in reloaded.clients
+        from compute_mcp.config import load_tokens
+
+        assert "denyci" not in load_tokens(tokens)
+        rejected = await client.get(
+            "/v1/targets/rosi", headers=auth(token)
+        )
+        assert rejected.status == 401
+        polled = await client.get(
+            f"/v1/enroll/{request_id}",
+            headers={"X-Enroll-Secret": secret},
+        )
+        assert (await polled.json())["status"] == "denied"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_http_installer_apply_requires_expected_revision_and_unresolved_artifact(
+    tmp_path,
+):
+    env = await open_gateway(
+        tmp_path, raw=gateway_raw(), admin=True, open_route=False
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        missing = await client.post(
+            "/v1/targets/rosi/drafts/draft-missing/installer-apply",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert missing.status == 400, await missing.text()
+        assert (await missing.json())["code"] == "expected_revision_required"
+
+        class _FakeDraft:
+            def export_artifacts(
+                self, draft_id, *, revision=None, source_target=None, snapshot=None
+            ):
+                rev = SimpleNamespace(
+                    name="rosi",
+                    source_target="rosi",
+                    policy_revision="sha256:" + "a" * 64,
+                )
+                artifacts = SimpleNamespace(
+                    unresolved=("client_proposed_association",),
+                    toml_fragment="[targets.rosi]\n",
+                )
+                return rev, artifacts
+
+        env.gw.inspection_service = object()
+        env.gw.draft_service = _FakeDraft()
+        blocked = await client.post(
+            "/v1/targets/rosi/drafts/draft-x/installer-preview",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert blocked.status == 409, await blocked.text()
+        assert (await blocked.json())["code"] == "unresolved_artifact"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_structured_errors_on_new_routes(tmp_path):
+    env = await open_gateway(tmp_path, raw=gateway_raw(), admin=True)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        unauthenticated = await client.post(
+            "/v1/targets/rosi/slurm",
+            json={"operation": "partitions", "environment": "development"},
+        )
+        assert unauthenticated.status == 401
+        body = await unauthenticated.json()
+        assert body["code"] == "unauthorized"
+        assert body["message"]
+        assert unauthenticated.headers.get("X-Correlation-ID")
+
+        missing_job = "/v1/jobs/job-" + "0" * 32
+        first = await client.post(
+            f"{missing_job}/diagnose",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        second = await client.post(
+            f"{missing_job}/diagnose",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert first.status == second.status == 404
+        first_body = await first.json()
+        second_body = await second.json()
+        assert first_body == second_body
+        assert first_body["code"] == "not_found"
+        assert first_body["message"] == "job not found"
+
+        submitted = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "ui4-wait-job",
+            },
+        )
+        assert submitted.status == 200, await submitted.text()
+        job_id = (await submitted.json())["job_id"]
+        bad_wait = await client.get(
+            f"/v1/jobs/{job_id}?wait=true&timeout=inf",
+            headers=auth("tok-alpaka"),
+        )
+        assert bad_wait.status == 400
+        assert (await bad_wait.json())["code"] == "invalid_request"
+        conflict = await client.post(
+            f"/v1/jobs/{job_id}/detach", headers=auth("tok-alpaka")
+        )
+        assert conflict.status == 409, await conflict.text()
+        conflict_body = await conflict.json()
+        assert conflict_body["code"] == "conflict"
+        assert "not ready" in conflict_body["message"]
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_json_overflow_number_rejected_as_400(tmp_path):
+    env = await open_gateway(tmp_path, raw=gateway_raw())
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers={
+                **auth("tok-alpaka"),
+                "Content-Type": "application/json",
+            },
+            data='{"queue":"q-v100","walltime":1e400}',
+        )
+        assert resp.status == 400, await resp.text()
+        assert (await resp.json())["code"] == "invalid_request"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_audit_route_duration_resources_and_state_changes(
+    tmp_path, caplog
+):
+    raw = gateway_raw()
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    env = await open_gateway(
+        tmp_path,
+        cfg=cfg,
+        config_path=config_path,
+        admin=True,
+        transport=FakeTransport(),
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+    caplog.clear()
+
+    def audit_for(cid):
+        for rec in caplog.records:
+            message = rec.getMessage()
+            if not message.startswith("slurm_audit "):
+                continue
+            payload = json.loads(message.split(" ", 1)[1])
+            if payload.get("correlation_id") == cid:
+                return payload
+        raise AssertionError(cid)
+
+    try:
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers={**auth("tok-alpaka"), "X-Correlation-ID": "c-audit-preview"},
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert preview.status == 200, await preview.text()
+        body = await preview.json()
+        audit = audit_for("c-audit-preview")
+        assert audit["operation"] == "preview"
+        assert audit["principal"] == "alpaka"
+        assert audit["resources"] == body["resources"]
+        assert isinstance(audit.get("duration_ms"), int)
+        assert audit["duration_ms"] >= 0
+
+        reloaded = await client.post(
+            "/v1/reload",
+            headers={**auth("tok-admin"), "X-Correlation-ID": "c-audit-reload"},
+        )
+        assert reloaded.status == 200, await reloaded.text()
+        audit = audit_for("c-audit-reload")
+        assert audit["operation"] == "reload"
+        assert audit["principal"] == "admin"
+
+        sessions = await client.get(
+            "/v1/sessions",
+            headers={**auth("tok-alpaka"), "X-Correlation-ID": "c-audit-sessions"},
+        )
+        assert sessions.status == 200, await sessions.text()
+        assert audit_for("c-audit-sessions")["operation"] == "sessions"
+
+        files = await client.get(
+            "/v1/files/list",
+            headers={**auth("tok-alpaka"), "X-Correlation-ID": "c-audit-files"},
+            params={"target": "rosi", "path": "/"},
+        )
+        assert files.status in (404, 409, 502, 503)
+        assert audit_for("c-audit-files")["operation"] == "files"
+
+        exec_resp = await client.post(
+            "/v1/exec",
+            headers={**auth("tok-alpaka"), "X-Correlation-ID": "c-audit-exec"},
+            json={"target": "rosi", "command": "true"},
+        )
+        assert exec_resp.status in (404, 409, 502, 503)
+        assert audit_for("c-audit-exec")["operation"] == "exec"
+
+        submitted = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "audit-cancel",
+            },
+        )
+        assert submitted.status == 200, await submitted.text()
+        job_id = (await submitted.json())["job_id"]
+        cancelled = await client.post(
+            f"/v1/jobs/{job_id}/cancel",
+            headers={
+                **auth("tok-alpaka"),
+                "X-Correlation-ID": "c-audit-cancel",
+            },
+        )
+        assert cancelled.status == 200, await cancelled.text()
+        cancel_audit = audit_for("c-audit-cancel")
+        assert cancel_audit["operation"] == "cancel"
+        assert cancel_audit["job_id"] == job_id
+        assert cancel_audit["target"] == "rosi"
+        assert isinstance(cancel_audit.get("duration_ms"), int)
+
+        detached = await client.post(
+            f"/v1/jobs/{job_id}/detach",
+            headers={
+                **auth("tok-alpaka"),
+                "X-Correlation-ID": "c-audit-detach",
+            },
+        )
+        assert detached.status in (200, 409)
+        detach_audit = audit_for("c-audit-detach")
+        assert detach_audit["operation"] == "detach"
+        assert isinstance(detach_audit.get("duration_ms"), int)
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_shared_route_rejects_queue_and_walltime_fields(tmp_path):
+    raw = shared_raw()
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        for payload in (
+            {"queue": "q-v100"},
+            {"walltime": "01:00:00"},
+        ):
+            resp = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json=payload,
+            )
+            assert resp.status == 400, (payload, await resp.text())
+            assert (await resp.json())["code"] == "invalid_request"
+        assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()
