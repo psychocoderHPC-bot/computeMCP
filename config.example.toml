@@ -108,7 +108,7 @@ client_key = "/home/operator/.ssh/computemcp"
 route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
 host_key_check = "on"
 job_transport = "mux"
-home_base = "/scratch/operator/homes"
+home_base = "/scratch/operator/homes"  # unset derives sibling <storage-root>-homes; setup default /scratch/USER/computemcp-homes
 root_mode = "fakeroot"
 auto_connect = false
 # Optional target-root settings (comments only; uncomment to opt in):
@@ -184,7 +184,11 @@ cache-seconds = 30
 # the policy revision uses semantic key-sorted canonical JSON. A target-level
 # `login` key is rejected; exclusive allocation requires a queue-local node
 # shape matching the base physical node; state/deploy paths must not overlap
-# configured home_base/host_home/storage-root/environment paths; canonical
+# configured home_base/host_home/storage-root/environment paths; resolved homes
+# and host_home reject bidirectional overlap with storage/environment/image/
+# writable/state/deploy paths; unset home_base derives the sibling
+# <storage-root>-homes (storage root / requires an explicit home_base), and the
+# direct provision shell helper checks only the default deploy path; canonical
 # Slurm targets (including stubs) reject provision_command.
 
 [targets.rosi.slurm.sbatch]

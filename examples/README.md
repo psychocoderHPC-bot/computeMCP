@@ -124,15 +124,24 @@ text is bounded and memory parsing is exact rational; target `login` key,
 `provision_command` on canonical Slurm targets, `exclusive` queue node-shape
 mismatch, and state/deploy overlap with configured homes/environments or
 deploy-dir with state (root `/` rejected) are
-rejected. Client-proposed draft associations stay provisional until an admin
+rejected. Unset `home_base` derives the disjoint sibling `<storage-root>-homes`
+(direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
+`/` requires an explicit home base, resolved homes/`host_home` reject
+bidirectional overlap with storage/environment/image/writable/state/deploy
+paths, setup/add-target default `home_base` to `/scratch/USER/computemcp-homes`,
+and a custom `bundle.deploy-dir` is validated at config/layout (the direct
+provision shell helper checks only the default `<storage-root>/bundle` path).
+Client-proposed draft associations stay provisional until an admin
 confirms them (clients cannot self-confirm; export/installer blocked until
 confirmed; legacy drafts fail `stale_draft`); installer shares `<config>.lock`,
 preserves/checks config owner UID/GID and retains referenced fragments/backups
 on failed rollback. Optional
 Slurm helper wiring (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`,
 `COMPUTEMCP_SLURM_CONF`; the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is
-rejected, and tools/site directories require existing root/helper-owned
-directories without group/world write bits) is gateway process
+rejected, and tools/site directories require existing real directories whose
+final entry and every ancestor are root/helper-owned with no symlinks and no
+group/world write bits, a root-owned sticky `/tmp` ancestor allowed but never
+the final entry, with `O_NOFOLLOW` reopen/fstat recheck) is gateway process
 environment only, not TOML. All shipped TOML examples set explicit target provisioning
 (container/bundle or manual provision command); a non-Slurm native host needs
 the explicit strict `native_access = true` opt-in and runs unsandboxed as the

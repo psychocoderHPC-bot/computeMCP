@@ -78,7 +78,7 @@ client_key = "/home/operator/.ssh/computemcp"
 route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
 host_key_check = "on"
 job_transport = "mux"
-home_base = "/scratch/operator/homes"
+home_base = "/scratch/operator/homes"  # unset derives sibling <storage-root>-homes; setup default /scratch/USER/computemcp-homes
 root_mode = "fakeroot"
 auto_connect = false
 # Optional target-root settings (comments only; uncomment to opt in):
@@ -533,8 +533,11 @@ max-jobs = 1
 # the allowlist, accept scalars only, reject submission-only/unlisted options
 # and #SBATCH/#PBS/#BSUB directives; inspection timeout/max-output and
 # pagination.max are enforced at load; state/deploy paths must not overlap
-# configured homes/environments; canonical Slurm targets reject
-# provision_command.
+# configured homes/environments; resolved homes/host_home reject bidirectional
+# overlap with storage/environment/image/writable/state/deploy paths; unset
+# home_base derives sibling <storage-root>-homes (root storage root requires an
+# explicit home_base); custom bundle.deploy-dir is validated at config/layout;
+# canonical Slurm targets reject provision_command.
 # max-stale-display-seconds = 300  # stale display window
 # response-max-bytes = 1048576  # draft response size cap
 # inspect-concurrency-per-route = 4  # concurrent inspections per route

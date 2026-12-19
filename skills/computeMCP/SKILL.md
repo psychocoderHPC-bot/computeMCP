@@ -221,7 +221,10 @@ partition filters; `discover_partitions`/`own_associations` use a physical
 partition and reject queue/job filters. `cursor` continues a paginated result
 and is bound to you, the filter, the policy revision and the observed row set
 (observed_at/row digest). Inspect
-`unavailable`, `stale` and `zero_capacity` flags; a closed route reports
+`unavailable`, `stale`, `zero_capacity` and `incomplete` flags (plus optional
+`code` and `next_cursor`; non-JSON CLI/control/shim inspection text renders
+`incomplete:`, optional `code:` and `next_cursor:` with explicit `null` when
+incomplete without a cursor); a closed route reports
 `route_not_connected`, while missing manifests/tools report
 `operator_action_required`. Hidden and absent objects
 return the same not-found error.
@@ -331,10 +334,14 @@ computeMCP_job_test(target="rosi", queue="short", walltime="00:10:00",
   tests only this request and site state, not future capacity, runtime GPUs,
   `srun` behavior or MPI.
 - Attempt budgets (default 5), minimum intervals (default 15 s) and rate limits
-  apply; honor `Retry-After` and never create new drafts to reset limits. A
-  failed test is never retried as a real submission. After a rejected
-  GPU/GRES representation, ask for or create a new revision with `previous`
-  rather than editing the old revision.
+  apply; honor `Retry-After` and never create new drafts to reset limits. Fair
+  share includes active and durable waiting principals across window boundaries
+  (3-window/180 s TTL, bounded 128 per pool per bucket, oldest-waiter
+  protection, served removal; a lone principal uses the full limit when nobody
+  else is active/waiting), and draft TEST_ONLY consumes bind the explicit
+  policy snapshot. A failed test is never retried as a real submission. After a
+  rejected GPU/GRES representation, ask for or create a new revision with
+  `previous` rather than editing the old revision.
 
 Owned job diagnosis:
 
@@ -499,7 +506,15 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   bounded durations, full-string identifiers, no target
   `login` key, no `provision_command` on canonical Slurm targets, exclusive
   queue node-shape equality, and no state/deploy overlap with configured homes
-  or environments (including deploy-dir state overlap and root `/`).
+  or environments (including deploy-dir state overlap and root `/`). Unset
+  `home_base` derives `<storage-root>-homes` outside the storage root (direct
+  shell fallback `<storage-root>-homes/<deployment_id>`), a storage root `/`
+  requires an explicit home base, resolved homes/`host_home` reject
+  bidirectional overlap with storage/environment/image/writable/state/deploy
+  paths, and setup/add-target default `home_base` to
+  `/scratch/USER/computemcp-homes`. A custom `bundle.deploy-dir` is validated
+  at config load/layout; the direct provision shell helper checks only the
+  default `<storage-root>/bundle` path.
 - Drafts on v2 targets return a canonical local config fragment plus a separate
   proposed grant patch. Pending trust is explicitly marked and host pins, hooks,
   secrets and protected paths are omitted; drafts never install or grant
@@ -577,9 +592,11 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   optional gateway helper environment (`COMPUTEMCP_SLURM_TOOLS_DIR`,
   `COMPUTEMCP_SLURM_PATH`, `COMPUTEMCP_SLURM_CONF`; the removed
   `COMPUTEMCP_SLURM_HELPER_PATH` alias fails closed, and tools/site
-  directories must be existing directories owned by root/the helper account
-  without group/world write bits) is operator process configuration, not agent
-  input.
+  directories must be existing real directories whose final entry and every
+  ancestor are owned by root/the helper account with no symlinks and no
+  group/world write bits; a root-owned sticky `/tmp` ancestor is allowed, the
+  final entry never is, with `O_NOFOLLOW` reopen/fstat recheck) is operator
+  process configuration, not agent input.
 - Config v2 is the only schema; there is no migration tool. Read
   [docs/config-v2.md](../../docs/config-v2.md) for the full v2 schema, clean
   start, rollback, security boundaries, limits and site checklist. All site
@@ -661,7 +678,11 @@ Rules:
   operator to `target-open`); missing manifests/tools report
   `operator_action_required`. `settings_mismatch`, `constraint_mismatch` and
   `cluster_mismatch` are fail-closed helper/gateway bindings—do not hand-edit
-  settings or retry around them.
+  settings or retry around them. A cluster-mismatch cancel releases the charge
+  only with explicit authoritative proof (`cancel_unproven = false` plus proof
+  fields matching the scheduler id); generic `status = ok`/`code =
+  cancel_requested`, `cancel_requested = true` without explicit proof, and
+  retry-only results stay charged uncertain with the scheduler id/cluster.
 - A `job_wait` timeout is not a failure. The Slurm job stays intact; wait
   again.
 - Omit `job_id` on `computeMCP_exec`, `computeMCP_session_*`, and every
@@ -674,6 +695,9 @@ Rules:
   `'job_id' is only valid on a Slurm job target` rather than silently using its
   container. Durable job records are schema 3/4 only; older schemas fail closed. On session operations, a supplied `job_id` must match the
   session's job; `computeMCP_sessions(..., job_id=...)` filters the list.
+  Every session/PTY operation revalidates current target and queue grants (and
+  job ownership/target for job-bound sessions); creation revalidates after the
+  creation awaits before publishing and cleans up if access changed in flight.
 - `computeMCP_job_list` and `computeMCP_job_status` show your private jobs and
   the shared job. A foreign job id and an unknown id return the same
   `job not found` error.

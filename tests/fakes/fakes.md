@@ -439,8 +439,9 @@ settings/argv/resource binding (`settings_mismatch`, `constraint_mismatch`,
 canonical job-name, `ntasks`/`n` mapping, `#PBS`/`#BSUB` directive rejection,
 required v2 SUBMIT non-null constraints/partition and
 `missing_constraints`/`partition_required`, cluster-scoped cancel evidence with
-`cancel_unproven`, cluster ack mismatch) or tools/site PATH directory
-ownership/write-bit checks. In particular the thin `session.submit` wrapper
+`cancel_unproven` and explicit `cancel_unproven = false` proof, cluster ack
+mismatch) or tools/site PATH final/ancestor ownership, symlink, write-bit,
+sticky-ancestor and `O_NOFOLLOW` recheck behavior. In particular the thin `session.submit` wrapper
 above sends the minimal envelope keys; the shipped bundle/helper enforce the
 v2 SUBMIT binding. Tests for those use
 the shipped `computemcp-slurm-ops.py` against the fake scheduler executables,

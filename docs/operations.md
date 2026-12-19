@@ -98,9 +98,12 @@ and `COMPUTEMCP_SLURM_CONF` for direct helper and mux launches (the removed
 composes scheduler `PATH` (tools directory,
 site directories, `/usr/local/bin:/usr/bin:/bin`), derives `HOME` from the
 account database, maps `COMPUTEMCP_SLURM_CONF` to child `SLURM_CONF`, and keeps
-inherited `SLURM_*` stripped. Tools and every site directory must be an
-existing absolute directory owned by the helper account or root without
-group/world write bits; invalid or unsafe paths fail closed (`tool_path_invalid`
+inherited `SLURM_*` stripped. Tools and every site directory must be absolute
+existing real directories whose final entry and every ancestor are owned by the
+helper account or root with no symlinks and no group/world write bits (a
+root-owned sticky ancestor such as `/tmp` is allowed; the final entry never is;
+lstat plus `O_NOFOLLOW|O_DIRECTORY` reopening walk and fstat recheck); invalid
+or unsafe paths fail closed (`tool_path_invalid`
 / unavailable). Under systemd set these in the unit environment
 or an `EnvironmentFile`; see
 [configuration.md section 17](configuration.md#17-environment-variables).
@@ -214,8 +217,12 @@ cannot cache the old config. Removing a client grant or client closes open PTY
 sessions for the affected principal at reload; token-only rotation keeps
 existing sessions. Sessions/PTYs of revoked or access-changed clients are
 detached and marked closed synchronously before any teardown await, and every
-PTY/session operation rechecks current target existence and the client's
-current target grant. A pending
+PTY/session operation revalidates current target existence and the client's
+current target and queue grants; job-bound operations also re-check current job
+ownership and target/queue authorization. Session creation revalidates after
+the dial/PTY creation awaits before publishing and terminates/closes the
+created process and connection if access was revoked in flight; session
+listing filters sessions whose target or job is no longer visible. A pending
 dispatch rechecks the current snapshot revision, plan/record identity and
 frozen preset binding digests after capability awaits and with no await gap
 immediately before transport submit; a reload that changes policy aborts the
@@ -527,11 +534,16 @@ automatically. On an unexpected-cluster `sbatch` acknowledgment the helper
 preserves the parsed scheduler id and returned cluster, attempts a bounded
 cluster-scoped `scancel`, writes no cluster-side `jobid`/`cluster` state files,
 and returns `inconclusive` `cluster_mismatch` with `cancel_unproven = true`.
-The gateway retries a bounded CANCEL scoped to the returned cluster; only a
-proven cancel rejects with 409 `cluster_mismatch` and releases the charge,
-while an unproven cancel keeps a charged uncertain record with the scheduler id
-and cluster (`uncertainty_code = cluster_mismatch`) until reconciliation or
-operator action.
+The gateway retries a bounded CANCEL scoped to the returned cluster and rejects
+with 409 `cluster_mismatch`/uncharges only for a transport status `ok` with an
+explicit authoritative proof record (`cancel_unproven = false` plus proof
+fields such as `cancel_status`/`cancel_code` in the allowed set or
+`cancel_requested = true`, matching the scheduler id, with no failure marker).
+Generic `status = ok`/`code = cancel_requested`, `cancel_requested = true`
+without explicit `cancel_unproven = false`, and retry-only responses are
+unproven and keep a charged uncertain record with the scheduler id and cluster
+(`uncertainty_code = cluster_mismatch`) until reconciliation or operator
+action.
 
 `target-open` runs reconciliation. A record with a persisted scheduler id is
 queried by exact managed record identity and verified binding evidence
@@ -838,6 +850,10 @@ computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 \
 computeMCP-gatewayctl job-diagnose job-example --environment development
 ```
 
+Non-JSON CLI, control and shim inspection text renders `incomplete:` always,
+optional `code:` (for example `cursor_max_offset_exceeded`) and `next_cursor:`
+(explicit `null` when the page is incomplete without a cursor).
+
 - `environment` is optional and uses the literal target-name grammar; wildcards
   fail locally with structured `invalid_request` exit 2. An omitted environment
   resolves only to the configured default (or the sole local environment); a
@@ -1110,8 +1126,13 @@ record with a mismatched `pool_id` marks that pool unavailable. Admission stays
 blocked until reconciled. Shared
 work on managed targets is counted once in the pool and charged to the creator
 or operator bucket. Rate limits apply per rolling 60-second window per pool and
-principal for submissions, inspections and tests; the operator bucket is
-reserved separately. Operator cancellation, reconciliation and audited
+principal for submissions, inspections and tests; fair share counts active and
+durable waiting principals, denied principals persist across window boundaries
+with 3-window/180 s TTL, at most 128 per pool per bucket with oldest-waiter
+protection and removal when served, and a lone principal uses the full limit
+when nobody else is active or waiting; the operator bucket is reserved
+separately. Rate decisions (including both draft TEST_ONLY consume paths) bind
+the explicit locked policy snapshot. Operator cancellation, reconciliation and audited
 `job-release` of a proven-unsent or confirmed-absent record remain available
 after grant revocation; never use release on a record with a scheduler id.
 `job-release` enforces the administrator's target ACL (404 when absent, before
@@ -1667,12 +1688,22 @@ shield:
   descendant overlap) from every home mounted into the container
   (`home_base`/`clean_home`, `host_home` and environment paths); 0600 settings
   do not protect against same-UID container access through a mounted home.
+  Unset `home_base` derives the disjoint sibling `<storage-root>-homes` (or
+  `<storage-root>-homes/<deployment_id>` in direct shell fallback), a storage
+  root `/` requires an explicit home base, and setup/add-target default
+  `home_base` to `/scratch/USER/computemcp-homes`.
   Config load, the deployment layout helper and the shell container/provision
-  helpers reject this state/deploy overlap with configured homes/environments,
-  and reject a deploy directory that overlaps the target state path or equals
-  root `/` (root `/` overlaps every absolute path). `COMPUTEMCP_SLURM_TOOLS_DIR` and every
-  `COMPUTEMCP_SLURM_PATH` site directory must be an existing directory owned by
-  the helper account or root and not group/world-writable. The local installer
+  helpers reject this state/deploy overlap with configured homes/environments
+  in either direction, and reject a deploy directory that overlaps the target
+  state path or equals root `/` (root `/` overlaps every absolute path). A
+  custom `bundle.deploy-dir` is validated at config load/layout and is a
+  protected path for homes; the direct provision shell helper checks only the
+  default `<storage-root>/bundle` path. `COMPUTEMCP_SLURM_TOOLS_DIR` and every
+  `COMPUTEMCP_SLURM_PATH` site directory must be existing real directories
+  whose final entry and every ancestor are owned by the helper account or root
+  with no symlinks and no group/world write bits (a root-owned sticky `/tmp`
+  ancestor is allowed; the final entry never is; `O_NOFOLLOW` reopen and fstat
+  recheck). The local installer
   checks modes, symlinks, target/include collisions and UID/GID ownership
   including the configuration root directory: it
   rejects a config not owned by the current non-root user, preserves the config
@@ -1831,6 +1862,11 @@ filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 `GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
 optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
 match this session's job`, and a non-job session rejects any supplied `job_id`.
+Every operation revalidates the current target and queue grants (and job
+ownership/target for job-bound sessions); session creation revalidates after
+the creation awaits before publishing and cleans up the created process and
+connection if access changed in flight, and listing hides sessions whose
+target or job is no longer visible.
 
 `GET /v1/targets` and `GET /v1/targets/{target}` return only targets allowed by
 the caller's ACL. Admin/ACL denials use structured JSON `operation_denied` with

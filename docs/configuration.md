@@ -405,7 +405,7 @@ closed.
 | `connect_mode` | optional | string | How the gateway contacts this target when it is already connected: `"shared"` reuses an existing connection; `"dedicated"` opens a fresh one. | `"shared"` / `"dedicated"` | `"shared"` |
 | `job_transport` | optional (conditionally mandatory - `"mux"` requires `transport = "tunnel"`) | string | How a multi-job Slurm target carries per-job container SSH on its authenticated route connection. `"direct"` installs one direct-tcpip forward on that connection per active job and retires it when the job stops; it skips the mux helper and needs a login node that allows multiple forwarding channels. `"mux"` sends every job stream through one persistent `computemcp-mux.py` helper channel and is required when the login node allows one channel per connection (e.g. Frontier `MaxSessions=1`). Omitting the key selects `"direct"`. | `"direct"` / `"mux"` | `"direct"` |
 | `root_mode` | optional | string | Root filesystem mode for private Slurm container jobs. `"fakeroot"` uses the persistent writable sandbox shared by fakeroot jobs. `"clean"` starts an operator-prepared immutable base image and reports its digest. Target-level default; a submission can override it. Non-Slurm Docker targets ignore it. The key alias `root-mode` is also accepted. | `"fakeroot"` / `"clean"` | `"fakeroot"` |
-| `home_base` | optional | string | Host directory under which per-client container homes live. Shared jobs mount `<home_base>/shared/`; a private job of client X mounts `<home_base>/agents/X/`. The gateway exports it to the bundle as `COMPUTEMCP_HOME_BASE`. Unset falls back to the bundle default, normally `<system-dir>/home`. Also accepted as `home-base`. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (at most 1024 characters, no control or disallowed characters, no `.`/`..` components or repeated slashes, `$HOME` or `~`); the loader normalizes one trailing slash away, while the setup wizard rejects any trailing slash before writing. | e.g. `"/scratch/USER/computemcp/home"` | not set |
+| `home_base` | optional | string | Host directory under which per-client container homes live. For a queue-local environment the base resolves once to `<home_base>/<target>/queues/<queue>/environments/<environment>`; shared jobs mount `<base>/shared/` and a private job of client X mounts `<base>/agents/X/`. The gateway exports it to the bundle as `COMPUTEMCP_HOME_BASE`. When `home_base` is unset, canonical config v2 Slurm layouts derive the disjoint sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct provision/container fallback `<storage-root>-homes/<deployment_id>`); a storage root `/` cannot derive a default and requires an explicit `home_base`. Resolved homes must not equal or be an ancestor/descendant of `storage-root`, environment/image/writable, target state or bundle deploy paths; `host_home` follows the same rule. Also accepted as `home-base`. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (at most 1024 characters, no control or disallowed characters, no `.`/`..` components or repeated slashes, `$HOME` or `~`); the loader normalizes one trailing slash away, while the setup wizard rejects any trailing slash before writing. Setup and add-target default `home_base` to `/scratch/USER/computemcp-homes`. | e.g. `"/scratch/USER/computemcp-homes"` | not set (derived as above) |
 | `clean_home` | optional | string | Default home subdirectory for a private job, resolved beneath the authenticated client's home. The request value (`target-sbatch --clean-home`, MCP `clean_home`, HTTP `clean_home`) wins over this target-level default. With neither set, the job uses the private home root `<home_base>/agents/<client>/`. A leading `/` is stripped, so `benchmarks/run-42` and `/benchmarks/run-42` name the same directory. Traversal, the home root, and symlink escapes are rejected. Shared jobs always use the shared home and reject `clean_home`. Also accepted as `clean-home`. | e.g. `"benchmarks/run-42"` | not set |
 | `cluster_id` | optional | string | Literal scheduler cluster identity (max 128 characters, literal identifier grammar). It scopes `sacct` accounting and `sacctmgr` `own_associations` only, never `sinfo`/`squeue` discovery or partition inventory. May be set either on `[targets.<name>]` or `[targets.<name>.slurm]`, never both (load fails); targets declaring the same `cluster_id` must resolve to the same `resource-pool` reference (a pool or none, so mixing pooled and unpooled targets under one cluster_id fails load). | e.g. `"site-cluster"` | not set |
 | `sharing` | optional | string | Whether this system is dedicated to this task or shared with other users/jobs. Exposed via `computeMCP_targets()`; benchmark hygiene depends on it. | `"exclusive"` (dedicated), `"shared"`, `"unknown"` | `"unknown"` |
@@ -668,7 +668,8 @@ and client limit memory renders as the quoted string `"0"`, which round-trips
 through the loader; queue/test memory caps still require at least 1 MiB.
 Path answers for `container.storage-root`, `home_base` and
 absolute `deploy-dir` are validated with the loader's canonical path policy
-before any file is written; the wizard rejects a trailing slash (the loader
+before any file is written, and the default `home_base` is
+`/scratch/USER/computemcp-homes` (outside the default storage root); the wizard rejects a trailing slash (the loader
 still normalizes one) as well as control characters, repeated slashes, `.`/`..`
 components and over-long paths. `--bootstrap` snapshots an existing config,
 token file, `operator.token` and `systems/<target>.toml` files before it
@@ -781,9 +782,14 @@ Expected values:
   bundle. A target-level `login` key is rejected; an `exclusive` allocation
   requires a queue-local node shape matching the base physical node; and
   state/deploy paths may not overlap configured environment homes
-  (`home_base`, `host_home`) or environment paths, while helper/container
-  checks also reject home overlap with storage, environment, image and
-  writable paths (enforced at load, layout and helper/container checks).
+  (`home_base`, `host_home`) or environment paths; resolved homes and
+  `host_home` are rejected on equal/ancestor/descendant overlap in either
+  direction with storage, environment, image, writable, state and deploy paths
+  (enforced at load, layout and helper/container checks), and an unset
+  `home_base` derives the sibling `<storage-root>-homes` outside the storage
+  root (a storage root `/` requires an explicit home base). The shell
+  provision helper checks the default `<storage-root>/bundle` deploy path only;
+  a custom `bundle.deploy-dir` is enforced at config load and layout.
 
 Realistic examples (representative, not a Slurm man page; managed `sbatch`
 keys are limited to the allowlist above):
@@ -910,10 +916,10 @@ or compute node. `runtime` is the only required key.
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
 | `runtime` | required (when this block is present) | string | Container runtime used to provision the development environment. | `"apptainer"` / `"docker"` | required |
-| `storage-root` | optional | string | Storage root visible to both login and compute nodes where apptainer pulls or caches its container. Non-empty. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (at most 1024 characters, no control or disallowed characters, no `.`/`..` components or repeated slashes, `$HOME` or `~`); the loader normalizes one trailing slash away, while the setup wizard rejects any trailing slash before writing. | e.g. `"/scratch/aaa/computemcp"` | not set (no default; pass-through) |
+| `storage-root` | optional | string | Storage root visible to both login and compute nodes where apptainer pulls or caches its container. Non-empty. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (at most 1024 characters, no control or disallowed characters, no `.`/`..` components or repeated slashes, `$HOME` or `~`); the loader normalizes one trailing slash away, while the setup wizard rejects any trailing slash before writing. Unset `home_base` derives a sibling `<storage-root>-homes` outside this root; storage root `/` cannot derive a default home base. | e.g. `"/scratch/aaa/computemcp"` | not set (no default; pass-through) |
 | `image` | optional | string | Container image reference to pull/use. Non-empty. | e.g. `"nvcr.io/nvidia/apptainer:2310"` | not set (no default; pass-through) |
 | `gpus` | optional | array of strings | GPU vendors the container can expose. Must be a subset of `nvidia`, `amd`, `intel`; duplicates are deduplicated first-seen. Empty means no GPU passthrough. | e.g. `["nvidia"]`, `["nvidia", "amd"]` | `()` (no GPU passthrough) |
-| `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. | e.g. `"/home/alice"` | not set (no default; pass-through) |
+| `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. On canonical config v2 Slurm targets it must not equal or overlap (ancestor/descendant either direction) the storage root, environment/image/writable sandbox, target state or bundle deploy paths. | e.g. `"/home/alice"` | not set (no default; pass-through) |
 | `sandbox` | optional | bool | Enable sandbox mode (a writable image layer instead of a read-only run). | `true` / `false` | `false` |
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). When Slurm is absent, `"compute"` warns and falls back to building on the login/route node. `"compute-node"` is normalized to `"compute"`. | `"login"` / `"compute"` | `"login"` |
 | `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → one core |
@@ -955,7 +961,7 @@ selectors described in [config-v2.md](config-v2.md).
 | Keyword | Type | Description | Default |
 |---|---|---|---|
 | `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory` | as in `[container]` | Override the target's container. | the target's value |
-| `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
+| `host-home` | string | Host path mounted as the home. | not set; for a non-Slurm environment the helper's system-directory home default applies. Managed config v2 Slurm environments never place homes under `storage-root` and derive the sibling `<storage-root>-homes` instead. |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
 | `auto_connect` | bool | Connect at gateway startup. | `false` |
@@ -1293,8 +1299,8 @@ binary fallback.
 | `COMPUTEMCP_STATE_DIR` | operator (exported on the gateway host) | gateway job registry | Durable job state root. Resolution order: `--state-dir`, this variable, then `<config-dir>/state`. There is no temporary fallback; without one of the three the gateway fails at startup with `no durable job state root`. Job records live under `<state_root>/jobs/<job_id>/`. The root is local to the gateway; the cluster keeps its job state under `<storage-root>/<target>/state/jobs/<job_id>/`. |
 | `COMPUTEMCP_SETUP_ANSWERS` | operator | setup wizard | Path to an ordered JSON or TOML answers file for deterministic non-interactive `--bootstrap --non-interactive` runs (bare JSON array or object with `answers` array; booleans become `y`/`n`). |
 | `COMPUTEMCP_LOCK_WAIT_SECONDS` | operator | setup/add-target config writers | Bounded wait in seconds for shared `<file>.lock` acquisition (default 10 s; non-negative finite number; invalid, negative or non-finite values fail closed before writes). The entry config lock is held across the transaction (canonical path order, reentrant); bootstrap then takes token/operator-token and target include locks, while add-target takes the target include lock. |
-| `COMPUTEMCP_SLURM_TOOLS_DIR` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | One trusted absolute directory whose scheduler tools (`sbatch`, `squeue`, `sacct`, `sacctmgr`, `scancel`, `srun`) are prepended to the helper/scheduler `PATH` before site directories and `/usr/local/bin:/usr/bin:/bin`. Must exist on the helper host as a directory owned by the helper account or root without group/world write bits; invalid, missing, foreign-owned or writable paths fail closed (`tool_path_invalid`/unavailable). Environment-only, no TOML key. |
-| `COMPUTEMCP_SLURM_PATH` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional colon-separated absolute trusted site directories placed after `COMPUTEMCP_SLURM_TOOLS_DIR` and before the fixed system directories, deduplicated. Each entry must be an existing directory owned by the helper account or root without group/world write bits; the mux/helper recheck existence and the gateway best-effort checks entries visible on its own host. Invalid or unsafe paths fail closed. The removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected fail-closed. Environment-only, no TOML key. |
+| `COMPUTEMCP_SLURM_TOOLS_DIR` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | One trusted absolute directory whose scheduler tools (`sbatch`, `squeue`, `sacct`, `sacctmgr`, `scancel`, `srun`) are prepended to the helper/scheduler `PATH` before site directories and `/usr/local/bin:/usr/bin:/bin`. Every component from `/` to the final entry must be a real directory owned by the helper account or root with no symlinks and no group/world write bits (a root-owned sticky ancestor such as `/tmp` is allowed; the final entry never is); validation uses lstat plus an `O_NOFOLLOW|O_DIRECTORY` reopening walk and fstat recheck. Invalid, missing, symlinked, foreign-owned or writable paths fail closed (`tool_path_invalid`/unavailable). Environment-only, no TOML key. |
+| `COMPUTEMCP_SLURM_PATH` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional colon-separated absolute trusted site directories placed after `COMPUTEMCP_SLURM_TOOLS_DIR` and before the fixed system directories, deduplicated. Each entry follows the same final-and-all-ancestors validation as the tools directory (real directories, root or current user owner, no symlinks, no group/world write; root-owned sticky ancestor allowed, final entry never; `O_NOFOLLOW` reopen and fstat recheck); the mux/helper recheck immediately before launch and the gateway best-effort checks entries visible on its own host. Invalid or unsafe paths fail closed. The removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected fail-closed. Environment-only, no TOML key. |
 | `COMPUTEMCP_SLURM_CONF` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional absolute `slurm.conf` path exported to scheduler children as `SLURM_CONF`. Inherited `SLURM_CONF` and all other inherited `SLURM_*` variables stay stripped. Invalid paths fail closed. Environment-only, no TOML key. |
 
 Note on managed Slurm helper environment wiring: these three variables are read
@@ -1373,7 +1379,7 @@ target-level settings.
 | `COMPUTEMCP_CLIENT_ID` | The owner client id for a private job; `""` for the shared job. |
 | `COMPUTEMCP_ROOT_MODE` | The effective `fakeroot` or `clean` mode. A job value wins over `target.root_mode`. |
 | `COMPUTEMCP_CLEAN_HOME` | The resolved home path relative to the client's private home; `""` for a shared job or an unset clean home. |
-| `COMPUTEMCP_HOME_BASE` | `target.home_base`, or `""` when unset. The bundle then uses its own default. |
+| `COMPUTEMCP_HOME_BASE` | For a managed config v2 queue-local environment, the resolved environment home base: `<home_base>/<target>/queues/<queue>/environments/<environment>` when set, otherwise the derived sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`. For a non-managed provisioner contract, `target.home_base` or `""`; direct v2 helper invocation without the value derives `<storage-root>-homes/<deployment_id>`. |
 | `COMPUTEMCP_CORRELATION_TOKEN` | The scheduler-visible token the bundle passes to `sbatch` as a job comment for reconciliation. |
 
 On a config v2 queue-local environment, the gateway also resolves and exports
@@ -1481,15 +1487,24 @@ Canonical v2 Slurm targets with runnable queues require both
 at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed
 characters, `$HOME` or `~`; the loader normalizes one trailing slash, while the
 setup wizard rejects a trailing slash), and stub-only targets may omit the
-bundle. `bundle.deploy-dir` accepts an absolute path or exact
+bundle. Unset `home_base` derives `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+(`<storage-root>-homes/<deployment_id>` in the direct shell fallback); a
+storage root `/` cannot derive a default and requires an explicit home base.
+`bundle.deploy-dir` accepts an absolute path or exact
 `$HOME`/`$HOME/...`/`~`/`~/...` prefix under the same canonical policy and
 rejects control/disallowed characters, relative paths, `.`/`..` components,
 repeated slashes and root `/`; the loader normalizes one trailing slash and
-config/runtime layout reject deploy-dir overlap with the target state path.
+config/runtime layout reject deploy-dir overlap with the target state path. A
+custom deploy-dir is validated at config load and bundle layout and is a
+protected path for homes; the direct shell provision helper checks only the
+default `<storage-root>/bundle` path.
 State
 and deploy paths must not equal or overlap (ancestor/descendant) configured
-environment homes (`home_base`, `host_home`) or environment paths at load,
-layout or helper/container checks, and root `/` overlaps every absolute path;
+environment homes (`home_base`, `host_home`) or environment paths in either
+direction at load, layout or helper/container checks, including home overlap
+with storage-root, environment, image and writable paths, and root `/` overlaps
+every absolute path; setup/add-target default `home_base` to
+`/scratch/USER/computemcp-homes`;
 canonical Slurm targets (including stubs) reject
 `provision_command`; a target-level `login` key is rejected; managed `sbatch`
 and `srun` stages reject arrays, unlisted options and submission-only options;
@@ -1561,7 +1576,9 @@ Optional top-level
 `pagination.default` and at most 500, and `pagination.cursor-max-offset`
 must be positive (values `<= 0` are rejected at load); pages beyond the cap
 return `incomplete = true` with `code = cursor_max_offset_exceeded` and drafts
-fail closed instead of completing. Inspection
+fail closed instead of completing. Non-JSON CLI/control/shim inspection text
+renders `incomplete:`, optional `code:` and `next_cursor:` (`null` when
+incomplete without a cursor). Inspection
 `timeout-seconds` must be 1..120 and `max-output-bytes` 1..1048576 at load.
 Drafts require an explicit state root (no temporary fallback); corrupt attempt
 state fails `rate_state_unavailable`; `@site-default` is the only test-policy

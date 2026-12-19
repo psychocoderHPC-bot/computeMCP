@@ -246,26 +246,30 @@ semantic versioning.
   submit is in flight and releases on exit; detached ready jobs report
   `detached: true` and reattach via ATTACH on next use; shutdown/target-stop
   detach concurrently under 5 s; future rate events clamp after clock step-back
-  and each active principal gets a dynamic fair share with the aggregate cap
-  retained; corrupt state is scoped by surviving target/pool; stale `.tmp-*`
+  and active plus durable waiting principals get a dynamic fair share with the
+  aggregate cap retained; corrupt state is scoped by surviving target/pool; stale `.tmp-*`
   staging dirs older than 1 h are pruned; parsed inspection records are bounded
   to 8 MiB/50000 rows separate from raw helper output; inspection single-flight
   coalescing, per-principal cache bounds and cache-hit rate charging; rate
-  decisions bind their explicit policy snapshot under a lock so concurrent
-  reloads cannot change limits mid-decision; cursor digest includes
-  observed_at/row set; C1/bidi/zero-width sanitization.
+  decisions (including both draft TEST_ONLY consume paths) bind their explicit
+  policy snapshot under a lock so concurrent reloads cannot change limits
+  mid-decision; cursor digest includes observed_at/row set; non-JSON CLI/control
+  inspection text renders `incomplete`, optional `code` and `next_cursor`;
+  C1/bidi/zero-width sanitization.
 - Transport/gateway contract: canonical Slurm targets route-open only; shared
   reuse compares rendered argv fingerprints and deployment identity; closed
   direct/mux routes report `route_not_connected` while missing manifests/tools
   stay `operator_action_required`; helper framing tolerates leading startup
   lines and rejects trailing/control/duplicate/non-finite JSON; tools and site
-  PATH directory ownership/group-world-write checks; expected revision
+  PATH final/ancestor ownership, symlink, write-bit, root-sticky-ancestor and
+  `O_NOFOLLOW` recheck checks; expected revision
   required on HTTP installer apply; structured errors with
   validated/generated `X-Correlation-ID` and hidden-target parity; shared
   route/MCP reject queue/walltime; reload closes
   routes/jobs/SFTP/PTY/forwards for changed targets and redials; access change
-  synchronously detaches and closes sessions and PTY operations recheck current
-  target grants; enrollment deny removes appended client/token atomically;
+  synchronously detaches and closes sessions and PTY operations revalidate
+  current target and queue grants (plus job ownership/target and in-flight
+  creation cleanup); enrollment deny removes appended client/token atomically;
   `--generate-tokens` validates v2/include and writes atomically 0600 under lock;
   malformed wizard answers exit 2; bootstrap prints explicit `--access-json`
   approval; `--config-version` only 2; lifecycle transport concurrency bounded
@@ -378,6 +382,43 @@ semantic versioning.
 
 ### Fixed
 
+- Home-base layout and overlap hardening: unset `home_base` derives the safe
+  sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+  (direct provision/container fallback `<storage-root>-homes/<deployment_id>`)
+  instead of a path inside the storage root; a storage root `/` cannot derive a
+  default and requires an explicit home base; resolved homes and
+  `container.host_home` reject equal or bidirectional ancestor/descendant
+  overlap with storage-root, environment/image/writable, state and deploy paths
+  at config load, layout and helper validation. Setup/add-target default
+  `home_base` to `/scratch/USER/computemcp-homes`; the direct provision helper
+  mirrors the container fallback and checks only the default
+  `<storage-root>/bundle` deploy path while custom `bundle.deploy-dir` is
+  validated at config load and layout.
+- Cluster-mismatch cancellation proof: only transport status `ok` with an
+  explicit authoritative proof record (`cancel_unproven = false` plus proof
+  fields such as `cancel_status`/`cancel_code` in the allowed set or
+  `cancel_requested = true`, matching the scheduler id, with no failure marker)
+  rejects with 409 and uncharges. Generic `status = ok`/`code =
+  cancel_requested`, `cancel_requested = true` without explicit
+  `cancel_unproven = false`, and retry-only responses stay unproven and retain
+  a charged uncertain record with the scheduler id and cluster
+  (`uncertainty_code = cluster_mismatch`); the helper writes no cluster-side
+  `jobid`/`cluster` state files.
+- Session revocation and rate-limit fairness: every PTY/session operation
+  revalidates current target and queue grants (plus current job
+  ownership/target for job-bound sessions), creation revalidates after the
+  dial/PTY awaits before publishing and cleans up the created process and
+  connection if revoked in flight, and listing filters no-longer-visible
+  target/job sessions. Denied principals persist as durable waiting entries
+  across rolling window boundaries with 3-window/180 s TTL, bounded 128 per
+  pool per bucket with oldest-waiter protection and served removal; fair share
+  counts active and waiting principals while a lone principal keeps the full
+  limit when nobody else is active or waiting. Draft TEST_ONLY consumes bind
+  the explicit policy snapshot; trusted PATH/tools validation checks the final
+  entry and every ancestor for symlinks, foreign ownership and group/world
+  writes with a root-owned sticky `/tmp` ancestor allowed and `O_NOFOLLOW`
+  reopen/fstat recheck; non-JSON CLI/control inspection text renders
+  `incomplete`, optional `code` and `next_cursor`.
 - Configuration loading enforces exact TOML types and bounded ranges: boolean
   fields accept only `true`/`false`, integer fields reject booleans and numeric
   strings, array and argv fields reject bare strings, and ports, counts and
@@ -440,10 +481,12 @@ semantic versioning.
   `COMPUTEMCP_SLURM_CONF` into direct and
   mux helper launches, rejects the removed `COMPUTEMCP_SLURM_HELPER_PATH`
   alias fail-closed, composes scheduler `PATH` from trusted tools/site
-  directories plus fixed system directories, requires every tools/site
-  directory to be an existing directory owned by root/current user without
-  group/world write bits (helper/mux fail closed; gateway checks visible
-  entries), derives `HOME` from the account
+  directories plus fixed system directories, requires every tools/site entry
+  and all ancestors to be real directories owned by root/current user with no
+  symlinks and no group/world write bits (root-owned sticky `/tmp` ancestor
+  allowed, final entry never; lstat plus `O_NOFOLLOW|O_DIRECTORY` reopen and
+  fstat recheck; helper/mux fail closed; gateway checks visible entries),
+  derives `HOME` from the account
   database, exports `SLURM_CONF`, and strips inherited `SLURM_*`. Batch and
   container scripts append missing fixed system directories to `PATH`, and the
   batch script recovers stripped `HOME`/`USER`/`LOGNAME`. Login provision hooks
@@ -558,8 +601,12 @@ semantic versioning.
   cluster-scoped `scancel`, writes no cluster-side `jobid`/`cluster` files, and
   returns `inconclusive` `cluster_mismatch` with `cancel_unproven = true`; the
   gateway treats that as unproven, retries bounded CANCEL, rejects/uncharges
-  only on proven cancel, and otherwise retains the charged uncertain record
-  with the scheduler binding until reconciliation or operator action.
+  only for transport status `ok` with an explicit authoritative proof record
+  (`cancel_unproven = false` plus proof fields such as `cancel_status`/
+  `cancel_code` in the allowed set or `cancel_requested = true`, matching the
+  scheduler id, with no failure marker), and otherwise retains the charged
+  uncertain record with the scheduler id/cluster until reconciliation or
+  operator action.
 - Draft and layout hardening: draft source revision digests all
   render-affecting target inputs (credentials/host keys, connect/provision/
   close commands and modes, transport/container/bundle/slurm stages, recipe
@@ -584,8 +631,11 @@ semantic versioning.
   preserving atomic rollback of existing files.
 - Revocation hardening: reload synchronously detaches and marks closed all
   sessions/PTYs of revoked or access-changed clients before any teardown await,
-  and every PTY/session operation rechecks current target existence and the
-  client's current target grant.
+  and every PTY/session operation revalidates current target existence and the
+  client's current target and queue grants (job-bound operations re-check
+  current job ownership/target, creation revalidates after dial/PTY awaits and
+  cleans up if revoked in flight, and listing filters no-longer-visible
+  target/job sessions).
 
 ### Security
 

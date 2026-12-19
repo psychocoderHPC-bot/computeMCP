@@ -56,7 +56,7 @@ runtime = "apptainer"                       # or "docker"
 storage-root = "/scratch/USER/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]                           # subset of nvidia, amd, intel
-host-home = "/scratch/USER/computemcp/home"
+host-home = "/scratch/USER/computemcp-host-home"
 # build-location = "login"                  # or "compute" (Slurm only)
 ```
 
@@ -81,7 +81,7 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | Key | Type | Behavior |
 | --- | --- | --- |
 | `source` | string | `computemcp-container` only; the old alias is rejected. |
-| `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` under the canonical path policy: control/disallowed characters, `.`/`..` components, repeated slashes, relative paths and root `/` are rejected; one trailing slash is normalized (double trailing `//` rejected); the path must not overlap the target state path (config load and runtime deployment layout). Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
+| `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` under the canonical path policy: control/disallowed characters, `.`/`..` components, repeated slashes, relative paths and root `/` are rejected; one trailing slash is normalized (double trailing `//` rejected); the path is validated at config load and runtime deployment layout, must not overlap the target state path, and is a protected path for resolved homes/`host_home`. Default: `<container.storage-root>/bundle`. The direct shell provision helper checks only the default `<storage-root>/bundle` deploy path for home overlap; custom `deploy-dir` is enforced at config/layout. Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
 | `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
 
@@ -99,11 +99,15 @@ derived from the helper account's `passwd` entry; `COMPUTEMCP_SLURM_CONF` is
 exported as `SLURM_CONF`; inherited `SLURM_*` variables stay stripped. Invalid
 or missing configured paths fail closed as `tool_path_invalid`.
 `COMPUTEMCP_SLURM_TOOLS_DIR` and every `COMPUTEMCP_SLURM_PATH` site directory
-must be an existing absolute directory owned by the helper account or root
-(foreign owner rejected) and must not be group/world-writable; the helper and
-mux recheck site directories immediately before launch, while the gateway
-best-effort validates site entries that exist on its own host and leaves
-remote-only entries to the helper. The gateway-side direct helper
+must be absolute existing real directories: every component from `/` to the
+final entry must be a directory owned by the helper account or root (foreign
+owner rejected) with no symlinks and no group/world write bits; a root-owned
+sticky ancestor (notably `/tmp`) is allowed but the final entry never is. The
+helper and mux validate with lstat plus an `O_NOFOLLOW|O_DIRECTORY` reopening
+walk and fstat recheck immediately before launch; the gateway applies the same
+best-effort check to entries visible on its own host and leaves remote-only
+entries to the helper. Fixed system PATH directories are trusted constants.
+The gateway-side direct helper
 response decoder tolerates leading shell startup lines before one complete
 trailing JSON object but rejects trailing content, control characters,
 duplicate JSON keys and non-finite numbers. The batch script and container
@@ -194,9 +198,15 @@ prepare (leaving at least 1 s for prepare; sbatch capped at 10 s with a 1 s
 floor), and on an unexpected cluster ack preserve the parsed scheduler
 id/cluster, attempt a safe cluster-scoped `scancel`, and return `inconclusive`
 `cluster_mismatch` with `cancel_unproven = true` and no cluster-side
-`jobid`/`cluster` state files. The gateway retries bounded CANCEL; only a proven
-cancel rejects with 409 and uncharges, otherwise the charged uncertain record
-retains the scheduler binding until reconcile/operator action.
+`jobid`/`cluster` state files. The gateway retries bounded CANCEL; only a
+transport status `ok` with an explicit authoritative proof record
+(`cancel_unproven = false` plus proof fields such as `cancel_status`/
+`cancel_code` in the allowed set or `cancel_requested = true`, matching the
+scheduler id, with no failure marker) rejects with 409 and uncharges. Generic
+`status = ok`/`code = cancel_requested`, `cancel_requested = true` without
+explicit `cancel_unproven = false`, and retry responses without that proof are
+unproven and keep the charged uncertain record with its scheduler id/cluster
+until reconcile/operator action.
 Closed direct/mux routes report `route_not_connected`; missing manifests,
 tools or deploy layout report `operator_action_required`. The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
@@ -502,10 +512,10 @@ or manual). Keys:
 | Key | Type | Notes |
 | --- | --- | --- |
 | `runtime` | `"apptainer"` or `"docker"` | Required when the block is present. |
-| `storage-root` | string | Base for state, sandbox, and home directories. The default for `bundle.deploy-dir` derives from this. |
+| `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. Canonical config v2 Slurm homes default to the disjoint sibling `<storage-root>-homes` (not inside this root); a root `/` storage root cannot derive a default home. |
 | `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker. |
 | `gpus` | string array | Subset of `nvidia`, `amd`, `intel`. Missing device nodes are reported and skipped. |
-| `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. |
+| `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. On canonical config v2 Slurm targets it must not equal or overlap (either direction) the storage root, environment/image/writable, state or bundle deploy paths. |
 | `sandbox` | boolean | Informational flag; the helper reads the actual sandbox path. |
 | `build-location` | `"login"` or `"compute"` | Where the sandbox is built (see [section 1.7](#17-build-location)). |
 
@@ -769,13 +779,26 @@ D/images/<generation>/manifest.json                    immutable provenance (for
 D/images/<generation>/identity/dropbear_ed25519_host_key  protected host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
-D/home/agents/<client>/                                default private home
-D/home/shared/                                         default shared home
 ```
 
-- `T.home_base`, when set, resolves once to
-  `<home_base>/<target>/queues/<queue>/environments/<environment>` instead of
-  `D/home`. Components are validated against traversal and symlink escapes.
+- Homes are disjoint from `D`: when `T.home_base` is unset the environment home
+  base resolves to the sibling
+  `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+  (the direct provision and container shell fallback uses
+  `<storage-root>-homes/<deployment_id>`); when `T.home_base` is set it
+  resolves once to
+  `<home_base>/<target>/queues/<queue>/environments/<environment>`. Below that
+  base, shared jobs use `shared/` and private client X uses `agents/X/`.
+  A storage root `/` cannot derive a default home base and requires an explicit
+  `home_base`. Resolved homes and `container.host_home` are rejected on equal
+  or bidirectional ancestor/descendant overlap with storage-root,
+  environment/image/writable, target state and bundle deploy paths at config
+  load, deployment layout and helper/settings validation; the direct provision
+  shell helper checks the default `<storage-root>/bundle` deploy path only and
+  custom `bundle.deploy-dir` overlap is enforced at config load and layout.
+  Setup and add-target default `home_base` to
+  `/scratch/USER/computemcp-homes`, outside the default storage root.
+  Components are validated against traversal and symlink escapes.
   Homes are keyed by authenticated client, persist across jobs and generations,
   and are never copied, chowned or deleted by rebuilds. `clean_home` is a safe
   relative subdirectory below the private home; shared jobs reject it. The
@@ -968,9 +991,10 @@ D/home/shared/                                         default shared home
   The setup wizard validates `container.storage-root`, `home_base` and
   absolute `deploy-dir` answers with the loader's canonical path policy and
   rejects a trailing slash (the loader normalizes one), repeated slashes,
-  `.`/`..` components and control characters before writing; the loader applies
-  the full canonical `$HOME`/`~` deploy-dir policy (including root `/` and
-  state overlap) at load; `--bootstrap`
+  `.`/`..` components and control characters before writing; the setup and
+  add-target default `home_base` is `/scratch/USER/computemcp-homes`; the
+  loader applies the full canonical `$HOME`/`~` deploy-dir policy (including
+  root `/` and state overlap) at load; `--bootstrap`
   snapshots existing config, token, `operator.token` and target include files
   and restores overwritten content/mode on failure, removing only files created
   by that run, including with `--force` and malformed token files. Malformed
@@ -986,9 +1010,14 @@ D/home/shared/                                         default shared home
   validates the full v2/include graph with placeholder tokens before minting and
   writes atomically under `<token>.lock` with mode 0600. State/deploy paths may
   not equal or overlap configured environment homes (`home_base`, `host_home`)
-  or environment paths at load/layout/helper checks, deploy-dir must not overlap
-  the target state path or equal root `/` (root `/` overlaps every absolute
-  path), and helpers also reject home
+  or environment paths in either direction at load/layout/helper checks;
+  unset `home_base` derives `<storage-root>-homes` (or
+  `<storage-root>-homes/<deployment_id>` in shell fallback) and a storage root
+  `/` requires an explicit home base. Deploy-dir must not overlap the target
+  state path or equal root `/` (root `/` overlaps every absolute path); a
+  custom deploy-dir is a protected path at config load and layout while the
+  direct provision shell helper checks only the default
+  `<storage-root>/bundle` path. Helpers also reject home
   overlap with storage, environment, image and writable paths; canonical Slurm targets
   reject `provision_command`; a target-level `login` key is rejected; managed
   stage arrays/unlisted options and `exclusive` queue node-shape mismatch are
@@ -1043,7 +1072,9 @@ shared storage visibility/locks, pending-trust operator flow (including route
 cluster match), gateway helper environment wiring
 (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`, `COMPUTEMCP_SLURM_CONF`;
 the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias fails closed), site-directory
-ownership/mode checks, `HOME` derivation and stripped inherited `SLURM_*`,
+final/ancestor ownership/mode/symlink checks with `O_NOFOLLOW` revalidation
+(root-owned sticky `/tmp` ancestor allowed), `HOME` derivation and stripped
+inherited `SLURM_*`,
 `AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
 federated `sacct` `--clusters`/`--local` scoping, accounting/`own_associations`
 cluster scoping, unscoped `sinfo -a`/`squeue --all` discovery, the `Cluster`
