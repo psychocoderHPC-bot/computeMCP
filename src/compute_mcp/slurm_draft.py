@@ -133,7 +133,7 @@ __all__ = [
     "validate_sbatch_test_request",
 ]
 
-# Frozen defaults (signoff.yaml / contract section 7)
+# Frozen operational defaults for draft lifetime and TEST_ONLY limits.
 DRAFT_LIFETIME_MINUTES = 30
 DEFAULT_TEST_ATTEMPT_BUDGET = 5
 DEFAULT_TEST_MIN_INTERVAL_SECONDS = 15
@@ -141,6 +141,9 @@ MAX_DRAFT_REVISIONS = 8
 MAX_LIVE_DRAFTS_PER_PRINCIPAL_SOURCE = 8
 MAX_LIVE_DRAFTS_PER_PRINCIPAL = 16
 DEFAULT_RESPONSE_MAX_BYTES = 1048576
+DRAFT_PRUNE_GRACE_SECONDS = 3600.0
+SITE_DEFAULT_ACCOUNT_SENTINELS = frozenset({"@site-default", "@site-account"})
+SITE_DEFAULT_QOS_SENTINELS = frozenset({"@site-default", "@site-qos"})
 
 _RATE_RETRY_MAX = 60
 _SOURCE_REVISION_PREFIX = "sha256:"
@@ -994,23 +997,49 @@ def _association_from_dict(raw: Mapping[str, object]) -> Association:
     )
 
 
+def _pair_account_matches(
+    pair_account: object, association: Association
+) -> bool:
+    if association.use_site_account:
+        return pair_account is None or (
+            isinstance(pair_account, str)
+            and pair_account in SITE_DEFAULT_ACCOUNT_SENTINELS
+        )
+    return pair_account == association.account
+
+
+def _pair_qos_matches(pair_qos: object, association: Association) -> bool:
+    if association.use_site_qos:
+        return pair_qos is None or (
+            isinstance(pair_qos, str)
+            and pair_qos in SITE_DEFAULT_QOS_SENTINELS
+        )
+    return pair_qos == association.qos
+
+
+def _pair_is_concrete(pair: tuple[object, object]) -> bool:
+    account, qos = pair
+    return (
+        isinstance(account, str)
+        and account not in SITE_DEFAULT_ACCOUNT_SENTINELS
+        and isinstance(qos, str)
+        and qos not in SITE_DEFAULT_QOS_SENTINELS
+    )
+
+
 def _association_allowed_by_test_policy(
     policy: TestPolicy, association: Association
 ) -> bool:
     if policy.pairs is not None:
-        allowed_pairs = set(policy.pairs)
-        if not allowed_pairs:
+        if not policy.pairs:
             return False
-        if association.use_site_account and association.use_site_qos:
-            return True
-        if association.use_site_account:
-            return any(pair_qos == association.qos for _a, pair_qos in allowed_pairs)
-        if association.use_site_qos:
-            return any(
-                pair_account == association.account
-                for pair_account, _q in allowed_pairs
-            )
-        return (association.account, association.qos) in allowed_pairs
+        # Site-default selections must be paired explicitly in the test
+        # policy (sentinel/None) rather than widening every approved pair.
+        return any(
+            _pair_account_matches(pair_account, association)
+            and _pair_qos_matches(pair_qos, association)
+            for pair_account, pair_qos in policy.pairs
+        )
     accounts = policy.accounts or ()
     qos_values = policy.qos or ()
     if not accounts or not qos_values:
@@ -1026,7 +1055,11 @@ def _test_policy_candidates(policy: TestPolicy | None) -> list[tuple[str, str]]:
     if policy is None:
         return []
     if policy.pairs is not None:
-        return [(a, q) for a, q in sorted(set(policy.pairs))]
+        return [
+            (account, qos)
+            for account, qos in sorted(set(policy.pairs))
+            if _pair_is_concrete((account, qos))
+        ]
     accounts = sorted(policy.accounts or ())
     qos_values = sorted(policy.qos or ())
     if not accounts or not qos_values:
@@ -1036,11 +1069,60 @@ def _test_policy_candidates(policy: TestPolicy | None) -> list[tuple[str, str]]:
     return [(a, q) for a in accounts for q in qos_values]
 
 
+def _effective_test_limits(
+    policy: TestPolicy | None, defaults: object
+) -> tuple[int, int]:
+    """Resolve queue TEST_ONLY overrides over global draft defaults."""
+    attempt_override: object = None
+    interval_override: object = None
+    if policy is not None:
+        attempt_flag = getattr(
+            policy,
+            "max_attempts_per_draft_explicit",
+            getattr(policy, "max_attempts_explicit", True),
+        )
+        interval_flag = getattr(
+            policy,
+            "min_interval_seconds_explicit",
+            getattr(policy, "min_interval_explicit", True),
+        )
+        if attempt_flag is not False:
+            attempt_override = getattr(policy, "max_attempts_per_draft", None)
+        if interval_flag is not False:
+            interval_override = getattr(policy, "min_interval_seconds", None)
+    if attempt_override is None:
+        attempt_override = getattr(
+            defaults, "attempt_budget", DEFAULT_TEST_ATTEMPT_BUDGET
+        )
+    if interval_override is None:
+        interval_override = getattr(
+            defaults, "min_interval_seconds", DEFAULT_TEST_MIN_INTERVAL_SECONDS
+        )
+    attempt_limit = max(1, int(attempt_override))
+    min_interval = max(0, int(interval_override))
+    return attempt_limit, min_interval
+
+
+def _process_kill_grace_seconds(defaults: object) -> float:
+    value = getattr(defaults, "process_kill_grace_seconds", 2)
+    if value is None:
+        return 2.0
+    try:
+        grace = float(value)
+    except (TypeError, ValueError) as exc:
+        raise _invalid("process kill grace must be a finite non-negative number") from exc
+    if not math.isfinite(grace) or grace < 0:
+        raise _invalid("process kill grace must be a finite non-negative number")
+    return grace
+
+
 def _test_policy_to_raw(policy: TestPolicy) -> dict[str, object]:
     raw: dict[str, object] = {}
     if policy.pairs is not None:
         raw["pairs"] = [
-            {"account": account, "qos": qos} for account, qos in policy.pairs
+            {"account": account, "qos": qos}
+            for account, qos in policy.pairs
+            if account is not None and qos is not None
         ]
     else:
         raw["accounts"] = list(policy.accounts or ())
@@ -1052,10 +1134,14 @@ def _test_policy_to_raw(policy: TestPolicy) -> dict[str, object]:
             "max-cpus-per-node": policy.max_cpus_per_node,
             "max-mem-per-node": f"{policy.max_mem_mib_per_node}M",
             "max-time": format_duration_minutes(policy.max_time_minutes),
-            "max-attempts-per-draft": policy.max_attempts_per_draft,
-            "min-interval-seconds": policy.min_interval_seconds,
         }
     )
+    attempts = getattr(policy, "max_attempts_per_draft", None)
+    if attempts is not None:
+        raw["max-attempts-per-draft"] = attempts
+    interval = getattr(policy, "min_interval_seconds", None)
+    if interval is not None:
+        raw["min-interval-seconds"] = interval
     return raw
 
 
@@ -1313,6 +1399,24 @@ def _source_revision_for(
     return _digest_value(payload)
 
 
+def _current_source_revision(
+    snapshot: PolicySnapshot, source_target: str
+) -> str | None:
+    target_config = snapshot.config.targets.get(source_target)
+    if target_config is None:
+        return None
+    target_policy = _target_policy_for(snapshot, source_target)
+    return _source_revision_for(target_config, target_policy)
+
+
+def _require_current_source_revision(
+    snapshot: PolicySnapshot, source_target: str, render: Mapping[str, object]
+) -> None:
+    current = _current_source_revision(snapshot, source_target)
+    if current is None or render.get("source_revision") != current:
+        raise StalePolicy("source target configuration changed")
+
+
 # ---------------------------------------------------------------------------
 # Deterministic TOML rendering helpers
 # ---------------------------------------------------------------------------
@@ -1323,13 +1427,13 @@ def _toml_quote(value: str) -> str:
 
 
 def _toml_key(key: str) -> str:
-    if re.match(r"^[A-Za-z0-9_-]+$", key):
+    if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return key
     return _toml_quote(key)
 
 
 def _toml_table_component(part: str) -> str:
-    if re.match(r"^[A-Za-z0-9_-]+$", part):
+    if isinstance(part, str) and re.fullmatch(r"[A-Za-z0-9_-]+", part):
         return part
     return _toml_quote(part)
 
@@ -1473,6 +1577,8 @@ def _render_v2_acl_patch(
 def _render_v2_target_fragment(
     target_name: str,
     *,
+    source_target: str | None = None,
+    source_revision: str | None = None,
     root_scalars: Sequence[tuple[str, object]],
     bundle_table: Mapping[str, object] | None,
     container_table: Mapping[str, object] | None,
@@ -1510,6 +1616,10 @@ def _render_v2_target_fragment(
     lines.append(
         "# Review before installing. Never applied automatically; no ACL or reload is included."
     )
+    if source_target is not None:
+        lines.append(f"# draft source target: {source_target}")
+    if source_revision is not None:
+        lines.append(f"# draft source revision: {source_revision}")
     for note in annotations:
         lines.append(f"# {note}")
     if pending_trust:
@@ -2101,6 +2211,7 @@ def _v2_candidate_render_context(
     association_arg: Association | None,
     association_candidates: Sequence[tuple[str, str]],
     association_provenance: str,
+    association_confirmed: bool,
     own_association_unavailable: bool,
     previous_mapping: str | None,
     previous_evidence: Mapping[str, object] | None,
@@ -2348,19 +2459,40 @@ def _v2_candidate_render_context(
         use_site_qos=False,
     )
     chosen_assoc: Association
+    association_source = "unresolved"
     if association_arg is not None:
         if test_policy is not None and not _association_allowed_by_test_policy(
             test_policy, association_arg
         ):
             raise _denied("association is not approved for this partition")
         chosen_assoc = association_arg
-        association_provenance = "operator-provided association"
+        if association_confirmed:
+            association_source = "client-proposed-operator-confirmed"
+            association_lines.append(
+                "association=client-proposed; explicitly confirmed by operator"
+            )
+            association_lines.append(
+                "association_source=client-proposed-operator-confirmed"
+            )
+        else:
+            association_source = "client-proposed"
+            association_lines.append(
+                "association=client-proposed; operator confirmation required"
+            )
+            association_lines.append("association_source=client-proposed")
+            blocking.append("association_operator_confirmation_required")
+            questions.append(
+                "confirm the client-proposed account/QoS association before export or install"
+            )
+            annotations.append(
+                "unresolved: client-proposed association awaits operator confirmation"
+            )
         association_lines.append(
-            "association=operator-provided; rechecked against the test policy at probe time"
+            "association rechecked against the test policy at probe time"
         )
         if test_policy is None:
             association_lines.append(
-                "association_source=operator input (no queue test policy configured)"
+                "association_test_policy=absent (no queue test policy configured)"
             )
     elif association_candidates:
         if len(association_candidates) == 1:
@@ -2371,7 +2503,8 @@ def _v2_candidate_render_context(
                 qos=qos,
                 use_site_qos=False,
             )
-            association_lines.append(f"association_source={association_provenance}")
+            association_source = association_provenance or "unresolved"
+            association_lines.append(f"association_source={association_source}")
             if own_association_unavailable:
                 association_lines.append(
                     "own_associations=unavailable; using the unique approved candidate"
@@ -2379,9 +2512,10 @@ def _v2_candidate_render_context(
             association_lines.append(f"association={account}/{qos}")
         else:
             chosen_assoc = placeholder_assoc
+            association_source = association_provenance or "unresolved"
             blocking.append("ambiguous_association")
             association_lines.append(
-                f"association_source={association_provenance}; multiple approved "
+                f"association_source={association_source}; multiple approved "
                 f"candidates ({len(association_candidates)}) require operator choice"
             )
             if own_association_unavailable:
@@ -2395,6 +2529,7 @@ def _v2_candidate_render_context(
             )
     else:
         chosen_assoc = placeholder_assoc
+        association_source = "unresolved"
         blocking.append("missing_association")
         association_lines.append(
             "association_source=unresolved; no approved or observed association"
@@ -2499,18 +2634,32 @@ def _v2_candidate_render_context(
             if isinstance(value, str) and value:
                 existing_paths[value] = tname
 
+    def _path_overlaps(candidate: str, existing: str) -> bool:
+        candidate_n = candidate.rstrip("/") or "/"
+        existing_n = existing.rstrip("/") or "/"
+        if candidate_n == "/" or existing_n == "/":
+            return candidate_n == existing_n
+        return (
+            candidate_n == existing_n
+            or candidate_n.startswith(existing_n + "/")
+            or existing_n.startswith(candidate_n + "/")
+        )
+
     def _distinct_path(value: str | None, field_name: str) -> str | None:
         if not isinstance(value, str) or not value:
             return None
         proposed = f"{value.rstrip('/')}/{name}"
-        if proposed in existing_paths:
+        collides = any(
+            _path_overlaps(proposed, existing)
+            for existing in existing_paths
+        )
+        if collides:
             operator_unresolved.append(f"path_collision:{field_name}")
             questions.append(
                 f"derived {field_name} path collides with another target; choose a unique path"
             )
             annotations.append(
-                f"unresolved: {field_name} path collision with target "
-                f"{existing_paths[proposed]!r}"
+                f"unresolved: {field_name} path collision with another target"
             )
         return proposed
 
@@ -3007,6 +3156,7 @@ def _v2_candidate_render_context(
         + operator_unresolved
         + [f"redacted:{m}" for m in redaction_markers]
     )
+    source_rev = _source_revision_for(source_target_config, source_policy)
     public_fragment = _render_v2_target_fragment(
         name,
         root_scalars=_root_scalars(True),
@@ -3035,6 +3185,8 @@ def _v2_candidate_render_context(
         annotations=annotations,
         redaction_markers=redaction_markers,
         unresolved=unresolved_public,
+        source_target=source_target,
+        source_revision=source_rev,
     )
     full_fragment = _render_v2_target_fragment(
         name,
@@ -3064,6 +3216,8 @@ def _v2_candidate_render_context(
         annotations=annotations,
         redaction_markers=[],
         unresolved=blocking + operator_unresolved,
+        source_target=source_target,
+        source_revision=source_rev,
     )
     acl_patch = _render_v2_acl_patch(
         principal=principal,
@@ -3073,7 +3227,6 @@ def _v2_candidate_render_context(
         non_submittable=non_submittable,
         source_client=source_client,
     )
-    source_rev = _source_revision_for(source_target_config, source_policy)
     policy_revision = str(snapshot.revision)
     digest_payload = {
         "source_target": source_target,
@@ -3091,6 +3244,10 @@ def _v2_candidate_render_context(
         "walltime": walltime,
         "walltime_minutes": walltime_minutes,
         "association": _association_to_dict(chosen_assoc),
+        "association_source": association_source,
+        "association_confirmed": bool(
+            association_arg is not None and association_confirmed
+        ),
         "mapping_representation": mapping_representation,
         "full_fragment": full_fragment,
         "fragment_public_digest": None,
@@ -3148,6 +3305,10 @@ def _v2_candidate_render_context(
         "policy_revision": policy_revision,
         "observed_at": observed_at,
         "association": _association_to_dict(chosen_assoc),
+        "association_source": association_source,
+        "association_confirmed": bool(
+            association_arg is not None and association_confirmed
+        ),
         "digest_payload": digest_payload,
         "mapping_representation": mapping_representation,
         "trust_status": trust_status,
@@ -3566,6 +3727,12 @@ def _queue_attempt_key(
     ).hexdigest()
 
 
+def _draft_attempt_key(principal: str, target: str, partition: str) -> str:
+    return hashlib.sha256(
+        f"draft\x1f{principal}\x1f{target}\x1f{partition}".encode("utf-8")
+    ).hexdigest()
+
+
 class _DraftStore:
     """Filesystem-backed draft records under ``<state_root>/drafts``."""
 
@@ -3604,7 +3771,7 @@ class _DraftStore:
         return _Ctx()
 
     def draft_path(self, draft_id: str) -> Path:
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _draft_not_found()
         path = self.root / f"{draft_id}.json"
         try:
@@ -3613,6 +3780,113 @@ class _DraftStore:
         except (OSError, ValueError) as exc:
             raise _draft_not_found() from exc
         return path
+
+    def _index_path(self, principal: str) -> Path:
+        digest = hashlib.sha256(principal.encode("utf-8")).hexdigest()
+        return self.root / f".index-{digest}.json"
+
+    @staticmethod
+    def _entry_for_record(record: Mapping[str, Any]) -> dict[str, object]:
+        expires = record.get("expires_at")
+        revoked_at = record.get("revoked_at")
+        entry: dict[str, object] = {
+            "draft_id": str(record.get("draft_id")),
+            "expires_at": (
+                float(expires)
+                if isinstance(expires, (int, float))
+                and not isinstance(expires, bool)
+                and math.isfinite(float(expires))
+                else None
+            ),
+            "revoked": bool(record.get("revoked")),
+            "revoked_at": (
+                float(revoked_at)
+                if isinstance(revoked_at, (int, float))
+                and not isinstance(revoked_at, bool)
+                and math.isfinite(float(revoked_at))
+                else None
+            ),
+        }
+        return entry
+
+    def _valid_entries(self, raw: object, principal: str) -> list[dict[str, object]] | None:
+        if not isinstance(raw, Mapping):
+            return None
+        if raw.get("version") != 1 or raw.get("principal") != principal:
+            return None
+        items = raw.get("entries")
+        if not isinstance(items, list):
+            return None
+        entries: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, Mapping):
+                return None
+            did = item.get("draft_id")
+            if not isinstance(did, str) or not _DRAFT_ID_RE.fullmatch(did):
+                return None
+            if did in seen:
+                return None
+            seen.add(did)
+            expires = item.get("expires_at")
+            revoked_at = item.get("revoked_at")
+            for value in (expires, revoked_at):
+                if value is not None and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                ):
+                    return None
+            entries.append(
+                {
+                    "draft_id": did,
+                    "expires_at": None if expires is None else float(expires),
+                    "revoked": item.get("revoked") is True,
+                    "revoked_at": (
+                        None if revoked_at is None else float(revoked_at)
+                    ),
+                }
+            )
+        return entries
+
+    def _load_index(self, principal: str) -> list[dict[str, object]] | None:
+        path = self._index_path(principal)
+        if not path.exists():
+            return None
+        raw = _read_json(path)
+        return self._valid_entries(raw, principal)
+
+    def _write_index(
+        self, principal: str, entries: Sequence[Mapping[str, object]]
+    ) -> None:
+        _atomic_write_json_file(
+            self._index_path(principal),
+            {
+                "version": 1,
+                "principal": principal,
+                "entries": [dict(entry) for entry in entries],
+            },
+            mode=0o600,
+        )
+
+    def _rebuild_index(self, principal: str) -> list[dict[str, object]]:
+        entries: list[dict[str, object]] = []
+        for path in sorted(self.root.glob("draft-*.json")):
+            payload = _read_json(path)
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("revisions"), dict)
+                or payload.get("principal") != principal
+            ):
+                continue
+            try:
+                self.draft_path(str(payload.get("draft_id")))
+            except PolicyError:
+                continue
+            entries.append(self._entry_for_record(payload))
+        with contextlib.suppress(OSError):
+            self._write_index(principal, entries)
+        return entries
 
     def load(self, draft_id: str) -> dict[str, Any] | None:
         try:
@@ -3628,9 +3902,115 @@ class _DraftStore:
 
     def save(self, record: Mapping[str, object]) -> None:
         draft_id = record.get("draft_id")
+        principal = record.get("principal")
         if not isinstance(draft_id, str):
             raise _draft_not_found()
+        if not isinstance(principal, str) or not principal:
+            raise _draft_not_found()
         _atomic_write_json_file(self.draft_path(draft_id), dict(record), mode=0o600)
+        entries = self._load_index(principal)
+        if entries is None:
+            entries = self._rebuild_index(principal)
+        updated = False
+        new_entry = self._entry_for_record(record)
+        for index, entry in enumerate(entries):
+            if entry.get("draft_id") == draft_id:
+                entries[index] = new_entry
+                updated = True
+                break
+        if not updated:
+            entries.append(new_entry)
+        self._write_index(principal, entries)
+
+    @staticmethod
+    def _entry_expired(entry: Mapping[str, object], when: float) -> bool:
+        expires = entry.get("expires_at")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+            if when >= float(expires) + DRAFT_PRUNE_GRACE_SECONDS:
+                return True
+        revoked_at = entry.get("revoked_at")
+        if isinstance(revoked_at, (int, float)) and not isinstance(revoked_at, bool):
+            if when >= float(revoked_at) + DRAFT_PRUNE_GRACE_SECONDS:
+                return True
+        return False
+
+    def _prune_entries(
+        self,
+        entries: list[dict[str, object]],
+        when: float,
+        *,
+        verify_payload: bool,
+        principal: str | None = None,
+    ) -> tuple[list[dict[str, object]], bool]:
+        kept: list[dict[str, object]] = []
+        changed = False
+        for entry in entries:
+            did = str(entry.get("draft_id"))
+            try:
+                path = self.draft_path(did)
+            except PolicyError:
+                changed = True
+                continue
+            if not path.exists():
+                changed = True
+                continue
+            current = entry
+            if verify_payload:
+                payload = self.load(did)
+                if payload is not None and principal is not None and payload.get("principal") != principal:
+                    changed = True
+                    continue
+                if isinstance(payload, Mapping):
+                    current = self._entry_for_record(payload)
+            if self._entry_expired(current, when):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                changed = True
+                continue
+            if current != entry:
+                changed = True
+            kept.append(current)
+        return kept, changed
+
+    def prune_all(self, when: float) -> None:
+        if not self.root.exists():
+            return
+        for path in sorted(self.root.glob(".index-*.json")):
+            raw = _read_json(path)
+            if not isinstance(raw, Mapping):
+                continue
+            principal = raw.get("principal")
+            if not isinstance(principal, str) or not principal:
+                continue
+            entries = self._valid_entries(raw, principal)
+            if entries is None:
+                continue
+            kept, changed = self._prune_entries(
+                entries, when, verify_payload=False
+            )
+            if changed:
+                with contextlib.suppress(OSError):
+                    self._write_index(principal, kept)
+
+    def list_records_for_principal(
+        self, principal: str, *, when: float
+    ) -> list[dict[str, Any]]:
+        self.prune_all(when)
+        entries = self._load_index(principal)
+        if entries is None:
+            entries = self._rebuild_index(principal)
+        kept, changed = self._prune_entries(
+            entries, when, verify_payload=True, principal=principal
+        )
+        if changed:
+            with contextlib.suppress(OSError):
+                self._write_index(principal, kept)
+        records: list[dict[str, Any]] = []
+        for entry in kept:
+            payload = self.load(str(entry.get("draft_id")))
+            if isinstance(payload, dict) and payload.get("principal") == principal:
+                records.append(payload)
+        return records
 
     def list_records(self) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
@@ -3648,22 +4028,70 @@ class _DraftStore:
         return records
 
     def load_attempts(self) -> dict[str, Any]:
+        if not self.attempts_path.exists():
+            return {
+                "version": 1,
+                "last": {},
+                "queue_probes": {},
+                "draft_attempts": {},
+            }
         payload = _read_json(self.attempts_path)
-        if not isinstance(payload, dict):
-            payload = {}
-        last = payload.get("last")
-        queue_probes = payload.get("queue_probes")
-        if not isinstance(last, dict):
-            last = {}
-        if not isinstance(queue_probes, dict):
-            queue_probes = {}
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            raise PolicyError(
+                "rate_state_unavailable",
+                "scheduler test state is unavailable",
+            )
+        allowed = {"version", "last", "queue_probes", "draft_attempts"}
+        if set(payload) - allowed:
+            raise PolicyError(
+                "rate_state_unavailable",
+                "scheduler test state is unavailable",
+            )
+
+        def _ts(value: object) -> float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise PolicyError(
+                    "rate_state_unavailable",
+                    "scheduler test state is unavailable",
+                )
+            result = float(value)
+            if not math.isfinite(result) or result < 0:
+                raise PolicyError(
+                    "rate_state_unavailable",
+                    "scheduler test state is unavailable",
+                )
+            return result
+
+        def _map(name: str, *, lists: bool) -> dict[str, Any]:
+            raw = payload.get(name, {})
+            if not isinstance(raw, dict):
+                raise PolicyError(
+                    "rate_state_unavailable",
+                    "scheduler test state is unavailable",
+                )
+            out: dict[str, Any] = {}
+            for key, value in raw.items():
+                if not isinstance(key, str):
+                    raise PolicyError(
+                        "rate_state_unavailable",
+                        "scheduler test state is unavailable",
+                    )
+                if lists:
+                    if not isinstance(value, list):
+                        raise PolicyError(
+                            "rate_state_unavailable",
+                            "scheduler test state is unavailable",
+                        )
+                    out[key] = [_ts(item) for item in value]
+                else:
+                    out[key] = _ts(value)
+            return out
+
         return {
             "version": 1,
-            "last": {str(k): float(v) for k, v in last.items()},
-            "queue_probes": {
-                str(k): [float(x) for x in (v or ())]
-                for k, v in queue_probes.items()
-            },
+            "last": _map("last", lists=False),
+            "queue_probes": _map("queue_probes", lists=True),
+            "draft_attempts": _map("draft_attempts", lists=True),
         }
 
     def save_attempts(self, payload: Mapping[str, object]) -> None:
@@ -3734,8 +4162,10 @@ class SlurmDraftService:
             if inspect_root is not None:
                 resolved_root = inspect_root
         if resolved_root is None:
-            resolved_root = os.environ.get("COMPUTEMCP_STATE_DIR") or (
-                Path(tempfile.gettempdir()) / "computemcp-state"
+            resolved_root = os.environ.get("COMPUTEMCP_STATE_DIR")
+        if not resolved_root:
+            raise ConfigError(
+                "draft service requires an explicit state_root or state directory"
             )
         self._state_root = Path(resolved_root)
         self._state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3743,6 +4173,8 @@ class SlurmDraftService:
             os.chmod(self._state_root, 0o700)
         self._store = _DraftStore(self._state_root)
         self._clock = clock
+        self._sem_loop: asyncio.AbstractEventLoop | None = None
+        self._test_route_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
 
     # -- basic accessors ---------------------------------------------------
 
@@ -3777,6 +4209,24 @@ class SlurmDraftService:
         if self._transport is not None:
             return self._transport
         return getattr(self._inspection, "_transport", None)
+
+    def _test_route_semaphore(
+        self, snapshot: PolicySnapshot, target_config: TargetConfig, target: str
+    ) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._sem_loop is not loop:
+            self._sem_loop = loop
+            self._test_route_sems = {}
+        defaults = self._draft_defaults(snapshot)
+        raw_limit = getattr(defaults, "test_only_concurrency_per_route", 1)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise _invalid("test-only route concurrency must be a positive integer")
+        route_key = getattr(target_config, "login", None) or target
+        entry = self._test_route_sems.get(route_key)
+        if entry is None or entry[0] != raw_limit:
+            entry = (raw_limit, asyncio.Semaphore(raw_limit))
+            self._test_route_sems[route_key] = entry
+        return entry[1]
 
     # -- record/revision helpers ------------------------------------------
 
@@ -3949,6 +4399,11 @@ class SlurmDraftService:
         association = _association_from_dict(render["association"])
         if not _association_allowed_by_test_policy(test_policy, association):
             return False, "association_revoked"
+        current_source = _current_source_revision(
+            snapshot, record["source_target"]
+        )
+        if current_source is None or render.get("source_revision") != current_source:
+            return False, "stale_source"
         if not evidence.get("plan_digest"):
             return False, "missing_digest"
         return True, ""
@@ -4182,6 +4637,7 @@ class SlurmDraftService:
         overrides: object = None,
         walltime: object = None,
         association: object = None,
+        association_confirmed: object = False,
         previous: object = None,
         now: object = None,
         environment: object = None,
@@ -4204,7 +4660,11 @@ class SlurmDraftService:
             raise PolicyError("conflict", "target already exists")
         overrides_v = _normalize_overrides(overrides)
         walltime_v, walltime_minutes = _parse_walltime(walltime)
+        if type(association_confirmed) is not bool:
+            raise _invalid("association_confirmed must be a boolean")
         association_v = _normalize_association_input(association)
+        if association_confirmed and association_v is None:
+            raise _invalid("association_confirmed requires an explicit association")
         if not _is_v2_snapshot(snapshot):
             raise _denied("drafts require config-version = 2")
         target_policy = _target_policy_for(snapshot, source_target)
@@ -4348,22 +4808,46 @@ class SlurmDraftService:
                 and qacc.associations
             )
             if allow_own:
-                rows: Sequence[Mapping[str, object]] | None = None
+                rows_acc: list[Mapping[str, object]] | None = []
+                seen_cursors: set[str] = set()
+                cursor: str | None = None
+                complete = False
                 try:
-                    page = await self._inspection.inspect(
-                        snapshot,
-                        principal,
-                        source_target,
-                        "own_associations",
-                        partition=draft_source_queue,
-                        now=when,
-                    )
-                    if page.unavailable:
-                        own_unavailable = True
+                    for _page_index in range(1024):
+                        page = await self._inspection.inspect(
+                            snapshot,
+                            principal,
+                            source_target,
+                            "own_associations",
+                            partition=draft_source_queue,
+                            cursor=cursor,
+                            now=when,
+                        )
+                        if page.unavailable:
+                            own_unavailable = True
+                            rows_acc = None
+                            break
+                        if rows_acc is not None:
+                            rows_acc.extend(page.rows)
+                        next_cursor = getattr(page, "next_cursor", None)
+                        if not next_cursor:
+                            complete = True
+                            break
+                        if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+                            own_unavailable = True
+                            rows_acc = None
+                            break
+                        seen_cursors.add(next_cursor)
+                        cursor = next_cursor
                     else:
-                        rows = page.rows
+                        own_unavailable = True
+                        rows_acc = None
                 except PolicyError:
                     own_unavailable = True
+                    rows_acc = None
+                rows: Sequence[Mapping[str, object]] | None = (
+                    rows_acc if complete and rows_acc is not None else None
+                )
                 pairs: set[tuple[str, str]] = set()
                 if rows:
                     for assoc_row in rows:
@@ -4446,6 +4930,7 @@ class SlurmDraftService:
             association_arg=association_v,
             association_candidates=candidates,
             association_provenance=provenance,
+            association_confirmed=bool(association_confirmed),
             own_association_unavailable=own_unavailable,
             previous_mapping=prev_mapping,
             previous_evidence=prev_evidence,
@@ -4610,12 +5095,12 @@ class SlurmDraftService:
                 )
                 live_total = 0
                 live_source = 0
-                for existing in self._store.list_records():
+                for existing in self._store.list_records_for_principal(
+                    principal, when=when
+                ):
                     if existing.get("revoked"):
                         continue
                     if when >= float(existing.get("expires_at", 0)):
-                        continue
-                    if existing.get("principal") != principal:
                         continue
                     live_total += 1
                     if existing.get("source_target") == source_target:
@@ -4644,6 +5129,7 @@ class SlurmDraftService:
                     "latest_revision": 0,
                     "revoked": False,
                     "revoked_reason": None,
+                    "revoked_at": None,
                     "attempt_count": 0,
                     "attempt_timestamps": [],
                     "revisions": {},
@@ -4789,6 +5275,10 @@ class SlurmDraftService:
                 record.get("policy_revision")
             ):
                 raise StalePolicy("draft policy revision is stale")
+            if snapshot is not None:
+                _require_current_source_revision(
+                    snapshot, str(record["source_target"]), rev["render"]
+                )
             view = self._view_revision(
                 record, rev, when=when, snapshot=snapshot, redact=True
             )
@@ -5085,26 +5575,15 @@ class SlurmDraftService:
             )
 
         defaults = self._draft_defaults(snapshot)
-        attempt_limit = max(
-            1,
-            int(
-                test_policy.max_attempts_per_draft
-                if test_policy is not None
-                else getattr(defaults, "attempt_budget", DEFAULT_TEST_ATTEMPT_BUDGET)
-            ),
+        attempt_limit, min_interval = _effective_test_limits(
+            test_policy, defaults
         )
-        min_interval = max(
-            0,
-            int(
-                test_policy.min_interval_seconds
-                if test_policy is not None
-                else getattr(
-                    defaults,
-                    "min_interval_seconds",
-                    DEFAULT_TEST_MIN_INTERVAL_SECONDS,
-                )
-            ),
+        lifetime_minutes = int(
+            getattr(defaults, "lifetime_minutes", DRAFT_LIFETIME_MINUTES)
+            or DRAFT_LIFETIME_MINUTES
         )
+        lifetime_seconds = lifetime_minutes * 60.0
+        route_sem = self._test_route_semaphore(snapshot, target_config, target)
         pool_id = target_policy.resource_pool
         with self._store.locked():
             record = self._store.load(draft_id)
@@ -5121,12 +5600,18 @@ class SlurmDraftService:
                 raise PolicyError("draft_invalidated", "draft revision was rejected")
             if revision != int(record.get("latest_revision", 0)):
                 raise PolicyError("stale_draft", "draft revision is not current")
-            if int(record.get("attempt_count", 0)) >= attempt_limit:
+            ledger = self._store.load_attempts()
+            draft_key = _draft_attempt_key(principal, target, partition)
+            stamps = [
+                t
+                for t in ledger["draft_attempts"].get(draft_key, [])
+                if 0 <= when - t < lifetime_seconds
+            ]
+            if len(stamps) >= attempt_limit:
                 raise PolicyError(
                     "test_attempts_exhausted",
                     "draft scheduler test attempt budget exhausted",
                 )
-            ledger = self._store.load_attempts()
             last_key = _attempt_key(principal, partition)
             last = ledger["last"].get(last_key)
             if last is not None and when - last < min_interval:
@@ -5163,8 +5648,11 @@ class SlurmDraftService:
             record["attempt_count"] = int(record.get("attempt_count", 0)) + 1
             record["attempt_timestamps"] = (
                 list(record.get("attempt_timestamps") or []) + [when]
-            )[-20:]
+            )[-attempt_limit:]
             ledger["last"][last_key] = when
+            ledger["draft_attempts"][draft_key] = (
+                stamps + [when]
+            )[-attempt_limit:]
             self._store.save(record)
             self._store.save_attempts(ledger)
 
@@ -5174,19 +5662,18 @@ class SlurmDraftService:
             if inspect_policy is not None
             else 10.0
         )
-        grace = float(
-            getattr(defaults, "process_kill_grace_seconds", 2) or 2
-        )
+        grace = _process_kill_grace_seconds(defaults)
         request_id = "test-" + secrets.token_hex(16)
-        raw_result = await self._invoke_test_transport(
-            transport,
-            target_config,
-            plan,
-            rendered,
-            request_id=request_id,
-            timeout_s=timeout_s,
-            grace=grace,
-        )
+        async with route_sem:
+            raw_result = await self._invoke_test_transport(
+                transport,
+                target_config,
+                plan,
+                rendered,
+                request_id=request_id,
+                timeout_s=timeout_s,
+                grace=grace,
+            )
         mapped = _map_remote_result(
             raw_result,
             plan_digest=plan.plan_digest,
@@ -5330,13 +5817,15 @@ class SlurmDraftService:
                 code="unsupported_capability",
             )
         defaults = self._draft_defaults(snapshot)
-        attempt_limit = max(1, int(test_policy.max_attempts_per_draft))
-        min_interval = max(0, int(test_policy.min_interval_seconds))
+        attempt_limit, min_interval = _effective_test_limits(
+            test_policy, defaults
+        )
         lifetime_minutes = int(
             getattr(defaults, "lifetime_minutes", DRAFT_LIFETIME_MINUTES)
             or DRAFT_LIFETIME_MINUTES
         )
         lifetime_seconds = lifetime_minutes * 60.0
+        route_sem = self._test_route_semaphore(snapshot, target_config, target)
         pool_id = target_policy.resource_pool
         with self._store.locked():
             ledger = self._store.load_attempts()
@@ -5387,7 +5876,9 @@ class SlurmDraftService:
                         retry_after=retry,
                     )
             ledger["last"][last_key] = when
-            ledger["queue_probes"][probe_key] = (stamps + [when])[-50:]
+            ledger["queue_probes"][probe_key] = (
+                stamps + [when]
+            )[-attempt_limit:]
             self._store.save_attempts(ledger)
         inspect_policy = target_policy.inspect
         timeout_s = (
@@ -5395,19 +5886,18 @@ class SlurmDraftService:
             if inspect_policy is not None
             else 10.0
         )
-        grace = float(
-            getattr(defaults, "process_kill_grace_seconds", 2) or 2
-        )
+        grace = _process_kill_grace_seconds(defaults)
         request_id = "test-" + secrets.token_hex(16)
-        raw_result = await self._invoke_test_transport(
-            transport,
-            target_config,
-            plan,
-            rendered,
-            request_id=request_id,
-            timeout_s=timeout_s,
-            grace=grace,
-        )
+        async with route_sem:
+            raw_result = await self._invoke_test_transport(
+                transport,
+                target_config,
+                plan,
+                rendered,
+                request_id=request_id,
+                timeout_s=timeout_s,
+                grace=grace,
+            )
         return _map_remote_result(
             raw_result,
             plan_digest=plan.plan_digest,
@@ -5458,6 +5948,9 @@ class SlurmDraftService:
                     )
                 except PolicyError as exc:
                     raise _denied("draft source access is no longer permitted") from exc
+                _require_current_source_revision(
+                    snapshot, str(record["source_target"]), rev["render"]
+                )
             if rev.get("invalidated"):
                 raise PolicyError("draft_invalidated", "draft revision was rejected")
             view = self._view_revision(
@@ -5485,6 +5978,7 @@ class SlurmDraftService:
             record["revoked_reason"] = (
                 _safe_token(reason, default="revoked") if reason else "revoked"
             )
+            record["revoked_at"] = when
             for item in (record.get("revisions") or {}).values():
                 if isinstance(item, dict):
                     item["tested_shapes"] = []
@@ -5504,7 +5998,9 @@ class SlurmDraftService:
         when = self._now(now)
         with self._store.locked():
             out: list[DraftRevision] = []
-            for record in self._store.list_records():
+            for record in self._store.list_records_for_principal(
+                principal, when=when
+            ):
                 if record.get("principal") != principal:
                     continue
                 if source_target is not None and record.get(
@@ -5529,12 +6025,34 @@ class SlurmDraftService:
 # ---------------------------------------------------------------------------
 
 
-def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+def _atomic_write_text_impl(
+    path: Path,
+    text: str,
+    *,
+    mode: int,
+    owner: tuple[int, int] | None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    desired_owner = owner
+    if desired_owner is None:
+        try:
+            if path.exists() and not path.is_symlink():
+                st = path.stat()
+                desired_owner = (st.st_uid, st.st_gid)
+        except OSError:
+            desired_owner = None
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
     data = text.encode("utf-8")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
     try:
+        if desired_owner is not None:
+            try:
+                os.fchown(fd, desired_owner[0], desired_owner[1])
+            except OSError:
+                st = os.fstat(fd)
+                if (st.st_uid, st.st_gid) != desired_owner:
+                    raise
+            os.fchmod(fd, mode)
         _write_all(fd, data)
         os.fsync(fd)
     except BaseException:
@@ -5548,6 +6066,21 @@ def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
         os.chmod(tmp, mode)
     os.replace(tmp, path)
     _fsync_dir(path.parent)
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """Atomically replace ``path``, preserving an existing file's owner."""
+    _atomic_write_text_impl(path, text, mode=mode, owner=None)
+
+
+def _atomic_write_text_owned(
+    path: Path,
+    text: str,
+    *,
+    mode: int,
+    owner: tuple[int, int],
+) -> None:
+    _atomic_write_text_impl(path, text, mode=mode, owner=owner)
 
 
 def _validate_install_paths(
@@ -5566,12 +6099,19 @@ def _validate_install_paths(
             )
         if not config_path.is_file():
             raise InstallerError("invalid_config", "configuration path is not a regular file")
-        mode = config_path.stat().st_mode
+        config_stat = config_path.stat()
+        mode = config_stat.st_mode
         if mode & 0o022:
             raise InstallerError(
                 "unsafe_permissions",
                 "configuration file must not be group- or world-writable",
             )
+        if os.geteuid() != 0 and config_stat.st_uid != os.geteuid():
+            raise InstallerError(
+                "unsafe_permissions",
+                "configuration file must be owned by the current user",
+            )
+        config_owner_uid = config_stat.st_uid
     except OSError as exc:
         raise InstallerError("invalid_config", "configuration file is unreadable") from exc
     try:
@@ -5602,6 +6142,12 @@ def _validate_install_paths(
             raise InstallerError(
                 "symlink_rejected", "configuration directory must not be a symlink"
             )
+        dir_stat = root_dir.stat()
+        if dir_stat.st_uid not in (config_owner_uid, 0):
+            raise InstallerError(
+                "unsafe_permissions",
+                "configuration directory has an untrusted owner",
+            )
     except OSError as exc:
         raise InstallerError("invalid_config", "configuration directory is unreadable") from exc
     cur = root_dir
@@ -5623,10 +6169,16 @@ def _validate_install_paths(
                     "invalid_include_path", "include parent is not a directory"
                 )
             try:
-                if cur.stat().st_mode & 0o022:
+                dir_stat = cur.stat()
+                if dir_stat.st_mode & 0o022:
                     raise InstallerError(
                         "unsafe_permissions",
                         "include directory must not be group- or world-writable",
+                    )
+                if dir_stat.st_uid not in (config_owner_uid, 0):
+                    raise InstallerError(
+                        "unsafe_permissions",
+                        "include directory has an untrusted owner",
                     )
             except OSError as exc:
                 raise InstallerError(
@@ -5638,10 +6190,16 @@ def _validate_install_paths(
                     "invalid_include_path", "include destination is not a regular file"
                 )
             try:
-                if cur.stat().st_mode & 0o022:
+                dest_stat = cur.stat()
+                if dest_stat.st_mode & 0o022:
                     raise InstallerError(
                         "unsafe_permissions",
                         "destination file must not be group- or world-writable",
+                    )
+                if dest_stat.st_uid != config_owner_uid:
+                    raise InstallerError(
+                        "unsafe_permissions",
+                        "destination file must be owned by the configuration owner",
                     )
             except OSError as exc:
                 raise InstallerError(
@@ -5671,9 +6229,59 @@ def _insert_include_text(text: str, entry: str) -> str:
         )
     if entry in current:
         return text
+    if "include" in raw:
+        prepared = text
+        if current:
+            try:
+                from .config import _ensure_include_trailing_comma
+            except ImportError:
+                _ensure_include_trailing_comma = None  # type: ignore[assignment]
+            if _ensure_include_trailing_comma is not None:
+                try:
+                    prepared = _ensure_include_trailing_comma(
+                        text, Path("<configuration>")
+                    )
+                except ConfigError as exc:
+                    raise InstallerError(
+                        "invalid_config",
+                        "configuration include array is malformed",
+                    ) from exc
+        try:
+            import tomlkit
+
+            document = tomlkit.parse(prepared)
+            if "include" in raw:
+                document["include"].append(entry)
+            else:
+                document["include"] = [entry]
+            updated = document.as_string()
+            if not updated.endswith("\n"):
+                updated += "\n"
+        except InstallerError:
+            raise
+        except Exception as exc:
+            raise InstallerError(
+                "invalid_config",
+                "configuration include array could not be updated safely",
+            ) from exc
+        expected = dict(raw)
+        expected["include"] = [*current, entry]
+        try:
+            reparsed = tomllib.loads(updated)
+        except tomllib.TOMLDecodeError as exc:
+            raise InstallerError(
+                "invalid_config",
+                "configuration include array could not be updated safely",
+            ) from exc
+        if reparsed != expected:
+            raise InstallerError(
+                "invalid_config",
+                "configuration include array could not be updated safely",
+            )
+        return updated
     lines = text.splitlines()
     quote = _toml_quote(entry)
-    start = next(
+    start_line = next(
         (
             i
             for i, line in enumerate(lines)
@@ -5682,7 +6290,7 @@ def _insert_include_text(text: str, entry: str) -> str:
         ),
         None,
     )
-    if start is None:
+    if start_line is None:
         insert_at = 0
         for i, line in enumerate(lines):
             stripped = line.strip()
@@ -5692,31 +6300,10 @@ def _insert_include_text(text: str, entry: str) -> str:
             insert_at = i
             break
         lines[insert_at:insert_at] = ["", f"include = [{quote}]"]
-    else:
-        end = start
-        while True:
-            stripped = lines[end].strip()
-            if "]" in lines[end] and not stripped.startswith("#"):
-                break
-            end += 1
-            if end >= len(lines):
-                raise InstallerError(
-                    "invalid_config", "unterminated include array in configuration"
-                )
-        indent = "    "
-        if start == end:
-            rebuilt = ["include = ["]
-            rebuilt += [
-                indent + _toml_quote(item) + "," for item in current
-            ]
-            rebuilt.append(indent + quote + ",")
-            rebuilt.append("]")
-            lines[start : start + 1] = rebuilt
-        else:
-            closing = lines[end]
-            indent = closing[: len(closing) - len(closing.lstrip())] or indent
-            lines.insert(end, indent + quote + ",")
-    return "\n".join(lines).rstrip("\n") + "\n"
+        return "\n".join(lines).rstrip("\n") + "\n"
+    raise InstallerError(
+        "invalid_config", "configuration include array could not be updated safely"
+    )
 
 
 def _redact_line(line: str) -> str:
@@ -5891,6 +6478,31 @@ def _stage_validate_candidate(
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _fragment_source_binding(
+    fragment: str,
+) -> tuple[str | None, str | None]:
+    source_target: str | None = None
+    source_revision: str | None = None
+    for line in fragment.splitlines()[:16]:
+        if not line.startswith("#"):
+            continue
+        stripped = line[1:].strip()
+        if stripped.startswith("draft source target:"):
+            value = stripped.split(":", 1)[1].strip()
+            if value:
+                source_target = value
+        elif stripped.startswith("draft source revision:"):
+            value = stripped.split(":", 1)[1].strip()
+            if value:
+                source_revision = value
+    if (source_target is None) != (source_revision is None):
+        raise InstallerError(
+            "invalid_fragment",
+            "fragment source binding is incomplete",
+        )
+    return source_target, source_revision
+
+
 def _prepare_install_state(
     config_path: Path | str,
     fragment: str,
@@ -5922,6 +6534,26 @@ def _prepare_install_state(
             "installer requires config-version = 2 in the entry configuration",
         )
     current_revision = str(current_config.policy_snapshot.revision)
+    bound_source_target, bound_source_revision = _fragment_source_binding(fragment)
+    if bound_source_target is not None and bound_source_revision is not None:
+        source_tc = current_config.targets.get(bound_source_target)
+        if source_tc is None:
+            raise InstallerError(
+                "stale_revision",
+                "source target configuration changed",
+            )
+        snapshot = current_config.policy_snapshot
+        source_policy = snapshot.targets.get(bound_source_target)
+        if source_policy is None:
+            source_policy = TargetSlurmPolicy()
+        if (
+            _source_revision_for(source_tc, source_policy)
+            != bound_source_revision
+        ):
+            raise InstallerError(
+                "stale_revision",
+                "source target configuration changed",
+            )
     # The fragment must itself be valid TOML and define the requested target.
     try:
         parsed_fragment = tomllib.loads(fragment)
@@ -6205,8 +6837,6 @@ class _InstallLock:
                 fcntl.flock(self.fd, fcntl.LOCK_UN)
             os.close(self.fd)
             self.fd = None
-        with contextlib.suppress(OSError):
-            self.path.unlink()
 
 
 def installer_apply(
@@ -6220,7 +6850,7 @@ def installer_apply(
     confirm_digest: str | None = None,
     redacted: bool = True,
 ) -> InstallerApplyResult:
-    if expected_revision is None:
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
         raise InstallerError(
             "expected_revision_required",
             "explicit operator apply requires the expected root revision",
@@ -6234,7 +6864,7 @@ def installer_apply(
             "apply requires the exact fragment digest as confirmation",
         )
     config_path_p = Path(config_path)
-    lock_path = config_path_p.with_name(f".{config_path_p.name}.install.lock")
+    lock_path = config_path_p.with_name(config_path_p.name + ".lock")
     with _InstallLock(lock_path):
         state = _prepare_install_state(
             config_path_p,
@@ -6248,7 +6878,9 @@ def installer_apply(
         include_entry_v = str(state["include_entry"])
         destination = Path(state["destination"])
         original_text = str(state["current_text"])
-        original_mode = config_path_p.stat().st_mode & 0o777
+        config_stat = config_path_p.stat()
+        original_mode = config_stat.st_mode & 0o777
+        config_owner = (config_stat.st_uid, config_stat.st_gid)
         if state["status"] == "already_installed":
             return InstallerApplyResult(
                 status="already_installed",
@@ -6275,13 +6907,23 @@ def installer_apply(
         )
         recovery_notes: list[str] = list(state["notes"])
         try:
-            _atomic_write_text(backup_path, original_text, mode=0o600)
+            _atomic_write_text_owned(
+                backup_path, original_text, mode=0o600, owner=config_owner
+            )
             if not destination.exists():
                 # Re-validate every existing component just before writing.
                 _validate_install_paths(
                     config_path_p, target_name, include_entry_v
                 )
-                _atomic_write_text(destination, fragment, mode=0o600)
+                _atomic_write_text_owned(
+                    destination, fragment, mode=0o600, owner=config_owner
+                )
+                dest_stat = destination.stat()
+                if (dest_stat.st_uid, dest_stat.st_gid) != config_owner:
+                    raise InstallerError(
+                        "unsafe_permissions",
+                        "staged fragment owner does not match configuration owner",
+                    )
                 created_fragment = True
             elif destination.read_text(encoding="utf-8") != fragment:
                 raise InstallerError(
@@ -6376,12 +7018,36 @@ def installer_apply(
                 except OSError:
                     pass
             if created_fragment and destination.exists():
-                try:
-                    destination.unlink()
-                    notes.append("staged fragment removed")
-                except OSError:
-                    rollback_ok = False
-                    notes.append("staged fragment cleanup failed; manual cleanup required")
+                if not rollback_ok:
+                    notes.append(
+                        "staged fragment retained because rollback failed; manual cleanup required"
+                    )
+                else:
+                    references_fragment = True
+                    try:
+                        includes = _root_include_entries(config_path_p)
+                        dest_resolved = destination.resolve(strict=False)
+                        references_fragment = any(
+                            _resolve_include_entry(config_path_p, item)
+                            == dest_resolved
+                            for item in includes
+                        )
+                    except (InstallerError, OSError):
+                        references_fragment = True
+                    if references_fragment:
+                        rollback_ok = False
+                        notes.append(
+                            "staged fragment retained because the configuration still references it; manual cleanup required"
+                        )
+                    else:
+                        try:
+                            destination.unlink()
+                            notes.append("staged fragment removed")
+                        except OSError:
+                            rollback_ok = False
+                            notes.append(
+                                "staged fragment cleanup failed; manual cleanup required"
+                            )
             if rollback_ok:
                 with contextlib.suppress(OSError):
                     backup_path.unlink()
@@ -6406,9 +7072,11 @@ def installer_apply(
 
 
 def _default_draft_service() -> SlurmDraftService:
-    state_root = os.environ.get("COMPUTEMCP_STATE_DIR") or (
-        Path(tempfile.gettempdir()) / "computemcp-state"
-    )
+    state_root = os.environ.get("COMPUTEMCP_STATE_DIR")
+    if not state_root:
+        raise ConfigError(
+            "draft service requires an explicit state_root or state directory"
+        )
     return SlurmDraftService(state_root=state_root)
 
 
@@ -6422,6 +7090,7 @@ async def create_draft(
     overrides: object = None,
     walltime: object = None,
     association: object = None,
+    association_confirmed: object = False,
     previous: object = None,
     now: object = None,
     environment: object = None,
@@ -6437,6 +7106,7 @@ async def create_draft(
         overrides=overrides,
         walltime=walltime,
         association=association,
+        association_confirmed=association_confirmed,
         previous=previous,
         now=now,
         environment=environment,

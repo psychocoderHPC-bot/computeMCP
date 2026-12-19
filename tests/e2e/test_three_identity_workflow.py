@@ -77,7 +77,6 @@ async def test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_iso
                     "name": "rosi-long",
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
-                    "association": {"account": "proj-a", "qos": "normal"},
                 },
             )
             assert draft["draft_id"]

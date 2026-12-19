@@ -38,7 +38,6 @@ async def test_d05_operator_preview_apply_through_cli_and_real_loader_config_unc
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },

@@ -186,7 +186,6 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
@@ -258,7 +257,6 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                     "previous": first["draft_id"],
@@ -404,7 +402,6 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
@@ -469,7 +466,6 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long-exp",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
@@ -506,7 +502,6 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long-rev",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
@@ -537,7 +532,6 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long-unsupported",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
@@ -641,7 +635,6 @@ async def test_d04_configured_queue_and_draft_gatewayctl_mcp_only_test_only_mixe
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
@@ -762,7 +755,6 @@ async def test_d05_installer_preview_apply_redaction_invalid_include_symlink_con
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                 },
             )
             assert resp.status == 200, await resp.text()
@@ -864,7 +856,6 @@ async def test_d05_installer_preview_apply_redaction_invalid_include_symlink_con
             json={
                 "partition": "gpu-long",
                 "name": "rosi-long",
-                "association": {"account": "proj-a", "qos": "normal"},
                 "overrides": {"gpus-per-node": 2},
                 "walltime": "00:10:00",
             },

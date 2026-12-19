@@ -736,3 +736,206 @@ def test_installer_rejects_root_presets_in_target_fragment(tmp_path):
     assert client_rejected.value.code == "acl_not_in_fragment"
     assert config_path.read_bytes() == before
     assert not (tmp_path / "systems").exists()
+
+
+def test_installer_requires_nonempty_expected_revision(tmp_path):
+    config_path = write_config(tmp_path)
+    digest = _sha256_text(FRAGMENT)
+    for bad_revision in (None, "", "   ", 123):
+        with pytest.raises(InstallerError) as rejected:
+            installer_apply(
+                config_path,
+                FRAGMENT,
+                target_name="rosi-long",
+                expected_revision=bad_revision,
+                confirm_digest=digest,
+            )
+        assert rejected.value.code == "expected_revision_required"
+    assert not (tmp_path / "systems").exists()
+
+
+def test_installer_lock_persists_and_shares_config_writer_lock(tmp_path):
+    from compute_mcp.config import _config_file_lock
+
+    config_path = write_config(tmp_path)
+    revision = current_revision(config_path)
+    digest = _sha256_text(FRAGMENT)
+    before = config_path.read_bytes()
+    with _config_file_lock(config_path):
+        with pytest.raises(InstallerError) as busy:
+            installer_apply(
+                config_path,
+                FRAGMENT,
+                target_name="rosi-long",
+                expected_revision=revision,
+                confirm_digest=digest,
+            )
+    assert busy.value.code == "lock_busy"
+    assert config_path.read_bytes() == before
+    assert not (tmp_path / "systems" / "rosi-long.toml").exists()
+
+    result = installer_apply(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=digest,
+    )
+    assert result.status == "installed"
+    lock_path = config_path.with_name(config_path.name + ".lock")
+    assert lock_path.exists()
+    assert not (tmp_path / ".config.toml.install.lock").exists()
+    inode = lock_path.stat().st_ino
+    rerun = installer_apply(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=result.config_revision_after,
+        confirm_digest=digest,
+    )
+    assert rerun.status == "already_installed"
+    assert lock_path.exists()
+    assert lock_path.stat().st_ino == inode
+
+
+def test_failed_rollback_retains_fragment_referenced_by_root_edit(tmp_path, monkeypatch):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "concurrent"
+    root.mkdir()
+    config = write_config(root)
+    revision = current_revision(config)
+    digest = _sha256_text(FRAGMENT)
+    real_load = draft_module.load_config
+    calls = {"config": 0}
+
+    def failing_load(path, *args, **kwargs):
+        if Path(path) == config:
+            calls["config"] += 1
+            if calls["config"] >= 2:
+                current = config.read_text(encoding="utf-8")
+                config.write_text(
+                    current + "\n# concurrent operator edit\n", encoding="utf-8"
+                )
+                raise ConfigError("injected post-install validation failure")
+        return real_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module, "load_config", failing_load)
+    with pytest.raises(InstallerError) as failed:
+        installer_apply(
+            config,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+            confirm_digest=digest,
+        )
+    assert failed.value.code == "validation_failed"
+    notes = failed.value.recovery_notes
+    assert any("staged fragment retained" in note for note in notes)
+    root_text = config.read_text(encoding="utf-8")
+    assert "# concurrent operator edit" in root_text
+    assert "systems/rosi-long.toml" in root_text
+    destination = root / "systems" / "rosi-long.toml"
+    assert destination.is_file()
+    assert destination.read_text(encoding="utf-8") == FRAGMENT
+    assert list(root.glob(".config.toml.computemcp-backup-*"))
+
+
+def test_multiline_include_array_without_trailing_comma_installs(tmp_path):
+    root = tmp_path / "multiline"
+    root.mkdir()
+    systems = root / "systems"
+    systems.mkdir(mode=0o755)
+    existing = systems / "existing.toml"
+    existing.write_text("# existing include\n", encoding="utf-8")
+    existing.chmod(0o600)
+    config_path = root / "config.toml"
+    text = (
+        "include = [\n"
+        '    "systems/existing.toml"  # keep trailing comment\n'
+        "]\n\n"
+        + _render_generic_toml(config_raw())
+    )
+    config_path.write_text(text, encoding="utf-8")
+    config_path.chmod(0o600)
+    revision = current_revision(config_path)
+    before = config_path.read_bytes()
+    preview = installer_preview(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        redacted=False,
+    )
+    assert preview.status == "ready"
+    assert preview.validated is True
+    assert config_path.read_bytes() == before
+    applied = installer_apply(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=_sha256_text(FRAGMENT),
+    )
+    assert applied.status == "installed"
+    updated = config_path.read_text(encoding="utf-8")
+    assert "# keep trailing comment" in updated
+    assert "systems/existing.toml" in updated
+    assert "systems/rosi-long.toml" in updated
+    loaded = load_config(config_path)
+    assert "rosi-long" in loaded.targets
+    destination = systems / "rosi-long.toml"
+    assert destination.is_file()
+    assert destination.read_text(encoding="utf-8") == FRAGMENT
+
+
+def test_installer_preserves_ownership_and_rejects_foreign_owner(tmp_path, monkeypatch):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "ownership"
+    root.mkdir()
+    config_path = write_config(root)
+    revision = current_revision(config_path)
+    before_stat = config_path.stat()
+    expected_owner = (before_stat.st_uid, before_stat.st_gid)
+    digest = _sha256_text(FRAGMENT)
+    fchown_calls = []
+    real_fchown = os.fchown
+
+    def recording_fchown(fd, uid, gid):
+        fchown_calls.append((uid, gid))
+        return real_fchown(fd, uid, gid)
+
+    monkeypatch.setattr(draft_module.os, "fchown", recording_fchown)
+    applied = installer_apply(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=digest,
+    )
+    assert applied.status == "installed"
+    destination = root / "systems" / "rosi-long.toml"
+    assert (config_path.stat().st_uid, config_path.stat().st_gid) == expected_owner
+    assert (destination.stat().st_uid, destination.stat().st_gid) == expected_owner
+    assert expected_owner in fchown_calls
+    assert len(fchown_calls) >= 2
+
+    foreign_root = tmp_path / "foreign"
+    foreign_root.mkdir()
+    foreign_config = write_config(foreign_root)
+    foreign_revision = current_revision(foreign_config)
+    before = foreign_config.read_bytes()
+    monkeypatch.setattr(
+        draft_module.os, "geteuid", lambda: expected_owner[0] + 1
+    )
+    with pytest.raises(InstallerError) as foreign:
+        installer_preview(
+            foreign_config,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=foreign_revision,
+        )
+    assert foreign.value.code == "unsafe_permissions"
+    assert "owned" in foreign.value.safe_message
+    assert foreign_config.read_bytes() == before

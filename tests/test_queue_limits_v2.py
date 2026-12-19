@@ -1444,6 +1444,7 @@ async def test_l09_draft_installer_nested_limits_and_pending_trust(tmp_path):
         "q-v100",
         "rosi-v100",
         association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
         now=env.clock.now(),
     )
     full = env.service.render_installer_artifacts(

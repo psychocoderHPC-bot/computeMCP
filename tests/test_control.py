@@ -1872,6 +1872,7 @@ async def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
         "q-v100",
         "rosi-v100",
         association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
         now=env.clock.now(),
     )
     full = env.service.render_installer_artifacts(

@@ -1053,7 +1053,6 @@ async def test_q02_p05_gateway_replay_default_change_and_stale_policy(
                 "name": "rosi-long",
                 "overrides": {"gpus-per-node": 2},
                 "walltime": "00:10:00",
-                "association": {"account": "proj-a", "qos": "normal"},
             },
         )
         assert resp.status == 200, await resp.text()
@@ -1126,7 +1125,6 @@ async def test_d03_e01_draft_test_only_grants_and_three_identities(tmp_path):
                 "name": "rosi-long",
                 "overrides": {"gpus-per-node": 2},
                 "walltime": "00:10:00",
-                "association": {"account": "proj-a", "qos": "normal"},
             },
         )
         assert resp.status == 200, await resp.text()
@@ -1170,7 +1168,6 @@ async def test_d03_e01_draft_test_only_grants_and_three_identities(tmp_path):
                 "name": "rosi-long",
                 "overrides": {"gpus-per-node": 2},
                 "walltime": "00:10:00",
-                "association": {"account": "proj-a", "qos": "normal"},
                 "previous": did,
             },
         )

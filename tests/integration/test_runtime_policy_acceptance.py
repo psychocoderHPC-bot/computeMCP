@@ -652,7 +652,6 @@ async def test_http_draft_zero_memory_preview_export_installer(tmp_path):
                 json={
                     "partition": "gpu-long",
                     "name": "rosi-long",
-                    "association": {"account": "proj-a", "qos": "normal"},
                     "overrides": {"gpus-per-node": 2},
                     "walltime": "00:10:00",
                 },
