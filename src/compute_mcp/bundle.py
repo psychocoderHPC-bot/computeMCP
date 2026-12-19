@@ -2087,7 +2087,11 @@ async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, mark
             path = posixpath.join(deploy_dir, name)
             try:
                 info = await sftp.lstat(path)
-            except (FileNotFoundError, OSError):
+            except (
+                FileNotFoundError,
+                asyncssh.SFTPNoSuchFile,
+                asyncssh.SFTPNoSuchPath,
+            ):
                 info = None
             if info is not None and stat_module.S_ISLNK(info.permissions or 0):
                 raise BundleError(f"refusing to deploy through symlink: {path}")
