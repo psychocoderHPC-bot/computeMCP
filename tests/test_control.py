@@ -11,6 +11,8 @@ from compute_mcp.config import parse_config
 from compute_mcp.control import (
     DEFAULT_TIMEOUT,
     PROVISION_HANDSHAKE_MARGIN,
+    _alias_definition,
+    _alias_physical_target,
     _resolve_gateway,
     _resolve_timeout,
     build_parser,
@@ -49,6 +51,31 @@ def make_config_with_target(provision_timeout=900.0):
             }
         }
     )
+
+
+def make_inherited_alias_config(provision_timeout=1200.0):
+    import copy
+
+    from test_slurm_draft_v2 import base_v2_raw
+
+    raw = copy.deepcopy(base_v2_raw())
+    raw["targets"]["rosi"]["provision_timeout"] = provision_timeout
+    raw["presets"] = {
+        "rosi-base": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+            "slurm": {"sbatch": {"time": "02:00:00"}},
+        },
+        "rosi-inherited": {
+            "inherits": "rosi-base",
+            "slurm": {"sbatch": {"time": "00:30:00"}},
+        },
+    }
+    raw["clients"]["alpaka"]["presets"] = {
+        "rosi-inherited": {"max-jobs": 1}
+    }
+    return parse_config(raw)
 
 
 def test_resolve_gateway_from_config(monkeypatch):
@@ -752,6 +779,32 @@ def test_resolve_timeout_picks_max_over_multiple_targets():
     assert _resolve_timeout(args, cfg, ["hal", "other"]) == (
         900.0 + PROVISION_HANDSHAKE_MARGIN
     )
+
+def test_resolve_timeout_inherited_alias_uses_physical_provision_timeout():
+    cfg = make_inherited_alias_config(provision_timeout=1200.0)
+    assert cfg.preset_definitions["rosi-inherited"].target is None
+    assert (
+        cfg.policy_snapshot.presets.definitions["rosi-inherited"].target
+        == "rosi"
+    )
+    assert _alias_physical_target(cfg, "rosi-inherited") == "rosi"
+    args = _parse(["client-connect", "alpaka"])
+    assert _resolve_timeout(args, cfg, ["rosi-inherited"]) == (
+        1200.0 + PROVISION_HANDSHAKE_MARGIN
+    )
+
+
+def test_alias_definition_falls_back_to_raw_preset_definitions():
+    from types import SimpleNamespace
+
+    raw_definition = SimpleNamespace(target="hal")
+    cfg = SimpleNamespace(
+        policy_snapshot=None,
+        preset_definitions={"hal-short": raw_definition},
+    )
+    assert _alias_definition(cfg, "hal-short") is raw_definition
+    assert _alias_physical_target(cfg, "hal-short") == "hal"
+
 
 async def test_target_connect_sends_provision_timeout_to_request(monkeypatch):
     cfg = make_config_with_target(provision_timeout=900.0)

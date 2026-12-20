@@ -1478,14 +1478,16 @@ def _config_preset_aliases(config: GatewayConfig) -> set[str]:
 
 
 def _alias_definition(config: GatewayConfig, alias: str):
-    definitions = getattr(config, "preset_definitions", None)
-    if isinstance(definitions, Mapping):
-        return definitions.get(alias)
     snapshot = getattr(config, "policy_snapshot", None)
     presets = getattr(snapshot, "presets", None)
     resolved = getattr(presets, "definitions", None)
     if isinstance(resolved, Mapping):
-        return resolved.get(alias)
+        definition = resolved.get(alias)
+        if definition is not None:
+            return definition
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        return definitions.get(alias)
     return None
 
 
