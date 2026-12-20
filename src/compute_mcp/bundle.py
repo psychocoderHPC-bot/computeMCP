@@ -4420,18 +4420,19 @@ class TransportClient:
                 return _reject("malformed_response", status="inconclusive")
             except Exception:  # noqa: BLE001 - runner result contract failure
                 return _reject("transport_error", status="unavailable")
-            if not stdout:
-                if exit_status not in (None, 0):
-                    detail = stderr.decode("utf-8", errors="replace")
-                    if (
-                        "No such file" in detail
-                        or "can't open file" in detail
-                        or "not found" in detail
-                    ):
-                        return _reject(
-                            "operator_action_required", status="unavailable"
-                        )
+            if exit_status not in (None, 0):
+                detail = stderr.decode("utf-8", errors="replace")
+                if (
+                    "No such file" in detail
+                    or "can't open file" in detail
+                    or "not found" in detail
+                ):
+                    return _reject(
+                        "operator_action_required", status="unavailable"
+                    )
+                if not stdout:
                     return _reject("helper_failed", status="unavailable")
+            if not stdout:
                 return _reject("malformed_response", status="inconclusive")
             parsed = _parse_remote_response(
                 stdout,

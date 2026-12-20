@@ -1494,6 +1494,37 @@ async def test_i04_malformed_runner_result_returns_remote_result():
     assert results == []
 
 
+async def test_i04_missing_helper_stderr_detected_with_stdout_banner():
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        return SimpleNamespace(
+            exit_status=2,
+            stdout=b"Welcome to the login node\n",
+            stderr=(
+                b"python3: can't open file '/bundle/computemcp-slurm-ops.py': "
+                b"[Errno 2] No such file or directory\n"
+            ),
+        )
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    result = await client.inspect(target, _inspect("i04-missing-helper-banner"))
+    assert result.status == "unavailable", result
+    assert result.code == "operator_action_required", result
+    assert result.remote_cost == 0
+
+
 async def test_i04_timeout_cancel_and_oversize_process_cleanup():
     # Timeout and cancellation terminate the helper process.
     class _HangingReader:
