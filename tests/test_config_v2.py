@@ -21,6 +21,7 @@ import pytest
 from compute_mcp.config import (
     CONFIG_VERSION_KEY,
     CONFIG_VERSION_V2,
+    MAX_POLICY_COUNT,
     ConfigError,
     EnvironmentRecipe,
     TargetConfig,
@@ -2350,13 +2351,14 @@ def test_v2_reserved_operator_client_requires_explicit_admin():
     assert cfg.clients["operator-lookalike"].admin is False
 
 
-def test_v2_explicit_admin_client_identity_no_grant_widening():
+def test_v2_explicit_admin_client_identity_full_access_policy():
     raw = _v2_raw()
     raw["clients"]["operator"] = {
         "token": "operator-token",
         "label": "Operator",
         "admin": True,
         "access": {},
+        "resource_limits": {"pool": {"max-active-jobs": 1}},
     }
     raw["clients"]["ci"]["admin"] = False
     cfg = parse_config(raw)
@@ -2364,20 +2366,51 @@ def test_v2_explicit_admin_client_identity_no_grant_widening():
     assert operator.admin is True
     assert operator.allow_all is False
     assert operator.targets == ()
-    assert operator.may_access("site") is False
+    # Admin grants target-level access and a synthesized full access tree.
+    assert operator.may_access("site") is True
+    assert operator.may_access("other") is True
+    assert operator.job_limit("site") == MAX_POLICY_COUNT
+    assert set(operator.slurm_policy.access) == {"site"}
+    assert operator.slurm_policy.access["site"].max_jobs == MAX_POLICY_COUNT
+    # Client resource ceilings are cleared, not widened past pool caps.
+    assert dict(operator.slurm_policy.resource_limits) == {}
+    snapshot = cfg.policy_snapshot
+    pool_limits = effective_pool_limits(
+        snapshot.pools["pool"], snapshot.clients["operator"]
+    )
+    assert pool_limits.max_active_jobs == 4
     assert cfg.clients["ci"].admin is False
-    # Explicit admin rights still come only from the access tree.
-    raw_granted = copy.deepcopy(raw)
-    raw_granted["clients"]["operator"]["access"] = {
-        "site": {"max-jobs": 1, "queues": {"q1": {"environments": ["dev"]}}}
+    # Explicit admin access entries never restrict or narrow the full tree.
+    raw_restricted = copy.deepcopy(raw)
+    raw_restricted["clients"]["operator"]["access"] = {
+        "site": {
+            "max-jobs": 1,
+            "environment-limits": {"dev": 1},
+            "queues": {"q1": {"environments": ["dev"]}},
+        }
     }
-    granted = parse_config(raw_granted).clients["operator"]
-    assert granted.admin is True
-    assert granted.allow_all is False
-    assert granted.targets == ("site",)
-    assert granted.may_access("site") is True
-    assert granted.may_access("other") is False
-    assert granted.slurm_policy.access["site"].max_jobs == 1
+    restricted = parse_config(raw_restricted).clients["operator"]
+    access = restricted.slurm_policy.access["site"]
+    assert access.max_jobs == MAX_POLICY_COUNT
+    assert access.environment_limits == {}
+    queue = access.queues["q1"]
+    assert queue.max_jobs == MAX_POLICY_COUNT
+    assert set(queue.environments) == {"dev", "bench"}
+    assert queue.test is False
+    assert queue.associations is True
+    assert queue.shared_use is True
+    stub = access.queues["q-stub"]
+    assert stub.environments == frozenset()
+    assert stub.max_jobs is None
+    assert stub.associations is True
+    assert stub.shared_use is False
+    assert access.shared_create is False
+    # shared-create is synthesized only where the target's shared queue and
+    # default environment make it valid.
+    raw_shared = copy.deepcopy(raw)
+    raw_shared["targets"]["site"]["slurm"]["shared-queue"] = "q1"
+    shared_admin = parse_config(raw_shared).clients["operator"]
+    assert shared_admin.slurm_policy.access["site"].shared_create is True
     # Absent admin defaults false; non-bool values are rejected without widening.
     assert parse_config(_v2_raw()).clients["ci"].admin is False
     for bad in ("true", 1, 0, "operator", [], None):

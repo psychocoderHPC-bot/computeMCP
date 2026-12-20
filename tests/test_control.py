@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: ISC
 import json
+import shlex
 
 import pytest
 
@@ -156,6 +157,37 @@ async def _run_control(monkeypatch, argv, response, cfg=None):
     return calls, timeouts
 
 
+async def _run_control_local_error(monkeypatch, argv):
+    """Drive control._run expecting a local structured error, not HTTP."""
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    args = build_parser().parse_args(["--config", "x.toml"] + argv)
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    return excinfo.value.code, calls
+
+
 @pytest.mark.parametrize("console", [False, True], ids=["gatewayctl", "console"])
 async def test_status_separates_long_columns(monkeypatch, capsys, console):
     from compute_mcp.gateway import Gateway
@@ -181,6 +213,137 @@ async def test_status_separates_long_columns(monkeypatch, capsys, console):
     header, short, long = capsys.readouterr().out.splitlines()
     assert short.index("disconnected") == header.index("STATE")
     assert long.split()[:4] == [name, "connected", route, "-"]
+
+
+async def test_status_diagnoses_configured_targets_hidden_by_acl(
+    monkeypatch, capsys
+):
+    cfg = make_config(
+        targets={
+            "hal": {"native_access": True},
+            "rosi": {"native_access": True},
+        }
+    )
+    await _run_control(monkeypatch, ["status"], {"targets": []}, cfg=cfg)
+    out = capsys.readouterr().out
+    assert "gateway response omitted configured target(s)" in out
+    assert "admin client 'admin'" in out
+    assert "computeMCP-gatewayctl reload" in out
+    assert "hal" in out and "rosi" in out
+    assert "does not grant target access" not in out
+
+    # --json keeps the raw payload clean.
+    await _run_control(monkeypatch, ["--json", "status"], {"targets": []}, cfg=cfg)
+    assert json.loads(capsys.readouterr().out) == {"targets": []}
+
+
+async def test_targets_diagnoses_empty_hidden_targets_only_when_empty(
+    monkeypatch, capsys
+):
+    cfg = make_config(
+        targets={
+            "hal": {"native_access": True},
+            "rosi": {"native_access": True},
+        }
+    )
+    await _run_control(monkeypatch, ["targets"], {"targets": []}, cfg=cfg)
+    out = capsys.readouterr().out
+    assert "gateway response omitted configured target(s)" in out
+    assert "admin client 'admin'" in out
+    assert "computeMCP-gatewayctl reload" in out
+
+    # A partially visible target list is not empty; no extra diagnostic.
+    await _run_control(
+        monkeypatch,
+        ["targets"],
+        {"targets": [{"name": "hal", "state": "disconnected"}]},
+        cfg=cfg,
+    )
+    out = capsys.readouterr().out
+    assert "hal" in out
+    assert "note:" not in out
+
+
+async def test_status_visibility_hint_partial_admin_and_non_admin_count(
+    monkeypatch, capsys
+):
+    raw = {
+        "config-version": 2,
+        "server": {"listen": "127.0.0.1", "port": 2222},
+        "clients": {
+            "alpaka": {
+                "token": "x",
+                "access": {"hal": {}},
+            },
+            "admin": {
+                "token": "y",
+                "admin": True,
+                "access": {"hal": {}},
+            },
+        },
+        "targets": {
+            "hal": {"native_access": True},
+            "hidden-target": {"native_access": True},
+        },
+    }
+    cfg = parse_config(raw)
+    response = {"targets": [{"name": "hal", "state": "disconnected"}]}
+
+    await _run_control(
+        monkeypatch, ["--client", "admin", "status"], response, cfg=cfg
+    )
+    out = capsys.readouterr().out
+    note_lines = [line for line in out.splitlines() if line.startswith("note:")]
+    assert len(note_lines) == 1
+    note = note_lines[0]
+    assert "hidden-target" in note
+    assert "hal" not in note
+    assert "gateway response omitted configured target(s)" in note
+    assert "computeMCP-gatewayctl reload" in note
+    assert "does not grant target access" not in note
+
+    await _run_control(
+        monkeypatch, ["--client", "alpaka", "status"], response, cfg=cfg
+    )
+    out = capsys.readouterr().out
+    note_lines = [line for line in out.splitlines() if line.startswith("note:")]
+    assert len(note_lines) == 1
+    note = note_lines[0]
+    assert "1 target(s)" in note
+    assert "2 target(s)" not in note
+    assert "not visible to client 'alpaka'" in note
+    assert "hidden-target" not in note
+    assert "[clients.alpaka.access.<target>]" in note
+    assert "computeMCP-gatewayctl reload" in note
+    assert "does not grant target access" not in note
+
+
+async def test_status_visibility_hint_absent_when_all_targets_visible(
+    monkeypatch, capsys
+):
+    cfg = make_config(targets={"hal": {"native_access": True}})
+    response = {"targets": [{"name": "hal", "state": "disconnected"}]}
+    await _run_control(monkeypatch, ["status"], response, cfg=cfg)
+    out = capsys.readouterr().out
+    assert "note:" not in out
+
+    await _run_control(monkeypatch, ["--json", "targets"], response, cfg=cfg)
+    assert json.loads(capsys.readouterr().out) == response
+
+
+async def test_targets_json_with_hidden_config_targets_is_bare_json(
+    monkeypatch, capsys
+):
+    cfg = make_config(
+        targets={
+            "hal": {"native_access": True},
+            "hidden-target": {"native_access": True},
+        }
+    )
+    await _run_control(monkeypatch, ["--json", "targets"], {"targets": []}, cfg=cfg)
+    out = capsys.readouterr().out
+    assert json.loads(out) == {"targets": []}
+    assert "note:" not in out
 
 
 async def test_control_status_target_detail(monkeypatch, capsys):
@@ -1220,6 +1383,41 @@ def test_render_enrollments_labels_live_status():
     )
     assert "STATUS" in text
     assert "approved" in text
+    assert "computeMCP-gatewayctl approve" not in text
+
+
+def test_render_enrollments_suggests_explicit_approval_command():
+    from compute_mcp.control import _render_enrollments
+
+    text = _render_enrollments(
+        {
+            "pending": [
+                {
+                    "request_id": "req-hal",
+                    "client_id": "ci",
+                    "targets": ["hal", "rosi"],
+                    "status": "pending",
+                    "source": "10.0.0.1",
+                },
+                {
+                    "request_id": "req-empty",
+                    "client_id": "ci2",
+                    "targets": ["*"],
+                    "status": "pending",
+                    "source": "10.0.0.2",
+                },
+            ]
+        }
+    )
+    assert "REQUEST" in text and "STATUS" in text
+    assert (
+        "computeMCP-gatewayctl approve req-hal "
+        "--access-target hal --access-target rosi"
+    ) in text
+    assert (
+        "computeMCP-gatewayctl approve req-empty "
+        "--access-target '<target>'"
+    ) in text
 
 
 async def test_control_job_release_sends_reason_evidence_and_confirmation(
@@ -1334,13 +1532,77 @@ def test_control_approve_rejects_removed_job_limit_flag():
         )
 
 
-async def test_control_approve_without_limits_sends_no_body(monkeypatch):
-    calls, _ = await _run_control(
-        monkeypatch,
-        ["approve", "req"],
-        {"request_id": "req", "client_id": "alpaka"},
+@pytest.mark.parametrize(
+    "argv,request_id",
+    [
+        (["approve", "req"], "req"),
+        (["approve", "--request-id", "req"], "req"),
+        (["approve", "--request-id=req"], "req"),
+        (["approve", "-abc_def"], "-abc_def"),
+        (["approve", "--", "-abc_def"], "-abc_def"),
+        (["approve", "--request-id", "-abc_def"], "-abc_def"),
+        (["approve", "--request-id=-abc_def"], "-abc_def"),
+    ],
+)
+async def test_control_approve_without_access_tree_exits_locally(
+    monkeypatch, capsys, argv, request_id
+):
+    code, calls = await _run_control_local_error(monkeypatch, argv)
+    assert code == 2
+    err = capsys.readouterr().err
+    payload = json.loads(err)
+    assert payload["code"] == "invalid_request"
+    message = payload["message"]
+    assert "explicit access tree" in message
+    assert "--access-target" in message
+    expected_suggestion = (
+        f"computeMCP-gatewayctl approve {request_id} --access-target '<target>'"
     )
-    assert calls == [("POST", "/v1/enroll-requests/req/approve", None)]
+    assert expected_suggestion in message
+    tokens = shlex.split(message.split("Example: ", 1)[1])
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        request_id,
+        "--access-target",
+        "<target>",
+    ]
+    assert calls == []
+
+
+async def test_control_approve_resource_limit_without_access_tree_exits(
+    monkeypatch, capsys
+):
+    code, calls = await _run_control_local_error(
+        monkeypatch,
+        ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    message = payload["message"]
+    assert "explicit access tree" in message
+    assert (
+        "computeMCP-gatewayctl approve req --access-target '<target>'"
+    ) in message
+    assert calls == []
+
+
+def test_suggested_approve_command_quotes_request_id_and_targets():
+    from compute_mcp.control import _suggested_approve_command
+
+    request_id = "req id'x"
+    command = _suggested_approve_command(request_id, ("hal", "rosi"))
+    tokens = shlex.split(command)
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        request_id,
+        "--access-target",
+        "hal",
+        "--access-target",
+        "rosi",
+    ]
 
 
 async def test_control_approve_invalid_access_grant_exits(monkeypatch):
@@ -1378,14 +1640,13 @@ async def test_control_approve_leading_dash_request_id_paths(monkeypatch):
         ["approve", "--request-id", "-abc_def"],
         ["approve", "--request-id=-abc_def"],
     ):
-        calls, _ = await _run_control(
-            monkeypatch,
-            argv,
-            {"request_id": "-abc_def", "client_id": "alpaka"},
-        )
-        assert calls == [
-            ("POST", "/v1/enroll-requests/-abc_def/approve", None)
-        ]
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_control(
+                monkeypatch,
+                argv,
+                {"request_id": "-abc_def", "client_id": "alpaka"},
+            )
+        assert excinfo.value.code == 2
 
 
 async def test_control_approve_leading_dash_with_access_grant(monkeypatch):
@@ -2070,6 +2331,25 @@ async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatc
     ]
 
 
+async def test_control_approve_accepts_bare_access_target(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "approve", "req",
+            "--access-target", "hal",
+            "--access-target", "rosi=max-jobs=2",
+        ],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/req/approve",
+            {"access": {"hal": {}, "rosi": {"max-jobs": 2}}},
+        )
+    ]
+
+
 async def test_control_approve_rejects_malformed_and_removed_grant_flags(monkeypatch):
     parser = build_parser()
     for flag, value in (
@@ -2136,9 +2416,12 @@ async def test_control_approve_local_validation_is_structured_exit_2(
     monkeypatch.setattr(control_mod, "Control", NoCall)
 
     argv_cases = (
+        ["approve", "req"],
         ["approve", "req", "--resource-limit", "pool-only"],
         ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
         ["approve", "req", "--access-target", "rosi=bogus=1"],
+        ["approve", "req", "--access-target", "rosi="],
+        ["approve", "req", "--access-target", "=max-jobs=1"],
         ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
         ["approve", "req", "--access-json", "not-json"],
         ["approve", "req", "--access-json", "[]"],

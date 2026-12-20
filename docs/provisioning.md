@@ -115,10 +115,11 @@ Route open (`target-open`, no job) deploys the fixed inspection helper. Allowed
 operations are route open, `slurm.inspect` (`partitions`, `jobs`, `accounting`,
 `diagnose`), `discover_partitions`, `own_associations` when explicitly granted,
 and offline drafts. Jobs/preview/submit/test, exec, PTY, SFTP, native host
-access and raw host shells remain unavailable. Grants are explicit: `admin =
-true` alone grants nothing, and the printed snippet adds
-`[clients.<id>.access.<T>] max-jobs = 0` plus empty queue entries (add
-`associations = true` per queue for own associations). Current discovery scope
+access and raw host shells remain unavailable. `admin = true` synthesizes full
+target/queue/environment and private-job access across configured targets; for
+non-admin clients the printed snippet adds `[clients.<id>.access.<T>]
+max-jobs = 0` plus empty queue entries (add `associations = true` per queue
+for own associations). Current discovery scope
 covers only configured, visible stub partitions, so supply each partition as a
 stub; wildcard/unscoped discovery is not implemented. After inspection, generate
 a full target TOML with `target-draft`/`computeMCP_target_draft` and add

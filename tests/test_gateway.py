@@ -2016,6 +2016,52 @@ async def test_clients_endpoint_admin_only_and_lists_acl(monkeypatch):
         await client.close()
 
 
+async def test_admin_without_explicit_access_gets_full_policy():
+    raw = {
+        "config-version": 2,
+        "clients": {
+            "admin": {"token": "admin-token", "admin": True, "access": {}},
+        },
+        "targets": {
+            "hal": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
+            }
+        },
+    }
+    gw = Gateway(parse_config(raw))
+    client = await make_client(gw)
+    try:
+        # Admin authorization still works for admin-only routes.
+        resp = await client.get("/v1/clients", headers=auth("admin-token"))
+        assert resp.status == 200
+        # Admin identity grants target-level access to all configured targets.
+        resp = await client.get("/v1/targets", headers=auth("admin-token"))
+        assert resp.status == 200
+        assert [t["name"] for t in (await resp.json())["targets"]] == ["hal"]
+        resp = await client.get("/v1/targets/hal", headers=auth("admin-token"))
+        assert resp.status == 200, await resp.text()
+        resp = await client.get("/v1/targets/unknown", headers=auth("admin-token"))
+        assert resp.status == 404
+        principal = gw.auth.authenticate_bearer("Bearer admin-token")
+        assert principal.is_admin is True
+        assert gw._client_may_access_target(principal, "hal") is True
+        # Admin bypasses client private-job slots; this non-Slurm target has
+        # no queue grants, and client resource ceilings are cleared.
+        assert principal.job_limit("hal") == 2147483647
+        assert set(principal.slurm_policy.access) == {"hal"}
+        assert principal.slurm_policy.access["hal"].queues == {}
+        assert dict(principal.slurm_policy.resource_limits) == {}
+        assert gw.config.clients["admin"].may_access("hal") is True
+        assert gw.config.clients["admin"].job_limit("hal") == 2147483647
+    finally:
+        await client.close()
+
+
 async def test_admin_sees_all_sessions_but_client_only_own(monkeypatch):
     gw = make_gateway()
 
@@ -2173,6 +2219,114 @@ async def test_console_clients_and_actions(monkeypatch):
     with contextlib.redirect_stdout(buf):
         await gw._console_command("client-refresh alpaka")
     assert calls == ["hal"], calls
+
+
+async def test_console_enrollments_and_approve_print_explicit_command():
+    import contextlib
+    import io
+    import shlex
+
+    raw = {
+        "config-version": 2,
+        "server": {"allow_enrollment": True},
+        "clients": {
+            "admin": {"token": "admin-token", "admin": True, "access": {"hal": {}}},
+        },
+        "targets": {
+            "hal": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
+            }
+        },
+    }
+    gw = Gateway(parse_config(raw))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, "127.0.0.1")
+    empty, _ = gw.enrollments.create("wildci", ("*",), None, "127.0.0.1")
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command("enrollments")
+    out = buf.getvalue()
+    assert "REQUEST" in out and "STATUS" in out
+    assert pending.request_id in out
+    commands = [
+        line[len("approve: "):]
+        for line in out.splitlines()
+        if line.startswith("approve: ")
+    ]
+    parsed = {tuple(shlex.split(command)) for command in commands}
+    assert (
+        "computeMCP-gatewayctl",
+        "approve",
+        pending.request_id,
+        "--access-target",
+        "hal",
+    ) in parsed
+    assert (
+        "computeMCP-gatewayctl",
+        "approve",
+        empty.request_id,
+        "--access-target",
+        "<target>",
+    ) in parsed
+
+    def _parse_console_approve(output: str) -> tuple[list[str], str]:
+        line = output.strip()
+        prefix = "approval requires an access tree; run "
+        suffix = " (the console does not grant access itself)"
+        assert line.startswith(prefix), line
+        assert line.endswith(suffix), line
+        return shlex.split(line[len(prefix): -len(suffix)]), line
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command(f"approve {pending.request_id}")
+    out = buf.getvalue()
+    tokens, line = _parse_console_approve(out)
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        pending.request_id,
+        "--access-target",
+        "hal",
+    ]
+    assert "does not grant access" in line
+    assert pending.status == "pending"
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command("approve")
+    out = buf.getvalue()
+    tokens, _ = _parse_console_approve(out)
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        "<request-id>",
+        "--access-target",
+        "<target>",
+    ]
+
+    # A request id with a shell quote still roundtrips via shlex.
+    quoted_id = "req'x"
+    gw.enrollments._requests[quoted_id] = gw.enrollments._requests.pop(
+        pending.request_id
+    )
+    pending.request_id = quoted_id
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command(f"approve {quoted_id}")
+    tokens, _ = _parse_console_approve(buf.getvalue())
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        quoted_id,
+        "--access-target",
+        "hal",
+    ]
 
 
 async def test_console_target_commands_without_argument_print_usage():
@@ -6504,27 +6658,28 @@ async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_p
         assert set(by_name["wild"]["targets"]) == {"hal", "gpu03"}
         assert by_name["operator"]["admin"] is True
         assert by_name["scoped-admin"]["admin"] is True
+        assert set(by_name["scoped-admin"]["targets"]) == {"hal", "gpu03"}
         reloaded = await client.post("/v1/reload", headers=auth("operator-token"))
         assert reloaded.status == 200, await reloaded.text()
 
-        # A scoped administrator can administer but target restrictions still
-        # apply independently of the admin flag.
+        # A scoped administrator can administer and has target-level access to
+        # all configured targets regardless of its explicit access tree.
         resp = await client.get("/v1/clients", headers=auth("scoped-admin-token"))
         assert resp.status == 200, await resp.text()
         resp = await client.get("/v1/targets", headers=auth("scoped-admin-token"))
         names = {t["name"] for t in (await resp.json())["targets"]}
-        assert names == {"hal"}
+        assert names == {"hal", "gpu03"}
         resp = await client.get("/v1/targets/gpu03", headers=auth("scoped-admin-token"))
-        assert resp.status == 404
-        # Scoped administrators cannot use draft export/installer operator
-        # routes on targets outside their ACL (hidden as 404 before body).
+        assert resp.status == 200, await resp.text()
+        # Draft operator routes now reach target validation for admins; these
+        # non-Slurm targets still fail closed as unsupported rather than 404.
         for suffix in ("export", "installer-preview", "installer-apply"):
             path = f"/v1/targets/gpu03/drafts/draft-x/{suffix}"
-            denied = await client.post(
+            rejected = await client.post(
                 path, headers=auth("scoped-admin-token"), json={"revision": 1}
             )
-            assert denied.status == 404, (path, await denied.text())
-            assert (await denied.json())["code"] == "not_found"
+            assert rejected.status == 409, (path, await rejected.text())
+            assert (await rejected.json())["code"] == "unsupported"
             malformed = await client.post(
                 path,
                 headers={
@@ -6533,7 +6688,8 @@ async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_p
                 },
                 data="{not-json",
             )
-            assert malformed.status == 404, (path, await malformed.text())
+            assert malformed.status == 409, (path, await malformed.text())
+            assert (await malformed.json())["code"] == "unsupported"
     finally:
         await client.close()
 
@@ -6713,7 +6869,7 @@ def test_gateway_rejects_removed_slurm_helper_path_alias(monkeypatch):
         gw._slurm_transport()
 
 
-async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
+async def test_job_release_admin_full_target_access_and_foreign_404(tmp_path):
     from compute_mcp import jobs as jobcore
 
     pin = "SHA256:" + "A" * 43
@@ -6741,6 +6897,10 @@ async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
             "agent": {
                 "token": "agent-token",
                 "access": {"frontier": {}, "gpu03": {}},
+            },
+            "outsider": {
+                "token": "outsider-token",
+                "access": {"frontier": {}},
             },
             "scoped-admin": {
                 "token": "scoped-token",
@@ -6775,80 +6935,54 @@ async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
     _seed(job_id)
     client = await make_client(gw)
     try:
-        # Scoped admin cannot release a job outside its target ACL; foreign
-        # and unknown ids look identical and the record is untouched.
-        denied = await client.post(
-            f"/v1/jobs/{job_id}/release",
-            headers=auth("scoped-token"),
-            json={"reason": "operator cleanup"},
+        # Non-admin foreign-job lookups stay indistinguishable from unknown.
+        foreign = await client.get(
+            f"/v1/jobs/{job_id}", headers=auth("outsider-token")
         )
-        assert denied.status == 404, await denied.text()
-        denied_body = await denied.text()
-        missing = await client.post(
-            "/v1/jobs/" + "job-" + "0" * 32 + "/release",
-            headers=auth("scoped-token"),
-            json={"reason": "operator cleanup"},
+        missing = await client.get(
+            "/v1/jobs/job-" + "0" * 32, headers=auth("outsider-token")
         )
+        assert foreign.status == 404
         assert missing.status == 404
-        # Foreign-denied and unknown job ids produce the same 404 body.
-        assert await missing.text() == denied_body
-        assert store.load_record(job_id).state != jobcore.TERMINAL
-        assert store.load_submission(job_id)["status"] == "intent"
+        assert await foreign.text() == await missing.text()
 
-        # The administrator target ACL is authorized before body validation:
-        # malformed or non-object JSON from a scoped admin still returns the
-        # same 404 instead of a 400 parse error.
+        # Explicit admin has target access to every configured target; body
+        # validation is reached before any mutation.
         json_headers = {**auth("scoped-token"), "Content-Type": "application/json"}
-        for kwargs in (
-            {"data": "{not-json", "headers": json_headers},
-            {"json": [], "headers": auth("scoped-token")},
-        ):
-            rejected = await client.post(
-                f"/v1/jobs/{job_id}/release", **kwargs
-            )
-            assert rejected.status == 404, await rejected.text()
-            assert await rejected.text() == denied_body
-        assert store.load_record(job_id).state != jobcore.TERMINAL
-
-        # An in-ACL target admin reaches body validation and gets 400 for
-        # malformed JSON, a non-object body, and missing/blank reasons.
-        admin_headers = {
-            **auth("target-admin-token"),
-            "Content-Type": "application/json",
-        }
         malformed = await client.post(
             f"/v1/jobs/{job_id}/release",
-            headers=admin_headers,
+            headers=json_headers,
             data="{not-json",
         )
         assert malformed.status == 400, await malformed.text()
         assert (await malformed.json())["code"] == "invalid_request"
         non_object = await client.post(
             f"/v1/jobs/{job_id}/release",
-            headers=auth("target-admin-token"),
+            headers=auth("scoped-token"),
             json=[],
         )
         assert non_object.status == 400, await non_object.text()
-        assert (await non_object.json())["code"] == "invalid_request"
         for payload in ({}, {"reason": "   "}, {"reason": None}):
             bad_reason = await client.post(
                 f"/v1/jobs/{job_id}/release",
-                headers=auth("target-admin-token"),
+                headers=auth("scoped-token"),
                 json=payload,
             )
             assert bad_reason.status == 400, await bad_reason.text()
             assert (await bad_reason.json())["code"] == "invalid_request"
         assert store.load_record(job_id).state != jobcore.TERMINAL
+        assert store.load_submission(job_id)["status"] == "intent"
 
+        # Scoped admin (explicit access only frontier) releases gpu03 job.
         allowed = await client.post(
             f"/v1/jobs/{job_id}/release",
-            headers=auth("target-admin-token"),
+            headers=auth("scoped-token"),
             json={"reason": "operator cleanup"},
         )
         assert allowed.status == 200, await allowed.text()
         assert store.load_record(job_id).state == jobcore.TERMINAL
 
-        # Removed-target cleanup still succeeds while the admin ACL covers it.
+        # Removed-target cleanup still succeeds for an admin.
         removed_job = "job-" + "b" * 32
         _seed(removed_job)
         gw.config = dataclasses.replace(

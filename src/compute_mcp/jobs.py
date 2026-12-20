@@ -2506,9 +2506,10 @@ def preset_job_record_authorized(
     Owners keep access to their own already-persisted preset jobs after grant
     revocation (including cleanup/stop), without needing direct queue grants.
     A different client is denied unless explicit administrator cleanup is
-    requested by an explicit ``admin=true`` principal with physical target
-    permission.  Wildcard/allow_all never grants administration, and legacy
-    records are never inferred to be preset jobs.
+    requested by an explicit ``admin=true`` principal with target access
+    (administrators have target-level access to configured targets).
+    Wildcard/allow_all never grants administration, and legacy records are
+    never inferred to be preset jobs.
     """
     if not _preset_record_identity_valid(record):
         return False

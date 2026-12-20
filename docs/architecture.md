@@ -52,11 +52,13 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 - **Tokens are the whole credential surface.** Hash-only on the gateway
   (`sha256:`), compared in constant time, and minted only by
   `--generate-tokens` or an approved enrollment. Gateway administration is a
-  separate explicit `admin = true` strict boolean; wildcard target access
-  grants targets only and never implies admin,
+  separate explicit `admin = true` strict boolean; it authorizes admin routes
+  and synthesizes full target, queue, environment and private-job access across
+  every configured target without access-tree entries, bypassing client-level
+  slot and resource-limit ceilings while site/pool-level caps still apply.
+  Wildcard target access grants targets only and never implies admin,
   bootstrap creates the operator with `admin = true`, and enrollment/approval
-  cannot set or elevate admin. Admin authorizes admin routes only and never
-  widens target/queue/environment access or limits.
+  cannot set or elevate admin.
 - **Containerless native access is fail-closed by default.** A non-Slurm
   target with no container, bundle or provision command fails config load
   unless the strict boolean `native_access = true` is set (default `false`).

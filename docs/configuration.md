@@ -135,7 +135,7 @@ include = ["systems/myTargetHost.toml", "systems/secondTarget.toml"]
 
 [clients.admin]
 token_hash = "sha256:0123456789abcdef"
-admin = true              # administration; access is still granted by the tree
+admin = true              # admin routes + full target/queue/environment access; site/pool caps apply
 
 [clients.admin.access.myTargetHost]
 max-jobs = 1
@@ -252,7 +252,7 @@ Which token file is used follows this order:
 | `request_timeout` | optional | number (seconds) | Loaded into the server configuration; currently no runtime consumer reads it. Retained for forward compatibility. | `30.0` | `30.0` |
 | `exec_timeout` | optional | number (seconds) | Default timeout applied to `computeMCP_exec` requests whose body does not carry an explicit `timeout`. | `900.0` | `900.0` |
 | `max_body_bytes` | optional | integer | Maximum HTTP request body size accepted by the server, including streamed `/v1/files/upload` transfers. An oversized upload is rejected with `413` `request_too_large` before the destination file is replaced. | `268435456` (256 MiB) | `268435456` |
-| `allow_enrollment` | optional | bool | Enable out-of-band client enrollment (`computeMCP-handshake`). Approval of a pending request is always an explicit operator action; these keys only bound the unauthenticated surface. | `true` / `false` | `false` |
+| `allow_enrollment` | optional | bool | Enable out-of-band client enrollment (`computeMCP-handshake`). The `--bootstrap` wizard writes `true` unless declined so the handshake works out of the box. The unauthenticated `/v1/enroll` endpoint only queues bounded requests; approval of a pending request is always an explicit operator action, and these keys only bound the unauthenticated surface. | `true` / `false` | `false` |
 | `enroll_ttl` | optional | number (seconds) | Lifetime of a pending enrollment request before it expires. | `600.0` | `600.0` |
 | `enroll_max_pending` | optional | non-negative integer | Bounds the enrollment queue: it caps concurrently PENDING requests (creation fails when PENDING count reaches the limit) and bounds retained terminal DENIED/CONSUMED/EXPIRED history to `max(0, enroll_max_pending - live)` entries, where live counts PENDING/APPROVED; expired terminal entries are dropped and the oldest terminal entries are evicted first, with live requests always preferred. | `32` | `32` |
 
@@ -319,7 +319,7 @@ is the table name and must match the target name grammar:
 |---|---|---|---|---|---|
 | `token` | optional (one of `token_hash` / `token` / tokens-file entry is mandatory per client) | string | Plaintext token. Hashed via `sha256:` at load time. Takes precedence over an external tokens-file entry for the same client id; prefer `token_hash` for long-lived deployments. | e.g. `pTc-…` (random string) | not set |
 | `token_hash` | optional (same condition) | string | Precomputed token hash. Must start with `sha256:`. Highest precedence in the token resolution chain. | `sha256:<64 hex chars>` | not set |
-| `admin` | optional | bool | Explicit gateway administrator identity. Strict boolean, default `false`. Authorizes administrator routes only; never grants target, queue or environment access and never widens limits. `admin = true` is never implied by access entries or wildcard aliases. | `true` / `false` | `false` |
+| `admin` | optional | bool | Explicit gateway administrator identity. Strict boolean, default `false`. Authorizes administrator routes and synthesizes full target/queue/environment and private-job access across every configured target without access-tree entries, bypassing client-level slot grants and resource-limit ceilings; site/pool-level caps still apply. `admin = true` is never implied by access entries or wildcard aliases. | `true` / `false` | `false` |
 | `label` | optional | string | Free-form human-readable label for this client (shown in list output). | e.g. `"opencode for issue 42"` | not set |
 | `access` | required | table | Required client access tree keyed by exact target name (it may be empty). Entries grant private/queue/environment rights; omitted entries hide targets/queues. | see below | required (may be empty) |
 | `resource_limits` | optional | table | Per-pool client limits keyed by literal pool name using the five resource dimensions. A value may exceed a partition cap but not the pool maximum; effective limits clamp to `min(pool maximum, partition cap, client limit)`. | `{ "rosi-site" = { max-active-jobs = 2 } }` | not set |
@@ -379,22 +379,41 @@ two affected ids); a directly built authenticator also fails closed with
 `multiple clients share the same token`.
 
 **Administrator identity.** `admin` is an optional strict boolean (default
-`false`). It authorizes administrator routes only (reload, enrollment
+`false`). It authorizes administrator routes (reload, enrollment
 listing/approval, client/session views, operator job control including
-`job-release`, draft export/installer and admin views). It never grants target,
-queue or environment access and never widens limits, and a configured target
-restriction still applies to target operations. Bootstrap writes `admin = true`
-for the generated operator client; enrollment and approval never accept or set
-`admin`, so an approved client cannot elevate itself. Admin/ACL denial returns
-structured JSON `operation_denied` with HTTP 403.
+`job-release`, draft export/installer and admin views) and synthesizes full
+target, queue, environment and private-job access across every configured
+target without `[clients.<id>.access.<target>]` entries. No wildcard
+configuration is needed, and bootstrap writes `admin = true` for the generated
+operator client, which therefore gets full target/queue/environment access
+immediately with an empty or commented access tree. Admin bypasses client-level
+slot grants and resource-limit ceilings; site/pool-level caps still apply.
+Access entries and wildcard aliases never imply admin; enrollment and approval
+never accept or set `admin`, so an approved client cannot elevate itself.
+Admin route or ACL denial returns
+structured JSON `operation_denied` with HTTP 403. `computeMCP-gatewayctl
+status` and `targets` print a local-config visibility hint in non-JSON output
+for a non-admin client whose access tree hides locally configured targets
+(count only, suggesting `[clients.<id>.access.<target>]` plus
+`computeMCP-gatewayctl reload`); if an admin response omits locally configured
+targets (stale gateway), the note suggests `computeMCP-gatewayctl reload`.
+`--json` omits the hint.
 
 **Enrollment.** Human operator approval requires an explicit `access` tree (and
 optional `resource_limits`); the unauthenticated request cannot request `admin`
 or grants. `computeMCP-gatewayctl enrollments` lists live PENDING/APPROVED
-requests with a STATUS column plus bounded terminal history, and the console
-prints the matching `approve <request-id> --access-json '<tree>'` command (it
-supports `deny`). A concurrent claim/approve returns 409 `EnrollmentBusy`;
-expiry moves a pending request to EXPIRED and clears its token.
+requests with a STATUS column plus bounded terminal history and prints a
+concrete suggested
+`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
+command for each pending request (target names from the request, or the
+`<target>` placeholder when it named none or `*`); the console prints the same
+suggestion and supports `deny`. A bare `approve <request-id>`
+without an access tree (or `--resource-limit` without access flags) fails
+locally with a structured error on stderr and exit 2, including an example
+command, instead of posting an empty body; the gateway HTTP 400 remains
+authoritative for direct API callers. A concurrent claim/approve returns 409
+`EnrollmentBusy`; expiry moves a pending request to EXPIRED and clears its
+token.
 
 ## 8. `[targets.<name>]` - route and tunnel scalars
 
@@ -1194,7 +1213,7 @@ a specific config value or blocks the whole request.
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
 | `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Validate the full v2 config/include graph with temporary placeholder tokens before minting, generate `sha256:` hashes for every configured client (including included files), write them to OUT (or the default token path) atomically under `<token>.lock` with mode 0600, print the plaintext tokens once, and exit without binding. |
-| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, print the explicit `--access-json` approval command, and exit. Malformed answer files/values or aborted prompts exit 2. |
+| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), default interactive enrollment (`[server] allow_enrollment`) to yes, write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, print the explicit `--access-json` approval command, and exit. Malformed answer files/values or aborted prompts exit 2. |
 | `--config-version VERSION` | optional | 2 | With `--bootstrap`, schema version to write; only 2 is accepted (any other value is a parser error). |
 | `--config-version VERSION` | optional | `2` | With `--bootstrap`, the config schema version to write. Only `2` is accepted (`choices=(2,)`); any other value is rejected by argparse (exit 2), and the setup writer also rejects versions other than 2. |
 | `--config-dir DIR` | optional | directory of `--config` | Location to write into when `--bootstrap` runs. |
@@ -1305,7 +1324,7 @@ in the terminal payload and audit log. The HTTP route is
 `POST /v1/jobs/{job_id}/release`.
 
 `approve` requires an explicit access tree and accepts `--access-json JSON`
-(alias `--access`), `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+(alias `--access`), `--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
 `--access-environment TARGET:QUEUE:ENV`,
 `--access-queue-max-jobs TARGET:QUEUE=N`,
 `--access-queue-test TARGET:QUEUE=BOOL`,
@@ -1313,7 +1332,11 @@ in the terminal payload and audit log. The HTTP route is
 `--access-queue-shared-use TARGET:QUEUE=BOOL`, and
 `--access-environment-limit TARGET:ENV=N`, plus optional
 `--resource-limit POOL:KEY=VALUE`. `--access-json` cannot be mixed with other
-access flags; `--job-limit` and v1 grant flags are removed. The gateway writes
+access flags; `--job-limit` and v1 grant flags are removed. A bare
+`approve <request_id>` without an access tree (or `--resource-limit` without
+access flags) fails locally with structured JSON on stderr and exit 2,
+including an example command, before any HTTP request is sent; the gateway
+HTTP 400 remains authoritative for direct API callers. The gateway writes
 the access tree into `[clients.<id>.access.*]` / `resource_limits`, reloads,
 and returns the applied grants. Approval, enrollment and client-append writers
 validate pool names as literal identifiers, accept only the five resource
@@ -1323,12 +1346,15 @@ out-of-range counts. A value of `0` disables private submissions at that scope.
 Grants are never widened by token rotation or reload. A concurrent claim or
 approval of the same request returns 409 `EnrollmentBusy`; the `enrollments`
 command lists live PENDING/APPROVED requests with STATUS plus bounded terminal
-history. The console `approve` prints the explicit `--access-json` CLI command
-and does not grant access itself.
+history and prints a concrete suggested
+`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
+command for each pending request (request target names, or the `<target>`
+placeholder when none or `*`). The console `approve` prints an explicit concrete approval command and does not grant access itself.
 
 The interactive gateway console offers `open`, `shared`, `sbatch`,
-`jobs [target]`, `job <job-id>`, `job-cancel <job-id>`, `enrollments` and
-`deny <request-id>`; `approve` prints the explicit CLI command.
+`jobs [target]`, `job <job-id>`, `job-cancel <job-id>`, `enrollments`,
+`approve [<request-id>]` and `deny <request-id>`; `enrollments` and `approve`
+print a concrete suggested CLI command.
 
 ### `computeMCP-handshake`
 
@@ -1590,7 +1616,9 @@ Partition, account, QoS, pool and cluster names are literal identifiers
 (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`), never ranges, lists, patterns or
 option fragments. Memory must convert exactly to whole MiB; time must convert
 exactly to whole minutes and be bounded. Explicit administrator `admin = true`
-authorizes admin routes only.
+authorizes admin routes and synthesizes full target/queue/environment and
+private-job access across configured targets, bypassing client-level slot and
+resource-limit ceilings while site/pool-level caps still apply.
 Tiered accounting recovery uses `accounting-lookback-seconds` (default 86400);
 the canonical JobName needs no site accounting store flag, and operators run a
 `TZ=UTC`/zone-less `sacct` canary before enabling binding recovery.
@@ -1672,8 +1700,11 @@ the quoted string `"0"`, and those writers reject unknown dimensions,
 non-literal pool names, pool-maximum overruns and counts above the policy
 count bound. Effective per-dimension pool limits take
 `min(pool maximum, partition cap, client limit)`, so a later layer never widens
-an earlier ceiling. `admin = true` is never implied by access
-entries or wildcard target access.
+an earlier ceiling. `admin = true` synthesizes full target/queue/environment
+and private-job access across configured targets without access-tree entries
+and bypasses client-level slot grants and resource-limit ceilings; site and
+pool-level caps still apply. `admin = true` is never implied by access entries
+or wildcard target access.
 
 ## 22. Draft and pagination defaults
 

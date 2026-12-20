@@ -876,6 +876,14 @@ async def test_approve_v2_access_json_and_mixing_rejected(monkeypatch):
         }
     }
 
+    rc, calls = await _run_control(
+        monkeypatch,
+        ["approve", "req", "--access-target", "rosi"],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert rc == 0
+    assert calls[-1][2] == {"access": {"rosi": {}}}
+
     for argv in (
         [
             "approve", "req",
@@ -919,7 +927,7 @@ async def test_approve_v2_access_json_and_mixing_rejected(monkeypatch):
         ["approve", "req", "--access-json", "not-json"],
         ["approve", "req", "--access-json", "[]"],
         ["approve", "req", "--access-target", "rosi=bogus=1"],
-        ["approve", "req", "--access-target", "rossi"],
+        ["approve", "req", "--access-target", "rosi,,hal"],
         ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
         ["approve", "req", "--access-target", "rosi=shared-create=maybe"],
         ["approve", "req", "--access-environment", "rosi:q-v100"],

@@ -1971,6 +1971,7 @@ class Gateway:
         return resolve_effective_plan(snapshot, request, mode=mode), request
 
     def _client_may_access_target(self, client: Client | None, name: str) -> bool:
+        """Target-level authorization; admins may access all targets."""
         if client is None:
             return False
         if client.may_access(name):
@@ -2343,8 +2344,8 @@ class Gateway:
         target = self.config.targets.get(name)
         if target is None:
             return False
-        # Wildcard target access and the explicit admin flag never widen
-        # queue/shared-use grants; only the configured policy decides.
+        # Wildcard target access never widens queue/shared-use grants; an
+        # explicit admin gets them only through the synthesized full policy.
         if not self._policy_enabled_target(name):
             return True
         return self._shared_use_allowed_for_principal(client.client_id, name)
@@ -4897,9 +4898,10 @@ class Gateway:
         """Resolve a job for ``client``; foreign and unknown ids look identical.
 
         ``admin_control`` is limited to operator job control (cancel/detach):
-        an explicit administrator may reach a record in a target it can access
-        even without the owner's queue grants, while target access, job
-        execution visibility and shared-use still follow the configured policy.
+        an explicit administrator has target-level access to every configured
+        target and may reach a record even without the owner's queue grants,
+        while job execution visibility and shared-use still follow the
+        configured access tree.
         """
         self._ensure_jobs()
         record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
@@ -4933,10 +4935,10 @@ class Gateway:
     ) -> "jobcore.JobRecord":
         """Resolve a job for an administrator control route.
 
-        Enforces the administrator's configured target ACL (never only the
-        ``admin = true`` flag).  A record whose target was removed from the
-        live config stays releasable when the administrator's own ACL still
-        covers that target, preserving cleanup of historical records.
+        Administrators have target-level access to every configured target.
+        A record whose target was removed from the live config stays releasable
+        when target access still covers it, preserving cleanup of historical
+        records.
         """
         self._ensure_jobs()
         record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
@@ -7852,7 +7854,9 @@ class Gateway:
             # The documented operator trust path admits an explicit
             # administrator (never wildcard target access alone) without a
             # per-client environment grant; ordinary clients still need the
-            # environment grant below.
+            # environment grant below.  Admin target-level access comes from
+            # the admin identity, while queue/environment grants come from the
+            # effective policy (including the synthesized admin policy).
             authorized = bool(client.is_admin)
             if not authorized and self._client_may_access_target(client, name):
                 client_policy = snapshot.clients.get(client.client_id)
@@ -11548,7 +11552,7 @@ class Gateway:
         self._begin_audit(request, client, None, "job-release")
         manager = self._ensure_jobs()
         store = manager.store
-        # Enforce the administrator's target ACL before body validation or any
+        # Enforce administrator target access before body validation or any
         # mutation; foreign and unknown job ids collapse to the same 404.
         record = self._authorized_admin_control_record(client, job_id)
         request["audit_context"]["target"] = record.target
@@ -12008,7 +12012,11 @@ class Gateway:
             "label": cfg.label,
             "allow_all": cfg.allow_all,
             "admin": bool(cfg.admin),
-            "targets": sorted(self.config.targets) if cfg.allow_all else list(cfg.targets),
+            "targets": (
+                sorted(self.config.targets)
+                if cfg.allow_all or cfg.admin
+                else list(cfg.targets)
+            ),
             "session_count": self.sessions.count_for_client(cfg.client_id),
             "config_version": 2,
         }
@@ -12926,7 +12934,7 @@ class Gateway:
                 "clients | client <name> | client-refresh <name> | "
                 "client-connect <name> | client-stop <name> | client-kill <name> |\n"
                 "sessions [target] | close-session <id> |\n"
-                "enrollments | deny <id> | quit"
+                "enrollments | approve [<id>] | deny <id> | quit"
             )
         elif cmd == "targets":
             for name in self.config.targets:
@@ -13028,9 +13036,21 @@ class Gateway:
         elif cmd == "enrollments":
             self._print_enrollments()
         elif cmd == "approve":
+            from .control import _suggested_approve_command
+
+            request_id = args[0] if args else "<request-id>"
+            targets: tuple[str, ...] | None = None
+            if args:
+                try:
+                    pending = self.enrollments.get_by_id(args[0])
+                except EnrollmentError:
+                    pending = None
+                if pending is not None:
+                    targets = pending.targets
             print(
                 "approval requires an access tree; run "
-                "'computeMCP-gatewayctl approve <request-id> --access-json ...'"
+                f"{_suggested_approve_command(request_id, targets)} "
+                "(the console does not grant access itself)"
             )
         elif cmd == "deny":
             if not args:
@@ -13061,7 +13081,7 @@ class Gateway:
         return True
 
     def _client_targets(self, cfg) -> list[str]:
-        if cfg.allow_all:
+        if cfg.allow_all or cfg.admin:
             return list(self.config.targets)
         return list(cfg.targets)
 
@@ -13094,6 +13114,8 @@ class Gateway:
             )
 
     def _print_enrollments(self) -> None:
+        from .control import _suggested_approve_command
+
         pending = self.enrollments.list_pending()
         if not pending:
             print("no pending enrollment requests")
@@ -13104,6 +13126,12 @@ class Gateway:
                 f"{r.request_id:<14}{r.status:<10}{r.client_id:<22}"
                 f"{','.join(r.targets) or '-':<28}{r.source or '-'}"
             )
+        for r in pending:
+            if r.status == PENDING:
+                print(
+                    "approve: "
+                    + _suggested_approve_command(r.request_id, r.targets)
+                )
 
     async def _console_enrollment(self, action: str, request_id: str) -> None:
         try:
@@ -13394,7 +13422,7 @@ async def _error_middleware(request: web.Request, handler):
         raise _with_header(web.HTTPUnauthorized(text=str(exc))) from exc
     except ForbiddenTarget:
         # Do not leak whether an unauthorized target exists.  Administrator
-        # and target ACL denials use the same structured new-interface error
+        # and target-access denials use the same structured new-interface error
         # body (`operation_denied`, 403) as every other policy denial.
         response = _structured_error(
             code="operation_denied",

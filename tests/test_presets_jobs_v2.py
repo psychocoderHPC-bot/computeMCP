@@ -1474,14 +1474,14 @@ def test_alias_visibility_stored_identity_sibling_and_admin_acl(
         principal=jobs.OPERATOR_PRINCIPAL,
         admin_control=False,
     )
-    # A configured operator admin never bypasses target access: with its
-    # access tree denying the record target, admin_control is still denied.
-    restricted_operator_snapshot = SimpleNamespace(
+    # A configured operator admin still requires the record target to be
+    # configured; removed/unknown targets stay hidden.
+    removed_target_snapshot = SimpleNamespace(
         config=SimpleNamespace(
-            targets={"site": object()},
+            targets={},
             clients={
                 "operator": SimpleNamespace(
-                    admin=True, may_access=lambda _t: False
+                    admin=True, may_access=lambda _t: True
                 )
             },
         ),
@@ -1489,7 +1489,7 @@ def test_alias_visibility_stored_identity_sibling_and_admin_acl(
         presets=None,
     )
     assert not preset_job_record_authorized(
-        restricted_operator_snapshot,
+        removed_target_snapshot,
         record,
         principal=jobs.OPERATOR_PRINCIPAL,
         admin_control=True,

@@ -98,7 +98,9 @@ def test_v2_explicit_admin_flag_parsing_and_bool():
     assert cfg.clients["operator"].admin is True
     assert cfg.clients["scoped"].admin is True
     assert cfg.clients["scoped"].allow_all is False
-    assert cfg.clients["scoped"].may_access("missing") is False
+    # Explicit admin grants target access regardless of explicit access entries.
+    assert cfg.clients["scoped"].may_access("missing") is True
+    assert set(cfg.clients["scoped"].slurm_policy.access) == {"hal"}
     assert cfg.clients["operator"].config_version == 2
 
     for bad in ("true", 1, 0, [], None):
@@ -158,8 +160,8 @@ def test_v2_admin_only_client_uses_v2_accessors():
     )
     assert client.config_version == 2
     assert client.is_admin is True
-    assert client.may_access("hal") is False
-    assert client.job_limit("hal") == 0
+    assert client.may_access("hal") is True
+    assert client.job_limit("hal") == 2147483647
 
 def test_empty_ssh_targets_rejected_for_tunnel():
     raw = base_raw(ssh_targets=[])

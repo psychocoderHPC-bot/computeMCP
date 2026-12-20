@@ -63,8 +63,10 @@ class Client:
     # Config schema version; only config v2 is supported.
     config_version: int = CONFIG_VERSION_V2
     # Explicit gateway administrator identity.  Authorizes the administrator
-    # routes and never implies ``allow_all``, target, queue or environment
-    # access.  Enrollment never sets this flag.
+    # routes and grants target-level access to every configured target; the
+    # loader also synthesizes full queue/environment/private-job grants into
+    # this principal's policy without changing ``allow_all``.  Enrollment
+    # never sets this flag, and wildcard target access never implies it.
     admin: bool = False
 
     def __post_init__(self) -> None:
@@ -199,7 +201,7 @@ class Client:
             raise ForbiddenTarget("*")
 
     def may_access(self, target: str) -> bool:
-        return self.allow_all or target in self.targets
+        return self.allow_all or self.is_admin or target in self.targets
 
     def require_target(self, target: str) -> None:
         if not self.may_access(target):

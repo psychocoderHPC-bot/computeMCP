@@ -421,9 +421,11 @@ max-jobs = 1
 # shared-use = false  # attach/use the fixed shared job
 
 # Explicit gateway operator identity. `admin = true` authorizes admin routes
-# (reload, enrollment approval, operator views, job-release) and is never
-# implied by wildcard targets or access. Admin identity never widens target,
-# queue or environment access or limits.
+# (reload, enrollment approval, operator views, job-release) and synthesizes
+# full target/queue/environment and private-job access across every configured
+# target without access entries, bypassing client-level slot and resource-limit
+# ceilings while site/pool-level caps still apply. It is never implied by
+# wildcard targets or access.
 [clients.admin]
 label = "Gateway operator"
 token = "REPLACE_WITH_ADMIN_TOKEN"  # bootstrap placeholder; hashed on load
@@ -473,8 +475,11 @@ max-jobs = 1
 #
 # Explicit operator identity: admin is a strict boolean in both schemas. Set
 # admin = true only on an explicit operator client; it authorizes admin routes
-# (reload, enrollment approval, operator views) and never grants target, queue
-# or environment access. Wildcard targets never imply administrator privileges.
+# (reload, enrollment approval, operator views) and synthesizes full target,
+# queue, environment and private-job access across every configured target
+# without access entries, bypassing client-level slot and resource-limit
+# ceilings while site/pool-level caps still apply. Wildcard targets never
+# imply administrator privileges.
 #
 # [clients.operator]
 # label = "Gateway operator"

@@ -415,8 +415,11 @@ max-jobs = 1
 #
 # Explicit operator identity: admin is a strict boolean in both schemas. Set
 # admin = true only on an explicit operator client; it authorizes admin routes
-# (reload, enrollment approval, operator views) and never grants target, queue
-# or environment access. Wildcard targets never imply administrator privileges.
+# (reload, enrollment approval, operator views) and synthesizes full target,
+# queue, environment and private-job access across every configured target
+# without access entries, bypassing client-level slot and resource-limit
+# ceilings while site/pool-level caps still apply. Wildcard targets never
+# imply administrator privileges.
 #
 # [clients.operator]
 # label = "Gateway operator"

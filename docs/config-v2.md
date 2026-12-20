@@ -539,24 +539,27 @@ Shared jobs:
 
 `[clients.<id>] admin = true` is an explicit boolean (default `false`). It
 authorizes administrator-only gateway routes such as reload, enrollment
-listing/approval, draft export/installer and operator views. It is never
-implied by access entries or wildcard target access: `admin = true` never sets
-a wildcard ACL, never bypasses target/queue/environment checks, never grants
-alias rights and never exempts the client from its `max-jobs` or pool limits.
-The client still needs explicit access entries for target, queue and
-environment operations.
+listing/approval, draft export/installer and operator views, and synthesizes
+full target, queue, environment and private-job access across every configured
+target without `[clients.<id>.access.<target>]` entries. It bypasses
+client-level slot grants and resource-limit ceilings; site/pool-level caps
+still apply. It is never implied by access entries or wildcard target access:
+`admin = true` never sets a wildcard ACL, never grants alias rights, and never
+exempts the client from site/pool ceilings.
 
 - Administrators set `admin = true` explicitly; wildcard access never implies
   administration.
 - Bootstrap emits an explicit `admin = true` for its operator client and
-  `admin = false` for other generated clients.
+  `admin = false` for other generated clients; the operator client gets full
+  target/queue/environment access immediately without editing its access tree.
 - Enrollment, approval and `append_client` accept no administrator field and
   never create or elevate an administrator. A wildcard enrollment target list
   yields `admin = false`; only a reviewed local config edit sets
   `admin = true`.
-- Admin cleanup of another client's job additionally requires physical target
-  permission and an explicit administrator principal. Wildcard target access
-  alone is not administration.
+- Admin cleanup of another client's job requires an explicit administrator
+  principal; full target/queue/environment access across configured targets
+  comes from `admin = true`. Wildcard target access alone is not
+  administration.
 
 ### 3.2 Locked target preset definitions and inheritance
 
@@ -713,7 +716,7 @@ Authorization and execution rules:
   without direct target access. A sibling job or client is denied even when it
   shares the physical target. Removing a direct grant does not revoke a
   separate fixed alias grant; operator output must reflect that distinction.
-- Admin or wildcard target access never grants alias rights. Alias grants
+- Admin identity or wildcard target access never grants alias rights. Alias grants
   never imply admin, shared-use, test, draft or inspection rights. Enrollment
   never creates aliases. Any client/server target allowlist, including
   handshake `--system`, applies to the requested selector string; an alias
@@ -768,10 +771,9 @@ Authorization and execution rules:
   the stored schema-4 identity, so owners keep list/refresh/status access after
   retargeting or grant revocation and sibling-target masquerading is rejected.
   Owner cleanup works regardless of the current alias target; administrator
-  cleanup uses the stored old physical target identity and still requires the
-  admin to have access to that stored target (or an internal operator
-  principal). Older records load as direct jobs only; malformed new records
-  are rejected.
+  cleanup uses the stored old physical target identity under the explicit
+  admin identity (or an internal operator principal). Older records load as
+  direct jobs only; malformed new records are rejected.
 
 ### 3.4 Preset discovery, preview and error surfaces
 
@@ -925,11 +927,12 @@ min-interval-seconds = 15
   `[slurm.inspect]` and stub queues only.
   `computeMCP-gatewayctl --add-target --minimal` and
   `computeMCP-gatewayctl target-add --minimal` collect that shape; `--minimal`
-  requires one of those two target-add forms. Client grants
-  remain explicit: `admin = true` grants nothing, and `[clients.<id>.access.<T>]`
-  with an empty queue entry grants filtered inventory and offline drafts only
-  until a queue grant adds `associations = true` or a full runnable queue and
-  environment grant is configured. Drafts from a container-less source report
+  requires one of those two target-add forms. `admin = true` synthesizes full
+  target/queue/environment and private-job access across configured targets,
+  while non-admin clients still need explicit `[clients.<id>.access.<T>]`
+  entries: an empty queue entry grants filtered inventory and offline drafts
+  only until a queue grant adds `associations = true` or a full runnable queue
+  and environment grant is configured. Drafts from a container-less source report
   `container_runtime_required` and `environment_image_required` as unresolved
   operator edits.
 - Offline drafts generated from discoverable but non-submittable targets/queues
@@ -943,8 +946,9 @@ min-interval-seconds = 15
   `association_source=client-proposed` with unresolved marker
   `association_operator_confirmation_required`; the draft stays incomplete, has
   no installer artifact, cannot be tested, and export/installer preview/apply
-  fail 409 `unresolved_artifact`. Only an administrator (`admin = true` with
-  target access) may confirm via `POST /v1/targets/{target}/drafts/{draft_id}/confirm`
+  fail 409 `unresolved_artifact`. Only an administrator (`admin = true`,
+  which grants full target/queue/environment access across configured targets) may confirm via
+  `POST /v1/targets/{target}/drafts/{draft_id}/confirm`
   (`{"revision": N?}`) or the admin-only `association_confirmed` create field;
   non-admin attempts return 403 `operation_denied` (clients cannot
   self-confirm). Confirmation is idempotent for the current revision and changes
@@ -1409,9 +1413,9 @@ change the allocation charge.
   in-flight submission with a conflict (HTTP 409). Unsent reserved intents
   release directly, while a `submission_unknown` record requires
   `--confirm-absent`, non-empty scheduler evidence and a fresh binding check.
-  The administrator must hold access to the record's target ACL; a scoped
-  administrator without that target ACL receives `not_found` (404), and for a
-  removed or retargeted target cleanup uses the stored deployment identity,
+  Explicit `admin = true` synthesizes full target/queue/environment access
+  across configured targets, so no separate access-tree entry is required; for
+  a removed or retargeted target cleanup uses the stored deployment identity,
   never a sibling target. The operator, reason, evidence and confirmation are
   stored in submission and terminal payloads and the audit log. Uncertain
   records are never deleted or automatically released without proof.
@@ -1646,7 +1650,7 @@ New or extended selectors:
 | `target-draft SOURCE` | `--environment ENV`, `--partition`, `--name`, `--set`, `--walltime`, association flags, `--previous`. |
 | `slurm-inspect TARGET OP` | adds `--environment ENV` to the existing `--queue`, `--job-id`, `--partition`, `--cursor`. |
 | `job-diagnose JOB_ID` | `--environment ENV` matches a schema-3 or schema-4 record; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers get the hidden 404. |
-| `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`), `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
+| `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`), `--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
 | `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`) or confirmed-absent submission (`--reason`, `--scheduler-evidence`, `--confirm-absent`). Never releases a job with a scheduler id; writes reason, operator and evidence to the record and audit log. |
 
 `--set gpus-per-node=0` is structurally valid for CPU-only presets; the
@@ -1655,7 +1659,10 @@ gateway decides preset lock equality and range bounds. On a managed target
 stop and refresh on a shared/operator-only route require an administrator
 (`admin = true`) and return the non-enumerating hidden-target 404 to non-admin
 callers rather than disclosing the target. `job-stop`, `job-diagnose` and
-`job-release` enforce the caller's target ACL. The `enrollments` command lists
+`job-release` enforce target-level authorization; `admin = true` synthesizes
+full target/queue/environment access across configured targets (bypassing
+client-level slot and resource-limit ceilings; site/pool caps still apply). The
+`enrollments` command lists
 live PENDING and APPROVED requests with a STATUS column plus bounded terminal
 history; approval requires an explicit access tree (see the bootstrap note in
 [operations.md](operations.md)), and a concurrent claim/approve of the same
@@ -1705,7 +1712,7 @@ Bootstrap guidance prints the approval command with an explicit access tree,
 for example `computeMCP-gatewayctl approve <request-id> --access-json
 '{"rosi":{"max-jobs":2,"queues":{"gpu-v100":{"environments":["development"],"max-jobs":2}}}}'`.
 The interactive console lists requests and supports `deny`; it does not grant
-access itself and prints the same explicit `--access-json` approval command.
+access itself and prints the same explicit explicit access-tree approval command.
 Enrollment requests cannot ask for `admin`, and approval never sets it.
 
 ### 7.2 MCP tools
@@ -1830,8 +1837,8 @@ Malformed JSON or non-object request bodies, missing path/target parameters
 and non-integer query/body integers map to `invalid_request` (400) across exec,
 session create/write/read/resize and file stat/list/read/write/upload/mkdir/
 remove/rename/chmod routes. Malformed or non-object bodies on job release are
-mapped to 400 only after the administrator's target ACL has been authorized,
-so a scoped administrator without access still receives `not_found` (404).
+mapped to 400 after the caller is authorized as an explicit administrator
+(`admin = true` grants full target/queue/environment access across configured targets).
 A release of a live in-flight submission returns 409 conflict. A shared dry-run
 on a managed v2 target carries `kind = "shared"` in the preview body. On a
 route-only stop/refresh surface non-admin callers receive the hidden-target
@@ -2049,8 +2056,11 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 - `proxy_jump` is accepted for tunnel transport and rejected for direct
   transport. `native_access` is strict, defaults to `false`, and follows
   [5.2](#52-native-host-access-for-non-slurm-targets).
-- Administrator identity requires explicit `admin = true`; wildcard access is
-  target access only and never implies administration.
+- Administrator identity requires explicit `admin = true`; it authorizes admin
+  routes and synthesizes full target, queue, environment and private-job access
+  across every configured target without access-tree entries, bypassing
+  client-level slot and resource-limit ceilings while site/pool-level caps
+  still apply. Wildcard access never implies administration.
 
 ## 10. Security boundaries and threat model
 
@@ -2064,10 +2074,12 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   entries are hidden; hidden and absent objects return identical `not_found`.
   Access trees are additive only within explicitly listed queues; no cross-alias
   union and no implicit default environment. Admin identity requires explicit
-  `admin = true`, authorizes admin routes only and never bypasses
-  target/queue/environment authorization or limits. Wildcard target access and
-  alias grants never imply administration, and administration never implies
-  alias rights.
+  `admin = true`, authorizes admin routes and synthesizes full
+  target/queue/environment and private-job access across every configured
+  target without access-tree entries, bypassing client-level slot and
+  resource-limit ceilings while site/pool-level caps still apply. Wildcard
+  target access and alias grants never imply administration, and
+  administration never implies alias rights.
 - Interactive second factors authenticate only the SSH route login (password,
   keyboard-interactive OTP, or encrypted-key passphrase); there is no
   listener-side or per-channel 2FA protocol. Provisioning, the loopback
