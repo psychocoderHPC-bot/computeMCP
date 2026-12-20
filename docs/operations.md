@@ -30,16 +30,24 @@ The console is enabled automatically on a TTY and disabled with `--no-console`
 `connect-all`, `stop-all`, `reload`, `clients`, `client <name>`,
 `client-refresh|connect|stop <name> [target]`, `client-kill <name>`,
 `sessions [target]`, `close-session <id>`, `enrollments`,
-`approve <request-id>`, `deny <request-id>`, `quit`. `connect` accepts `--2fa`
+`approve [<request-id>]`, `deny <request-id>`, `quit`. `connect` accepts `--2fa`
 for an interactive target; the token is prompted on the terminal with hidden
 input, for example `connect --2fa myTargetHost`. `open` accepts `--2fa` too.
 `refresh`, `shared`, and `sbatch` have no `--2fa` and only work while the
 target already has a live connection.
 
 The console `approve` does not grant access directly; it prints the matching
-`computeMCP-gatewayctl approve <request-id> --access-json '<tree>'` command.
-Use the operator CLI with an explicit access tree (or edit the client access
-tree and reload) after reviewing the request. The console supports `deny`.
+`computeMCP-gatewayctl approve <request-id> --access-json '<tree>'` command
+with a concrete tree built from the pending request's target names (or the
+`<target>` placeholder when the request named none or `*`). The console
+`enrollments` command prints the same suggested
+`computeMCP-gatewayctl approve <request-id> --access-json '{"<target>": {}}'`
+command for each pending request. Use the operator CLI with an explicit access
+tree (or edit the client access tree and reload) after reviewing the request.
+A bare `computeMCP-gatewayctl approve <request-id>` without an access tree
+fails locally with structured error output and exit 2 plus an example command
+instead of posting an empty body; the gateway HTTP 400 remains authoritative.
+The console supports `deny`.
 
 Every configuration change, new target, or token rotation is applied with
 `reload`: the full include graph is re-parsed and validated, the token file is
@@ -1264,8 +1272,8 @@ plaintext token in the tokens file).
 
 | Command | Purpose |
 | --- | --- |
-| `status [target]` | Target states (default: all); one target with detail |
-| `targets` | List targets allowed by the caller's ACL |
+| `status [target]` | Target states (default: all); one target with detail. Non-JSON output prints a local-config note when locally configured targets are hidden by the caller ACL (hidden target names for an admin client, only a count for a non-admin client, and no note for `--json`), explaining that `admin = true` does not grant target access and to add `[clients.<id>.access.<target>]` then run `computeMCP-gatewayctl reload` |
+| `targets` | List targets allowed by the caller's ACL. Non-JSON output prints the same hidden-target note when configured targets are hidden (when the visible list is empty); `--json` omits it |
 | `clients` | All clients: label, target ACL, session count (admin) |
 | `client <name>` | One client: labels, short token fingerprint, ACL, sessions (admin) |
 | `sessions [target]` | The caller's sessions; `--client <name>`/`all` for admins |
@@ -1473,13 +1481,21 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
   `[clients.<id>]` entry once approved.
 - **Approval on the host**: a human operator action only. `computeMCP-gatewayctl
   enrollments` lists live PENDING and APPROVED requests with a STATUS column plus
-  bounded terminal history; `approve <request-id>` or `deny <request-id>` decides.
-  Approval requires an explicit access tree via `--access-json JSON` or repeated
-  `--access-*` flags; bootstrap guidance prints the approve command with an
-  explicit `--access-json` tree (for example
+  bounded terminal history and prints a concrete suggested
+  `computeMCP-gatewayctl approve <request-id> --access-json '{"<target>": {}}'`
+  command for each pending request (request target names, or the `<target>`
+  placeholder when none or `*`); `approve <request-id>` or `deny <request-id>`
+  decides. Approval requires an explicit access tree via `--access-json JSON`
+  or repeated `--access-*` flags; bootstrap guidance prints the approve command
+  with an explicit `--access-json` tree (for example
   `approve <request-id> --access-json '{"rosi":{"max-jobs":1,"queues":{"gpu":{"environments":["development"],"max-jobs":1}}}}'`). The console lists requests, supports `deny`, and prints
-  the matching `computeMCP-gatewayctl approve <request-id> --access-json ...`
-  command for approval; it does not grant access itself. A concurrent
+  the matching concrete
+  `computeMCP-gatewayctl approve <request-id> --access-json ...` command for
+  approval; it does not grant access itself.
+  A bare `approve <request-id>` without an access tree (or `--resource-limit`
+  without access flags) fails locally with a structured error and exit 2 plus
+  an example command before any HTTP request is sent; the gateway HTTP 400
+  remains authoritative for direct API callers. A concurrent
   claim/approve of the same request returns 409 `EnrollmentBusy`.
 - **Config v2 enrollment**: the gateway appends `[clients.<id>]` with the
   normalized access tree (and optional `resource_limits`), writes the token
@@ -1501,8 +1517,12 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
 
 Request constraints: a request cannot name an unknown target; a client id
 already queued or already present in the config is rejected as a duplicate. The
-endpoint is disabled by default; enable it explicitly with
-`[server] allow_enrollment = true`. `enroll_ttl` (default 600 s) and
+loader default is disabled; enable it explicitly with
+`[server] allow_enrollment = true`. The `--bootstrap` wizard now defaults the
+interactive enrollment prompt to yes so the handshake works out of the box; the
+unauthenticated `/v1/enroll` endpoint only queues bounded requests and approval
+stays manual, and enrollment can be declined or disabled now or later via
+`[server] allow_enrollment`. `enroll_ttl` (default 600 s) and
 `enroll_max_pending` (default 32) bound the unauthenticated surface: the cap
 limits concurrent PENDING requests and bounds retained terminal
 DENIED/CONSUMED/EXPIRED history to `max(0, enroll_max_pending - live)` entries
@@ -1690,7 +1710,12 @@ shield:
 - Enrollment grants nothing on its own: `/v1/enroll` is unauthenticated but
   only queues a bounded, expiring request; access exists only after an explicit
   operator approval, and the delivered token is readable exactly once, gated by
-  a poll secret.
+  a poll secret. The unauthenticated endpoint only queues bounded requests;
+  approval stays manual, and `admin = true` never grants target access.
+  `status`/`targets` diagnose locally configured targets hidden by the caller
+  ACL (hidden names for an admin client, only a count for a non-admin client,
+  never with `--json`) and point to `[clients.<id>.access.<target>]` plus
+  `computeMCP-gatewayctl reload`.
 - Managed Slurm policy is gateway authority. Clients cannot select account, QoS,
   partition, scripts, scheduler ids or raw options; queue aliases, typed
   overrides, walltime and closed inspection operations are the only selectors.
