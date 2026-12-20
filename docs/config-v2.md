@@ -73,10 +73,16 @@ Rules:
   configured `[resource_pools]` entry. `default-queue` must name a full queue
   when any full queue exists; a pure stub-only target may omit `default-queue`.
   Stubs cannot be `default-queue` or `shared-queue`.
-- A canonical Slurm target also requires a `[targets.<name>.container]` table
-  with `runtime` and a non-empty `storage-root`; a target with any runnable
-  queue also requires `[targets.<name>.bundle]`, while a discovery-only stub
-  target may omit the bundle and advertises no preview or submit. Canonical
+- A canonical Slurm target requires a `[targets.<name>.container]` table with
+  `runtime` and a non-empty `storage-root`; a target with any runnable queue
+  also requires `[targets.<name>.bundle]`. The container block may be omitted
+  only for a pure discovery-only stub target (every queue table is a stub) when
+  `[targets.<name>.bundle]` names an explicit `deploy-dir`, so the fixed
+  inspection helper can be deployed over the tunnel route without an image or
+  container. A stub target without that explicit bundle deploy-dir stays
+  rejected at load; live inspection requires the deployed helper, so a
+  bundle-less stub target advertises no preview/submit and cannot execute
+  helper inspection. Canonical
   `container.storage-root` and `home_base` must be absolute safe paths validated
   at config load: paths longer than 1024 characters, relative paths,
   `$HOME`/`~`, control or disallowed characters, `.`/`..` components and
@@ -861,6 +867,12 @@ min-interval-seconds = 15
   They cannot be selected as `default-queue`, cannot select an environment, and
   cannot run `shared` or private submissions. Canonical Slurm targets
   (including stubs) reject `provision_command` and are route-open only.
+- Inspection is scoped to configured, visible queues and stubs; there is no
+  wildcard or unscoped partition discovery (`@all-visible` is defined only as
+  a rejected sentinel, not an implemented scope). A minimal inspection-only
+  target therefore accepts one or more stub tokens (`ALIAS=PARTITION` or
+  `PARTITION`) and can inspect only those stub partitions. See
+  [`examples/minimal-inspection.toml`](../examples/minimal-inspection.toml).
   Managed `slurm.sbatch` and `slurm.srun` stages share the expanded allocation
   allowlist, reject submission-only options and array values, and reject
   unlisted/prohibited options; `n` is canonicalized to `ntasks`; a target-level
@@ -907,6 +919,19 @@ min-interval-seconds = 15
   grants. Physical partition selectors that match more than one visible alias
   are rejected as ambiguous; callers must use a logical alias. Grants are never
   unioned across aliases.
+- Minimal inspection-only targets omit `[container]`, image, runnable queues,
+  environments, node, allocation and stages; they render route fields,
+  `[bundle]` with an explicit `deploy-dir`, `[slurm] resource-pool`, active
+  `[slurm.inspect]` and stub queues only.
+  `computeMCP-gatewayctl --add-target --minimal` and
+  `computeMCP-gatewayctl target-add --minimal` collect that shape; `--minimal`
+  requires one of those two target-add forms. Client grants
+  remain explicit: `admin = true` grants nothing, and `[clients.<id>.access.<T>]`
+  with an empty queue entry grants filtered inventory and offline drafts only
+  until a queue grant adds `associations = true` or a full runnable queue and
+  environment grant is configured. Drafts from a container-less source report
+  `container_runtime_required` and `environment_image_required` as unresolved
+  operator edits.
 - Offline drafts generated from discoverable but non-submittable targets/queues
   contain a canonical local config fragment, a separate proposed grant patch,
   pending trust status and validation digest. Drafts omit host pins, hooks,
@@ -1927,7 +1952,10 @@ Authoring checklist:
 3. Define `[targets.<T>]` route, bundle and container settings plus optional
    reusable recipes under `T.environments.<name>`. A canonical target with any
    runnable queue requires `[targets.<T>.bundle]` and
-   `container.storage-root`; stub-only targets may omit the bundle.
+   `container.storage-root`; a pure discovery-only stub target may omit
+   `[container]` only with an explicit bundle `deploy-dir` for helper
+   deployment. A bundle-less stub still loads route metadata but cannot run
+   live helper inspection.
    `storage-root` and `home_base` must be absolute safe paths (the loader
    normalizes one trailing slash away, while the setup wizard rejects any
    trailing slash); unset `home_base` derives the disjoint sibling

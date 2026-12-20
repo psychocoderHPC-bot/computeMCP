@@ -97,8 +97,14 @@ preceding answer excludes them:
    when tunnel transport and a public identity are available). The bundle
    deploy directory prompt is skipped when the storage root is set; otherwise
    it asks `Bundle deploy directory` (`$HOME/computemcp/bundle`, the one path
-   field that accepts `$HOME`/`~`). It then asks `Pre-provision environment`
-   (comma-separated trusted shell lines).
+   field that accepts `$HOME`/`~`). It then asks `Pre-provision shell lines
+   (one line; separate multiple commands with commas)`: put all commands on
+   one answer line separated by commas and press Enter only after the full
+   list. Do not press Enter between commands. Example:
+   `source /etc/profile.d/lmod.sh, module load apptainer/1.5.0`. A single line
+   with shell separators such as `;` stays one shell line and runs through
+   bash; a JSON array of strings is accepted in noninteractive answers. Empty
+   is a no-op and the wizard reports the stored line count.
 7. **Slurm** (only for a bundle target): `Is this target behind a Slurm
    scheduler?`. If yes, `Job transport` (default `direct`; choose `mux` when
    the login node allows one channel per connection, such as Frontier), then
@@ -118,6 +124,66 @@ preceding answer excludes them:
    target bundle `provision-env` lines per stage; an empty stage list falls back
    to the target bundle hooks, so wizard pre-provision lines apply on both login
    and compute nodes.
+
+### Minimal inspection-only target (`--minimal`)
+
+To inspect queues and node shapes before choosing a container runtime or image,
+create an inspection-only target with either spelling:
+
+```bash
+computeMCP-gatewayctl --config config.toml --add-target --minimal
+computeMCP-gatewayctl --config config.toml target-add --minimal
+```
+
+`--minimal` is rejected without `--add-target` or `target-add`. The command is
+local: it needs no running gateway and no token. It asks for target name, SSH
+alias (tunnel route), remote user, endpoint/bundle key path, optional
+`SHA256:...` route host-key pin (blank uses local `~/.ssh/known_hosts`; never
+`accept-new` or verification off), 2FA, bundle deploy directory, one or more
+discovery stubs (`ALIAS=PARTITION` or `PARTITION`, comma-separated), and a
+resource pool only when the config has more than one existing pool. With no
+existing pool it synthesizes `<target>-pool`. Deterministic answers use the
+same ordered `COMPUTEMCP_SETUP_ANSWERS` file support as the full wizard.
+
+The generated include contains only the tunnel route fields, `[bundle]` with
+`source = "computemcp-container"` and an explicit `deploy-dir`, `[slurm]`
+`resource-pool`, active `[slurm.inspect]` operations/fields/timeouts, and
+discovery-only stub queues. It emits no container, image, runnable queue,
+environment, node, allocation, stage/mapping, default-queue, shared-queue or
+provision-env. A canonical target may omit `[container]` only when every queue
+is a discovery-only stub and `[bundle]` has an explicit `deploy-dir`; runnable
+queues still require container runtime and storage-root at load.
+
+Minimal mode allows route open (`target-open`/`target-connect` route-only, no
+job), deployment of the fixed inspection helper bundle, `slurm.inspect`
+operations `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`
+and `own_associations` when explicitly granted, and offline drafts. It never
+grants preview/submit/test jobs, exec, PTY, SFTP, native host access or a raw
+host shell. No client grants or tokens are written, and `admin = true` grants
+nothing without explicit access entries. Add the printed grant snippet to the
+entry config, for example:
+
+```toml
+[clients.alpaka.access.rosi_min]
+max-jobs = 0
+
+[clients.alpaka.access.rosi_min.queues.gpu-v100-int]
+
+[clients.alpaka.access.rosi_min.queues.gpu-h100]
+# associations = true  # explicit opt-in for own_associations
+```
+
+Current inspection scope covers only configured, visible stub partitions, so
+supply one stub per partition to inspect; there is no wildcard or unscoped
+partition discovery (`@all-visible` is unimplemented and rejected as a literal
+name). After granting access and reloading, open the route and inspect with
+`computeMCP_slurm(operation="partitions"|"discover_partitions"|"own_associations")`
+or `computeMCP-gatewayctl slurm-inspect`. Then generate a full reviewed target
+TOML with `target-draft`/`computeMCP_target_draft` (or by hand), adding
+`[container]` runtime/storage-root, image or clean recipe, node/allocation/stage
+policy and queue-local environment host pins. Drafts from such a source report
+`container_runtime_required` and `environment_image_required` as unresolved
+operator edits. See [`examples/minimal-inspection.toml`](examples/minimal-inspection.toml).
 
 The wizard defaults to a short basic path: server/operator, target connection,
 container or native choice, and for a Slurm target one canonical queue with its
@@ -145,7 +211,8 @@ For scripts, supply deterministic ordered answers through
 `COMPUTEMCP_SETUP_ANSWERS=/path` (a JSON/TOML answers file) with
 `--bootstrap --non-interactive`; the same validators run, including prompt-time
 checks for ports, memory, durations, literal names, image references and
-`default-time <= limits.time`.
+`default-time <= limits.time`. The pre-provision answer accepts comma-separated
+commands or a JSON array string; a line with `;` stays one shell line.
 
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
 `systems/myTargetHost.toml` (entry-only `config-version = 2`; include fragments

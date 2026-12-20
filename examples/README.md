@@ -32,7 +32,7 @@ the same key-only sshd hardening.
 
 ## TOML target examples (gateway config)
 
-All four `.toml` files are complete, loadable config v2 entry files
+All `.toml` examples are complete, loadable config v2 entry files
 (`config-version = 2`), not fragments. Config v2 is required for every
 configuration: versionless files and config version 1 are rejected, and there
 is no migration tool, so author config v2 fresh. The examples use placeholder
@@ -53,6 +53,7 @@ tables: canonical Slurm queues with `[resource_pools]`, nested stage
 | [`non-slurm-docker-host.toml`](./non-slurm-docker-host.toml) | Complete config v2 example: non-Slurm Docker-host bundle target (workflow A, single dev box) | Docker on the route host; no scheduler needed | `ssh_targets`, `client_key`, host pin, `storage-root`, token | Gateway config loaded at start/reload; helper runs on remote |
 | [`manual-connect-recovery.toml`](./manual-connect-recovery.toml) | Complete config v2 example: manual target with `provision_command` + `connect_command` + `close_command` (workflow B, no `[bundle]` block) | Operator-maintained scripts on the remote host, container already exists | The three command argvs (absolute paths or PATH-resolved names such as `scancel`), token | Gateway config loaded at start/reload; scripts run on remote |
 | [`config-v2.example.toml`](./config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, nested queue `limits`, access trees, stubs, clean/fakeroot and deployment identity, recipe/local `build-revision`, and commented discovery defaults for optional features | Config v2 compatible gateway/helper (`environment_support`, `job_name_binding_v1`, `build_manifest_v2`); Apptainer prepared SIF and synthetic token file for loading | SSH aliases, pins, images, modules (explicit site init line before `module`), accounts, paths, hardware, `[auth] token_file` | Full gateway configuration loaded by the gateway/tests |
+| [`minimal-inspection.toml`](./minimal-inspection.toml) | Complete synthetic config v2 example: inspection-only Slurm target with no container/image/runnable queue, active `slurm.inspect`, discovery-only stub queues and explicit access | Tunnel SSH route and bundle deploy dir; no container runtime or image needed for inspection | SSH alias, endpoint key path, route pin (or local `known_hosts`), bundle deploy dir, stub partitions (`ALIAS=PARTITION` or partition), token/grant | Route open and fixed inspection helper on the login node; agent inspects and drafts a full target TOML |
 
 ## Quick start for each example
 

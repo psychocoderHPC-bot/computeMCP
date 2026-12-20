@@ -2716,11 +2716,68 @@ def test_v2_canonical_slurm_target_requires_container_and_storage_root():
     assert "[targets.site.container]" in text
     assert "runtime" in text
 
-    # A stub-only canonical target still requires the container block.
+    # A stub-only canonical target without a container still fails closed
+    # unless [bundle] has an explicit deploy-dir for helper deployment.
     raw = _v2_raw()
     target = raw["targets"]["site"]
     target.pop("container")
+    target.pop("environments", None)
+    target["bundle"] = {"source": "computemcp-container"}
+    target["slurm"].pop("default-queue", None)
     target["queues"] = {"q-stub": {}}
+    with pytest.raises(ConfigError, match="container"):
+        parse_config(raw)
+
+    # Without any bundle the stub-only target also stays rejected.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    target.pop("container")
+    target.pop("environments", None)
+    target.pop("bundle", None)
+    target["slurm"].pop("default-queue", None)
+    target["queues"] = {"q-stub": {}}
+    with pytest.raises(ConfigError, match="container|bundle"):
+        parse_config(raw)
+
+    # All-stub canonical target with an explicit bundle deploy-dir loads
+    # without any container/image; the queue stays discovery-only.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    target.pop("container")
+    target.pop("environments", None)
+    target["bundle"] = {
+        "source": "computemcp-container",
+        "deploy-dir": "$HOME/computemcp/bundle",
+    }
+    target["slurm"].pop("default-queue", None)
+    target["queues"] = {
+        "q-stub": {"partition": "p1"},
+        "q-empty": {},
+    }
+    raw["clients"]["ci"]["access"]["site"]["queues"] = {
+        "q-stub": {},
+        "q-empty": {},
+    }
+    raw["clients"]["ci"]["access"]["site"]["max-jobs"] = 0
+    config = parse_config(raw)
+    loaded = config.targets["site"]
+    assert loaded.container is None
+    assert loaded.bundle is not None
+    assert loaded.bundle.deploy_dir == "$HOME/computemcp/bundle"
+    policy_queues = config.policy_snapshot.targets["site"].queues
+    assert set(policy_queues) == {"q-stub", "q-empty"}
+    assert all(isinstance(q, StubQueue) for q in policy_queues.values())
+
+    # Adding any runnable queue restores the container runtime requirement
+    # even when the bundle has an explicit deploy-dir.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    target.pop("container")
+    target["bundle"] = {
+        "source": "computemcp-container",
+        "deploy-dir": "$HOME/computemcp/bundle",
+    }
+    target["queues"]["q-new-stub"] = {}
     with pytest.raises(ConfigError, match="container"):
         parse_config(raw)
 

@@ -2821,6 +2821,12 @@ def _v2_candidate_render_context(
                 "unresolved: source container has no image; operator must supply one"
             )
             recipe_real["image"] = "docker://REDACTED_IMAGE"
+    if source_container is None:
+        blocking.append("container_runtime_required")
+        annotations.append(
+            "unresolved: source target has no container.runtime/storage-root; "
+            "operator must add [container] before running jobs"
+        )
     clean_image_real = recipe_real.get("clean-image")
 
     # --- local environment defaults ----------------------------------------
