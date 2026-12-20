@@ -6049,6 +6049,7 @@ def _validate_argv(
             "cpus-per-gpu",
             "mem",
             "mem-per-cpu",
+            "mem-per-gpu",
             "exclusive",
             "test-only",
             "parsable",
@@ -6080,7 +6081,7 @@ def _validate_argv(
     if cpu_family > 1:
         raise PlanInvalid(f"{stage} argv contains duplicate CPU option aliases")
     mem_family = sum(
-        family_counts.get(k, 0) for k in ("mem", "mem-per-cpu")
+        family_counts.get(k, 0) for k in ("mem", "mem-per-cpu", "mem-per-gpu")
     )
     if mem_family > 1:
         raise PlanInvalid(f"{stage} argv contains duplicate memory option aliases")
@@ -6488,8 +6489,10 @@ _SCRIPT_OPTION_TO_LOCK_PATH = {
     "cpus-per-task": "allocation.cpus-per-node",
     "cpus-per-node": "allocation.cpus-per-node",
     "cpus-per-gpu": "allocation.cpus-per-node",
+    "mincpus": "allocation.cpus-per-node",
     "mem": "allocation.mem-per-node",
     "mem-per-cpu": "allocation.mem-per-node",
+    "mem-per-gpu": "allocation.mem-per-node",
     "exclusive": "allocation.mode",
     "partition": "queue",
     "account": "queue",
@@ -6797,6 +6800,57 @@ def verify_preset_locks(
         for _name, canon, value in srun_items
         if canon in cpu_names
     ]
+
+    def effective_stage_cpus(
+        items: list[tuple[str, str, str | None]], cpu_value: int
+    ) -> int:
+        tpn_matches = _matches(items, "ntasks-per-node")
+        ntasks_matches = _matches(items, "ntasks")
+        if len(tpn_matches) > 1 or len(ntasks_matches) > 1:
+            mismatch("allocation.cpus-per-node")
+        tpn = (
+            parse_int(
+                tpn_matches[0][1],
+                "ntasks-per-node",
+                "allocation.cpus-per-node",
+            )
+            if tpn_matches
+            else None
+        )
+        ntasks = (
+            parse_int(
+                ntasks_matches[0][1],
+                "ntasks",
+                "allocation.cpus-per-node",
+            )
+            if ntasks_matches
+            else None
+        )
+        if tpn is not None and ntasks is not None:
+            if ntasks != tpn * nodes:
+                mismatch("allocation.cpus-per-node")
+            tasks_per_node = tpn
+        elif tpn is not None:
+            tasks_per_node = tpn
+        elif ntasks is not None:
+            if ntasks % nodes != 0:
+                mismatch("allocation.cpus-per-node")
+            tasks_per_node = ntasks // nodes
+        else:
+            tasks_per_node = 1
+        if tasks_per_node < 1:
+            mismatch("allocation.cpus-per-node")
+        effective = cpu_value * tasks_per_node
+        mincpus_matches = _matches(items, "mincpus")
+        if len(mincpus_matches) > 1:
+            mismatch("allocation.cpus-per-node")
+        if mincpus_matches:
+            mincpus = parse_int(
+                mincpus_matches[0][1], "mincpus", "allocation.cpus-per-node"
+            )
+            effective = max(effective, mincpus)
+        return effective
+
     if cpus_lock is not None or per_cpus > 0:
         if len(sbatch_cpus) != 1:
             mismatch("allocation.cpus-per-node")
@@ -6804,8 +6858,9 @@ def verify_preset_locks(
         if canon != "cpus-per-task":
             mismatch("allocation.cpus-per-node")
         parsed_cpu = parse_int(value, "CPU", "allocation.cpus-per-node")
-        if parsed_cpu != per_cpus or (
-            cpus_lock is not None and parsed_cpu != int(cpus_lock)
+        sbatch_effective = effective_stage_cpus(sbatch_items, parsed_cpu)
+        if sbatch_effective != per_cpus or (
+            cpus_lock is not None and sbatch_effective != int(cpus_lock)
         ):
             mismatch("allocation.cpus-per-node")
         if srun_cpus:
@@ -6817,15 +6872,35 @@ def verify_preset_locks(
             srun_parsed_cpu = parse_int(
                 srun_value, "CPU", "allocation.cpus-per-node"
             )
-            if srun_parsed_cpu != per_cpus or (
-                cpus_lock is not None and srun_parsed_cpu != int(cpus_lock)
+            srun_effective = effective_stage_cpus(
+                srun_items, srun_parsed_cpu
+            )
+            if srun_effective != per_cpus or (
+                cpus_lock is not None and srun_effective != int(cpus_lock)
             ):
                 mismatch("allocation.cpus-per-node")
-    elif sbatch_cpus or srun_cpus:
+        else:
+            srun_mincpus = _matches(srun_items, "mincpus")
+            if srun_mincpus and (
+                len(srun_mincpus) != 1
+                or parse_int(
+                    srun_mincpus[0][1],
+                    "mincpus",
+                    "allocation.cpus-per-node",
+                )
+                > per_cpus
+            ):
+                mismatch("allocation.cpus-per-node")
+    elif (
+        sbatch_cpus
+        or srun_cpus
+        or _matches(sbatch_items, "mincpus")
+        or _matches(srun_items, "mincpus")
+    ):
         mismatch("allocation.cpus-per-node")
 
     # Memory per-node.
-    mem_names = ("mem", "mem-per-cpu")
+    mem_names = ("mem", "mem-per-cpu", "mem-per-gpu")
     sbatch_mem = [
         (canon, value)
         for _name, canon, value in sbatch_items
@@ -7100,7 +7175,7 @@ def _verify_rendered_against_plan(
                 raise PlanInvalid(
                     "sbatch argv CPU request does not match the effective plan"
                 )
-    mem_names = ("mem", "mem-per-cpu")
+    mem_names = ("mem", "mem-per-cpu", "mem-per-gpu")
     mem_matches = [
         (canon, value)
         for _name, canon, value in sbatch_items
