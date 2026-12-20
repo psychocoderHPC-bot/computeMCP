@@ -1705,11 +1705,10 @@ class TargetConfig:
     # connection (gateway -> login node) before any container exists.
     route_host_key_sha256: str | None = None
     host_key_algorithms: tuple[str, ...] = ()
-    # Host-key verification policy.  "on" (default) requires host_key_sha256 or
-    # known_hosts. "accept-new" saves a pin only when both are absent.
-    # "off" disables verification without a pin; only safe when the forwarded endpoint
-    # itself is trusted (never on a host shared with others).
-    host_key_check: str = "on"
+    # Host-key verification policy.  "off" (default) disables verification
+    # without a pin; "on" requires host_key_sha256 or known_hosts;
+    # "accept-new" saves a pin only when both are absent.
+    host_key_check: str = "off"
     connect_mode: str = "shared"
     # How per-job container SSH connections reach the job's relay endpoint:
     # "direct" (default) installs one direct-tcpip forward on the shared route
@@ -2474,7 +2473,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         value, "host_key_algorithms", where
     )
     host_key_check = _field_string(
-        value, "host_key_check", where, default="on"
+        value, "host_key_check", where, default="off"
     )
     connect_mode = _field_string(
         value, "connect_mode", where, default="shared"

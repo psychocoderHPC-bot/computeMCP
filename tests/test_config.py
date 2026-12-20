@@ -513,9 +513,9 @@ def test_bad_host_key_fingerprint_rejected():
         parse_config(raw)
 
 
-def test_host_key_check_defaults_on():
+def test_host_key_check_defaults_off():
     cfg = parse_config(base_raw())
-    assert cfg.targets["hal"].host_key_check == "on"
+    assert cfg.targets["hal"].host_key_check == "off"
 
 
 def test_host_key_check_off_without_pin_is_valid():

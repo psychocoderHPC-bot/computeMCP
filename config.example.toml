@@ -637,16 +637,20 @@ max-jobs = 1
 # without scancel. It is idempotent only for the same fingerprint; stale,
 # conflicting or terminal/stopping jobs fail closed (stale_generation,
 # binding_conflict, not_pending, scheduler_id_required). No HTTP or CLI route
-# exposes it by design. A pinless job fails closed with pending_trust; host-key
-# verification is never relaxed. Sites unable to handle operator pins must
-# require verified pins before submission and keep pending trust disabled.
+# exposes it by design. The target host_key_check policy defaults to off; a
+# pinless job admitted under on or accept-new fails closed with pending_trust,
+# while off freezes an opt-out in the deployment identity and an explicit pin
+# always wins. A later policy reload never relaxes an already-submitted job.
+# Sites unable to handle operator pins must require verified pins before
+# submission and keep pending trust disabled.
 #
 # Readiness and publication: public job responses expose scheduler_running,
 # endpoint_published and authenticated_ready (nested under readiness too);
-# auth_verified is set only after a verified container dial. Missing pins fail
-# closed (pending_trust), mismatched frozen identity fails closed
-# (identity_mismatch). Each job dials its frozen container_user and pin for
-# direct and mux paths, never a current target default.
+# auth_verified is set only after a verified container dial. Missing pins under
+# explicit on/accept-new fail closed (pending_trust), mismatched frozen identity
+# fails closed (identity_mismatch). Each job dials its frozen container_user
+# and container host-key trust for direct and mux paths, never a current
+# target default.
 
 # Documentation and clean-start notes (synthetic; comments only):
 #   * Clean start: config v2 is required for every target/client configuration;

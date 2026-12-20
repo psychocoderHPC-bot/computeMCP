@@ -201,7 +201,8 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   default when omitted); the gateway forwards a 905 s client deadline for
   OBSERVE/CANCEL/recovery and its transport fallback uses `timeout_s + 5`
   capped at 7205 s or 905 s when absent. Config v2 jobs dial
-  their frozen `container_user`/pin for direct
+  their frozen `container_user` and container host-key trust (explicit pin or
+  frozen `host_key_check = "off"` opt-out) for direct
   and mux rather than a current target default; a configured route policy
   `cluster_id` must match the record's non-None `cluster` or dial and managed
   attach fail closed with `cluster_mismatch` (HTTP 409 / refused attach; unset
@@ -295,11 +296,14 @@ Host-key pinning is on by default and enforced per hop:
   can pick an algorithm the server cannot complete key exchange with.
 - `host_key_check = "accept-new"` saves the first container fingerprint in
   the target TOML before login. It enforces that pin without changing the policy.
-- `host_key_check = "off"` accepts any unpinned key. It is only safe when the
-  forwarded endpoint itself is trusted (e.g. a single-user dev box); a warning
-  is logged on every connect.
+- `host_key_check = "off"` is the default and accepts any unpinned key. It is
+  only safe when the forwarded endpoint itself is trusted (e.g. a single-user
+  dev box); a warning is logged on every connect.
 - Config v2 queue-local environments own their pin separately from route trust.
-  A pinless job fails closed (`pending_trust`); enrolling a config pin does not
+  The target policy defaults to `"off"` and a pinless managed job under that
+  policy freezes `"host_key_check": "off"` in its deployment identity; an
+  explicit pin always verifies. A pinless job under explicit `"on"` or
+  `"accept-new"` fails closed (`pending_trust`); enrolling a config pin does not
   retroactively bind an already-submitted pinless job, so the operator uses the
   admin/operator-only atomic `Gateway.adopt_pending_job_host_key(...)` API once
   for that exact pending deployment/generation (no HTTP/CLI/MCP exposure).

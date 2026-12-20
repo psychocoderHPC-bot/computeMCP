@@ -581,19 +581,23 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   quota/usage blocks with no numeric/zero capacity; admission stays blocked.
   Treat unavailable as unavailable, never as zero usage, and do not retry into
   admission.
-- Canonical jobs dial their frozen `container_user` and host pin for direct and
-  mux paths; old jobs never fall back to a current target/global account.
-  Missing pins fail closed (`pending_trust`) and identity mismatch fails
+- Canonical jobs dial their frozen `container_user` and container host-key
+  trust for direct and mux paths; old jobs never fall back to a current
+  target/global account or policy. An explicit frozen pin always verifies;
+  the default target policy `host_key_check = "off"` freezes an opt-out for
+  newly admitted pinless jobs, while explicit `"on"`/`"accept-new"` without a
+  pin fails closed (`pending_trust`); identity mismatch fails
   (`identity_mismatch`/`incomplete_binding`). A configured route policy
   `cluster_id` differing from the record's non-None `cluster` fails closed with
   `cluster_mismatch` (HTTP 409 dial, refused attach; adoption raises
   `cluster_mismatch` with no writes; unset route cluster or null record
-  cluster allowed). You cannot enroll or adopt pins;
-  an operator resolves pending trust for an existing job only through the
-  admin/operator-only atomic one-time gateway API
+  cluster allowed). You cannot enroll or adopt pins or edit target trust
+  policy; an operator resolves pending trust for an existing job only through
+  the admin/operator-only atomic one-time gateway API
   `Gateway.adopt_pending_job_host_key(...)` (no HTTP/CLI/MCP tool by design)
-  or resubmission after an operator-enrolled verified pin. Never ask to relax
-  host-key checks (`host_key_check = "off"`) or copy a shared key.
+  or resubmission after the operator fixes the policy/pin. Never copy a shared
+  key or bypass verification yourself; a later target policy change does not
+  relax an already admitted pending-trust job.
 - `build-revision` is an operator recipe/local rotation token (default `"0"`,
   local overrides recipe), not agent input. Image generations use build
   manifest v2 (selected build-stage setup digest, helper revision,
@@ -638,12 +642,14 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   migration command or tool; operators write config v2 fresh; `--config-version`
   accepts only 2.
 - Host-key trust: a canonical environment's pin lives only on its local queue
-  environment. `accept-new` writes only there under operator control; missing
-  pins fail closed, and explicit operator pin enrollment (including one-time
-  pending-trust adoption via `Gateway.adopt_pending_job_host_key`, which also
-  requires configured route-cluster match or returns `cluster_mismatch`) is a
+  environment. Target `host_key_check` defaults to `off` (new pinless jobs
+  freeze that opt-out); explicit `on`/`accept-new` missing pins fail closed,
+  and explicit operator pin enrollment (including one-time pending-trust
+  adoption via `Gateway.adopt_pending_job_host_key`, which also requires
+  configured route-cluster match or returns `cluster_mismatch`) is a
   gateway/operator action, not an agent action and not an HTTP/CLI/MCP tool.
-  Do not relax host-key checks. Container provisioning supports multi-line compute hooks
+  Do not edit target trust policy or bypass checks yourself. Container
+  provisioning supports multi-line compute hooks
   (`COMPUTEMCP_COMPUTE_PROVISION_ENV`) separately from login
   hooks; agents never supply or inject hook lines, and hooks must use explicit
   trusted module-system initialization (no full login environment). Login hooks
