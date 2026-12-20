@@ -1942,6 +1942,59 @@ async def test_site_default_plan_constraints_reject_inconsistent_association_bef
     assert called == []
 
 
+async def test_managed_plan_rendered_digest_must_be_string_and_match():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("invalid rendered plan reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    cases = [
+        (None, PLAN_DIGEST),
+        (123, PLAN_DIGEST),
+        (PLAN_DIGEST, None),
+        (PLAN_DIGEST, 456),
+        (PLAN_DIGEST, "sha256:" + "b" * 64),
+    ]
+    for index, (plan_digest, rendered_digest) in enumerate(cases):
+        plan = _managed_plan()
+        plan.plan_digest = plan_digest
+        plan.rendered.plan_digest = rendered_digest
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-rendered-digest-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_rendered_plan", (index, result)
+        assert result.remote_cost == 0
+    submit_plan = _managed_plan(mode="submit", argv=SUBMIT_ARGV)
+    submit_plan.rendered.plan_digest = None
+    submitted = await client.submit_plan(
+        target,
+        submit_plan,
+        managed_job_id="job-1",
+        request_id="bad-rendered-submit-digest",
+        settings=MANAGED_SETTINGS,
+        settings_path=SETTINGS_PATH,
+    )
+    assert submitted.status == "rejected"
+    assert submitted.code == "invalid_rendered_plan"
+    assert called == []
+
+
 async def test_site_default_plan_transport_transmits_authorization_bits():
     captured: list[dict] = []
 

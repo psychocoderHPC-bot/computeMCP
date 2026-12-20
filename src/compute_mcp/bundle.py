@@ -4548,9 +4548,9 @@ class SlurmOpsTransport(TransportClient):
         plan_digest = getattr(plan, "plan_digest", None)
         rendered_digest = getattr(candidate, "plan_digest", None)
         if (
-            isinstance(plan_digest, str)
-            and isinstance(rendered_digest, str)
-            and rendered_digest != plan_digest
+            not isinstance(plan_digest, str)
+            or not isinstance(rendered_digest, str)
+            or rendered_digest != plan_digest
         ):
             raise _RequestRejected("invalid_rendered_plan")
         renderer_revision = getattr(candidate, "renderer_revision", None)
