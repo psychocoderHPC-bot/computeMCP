@@ -773,9 +773,12 @@ def render_diagnosis(body: Mapping[str, object]) -> str:
         ("stale", "stale"),
         ("suggestion", "suggestion"),
     )
-    return "\n".join(
+    lines = [
         f"{label}: {_sanitize_cell(body.get(key))}" for label, key in labels
-    )
+    ]
+    if body.get("code") is not None:
+        lines.append(f"code: {_sanitize_cell(body.get('code'))}")
+    return "\n".join(lines)
 
 
 def render_test_result(body: Mapping[str, object]) -> str:
