@@ -1353,7 +1353,7 @@ class _RunHelperConn:
         return self.process
 
 
-async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
+async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io(tmp_path):
     from compute_mcp.ssh_backend import (
         HELPER_SYSTEM_PATH,
         HelperUnavailable,
@@ -1361,13 +1361,15 @@ async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
         run_helper,
     )
 
+    tools_dir = tmp_path / "slurm-tools"
+    tools_dir.mkdir()
     process = _HelperProcess(
         [b'{"status":"ok"}'],
         [b"diagnostic"],
         exit_status=0,
     )
     conn = _RunHelperConn(process)
-    env = helper_environment(tools_dir="/opt/slurm-tools")
+    env = helper_environment(tools_dir=str(tools_dir))
     result = await run_helper(
         conn,
         ("python3", "/scratch/agent/bundle/computemcp-slurm-ops.py"),
@@ -1382,10 +1384,10 @@ async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
     assert len(conn.commands) == 1
     command = conn.commands[0]
     assert command.startswith("/usr/bin/env -i ")
-    assert f"PATH=/opt/slurm-tools:{HELPER_SYSTEM_PATH}" in command
+    assert f"PATH={tools_dir}:{HELPER_SYSTEM_PATH}" in command
     assert "LANG=C" in command
     assert "LC_ALL=C" in command
-    assert "COMPUTEMCP_SLURM_TOOLS_DIR=/opt/slurm-tools" in command
+    assert f"COMPUTEMCP_SLURM_TOOLS_DIR={tools_dir}" in command
     assert "python3" in command
     assert "/scratch/agent/bundle/computemcp-slurm-ops.py" in command
     # No request data or shell is present in the fixed command line.

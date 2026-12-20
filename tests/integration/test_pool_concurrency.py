@@ -123,6 +123,8 @@ async def _race_worker_async(
                     body = {"text": text}
                 outcome["body"] = body
                 outcome["code"] = body.get("code") if isinstance(body, dict) else None
+        # Let both workers finish their HTTP exchanges before either gateway stops.
+        barrier.arrive()
     finally:
         await runner.cleanup()
     _write_json(Path(result_path), outcome)

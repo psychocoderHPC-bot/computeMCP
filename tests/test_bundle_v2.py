@@ -105,7 +105,7 @@ def _config_text(
             root_mode = "clean"
             clean-image = "{clean_sif}"
             image-digest = "{digest}"
-            {"host_key_sha256 = \"%s\"" % PIN_B}
+            host_key_sha256 = "{PIN_B}"
             nodes = 1
             gpus-per-node = 4
             walltime = "06:00:00"

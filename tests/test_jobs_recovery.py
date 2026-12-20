@@ -1858,6 +1858,45 @@ def test_dispatch_lease_owner_token_is_unique_and_fences_release(tmp_path):
     )
 
 
+def test_reconcile_preserves_live_reserved_intent_until_authorize(tmp_path):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="reconcile-reserved-live",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admission = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert admission.status == "reserved"
+    job_id = admission.record.job_id
+    submission = store.load_submission(job_id)
+    assert submission is not None
+    assert isinstance(submission.get("reservation_lease"), dict)
+
+    report = asyncio.run(manager.reconcile_job(job_id))
+    assert report.uncertain == 1
+    held = store.load_record(job_id)
+    assert held.state == jobs.SUBMITTING
+    assert held.charged is True
+    assert held.slurm_job_id is None
+    still = store.load_submission(job_id)
+    assert still is not None
+    assert still["status"] == "intent"
+    assert still["dispatch_state"] == "reserved"
+    assert scheduler.submit_calls == 0
+
+    decision = store.authorize_dispatch(
+        job_id, admission.dispatch_token, snapshot, now=101.0
+    )
+    assert decision.status == jobs.ADMISSION_RESERVED
+    assert store.load_submission(job_id)["reservation_lease"] is None
+
+
 def test_reconcile_authorization_race_preserves_live_dispatch_lease(
     tmp_path, monkeypatch
 ):
@@ -1877,6 +1916,12 @@ def test_reconcile_authorization_race_preserves_live_dispatch_lease(
     assert admission.status == "reserved"
     job_id = admission.record.job_id
     token = admission.dispatch_token
+    # Simulate a legacy record without the live reservation lease so the
+    # reconciler reaches the abort recheck this test exercises.
+    submission = store.load_submission(job_id)
+    assert submission is not None
+    submission["reservation_lease"] = None
+    store.save_submission(job_id, submission)
     real_abort = store.abort_unsent_intent
     raced = {"done": False}
 
@@ -1941,6 +1986,12 @@ def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
     assert admission.status == "reserved"
     job_id = admission.record.job_id
     token = admission.dispatch_token
+    # Simulate a legacy record without the live reservation lease so the
+    # reconciler reaches the abort path this test exercises.
+    submission = store.load_submission(job_id)
+    assert submission is not None
+    submission["reservation_lease"] = None
+    store.save_submission(job_id, submission)
 
     # Make the pre-CAS abort path return the stale record, then authorize
     # during token lookup so the guarded mutation re-check and revision CAS

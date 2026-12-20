@@ -1,0 +1,240 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-contract:
+    name: Docs and package contract (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Run documentation and package contract tests
+        run: |
+          python -m pytest -q \
+            tests/test_build_manifest_release.py \
+            tests/test_docs_contract.py \
+            tests/test_systemd.py
+
+  config-policy:
+    name: Config and policy tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Run config and policy tests
+        run: |
+          python -m pytest -q \
+            tests/test_allocation.py \
+            tests/test_config.py \
+            tests/test_config_reload_offline.py \
+            tests/test_config_v2.py \
+            tests/test_presets.py \
+            tests/test_presets_config_v2.py \
+            tests/test_presets_gateway_v2.py \
+            tests/test_presets_jobs_v2.py \
+            tests/test_presets_policy_v2.py \
+            tests/test_slurm_cli.py \
+            tests/test_slurm_cli_v2.py \
+            tests/test_slurm_draft.py \
+            tests/test_slurm_draft_edge_cases.py \
+            tests/test_slurm_draft_v2.py \
+            tests/test_slurm_inspect_v2.py \
+            tests/test_slurm_installer.py \
+            tests/test_slurm_plan.py \
+            tests/test_slurm_plan_v2.py \
+            tests/test_slurm_policy.py \
+            tests/test_slurm_policy_v2.py
+
+  gateway-jobs:
+    name: Gateway and jobs tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Run gateway and jobs tests
+        run: |
+          python -m pytest -q \
+            tests/test_auth.py \
+            tests/test_control.py \
+            tests/test_enrollment.py \
+            tests/test_gateway.py \
+            tests/test_gateway_e2e.py \
+            tests/test_gateway_job_wiring.py \
+            tests/test_gateway_multijob.py \
+            tests/test_gateway_production.py \
+            tests/test_gateway_reconciliation.py \
+            tests/test_gateway_reload_routes.py \
+            tests/test_gateway_restart_open_refresh.py \
+            tests/test_gateway_v2.py \
+            tests/test_jobs.py \
+            tests/test_jobs_hardening.py \
+            tests/test_jobs_recovery.py \
+            tests/test_jobs_v2.py \
+            tests/test_mcp_server.py \
+            tests/test_queue_limits_v2.py \
+            tests/test_quota_concurrency.py \
+            tests/test_quota_config.py \
+            tests/test_resolve_route.py \
+            tests/test_route_2fa_gate.py \
+            tests/test_route_integration.py \
+            tests/test_sessions.py
+
+  slurm-shell:
+    name: Slurm helpers, bundles and shell tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Run Slurm helper, bundle and shell tests
+        run: |
+          python -m pytest -q \
+            tests/test_accept_new.py \
+            tests/test_apptainer_stop.py \
+            tests/test_bundle.py \
+            tests/test_bundle_v2.py \
+            tests/test_capability_gates.py \
+            tests/test_docker_device_args_offline.py \
+            tests/test_environment_deployment.py \
+            tests/test_environments.py \
+            tests/test_fake_slurm.py \
+            tests/test_files_job_scope.py \
+            tests/test_handshake.py \
+            tests/test_host_keys.py \
+            tests/test_inspect_binding_projection.py \
+            tests/test_managed_binding_helpers.py \
+            tests/test_minimal_target_add.py \
+            tests/test_mux_helper.py \
+            tests/test_mux_maxsessions_bootstrap.py \
+            tests/test_mux_protocol.py \
+            tests/test_provision_e2e.py \
+            tests/test_provision_shell.py \
+            tests/test_remote_lifecycle.py \
+            tests/test_runtime_safety.py \
+            tests/test_setup.py \
+            tests/test_slurm_helper.py \
+            tests/test_slurm_transport.py \
+            tests/test_ssh_agent.py \
+            tests/test_ssh_backend.py \
+            tests/test_tunnel.py \
+            tests/test_wizard_live_matrix_offline.py \
+            tests/test_wizard_target_usability.py
+
+  integration:
+    name: Integration tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Run integration tests
+        run: |
+          python -m pytest -q tests/integration
+
+  e2e:
+    name: End-to-end tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Run end-to-end tests
+        run: |
+          python -m pytest -q tests/e2e
