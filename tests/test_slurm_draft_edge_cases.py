@@ -478,3 +478,18 @@ async def test_failed_index_write_leaves_no_unrecovered_orphan(
     assert draft_a.draft_id in listed_ids
     assert len(listed_ids) == len(draft_files) == 2
     assert len(store._load_index("alpaka")) == 2
+
+
+@pytest.mark.parametrize("now", [10**400, 1e20, -1e20])
+async def test_out_of_range_now_rejected_as_invalid_request(tmp_path, now):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    with pytest.raises(PolicyError) as invalid:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-bad-now",
+            now=now,
+        )
+    assert invalid.value.code == "invalid_request"

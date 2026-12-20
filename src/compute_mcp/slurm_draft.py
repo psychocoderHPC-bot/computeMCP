@@ -523,9 +523,16 @@ def _coerce_now(now: object) -> float:
         return time.time()
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise _invalid("now must be a finite epoch timestamp")
-    value = float(now)
+    try:
+        value = float(now)
+    except OverflowError as exc:
+        raise _invalid("now must be a finite epoch timestamp") from exc
     if not math.isfinite(value):
         raise _invalid("now must be a finite epoch timestamp")
+    try:
+        time.gmtime(value)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise _invalid("now is outside the supported timestamp range") from exc
     return value
 
 
