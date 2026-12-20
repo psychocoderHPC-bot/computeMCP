@@ -1400,7 +1400,11 @@ target-level settings.
 | `COMPUTEMCP_ROOT_MODE` | The effective `fakeroot` or `clean` mode. A job value wins over `target.root_mode`. |
 | `COMPUTEMCP_CLEAN_HOME` | The resolved home path relative to the client's private home; `""` for a shared job or an unset clean home. |
 | `COMPUTEMCP_HOME_BASE` | For a managed config v2 queue-local environment, the resolved environment home base: `<home_base>/<target>/queues/<queue>/environments/<environment>` when set, otherwise the derived sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (the policy fallback rejects storage root `/` without an explicit `home_base`). For a non-managed provisioner contract, `target.home_base` or `""`; direct v2 helper invocation without the value derives `<storage-root>-homes/<deployment_id>`. |
-| `COMPUTEMCP_JOB_NAME_TOKEN` (internal helper state) | Derived non-secret job-name token persisted before `sbatch` as `state/job_name_token` and embedded in the canonical `--job-name`; not a scheduler-visible comment. |
+
+There is no `COMPUTEMCP_JOB_NAME_TOKEN` environment variable. The non-secret
+job-name token is derived from `COMPUTEMCP_JOB_ID` and embedded in the
+canonical `--job-name` by the typed helper; the shell helper also persists it
+as `state/job_name_token` before `sbatch` for crash-window recovery.
 
 On a config v2 queue-local environment, the gateway also resolves and exports
 the frozen deployment identity: `COMPUTEMCP_QUEUE`, `COMPUTEMCP_ENVIRONMENT`,

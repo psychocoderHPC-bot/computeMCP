@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -35,6 +36,17 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
+
+
+def _sacct_timing():
+    """Valid sacct submit/start/end bounds for a live test job."""
+    now = time.time()
+    return {
+        "source": "sacct",
+        "submit": _iso(now - 20.0),
+        "start": _iso(now - 10.0),
+        "end": _iso(now - 1.0),
+    }
 
 
 def _binding_row(target, kwargs, *, state="PENDING", source="squeue", **overrides):
@@ -523,16 +535,44 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
             assert record2.correlation_token not in text
             assert "comment" not in text
 
+            terminal_kwargs = {
+                "scheduler_id": "42",
+                "managed_job_id": record2.job_id,
+                "partition": record2.partition,
+                "site_user": "agent",
+                "cluster": record2.cluster,
+            }
+            # A terminal squeue row without accounting timing must not
+            # terminalize or release the charge.
+            terminal_squeue_row = _binding_row(
+                gw.config.targets["rosi"],
+                terminal_kwargs,
+                state="CANCELLED by 1000",
+            )
+            transport.observe_result = lambda target, kwargs: _result(
+                "ok", "ok", [terminal_squeue_row]
+            )
+            await gw.poll_jobs_once()
+            held = gw.job_store.load_record(record2.job_id)
+            assert held.state == jobs.STOPPING
+            assert held.charged is True
+            assert held.scheduler_status == "unavailable"
+            assert held.scheduler_code == "accounting_unavailable"
+
+            releases = []
+            original_release = gw.quota.release
+
+            async def counting_release(job_id, *, definitive=False):
+                if definitive:
+                    releases.append(job_id)
+                return await original_release(job_id, definitive=definitive)
+
+            gw.quota.release = counting_release
             terminal_row = _binding_row(
                 gw.config.targets["rosi"],
-                {
-                    "scheduler_id": "42",
-                    "managed_job_id": record2.job_id,
-                    "partition": record2.partition,
-                    "site_user": "agent",
-                    "cluster": record2.cluster,
-                },
+                terminal_kwargs,
                 state="CANCELLED by 1000",
+                **_sacct_timing(),
             )
             transport.observe_result = lambda target, kwargs: _result(
                 "ok", "ok", [terminal_row]
@@ -541,6 +581,9 @@ async def test_mismatched_recycled_duplicate_binding_and_cancel(
             done = gw.job_store.load_record(record2.job_id)
             assert done.state == jobs.TERMINAL
             assert done.charged is False
+            assert releases == [record2.job_id]
+            await gw.poll_jobs_once()
+            assert releases == [record2.job_id]
         finally:
             await client.close()
     finally:
@@ -698,6 +741,7 @@ async def test_terminal_states_unavailable_codes_release_once_next_slot(
                             scheduler_id=record.slurm_job_id,
                             job_name=jobs.managed_job_name(record.job_id),
                             comment=record.correlation_token,
+                            **_sacct_timing(),
                         )
                     ],
                 )
@@ -768,6 +812,7 @@ async def test_terminal_states_unavailable_codes_release_once_next_slot(
                         scheduler_id=record.slurm_job_id,
                         job_name=jobs.managed_job_name(record.job_id),
                         comment=record.correlation_token,
+                        **_sacct_timing(),
                     )
                 ],
             )
@@ -813,6 +858,11 @@ async def test_poll_stop_attach_barriers_never_revert_or_publish(
             state = mode.get("block_state", "RUNNING")
         else:
             state = mode["observe"]
+        row_overrides = (
+            _sacct_timing()
+            if jobs.scheduler_state_is_terminal(state)
+            else {}
+        )
         return _result(
             "ok",
             "ok",
@@ -824,6 +874,7 @@ async def test_poll_stop_attach_barriers_never_revert_or_publish(
                     scheduler_id=kwargs.get("scheduler_id") or "42",
                     job_name=jobs.managed_job_name(kwargs.get("managed_job_id")),
                     comment="ignored-comment",
+                    **row_overrides,
                 )
             ],
         )

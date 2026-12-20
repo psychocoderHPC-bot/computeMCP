@@ -976,13 +976,16 @@ state_is_terminal() {
 raw_job_state() {
     [ -n "$JOBID" ] || return 1
     local USER_NAME SLURM_JOB_NAME QARGS ERR_FILE ERR OUTPUT RC=0 FOUND
+    local SEP=$'\x1f' QFMT
     USER_NAME="$(id -un)"
     SLURM_JOB_NAME="$(slurm_job_name)"
     # Build the argv on every call so a cluster recovered after startup is
     # honored.  Asking for the tracked id across all partitions and states
     # exposes a job hidden from the default per-user queue view.  The exact
-    # canonical job name and authenticated user bind the active row.
-    QARGS=(--noheader --user "$USER_NAME" --format '%i|%T|%u|%j' --jobs "$JOBID" --all --states=all)
+    # canonical job name and authenticated user bind the active row.  Use the
+    # ASCII unit separator so a pipe inside JobName can never shift fields.
+    QFMT="%i${SEP}%T${SEP}%u${SEP}%j"
+    QARGS=(--noheader --user "$USER_NAME" --format "$QFMT" --jobs "$JOBID" --all --states=all)
     [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
     ERR_FILE="$STATE/.squeue.err.$$"
     OUTPUT="$(squeue "${QARGS[@]}" 2>"$ERR_FILE")" || RC=$?
@@ -997,7 +1000,24 @@ raw_job_state() {
         return 2
     fi
     rm -f -- "$ERR_FILE"
-    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v user="$USER_NAME" -v expected="$SLURM_JOB_NAME" '$1 == job && $3 == user && $4 == expected {print $2; found++} END {if (found > 1) exit 2}')" || return 2
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F "$SEP" -v job="$JOBID" -v user="$USER_NAME" -v expected="$SLURM_JOB_NAME" '
+        $0 == "" { next }
+        NF != 4 { bad = 1; next }
+        {
+            if ($1 != job) {
+                if ($4 == expected) bad = 1
+                next
+            }
+            if ($3 != user || $4 != expected) { bad = 1; next }
+            if ($2 == "") { bad = 1; next }
+            count++
+            states[count] = $2
+        }
+        END {
+            if (bad || count > 1) exit 2
+            if (count == 1) { print states[1]; exit 0 }
+            exit 0
+        }')" || return 2
     FOUND="$(normalize_job_state "$FOUND")"
     if [ -n "$FOUND" ] && state_is_terminal "$FOUND"; then
         # Terminal rows belong to accounting; keep the active-view contract.
@@ -1042,10 +1062,15 @@ sacct_job_state() {
             if (state == "CANCELED") state = "CANCELLED"
             return state
         }
+        $0 == "" { next }
+        NF != 5 { bad = 1; next }
         {
-            if ($1 != job) next
-            if ($3 != "" && $3 != cluster && cluster != "") next
-            if ($4 != "" && $4 != user) next
+            if ($1 != job) {
+                if ($5 == expected) bad = 1
+                next
+            }
+            if (cluster != "" && $3 != "" && $3 != cluster) { bad = 1; next }
+            if ($4 != user) { bad = 1; next }
             if ($5 != expected) { bad = 1; next }
             state = canon($2)
             if (state == "") { bad = 1; next }
@@ -1188,17 +1213,30 @@ recover_jobid_by_job_name() {
     local SLURM_JOB_NAME="$1" ID="" CLUSTER_HINT=""
     [ -n "$SLURM_JOB_NAME" ] || return 1
     if command -v squeue >/dev/null 2>&1; then
-        local QARGS=(--noheader --user "$(id -un)" --format '%i|%j')
+        local SEP=$'\x1f' QFMT QARGS
+        QFMT="%i${SEP}%j"
+        QARGS=(--noheader --user "$(id -un)" --format "$QFMT")
         [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
         local QOUT QRC=0
         QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
         [ "$QRC" -eq 0 ] || return 2
         ID="$(printf '%s\n' "$QOUT" |
-            awk -F '|' -v expected="$SLURM_JOB_NAME" '
-            $2 == expected {
-                if ($1 !~ /^[0-9]+$/) { bad = 1; next }
-                count++
-                ids[count] = $1
+            awk -F "$SEP" -v expected="$SLURM_JOB_NAME" '
+            $0 == "" { next }
+            NF != 2 { bad = 1; next }
+            {
+                id = $1
+                name = $2
+                if (name == expected) {
+                    if (id !~ /^[0-9]+$/) { bad = 1; next }
+                    if (id in seen_other) { bad = 1; next }
+                    count++
+                    ids[count] = id
+                    matched[id] = 1
+                } else {
+                    if (id in matched) { bad = 1; next }
+                    seen_other[id] = 1
+                }
             }
             END {
                 if (bad || count > 1) exit 2
@@ -1208,7 +1246,7 @@ recover_jobid_by_job_name() {
     fi
     if [ -z "$ID" ] && command -v sacct >/dev/null 2>&1; then
         local SARGS=(--noheader --parsable2 --allocations
-            --format=JobID,State,JobName,Cluster)
+            --format=JobID,State,Cluster,JobName)
         if [ -n "$CLUSTER" ]; then
             SARGS+=(--clusters="$CLUSTER")
         else
@@ -1218,7 +1256,8 @@ recover_jobid_by_job_name() {
         SOUT="$(sacct "${SARGS[@]}" -u "$(id -un)" -S now-30days 2>/dev/null)" || SRC=$?
         [ "$SRC" -eq 0 ] || return 2
         local MATCH
-        MATCH="$(printf '%s\n' "$SOUT" | awk -F '|'             -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" '
+        MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' \
+            -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" '
             function canon(value,    state) {
                 state = value
                 sub(/^[[:space:]]+/, "", state)
@@ -1228,15 +1267,26 @@ recover_jobid_by_job_name() {
                 if (state == "CANCELED") state = "CANCELLED"
                 return state
             }
+            $0 == "" { next }
+            NF != 4 { bad = 1; next }
             {
-                if ($3 != expected) next
-                if (cluster != "" && $4 != "" && $4 != cluster) { bad = 1; next }
                 id = $1
+                row_state = canon($2)
+                row_cluster = $3
+                name = $4
+                if (name != expected) {
+                    if (id in matched) { bad = 1; next }
+                    seen_other[id] = 1
+                    next
+                }
                 if (id !~ /^[0-9]+$/) { bad = 1; next }
-                if (canon($2) == "") { bad = 1; next }
+                if (cluster != "" && row_cluster != "" && row_cluster != cluster) { bad = 1; next }
+                if (row_state == "") { bad = 1; next }
+                if (id in seen_other) { bad = 1; next }
                 count++
                 ids[count] = id
-                clusters[count] = $4
+                clusters[count] = row_cluster
+                matched[id] = 1
             }
             END {
                 if (bad || count > 1) exit 2

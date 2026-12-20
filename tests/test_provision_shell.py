@@ -494,7 +494,12 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -n "$JOBID" ]; then
     if [[ "$FMT" == *"%j"* ]]; then
-        printf '%s|RUNNING|%s|%s\\n' "$JOBID" "$(id -un)" "$JOB_NAME"
+        OUT="$FMT"
+        OUT="${OUT//%i/$JOBID}"
+        OUT="${OUT//%T/RUNNING}"
+        OUT="${OUT//%u/$(id -un)}"
+        OUT="${OUT//%j/$JOB_NAME}"
+        printf '%s\\n' "$OUT"
     else
         printf '%s|RUNNING\\n' "$JOBID"
     fi
@@ -4012,6 +4017,276 @@ def test_sacct_recovery_restores_lost_id_and_cluster(
     assert "STATE terminal" in observed.stdout, observed.stdout
     assert (jobdir / "jobid").read_text().strip() == slurm_id
     assert (jobdir / "cluster").read_text().strip() == "testcluster"
+
+
+def test_shell_tracked_rows_reject_pipe_suffix_and_contradictory_identity(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Known-id squeue/sacct parsing is exact and fails closed on conflicts."""
+    import pwd
+
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "bindfail", job_id="bf"
+    )
+    jobdir = _job_dir(storage, "bindfail", "bf")
+    submit = _run_provision(env, workdir, "submit", "bf")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    expected_name, _token = _expected_job_name("bf")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    cluster = (
+        (jobdir / "cluster").read_text().strip()
+        or fake_slurm_env.cluster
+    )
+
+    # Pipe-suffixed JobName in the active queue must not match the canonical
+    # name.
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["name"] = expected_name + "|suffix"
+    fake_slurm_env.queue_path.write_text(
+        json.dumps(queue), encoding="utf-8"
+    )
+    observed = _run_provision(env, workdir, "observe", "bf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE unavailable" in observed.stdout, observed.stdout
+    assert "STATE terminal" not in observed.stdout, observed.stdout
+
+    queue["jobs"][slurm_id]["name"] = expected_name
+    fake_slurm_env.queue_path.write_text(
+        json.dumps(queue), encoding="utf-8"
+    )
+    ok_row = f"{slurm_id}\x1fRUNNING\x1f{user}\x1f{expected_name}"
+    for rows in (
+        ok_row
+        + "\n"
+        + f"{slurm_id}\x1fPENDING\x1f{user}\x1f{expected_name}\n",
+        ok_row
+        + "\n"
+        + f"{slurm_id}\x1fRUNNING\x1f{user}\x1f{expected_name}|suffix\n",
+        ok_row
+        + "\n"
+        + f"{slurm_id}\x1fRUNNING\x1fother-user\x1f{expected_name}\n",
+    ):
+        fake_slurm_env.set_command_behavior(
+            "squeue", mode="raw", stdout=rows, stderr="", exit_code=0
+        )
+        observed = _run_provision(env, workdir, "observe", "bf")
+        assert observed.returncode == 0, observed.stderr
+        assert "STATE unavailable" in observed.stdout, (rows, observed.stdout)
+        assert "STATE terminal" not in observed.stdout, (
+            rows,
+            observed.stdout,
+        )
+    fake_slurm_env.clear_command_behavior("squeue")
+
+    # Accounting fallback rejects pipe-suffixed and contradictory same-id rows.
+    fake_slurm_env.set_command_behavior(
+        "squeue", mode="raw", stdout="", stderr="", exit_code=0
+    )
+    for rows in (
+        [
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": expected_name + "|suffix",
+            }
+        ],
+        [
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": expected_name,
+            },
+            {
+                "JobID": slurm_id,
+                "State": "RUNNING",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": "foreign-name",
+            },
+        ],
+    ):
+        fake_slurm_env.configure(accounting_rows=rows)
+        observed = _run_provision(env, workdir, "observe", "bf")
+        assert observed.returncode == 0, observed.stderr
+        assert "STATE unavailable" in observed.stdout, (rows, observed.stdout)
+        assert "STATE terminal" not in observed.stdout, (
+            rows,
+            observed.stdout,
+        )
+
+    # Wrong-user same-id row (bypassing fake sacct's user filter) must fail
+    # closed rather than being skipped.
+    fake_slurm_env.configure(accounting_rows=[])
+    fake_slurm_env.set_command_behavior(
+        "sacct",
+        mode="raw",
+        stdout=(
+            f"{slurm_id}|COMPLETED|{cluster}|other-user|"
+            f"{expected_name}\n"
+        ),
+        stderr="",
+        exit_code=0,
+    )
+    observed = _run_provision(env, workdir, "observe", "bf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE unavailable" in observed.stdout, observed.stdout
+    assert "STATE terminal" not in observed.stdout, observed.stdout
+    fake_slurm_env.clear_command_behavior("sacct")
+
+    # Exact canonical squeue and sacct rows still match.
+    fake_slurm_env.clear_command_behavior("squeue")
+    observed = _run_provision(env, workdir, "observe", "bf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE pending" in observed.stdout, observed.stdout
+
+    fake_slurm_env.set_command_behavior(
+        "squeue", mode="raw", stdout="", stderr="", exit_code=0
+    )
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": expected_name,
+            }
+        ]
+    )
+    observed = _run_provision(env, workdir, "observe", "bf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE terminal" in observed.stdout, observed.stdout
+
+
+def test_shell_recovery_rejects_pipe_suffix_and_contradictory_rows(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Job-name recovery is exact and fails closed on malformed/conflicting rows."""
+    import pwd
+
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "recfail", job_id="rf"
+    )
+    jobdir = _job_dir(storage, "recfail", "rf")
+    submit = _run_provision(env, workdir, "submit", "rf")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    expected_name, _token = _expected_job_name("rf")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    cluster = (
+        (jobdir / "cluster").read_text().strip()
+        or fake_slurm_env.cluster
+    )
+
+    def lose_id():
+        for name in ("jobid", "cluster"):
+            path = jobdir / name
+            if path.exists():
+                path.unlink()
+
+    # Pipe-suffixed JobName must not recover the allocation by name.
+    lose_id()
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["name"] = expected_name + "|suffix"
+    fake_slurm_env.queue_path.write_text(
+        json.dumps(queue), encoding="utf-8"
+    )
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": "999999",
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": "computemcp-unrelated",
+            }
+        ]
+    )
+    observed = _run_provision(env, workdir, "observe", "rf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE absent" in observed.stdout, observed.stdout
+    assert not (jobdir / "jobid").exists()
+
+    # Duplicate or contradictory same-id squeue recovery rows fail closed.
+    ok_row = f"{slurm_id}\x1f{expected_name}"
+    for rows in (
+        ok_row + "\n" + f"{slurm_id}\x1f{expected_name}\n",
+        ok_row + "\n" + f"{slurm_id}\x1fforeign-name\n",
+    ):
+        lose_id()
+        fake_slurm_env.configure(accounting_rows=[])
+        fake_slurm_env.set_command_behavior(
+            "squeue", mode="raw", stdout=rows, stderr="", exit_code=0
+        )
+        observed = _run_provision(env, workdir, "observe", "rf")
+        assert observed.returncode == 0, observed.stderr
+        assert "STATE unavailable" in observed.stdout, (rows, observed.stdout)
+        assert not (jobdir / "jobid").exists()
+    fake_slurm_env.clear_command_behavior("squeue")
+
+    # Sacct recovery rejects pipe-suffixed and contradictory same-id rows.
+    lose_id()
+    for rows in (
+        [
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": expected_name + "|suffix",
+            }
+        ],
+        [
+            {
+                "JobID": slurm_id,
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": expected_name,
+            },
+            {
+                "JobID": slurm_id,
+                "State": "RUNNING",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": "foreign-name",
+            },
+        ],
+    ):
+        lose_id()
+        fake_slurm_env.configure(accounting_rows=rows)
+        observed = _run_provision(env, workdir, "observe", "rf")
+        assert observed.returncode == 0, observed.stderr
+        assert "STATE unavailable" in observed.stdout, (rows, observed.stdout)
+        assert not (jobdir / "jobid").exists()
+
+    # Exact canonical JobName recovery still works.
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["name"] = expected_name
+    fake_slurm_env.queue_path.write_text(
+        json.dumps(queue), encoding="utf-8"
+    )
+    lose_id()
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": "999999",
+                "State": "COMPLETED",
+                "Cluster": cluster,
+                "User": user,
+                "JobName": "computemcp-unrelated",
+            }
+        ]
+    )
+    observed = _run_provision(env, workdir, "observe", "rf")
+    assert observed.returncode == 0, observed.stderr
+    assert f"SLURM_JOB_ID {slurm_id}" in observed.stdout, observed.stdout
+    assert (jobdir / "jobid").read_text().strip() == slurm_id
 
 
 def _apptainer_stub(bin_dir: Path, log: Path, banner: Path) -> None:

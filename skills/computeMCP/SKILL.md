@@ -420,7 +420,9 @@ Safety rules for managed Slurm:
   partition counts from distinct accepted rows via `configured_node_count`,
   splits GRES only outside parentheses, and matches comma-separated
   `own_associations` QoS entries per literal policy intersection (blank
-  `MaxNodes` unlimited). Parser version strings remain unchanged. Mux honors
+  `MaxNodes` unlimited). Parser version strings are pinned in
+  `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v5`, binding v4).
+  Mux honors
   validated `timeout_s` for every typed operation. Binding lookback config is
   operator-owned (`accounting-lookback-seconds`, default 86400); missing
   accounting time or out-of-window/zone-less evidence is unavailable, never

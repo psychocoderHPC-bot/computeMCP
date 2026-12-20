@@ -140,9 +140,10 @@ without running any scheduler command. `--version`, `--capabilities` and
   rows include `Submit,JobName,Comment,Cluster` (13 accounting fields;
   binding rows include `Cluster`) and normalize timestamps with explicit
   `Z`/offsets or numeric epochs to canonical UTC ISO with preserved fractional
-  precision; missing/unparseable times remain null. Parser version strings
-  remain unchanged (for example `sacct-delimited-v3`) even with the added
-  `Cluster` column.
+  precision; missing/unparseable times remain null. Parser version strings are
+  pinned in `bundle-manifest.json` (`computemcp-slurm-ops-parser-v5` overall,
+  with `squeue-binding-v4`, `sacct-binding-v4`, and accounting
+  `sacct-delimited-v3`).
 * `sinfo -N` inventory parsing and association rows:
   - accepts a single trailing empty `+` segment (`ALLOCATED+`/`ALLOC+`
     completing flag); other empty or interior `+` segments are malformed;
@@ -178,16 +179,19 @@ without running any scheduler command. `--version`, `--capabilities` and
   `CANCELLED+`, other trailing `+` flags, parenthesized suffixes and leading
   tokens) to canonical states; it rebuilds its squeue arguments on every state
   query with the current tracked cluster, queries the tracked id with
-  `--noheader --user <user> --format '%i|%T|%u' --jobs <id> --all
-  --states=all` so hidden partitions and states are visible, and treats only
-  the bounded invalid-job-id stderr as absence while any other nonzero exit is
-  a query failure. Its `sacct` fallback runs `-X -n -P -j <id> -u <user>
-  --format=JobID,State,Cluster,User,JobName` with `--clusters=<cluster>` or
-  `--local` and filters rows by job id, cluster, user and exact canonical
-  JobName, failing closed on ambiguous or contradictory rows. A terminal squeue row is left to
-  accounting fallback, and `tracked_job_state` consults `sacct` before
-  declaring a tracked id absent; query failures report `unavailable` (never
-  terminal).
+  `--noheader --user <user> --format <four fields>` (`%i`, `%T`, `%u`, `%j`
+  joined by ASCII `0x1F`) `--jobs <id> --all --states=all` so hidden
+  partitions and states are visible, requires exact field counts and exact
+  job-id/user/JobName binding, and fails closed on duplicates or contradictory
+  rows. It treats only the bounded invalid-job-id stderr as absence while any
+  other nonzero exit is a query failure. Its `sacct` fallback runs
+  `-X -n -P -j <id> -u <user> --format=JobID,State,Cluster,User,JobName` with
+  `--clusters=<cluster>` or `--local`, requires exactly five fields and
+  filters rows by job id, cluster, user and exact canonical JobName, failing
+  closed on malformed, duplicate, ambiguous or contradictory rows. A terminal
+  squeue row is left to accounting fallback, and `tracked_job_state` consults
+  `sacct` before declaring a tracked id absent; query failures report
+  `unavailable` (never terminal).
 * `TEST_ONLY` never requires settings or creates submission side effects.
   Successful test-only records carry `diagnostics` from sanitized stderr plus
   `estimated_start` (integer epoch or null) and
@@ -749,14 +753,17 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 * `observe` reads `squeue` and the job's readiness file and prints
   `STATE pending|starting|ready|terminal` without blocking, plus
   `STATE unavailable` when a scheduler state query fails (never terminal).
-  It queries the tracked id with `--noheader --user <user> --format
-  '%i|%T|%u' --jobs <id> --all --states=all`, rebuilding argv with the current
-  cluster so hidden partitions and states are visible; only bounded
-  invalid-job-id stderr is absence and other nonzero errors remain query
-  failures. Terminal squeue rows and missing active rows fall back to `sacct`
-  (`-X -n -P -j <id> -u <user> --format=JobID,State,Cluster,User,JobName`,
-  scoped `--clusters=<cluster>` or `--local`, filtered by id/cluster/user/
-  exact canonical JobName and fail-closed on ambiguous or contradictory rows); only a proven absent row
+  It queries the tracked id with `--noheader --user <user> --format <four
+  fields>` (`%i`, `%T`, `%u`, `%j` joined by ASCII `0x1F`) `--jobs <id> --all
+  --states=all`, rebuilding argv with the current cluster so hidden partitions
+  and states are visible; exact field counts and id/user/JobName binding are
+  required, only bounded invalid-job-id stderr is absence and other nonzero
+  errors remain query failures. Terminal squeue rows and missing active rows
+  fall back to `sacct` (`-X -n -P -j <id> -u <user>
+  --format=JobID,State,Cluster,User,JobName`, scoped `--clusters=<cluster>`
+  or `--local`, exact five-field validation, filtered by id/cluster/user/
+  exact canonical JobName and fail-closed on malformed, ambiguous or
+  contradictory rows); only a proven absent row
   from successful queries (or a tracked id with no `sacct` installed after a
   successful empty `squeue`) is `terminal` so a quota slot cannot stick.
   Requeue, signal, stage, reservation-hold, suspend, canceling, power-up,
@@ -770,9 +777,11 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   and scopes squeue, accounting and relay `srun` with
   `--clusters=<tracked cluster>` when `sbatch --parsable` returned one; the
   relay start key includes the tracked cluster. If the persisted id was lost,
-  `observe`, `attach` and `cancel` recover it from the token via
-  `squeue`/`sacct` comments (including the recovered cluster) before doing
-  anything else.
+  `observe`, `attach` and `cancel` recover it by exact canonical JobName via
+  `squeue` (`%i`, `%j` separated by ASCII `0x1F`) and then `sacct`
+  (`JobID,State,Cluster,JobName`, exact four-field validation including the
+  recovered cluster), failing closed on malformed, duplicate or contradictory
+  rows before doing anything else.
 * `cancel` runs an explicit `scancel` for the tracked job, scoped with
   `--clusters=<tracked cluster>` when known, and stops its relay. A terminal
   row or an id proven absent from both the active view and accounting invokes

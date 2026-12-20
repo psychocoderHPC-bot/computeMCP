@@ -552,8 +552,9 @@ opening.
 
 ### Submission uncertainty and reconciliation
 
-The bundle persists the derived job-name token before `sbatch` and passes the
-canonical `--job-name=computemcp-<20hex>`. If the acknowledgement is lost, the job becomes
+The typed helper derives the non-secret job-name token from the managed job
+identity and passes the canonical `--job-name=computemcp-<20hex>`; the shell
+helper also persists `state/job_name_token` before `sbatch`. If the acknowledgement is lost, the job becomes
 `submission_unknown` and keeps its quota slot. The gateway never resubmits it
 automatically. On an unexpected-cluster `sbatch` acknowledgment the helper
 preserves the parsed scheduler id and returned cluster, attempts a bounded

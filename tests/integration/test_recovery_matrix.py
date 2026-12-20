@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import copy
 import json
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,22 @@ def _observe_ok(record, state: str, *, scheduler_id=None) -> dict:
         state=state,
         partition=record.partition,
     )
+    if jobs.scheduler_state_is_terminal(state):
+        now = time.time()
+
+        def stamp(seconds: float) -> str:
+            return datetime.fromtimestamp(
+                now - seconds, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        row.update(
+            {
+                "source": "sacct",
+                "submit": stamp(20.0),
+                "start": stamp(10.0),
+                "end": stamp(1.0),
+            }
+        )
     return {"status": "ok", "code": "ok", "records": [row]}
 
 

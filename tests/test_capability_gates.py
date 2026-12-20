@@ -119,6 +119,13 @@ async def test_old_deployed_manifest_missing_or_false_capability_rejected(
         assert observation.code == "unsupported_capability"
         with pytest.raises(jobs.JobError, match="unsupported_capability"):
             await gw._managed_cancel_dispatch(_record())
+        # Submit capability gates reject the stale deployed manifest before
+        # any dispatch with the documented `unsupported` code.
+        with pytest.raises(PolicyError) as excinfo:
+            await gw._require_environment_support(
+                "rosi", SimpleNamespace(environment="development")
+            )
+        assert excinfo.value.code == "unsupported"
     finally:
         await gw.stop()
 

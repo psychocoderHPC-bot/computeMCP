@@ -5264,6 +5264,74 @@ def test_known_id_terminal_squeue_forces_accounting_fallback(scheduler):
     assert scheduler.invocations("scancel") == []
 
 
+def test_observe_binding_no_id_terminal_squeue_forces_accounting_fallback(
+    scheduler,
+):
+    # No-ID recovery must not return a terminal squeue row as authoritative;
+    # it queries fixed sacct for the same scheduler id and fails closed when
+    # accounting timing is absent.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "55555\x1fCOMPLETED\x1fgpu-debug\x1fcomputemcp-3f780462ba7cf120cccb\x1f"
+            f"{USER}\n"
+        ),
+        exit_code=0,
+    )
+    scheduler.set_behavior("sacct", stdout="", exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found", result
+    assert result["records"] == []
+    sacct_calls = scheduler.invocations("sacct")
+    assert len(sacct_calls) == 1
+    assert "-j" in sacct_calls[0]["argv"]
+    assert "55555" in sacct_calls[0]["argv"]
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+def test_observe_binding_no_id_terminal_squeue_uses_sacct_timing(scheduler):
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "55555\x1fCOMPLETED\x1fgpu-debug\x1fcomputemcp-3f780462ba7cf120cccb\x1f"
+            f"{USER}\n"
+        ),
+        exit_code=0,
+    )
+    scheduler.set_behavior(
+        "sacct",
+        stdout=BINDING_SACCT_LINE.format(user=USER) + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-binding-v4"
+    row = result["records"][0]
+    assert row["source"] == "sacct"
+    assert row["state"] == "COMPLETED"
+    assert row["scheduler_id"] == "55555"
+    assert row["job_name"] == "computemcp-3f780462ba7cf120cccb"
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    sacct_calls = scheduler.invocations("sacct")
+    assert len(sacct_calls) == 1
+    assert sacct_calls[0]["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "55555",
+        "-u",
+        USER,
+        "--format=JobID,State,Partition,Account,User,JobName,"
+        "Cluster,Submit,Start,End",
+        "--local",
+    ]
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
 def test_strict_cancel_accounting_only_nonterminal_zero_scancel(scheduler):
     # Accounting-only RUNNING evidence must never authorize scancel.
     scheduler.set_behavior("squeue", stdout="", exit_code=0)

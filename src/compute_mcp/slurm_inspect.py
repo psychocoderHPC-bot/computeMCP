@@ -217,7 +217,6 @@ _JOB_OPTIONAL_KEYS = frozenset(
         "normalized_state",
         "state_class",
         "comment",
-        "correlation_token",
         "managed_job_id",
         "cluster",
     }
@@ -245,7 +244,6 @@ _ACCOUNTING_OPTIONAL_KEYS = frozenset(
         "comment",
         "cluster",
         "managed_job_id",
-        "correlation_token",
     }
 )
 _ASSOCIATION_KEYS = frozenset(
@@ -1802,7 +1800,7 @@ def _validate_job_record(raw: Mapping[str, object]) -> dict[str, object]:
         "reason": reason,
         "estimated_start": estimated,
     }
-    for key in ("comment", "correlation_token", "managed_job_id"):
+    for key in ("comment", "managed_job_id"):
         if key in raw:
             row[key] = _clean_str(
                 raw.get(key),
@@ -1902,7 +1900,7 @@ def _validate_accounting_records(
         if "submit" in raw:
             submit, _submit_epoch = _clean_timestamp_value(raw.get("submit"))
             row["submit"] = submit
-        for key in ("job_name", "comment", "correlation_token", "managed_job_id"):
+        for key in ("job_name", "comment", "managed_job_id"):
             if key in raw:
                 row[key] = _clean_str(
                     raw.get(key),

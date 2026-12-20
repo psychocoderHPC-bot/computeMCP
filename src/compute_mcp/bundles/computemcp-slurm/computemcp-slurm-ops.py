@@ -5851,26 +5851,41 @@ def _observe_by_binding(
         parser_version=SQUEUE_BINDING_PARSER,
         ambiguous_code="ambiguous_binding",
     )
+    terminal_scheduler_id = None
     if status == "ok":
         row = dict(payload)
-        row["managed_job_id"] = managed_job_id
-        return make_result(
-            "ok",
-            "ok",
-            records=[row],
-            observed_at=utc_now(),
-            parser_version=SQUEUE_BINDING_PARSER,
-            remote_cost=1,
-        )
+        if not scheduler_state_is_terminal(row.get("state")):
+            row["managed_job_id"] = managed_job_id
+            return make_result(
+                "ok",
+                "ok",
+                records=[row],
+                observed_at=utc_now(),
+                parser_version=SQUEUE_BINDING_PARSER,
+                remote_cost=1,
+            )
+        # A terminal squeue row must never terminalize without accounting
+        # timing evidence: fall through to the fixed sacct query for the same
+        # scheduler id, exactly like the known-ID path.
+        terminal_scheduler_id = row.get("scheduler_id")
     if status == "fail":
         return payload
     # squeue hides terminal/purged jobs; bounded own-user sacct lookup for the
-    # same fixed binding supplies the scheduler id without widening scope.
+    # same fixed binding supplies the scheduler id without widening scope.  A
+    # terminal squeue row uses the exact known-id accounting query instead.
+    if terminal_scheduler_id is not None:
+        sacct_argv = _sacct_known_id_argv(
+            user, terminal_scheduler_id, expected_cluster
+        )
+        sacct_scheduler_id = terminal_scheduler_id
+    else:
+        sacct_argv = _sacct_recovery_argv(
+            user, accounting_lookback_seconds, expected_cluster
+        )
+        sacct_scheduler_id = None
     outcome = run_fixed_command(
         "sacct",
-        _sacct_recovery_argv(
-            user, accounting_lookback_seconds, expected_cluster
-        ),
+        sacct_argv,
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )
@@ -5893,7 +5908,7 @@ def _observe_by_binding(
         return _binding_failure("parser_error", SACCT_BINDING_PARSER)
     status, payload = _verify_binding_rows(
         rows,
-        scheduler_id=None,
+        scheduler_id=sacct_scheduler_id,
         job_name=job_name,
         user=user,
         partition=expected_partition,

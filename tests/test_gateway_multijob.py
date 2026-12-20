@@ -17,6 +17,8 @@ import json
 import logging
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1692,11 +1694,28 @@ async def test_managed_submit_without_settings_source_fails_closed(
 BINDING_SCHEDULER_ID = "55555"
 
 
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+
+
+def _sacct_timing():
+    now = time.time()
+    return {
+        "source": "sacct",
+        "submit": _iso(now - 20.0),
+        "start": _iso(now - 10.0),
+        "end": _iso(now - 1.0),
+    }
+
+
 def _binding_row(record, *, scheduler_id=BINDING_SCHEDULER_ID, state="PENDING",
                      partition="gpu-debug", job_name=None, comment=None,
-                     user="agent", managed_job_id=None):
-    return {
-        "source": "squeue",
+                     user="agent", managed_job_id=None, source="squeue",
+                     **overrides):
+    row = {
+        "source": source,
         "scheduler_id": scheduler_id,
         "state": state,
         "partition": partition,
@@ -1705,6 +1724,8 @@ def _binding_row(record, *, scheduler_id=BINDING_SCHEDULER_ID, state="PENDING",
         "user": user,
         "managed_job_id": managed_job_id if managed_job_id is not None else record.job_id,
     }
+    row.update(overrides)
+    return row
 
 
 def _observe_binding_requests(helper, record):
@@ -1822,7 +1843,23 @@ async def test_managed_recovery_by_binding_direct_and_mux(
             await client.close()
         assert env2.helper.submission_requests == 0
 
-        # Authoritative terminal evidence releases the charge exactly once.
+        # A terminal squeue row without accounting timing must not terminalize
+        # or release the charge.
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_binding_row(crashed, state="COMPLETED")],
+        )
+        await env2.gw.poll_jobs_once()
+        held = env2.gw.job_store.load_record(crashed.job_id)
+        assert held.state == jobs.PENDING
+        assert held.charged is True
+        assert held.scheduler_status == "unavailable"
+        assert held.scheduler_code == "accounting_unavailable"
+
+        # Authoritative accounting evidence with strict submit/start/end
+        # timing releases the charge exactly once.
         releases = []
         original_release = env2.gw.quota.release
 
@@ -1836,7 +1873,11 @@ async def test_managed_recovery_by_binding_direct_and_mux(
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_binding_row(crashed, state="COMPLETED")],
+            records=[
+                _binding_row(
+                    crashed, state="COMPLETED", **_sacct_timing()
+                )
+            ],
         )
         await env2.gw.poll_jobs_once()
         terminal = env2.gw.job_store.load_record(crashed.job_id)

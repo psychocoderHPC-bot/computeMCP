@@ -4226,10 +4226,11 @@ class Gateway:
     ) -> tuple[jobcore.ManagedBindingEvidence | None, str | None]:
         """Shared verifier plus terminal accounting-evidence bounds.
 
-        Returns ``(evidence, None)`` or ``(None, failure_code)``.  For a
-        sacct-sourced definitive terminal row the submit/order/interval
-        accounting evidence must also match the durable record (stale or
-        recycled accounting stays unknown and retains the charge).
+        Returns ``(evidence, None)`` or ``(None, failure_code)``.  For any
+        definitive terminal row the evidence must be sacct-sourced and the
+        submit/order/interval accounting evidence must also match the durable
+        record (stale, recycled or squeue-only terminal rows stay unknown and
+        retain the charge).
         """
         row_list = list(records or ())
         evidence = jobcore.verify_managed_binding_records(
@@ -4239,7 +4240,6 @@ class Gateway:
             return None, ("binding_mismatch" if row_list else "binding_not_found")
         if (
             require_terminal_accounting
-            and evidence.source == "sacct"
             and jobcore.scheduler_state_is_terminal(evidence.normalized_state)
         ):
             matching = [
@@ -4743,10 +4743,13 @@ class Gateway:
     def _managed_records_for_token(
         self, token: str
     ) -> list["jobcore.JobRecord"] | None:
-        """Managed records whose stable scheduling binding is ``token``.
+        """Managed records whose derived job-name token is ``token``.
 
         ``None`` means the durable store could not be scanned (fail closed);
-        an empty list means no managed record claims the token.
+        an empty list means no managed record claims the token.  Legacy
+        schema-3/4 record tokens still load for compatibility but are not
+        scheduler-recovery identities: the canonical job-name token derived
+        from ``job_id`` is the single recovery binding.
         """
         if self.job_store is None:
             return []
@@ -4765,11 +4768,7 @@ class Gateway:
                 derived = jobcore.job_name_token(record.job_id)
             except Exception:  # noqa: BLE001 - fail closed on corrupt id
                 continue
-            if (
-                derived == wanted
-                or record.correlation_token == wanted
-                or record.scheduler_binding == wanted
-            ):
+            if derived == wanted:
                 matches.append(record)
         return matches
 

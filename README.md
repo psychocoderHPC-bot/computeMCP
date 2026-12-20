@@ -435,14 +435,16 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   recheck); invalid or unsafe paths fail closed. The shell helper
   normalizes `CANCELLED by <uid>`, `CANCELED`, `CANCELLED+` and other trailing
   `+` flags, parenthesized suffixes and leading tokens into canonical states;
-  it queries the tracked id with
-  `--noheader --user <user> --format '%i|%T|%u' --jobs <id> --all --states=all`
-  so hidden partitions and states are visible, adds `--clusters=<cluster>` when
-  a federation cluster is tracked, treats only bounded invalid-job-id stderr
-  as absence, consults `sacct` (`-X -n -P -j <id> -u <user>`, scoped
-  `--clusters=<cluster>` or `--local`) before declaring absence, filters
-  accounting rows by job id, cluster, user and exact canonical JobName and
-  fails closed on ambiguous or contradictory matches. Query failures report `STATE unavailable`
+  it queries the tracked id with a four-field `%i`, `%T`, `%u`, `%j`
+  projection separated by ASCII `0x1F` (`--noheader --user <user> --jobs <id>
+  --all --states=all`) so hidden partitions and states are visible, adds
+  `--clusters=<cluster>` when a federation cluster is tracked, requires exact
+  field counts and id/user/JobName binding, treats only bounded
+  invalid-job-id stderr as absence, consults `sacct` (`-X -n -P -j <id> -u
+  <user>`, scoped `--clusters=<cluster>` or `--local`) before declaring
+  absence, validates exactly five columns and filters accounting rows by job
+  id, cluster, user and exact canonical JobName, failing closed on malformed,
+  duplicate, ambiguous or contradictory matches. Query failures report `STATE unavailable`
   (never terminal); requeue, signal, stage, reservation-hold, suspend,
   canceling, power-up, `SPECIAL_EXIT` and unknown states remain non-terminal.
   Shell cancel propagates a non-zero `scancel` exit and refuses on
@@ -632,15 +634,17 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   only an observed record cluster from `sbatch --parsable` (an unambiguous
   single observed cluster; mixed or unset clusters stay unscoped and the
   configured route cluster is ignored). The shell helper rebuilds `squeue`
-  argv per query with the current cluster, queries the tracked id with
-  `--noheader --user <user> --format '%i|%T|%u' --jobs <id> --all
-  --states=all` and a user check so hidden partitions/states are visible,
-  treats only bounded invalid-job-id stderr as absence, consults `sacct`
-  before declaring absence, filters rows by cluster/user/canonical JobName with
-  ambiguity fail-closed, and handles terminal/active states in observe, cancel
-  and stop. Strict cancel requires a unique active non-terminal squeue row with
-  the exact tracked id, user and canonical job name; accounting-only or absent
-  rows never authorize scancel.
+  argv per query with the current cluster, queries the tracked id with a
+  four-field `%i`, `%T`, `%u`, `%j` projection separated by ASCII `0x1F`
+  (`--noheader --user <user> --jobs <id> --all --states=all`) and a user check
+  so hidden partitions/states are visible, requires exact field counts and
+  id/user/JobName binding, treats only bounded invalid-job-id stderr as
+  absence, consults `sacct` before declaring absence, validates exact fields
+  and filters rows by cluster/user/canonical JobName with malformed, duplicate,
+  ambiguous or contradictory rows fail-closed, and handles terminal/active
+  states in observe, cancel and stop. Strict cancel requires a unique active
+  non-terminal squeue row with the exact tracked id, user and canonical job
+  name; accounting-only or absent rows never authorize scancel.
   Parser v5 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;

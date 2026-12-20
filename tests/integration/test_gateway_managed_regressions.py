@@ -31,6 +31,16 @@ def _auth():
     return H.auth(H.A_TOKEN)
 
 
+def _sacct_timing():
+    now = time.time()
+    return {
+        "source": "sacct",
+        "submit": R.iso(now - 20.0),
+        "start": R.iso(now - 10.0),
+        "end": R.iso(now - 1.0),
+    }
+
+
 async def _wait_event(event: asyncio.Event) -> None:
     await asyncio.wait_for(event.wait(), timeout=5.0)
 
@@ -297,16 +307,35 @@ async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_
             assert record2.correlation_token not in text2
             assert "comment" not in text2
 
-            terminal_row = R.binding_row(
+            terminal_kwargs = {
+                **binding,
+                "managed_job_id": record2.job_id,
+                "scheduler_id": record2.slurm_job_id,
+            }
+            terminal_squeue_row = R.binding_row(
                 env.gw.config.targets["rosi"],
-                {
-                    **binding,
-                    "managed_job_id": record2.job_id,
-                    "scheduler_id": record2.slurm_job_id,
-                },
+                terminal_kwargs,
                 state="CANCELLED by 1000",
                 job_name=jobcore.managed_job_name(record2.job_id),
                 comment="ignored-comment",
+            )
+            transport.observe_result = lambda target, kwargs: R.result(
+                "ok", "ok", [terminal_squeue_row]
+            )
+            await env.gw.poll_jobs_once()
+            held2 = env.gw.job_store.load_record(record2.job_id)
+            assert held2.state == jobcore.STOPPING
+            assert held2.charged is True
+            assert held2.scheduler_status == "unavailable"
+            assert held2.scheduler_code == "accounting_unavailable"
+
+            terminal_row = R.binding_row(
+                env.gw.config.targets["rosi"],
+                terminal_kwargs,
+                state="CANCELLED by 1000",
+                job_name=jobcore.managed_job_name(record2.job_id),
+                comment="ignored-comment",
+                **_sacct_timing(),
             )
             transport.observe_result = lambda target, kwargs: R.result(
                 "ok", "ok", [terminal_row]
@@ -358,10 +387,15 @@ async def test_barrier_poll_stop_terminal_attach_no_revert_counters_exact(
             state = mode.get("block_state", "RUNNING")
         else:
             state = mode["observe"]
+        row_overrides = (
+            _sacct_timing()
+            if jobcore.scheduler_state_is_terminal(state)
+            else {}
+        )
         return R.result(
             "ok",
             "ok",
-            [R.binding_row(target, kwargs, state=state)],
+            [R.binding_row(target, kwargs, state=state, **row_overrides)],
         )
 
     async def blocking_attach(target, kwargs):
