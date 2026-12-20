@@ -141,11 +141,13 @@ from .slurm_policy import (
     verify_rendered_plan as slurm_verify_rendered_plan,
 )
 from .ssh_backend import (
+    FactorPrompter,
     HostKeyError,
     SSHError,
     SSHBackend,
     StaleConnectionError,
     helper_environment,
+    make_factor_prompter,
     slurm_transport_env,
 )
 from .tunnel import (
@@ -1337,6 +1339,18 @@ class JobNotReady(RuntimeError):
         super().__init__(f"job {job_id!r} is not ready{detail}")
         self.job_id = job_id
         self.state = state
+
+
+def _callable_accepts_keyword(func: Any, name: str) -> bool:
+    """Whether ``func`` accepts keyword ``name`` (explicitly or via **kwargs)."""
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.name == name or param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in parameters
+    )
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -9172,20 +9186,36 @@ class Gateway:
         route: str,
         factor: str | None,
         generation: int = 0,
+        prompter: FactorPrompter | None = None,
     ) -> Any:
         """Open the route for Slurm jobs; environments share a single one."""
 
         async def opener() -> Any:
-            return await self._dial_route_transport(target, route, factor, generation)
+            return await self._dial_route_transport(
+                target, route, factor, generation, prompter=prompter
+            )
 
         if target.login:
             return await self.tunnels.lease_job_route(target, opener)
         return await opener()
 
     async def _dial_route_transport(
-        self, target: TargetConfig, route: str, factor: str | None, generation: int
+        self,
+        target: TargetConfig,
+        route: str,
+        factor: str | None,
+        generation: int,
+        prompter: FactorPrompter | None = None,
     ) -> Any:
         if self.route_opener is not None:
+            if prompter is not None and _callable_accepts_keyword(
+                self.route_opener, "prompter"
+            ):
+                return await _maybe_await(
+                    self.route_opener(
+                        target, route, factor, prompter=prompter
+                    )
+                )
             return await _maybe_await(self.route_opener(target, route, factor))
         # The durable multi-job path keeps one authenticated route connection.
         # The target's job_transport selects mux (one persistent helper channel)
@@ -9199,6 +9229,7 @@ class Gateway:
             generation=generation,
             provision=False,
             factor=factor,
+            prompter=prompter,
         )
 
     async def _open_slurm_route_locked(
@@ -9245,19 +9276,49 @@ class Gateway:
             runtime.awaiting_factor = False
             runtime.connected_since = datetime.now(timezone.utc)
             return
-        route = runtime.active_route or (
-            target.transport.ssh_targets[0]
-            if target.transport.ssh_targets
-            else target.name
-        )
+        routes = list(target.transport.ssh_targets) or [target.name]
+        prompter = make_factor_prompter(factor) if factor is not None else None
         runtime.state = "connecting"
         runtime.last_error = None
         runtime.route_epoch += 1
         epoch = runtime.route_epoch
+        last_error: Exception | None = None
+        tunnel: Any = None
+        chosen_route: str | None = None
         try:
-            tunnel = await self._open_route_transport(
-                target, route, factor, generation=epoch
-            )
+            for route in routes:
+                try:
+                    tunnel = await self._open_route_transport(
+                        target,
+                        route,
+                        factor,
+                        generation=epoch,
+                        prompter=prompter,
+                    )
+                except Exception as exc:
+                    last_error = exc
+                    log.warning(
+                        "target %s route %s failed: %s", target.name, route, exc
+                    )
+                    if prompter is not None and prompter.used:
+                        prompter.clear()
+                        raise TunnelError(
+                            f"2FA factor was already used on route {route!r}; "
+                            f"refusing to replay it on another route. Supply a "
+                            f"fresh factor with 'target-open --2fa "
+                            f"{target.name}' (you will be prompted)."
+                        ) from exc
+                    continue
+                chosen_route = route
+                if prompter is not None:
+                    prompter.clear()
+                break
+            if tunnel is None:
+                if prompter is not None:
+                    prompter.clear()
+                raise TunnelError(
+                    f"no working route for target {target.name!r}: {last_error}"
+                )
         except Exception as exc:
             runtime.state = "failed"
             runtime.last_error = str(exc)
@@ -9276,7 +9337,7 @@ class Gateway:
                 f"target {target.name!r} config changed during route open"
             )
         runtime.tunnel = tunnel
-        runtime.active_route = getattr(tunnel, "route", route)
+        runtime.active_route = getattr(tunnel, "route", chosen_route)
         runtime.local_port = getattr(tunnel, "local_port", None)
         runtime.provisioned_endpoint = getattr(tunnel, "provisioned_endpoint", None)
         runtime.connected_since = datetime.now(timezone.utc)
@@ -13732,7 +13793,13 @@ def _production_route_opener(gateway: Gateway) -> Callable[..., Any]:
     never provisions and never submits.
     """
 
-    async def opener(target: TargetConfig, route: str, factor: str | None):
+    async def opener(
+        target: TargetConfig,
+        route: str,
+        factor: str | None,
+        *,
+        prompter: FactorPrompter | None = None,
+    ):
         runtime = gateway.runtimes.get(target.name)
         generation = runtime.route_epoch if runtime is not None else 0
         return await gateway.tunnels.open_job_route(
@@ -13741,6 +13808,7 @@ def _production_route_opener(gateway: Gateway) -> Callable[..., Any]:
             generation=generation,
             provision=False,
             factor=factor,
+            prompter=prompter,
         )
 
     return opener

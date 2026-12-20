@@ -1372,7 +1372,10 @@ The token is not accepted on the command line. It is used
 once per fresh login and is never persisted or logged. The gateway submits it
 at most once: if the server asks again in the same connection, the attempt is
 aborted instead of replaying a one-time code, which would count as another
-failed login and can lock the account. An interactive target does not
+failed login and can lock the account. When `ssh_targets` lists several routes,
+the attempts share one factor prompter: a route that fails before any prompt
+still fails over with the unused factor, while a route that consumed the factor
+aborts the open instead of replaying it on the next alias. An interactive target does not
 auto-connect or auto-reconnect; a connect or open that needs a fresh login
 without a factor fails closed (state unchanged), the job commands refuse
 without a live connection, and a disconnected interactive target also refuses
