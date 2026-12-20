@@ -3941,6 +3941,7 @@ class JobStore:
             "status": "intent",
             "dispatch_state": "reserved",
             "dispatch_token": dispatch_token,
+            "reservation_lease": _new_dispatch_lease(),
             "slurm_job_id": record.slurm_job_id,
             "intent_digest": record.intent_digest,
             "plan_digest": record.plan_digest,
@@ -4072,6 +4073,7 @@ class JobStore:
             "dispatch_state": "aborted",
             "abort_code": code,
             "dispatch_lease": None,
+            "reservation_lease": None,
         }
         if submission_extra:
             updates.update(submission_extra)
@@ -5338,6 +5340,7 @@ class JobStore:
                     dispatch_state="submitting",
                     authorized_at=when,
                     dispatch_lease=_new_dispatch_lease(),
+                    reservation_lease=None,
                 )
                 record.updated_at = when
                 record.uncertainty_code = None
@@ -7218,6 +7221,69 @@ def _new_dispatch_lease(
     }
 
 
+def _dispatch_lease_active(
+    lease: object, *, now: float | None = None
+) -> bool:
+    """Whether a persisted process lease still owns its dispatch/reserve slot."""
+    if not isinstance(lease, Mapping):
+        return True
+    current = time.time() if now is None else float(now)
+
+    def _lease_is_active() -> bool:
+        lease_until = lease.get("lease_until")
+        if (
+            isinstance(lease_until, bool)
+            or not isinstance(lease_until, (int, float))
+        ):
+            return True
+        return float(lease_until) > current
+
+    host = lease.get("host")
+    if host == socket.gethostname():
+        boot = lease.get("boot_id")
+        if boot and boot != _boot_id():
+            return False
+        pid = lease.get("pid")
+        if (
+            not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or pid <= 0
+            or not _pid_alive(pid)
+        ):
+            return False
+        recorded_ticks = lease.get("start_ticks")
+        live_ticks = _proc_start_ticks(pid)
+        recorded_valid = isinstance(recorded_ticks, int) and not isinstance(
+            recorded_ticks, bool
+        )
+        live_valid = isinstance(live_ticks, int) and not isinstance(
+            live_ticks, bool
+        )
+        if recorded_valid and live_valid and recorded_ticks != live_ticks:
+            return False
+        return _lease_is_active()
+    return _lease_is_active()
+
+
+def _reservation_owner_active(
+    submission: Mapping[str, Any] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Whether a reserved intent still has a live process between reserve and authorize."""
+    if not isinstance(submission, Mapping):
+        return False
+    if (
+        submission.get("status") != "intent"
+        or submission.get("dispatch_state") != "reserved"
+    ):
+        return False
+    lease = submission.get("reservation_lease")
+    if lease is None:
+        return False
+    return _dispatch_lease_active(lease, now=now)
+
+
 def _submission_dispatch_in_flight(
     submission: Mapping[str, Any] | None,
     *,
@@ -7247,53 +7313,7 @@ def _submission_dispatch_in_flight(
         if lease is None:
             # Explicitly cleared/released gate by the unwinding dispatcher.
             return False
-        if not isinstance(lease, Mapping):
-            return True
-        current = time.time() if now is None else float(now)
-
-        def _lease_is_active() -> bool:
-            lease_until = lease.get("lease_until")
-            if (
-                isinstance(lease_until, bool)
-                or not isinstance(lease_until, (int, float))
-            ):
-                return True
-            return float(lease_until) > current
-
-        host = lease.get("host")
-        if host == socket.gethostname():
-            boot = lease.get("boot_id")
-            if boot and boot != _boot_id():
-                return False
-            pid = lease.get("pid")
-            if (
-                not isinstance(pid, int)
-                or isinstance(pid, bool)
-                or pid <= 0
-                or not _pid_alive(pid)
-            ):
-                return False
-            recorded_ticks = lease.get("start_ticks")
-            live_ticks = _proc_start_ticks(pid)
-            recorded_valid = isinstance(recorded_ticks, int) and not isinstance(
-                recorded_ticks, bool
-            )
-            live_valid = isinstance(live_ticks, int) and not isinstance(
-                live_ticks, bool
-            )
-            if recorded_valid and live_valid:
-                if recorded_ticks != live_ticks:
-                    return False
-                # A live process that matches the recorded identity still
-                # cannot hold the dispatch gate past the durable lease
-                # deadline; otherwise a cancelled/disconnected dispatch task in
-                # the same process blocks recovery and operator release forever.
-                return _lease_is_active()
-            # A live local pid with unverifiable/missing start ticks cannot own
-            # the gate past the durable lease deadline.  Honor the deadline so
-            # crash recovery and operator release are not blocked forever.
-            return _lease_is_active()
-        return _lease_is_active()
+        return _dispatch_lease_active(lease, now=now)
     authorized_at = submission.get("authorized_at")
     if (
         isinstance(authorized_at, (int, float))
@@ -9122,6 +9142,10 @@ class JobManager:
                 return
             submission = self.store.load_submission(record.job_id)
             if _submission_is_unsent(submission):
+                if _reservation_owner_active(submission, now=self._now()):
+                    await self.quota.mark(record.job_id, record.state)
+                    report.uncertain += 1
+                    return
                 aborted = self.store.abort_unsent_intent(
                     record.job_id, "reconcile_unsent_intent", now=self._now()
                 )
