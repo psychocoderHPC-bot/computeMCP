@@ -131,6 +131,13 @@ class MuxError(Exception):
 class ProtocolError(MuxError):
     """A peer violated the wire protocol."""
 
+    def __init__(self, message: str, *, stream_id: int | None = None) -> None:
+        super().__init__(message)
+        #: Stream the violation belongs to when the frame header is not the
+        #: affected stream (for example ``CREDIT`` carries the target id in its
+        #: payload).  ``None`` means the frame's header stream id applies.
+        self.stream_id = stream_id
+
 
 class ConnectionClosed(MuxError):
     """The underlying transport is gone."""
@@ -606,6 +613,7 @@ class Multiplexer:
         self._reader_task: asyncio.Task | None = None
         self._writer_task: asyncio.Task | None = None
         self._handshake_future: asyncio.Future | None = None
+        self._pending_pings: set[asyncio.Future] = set()
         self._closed_sentinel_sent = False
 
         self._negotiated_version: int | None = None
@@ -883,6 +891,11 @@ class Multiplexer:
         one wall-clock deadline.  Timeout, oversize, cancellation and protocol
         failures reset only this stream before propagating.
         """
+        if not isinstance(payload, (bytes, bytearray, memoryview)):
+            raise TypeError("typed payload must be bytes")
+        if max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be positive")
+        payload_bytes = bytes(payload)
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + max(0.0, timeout)
 
@@ -900,7 +913,7 @@ class Multiplexer:
         try:
             return await exchange_typed_stream(
                 stream,
-                payload,
+                payload_bytes,
                 timeout=remaining(),
                 max_response_bytes=max_response_bytes,
             )
@@ -911,14 +924,28 @@ class Multiplexer:
 
     async def ping(self, timeout: float = DEFAULT_HANDSHAKE_TIMEOUT) -> None:
         """Round-trip a ``PING`` and wait for ``PONG``."""
+        if self._closed_event.is_set() or self._closing:
+            raise ConnectionClosed("connection closed")
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        self._ping_future = future
-        self._enqueue_control(FrameType.PING, payload=_json_bytes("PING"))
+        self._pending_pings.add(future)
         try:
+            self._enqueue_control(FrameType.PING, payload=_json_bytes("PING"))
             await asyncio.wait_for(future, timeout)
         finally:
-            self._ping_future = None
+            self._pending_pings.discard(future)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                with contextlib.suppress(asyncio.CancelledError):
+                    future.exception()
+
+    def _resolve_pending_pings(self) -> None:
+        pending = list(self._pending_pings)
+        self._pending_pings.clear()
+        for future in pending:
+            if not future.done():
+                future.set_result(None)
 
     # -- framing helpers -------------------------------------------------
 
@@ -1026,26 +1053,15 @@ class Multiplexer:
                 frame = Frame(version, frame_type, flags, stream_id, payload)
                 if self._on_frame_read is not None:
                     self._on_frame_read(frame)
-                limit = (
-                    self._max_data_frame
-                    if frame_type is FrameType.DATA
-                    else self._max_control_payload
-                )
-                if length > limit:
-                    self.stats.protocol_errors += 1
-                    await self._stream_protocol_error(
-                        stream_id,
-                        f"oversize {frame_type.name} payload {length} > {limit}",
-                    )
-                    continue
                 await self._dispatch(frame)
         except asyncio.CancelledError:
             raise
+        except ProtocolError as exc:
+            await self._fail_connection(str(exc))
         except (ConnectionClosed, asyncio.IncompleteReadError, OSError) as exc:
             await self._on_connection_lost(str(exc) or exc.__class__.__name__)
         except Exception as exc:  # noqa: BLE001 - never die silently
             log.exception("multiplexer reader crashed")
-            self.stats.protocol_errors += 1
             await self._fail_connection(f"reader crashed: {exc!r}")
 
     async def _dispatch(self, frame: Frame) -> None:
@@ -1059,6 +1075,18 @@ class Multiplexer:
             await self._fail_connection(
                 f"frame version {frame.version} != negotiated "
                 f"{self._outgoing_version()}"
+            )
+            return
+        limit = (
+            self._max_data_frame
+            if frame.type is FrameType.DATA
+            else self._max_control_payload
+        )
+        if len(frame.payload) > limit:
+            await self._stream_protocol_error(
+                frame.stream_id,
+                f"oversize {frame.type.name} payload "
+                f"{len(frame.payload)} > {limit}",
             )
             return
         try:
@@ -1082,14 +1110,14 @@ class Multiplexer:
                     payload=_json_bytes("PONG"),
                 )
             elif frame.type is FrameType.PONG:
-                future = getattr(self, "_ping_future", None)
-                if future is not None and not future.done():
-                    future.set_result(None)
+                self._resolve_pending_pings()
             else:  # pragma: no cover - exhaustive over the enum
                 await self._fail_connection(f"unhandled frame type {frame.type}")
         except ProtocolError as exc:
-            self.stats.protocol_errors += 1
-            await self._stream_protocol_error(frame.stream_id, str(exc))
+            error_stream = (
+                frame.stream_id if exc.stream_id is None else exc.stream_id
+            )
+            await self._stream_protocol_error(error_stream, str(exc))
 
     async def _handle_version(self, frame: Frame) -> None:
         if frame.stream_id != CONTROL_STREAM_ID:
@@ -1098,20 +1126,25 @@ class Multiplexer:
         if self._handshake_done:
             await self._fail_connection("duplicate VERSION frame")
             return
-        body = _parse_json(frame.payload)
-        peer_version = _require_int(body, "version", minimum=1, maximum=0xFF)
-        peer_min = _require_int(body, "min_version", minimum=1, maximum=0xFF)
+        if len(frame.payload) > self._max_control_payload:
+            await self._fail_handshake(
+                f"oversize VERSION payload {len(frame.payload)} > "
+                f"{self._max_control_payload}"
+            )
+            return
+        try:
+            body = _parse_json(frame.payload)
+            peer_version = _require_int(body, "version", minimum=1, maximum=0xFF)
+            peer_min = _require_int(body, "min_version", minimum=1, maximum=0xFF)
+        except ProtocolError as exc:
+            await self._fail_handshake(str(exc))
+            return
         if peer_min > self._version or peer_version < self._min_version:
             message = (
                 f"version mismatch: peer {peer_version}/min {peer_min}, "
                 f"local {self._version}/min {self._min_version}"
             )
-            if (
-                self._handshake_future is not None
-                and not self._handshake_future.done()
-            ):
-                self._handshake_future.set_exception(ProtocolError(message))
-            await self._fail_connection(message)
+            await self._fail_handshake(message)
             return
         raw_caps = body.get("capabilities")
         if raw_caps is None:
@@ -1123,7 +1156,7 @@ class Multiplexer:
             # an operation this peer does not implement.
             peer_caps = frozenset(raw_caps)
         else:
-            await self._fail_connection("invalid VERSION capabilities")
+            await self._fail_handshake("invalid VERSION capabilities")
             return
         negotiated = min(peer_version, self._version)
         self._peer_capabilities = peer_caps
@@ -1241,13 +1274,23 @@ class Multiplexer:
         body = _parse_json(frame.payload)
         stream_id = _require_int(body, "stream_id", minimum=1)
         reason = body.get("error", "open rejected")
-        stream = self._streams.pop(stream_id, None)
-        self.stats.open_streams = len(self._streams)
-        if stream is None:
+        stream = self._streams.get(stream_id)
+        future = None if stream is None else stream._open_future
+        if (
+            stream is None
+            or not stream._outbound
+            or stream._state != "opening"
+            or future is None
+            or future.done()
+        ):
+            # Only the opener's pending OPEN can be rejected.  An error naming
+            # an inbound, already-open or unknown stream is ignored so it
+            # cannot tear down unrelated streams.
             return
+        self._streams.pop(stream_id, None)
+        self.stats.open_streams = len(self._streams)
         stream._receive_reset(f"open rejected: {reason}")
-        future = stream._open_future
-        if future is not None and not future.done():
+        if not future.done():
             future.set_exception(OpenError(str(reason)))
 
     def _handle_credit(self, frame: Frame) -> None:
@@ -1261,7 +1304,10 @@ class Multiplexer:
             self._send_reset(stream_id, "CREDIT for unknown stream")
             return
         if stream._send_credit + credit > MAX_SEND_CREDIT:
-            raise ProtocolError("send credit overflow")
+            raise ProtocolError(
+                f"send credit overflow on stream {stream_id}",
+                stream_id=stream_id,
+            )
         stream._send_credit += credit
         self._send_ready.set()
 
@@ -1288,28 +1334,36 @@ class Multiplexer:
 
     # -- error handling --------------------------------------------------
 
-    async def _stream_protocol_error(self, stream_id: int, message: str) -> None:
-        log.warning("stream protocol error on %s: %s", stream_id, message)
+    def _report_protocol_error(self, stream_id: int, message: str) -> None:
+        self.stats.protocol_errors += 1
         if self._on_protocol_error is not None:
             with contextlib.suppress(Exception):
                 self._on_protocol_error(stream_id, message)
+
+    async def _stream_protocol_error(self, stream_id: int, message: str) -> None:
+        self._report_protocol_error(stream_id, message)
+        log.warning("stream protocol error on %s: %s", stream_id, message)
         if stream_id == CONTROL_STREAM_ID:
-            await self._fail_connection(message)
+            await self._fail_connection(message, report=False)
             return
         stream = self._streams.get(stream_id)
         if stream is not None:
             stream._receive_reset("protocol error: " + message)
         self._send_reset(stream_id, "protocol error: " + message)
 
-    async def _fail_connection(self, message: str) -> None:
+    async def _fail_handshake(self, message: str) -> None:
+        future = self._handshake_future
+        if future is not None and not future.done():
+            future.set_exception(ProtocolError(message))
+        await self._fail_connection(message)
+
+    async def _fail_connection(self, message: str, *, report: bool = True) -> None:
         if self._closing:
             return
         self._closing = True
-        self.stats.protocol_errors += 1
+        if report:
+            self._report_protocol_error(CONTROL_STREAM_ID, message)
         log.error("multiplexer protocol failure: %s", message)
-        if self._on_protocol_error is not None:
-            with contextlib.suppress(Exception):
-                self._on_protocol_error(CONTROL_STREAM_ID, message)
         payload = _json_bytes("RESET", reason=message)
         frame = encode_frame(
             self._outgoing_version(),
@@ -1341,6 +1395,11 @@ class Multiplexer:
             self._incoming.put_nowait(_CLOSED)
         if self._handshake_future is not None and not self._handshake_future.done():
             self._handshake_future.set_exception(ConnectionClosed(message))
+        pending_pings = list(self._pending_pings)
+        self._pending_pings.clear()
+        for future in pending_pings:
+            if not future.done():
+                future.set_exception(ConnectionClosed(message))
         for stream in list(self._streams.values()):
             stream._receive_reset(message)
         self._streams.clear()

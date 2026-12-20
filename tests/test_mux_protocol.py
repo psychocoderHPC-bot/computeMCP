@@ -12,6 +12,7 @@ coalesced input and against deliberate protocol violations; a second
 import asyncio
 import contextlib
 import json
+import logging
 import random
 import socket
 
@@ -23,10 +24,12 @@ from compute_mcp.mux import (
     TYPED_OPERATIONS,
     HEADER_SIZE,
     HEADER_STRUCT,
+    MAX_SEND_CREDIT,
     ConnectionClosed,
     Frame,
     FrameType,
     Multiplexer,
+    OpenError,
     ProtocolError,
     ResponseTooLarge,
     StreamClosed,
@@ -769,6 +772,328 @@ async def test_legacy_relay_kind_aliases_are_rejected_on_open():
         )
         ok = await peer.recv_until(FrameType.OPEN_OK, 0)
         assert json.loads(ok.payload.decode())["stream_id"] == 9
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_credit_overflow_resets_only_offending_stream():
+    errors = []
+    mux, peer = await make_raw_pair(
+        on_protocol_error=lambda stream_id, message: errors.append(
+            (stream_id, message)
+        )
+    )
+    try:
+        async def open_inbound(stream_id, job_id):
+            body = json.dumps(
+                {
+                    "type": "OPEN",
+                    "stream_id": stream_id,
+                    "kind": "relay",
+                    "job_id": job_id,
+                },
+                separators=(",", ":"),
+            ).encode()
+            await peer.send_frame(FrameType.OPEN, 0, body)
+            await peer.recv_until(FrameType.OPEN_OK, 0)
+            await peer.recv_until(FrameType.CREDIT, 0)
+            return await asyncio.wait_for(mux.accept(), HANDSHAKE_TIMEOUT)
+
+        offending = await open_inbound(7, "job-credit-a")
+        survivor = await open_inbound(9, "job-credit-b")
+
+        overflow = json.dumps(
+            {
+                "type": "CREDIT",
+                "stream_id": 7,
+                "credit": MAX_SEND_CREDIT + 1,
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.CREDIT, 0, overflow)
+        reset = await peer.recv_until(FrameType.RESET, 7)
+        assert b"credit" in reset.payload
+        assert b"7" in reset.payload
+
+        # Credit errors belong to the payload stream, not the control stream.
+        assert mux.stats.protocol_errors == 1
+        assert len(errors) == 1
+        assert errors[0][0] == 7
+        assert "7" in errors[0][1]
+
+        with pytest.raises(StreamReset):
+            await asyncio.wait_for(offending.read(1), HANDSHAKE_TIMEOUT)
+        await peer.send_frame(FrameType.PING, 0, b'{"type":"PING"}')
+        await peer.recv_until(FrameType.PONG, 0)
+        await peer.send_frame(FrameType.DATA, 9, b"still-alive")
+        assert await asyncio.wait_for(
+            survivor.read(64), HANDSHAKE_TIMEOUT
+        ) == b"still-alive"
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_oversize_frame_before_handshake_fails_connection():
+    left, right = socket.socketpair()
+    mux_reader, mux_writer = await _socket_reader_writer(left)
+    peer_reader, peer_writer = await _socket_reader_writer(right)
+    errors = []
+    mux = Multiplexer(
+        mux_reader,
+        mux_writer,
+        initiator=True,
+        max_data_frame=16,
+        on_protocol_error=lambda stream_id, message: errors.append(
+            (stream_id, message)
+        ),
+    )
+    peer = RawPeer(peer_reader, peer_writer)
+    try:
+        start = asyncio.ensure_future(mux.start())
+        await peer.send_frame(FrameType.DATA, 9, b"x" * 64)
+        reset = await peer.recv_until(FrameType.RESET, 0)
+        assert b"handshake" in reset.payload
+        with pytest.raises(ProtocolError) as excinfo:
+            await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
+        assert "handshake" in str(excinfo.value)
+        assert mux.stats.protocol_errors == 1
+        assert len(errors) == 1
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_oversize_frame_with_bad_version_fails_connection():
+    errors = []
+    mux, peer = await make_raw_pair(
+        max_data_frame=64,
+        on_protocol_error=lambda stream_id, message: errors.append(
+            (stream_id, message)
+        ),
+    )
+    try:
+        await peer.send_frame(FrameType.DATA, 9, b"x" * 100, version=9)
+        reset = await peer.recv_until(FrameType.RESET, 0)
+        assert b"version" in reset.payload
+        await asyncio.wait_for(mux.wait_closed(), HANDSHAKE_TIMEOUT)
+        assert mux.stats.protocol_errors == 1
+        assert len(errors) == 1
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_concurrent_pings_complete():
+    mux_a, mux_b = await make_pair()
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(mux_a.ping(timeout=2.0) for _ in range(4))),
+            HANDSHAKE_TIMEOUT,
+        )
+    finally:
+        await close_all(mux_a, mux_b)
+
+
+async def test_pending_ping_fails_on_connection_loss():
+    mux, peer = await make_raw_pair()
+    try:
+        ping_task = asyncio.ensure_future(mux.ping(timeout=5.0))
+        await peer.recv_until(FrameType.PING, 0)
+        peer.close()
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ping_task, HANDSHAKE_TIMEOUT)
+        await asyncio.wait_for(mux.wait_closed(), HANDSHAKE_TIMEOUT)
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_open_err_only_applies_to_matching_outbound_open():
+    mux, peer = await make_raw_pair()
+    try:
+        inbound_body = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 7,
+                "kind": "relay",
+                "job_id": "inbound",
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, inbound_body)
+        await peer.recv_until(FrameType.OPEN_OK, 0)
+        await peer.recv_until(FrameType.CREDIT, 0)
+        inbound = await asyncio.wait_for(mux.accept(), HANDSHAKE_TIMEOUT)
+
+        async def send_open_err(stream_id, error):
+            await peer.send_frame(
+                FrameType.OPEN_ERR,
+                0,
+                json.dumps(
+                    {
+                        "type": "OPEN_ERR",
+                        "stream_id": stream_id,
+                        "error": error,
+                    },
+                    separators=(",", ":"),
+                ).encode(),
+            )
+
+        # OPEN_ERR for an inbound stream is ignored.
+        await send_open_err(7, "bogus")
+        await peer.send_frame(FrameType.DATA, 7, b"still-open")
+        assert await asyncio.wait_for(
+            inbound.read(64), HANDSHAKE_TIMEOUT
+        ) == b"still-open"
+
+        open_task = asyncio.ensure_future(mux.open_stream("outbound"))
+        open_frame = await peer.recv_until(FrameType.OPEN, 0)
+        outbound_id = json.loads(open_frame.payload.decode())["stream_id"]
+        # OPEN_ERR for inbound/unknown ids must not decide this outbound open.
+        await send_open_err(7, "wrong-stream")
+        await send_open_err(999, "unknown-stream")
+        await asyncio.sleep(0.05)
+        assert not open_task.done()
+        await peer.send_frame(FrameType.DATA, 7, b"still-ok")
+        assert await asyncio.wait_for(
+            inbound.read(64), HANDSHAKE_TIMEOUT
+        ) == b"still-ok"
+
+        await send_open_err(outbound_id, "denied")
+        with pytest.raises(OpenError) as excinfo:
+            await asyncio.wait_for(open_task, HANDSHAKE_TIMEOUT)
+        assert "denied" in str(excinfo.value)
+        assert outbound_id not in mux._streams
+
+        # OPEN_ERR after a successful OPEN_OK is ignored and leaves the stream.
+        second_task = asyncio.ensure_future(mux.open_stream("outbound-2"))
+        second_open = await peer.recv_until(FrameType.OPEN, 0)
+        second_id = json.loads(second_open.payload.decode())["stream_id"]
+        await peer.send_frame(
+            FrameType.OPEN_OK,
+            0,
+            json.dumps(
+                {"type": "OPEN_OK", "stream_id": second_id},
+                separators=(",", ":"),
+            ).encode(),
+        )
+        opened = await asyncio.wait_for(second_task, HANDSHAKE_TIMEOUT)
+        await send_open_err(second_id, "late")
+        await peer.send_frame(
+            FrameType.CREDIT,
+            0,
+            json.dumps(
+                {
+                    "type": "CREDIT",
+                    "stream_id": second_id,
+                    "credit": 16,
+                },
+                separators=(",", ":"),
+            ).encode(),
+        )
+        await opened.write(b"hello")
+        data = await peer.recv_until(FrameType.DATA, second_id)
+        assert data.payload == b"hello"
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_protocol_error_accounted_once():
+    errors = []
+    mux, peer = await make_raw_pair(
+        on_protocol_error=lambda stream_id, message: errors.append(
+            (stream_id, message)
+        )
+    )
+    try:
+        await peer.send_frame(FrameType.CREDIT, 0, b"not-json")
+        reset = await peer.recv_until(FrameType.RESET, 0)
+        assert b"invalid control payload" in reset.payload
+        await asyncio.wait_for(mux.wait_closed(), HANDSHAKE_TIMEOUT)
+        assert mux.stats.protocol_errors == 1
+        assert len(errors) == 1
+        assert errors[0][0] == 0
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b"{not json", "invalid control payload"),
+        (
+            b'{"type":"VERSION","version":"x","min_version":3}',
+            "must be an integer",
+        ),
+    ],
+)
+async def test_malformed_version_is_reported_without_reader_crash(
+    payload, expected, caplog
+):
+    left, right = socket.socketpair()
+    mux_reader, mux_writer = await _socket_reader_writer(left)
+    peer_reader, peer_writer = await _socket_reader_writer(right)
+    errors = []
+    mux = Multiplexer(
+        mux_reader,
+        mux_writer,
+        initiator=True,
+        on_protocol_error=lambda stream_id, message: errors.append(
+            (stream_id, message)
+        ),
+    )
+    peer = RawPeer(peer_reader, peer_writer)
+    caplog.set_level(logging.ERROR, logger="compute_mcp.mux")
+    try:
+        start = asyncio.ensure_future(mux.start())
+        await peer.send_frame(FrameType.VERSION, 0, payload)
+        reset = await peer.recv_until(FrameType.RESET, 0)
+        assert expected.encode() in reset.payload
+        with pytest.raises(ProtocolError) as excinfo:
+            await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
+        assert expected in str(excinfo.value)
+        await asyncio.wait_for(mux.wait_closed(), HANDSHAKE_TIMEOUT)
+        assert mux.stats.protocol_errors == 1
+        assert len(errors) == 1
+        assert errors[0][0] == 0
+        assert "reader crashed" not in caplog.text
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_typed_request_rejects_invalid_payload_before_open():
+    written = []
+    mux, peer = await make_raw_pair(on_frame_written=written.append)
+    seen = []
+    try:
+        with pytest.raises(TypeError):
+            await mux.typed_request(
+                "INSPECT",
+                "req-bad-payload",
+                "not-bytes",
+                timeout=1.0,
+                on_stream=seen.append,
+            )
+        with pytest.raises(ValueError):
+            await mux.typed_request(
+                "INSPECT",
+                "req-zero-response",
+                b"{}",
+                timeout=1.0,
+                max_response_bytes=0,
+                on_stream=seen.append,
+            )
+        assert not any(frame.type is FrameType.OPEN for frame in written)
+        assert seen == []
+        assert mux.stats.open_streams == 0
+        assert mux._streams == {}
+        await peer.send_frame(FrameType.PING, 0, b'{"type":"PING"}')
+        await peer.recv_until(FrameType.PONG, 0)
     finally:
         peer.close()
         await close_all(mux)
