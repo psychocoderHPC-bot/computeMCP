@@ -6,6 +6,7 @@ import asyncio
 import base64
 import dataclasses
 import json
+import posixpath
 import time
 
 import asyncssh
@@ -952,51 +953,127 @@ async def test_session_close_timeout_returns_502_not_closed(monkeypatch):
         await client.close()
 
 
-async def test_upload_endpoint_streams_body_to_sftp(monkeypatch):
-    gw = make_gateway()
-    stored = bytearray()
+class _UploadAttrs:
+    def __init__(self, size=0, permissions=0o100644):
+        self.size = size
+        self.permissions = permissions
+        self.uid = 1
+        self.gid = 1
+        self.mtime = 0
 
-    class FakeHandle:
-        async def __aenter__(self):
-            return self
 
-        async def __aexit__(self, *a):
-            return False
+class _UploadHandle:
+    def __init__(self, sftp, path, mode):
+        self.sftp = sftp
+        self.path = path
+        self.mode = mode
+        self.pos = 0
+        self.data = bytearray()
 
-        async def write(self, data):
-            stored.extend(data)
+    async def __aenter__(self):
+        self.sftp.calls.append(("open", self.path, self.mode))
+        if "a" in self.mode or "r" in self.mode:
+            self.data.extend(self.sftp.files.get(self.path, b""))
+        return self
 
-    class FakeSFTP:
-        def exit(self):
-            pass
+    async def __aexit__(self, *exc):
+        if exc[0] is None and ("w" in self.mode or "a" in self.mode):
+            self.sftp.files[self.path] = bytes(self.data)
+        return False
 
-        def open(self, path, mode):
-            return FakeHandle()
+    async def write(self, data):
+        self.data.extend(data)
+        return len(data)
 
-        async def stat(self, path):
-            return type(
-                "A",
-                (),
-                {"permissions": 0o100644, "size": len(stored), "uid": 1, "gid": 1, "mtime": 0},
-            )()
+    async def read(self, size=-1):
+        if size is None or size < 0:
+            chunk = bytes(self.data[self.pos:])
+        else:
+            chunk = bytes(self.data[self.pos:self.pos + size])
+        self.pos += len(chunk)
+        return chunk
+
+
+class _UploadSFTP:
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+        self.dirs = {"/", "/tmp", "/work"}
+        self.calls = []
+        self.exited = 0
+
+    def exit(self):
+        self.exited += 1
+
+    async def stat(self, path):
+        self.calls.append(("stat", path))
+        if path in self.dirs:
+            return _UploadAttrs(permissions=0o040755)
+        if path in self.files:
+            return _UploadAttrs(size=len(self.files[path]))
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    def open(self, path, mode="rb"):
+        parent = posixpath.dirname(path) or "/"
+        if parent not in self.dirs:
+            raise asyncssh.SFTPNoSuchFile(path)
+        return _UploadHandle(self, path, mode)
+
+    async def makedirs(self, path, exist_ok=False):
+        self.calls.append(("makedirs", path, exist_ok))
+        parts = path.split("/")
+        current = ""
+        for part in parts:
+            if not part:
+                continue
+            current += "/" + part
+            self.dirs.add(current)
+
+    async def remove(self, path):
+        self.calls.append(("remove", path))
+        self.files.pop(path, None)
+
+    async def rename(self, source, destination):
+        self.calls.append(("rename", source, destination))
+        if source not in self.files:
+            raise asyncssh.SFTPNoSuchFile(source)
+        self.files[destination] = self.files.pop(source)
+
+    async def chmod(self, path, mode):
+        self.calls.append(("chmod", path, mode))
+
+
+class _UploadSftpContext:
+    def __init__(self, sftp, holder):
+        self._sftp = sftp
+        self._holder = holder
+
+    async def __aenter__(self):
+        self._holder["opens"] += 1
+        return self._sftp
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def _install_upload_sftp(gw, monkeypatch, *, files=None):
+    sftp = _UploadSFTP(files=files)
+    holder = {"opens": 0}
 
     async def fake_provider(name):
         return gw.config.targets[name], object()
 
-    class FakeSftpCtx:
-        def __init__(self, conn):
-            self._sftp = FakeSFTP()
-
-        async def __aenter__(self):
-            return self._sftp
-
-        async def __aexit__(self, *a):
-            return False
-
     monkeypatch.setattr(gw, "_connection_provider", fake_provider)
     monkeypatch.setattr(
-        gw.backend, "sftp_client", lambda conn: FakeSftpCtx(conn)
+        gw.backend,
+        "sftp_client",
+        lambda conn: _UploadSftpContext(sftp, holder),
     )
+    return sftp, holder
+
+
+async def test_upload_endpoint_streams_body_to_sftp(monkeypatch):
+    gw = make_gateway()
+    sftp, _ = _install_upload_sftp(gw, monkeypatch)
 
     client = await make_client(gw)
     try:
@@ -1010,7 +1087,221 @@ async def test_upload_endpoint_streams_body_to_sftp(monkeypatch):
         assert resp.status == 200, await resp.text()
         body = await resp.json()
         assert body["written"] == len(payload)
-        assert bytes(stored) == payload
+        assert sftp.files["/tmp/x.bin"] == payload
+    finally:
+        await client.close()
+
+
+async def test_upload_endpoint_enforces_max_body_bytes_without_partial(monkeypatch):
+    gw = make_gateway()
+    limit = 64
+    gw.config = dataclasses.replace(
+        gw.config,
+        server=dataclasses.replace(gw.config.server, max_body_bytes=limit),
+    )
+    sftp, holder = _install_upload_sftp(
+        gw, monkeypatch, files={"/existing": b"keep-me"}
+    )
+
+    client = await make_client(gw)
+    try:
+        # Exact boundary passes for a known Content-Length.
+        exact = b"a" * limit
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={"target": "hal", "path": "/boundary"},
+            data=exact,
+        )
+        assert resp.status == 200, await resp.text()
+        assert sftp.files["/boundary"] == exact
+
+        # Content-Length over the limit is rejected before opening SFTP.
+        opens = holder["opens"]
+        calls = list(sftp.calls)
+        for path in ("/too-big", "/existing"):
+            resp = await client.put(
+                "/v1/files/upload",
+                headers=auth("alpaka-token"),
+                params={"target": "hal", "path": path},
+                data=b"b" * (limit + 1),
+            )
+            assert resp.status == 413
+            body = await resp.json()
+            assert body["code"] == "request_too_large"
+            assert body["message"] == "request body exceeds the permitted size"
+            assert path not in sftp.files or sftp.files[path] == b"keep-me"
+        assert holder["opens"] == opens
+        assert sftp.calls == calls
+
+        # Chunked/unknown length under the limit succeeds.
+        async def chunks(pieces):
+            for piece in pieces:
+                yield piece
+
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={"target": "hal", "path": "/chunked"},
+            data=chunks([b"c" * 20, b"d" * 20, b"e" * 24]),
+        )
+        assert resp.status == 200, await resp.text()
+        assert sftp.files["/chunked"] == b"c" * 20 + b"d" * 20 + b"e" * 24
+
+        # Chunked overflow leaves existing files untouched and cleans temp.
+        for append, path in ((False, "/existing"), (True, "/existing")):
+            resp = await client.put(
+                "/v1/files/upload",
+                headers=auth("alpaka-token"),
+                params={
+                    "target": "hal",
+                    "path": path,
+                    "append": "true" if append else "false",
+                },
+                data=chunks([b"x" * 40, b"y" * 30]),
+            )
+            assert resp.status == 413, await resp.text()
+            assert sftp.files["/existing"] == b"keep-me"
+        assert not any(
+            ".computeMCP-upload-" in path for path in sftp.files
+        )
+
+        # Nested chunked overflow creates no target and leaves no temp file.
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={
+                "target": "hal",
+                "path": "/work/new/nested.bin",
+                "parents": "true",
+            },
+            data=chunks([b"z" * 40, b"z" * 25]),
+        )
+        assert resp.status == 413, await resp.text()
+        assert "/work/new/nested.bin" not in sftp.files
+        assert not any(
+            ".computeMCP-upload-" in path for path in sftp.files
+        )
+
+        # Valid nested and append uploads keep working.
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={
+                "target": "hal",
+                "path": "/work/new/ok.bin",
+                "parents": "true",
+            },
+            data=chunks([b"ok"]),
+        )
+        assert resp.status == 200, await resp.text()
+        assert sftp.files["/work/new/ok.bin"] == b"ok"
+
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={
+                "target": "hal",
+                "path": "/existing",
+                "append": "true",
+            },
+            data=chunks([b"plus"]),
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["written"] == 4
+        assert sftp.files["/existing"] == b"keep-meplus"
+        assert not any(
+            ".computeMCP-upload-" in path for path in sftp.files
+        )
+    finally:
+        await client.close()
+
+
+async def test_mcp_file_upload_surfaces_structured_request_too_large(
+    monkeypatch, tmp_path
+):
+    from compute_mcp.mcp_server import GatewayClient, build_server
+
+    gw = make_gateway()
+    gw.config = dataclasses.replace(
+        gw.config,
+        server=dataclasses.replace(gw.config.server, max_body_bytes=64),
+    )
+    sftp, _ = _install_upload_sftp(gw, monkeypatch)
+    server = TestServer(gw.create_app())
+    await server.start_server()
+    base = str(server.make_url("/")).rstrip("/")
+    client = GatewayClient(base, "alpaka-token")
+    try:
+        small = tmp_path / "small.bin"
+        small.write_bytes(b"s" * 64)
+        with open(small, "rb") as handle:
+            body = await client.upload("hal", "/mcp-small", handle, 64)
+        assert body["written"] == 64
+        assert sftp.files["/mcp-small"] == b"s" * 64
+
+        big = tmp_path / "big.bin"
+        big.write_bytes(b"b" * 65)
+        with pytest.raises(RuntimeError) as excinfo:
+            with open(big, "rb") as handle:
+                await client.upload("hal", "/mcp-big", handle, 65)
+        assert "413" in str(excinfo.value)
+        assert "request_too_large" in str(excinfo.value)
+        assert "/mcp-big" not in sftp.files
+
+        mcp = build_server(client)
+        with pytest.raises(Exception) as excinfo:
+            await mcp.call_tool(
+                "computeMCP_file_upload",
+                {
+                    "target": "hal",
+                    "local_path": str(big),
+                    "remote_path": "/mcp-big2",
+                },
+            )
+        text = str(excinfo.value)
+        assert "request_too_large" in text
+        assert "request body exceeds the permitted size" in text
+        assert "/mcp-big2" not in sftp.files
+        assert not any(
+            ".computeMCP-upload-" in path for path in sftp.files
+        )
+    finally:
+        await client.close()
+        await server.close()
+        await gw.stop()
+
+
+async def test_upload_endpoint_honors_configured_limit_above_json_cap(monkeypatch):
+    gw = make_gateway()
+    limit = 80_000
+    gw.config = dataclasses.replace(
+        gw.config,
+        server=dataclasses.replace(gw.config.server, max_body_bytes=limit),
+    )
+    sftp, _ = _install_upload_sftp(gw, monkeypatch)
+
+    client = await make_client(gw)
+    try:
+        payload = b"p" * 70_000
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={"target": "hal", "path": "/large-ok"},
+            data=payload,
+        )
+        assert resp.status == 200, await resp.text()
+        assert sftp.files["/large-ok"] == payload
+
+        resp = await client.put(
+            "/v1/files/upload",
+            headers=auth("alpaka-token"),
+            params={"target": "hal", "path": "/large-too-big"},
+            data=b"q" * (limit + 1),
+        )
+        assert resp.status == 413
+        assert (await resp.json())["code"] == "request_too_large"
+        assert "/large-too-big" not in sftp.files
     finally:
         await client.close()
 

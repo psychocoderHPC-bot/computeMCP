@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import logging
 import posixpath
+import secrets
 import stat as stat_module
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -76,6 +77,13 @@ class RemotePathNotFound(SSHError):
         super().__init__(REMOTE_PATH_NOT_FOUND_MESSAGE)
 
 
+class UploadTooLarge(Exception):
+    """A streamed upload exceeded the configured request body limit."""
+
+    def __init__(self) -> None:
+        super().__init__("request body exceeds the permitted size")
+
+
 ConnectionResolver = Callable[[str], Awaitable[asyncssh.SSHClientConnection]]
 JobAuthorizer = Callable[[str], Awaitable[bool]]
 
@@ -106,6 +114,118 @@ async def write(sftp: asyncssh.SFTPClient, path: str, content: bytes) -> dict:
     except (asyncssh.Error, OSError) as exc:
         raise _sftp_error(exc) from exc
     return _stat_dict(path, info)
+
+
+async def _remove_quietly(sftp: Any, path: str) -> None:
+    remove = getattr(sftp, "remove", None)
+    if remove is None:
+        return
+    with contextlib.suppress(Exception):
+        await remove(path)
+
+
+async def _replace_file(sftp: Any, source: str, destination: str) -> None:
+    posix_rename = getattr(sftp, "posix_rename", None)
+    if posix_rename is not None:
+        await posix_rename(source, destination)
+    else:
+        await sftp.rename(source, destination)
+
+
+async def upload(
+    sftp: asyncssh.SFTPClient,
+    path: str,
+    source: Any,
+    *,
+    append: bool = False,
+    parents: bool = False,
+    chunk_size: int = 262144,
+    max_bytes: int | None = None,
+    content_length: int | None = None,
+) -> dict:
+    """Stream *source* into *path* through a temporary sibling file.
+
+    The body is written chunk-by-chunk without buffering it on the gateway.  A
+    configured ``max_bytes`` bound is enforced both from a trustworthy
+    ``content_length`` before any I/O and by counting every streamed chunk.
+    An oversized or failed stream removes the temporary file and leaves the
+    destination untouched.  Only a completely written, in-limit temporary file
+    replaces the destination (or is appended to it for ``append=True``).
+    """
+    if (
+        max_bytes is not None
+        and content_length is not None
+        and content_length > max_bytes
+    ):
+        raise UploadTooLarge()
+    if parents:
+        parent = posixpath.dirname(path)
+        if parent:
+            with contextlib.suppress(Exception):
+                await sftp.makedirs(parent, exist_ok=True)
+    existing_permissions = None
+    if not append:
+        stat_fn = getattr(sftp, "stat", None)
+        if stat_fn is not None:
+            try:
+                attrs = await stat_fn(path)
+                existing_permissions = getattr(attrs, "permissions", None)
+            except Exception:  # noqa: BLE001 - best effort mode preservation
+                existing_permissions = None
+    directory, base = posixpath.split(path)
+    temp_name = f".{base or 'upload'}.computeMCP-upload-{secrets.token_hex(8)}.tmp"
+    temp_path = posixpath.join(directory, temp_name)
+    written = 0
+    temp_created = False
+    try:
+        try:
+            handle = sftp.open(temp_path, "wb")
+        except (asyncssh.Error, OSError) as exc:
+            raise _sftp_error(exc) from exc
+        temp_created = True
+        try:
+            async with handle as out:
+                async for chunk in _iter_source(source, chunk_size):
+                    if max_bytes is not None and written + len(chunk) > max_bytes:
+                        raise UploadTooLarge()
+                    await out.write(chunk)
+                    written += len(chunk)
+        except UploadTooLarge:
+            raise
+        except (asyncssh.Error, OSError) as exc:
+            raise _sftp_error(exc) from exc
+        if append:
+            try:
+                async with sftp.open(temp_path, "rb") as inp:
+                    async with sftp.open(path, "ab") as out:
+                        while True:
+                            chunk = await inp.read(chunk_size)
+                            if not chunk:
+                                break
+                            await out.write(chunk)
+            except (asyncssh.Error, OSError) as exc:
+                raise _sftp_error(exc) from exc
+            await _remove_quietly(sftp, temp_path)
+            temp_created = False
+        else:
+            if existing_permissions is not None:
+                chmod_fn = getattr(sftp, "chmod", None)
+                if chmod_fn is not None:
+                    with contextlib.suppress(Exception):
+                        await chmod_fn(
+                            temp_path, existing_permissions & 0o7777
+                        )
+            try:
+                await _replace_file(sftp, temp_path, path)
+            except (asyncssh.Error, OSError) as exc:
+                raise _sftp_error(exc) from exc
+            temp_created = False
+        info = await _stat(sftp, path)
+    except BaseException:
+        if temp_created:
+            await _remove_quietly(sftp, temp_path)
+        raise
+    return {"path": path, "written": written, "stat": info}
 
 
 async def list_dir(sftp: asyncssh.SFTPClient, path: str) -> list[dict]:
@@ -195,6 +315,7 @@ def parse_mode(mode: str | int) -> int:
 # though the method names are the same.  A method body resolves unqualified
 # names globally, but explicit aliases keep the intent obvious to reviewers.
 _stat = stat
+_upload = upload
 _list_dir = list_dir
 _read = read
 _write = write
@@ -405,29 +526,28 @@ class FileService:
         append: bool = False,
         parents: bool = False,
         chunk_size: int = 262144,
+        max_bytes: int | None = None,
+        content_length: int | None = None,
     ) -> dict:
         """Stream *source* into *path* without buffering the whole body.
 
         *source* may be an object with an async ``readany()`` (an aiohttp
         request body), an async iterable of ``bytes``, an object with an async
-        ``read(n)``, or a sync iterable of ``bytes``.
+        ``read(n)``, or a sync iterable of ``bytes``.  ``max_bytes`` bounds the
+        streamed body; an oversized transfer removes its temporary file and
+        leaves the destination unchanged.
         """
         async with self._sftp(job_id) as sftp:
-            if parents:
-                parent = posixpath.dirname(path)
-                if parent:
-                    with contextlib.suppress(Exception):
-                        await sftp.makedirs(parent, exist_ok=True)
-            written = 0
-            try:
-                async with sftp.open(path, "ab" if append else "wb") as handle:
-                    async for chunk in _iter_source(source, chunk_size):
-                        await handle.write(chunk)
-                        written += len(chunk)
-                info = await _stat(sftp, path)
-            except (asyncssh.Error, OSError) as exc:
-                raise _sftp_error(exc) from exc
-        return {"path": path, "written": written, "stat": info}
+            return await _upload(
+                sftp,
+                path,
+                source,
+                append=append,
+                parents=parents,
+                chunk_size=chunk_size,
+                max_bytes=max_bytes,
+                content_length=content_length,
+            )
 
     async def download(
         self,

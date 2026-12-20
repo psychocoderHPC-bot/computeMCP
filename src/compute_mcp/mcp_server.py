@@ -381,16 +381,21 @@ class GatewayClient:
                 yield chunk
 
         session = await self.session()
-        async with session.put(
-            f"{self.base_url}/v1/files/upload",
-            params=params,
-            data=body(),
-        ) as response:
-            text = await response.text()
-            if response.status >= 400:
-                raise RuntimeError(
-                    f"gateway upload failed with {response.status}: {text[:500]}"
-                )
+        try:
+            async with session.put(
+                f"{self.base_url}/v1/files/upload",
+                params=params,
+                data=body(),
+                headers={"Content-Length": str(length)},
+            ) as response:
+                text = await response.text()
+                if response.status >= 400:
+                    raise RuntimeError(
+                        f"gateway upload failed with {response.status}: "
+                        f"{text[:500]}"
+                    )
+        except aiohttp.ClientError as exc:
+            raise RuntimeError(f"gateway upload failed: {exc}") from exc
         return _json.loads(text) if text else {}
 
     async def download(
