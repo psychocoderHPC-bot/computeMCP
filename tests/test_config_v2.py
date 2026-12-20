@@ -1112,6 +1112,14 @@ def test_v2_layout_fails_closed_on_symbolic_host_home_overlap():
     with pytest.raises(ConfigError, match="host_home.*overlaps"):
         parse_config(raw)
 
+    # A trailing absolute suffix matching the symbolic prefix fails closed even
+    # when the symbolic path has extra trailing components.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/u/x/y"
+    with pytest.raises(ConfigError, match="host_home.*overlaps"):
+        parse_config(raw)
+
     # Clearly disjoint mixed host_home still loads; runtime resolves it.
     raw = _v2_raw()
     raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"

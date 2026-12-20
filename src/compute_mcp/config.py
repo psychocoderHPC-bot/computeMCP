@@ -4588,12 +4588,7 @@ def _symbolic_layout_parts_may_overlap(
             return True
     for start in range(0, abs_len):
         suffix = absolute_parts[start:]
-        if (
-            suffix
-            and len(suffix) <= sym_len
-            and (len(suffix) >= 2 or sym_len <= 2)
-            and symbolic_parts[: len(suffix)] == suffix
-        ):
+        if suffix and len(suffix) <= sym_len and symbolic_parts[: len(suffix)] == suffix:
             return True
     return False
 

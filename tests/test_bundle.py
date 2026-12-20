@@ -255,6 +255,49 @@ def test_resolve_deploy_dir_rejects_symbolic_host_home_state_overlap(tmp_path):
         resolve_deploy_dir(bad_storage)
 
 
+def test_environment_deployment_layout_rejects_configured_home_base_overlap(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    from compute_mcp.bundle import (
+        DeploymentLayoutError,
+        environment_deployment_layout,
+    )
+
+    target = replace(_bundle_target(tmp_path), home_base="/scratch/agent")
+    with pytest.raises(
+        DeploymentLayoutError, match="configured home_base.*overlaps"
+    ):
+        environment_deployment_layout(
+            target, "q1", "dev", principal="alpaka"
+        )
+
+    explicit_deploy = replace(
+        _bundle_target(
+            tmp_path, deploy_dir="/scratch/agent-homes/deploy"
+        ),
+        home_base="/scratch/agent-homes",
+    )
+    with pytest.raises(
+        DeploymentLayoutError,
+        match="configured home_base.*overlaps the deploy path",
+    ):
+        environment_deployment_layout(
+            explicit_deploy, "q1", "dev", principal="alpaka"
+        )
+
+    compatible = replace(
+        _bundle_target(tmp_path), home_base="/scratch/agent-homes"
+    )
+    layout = environment_deployment_layout(
+        compatible, "q1", "dev", principal="alpaka"
+    )
+    assert layout.home_base == (
+        "/scratch/agent-homes/rosi/queues/q1/environments/dev"
+    )
+
+
 def test_resolve_deploy_dir_rejects_home_base_ancestor_of_deploy(tmp_path):
     from dataclasses import replace
 

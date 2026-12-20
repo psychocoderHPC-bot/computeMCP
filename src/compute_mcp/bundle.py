@@ -659,10 +659,12 @@ def environment_deployment_layout(
         else None
     )
     home_base = resolved_home_base(target, queue, environment)
+    configured_home_base = target.home_base
     from .config import (
         ConfigError,
         _layout_paths_overlap,
         _layout_paths_overlap_fail_closed,
+        _validate_canonical_deployment_path,
         _validate_canonical_host_home,
     )
 
@@ -720,6 +722,13 @@ def environment_deployment_layout(
             )
         except ConfigError as exc:
             raise DeploymentLayoutError(str(exc)) from exc
+    if configured_home_base is not None:
+        try:
+            configured_home_base = _validate_canonical_deployment_path(
+                configured_home_base, "target home_base"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
     for label, protected_path in protected_paths:
         if _layout_paths_overlap_fail_closed(home_base, protected_path):
             raise DeploymentLayoutError(
@@ -733,6 +742,15 @@ def environment_deployment_layout(
                 f"container host-home {host_home!r} overlaps the {label} "
                 f"path {protected_path!r}"
             )
+    if configured_home_base is not None:
+        for label, protected_path in protected_paths:
+            if _layout_paths_overlap_fail_closed(
+                configured_home_base, protected_path
+            ):
+                raise DeploymentLayoutError(
+                    f"configured home_base {configured_home_base!r} overlaps "
+                    f"the {label} path {protected_path!r}"
+                )
     shared_home = _join_safe(home_base, "shared")
     private_home = (
         _join_safe(home_base, "agents", principal)
