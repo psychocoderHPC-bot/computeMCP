@@ -46,6 +46,11 @@ Rules:
   meaning (discovery queue stubs, empty client queue/access grants, queue-local
   environment tables, empty resource-pool or preset definition/grant tables)
   are preserved through includes and merge validation.
+- `include` merges config files according to the graph rules in
+  [configuration.md](configuration.md#include-and-merge-semantics): included
+  files may declare nested includes, traversal is depth-first in first-seen
+  preorder, duplicate leaves and preset aliases fail load, and token files are
+  not part of the graph.
 - TOML types and numeric ranges are strict: booleans require exact
   `true`/`false` (strings are not coerced), integer fields reject booleans and
   strings, array and argv fields reject bare strings, non-finite TOML numbers
