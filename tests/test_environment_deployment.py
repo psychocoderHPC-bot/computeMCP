@@ -1450,3 +1450,398 @@ def test_direct_v2_provision_safe_fallback_and_overlap_rejection(tmp_path):
     rejected_root = _prepare(root_env, tmp_path, "bad-root")
     assert rejected_root.returncode == 2
     assert "cannot derive a default home_base" in rejected_root.stderr
+
+
+# -- shared clean SIF across two queues ------------------------------------
+
+SHARED_CLEAN_PIN = "SHA256:" + "P" * 43
+SHARED_ROUTE_PIN = "SHA256:" + "R" * 43
+
+
+def _shared_clean_config(
+    tmp_path: Path,
+    *,
+    sif_bytes: bytes = b"shared immutable clean sif\n",
+    q2_digest: str | None = None,
+    q1_pin: str = SHARED_CLEAN_PIN,
+    q2_pin: str = SHARED_CLEAN_PIN,
+):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sif = tmp_path / "prepared" / "ubuntu2604.sif"
+    sif.parent.mkdir(parents=True, exist_ok=True)
+    sif.write_bytes(sif_bytes)
+    digest = "sha256:" + hashlib.sha256(sif_bytes).hexdigest()
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\nalpaka = "tok-alpaka"\n', encoding="utf-8")
+    q2_digest_line = (
+        f'image-digest = "{q2_digest}"\n' if q2_digest is not None else ""
+    )
+    text = f'''config-version = 2
+
+[auth]
+token_file = "{tokens}"
+
+[resource_pools.pool]
+max-active-jobs = 4
+max-total-nodes = 4
+max-total-gpus = 16
+max-total-cpus = 192
+max-total-memory = "1200000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+[targets.site]
+ssh_targets = ["site"]
+user = "site-login"
+container_user = "ubuntu"
+client_key = "{tmp_path / "client_key"}"
+route_host_key_sha256 = "{SHARED_ROUTE_PIN}"
+host_key_check = "on"
+job_transport = "mux"
+home_base = "{tmp_path / "homes"}"
+root_mode = "fakeroot"
+auto_connect = false
+
+[targets.site.bundle]
+source = "computemcp-container"
+provision-env = ["true"]
+
+[targets.site.container]
+runtime = "apptainer"
+storage-root = "{tmp_path / "storage"}"
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+build-location = "login"
+
+[targets.site.allocation]
+single-node = "gpu-proportional"
+multi-node = "full"
+max-nodes = 2
+
+[targets.site.slurm]
+resource-pool = "pool"
+default-queue = "gpu-v100"
+
+[targets.site.slurm.inspect]
+operations = ["partitions", "jobs"]
+fields = ["node-shapes"]
+
+[targets.site.slurm.sbatch]
+ntasks-per-node = 1
+
+[targets.site.slurm.sbatch.mapping]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.site.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.site.slurm.srun.mapping]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+
+[targets.site.environments.ubuntu2604]
+root_mode = "clean"
+clean-image = "{sif}"
+image-digest = "{digest}"
+container_user = "ubuntu"
+architecture = "x86_64"
+
+[targets.site.queues.gpu-h100]
+partition = "gpu-h100"
+account = "default"
+qos = "qos_default"
+default-environment = "ubuntu2604"
+default-time = "00:10:00"
+
+[targets.site.queues.gpu-h100.limits]
+nodes = 1
+time = "00:20:00"
+
+[targets.site.queues.gpu-h100.node]
+cpus = 192
+gpus = 8
+memory = "2112000M"
+
+[targets.site.queues.gpu-h100.environments.ubuntu2604]
+host_key_sha256 = "{q1_pin}"
+nodes = 1
+gpus-per-node = 1
+cpus-per-node = 16
+mem-per-node = "95000M"
+walltime = "00:10:00"
+
+[targets.site.queues.gpu-v100]
+partition = "gpu-v100"
+account = "default"
+qos = "qos_default"
+default-environment = "ubuntu2604"
+default-time = "00:10:00"
+
+[targets.site.queues.gpu-v100.limits]
+nodes = 1
+time = "00:20:00"
+
+[targets.site.queues.gpu-v100.node]
+cpus = 64
+gpus = 4
+memory = "380000M"
+
+[targets.site.queues.gpu-v100.environments.ubuntu2604]
+host_key_sha256 = "{q2_pin}"
+{q2_digest_line}nodes = 1
+gpus-per-node = 1
+cpus-per-node = 16
+mem-per-node = "95000M"
+walltime = "00:10:00"
+
+[clients.alpaka]
+label = "Alpaka"
+
+[clients.alpaka.access.site]
+max-jobs = 2
+
+[clients.alpaka.access.site.queues.gpu-h100]
+environments = ["ubuntu2604"]
+max-jobs = 2
+
+[clients.alpaka.access.site.queues.gpu-v100]
+environments = ["ubuntu2604"]
+max-jobs = 2
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text, encoding="utf-8")
+    config = load_config(path, token_file=str(tokens))
+    return path, config, config.targets["site"], sif, digest
+
+
+def _build_lines(tools) -> list[str]:
+    log = tools["log"]
+    if not log.exists():
+        return []
+    return [
+        line
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("apptainer build")
+    ]
+
+
+def _start_lines(tools) -> list[str]:
+    log = tools["log"]
+    if not log.exists():
+        return []
+    return [
+        line
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if "instance start" in line
+    ]
+
+
+def test_clean_sif_shared_two_queues_byte_identical_no_rebuild_and_reuse(tmp_path):
+    path, config, target, source_sif, digest = _shared_clean_config(tmp_path)
+    tools = _make_tools(tmp_path)
+    assert _build_lines(tools) == []
+
+    h100_plan = _plan(config, queue="gpu-h100", environment="ubuntu2604")
+    v100_plan = _plan(config, queue="gpu-v100", environment="ubuntu2604")
+    env_h100, settings_h100, _ = _env_for(
+        target, h100_plan, tmp_path, tools, job_id="h100-job1"
+    )
+    env_v100, settings_v100, _ = _env_for(
+        target, v100_plan, tmp_path, tools, job_id="v100-job1"
+    )
+    assert settings_h100["COMPUTEMCP_IMAGE_DIGEST"] == digest
+    assert settings_v100["COMPUTEMCP_IMAGE_DIGEST"] == digest
+    assert settings_h100["COMPUTEMCP_CLEAN_IMAGE"] == str(source_sif)
+    assert settings_v100["COMPUTEMCP_CLEAN_IMAGE"] == str(source_sif)
+
+    prepared_h100 = _prepare(env_h100, tmp_path, "h100-job1")
+    assert prepared_h100.returncode == 0, prepared_h100.stderr
+    layout_h100 = environment_deployment_layout(
+        target, "gpu-h100", "ubuntu2604", principal="alpaka"
+    )
+    base_h100 = Path(layout_h100.clean_image_target)
+    manifest_h100 = Path(layout_h100.manifest_path)
+    assert base_h100.is_file()
+    assert base_h100.read_bytes() == source_sif.read_bytes()
+    assert (base_h100.stat().st_mode & 0o777) == 0o444
+    assert not Path(layout_h100.private_sandbox).exists()
+    assert not Path(layout_h100.sandbox_template).exists()
+    assert _build_lines(tools) == []
+    payload_h100 = json.loads(manifest_h100.read_text(encoding="utf-8"))
+    assert payload_h100["root_mode"] == "clean"
+    assert payload_h100["image_digest"] == digest
+    assert payload_h100["source_identity"]["kind"] == "clean-sif"
+    assert payload_h100["source_identity"]["digest"] == digest
+    assert payload_h100["source_identity_verified"] is True
+    h100_bytes = base_h100.read_bytes()
+    h100_mtime = base_h100.stat().st_mtime_ns
+    h100_inode = base_h100.stat().st_ino
+    source_mtime = source_sif.stat().st_mtime_ns
+
+    prepared_v100 = _prepare(env_v100, tmp_path, "v100-job1")
+    assert prepared_v100.returncode == 0, prepared_v100.stderr
+    layout_v100 = environment_deployment_layout(
+        target, "gpu-v100", "ubuntu2604", principal="alpaka"
+    )
+    base_v100 = Path(layout_v100.clean_image_target)
+    manifest_v100 = Path(layout_v100.manifest_path)
+    assert layout_v100.clean_image_target != layout_h100.clean_image_target
+    assert base_v100.is_file()
+    assert base_v100.read_bytes() == source_sif.read_bytes() == h100_bytes
+    assert (base_v100.stat().st_mode & 0o777) == 0o444
+    assert not Path(layout_v100.private_sandbox).exists()
+    assert not Path(layout_v100.sandbox_template).exists()
+    assert _build_lines(tools) == []
+    payload_v100 = json.loads(manifest_v100.read_text(encoding="utf-8"))
+    assert payload_v100["root_mode"] == "clean"
+    assert payload_v100["image_digest"] == digest
+    assert payload_v100["source_identity"] == payload_h100["source_identity"]
+    assert payload_v100["source_identity_verified"] is True
+    # The first queue's immutable base was not rebuilt or recopied.
+    assert base_h100.stat().st_mtime_ns == h100_mtime
+    assert base_h100.stat().st_ino == h100_inode
+    assert base_h100.read_bytes() == h100_bytes
+    assert source_sif.stat().st_mtime_ns == source_mtime
+    assert (source_sif.stat().st_mode & 0o777) == 0o644
+
+    # Both queue environments start the immutable SIF with --writable-tmpfs and
+    # no writable sandbox; the second loop point has no build.
+    started_v100 = _start_container(
+        _settings_path_from(prepared_v100), env_v100, tmp_path
+    )
+    assert started_v100.returncode == 0, started_v100.stderr
+    try:
+        starts = _start_lines(tools)
+        assert starts
+        v100_start = starts[-1]
+        assert "--writable-tmpfs" in v100_start
+        assert "--fakeroot" in v100_start
+        assert " --writable " not in v100_start
+        assert str(base_v100) in v100_start
+        assert str(base_h100) not in v100_start
+    finally:
+        _kill_banner(Path(env_v100["COMPUTEMCP_STATE_DIR"]))
+    assert _build_lines(tools) == []
+    assert not Path(layout_v100.private_sandbox).exists()
+    assert base_h100.stat().st_mtime_ns == h100_mtime
+    v100_mtime = base_v100.stat().st_mtime_ns
+    v100_inode = base_v100.stat().st_ino
+
+    # A second job on the same queue reuses the materialized base verbatim:
+    # same inode and mtime, no rebuild, no sandbox, no source mutation.
+    reused_v100_env, _, _ = _env_for(
+        target, v100_plan, tmp_path, tools, job_id="v100-job2"
+    )
+    reused_v100 = _prepare(reused_v100_env, tmp_path, "v100-job2")
+    assert reused_v100.returncode == 0, reused_v100.stderr
+    assert base_v100.stat().st_ino == v100_inode
+    assert base_v100.stat().st_mtime_ns == v100_mtime
+    assert base_v100.read_bytes() == h100_bytes
+    assert _build_lines(tools) == []
+    assert not Path(layout_v100.private_sandbox).exists()
+    assert not Path(layout_v100.sandbox_template).exists()
+    assert source_sif.read_bytes() == h100_bytes
+    assert source_sif.stat().st_mtime_ns == source_mtime
+
+
+def test_clean_sif_shared_second_queue_digest_mismatch_fails_closed(tmp_path):
+    root = tmp_path / "digest-mismatch"
+    wrong = "sha256:" + "0" * 64
+    path, config, target, source_sif, digest = _shared_clean_config(
+        root, q2_digest=wrong
+    )
+    assert wrong != digest
+    plan = _plan(config, queue="gpu-v100", environment="ubuntu2604")
+    tools = _make_tools(root)
+    env, settings, _ = _env_for(
+        target, plan, root, tools, job_id="v100-bad-digest"
+    )
+    assert settings["COMPUTEMCP_IMAGE_DIGEST"] == wrong
+    rejected = _prepare(env, root, "v100-bad-digest")
+    assert rejected.returncode != 0
+    assert "digest mismatch" in rejected.stderr.lower()
+    layout = environment_deployment_layout(
+        target, "gpu-v100", "ubuntu2604", principal="alpaka"
+    )
+    assert not Path(layout.clean_image_target).exists()
+    assert not Path(layout.image_dir).exists()
+    assert not Path(layout.private_sandbox).exists()
+    assert _build_lines(tools) == []
+    assert source_sif.read_bytes() == b"shared immutable clean sif\n"
+    assert (source_sif.stat().st_mode & 0o777) == 0o644
+
+
+async def test_clean_sif_shared_host_key_pin_mismatch_rejected(tmp_path):
+    import dataclasses
+
+    asyncssh = pytest.importorskip("asyncssh")
+    from test_host_keys import LOCALHOST, RouteServer
+
+    from compute_mcp.bundle import environment_host_key_pin
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    server_key = asyncssh.generate_private_key("ssh-ed25519")
+    other_key = asyncssh.generate_private_key("ssh-ed25519")
+    shared_pin = server_key.get_fingerprint("sha256")
+    wrong_pin = other_key.get_fingerprint("sha256")
+    assert shared_pin != wrong_pin
+
+    root = tmp_path / "host-key"
+    _, config, target, source_sif, digest = _shared_clean_config(
+        root, q1_pin=shared_pin, q2_pin=wrong_pin
+    )
+    assert environment_host_key_pin(target, "gpu-h100", "ubuntu2604") == shared_pin
+    assert environment_host_key_pin(target, "gpu-v100", "ubuntu2604") == wrong_pin
+    recipe = target.environment_recipes["ubuntu2604"]
+    assert getattr(recipe, "host_key_sha256", None) is None
+    # The source SIF and digest are shared while the second queue pin differs.
+    for queue in ("gpu-h100", "gpu-v100"):
+        plan = _plan(config, queue=queue, environment="ubuntu2604")
+        assert plan.environment == "ubuntu2604"
+        assert plan.root_mode == "clean"
+
+    client_key = asyncssh.generate_private_key("ssh-ed25519")
+    Path(target.client_key).write_text(
+        client_key.export_private_key().decode("ascii"), encoding="ascii"
+    )
+    Path(target.client_key).chmod(0o600)
+
+    async with asyncssh.listen(
+        LOCALHOST,
+        0,
+        server_factory=RouteServer,
+        server_host_keys=[server_key],
+    ) as server:
+        backend = SSHBackend()
+        try:
+            dial_base = dataclasses.replace(
+                target,
+                container_user="ubuntu",
+                host_key_check="on",
+                host_key_algorithms=("ssh-ed25519",),
+                known_hosts=None,
+                interactive_auth=False,
+                auto_connect=False,
+            )
+            rejected_target = dataclasses.replace(
+                dial_base, host_key_sha256=wrong_pin
+            )
+            with pytest.raises(SSHError, match="Host key"):
+                await backend.connection(
+                    rejected_target, LOCALHOST, server.get_port()
+                )
+            accepted_target = dataclasses.replace(
+                dial_base, host_key_sha256=shared_pin
+            )
+            connection = await backend.connection(
+                accepted_target, LOCALHOST, server.get_port()
+            )
+            assert connection is not None
+        finally:
+            await backend.close_all()

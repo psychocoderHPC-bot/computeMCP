@@ -3105,3 +3105,308 @@ async def test_inspection_cursor_max_offset_cap_marks_incomplete(tmp_path):
     assert second_two.next_cursor is None
     assert second_two.incomplete is False
     assert "incomplete" not in second_two.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# two-queue clean target / multi-target inspection grants
+# ---------------------------------------------------------------------------
+
+
+def _v3b_multi_queue_raw():
+    raw = base_v2_raw()
+    target = raw["targets"]["rosi"]
+    pin = "SHA256:" + "Q" * 43
+    target["slurm"]["default-queue"] = "gpu-v100"
+    target["environments"]["ubuntu2604"] = {
+        "root_mode": "clean",
+        "clean-image": CLEAN_IMAGE,
+        "image-digest": IMAGE_DIGEST,
+        "container_user": "ubuntu",
+        "architecture": "x86_64",
+    }
+
+    def queue(name, cpus, gpus, memory):
+        return {
+            "partition": name,
+            "account": "default",
+            "qos": "qos_default",
+            "default-environment": "ubuntu2604",
+            "default-time": "00:10:00",
+            "limits": {"time": "00:20:00", "nodes": 1},
+            "node": {"cpus": cpus, "gpus": gpus, "memory": memory},
+            "environments": {
+                "ubuntu2604": {
+                    "host_key_sha256": pin,
+                    "nodes": 1,
+                    "gpus-per-node": 1,
+                    "cpus-per-node": 16,
+                    "mem-per-node": "95000M",
+                    "walltime": "00:10:00",
+                }
+            },
+        }
+
+    target["queues"] = {
+        "gpu-h100": queue("gpu-h100", 192, 8, "2112000M"),
+        "gpu-v100": queue("gpu-v100", 64, 4, "380000M"),
+        "gpu-v100-int": queue("gpu-v100-int", 64, 4, "380000M"),
+    }
+    raw["clients"] = {
+        "v3b": {
+            "token": "tok-v3b",
+            "access": {
+                "rosi": {
+                    "max-jobs": 2,
+                    "queues": {
+                        "gpu-h100": {
+                            "environments": ["ubuntu2604"],
+                            "max-jobs": 2,
+                            "associations": True,
+                        },
+                        "gpu-v100": {
+                            "environments": ["ubuntu2604"],
+                            "max-jobs": 2,
+                            "associations": True,
+                        },
+                    },
+                }
+            },
+        },
+        "v3b_int": {
+            "token": "tok-v3b-int",
+            "access": {
+                "rosi": {
+                    "max-jobs": 1,
+                    "queues": {
+                        "gpu-v100-int": {
+                            "environments": ["ubuntu2604"],
+                            "max-jobs": 1,
+                            "associations": True,
+                        }
+                    },
+                }
+            },
+        },
+        "outsider": {"token": "tok-outsider", "access": {}},
+    }
+    other = copy.deepcopy(target)
+    raw["targets"]["other"] = other
+    return raw
+
+
+def _v3b_partition_rows():
+    return [
+        node_record(
+            "gpu-h100",
+            node="gh001",
+            cpus=192,
+            memory_mib=2112000,
+            gres="gpu:h100:8",
+            gpus=[{"type": "h100", "count": 8}],
+            gpu_count=8,
+            partition_time_limit_minutes=2880,
+        ),
+        node_record(
+            "gpu-v100",
+            node="gv001",
+            cpus=48,
+            memory_mib=380000,
+            gres="gpu:v100:4",
+            gpus=[{"type": "v100", "count": 4}],
+            gpu_count=4,
+            partition_time_limit_minutes=2880,
+        ),
+        node_record(
+            "gpu-v100-int",
+            node="gv002",
+            cpus=64,
+            memory_mib=380000,
+            gres="gpu:v100:4",
+            gpus=[{"type": "v100", "count": 4}],
+            gpu_count=4,
+            partition_time_limit_minutes=600,
+        ),
+        node_record("hidden-part", node="secret01"),
+    ]
+
+
+def _v3b_assoc_rows():
+    return [
+        assoc_row(
+            "default",
+            partition="gpu-h100",
+            qos="qos_default",
+            default_qos="qos_default",
+            user="widera",
+        ),
+        assoc_row(
+            "default",
+            partition="gpu-v100",
+            qos="qos_default",
+            default_qos="qos_default",
+            user="widera",
+        ),
+        assoc_row(
+            "default",
+            partition="gpu-v100-int",
+            qos="qos_default",
+            default_qos="qos_default",
+            user="widera",
+        ),
+        assoc_row(
+            "default",
+            partition="hidden-part",
+            qos="qos_default",
+            default_qos="qos_default",
+            user="widera",
+        ),
+    ]
+
+
+async def test_two_queue_multi_target_grants_union_no_cross_leak_and_associations(
+    tmp_path,
+):
+    raw = _v3b_multi_queue_raw()
+    snap = snapshot_for(raw)
+    transport = StubTransport(
+        lambda target, request: (
+            result(_v3b_partition_rows())
+            if request.kind in ("partitions", "discover_partitions")
+            else result(_v3b_assoc_rows())
+            if request.kind == "own_associations"
+            else result()
+        )
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+
+    page = await env.service.inspect(
+        snap, "v3b", "rosi", "partitions", now=clock.now()
+    )
+    assert page.unavailable is False
+    rows = rows_by_partition(page.rows)
+    assert set(rows) == {"gpu-h100", "gpu-v100"}
+    assert set(page.selection["queues"]) == {"gpu-h100", "gpu-v100"}
+    for alias in ("gpu-h100", "gpu-v100"):
+        meta = page.selection["queues"][alias]
+        assert rows[alias]["queues"] == [alias]
+        assert set(meta["environments"]) == {"ubuntu2604"}
+        assert meta["default_environment"] == "ubuntu2604"
+        assert meta["runnable"] is True
+        assert meta["can_submit"] is True
+        assert meta["can_associate"] is True
+    dumped = json.dumps(page.to_dict(), sort_keys=True)
+    for hidden in (
+        "gpu-v100-int",
+        "hidden-part",
+        "secret01",
+        "development",
+        "q-v100",
+        "q-h100",
+    ):
+        assert hidden not in dumped
+    assert len(transport.calls) == 1
+    assert transport.calls[0].request.kind == "partitions"
+    _assert_no_protected_fields(page.to_dict())
+
+    calls = len(transport.calls)
+    discover = await env.service.inspect(
+        snap, "v3b", "rosi", "discover_partitions", now=clock.now()
+    )
+    assert set(rows_by_partition(discover.rows)) == {"gpu-h100", "gpu-v100"}
+    assert discover.selection["queues"] == page.selection["queues"]
+    assert len(transport.calls) == calls + 1
+    assert transport.calls[-1].request.kind == "discover_partitions"
+    assert "gpu-v100-int" not in json.dumps(discover.to_dict(), sort_keys=True)
+    assert "hidden-part" not in json.dumps(discover.to_dict(), sort_keys=True)
+
+    inventory = await env.service.inventory(snap, "v3b", "rosi", now=clock.now())
+    assert set(rows_by_partition(inventory.partitions)) == {
+        "gpu-h100",
+        "gpu-v100",
+    }
+    assert "gpu-v100-int" not in json.dumps(inventory.to_dict(), sort_keys=True)
+
+    calls = len(transport.calls)
+    for operation, kwargs in (
+        ("partitions", {"queue": "gpu-v100-int"}),
+        ("partitions", {"environment": "benchmark"}),
+        ("discover_partitions", {"partition": "gpu-v100-int"}),
+        ("discover_partitions", {"partition": "hidden-part"}),
+        ("discover_partitions", {"environment": "development"}),
+        ("own_associations", {"environment": "benchmark"}),
+        ("own_associations", {"partition": "gpu-v100-int"}),
+    ):
+        with pytest.raises(PolicyError) as exc:
+            await env.service.inspect(
+                snap, "v3b", "rosi", operation, now=clock.now(), **kwargs
+            )
+        assert exc.value.code == "not_found", (operation, kwargs)
+    assert len(transport.calls) == calls
+
+    for operation in ("discover_partitions", "own_associations"):
+        with pytest.raises(PolicyError) as exc:
+            await env.service.inspect(
+                snap,
+                "v3b",
+                "rosi",
+                operation,
+                queue="gpu-h100",
+                now=clock.now(),
+            )
+        assert exc.value.code == "invalid_request"
+    assert len(transport.calls) == calls
+
+    assoc = await env.service.inspect(
+        snap, "v3b", "rosi", "own_associations", now=clock.now()
+    )
+    assert {row["partition"] for row in assoc.rows} == {
+        "gpu-h100",
+        "gpu-v100",
+    }
+    assert set(assoc.selection["queues"]) == {"gpu-h100", "gpu-v100"}
+    assoc_dump = json.dumps(assoc.to_dict(), sort_keys=True)
+    for hidden in ("gpu-v100-int", "hidden-part", "secret01"):
+        assert hidden not in assoc_dump
+    _assert_no_protected_fields(assoc.to_dict())
+
+    calls = len(transport.calls)
+    assoc_h100 = await env.service.inspect(
+        snap,
+        "v3b",
+        "rosi",
+        "own_associations",
+        partition="gpu-h100",
+        now=clock.now(),
+    )
+    assert {row["partition"] for row in assoc_h100.rows} == {"gpu-h100"}
+    assert transport.calls[-1].request.filters.partition == "gpu-h100"
+    assert len(transport.calls) == calls + 1
+
+    # A principal granted only the third queue sees only that queue and row.
+    int_page = await env.service.inspect(
+        snap, "v3b_int", "rosi", "partitions", now=clock.now()
+    )
+    assert set(rows_by_partition(int_page.rows)) == {"gpu-v100-int"}
+    assert set(int_page.selection["queues"]) == {"gpu-v100-int"}
+    int_dump = json.dumps(int_page.to_dict(), sort_keys=True)
+    assert "gpu-h100" not in int_dump
+    assert '"gpu-v100"' not in int_dump
+    int_assoc = await env.service.inspect(
+        snap, "v3b_int", "rosi", "own_associations", now=clock.now()
+    )
+    assert {row["partition"] for row in int_assoc.rows} == {"gpu-v100-int"}
+
+    # An ungranted target and unknown principal are hidden before any RPC.
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as hidden_target:
+        await env.service.inspect(
+            snap, "v3b", "other", "partitions", now=clock.now()
+        )
+    assert hidden_target.value.code == "not_found"
+    with pytest.raises(PolicyError) as hidden_principal:
+        await env.service.inspect(
+            snap, "outsider", "rosi", "partitions", now=clock.now()
+        )
+    assert hidden_principal.value.code == "not_found"
+    assert len(transport.calls) == calls
