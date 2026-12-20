@@ -1560,6 +1560,35 @@ docker_install_entrypoint() {
     fi
 }
 
+# Resolve the CPU count for a Docker container.  An explicit ``container.cpus``
+# wins; otherwise the allocation/plan value, or the scheduler's own allocation
+# count inside a Slurm job without a rendered plan value.  Empty means no cap:
+# Docker omits ``--cpus`` and the container can use all host cores.
+docker_cpu_limit() {
+    local VALUE=""
+    if [ -n "$CONTAINER_CPUS" ]; then
+        printf '%s\n' "$CONTAINER_CPUS"
+        return 0
+    fi
+    if [ -n "${COMPUTEMCP_CPUS_PER_NODE:-}" ]; then
+        VALUE="$COMPUTEMCP_CPUS_PER_NODE"
+    elif [ -n "${SLURM_JOB_ID:-}" ]; then
+        VALUE="${SLURM_CPUS_ON_NODE:-}"
+        if [ -z "$VALUE" ] && [ -n "${SLURM_JOB_CPUS_PER_NODE:-}" ]; then
+            VALUE="${SLURM_JOB_CPUS_PER_NODE%%,*}"
+            VALUE="${VALUE%%(*}"
+        fi
+        # Preserve the conservative single-core cap for a Slurm allocation
+        # whose CPU count cannot be determined, instead of uncapping it.
+        [ -n "$VALUE" ] || VALUE=1
+    fi
+    if [ -n "$VALUE" ] && ! [[ "$VALUE" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid CPU count: $VALUE" >&2
+        return 2
+    fi
+    printf '%s\n' "$VALUE"
+}
+
 docker_create_container() {
     "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
         echo 'Missing derived Docker image; run build first.' >&2
@@ -1567,11 +1596,7 @@ docker_create_container() {
     }
     install_authorized_key
     local ARGS AGENT_UID AGENT_GID CPUS
-    CPUS="${COMPUTEMCP_CPUS_PER_NODE:-1}"
-    if ! { [[ "$CPUS" =~ ^[0-9]+$ ]] && (( CPUS > 0 )); }; then
-        echo "Invalid CPU count: $CPUS" >&2
-        exit 2
-    fi
+    CPUS="$(docker_cpu_limit)" || exit 2
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
     AGENT_GID="$(stat -c %g "$HOST_HOME")"
     printf 'Container home will use %s (uid:gid %s:%s)\n' "$HOST_HOME" "$AGENT_UID" "$AGENT_GID" >&2
@@ -1588,9 +1613,9 @@ docker_create_container() {
     elif [ -z "${COMPUTEMCP_MEMORY_PER_NODE_MIB+x}" ]; then
         ARGS+=(--memory 20G)
     fi
-    if [ -n "$CONTAINER_CPUS" ]; then
-        [ "$CONTAINER_CPUS" = 0 ] || ARGS+=(--cpus "$CONTAINER_CPUS")
-    else
+    # Empty or explicit 0 means no limit; omit --cpus so Docker keeps
+    # NanoCpus=0 and the container sees every host core.
+    if [ -n "$CPUS" ] && [ "$CPUS" != 0 ]; then
         ARGS+=(--cpus "$CPUS")
     fi
     if has_vendor nvidia; then ARGS+=(--gpus all); fi
@@ -1640,14 +1665,19 @@ docker_endpoint() {
 # 0, so "no limit" becomes the size of the host, and it refuses a memory limit
 # above the old swap limit, so both are set (twice the memory, as at creation).
 docker_update_limits() {
-    local CPUS="$CONTAINER_CPUS" MEMORY="$CONTAINER_MEMORY_MIB"
+    local CPUS MEMORY="$CONTAINER_MEMORY_MIB"
     local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
-    [ -n "$CPUS$MEMORY" ] || return 0
+    CPUS="$(docker_cpu_limit)" || return 2
     HAVE="$("${DOCKER_CMD[@]}" container inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$NAME")"
     read -r HAVE_CPUS HAVE_MEMORY <<< "$HAVE"
-    # A container created without a limit already has none.
-    if [ -n "$CPUS" ] && ! { [ "$CPUS" = 0 ] && [ "$HAVE_CPUS" = 0 ]; }; then
-        [ "$CPUS" != 0 ] || CPUS="$(getconf _NPROCESSORS_ONLN)"
+    # Unconfigured/unlimited CPUs (empty or 0) must not keep an older cap
+    # (for example a container created with the old one-core default).
+    if [ -z "$CPUS" ] || [ "$CPUS" = 0 ]; then
+        if [ "$HAVE_CPUS" != 0 ]; then
+            CPUS="$(getconf _NPROCESSORS_ONLN)"
+            [ "$HAVE_CPUS" = "$((CPUS * 1000000000))" ] || ARGS+=(--cpus "$CPUS")
+        fi
+    else
         [ "$HAVE_CPUS" = "$((CPUS * 1000000000))" ] || ARGS+=(--cpus "$CPUS")
     fi
     if [ -n "$MEMORY" ] && ! { [ "$MEMORY" = 0 ] && [ "$HAVE_MEMORY" = 0 ]; }; then
