@@ -1785,6 +1785,18 @@ def test_validate_overrides_and_build_plan_body_presence_contract():
         slurm_cli.build_plan_body(preset="legacy-a")
 
 
+def test_build_draft_body_rejects_empty_previous_draft_id():
+    for previous in ("", {"draft_id": ""}):
+        with pytest.raises(slurm_cli.InterfaceError) as excinfo:
+            slurm_cli.build_draft_body(
+                "gpu-long", "rosi-draft", previous=previous
+            )
+        assert excinfo.value.code == "invalid_request"
+    assert slurm_cli.build_draft_body(
+        "gpu-long", "rosi-draft", previous="draft-" + "a" * 24
+    )["previous"] == "draft-" + "a" * 24
+
+
 def test_build_sbatch_test_body_preserves_explicit_null_selector_keys():
     draft = "draft-" + "a" * 24
     for raw in (

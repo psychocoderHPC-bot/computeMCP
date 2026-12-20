@@ -334,7 +334,11 @@ def validate_association(association: object) -> dict[str, object] | None:
 
 
 def _validate_previous(previous: object) -> object:
-    if previous is None or isinstance(previous, str):
+    if previous is None:
+        return None
+    if isinstance(previous, str):
+        if not previous:
+            raise _invalid("previous draft_id must be a non-empty string")
         return previous
     if not isinstance(previous, Mapping):
         raise _invalid("previous must be a draft id or reference object")
