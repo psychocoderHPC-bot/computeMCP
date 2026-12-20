@@ -36,13 +36,13 @@ input, for example `connect --2fa myTargetHost`. `open` accepts `--2fa` too.
 `refresh`, `shared`, and `sbatch` have no `--2fa` and only work while the
 target already has a live connection.
 
-The console `approve` does not grant access directly; it prints a concrete
-`computeMCP-gatewayctl approve <request-id> --access-target '<target>'` command
-built from the pending request's target names (or the
-`<target>` placeholder when the request named none or `*`). The console
-`enrollments` command prints the same suggested
-`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
-command for each pending request. Use the operator CLI with an explicit access
+The console `approve` does not grant access directly; it prints two suggested
+commands built from the pending request's target names: shorthand
+`computeMCP-gatewayctl approve <request-id> --access-target hal,rosi` (or the
+`'<target>'` placeholder when the request named none or `*`) and explicit
+defaults repeating `--access-target TARGET=max-jobs=1` per target. The console
+`enrollments` command prints the same suggestions for each pending request. Use
+the operator CLI with an explicit access
 tree (or edit the client access tree and reload) after reviewing the request.
 A bare `computeMCP-gatewayctl approve <request-id>` without an access tree
 fails locally with structured error output and exit 2 plus an example command
@@ -308,8 +308,8 @@ token. `reload` is what a running gateway then needs to see the new file.
 `--bootstrap` and `--add-target` accept only config v2 (gateway
 `--config-version` accepts only 2), support deterministic JSON/TOML answers via
 `COMPUTEMCP_SETUP_ANSWERS`, exit 2 on malformed answer files/values or an
-aborted wizard, and bootstrap prints the explicit `--access-json` approval
-command. Configuration writers (append client/include/token helpers, enrollment
+aborted wizard, and bootstrap prints the shorthand `--access-target` approval
+command (complex trees use `--access-json`). Configuration writers (append client/include/token helpers, enrollment
 approval/deny, pin updates, draft installer apply and the setup/add-target
 writers) share the persistent sidecar `<config>.lock` (token files use
 `<token>.lock`); failed writes restore bytes and keep the lock file so flock
@@ -953,10 +953,13 @@ optional `code:` (for example `cursor_max_offset_exceeded`) and `next_cursor:`
   and `client <name>` identity fields (`name`, `label`, `token fp`,
   `allow_all`, `admin`, `targets`, `sessions`). No hidden names, pins,
   protected paths or internal deployment identity are printed.
-- `approve` accepts access-tree flags (`--access-target`,
-  `--access-environment`, `--access-queue-max-jobs`, `--access-queue-test`,
+- `approve` accepts access-tree flags (`--access-target TARGET` or
+  comma-separated `TARGET,TARGET` for defaults `max-jobs=1` with no queues or
+  environments, `--access-target TARGET=OPTIONS`, `--access-environment`,
+  `--access-queue-max-jobs`, `--access-queue-test`,
   `--access-queue-associations`, `--access-queue-shared-use`,
-  `--access-environment-limit`, or `--access-json JSON`/`--access JSON`).
+  `--access-environment-limit`, or `--access-json JSON`/`--access JSON` for
+  complex trees).
   The removed `--job-limit` flag and v1 grant flags are not accepted. Approval
   requires a human operator and writes an explicit `access` payload to the
   gateway, which reloads and returns applied rights.
@@ -1307,7 +1310,7 @@ plaintext token in the tokens file).
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
 | `enrollments` | List live PENDING/APPROVED enrollment requests with a STATUS column plus bounded terminal history (admin) |
-| `approve <request-id>` | Approve an enrollment with an explicit access tree (admin): `--access-json`/`--access` or `--access-*` tree flags plus optional `--resource-limit` (whole-MiB memory strings accepted; unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts rejected); approval requires a human operator and never sets `admin` |
+| `approve <request-id>` | Approve an enrollment with an explicit access tree (admin): shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults `max-jobs=1`, no queues or environments), `--access-target TARGET=OPTIONS`, other `--access-*` tree flags, or `--access-json`/`--access` for complex trees, plus optional `--resource-limit` (whole-MiB memory strings accepted; unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts rejected); approval requires a human operator and never sets `admin` |
 | `deny <request-id>` | Deny an enrollment (admin) |
 
 On multi-job targets a detached ready job reports `detached: true` while its
@@ -1479,7 +1482,7 @@ Flow:
 inside the Terok container                     gateway host (operator)
 ---------------------------------------------  ----------------------------------
 computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
-  |  POST /v1/enroll {client_id, targets}       computeMCP-gatewayctl approve <id> --access-json ...
+  |  POST /v1/enroll {client_id, targets}       computeMCP-gatewayctl approve <id> --access-target <target>
   |  (request queued, pending operator)          -> mint token, append
   |  GET /v1/enroll/<id>  (poll, X-Enroll-Secret) [clients.<id>] + tokens.toml,
   |<------ {status: approved, token} --------     reload
@@ -1492,17 +1495,19 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
   `[clients.<id>]` entry once approved.
 - **Approval on the host**: a human operator action only. `computeMCP-gatewayctl
   enrollments` lists live PENDING and APPROVED requests with a STATUS column plus
-  bounded terminal history and prints a concrete suggested
-  `computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
-  command for each pending request (request target names, or the `<target>`
-  placeholder when none or `*`); `approve <request-id>` or `deny <request-id>`
-  decides. Approval requires an explicit access tree via `--access-json JSON`
-  or repeated `--access-*` flags; bootstrap guidance prints the approve command
-  with an explicit `--access-json` tree (for example
-  `approve <request-id> --access-json '{"rosi":{"max-jobs":1,"queues":{"gpu":{"environments":["development"],"max-jobs":1}}}}'`). The console lists requests, supports `deny`, and prints
-  a concrete
-  `computeMCP-gatewayctl approve <request-id> --access-target TARGET` command for
-  approval; it does not grant access itself.
+  bounded terminal history and prints two suggested commands for each pending
+  request from its requested target names: shorthand
+  `computeMCP-gatewayctl approve <request-id> --access-target hal,rosi` (or the
+  `'<target>'` placeholder when none or `*`) and explicit defaults repeating
+  `--access-target TARGET=max-jobs=1` per target; `approve <request-id>` or
+  `deny <request-id>` decides. Approval requires an explicit access tree via
+  shorthand `--access-target TARGET[,TARGET...]` (defaults `max-jobs=1`, no
+  queues/environments), explicit `--access-target TARGET=...` or repeated
+  `--access-*` flags, or `--access-json JSON` for complex trees (for example
+  `approve <request-id> --access-json '{"rosi":{"max-jobs":1,"queues":{"gpu":{"environments":["development"],"max-jobs":1}}}}'`).
+  Bootstrap guidance prints the shorthand approve command. The console lists
+  requests, supports `deny`, and prints the same shorthand and explicit-default
+  commands for approval; it does not grant access itself.
   A bare `approve <request-id>` without an access tree (or `--resource-limit`
   without access flags) fails locally with a structured error and exit 2 plus
   an example command before any HTTP request is sent; the gateway HTTP 400

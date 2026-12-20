@@ -12885,7 +12885,7 @@ class Gateway:
             banner += (
                 "\nEnrollment is enabled: list requests with 'enrollments' and "
                 "approve them with 'computeMCP-gatewayctl approve <id> "
-                "--access-json ...'."
+                "--access-target <target>'."
             )
         print(banner)
         try:
@@ -13036,7 +13036,7 @@ class Gateway:
         elif cmd == "enrollments":
             self._print_enrollments()
         elif cmd == "approve":
-            from .control import _suggested_approve_command
+            from .control import _suggested_approve_commands
 
             request_id = args[0] if args else "<request-id>"
             targets: tuple[str, ...] | None = None
@@ -13047,10 +13047,16 @@ class Gateway:
                     pending = None
                 if pending is not None:
                     targets = pending.targets
+            shorthand, explicit = _suggested_approve_commands(
+                request_id, targets
+            )
             print(
                 "approval requires an access tree; run "
-                f"{_suggested_approve_command(request_id, targets)} "
+                f"{shorthand} "
                 "(the console does not grant access itself)"
+            )
+            print(
+                "  or with explicit default limits: " + explicit
             )
         elif cmd == "deny":
             if not args:
@@ -13114,7 +13120,7 @@ class Gateway:
             )
 
     def _print_enrollments(self) -> None:
-        from .control import _suggested_approve_command
+        from .control import _suggested_approve_commands
 
         pending = self.enrollments.list_pending()
         if not pending:
@@ -13128,10 +13134,10 @@ class Gateway:
             )
         for r in pending:
             if r.status == PENDING:
-                print(
-                    "approve: "
-                    + _suggested_approve_command(r.request_id, r.targets)
-                )
+                for command in _suggested_approve_commands(
+                    r.request_id, r.targets
+                ):
+                    print("approve: " + command)
 
     async def _console_enrollment(self, action: str, request_id: str) -> None:
         try:
@@ -13712,7 +13718,8 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
     print(
         "\nAlternatively, a container can request its own token interactively with\n"
         "  computeMCP-handshake <client-id> --port <gateway port> [--system hal,fwk394]\n"
-        "and approve it with 'computeMCP-gatewayctl approve <id> --access-json ...'."
+        "and approve it with "
+        "'computeMCP-gatewayctl approve <id> --access-target <target>'."
     )
     return 0
 

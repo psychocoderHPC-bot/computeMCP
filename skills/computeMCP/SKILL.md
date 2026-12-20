@@ -151,8 +151,10 @@ computeMCP-handshake <project-id> --port <gateway-port> [--system myTargetHost]
 
 It queues a request; a human must approve it **on the gateway host, not inside
 this container** with an explicit config v2 access tree, for example
-`computeMCP-gatewayctl approve <request-id> --access-target myTargetHost=max-jobs=1`
-(or the console `approve <request-id>` with the same access tree; see
+`computeMCP-gatewayctl approve <request-id> --access-target myTargetHost`
+(or explicit defaults `--access-target myTargetHost=max-jobs=1`; comma-separated
+targets are accepted and complex trees still use `--access-json`; the console
+`approve <request-id>` prints both suggestions; see
 `--access-target`/`--access-environment`/`--access-environment-limit`/
 `--access-json` flags in section 1.3). Tell the human the request id and that it
 is waiting; approval never grants admin and never elevates the client. On
@@ -596,7 +598,8 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   config-write, install, unredacted export, host pin enrollment or reload
   tools.
   Operator-only commands:
-  `approve REQUEST_ID --access-target ... --access-environment ...
+  `approve REQUEST_ID --access-target TARGET[,TARGET...] ...
+  --access-environment ...
   --access-queue-max-jobs ... --access-queue-test ... --access-queue-associations
   ... --access-queue-shared-use ... --access-environment-limit ...` (or
   `--access-json`, optional `--resource-limit`), plus `--environment` on

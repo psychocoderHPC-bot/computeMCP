@@ -402,12 +402,12 @@ targets (stale gateway), the note suggests `computeMCP-gatewayctl reload`.
 **Enrollment.** Human operator approval requires an explicit `access` tree (and
 optional `resource_limits`); the unauthenticated request cannot request `admin`
 or grants. `computeMCP-gatewayctl enrollments` lists live PENDING/APPROVED
-requests with a STATUS column plus bounded terminal history and prints a
-concrete suggested
-`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
-command for each pending request (target names from the request, or the
-`<target>` placeholder when it named none or `*`); the console prints the same
-suggestion and supports `deny`. A bare `approve <request-id>`
+requests with a STATUS column plus bounded terminal history and prints two
+suggested commands for each pending request from its target names: shorthand
+`computeMCP-gatewayctl approve <request-id> --access-target hal,rosi` (or the
+`'<target>'` placeholder when it named none or `*`) plus explicit defaults
+repeating `--access-target TARGET=max-jobs=1` per target; the console prints
+the same suggestions and supports `deny`. A bare `approve <request-id>`
 without an access tree (or `--resource-limit` without access flags) fails
 locally with a structured error on stderr and exit 2, including an example
 command, instead of posting an empty body; the gateway HTTP 400 remains
@@ -1213,7 +1213,7 @@ a specific config value or blocks the whole request.
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
 | `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Validate the full v2 config/include graph with temporary placeholder tokens before minting, generate `sha256:` hashes for every configured client (including included files), write them to OUT (or the default token path) atomically under `<token>.lock` with mode 0600, print the plaintext tokens once, and exit without binding. |
-| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), default interactive enrollment (`[server] allow_enrollment`) to yes, write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, print the explicit `--access-json` approval command, and exit. Malformed answer files/values or aborted prompts exit 2. |
+| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), default interactive enrollment (`[server] allow_enrollment`) to yes, write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, print the shorthand `--access-target` approval command, and exit. Malformed answer files/values or aborted prompts exit 2. |
 | `--config-version VERSION` | optional | 2 | With `--bootstrap`, schema version to write; only 2 is accepted (any other value is a parser error). |
 | `--config-version VERSION` | optional | `2` | With `--bootstrap`, the config schema version to write. Only `2` is accepted (`choices=(2,)`); any other value is rejected by argparse (exit 2), and the setup writer also rejects versions other than 2. |
 | `--config-dir DIR` | optional | directory of `--config` | Location to write into when `--bootstrap` runs. |
@@ -1324,7 +1324,9 @@ in the terminal payload and audit log. The HTTP route is
 `POST /v1/jobs/{job_id}/release`.
 
 `approve` requires an explicit access tree and accepts `--access-json JSON`
-(alias `--access`), `--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+(alias `--access`) for complex trees, shorthand `--access-target TARGET` or
+comma-separated `TARGET,TARGET` (defaults: `max-jobs=1`, no queues or
+environments), or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
 `--access-environment TARGET:QUEUE:ENV`,
 `--access-queue-max-jobs TARGET:QUEUE=N`,
 `--access-queue-test TARGET:QUEUE=BOOL`,
@@ -1346,10 +1348,11 @@ out-of-range counts. A value of `0` disables private submissions at that scope.
 Grants are never widened by token rotation or reload. A concurrent claim or
 approval of the same request returns 409 `EnrollmentBusy`; the `enrollments`
 command lists live PENDING/APPROVED requests with STATUS plus bounded terminal
-history and prints a concrete suggested
-`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
-command for each pending request (request target names, or the `<target>`
-placeholder when none or `*`). The console `approve` prints an explicit concrete approval command and does not grant access itself.
+history and prints two suggested commands for each pending request from its
+target names: shorthand `--access-target TARGET[,TARGET...]` (or the `'<target>'`
+placeholder when none or `*`) and explicit defaults repeating
+`--access-target TARGET=max-jobs=1` per target. The console `approve` prints the
+same suggestions and does not grant access itself.
 
 The interactive gateway console offers `open`, `shared`, `sbatch`,
 `jobs [target]`, `job <job-id>`, `job-cancel <job-id>`, `enrollments`,

@@ -313,21 +313,25 @@ computeMCP-handshake myTaskName --port 2222 --system myTargetHost
 ### 7. Gateway host - approve
 
 ```bash
-computeMCP-gatewayctl enrollments            # prints a suggested approve command per pending request
+computeMCP-gatewayctl enrollments            # prints two suggested approve commands per pending request
+computeMCP-gatewayctl approve <request-id> --access-target myTargetHost
 computeMCP-gatewayctl approve <request-id> \
-    --access-target myTargetHost=max-jobs=1
+    --access-target myTargetHost=max-jobs=1  # explicit defaults
 ```
 
-`computeMCP-gatewayctl enrollments` prints a concrete suggested
-`computeMCP-gatewayctl approve <request-id> --access-target myTargetHost`
-command for each pending request using its requested target names, or an
-`--access-target '<target>'` placeholder when the request named no target or `*`. The
-gateway console prints the same suggestion. Approval requires an explicit
+`computeMCP-gatewayctl enrollments` prints two suggested commands for each
+pending request using its requested target names: shorthand
+`computeMCP-gatewayctl approve <request-id> --access-target hal,rosi`
+(comma-separated for multiple targets) and explicit defaults
+`--access-target hal=max-jobs=1 --access-target rosi=max-jobs=1`, or an
+`--access-target '<target>'` placeholder when the request named no target or `*`.
+The gateway console prints the same suggestions. Approval requires an explicit
 config v2 access tree; a bare `approve <request-id>` grants nothing and fails
 locally before any HTTP call with a structured error on stderr (exit 2) and an
 example command; the gateway HTTP 400 remains authoritative for API callers.
 Use repeatable
-`--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+`--access-target TARGET` or comma-separated `--access-target TARGET,TARGET`
+(defaults: `max-jobs=1`, no queues/environments) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
 `--access-environment TARGET:QUEUE:ENV`,
 `--access-queue-max-jobs TARGET:QUEUE=N`,
 `--access-queue-test/-associations/-shared-use TARGET:QUEUE=BOOL`,
@@ -1305,7 +1309,7 @@ partition.
   `admin` and request-level quota flags are not accepted. A bare `approve`
   without an access tree fails locally with a structured error (exit 2) and an
   example command before contacting the gateway; the gateway HTTP 400 remains
-  authoritative. `enrollments` and the console print a concrete suggested approval command for pending requests.
+  authoritative. `enrollments` and the console print shorthand and explicit-default suggested approval commands for pending requests.
   Capabilities add `capability_version=2`, `queue_environments`,
   `config_versions = [2]` and `environment_support`; helpers without it fail
   closed with `unsupported`.

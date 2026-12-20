@@ -21,6 +21,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -259,16 +260,23 @@ async def _run(args: argparse.Namespace) -> int:
     created = await _request_enrollment(base, args.client_id, targets, args.label, 30.0)
     request_id = created["request_id"]
     secret = created["poll_secret"]
-    example_target = (
-        targets[0] if targets and targets[0] != "*" else "<target>"
+    concrete_targets = [
+        target for target in targets if target and target != "*"
+    ]
+    example_targets = concrete_targets or ["<target>"]
+    shorthand_targets = shlex.quote(",".join(example_targets))
+    explicit_targets = " ".join(
+        "--access-target " + shlex.quote(f"{target}=max-jobs=1")
+        for target in example_targets
     )
-    access_example = json.dumps({example_target: {}})
     print(
         f"\nRequest queued: {request_id}\n"
         "Approve it with the operator CLI (an access tree is required):\n"
         f"    computeMCP-gatewayctl enrollments\n"
         f"    computeMCP-gatewayctl approve {request_id} "
-        f"--access-json '{access_example}'\n"
+        f"--access-target {shorthand_targets}\n"
+        f"    computeMCP-gatewayctl approve {request_id} "
+        f"{explicit_targets}\n"
         "\nWaiting for approval ",
         end="",
         flush=True,

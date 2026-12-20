@@ -2269,30 +2269,60 @@ async def test_console_enrollments_and_approve_print_explicit_command():
     assert (
         "computeMCP-gatewayctl",
         "approve",
+        pending.request_id,
+        "--access-target",
+        "hal=max-jobs=1",
+    ) in parsed
+    assert (
+        "computeMCP-gatewayctl",
+        "approve",
         empty.request_id,
         "--access-target",
         "<target>",
     ) in parsed
+    assert (
+        "computeMCP-gatewayctl",
+        "approve",
+        empty.request_id,
+        "--access-target",
+        "<target>=max-jobs=1",
+    ) in parsed
 
-    def _parse_console_approve(output: str) -> tuple[list[str], str]:
-        line = output.strip()
+    def _parse_console_approve(
+        output: str,
+    ) -> tuple[list[str], list[str], str]:
+        lines = [line for line in output.strip().splitlines() if line.strip()]
+        line = lines[0]
         prefix = "approval requires an access tree; run "
         suffix = " (the console does not grant access itself)"
         assert line.startswith(prefix), line
         assert line.endswith(suffix), line
-        return shlex.split(line[len(prefix): -len(suffix)]), line
+        second_prefix = "  or with explicit default limits: "
+        assert len(lines) == 2 and lines[1].startswith(second_prefix), lines
+        return (
+            shlex.split(line[len(prefix): -len(suffix)]),
+            shlex.split(lines[1][len(second_prefix):]),
+            line,
+        )
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         await gw._console_command(f"approve {pending.request_id}")
     out = buf.getvalue()
-    tokens, line = _parse_console_approve(out)
+    tokens, explicit, line = _parse_console_approve(out)
     assert tokens == [
         "computeMCP-gatewayctl",
         "approve",
         pending.request_id,
         "--access-target",
         "hal",
+    ]
+    assert explicit == [
+        "computeMCP-gatewayctl",
+        "approve",
+        pending.request_id,
+        "--access-target",
+        "hal=max-jobs=1",
     ]
     assert "does not grant access" in line
     assert pending.status == "pending"
@@ -2301,13 +2331,20 @@ async def test_console_enrollments_and_approve_print_explicit_command():
     with contextlib.redirect_stdout(buf):
         await gw._console_command("approve")
     out = buf.getvalue()
-    tokens, _ = _parse_console_approve(out)
+    tokens, explicit, _ = _parse_console_approve(out)
     assert tokens == [
         "computeMCP-gatewayctl",
         "approve",
         "<request-id>",
         "--access-target",
         "<target>",
+    ]
+    assert explicit == [
+        "computeMCP-gatewayctl",
+        "approve",
+        "<request-id>",
+        "--access-target",
+        "<target>=max-jobs=1",
     ]
 
     # A request id with a shell quote still roundtrips via shlex.
@@ -2319,13 +2356,20 @@ async def test_console_enrollments_and_approve_print_explicit_command():
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         await gw._console_command(f"approve {quoted_id}")
-    tokens, _ = _parse_console_approve(buf.getvalue())
+    tokens, explicit, _ = _parse_console_approve(buf.getvalue())
     assert tokens == [
         "computeMCP-gatewayctl",
         "approve",
         quoted_id,
         "--access-target",
         "hal",
+    ]
+    assert explicit == [
+        "computeMCP-gatewayctl",
+        "approve",
+        quoted_id,
+        "--access-target",
+        "hal=max-jobs=1",
     ]
 
 
