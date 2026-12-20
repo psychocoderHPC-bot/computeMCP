@@ -2016,6 +2016,42 @@ async def test_clients_endpoint_admin_only_and_lists_acl(monkeypatch):
         await client.close()
 
 
+async def test_admin_without_access_tree_cannot_see_or_use_targets():
+    raw = {
+        "config-version": 2,
+        "clients": {
+            "admin": {"token": "admin-token", "admin": True, "access": {}},
+        },
+        "targets": {
+            "hal": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
+            }
+        },
+    }
+    gw = Gateway(parse_config(raw))
+    client = await make_client(gw)
+    try:
+        # Admin authorization still works for admin-only routes.
+        resp = await client.get("/v1/clients", headers=auth("admin-token"))
+        assert resp.status == 200
+        # But admin = true never widens target access: empty access hides it.
+        resp = await client.get("/v1/targets", headers=auth("admin-token"))
+        assert resp.status == 200
+        assert (await resp.json())["targets"] == []
+        resp = await client.get("/v1/targets/hal", headers=auth("admin-token"))
+        assert resp.status == 404
+        principal = gw.auth.authenticate_bearer("Bearer admin-token")
+        assert principal.is_admin is True
+        assert gw._client_may_access_target(principal, "hal") is False
+    finally:
+        await client.close()
+
+
 async def test_admin_sees_all_sessions_but_client_only_own(monkeypatch):
     gw = make_gateway()
 
@@ -2173,6 +2209,67 @@ async def test_console_clients_and_actions(monkeypatch):
     with contextlib.redirect_stdout(buf):
         await gw._console_command("client-refresh alpaka")
     assert calls == ["hal"], calls
+
+
+async def test_console_enrollments_and_approve_print_explicit_command():
+    import contextlib
+    import io
+
+    raw = {
+        "config-version": 2,
+        "server": {"allow_enrollment": True},
+        "clients": {
+            "admin": {"token": "admin-token", "admin": True, "access": {"hal": {}}},
+        },
+        "targets": {
+            "hal": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
+            }
+        },
+    }
+    gw = Gateway(parse_config(raw))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, "127.0.0.1")
+    empty, _ = gw.enrollments.create("wildci", ("*",), None, "127.0.0.1")
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command("enrollments")
+    out = buf.getvalue()
+    assert "REQUEST" in out and "STATUS" in out
+    assert pending.request_id in out
+    assert (
+        f"computeMCP-gatewayctl approve {pending.request_id} "
+        "--access-json '{\"hal\": {}}'"
+    ) in out
+    assert (
+        f"computeMCP-gatewayctl approve {empty.request_id} "
+        "--access-json '{\"<target>\": {}}'"
+    ) in out
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command(f"approve {pending.request_id}")
+    out = buf.getvalue()
+    assert (
+        f"computeMCP-gatewayctl approve {pending.request_id} "
+        "--access-json '{\"hal\": {}}'"
+    ) in out
+    assert "does not grant access" in out
+    assert pending.status == "pending"
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command("approve")
+    out = buf.getvalue()
+    assert (
+        "computeMCP-gatewayctl approve <request-id> "
+        "--access-json '{\"<target>\": {}}'"
+    ) in out
 
 
 async def test_console_target_commands_without_argument_print_usage():

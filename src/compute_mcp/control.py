@@ -28,9 +28,10 @@ import json
 import logging
 import math
 import os
+import shlex
 import sys
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import aiohttp
@@ -97,6 +98,84 @@ def _quote_path(value: object) -> str:
 def _approval_error(message: str) -> InterfaceError:
     """Local approval validation error (structured JSON, exit 2)."""
     return InterfaceError("invalid_request", message)
+
+
+def _suggested_approve_command(
+    request_id: object, targets: Sequence[str] | None = None
+) -> str:
+    """Build an explicit access-tree approval command for operator guidance."""
+    concrete = [
+        str(target) for target in (targets or ()) if str(target) and str(target) != "*"
+    ]
+    tree = {target: {} for target in concrete} if concrete else {"<target>": {}}
+    access_json = json.dumps(tree)
+    raw_id = str(request_id)
+    request_token = (
+        "<request-id>" if raw_id == "<request-id>" else shlex.quote(raw_id)
+    )
+    return (
+        f"computeMCP-gatewayctl approve {request_token} "
+        f"--access-json {shlex.quote(access_json)}"
+    )
+
+
+def _target_visibility_hint(
+    config: GatewayConfig,
+    args: argparse.Namespace,
+    targets: object,
+    *,
+    only_if_empty: bool,
+) -> str | None:
+    """Explain locally configured targets hidden from the caller's ACL."""
+    if getattr(args, "json", False):
+        return None
+    configured = [
+        str(name) for name in (getattr(config, "targets", None) or {})
+    ]
+    if not configured:
+        return None
+    visible = {
+        str(entry.get("name"))
+        for entry in (targets or ())
+        if isinstance(entry, Mapping) and entry.get("name") is not None
+    }
+    hidden = [name for name in configured if name not in visible]
+    if not hidden:
+        return None
+    if only_if_empty and visible:
+        return None
+    client_id = getattr(args, "client", None) or "admin"
+    clients = getattr(config, "clients", None) or {}
+    client_cfg = clients.get(client_id) if isinstance(clients, Mapping) else None
+    is_admin = bool(getattr(client_cfg, "admin", False))
+    if is_admin:
+        example = hidden[0]
+        return (
+            f"note: local config defines target(s) not visible to client "
+            f"{client_id!r}: {', '.join(hidden)}. admin = true does not grant "
+            f"target access; add an entry under "
+            f"[clients.{client_id}.access.{example}] (for example max-jobs = 1) "
+            "and run 'computeMCP-gatewayctl reload'."
+        )
+    return (
+        f"note: {len(hidden)} target(s) in the local config are not visible to "
+        f"client {client_id!r}. admin = true does not grant target access; add "
+        "[clients.<id>.access.<target>] and run 'computeMCP-gatewayctl reload'."
+    )
+
+
+def _emit_target_visibility_hint(
+    config: GatewayConfig,
+    args: argparse.Namespace,
+    targets: object,
+    *,
+    only_if_empty: bool = False,
+) -> None:
+    hint = _target_visibility_hint(
+        config, args, targets, only_if_empty=only_if_empty
+    )
+    if hint:
+        print(hint)
 
 
 def _resolve_gateway(config: GatewayConfig, override: str | None) -> str:
@@ -1502,6 +1581,9 @@ async def _run(args: argparse.Namespace) -> int:
         if cmd == "targets":
             body = await control.request("GET", "/v1/targets")
             _emit(args, body, lambda b: "\n".join(t["name"] for t in b["targets"]))
+            _emit_target_visibility_hint(
+                config, args, body.get("targets"), only_if_empty=True
+            )
         elif cmd == "status":
             if getattr(args, "target", None):
                 target = _checked_selector(args.target)
@@ -1516,6 +1598,7 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 body = await control.request("GET", "/v1/targets")
                 _emit_status(args, body)
+                _emit_target_visibility_hint(config, args, body.get("targets"))
         elif cmd == "clients":
             body = await control.request("GET", "/v1/clients")
             _emit_clients(args, body)
@@ -1547,9 +1630,17 @@ async def _run(args: argparse.Namespace) -> int:
             access_present = _has_access_grant_flags(args)
             try:
                 resource_limits = _parse_resource_limits(args)
-                if not access_present and resource_limits is not None:
+                if not access_present:
+                    if resource_limits is not None:
+                        raise _approval_error(
+                            "--resource-limit requires access grant flags; "
+                            "approval requires an explicit access tree. Example: "
+                            + _suggested_approve_command(args.request_id)
+                        )
                     raise _approval_error(
-                        "--resource-limit requires access grant flags"
+                        "approval requires an explicit access tree; pass "
+                        "--access-json or --access-target. Example: "
+                        + _suggested_approve_command(args.request_id)
                     )
                 payload: dict = {}
                 if access_present:
@@ -2643,6 +2734,13 @@ def _render_enrollments(body: dict) -> str:
             f"{','.join(r['targets']) or '-':<28}"
             f"{r.get('status') or '-':<10}{r.get('source') or '-'}"
         )
+    for r in pending:
+        status = r.get("status") or "pending"
+        if status == "pending":
+            lines.append(
+                "approve: "
+                + _suggested_approve_command(r["request_id"], r.get("targets"))
+            )
     return "\n".join(lines)
 
 

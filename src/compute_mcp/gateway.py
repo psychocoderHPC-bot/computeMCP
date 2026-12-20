@@ -12926,7 +12926,7 @@ class Gateway:
                 "clients | client <name> | client-refresh <name> | "
                 "client-connect <name> | client-stop <name> | client-kill <name> |\n"
                 "sessions [target] | close-session <id> |\n"
-                "enrollments | deny <id> | quit"
+                "enrollments | approve [<id>] | deny <id> | quit"
             )
         elif cmd == "targets":
             for name in self.config.targets:
@@ -13028,9 +13028,21 @@ class Gateway:
         elif cmd == "enrollments":
             self._print_enrollments()
         elif cmd == "approve":
+            from .control import _suggested_approve_command
+
+            request_id = args[0] if args else "<request-id>"
+            targets: tuple[str, ...] | None = None
+            if args:
+                try:
+                    pending = self.enrollments.get_by_id(args[0])
+                except EnrollmentError:
+                    pending = None
+                if pending is not None:
+                    targets = pending.targets
             print(
                 "approval requires an access tree; run "
-                "'computeMCP-gatewayctl approve <request-id> --access-json ...'"
+                f"'{_suggested_approve_command(request_id, targets)}' "
+                "(the console does not grant access itself)"
             )
         elif cmd == "deny":
             if not args:
@@ -13094,6 +13106,8 @@ class Gateway:
             )
 
     def _print_enrollments(self) -> None:
+        from .control import _suggested_approve_command
+
         pending = self.enrollments.list_pending()
         if not pending:
             print("no pending enrollment requests")
@@ -13104,6 +13118,12 @@ class Gateway:
                 f"{r.request_id:<14}{r.status:<10}{r.client_id:<22}"
                 f"{','.join(r.targets) or '-':<28}{r.source or '-'}"
             )
+        for r in pending:
+            if r.status == PENDING:
+                print(
+                    "approve: "
+                    + _suggested_approve_command(r.request_id, r.targets)
+                )
 
     async def _console_enrollment(self, action: str, request_id: str) -> None:
         try:

@@ -183,6 +183,88 @@ async def test_status_separates_long_columns(monkeypatch, capsys, console):
     assert long.split()[:4] == [name, "connected", route, "-"]
 
 
+async def test_status_diagnoses_configured_targets_hidden_by_acl(
+    monkeypatch, capsys
+):
+    cfg = make_config(
+        targets={
+            "hal": {"native_access": True},
+            "rosi": {"native_access": True},
+        }
+    )
+    await _run_control(monkeypatch, ["status"], {"targets": []}, cfg=cfg)
+    out = capsys.readouterr().out
+    assert "admin = true does not grant target access" in out
+    assert "[clients.admin.access.hal]" in out
+    assert "computeMCP-gatewayctl reload" in out
+    assert "rosi" in out
+
+    # --json keeps the raw payload clean.
+    await _run_control(monkeypatch, ["--json", "status"], {"targets": []}, cfg=cfg)
+    assert json.loads(capsys.readouterr().out) == {"targets": []}
+
+
+async def test_targets_diagnoses_empty_hidden_targets_only_when_empty(
+    monkeypatch, capsys
+):
+    cfg = make_config(
+        targets={
+            "hal": {"native_access": True},
+            "rosi": {"native_access": True},
+        }
+    )
+    await _run_control(monkeypatch, ["targets"], {"targets": []}, cfg=cfg)
+    out = capsys.readouterr().out
+    assert "not visible to client 'admin'" in out
+    assert "[clients.admin.access.hal]" in out
+
+    # A partially visible target list is not empty; no extra diagnostic.
+    await _run_control(
+        monkeypatch,
+        ["targets"],
+        {"targets": [{"name": "hal", "state": "disconnected"}]},
+        cfg=cfg,
+    )
+    out = capsys.readouterr().out
+    assert "hal" in out
+    assert "admin = true" not in out
+
+
+async def test_status_visibility_hint_does_not_leak_names_to_non_admin(
+    monkeypatch, capsys
+):
+    raw = {
+        "config-version": 2,
+        "server": {"listen": "127.0.0.1", "port": 2222},
+        "clients": {
+            "alpaka": {
+                "token": "x",
+                "access": {"hal": {}},
+            },
+            "admin": {
+                "token": "y",
+                "admin": True,
+                "access": {"hal": {}},
+            },
+        },
+        "targets": {
+            "hal": {"native_access": True},
+            "hidden-target": {"native_access": True},
+        },
+    }
+    cfg = parse_config(raw)
+    await _run_control(
+        monkeypatch,
+        ["--client", "alpaka", "status"],
+        {"targets": [{"name": "hal", "state": "disconnected"}]},
+        cfg=cfg,
+    )
+    out = capsys.readouterr().out
+    assert "not visible to client 'alpaka'" in out
+    assert "hidden-target" not in out
+    assert "admin = true does not grant target access" in out
+
+
 async def test_control_status_target_detail(monkeypatch, capsys):
     status = {
         "name": "hal",
@@ -1220,6 +1302,41 @@ def test_render_enrollments_labels_live_status():
     )
     assert "STATUS" in text
     assert "approved" in text
+    assert "computeMCP-gatewayctl approve" not in text
+
+
+def test_render_enrollments_suggests_explicit_approval_command():
+    from compute_mcp.control import _render_enrollments
+
+    text = _render_enrollments(
+        {
+            "pending": [
+                {
+                    "request_id": "req-hal",
+                    "client_id": "ci",
+                    "targets": ["hal", "rosi"],
+                    "status": "pending",
+                    "source": "10.0.0.1",
+                },
+                {
+                    "request_id": "req-empty",
+                    "client_id": "ci2",
+                    "targets": ["*"],
+                    "status": "pending",
+                    "source": "10.0.0.2",
+                },
+            ]
+        }
+    )
+    assert "REQUEST" in text and "STATUS" in text
+    assert (
+        "computeMCP-gatewayctl approve req-hal "
+        "--access-json '{\"hal\": {}, \"rosi\": {}}'"
+    ) in text
+    assert (
+        "computeMCP-gatewayctl approve req-empty "
+        "--access-json '{\"<target>\": {}}'"
+    ) in text
 
 
 async def test_control_job_release_sends_reason_evidence_and_confirmation(
@@ -1334,13 +1451,44 @@ def test_control_approve_rejects_removed_job_limit_flag():
         )
 
 
-async def test_control_approve_without_limits_sends_no_body(monkeypatch):
-    calls, _ = await _run_control(
-        monkeypatch,
-        ["approve", "req"],
-        {"request_id": "req", "client_id": "alpaka"},
-    )
-    assert calls == [("POST", "/v1/enroll-requests/req/approve", None)]
+async def test_control_approve_without_access_tree_exits_locally(
+    monkeypatch, capsys
+):
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+    import compute_mcp.control as control_mod
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    args = build_parser().parse_args(["--config", "x.toml", "approve", "req"])
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    payload = json.loads(err)
+    assert payload["code"] == "invalid_request"
+    message = payload["message"]
+    assert "explicit access tree" in message
+    assert "computeMCP-gatewayctl approve req --access-json" in message
+    assert "--access-target" in message
+    assert calls == []
 
 
 async def test_control_approve_invalid_access_grant_exits(monkeypatch):
@@ -1378,14 +1526,13 @@ async def test_control_approve_leading_dash_request_id_paths(monkeypatch):
         ["approve", "--request-id", "-abc_def"],
         ["approve", "--request-id=-abc_def"],
     ):
-        calls, _ = await _run_control(
-            monkeypatch,
-            argv,
-            {"request_id": "-abc_def", "client_id": "alpaka"},
-        )
-        assert calls == [
-            ("POST", "/v1/enroll-requests/-abc_def/approve", None)
-        ]
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_control(
+                monkeypatch,
+                argv,
+                {"request_id": "-abc_def", "client_id": "alpaka"},
+            )
+        assert excinfo.value.code == 2
 
 
 async def test_control_approve_leading_dash_with_access_grant(monkeypatch):
@@ -2136,6 +2283,7 @@ async def test_control_approve_local_validation_is_structured_exit_2(
     monkeypatch.setattr(control_mod, "Control", NoCall)
 
     argv_cases = (
+        ["approve", "req"],
         ["approve", "req", "--resource-limit", "pool-only"],
         ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
         ["approve", "req", "--access-target", "rosi=bogus=1"],
