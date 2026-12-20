@@ -18,7 +18,11 @@ import pytest
 from compute_mcp.slurm_draft import (
     SchedulerTestResult,
     _MAX_ESTIMATED_START_EPOCH,
+    _classify_diagnostic,
+    _is_gpu_representation_rejection,
+    _map_remote_result,
     _sanitize_diagnostics,
+    _test_result_evidence,
 )
 
 OBSERVED = "2023-11-14T22:13:20Z"
@@ -207,3 +211,166 @@ def test_scheduler_test_result_estimated_start_bound():
                 plan_digest="sha256:" + "0" * 64,
                 estimate_status=invalid_status,
             )
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            "sbatch: Job 4242 to start at 2026-12-17T12:00:00 "
+            "in partition gpu-v100-int",
+            None,
+        ),
+        (
+            "sbatch: Job 4242 to start at 2026-12-17T12:00:00 "
+            "in partition gpu-h100",
+            None,
+        ),
+        (
+            "sbatch: Job 4242 to start at 2026-12-17T12:00:00 "
+            "in partition gpu-invalid",
+            None,
+        ),
+        ("gpu-v100-int", None),
+        (
+            "sbatch: warning: test-only wrapper notice "
+            "in partition gpu-v100-int",
+            "scheduler_warning",
+        ),
+        (
+            "sbatch: error: Invalid partition gpu-v100-int",
+            "invalid_partition",
+        ),
+        (
+            "sbatch: error: Invalid generic resource (gres) specification",
+            "unsupported_gres",
+        ),
+        ("unsupported gres gpu:a100:2", "unsupported_gres"),
+        (
+            "sbatch: error: Invalid --gpus-per-node option",
+            "unsupported_gres",
+        ),
+        ("sbatch: error: Invalid gres specification", "unsupported_gres"),
+        ("sbatch: error: Invalid account", "invalid_account"),
+        ("sbatch: error: Invalid qos specification", "invalid_qos"),
+        ("sbatch: error: Invalid memory specification", "invalid_memory"),
+        (
+            "sbatch: error: Invalid --cpus-per-task",
+            "invalid_cpu",
+        ),
+        ("sbatch: error: Invalid time limit", "time_limit"),
+        ("sbatch: error: Invalid partition batch-x", "invalid_partition"),
+    ],
+)
+def test_diagnostic_classification_ignores_gpu_partition_names(
+    line, expected
+):
+    assert _classify_diagnostic(line) == expected
+
+
+def test_passed_gpu_test_only_estimate_has_no_diagnostics_or_switch():
+    plan_digest = "sha256:" + "0" * 64
+    estimate_line = (
+        "sbatch: Job 4242 to start at 2026-12-17T12:00:00 "
+        "in partition gpu-v100-int"
+    )
+    result = SimpleNamespace(
+        status="ok",
+        code="test_passed",
+        parser_version="sbatch-delimited-v1",
+        records=(
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "diagnostics": [estimate_line],
+                "estimated_start": 1797508800,
+                "estimate_status": "parsed",
+            },
+        ),
+    )
+    mapped = _map_remote_result(
+        result,
+        plan_digest=plan_digest,
+        now=1797508800.0,
+        expected_parser_version="sbatch-delimited-v1",
+    )
+    assert mapped.status == "passed"
+    assert mapped.diagnostics == ()
+    assert mapped.estimated_start == 1797508800
+    assert mapped.estimate_status == "parsed"
+    evidence = _test_result_evidence(mapped)
+    assert not _is_gpu_representation_rejection(evidence)
+    # Legacy stored evidence from the buggy revision must not switch either.
+    assert not _is_gpu_representation_rejection(
+        {
+            "status": "passed",
+            "policy_valid": True,
+            "code": "unsupported_gres",
+            "diagnostics": [{"code": "unsupported_gres"}],
+        }
+    )
+    for non_rejected in ("inconclusive", "unsupported"):
+        assert not _is_gpu_representation_rejection(
+            {
+                "status": non_rejected,
+                "diagnostics": [{"code": "unsupported_gres"}],
+            }
+        )
+
+
+def test_real_gres_rejection_detection_and_failed_diagnostics():
+    plan_digest = "sha256:" + "0" * 64
+    result = SimpleNamespace(
+        status="rejected",
+        code="scheduler_rejected",
+        parser_version="sbatch-delimited-v1",
+        records=(
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 1,
+                "diagnostics": [
+                    "sbatch: error: Invalid generic resource "
+                    "(gres) specification",
+                    None,
+                    42,
+                ],
+            },
+        ),
+    )
+    mapped = _map_remote_result(
+        result,
+        plan_digest=plan_digest,
+        now=1797508800.0,
+        expected_parser_version="sbatch-delimited-v1",
+    )
+    assert mapped.status == "rejected"
+    payload = [dict(entry) for entry in mapped.diagnostics]
+    assert {"code": "scheduler_rejected"} in payload
+    assert {"code": "unsupported_gres"} in payload
+    assert {"exit_status": "1"} in payload
+    evidence = _test_result_evidence(mapped)
+    assert _is_gpu_representation_rejection(evidence)
+    assert _is_gpu_representation_rejection(
+        {
+            "status": "rejected",
+            "code": "unsupported_gres",
+            "diagnostics": [{"code": "unsupported_gres"}],
+        }
+    )
+    assert not _is_gpu_representation_rejection(
+        {
+            "status": "rejected",
+            "code": "scheduler_rejected",
+            "diagnostics": [{"code": "scheduler_rejected"}],
+        }
+    )
+    assert not _is_gpu_representation_rejection(
+        {
+            "status": "rejected",
+            "code": "invalid_partition",
+            "diagnostics": [{"code": "invalid_partition"}],
+        }
+    )
+    assert not _is_gpu_representation_rejection(None)
