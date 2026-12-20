@@ -188,8 +188,9 @@ async def test_http_job_release_acl_body_order_and_conflicts(tmp_path):
             )
             assert non_admin.status == 403, await non_admin.text()
 
-            # Scoped admin cannot touch a target outside its ACL. Foreign and
-            # unknown ids look identical, and ACL already wins over body parse.
+            # Admins have target access to every configured target. Unknown
+            # ids still return 404 before body parsing, including for the
+            # scoped-admin client that previously could not see ros2.
             for kwargs in (
                 {"json": {"reason": "operator cleanup"}},
                 {"data": "{not-json", "headers": {
@@ -201,18 +202,12 @@ async def test_http_job_release_acl_body_order_and_conflicts(tmp_path):
                 request_headers = request_kwargs.pop(
                     "headers", H.auth("tok-scoped")
                 )
-                denied = await client.post(
-                    f"/v1/jobs/{job_id}/release",
+                missing = await client.post(
+                    "/v1/jobs/" + "job-" + "0" * 32 + "/release",
                     headers=request_headers,
                     **request_kwargs,
                 )
-                assert denied.status == 404, await denied.text()
-            missing = await client.post(
-                "/v1/jobs/" + "job-" + "0" * 32 + "/release",
-                headers=H.auth("tok-scoped"),
-                json={"reason": "operator cleanup"},
-            )
-            assert missing.status == 404
+                assert missing.status == 404, await missing.text()
             assert store.load_record(job_id).state != jobcore.TERMINAL
 
             # In-ACL admin reaches body validation.
@@ -280,7 +275,7 @@ async def test_http_job_release_acl_body_order_and_conflicts(tmp_path):
             )
             allowed = await client.post(
                 f"/v1/jobs/{job_id}/release",
-                headers=admin,
+                headers=H.auth("tok-scoped"),
                 json={"reason": "operator cleanup"},
             )
             assert allowed.status == 200, await allowed.text()
@@ -739,13 +734,7 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
         async with Q.running_client(env.gw) as client:
             for suffix in ("export", "installer-preview", "installer-apply"):
                 path = f"/v1/targets/rosi2/drafts/draft-x/{suffix}"
-                hidden = await client.post(
-                    path,
-                    headers=Q.auth("tok-scoped-admin"),
-                    json={"revision": 1},
-                )
-                assert hidden.status == 404, (path, await hidden.text())
-                assert (await hidden.json())["code"] == "not_found"
+                # Admin target access covers ros2, so body parsing runs.
                 malformed = await client.post(
                     path,
                     headers={
@@ -754,13 +743,23 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
                     },
                     data="{not-json",
                 )
-                assert malformed.status == 404, (path, await malformed.text())
+                assert malformed.status == 400, (path, await malformed.text())
+                assert (await malformed.json())["code"] == "invalid_request"
                 unknown = await client.post(
                     f"/v1/targets/absent/drafts/draft-x/{suffix}",
                     headers=Q.auth("tok-scoped-admin"),
                     json={"revision": 1},
                 )
                 assert unknown.status == 404
+                unknown_malformed = await client.post(
+                    f"/v1/targets/absent/drafts/draft-x/{suffix}",
+                    headers={
+                        **Q.auth("tok-scoped-admin"),
+                        "Content-Type": "application/json",
+                    },
+                    data="{not-json",
+                )
+                assert unknown_malformed.status == 404
     finally:
         await env.gw.stop()
 
@@ -807,13 +806,15 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
         async with H.running_client(gateway) as client:
             for suffix in ("export", "installer-preview", "installer-apply"):
                 path = f"/v1/targets/gpu03/drafts/draft-x/{suffix}"
+                # Admin target access covers gpu03; the non-Slurm target is
+                # rejected before body parsing instead of hidden by ACL.
                 denied = await client.post(
                     path,
                     headers=H.auth("scoped-token"),
                     json={"revision": 1},
                 )
-                assert denied.status == 404, (path, await denied.text())
-                assert (await denied.json())["code"] == "not_found"
+                assert denied.status == 409, (path, await denied.text())
+                assert (await denied.json())["code"] == "unsupported"
                 malformed = await client.post(
                     path,
                     headers={
@@ -822,7 +823,7 @@ async def test_http_scoped_admin_draft_routes_acl_before_body(tmp_path):
                     },
                     data="{not-json",
                 )
-                assert malformed.status == 404, (path, await malformed.text())
+                assert malformed.status == 409, (path, await malformed.text())
     finally:
         await gateway.stop()
 
