@@ -1403,9 +1403,12 @@ def build_server(client: GatewayClient) -> MCPServer:
     async def computeMCP_session_close(
         session_id: str, job_id: str | None = None
     ) -> dict:
-        """Close a PTY session (terminates the remote process).
+        """Close a PTY session and wait for the remote process to exit.
 
-        `job_id`, when supplied, must match the session's job.
+        `job_id`, when supplied, must match the session's job. The call
+        succeeds only after the remote SSH session channel is confirmed
+        closed; a timeout or close error is reported instead of claiming the
+        session closed.
         """
         params = {"job_id": job_id} if job_id else None
         segment = _local_validate(

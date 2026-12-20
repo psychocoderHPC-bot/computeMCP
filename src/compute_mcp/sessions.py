@@ -36,6 +36,10 @@ JobAuthorizer = Callable[[str, str], Awaitable[bool]]
 # raises JobAccessError (or SessionNotFound) when revoked.
 AccessRecheck = Callable[[], Awaitable[None]]
 
+# Bounded graceful-close and abort-confirmation windows for a PTY session.
+SESSION_CLOSE_TIMEOUT = 3.0
+SESSION_CLOSE_ABORT_TIMEOUT = 2.0
+
 
 class SessionError(RuntimeError):
     pass
@@ -51,6 +55,91 @@ class SessionNotFound(SessionError):
 
 class SessionForbidden(SessionError):
     pass
+
+
+class SessionCloseError(SSHError):
+    """The remote PTY session did not confirm channel closure."""
+
+
+def _close_process_transport(process) -> None:
+    """Request session-channel closure, falling back for test doubles."""
+    close = getattr(process, "close", None)
+    if callable(close):
+        close()
+        return
+    channel = getattr(process, "channel", None)
+    channel_close = getattr(channel, "close", None)
+    if callable(channel_close):
+        channel_close()
+        return
+    terminate = getattr(process, "terminate", None)
+    if callable(terminate):
+        terminate()
+
+
+def _abort_process_transport(process) -> None:
+    """Immediately close the session channel when graceful close stalls."""
+    channel = getattr(process, "channel", None)
+    abort = getattr(channel, "abort", None)
+    if callable(abort):
+        abort()
+        return
+    abort = getattr(process, "abort", None)
+    if callable(abort):
+        abort()
+        return
+    kill = getattr(process, "kill", None)
+    if callable(kill):
+        kill()
+        return
+    close = getattr(process, "close", None)
+    if callable(close):
+        close()
+        return
+    terminate = getattr(process, "terminate", None)
+    if callable(terminate):
+        terminate()
+
+
+async def _close_remote_process(process) -> None:
+    """Close a PTY process and wait for confirmed channel shutdown.
+
+    ``terminate()`` sends an SSH SIGNAL TERM request. Interactive shells ignore
+    SIGTERM and some SSH servers do not implement the request, so the channel
+    stays open and the remote shell remains alive. Closing the SSH session
+    channel makes sshd close the PTY and HUP the shell; an abort escalation
+    sends an immediate CHANNEL_CLOSE even if buffered input blocks a graceful
+    close. A stalled or failed wait is reported, never treated as closed.
+    """
+    with contextlib.suppress(Exception):
+        _close_process_transport(process)
+    wait_error: Exception | None = None
+    try:
+        await asyncio.wait_for(
+            process.wait_closed(), timeout=SESSION_CLOSE_TIMEOUT
+        )
+        return
+    except asyncio.TimeoutError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - surfaced as a close failure
+        wait_error = exc
+    with contextlib.suppress(Exception):
+        _abort_process_transport(process)
+    try:
+        await asyncio.wait_for(
+            process.wait_closed(), timeout=SESSION_CLOSE_ABORT_TIMEOUT
+        )
+        return
+    except asyncio.TimeoutError:
+        if wait_error is not None:
+            raise SessionCloseError(
+                f"remote PTY close failed: {wait_error}"
+            ) from wait_error
+        raise SessionCloseError("remote PTY close timed out") from None
+    except Exception as exc:  # noqa: BLE001 - surfaced as a close failure
+        raise SessionCloseError(
+            f"remote PTY close failed: {exc}"
+        ) from exc
 
 
 class SessionManager:
@@ -155,8 +244,15 @@ class SessionManager:
         reason: str = "closed",
     ) -> None:
         for session, reader in list(detached):
-            with contextlib.suppress(Exception):
+            try:
                 await self._finish_session_close(session, reader, reason)
+            except Exception as exc:  # noqa: BLE001 - bulk cleanup continues
+                log.warning(
+                    "session %s close failed (%s): %s",
+                    session.id,
+                    reason,
+                    exc,
+                )
 
     async def revoke_clients(
         self, client_ids: Iterable[str], reason: str = "access changed"
@@ -174,15 +270,38 @@ class SessionManager:
         if reader is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await reader
-        with contextlib.suppress(Exception):
-            session.process.terminate()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(session.process.wait_closed(), timeout=3)
+        close_error: SessionCloseError | None = None
+        try:
+            await _close_remote_process(session.process)
+        except SessionCloseError as exc:
+            close_error = exc
         if session.dedicated_conn is not None:
             conn = session.dedicated_conn
             session.dedicated_conn = None
-            with contextlib.suppress(Exception):
-                await self.backend.close_connection(conn)
+            try:
+                await asyncio.wait_for(
+                    self.backend.close_connection(conn),
+                    timeout=SESSION_CLOSE_TIMEOUT,
+                )
+            except Exception as exc:  # noqa: BLE001 - connection cleanup
+                log.warning(
+                    "session %s dedicated connection close failed: %s",
+                    session.id,
+                    exc,
+                )
+            if close_error is not None:
+                # Tearing down a dedicated connection also closes its channel;
+                # confirm before reporting a close failure.
+                try:
+                    await asyncio.wait_for(
+                        session.process.wait_closed(),
+                        timeout=SESSION_CLOSE_ABORT_TIMEOUT,
+                    )
+                except Exception:
+                    raise close_error
+                close_error = None
+        if close_error is not None:
+            raise close_error
         log.info("session %s closed (%s)", session.id, reason)
 
     # -- operations --------------------------------------------------------
@@ -214,10 +333,10 @@ class SessionManager:
 
     @staticmethod
     async def _discard_process(process: asyncssh.SSHClientProcess) -> None:
-        with contextlib.suppress(BaseException):
-            process.terminate()
-        with contextlib.suppress(BaseException):
-            await asyncio.wait_for(process.wait_closed(), timeout=3)
+        try:
+            await _close_remote_process(process)
+        except SessionCloseError as exc:
+            log.warning("failed to close discarded PTY process: %s", exc)
 
     async def create(
         self,
@@ -518,7 +637,17 @@ class SessionManager:
                 now = time.time()
                 for session_id, session in list(self._sessions.items()):
                     if now - session.last_activity > self.config.idle_timeout:
-                        with contextlib.suppress(SessionError):
-                            await self.close(session_id, owner=None, reason="idle timeout")
+                        try:
+                            await self.close(
+                                session_id, owner=None, reason="idle timeout"
+                            )
+                        except SessionError:
+                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning(
+                                "idle session %s close failed: %s",
+                                session_id,
+                                exc,
+                            )
         except asyncio.CancelledError:
             raise
