@@ -70,6 +70,7 @@ jobs:
           python -m pytest -q \
             tests/test_allocation.py \
             tests/test_config.py \
+            tests/test_config_reload_offline.py \
             tests/test_config_v2.py \
             tests/test_presets.py \
             tests/test_presets_config_v2.py \
@@ -121,6 +122,7 @@ jobs:
             tests/test_gateway_production.py \
             tests/test_gateway_reconciliation.py \
             tests/test_gateway_reload_routes.py \
+            tests/test_gateway_restart_open_refresh.py \
             tests/test_gateway_v2.py \
             tests/test_jobs.py \
             tests/test_jobs_hardening.py \
@@ -163,6 +165,7 @@ jobs:
             tests/test_bundle.py \
             tests/test_bundle_v2.py \
             tests/test_capability_gates.py \
+            tests/test_docker_device_args_offline.py \
             tests/test_environment_deployment.py \
             tests/test_environments.py \
             tests/test_fake_slurm.py \
@@ -171,7 +174,9 @@ jobs:
             tests/test_host_keys.py \
             tests/test_inspect_binding_projection.py \
             tests/test_managed_binding_helpers.py \
+            tests/test_minimal_target_add.py \
             tests/test_mux_helper.py \
+            tests/test_mux_maxsessions_bootstrap.py \
             tests/test_mux_protocol.py \
             tests/test_provision_e2e.py \
             tests/test_provision_shell.py \
@@ -183,6 +188,7 @@ jobs:
             tests/test_ssh_agent.py \
             tests/test_ssh_backend.py \
             tests/test_tunnel.py \
+            tests/test_wizard_live_matrix_offline.py \
             tests/test_wizard_target_usability.py
 
   integration:
