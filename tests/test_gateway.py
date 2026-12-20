@@ -888,6 +888,70 @@ async def test_dedicated_session_closes_connection_on_close(monkeypatch):
         await client.close()
 
 
+async def test_session_close_timeout_returns_502_not_closed(monkeypatch):
+    from compute_mcp import sessions as sessions_module
+
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    gw = make_gateway()
+
+    class StuckStdout:
+        async def read(self, size=-1):
+            await asyncio.Event().wait()
+
+    class StuckProcess:
+        stdin = type("S", (), {"write": lambda self, d: None})()
+        channel = type("C", (), {"change_terminal_size": lambda self, c, r: None})()
+        exit_status = None
+        stdout = StuckStdout()
+
+        def terminate(self):
+            return None
+
+        async def wait_closed(self):
+            await asyncio.Event().wait()
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    async def fake_create(conn, cwd, columns, rows, term="xterm-256color"):
+        return StuckProcess()
+
+    monkeypatch.setattr(gw.sessions, "provider", fake_provider)
+    monkeypatch.setattr(gw.backend, "create_session", fake_create)
+
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/sessions",
+            headers=auth("alpaka-token"),
+            json={"target": "hal"},
+        )
+        assert resp.status == 200, await resp.text()
+        sid = (await resp.json())["session_id"]
+
+        resp = await asyncio.wait_for(
+            client.delete(
+                f"/v1/sessions/{sid}", headers=auth("alpaka-token")
+            ),
+            timeout=5,
+        )
+        assert resp.status == 502, await resp.text()
+        assert "timed out" in (await resp.text()).lower()
+        assert gw.sessions.list("alpaka") == []
+
+        resp = await client.delete(
+            f"/v1/sessions/{sid}", headers=auth("alpaka-token")
+        )
+        assert resp.status == 404
+    finally:
+        await client.close()
+
+
 async def test_upload_endpoint_streams_body_to_sftp(monkeypatch):
     gw = make_gateway()
     stored = bytearray()

@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import asyncio
 
+import asyncssh
 import pytest
 
+from compute_mcp import sessions as sessions_module
 from compute_mcp.config import SessionConfig, TargetConfig, TransportConfig
 from compute_mcp.files import JOB_ACCESS_DENIED_MESSAGE, JobAccessError
-from compute_mcp.sessions import SessionError, SessionManager
+from compute_mcp.sessions import SessionError, SessionManager, SessionNotFound
+from compute_mcp.ssh_backend import SSHBackend, SSHError
 
 pytestmark = pytest.mark.asyncio
 
@@ -328,3 +331,357 @@ async def test_session_operations_recheck_authorization_before_use():
     assert session.process.stdin.written == []
     assert session.process.channel.sizes == []
     await _cleanup(harness)
+
+
+class _CloseChannel:
+    """PTY channel exposing terminal resize and channel close/abort."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.sizes = []
+
+    def change_terminal_size(self, columns, rows):
+        self.sizes.append((columns, rows))
+
+    def close(self):
+        self.owner.close()
+
+    def abort(self):
+        self.owner.abort()
+
+
+class _IgnoringSigtermProcess:
+    """Model an interactive bash over OpenSSH.
+
+    SIGTERM is ignored; only closing/aborting the SSH session channel (which
+    closes the remote PTY and sends SIGHUP) ends the shell.
+    """
+
+    def __init__(self, *, close_works=True, abort_works=True, wait_error=None):
+        self.stdout = _BlockingStdout()
+        self.stdin = _Stdin()
+        self.channel = _CloseChannel(self)
+        self.exit_status = None
+        self.terminated = 0
+        self.close_calls = 0
+        self.abort_calls = 0
+        self.alive = True
+        self._closed = asyncio.Event()
+        self.close_works = close_works
+        self.abort_works = abort_works
+        self.wait_error = wait_error
+
+    def terminate(self):
+        # Interactive bash ignores SIGTERM; an ignored SSH signal request must
+        # not be mistaken for a closed remote session.
+        self.terminated += 1
+
+    def _finish(self):
+        self.alive = False
+        self._closed.set()
+
+    def close(self):
+        self.close_calls += 1
+        if self.close_works:
+            self._finish()
+
+    def abort(self):
+        self.abort_calls += 1
+        if self.abort_works:
+            self._finish()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+        if self.wait_error is not None:
+            raise self.wait_error
+
+
+def _use_process(harness, process):
+    async def create_session(conn, cwd, columns, rows):
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        return process
+
+    harness.backend.create_session = create_session
+
+
+async def test_close_confirms_remote_shell_exit_via_channel_close():
+    harness = Harness()
+    process = _IgnoringSigtermProcess()
+    _use_process(harness, process)
+    session = await harness.create()
+    sid = session.id
+
+    await asyncio.wait_for(harness.manager.close(sid, owner="c"), timeout=5)
+
+    assert process.alive is False
+    assert process.close_calls + process.abort_calls >= 1
+    assert harness.manager.list("c") == []
+    assert harness.manager._sessions == {}
+    assert harness.manager._readers == {}
+    # Repeated close keeps the existing not-found idempotence contract.
+    with pytest.raises(SessionNotFound):
+        await harness.manager.close(sid, owner="c")
+
+
+async def test_close_timeout_is_reported_not_suppressed(monkeypatch):
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    harness = Harness()
+    process = _IgnoringSigtermProcess(
+        close_works=False, abort_works=False
+    )
+    _use_process(harness, process)
+    session = await harness.create()
+
+    with pytest.raises(SSHError) as info:
+        await asyncio.wait_for(
+            harness.manager.close(session.id, owner="c"), timeout=5
+        )
+    assert "timed out" in str(info.value).lower()
+    assert process.alive is True
+    assert process.terminated == 0
+    assert session.id not in harness.manager._sessions
+
+
+async def test_close_wait_error_is_reported_not_suppressed(monkeypatch):
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    harness = Harness()
+    process = _IgnoringSigtermProcess(
+        wait_error=OSError("channel wait failed")
+    )
+    _use_process(harness, process)
+    session = await harness.create()
+
+    with pytest.raises(SSHError) as info:
+        await asyncio.wait_for(
+            harness.manager.close(session.id, owner="c"), timeout=5
+        )
+    assert "channel wait failed" in str(info.value)
+    assert session.id not in harness.manager._sessions
+
+
+async def test_discard_process_closes_channel_when_sigterm_ignored():
+    harness = Harness()
+    process = _IgnoringSigtermProcess()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def paused_create(conn, cwd, columns, rows):
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        entered.set()
+        await release.wait()
+        return process
+
+    harness.backend.create_session = paused_create
+    allowed = {"value": True}
+
+    async def authorizer(target, job_id):
+        harness.authorize_calls.append((target, job_id))
+        return allowed["value"]
+
+    harness.manager.job_authorizer = authorizer
+    task = asyncio.create_task(harness.create(job_id="A"))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    allowed["value"] = False
+    release.set()
+    with pytest.raises(JobAccessError):
+        await asyncio.wait_for(task, timeout=5)
+    assert process.alive is False
+    assert process.close_calls + process.abort_calls >= 1
+    assert harness.manager._sessions == {}
+
+
+async def test_dedicated_connection_closed_even_when_process_close_times_out(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    target = TargetConfig(
+        name="docker",
+        user="agent",
+        connect_mode="dedicated",
+        transport=TransportConfig(
+            kind="direct", remote_host="127.0.0.1", remote_port=1
+        ),
+    )
+    backend = FakeBackend()
+    process = _IgnoringSigtermProcess(
+        close_works=False, abort_works=False
+    )
+    conn = FakeConnection("dedicated")
+
+    async def provider(name):
+        return target, conn
+
+    async def dedicated_provider(name):
+        return target, conn
+
+    async def create_session(c, cwd, columns, rows):
+        backend.created.append((c, cwd, columns, rows, process))
+        return process
+
+    backend.create_session = create_session
+    manager = SessionManager(
+        backend,
+        provider,
+        SessionConfig(),
+        dedicated_provider=dedicated_provider,
+    )
+    session = await manager.create("c", target, None, 80, 24)
+    with pytest.raises(SSHError):
+        await asyncio.wait_for(
+            manager.close(session.id, owner=None), timeout=5
+        )
+    assert backend.closed_connections == [conn]
+
+
+async def test_bulk_close_continues_after_one_session_close_fails(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    harness = Harness()
+    bad = _IgnoringSigtermProcess(close_works=False, abort_works=False)
+    good = _IgnoringSigtermProcess()
+    processes = [bad, good]
+
+    async def create_session(conn, cwd, columns, rows):
+        process = processes.pop(0)
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        return process
+
+    harness.backend.create_session = create_session
+    await harness.create()
+    await harness.create()
+    assert len(harness.manager._sessions) == 2
+
+    await asyncio.wait_for(
+        harness.manager.close_for_target("slurm", reason="route lost"),
+        timeout=5,
+    )
+    assert bad.alive is True
+    assert good.alive is False
+    assert harness.manager._sessions == {}
+
+
+class _ServerShell(asyncssh.SSHServerSession):
+    """AsyncSSH server shell that ignores TERM like interactive bash."""
+
+    def __init__(self, state):
+        self.state = state
+        self._chan = None
+        self._live = False
+
+    def connection_made(self, chan):
+        self._chan = chan
+
+    def pty_requested(self, term_type, term_size, term_modes):
+        return True
+
+    def exec_requested(self, command):
+        self.state["commands"].append(command)
+        return True
+
+    def session_started(self):
+        self._live = True
+        self.state["live"] += 1
+        self._chan.write(b"shell ready\n")
+
+    def signal_received(self, signal):
+        self.state["signals"].append(signal)
+
+    def connection_lost(self, exc):
+        if self._live:
+            self._live = False
+            self.state["live"] -= 1
+        self.state["lost"] += 1
+
+
+class _ShellServer(asyncssh.SSHServer):
+    def __init__(self, state):
+        self.state = state
+
+    def begin_auth(self, username):
+        return True
+
+    def password_auth_supported(self):
+        return True
+
+    async def validate_password(self, username, password):
+        return True
+
+    def session_requested(self):
+        return _ServerShell(self.state)
+
+
+@pytest.mark.skipif(
+    not hasattr(asyncssh, "listen") or not hasattr(asyncssh, "SSHServer"),
+    reason="asyncssh server support unavailable",
+)
+async def test_real_asyncssh_channel_close_leaves_no_remote_shell():
+    state = {
+        "live": 0,
+        "lost": 0,
+        "commands": [],
+        "signals": [],
+    }
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+    server = await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        server_host_keys=[host_key],
+        server_factory=lambda: _ShellServer(state),
+        encoding=None,
+    )
+    port = server.get_port()
+    conn = await asyncssh.connect(
+        "127.0.0.1",
+        port=port,
+        username="agent",
+        password="pw",
+        known_hosts=None,
+    )
+    try:
+        target = _target("docker")
+        backend = SSHBackend()
+
+        async def provider(name):
+            return target, conn
+
+        manager = SessionManager(backend, provider, SessionConfig())
+        session = await manager.create("c", target, "/tmp", 80, 24)
+        for _ in range(100):
+            if state["live"]:
+                break
+            await asyncio.sleep(0.01)
+        assert state["live"] == 1
+
+        await asyncio.wait_for(
+            manager.close(session.id, owner="c"), timeout=5
+        )
+        assert state["live"] == 0
+        assert state["lost"] == 1
+        assert manager.list("c") == []
+        assert manager._sessions == {}
+    finally:
+        conn.close()
+        await conn.wait_closed()
+        server.close()
+        await server.wait_closed()

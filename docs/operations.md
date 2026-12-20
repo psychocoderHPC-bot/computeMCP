@@ -1934,6 +1934,9 @@ filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 `GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
 optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
 match this session's job`, and a non-job session rejects any supplied `job_id`.
+`DELETE /v1/sessions/{session}` closes the SSH session channel and waits for the
+remote PTY process to exit. It returns `{"closed": true}` only after the channel
+is confirmed closed, and returns HTTP 502 when shutdown times out or fails.
 Every operation revalidates the current target and queue grants (and job
 ownership/target for job-bound sessions); session creation resolves the live
 client/config snapshot and a per-client revocation epoch, runs the job check
