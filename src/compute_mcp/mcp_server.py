@@ -215,6 +215,32 @@ def _quote_target_segment(value: object, field: str = "target") -> str:
     return urllib.parse.quote(selector, safe="")
 
 
+def _validated_target(value: object, field: str = "target") -> str:
+    return _local_validate(lambda: validate_target_selector(value, field))
+
+
+def _validated_optional_target(
+    value: object, field: str = "target"
+) -> str | None:
+    if value is None:
+        return None
+    return _validated_target(value, field)
+
+
+def _validated_optional_job_id(job_id: object) -> str | None:
+    if job_id is None:
+        return None
+    if not isinstance(job_id, str) or not job_id:
+        raise InterfaceError(
+            "invalid_request", "'job_id' must be a non-empty string"
+        )
+    return job_id
+
+
+def _optional_job_id(job_id: object) -> str | None:
+    return _local_validate(lambda: _validated_optional_job_id(job_id))
+
+
 def _reject_shared_selector(
     field: str, value: object, supplied: frozenset[str]
 ) -> None:
@@ -364,7 +390,7 @@ class GatewayClient:
     ) -> Any:
         """Stream a local file object to the gateway's upload endpoint."""
         params = {"target": target, "path": remote_path}
-        if job_id:
+        if job_id is not None:
             params["job_id"] = job_id
         if append:
             params["append"] = "true"
@@ -408,7 +434,7 @@ class GatewayClient:
     ) -> dict:
         """Stream a remote file from the gateway into a local file object."""
         params = {"target": target, "path": remote_path, "encoding": "stream"}
-        if job_id:
+        if job_id is not None:
             params["job_id"] = job_id
         session = await self.session()
         async with session.get(
@@ -439,7 +465,7 @@ async def _remote_dir_exists(
     client: GatewayClient, target: str, path: str, job_id: str | None = None
 ) -> bool:
     params = {"target": target, "path": path}
-    if job_id:
+    if job_id is not None:
         params["job_id"] = job_id
     try:
         info = await client.request("GET", "/v1/files/stat", params=params)
@@ -472,7 +498,7 @@ async def _upload_tree(
     """
     local_root = os.path.abspath(local_root)
     mkdir_params = {"target": target}
-    if job_id:
+    if job_id is not None:
         mkdir_params["job_id"] = job_id
     if parents and not await _remote_dir_exists(
         client, target, remote_root, job_id
@@ -509,7 +535,7 @@ async def _upload_tree(
             remote_file = posixpath.join(remote_dir, filename)
             if skip_existing:
                 stat_params = {"target": target, "path": remote_file}
-                if job_id:
+                if job_id is not None:
                     stat_params["job_id"] = job_id
                 try:
                     await client.request(
@@ -556,7 +582,7 @@ async def _download_tree(
     while pending:
         rel_dir, remote_dir = pending.pop()
         list_params = {"target": target, "path": remote_dir}
-        if job_id:
+        if job_id is not None:
             list_params["job_id"] = job_id
         try:
             listing = await client.request(
@@ -849,9 +875,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         - `job_id`: select a specific shared or own job; omit it to use the
           target's current shared job.
         """
-        payload = {"target": target, "command": command, "cwd": cwd}
-        if job_id:
-            payload["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        payload = {"target": target_v, "command": command, "cwd": cwd}
+        if job_v is not None:
+            payload["job_id"] = job_v
         if timeout is not None:
             payload["timeout"] = timeout
         if env:
@@ -1261,7 +1289,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         The result includes only this client's private jobs plus each target's
         shared job. Admin tokens may also see job owners.
         """
-        params = {"target": target} if target else None
+        target_v = _validated_optional_target(target)
+        params = {"target": target_v} if target_v is not None else None
         return await client.request("GET", "/v1/jobs", params=params)
 
     @mcp.tool()
@@ -1331,11 +1360,13 @@ def build_server(client: GatewayClient) -> MCPServer:
         selects a specific shared or own job on a job-enabled target; omit it
         to use the target's current shared job. Non-job targets reject it.
         """
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
         body: dict[str, Any] = {
-            "target": target, "cwd": cwd, "columns": columns, "rows": rows,
+            "target": target_v, "cwd": cwd, "columns": columns, "rows": rows,
         }
-        if job_id:
-            body["job_id"] = job_id
+        if job_v is not None:
+            body["job_id"] = job_v
         return await client.request("POST", "/v1/sessions", json=body)
 
     @mcp.tool()
@@ -1347,9 +1378,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         PTY operations address the session; `job_id`, when supplied, must
         match the session's job and never changes session ownership.
         """
+        job_v = _optional_job_id(job_id)
         body: dict[str, Any] = {"data": data}
-        if job_id:
-            body["job_id"] = job_id
+        if job_v is not None:
+            body["job_id"] = job_v
         segment = _local_validate(
             lambda: _quote_path_segment(session_id, "session_id")
         )
@@ -1372,9 +1404,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         watching a build instead of polling in a loop. `job_id`, when supplied,
         must match the session's job.
         """
+        job_v = _optional_job_id(job_id)
         body: dict[str, Any] = {"max_bytes": max_bytes, "wait": wait}
-        if job_id:
-            body["job_id"] = job_id
+        if job_v is not None:
+            body["job_id"] = job_v
         segment = _local_validate(
             lambda: _quote_path_segment(session_id, "session_id")
         )
@@ -1394,9 +1427,10 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         `job_id`, when supplied, must match the session's job.
         """
+        job_v = _optional_job_id(job_id)
         body: dict[str, Any] = {"columns": columns, "rows": rows}
-        if job_id:
-            body["job_id"] = job_id
+        if job_v is not None:
+            body["job_id"] = job_v
         segment = _local_validate(
             lambda: _quote_path_segment(session_id, "session_id")
         )
@@ -1415,7 +1449,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         closed; a timeout or close error is reported instead of claiming the
         session closed.
         """
-        params = {"job_id": job_id} if job_id else None
+        job_v = _optional_job_id(job_id)
+        params = {"job_id": job_v} if job_v is not None else None
         segment = _local_validate(
             lambda: _quote_path_segment(session_id, "session_id")
         )
@@ -1428,11 +1463,13 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str | None = None, job_id: str | None = None
     ) -> dict:
         """List sessions owned by this client, optionally filtered by target/job."""
+        target_v = _validated_optional_target(target)
+        job_v = _optional_job_id(job_id)
         params: dict[str, Any] = {}
-        if target:
-            params["target"] = target
-        if job_id:
-            params["job_id"] = job_id
+        if target_v is not None:
+            params["target"] = target_v
+        if job_v is not None:
+            params["job_id"] = job_v
         return await client.request(
             "GET", "/v1/sessions", params=params or None
         )
@@ -1447,9 +1484,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         selects a specific shared or own job; omit it to use the target's
         current shared job.
         """
-        params = {"target": target, "path": path}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v, "path": path}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client, "GET", "/v1/files/read", params=params
         )
@@ -1459,9 +1498,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Read a binary file inside a remote container as base64."""
-        params = {"target": target, "path": path, "encoding": "base64"}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v, "path": path, "encoding": "base64"}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client, "GET", "/v1/files/read", params=params
         )
@@ -1472,9 +1513,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         job_id: str | None = None,
     ) -> dict:
         """Write text (or base64 when encoding='base64') to a file in a container."""
-        params = {"target": target}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client,
             "PUT",
@@ -1488,9 +1531,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """List a directory inside a remote development container."""
-        params = {"target": target, "path": path}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v, "path": path}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client, "GET", "/v1/files/list", params=params
         )
@@ -1500,9 +1545,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Stat a path inside a remote development container."""
-        params = {"target": target, "path": path}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v, "path": path}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client, "GET", "/v1/files/stat", params=params
         )
@@ -1512,9 +1559,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Create a directory (and parents) inside a remote container."""
-        params = {"target": target}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client, "POST", "/v1/files/mkdir", params=params,
             json={"path": path},
@@ -1525,9 +1574,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Remove a file or directory inside a remote container."""
-        params = {"target": target}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client, "POST", "/v1/files/remove", params=params,
             json={"path": path},
@@ -1539,9 +1590,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         job_id: str | None = None,
     ) -> dict:
         """Rename/move a path inside a remote container."""
-        params = {"target": target}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client,
             "POST",
@@ -1570,13 +1623,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         Set `recursive=True` to mirror a directory tree (intermediate remote
         directories are created). File contents never enter the tool response.
         """
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
         if not os.path.exists(local_path):
             raise ValueError(f"local path not found: {local_path}")
         if recursive and os.path.isdir(local_path):
             return await _upload_tree(
-                client, target, local_path, remote_path,
+                client, target_v, local_path, remote_path,
                 append=append, parents=parents, overwrite=False, skip_existing=False,
-                max_files=0, include=[], exclude=[], job_id=job_id,
+                max_files=0, include=[], exclude=[], job_id=job_v,
             )
         if not os.path.isfile(local_path):
             raise ValueError(f"not a regular file: {local_path}")
@@ -1584,8 +1639,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         try:
             with open(local_path, "rb") as handle:
                 return await client.upload(
-                    target, remote_path, handle, length, append=append,
-                    parents=parents, job_id=job_id,
+                    target_v, remote_path, handle, length, append=append,
+                    parents=parents, job_id=job_v,
                 )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
@@ -1614,13 +1669,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         to `local_path` (e.g. `exclude=["build/*", "*.o"]`). `max_files=0`
         means no limit.
         """
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
         if not os.path.isdir(local_path):
             raise ValueError(f"local directory not found: {local_path}")
         return await _upload_tree(
-            client, target, local_path, remote_path,
+            client, target_v, local_path, remote_path,
             append=False, parents=parents, overwrite=overwrite,
             skip_existing=skip_existing, max_files=max_files,
-            include=include or [], exclude=exclude or [], job_id=job_id,
+            include=include or [], exclude=exclude or [], job_id=job_v,
         )
 
     @mcp.tool()
@@ -1635,15 +1692,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         bytes in the tool response. Set `recursive=True` to mirror a remote
         directory tree under `local_path`.
         """
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
         if recursive:
             return await _download_tree(
-                client, target, remote_path, local_path, job_id
+                client, target_v, remote_path, local_path, job_v
             )
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
         try:
             with open(local_path, "wb") as handle:
                 return await client.download(
-                    target, remote_path, handle, job_id=job_id
+                    target_v, remote_path, handle, job_id=job_v
                 )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
@@ -1656,9 +1715,11 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         `mode` is octal, e.g. "644", "755" or "0755".
         """
-        params = {"target": target}
-        if job_id:
-            params["job_id"] = job_id
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        params = {"target": target_v}
+        if job_v is not None:
+            params["job_id"] = job_v
         return await _request_structured(
             client,
             "POST",
