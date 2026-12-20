@@ -4884,10 +4884,11 @@ def run_bootstrap(
     )
     allow_enrollment = wizard.confirm(
         "Allow interactive enrollment (handshake)?",
-        default=False,
-        description="off by default. Enabling it exposes the unauthenticated "
-        "/v1/enroll endpoint so a Terok task can request access; approval stays "
-        "manual. Written to the config so you can change it later.",
+        default=True,
+        description="enabled by default so computeMCP-handshake works. The "
+        "unauthenticated /v1/enroll endpoint only queues bounded requests; "
+        "approval stays manual. Disable it now or later via [server] "
+        "allow_enrollment.",
     )
 
     # The operator client for computeMCP-gatewayctl.  A Terok task receives its
