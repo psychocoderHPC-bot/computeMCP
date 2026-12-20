@@ -62,6 +62,7 @@ from .jobs import (
     ManagedBindingError,
     ManagedBindingEvidence,
     ManagedBindingExpectation,
+    accounting_active_observation_matches,
     accounting_cancelled_before_start,
     accounting_evidence_matches,
     accounting_interval_matches,
@@ -3118,7 +3119,12 @@ class SlurmInspectionService:
             rows = _copy_rows(projected.rows)
             node_shapes = _copy_rows(projected.node_shapes)
         except _ProjectionError:
-            return None, None
+            code = (
+                "accounting_unavailable"
+                if prepared.helper_kind == "accounting"
+                else None
+            )
+            return None, code
         if len(rows) > _MAX_RECORDS or len(node_shapes) > _MAX_RECORDS:
             return None, None
         return (
@@ -3997,19 +4003,30 @@ class SlurmInspectionService:
                     "accounting row binding could not be verified"
                 )
             matched: dict[str, object] | None = None
+            state_class = scheduler_state_class(evidence.normalized_state)
             for row in plain_rows:
                 if row["scheduler_id"] != evidence.scheduler_id:
                     continue
                 if verify_managed_binding_row(expected, row) != evidence:
                     continue
-                if not _accounting_timing_valid(
-                    verify_record,
-                    row,
-                    evidence.normalized_state,
-                    now=float(when_value),
-                ):
-                    continue
-                if accounting_evidence_matches(
+                if state_class == "terminal":
+                    if not _accounting_timing_valid(
+                        verify_record,
+                        row,
+                        evidence.normalized_state,
+                        now=float(when_value),
+                    ):
+                        continue
+                    if accounting_evidence_matches(
+                        verify_record,
+                        evidence,
+                        row,
+                        expected=expected,
+                        now=float(when_value),
+                    ):
+                        matched = row
+                        break
+                elif accounting_active_observation_matches(
                     verify_record,
                     evidence,
                     row,

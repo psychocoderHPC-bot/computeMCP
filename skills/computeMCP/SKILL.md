@@ -426,8 +426,11 @@ Safety rules for managed Slurm:
   validated `timeout_s` for every typed operation. Binding lookback config is
   operator-owned (`accounting-lookback-seconds`, default 86400); missing
   accounting time or out-of-window/zone-less evidence is unavailable, never
-  affirmative. Submission releases only proven scheduler rejection or
-  pre-sbatch prepare failure; signaled/unknown non-zero `sbatch` stays
+  affirmative. Active nonterminal accounting rows are verified read-only
+  observations with nullable start/end and never terminal or authoritative
+  evidence; terminal rows keep strict end/ordering/interval bounds. Submission
+  releases only proven scheduler rejection or pre-sbatch prepare failure;
+  signaled/unknown non-zero `sbatch` stays
   uncertain, and proved-unsent intents abort/release automatically. Only an
   operator may use the admin `job-release` path for a confirmed-absent no-id
   record, with reason and scheduler evidence; never release a scheduler-id

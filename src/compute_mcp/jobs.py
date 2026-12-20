@@ -1780,6 +1780,48 @@ def accounting_interval_matches(
     return True
 
 
+def _accounting_binding_evidence(
+    record: JobRecord,
+    evidence: ManagedBindingEvidence | None,
+    row: Mapping[str, Any],
+    expected: ManagedBindingExpectation,
+) -> tuple[ManagedBindingEvidence, str] | None:
+    if not isinstance(record, JobRecord):
+        return None
+    if not isinstance(evidence, ManagedBindingEvidence):
+        return None
+    if not isinstance(row, Mapping):
+        return None
+    if expected.managed_job_id != record.job_id:
+        return None
+    if expected.job_name != managed_job_name(record.job_id):
+        return None
+    if expected.target != record.target:
+        return None
+    if expected.partition != record.partition:
+        return None
+    if not evidence.scheduler_id or not _is_plain_scheduler_id(evidence.scheduler_id):
+        return None
+    if record.slurm_job_id is not None and str(record.slurm_job_id) != evidence.scheduler_id:
+        return None
+    if expected.scheduler_id is not None and expected.scheduler_id != evidence.scheduler_id:
+        return None
+    verified = verify_managed_binding_row(expected, row)
+    if verified is None:
+        return None
+    if verified.scheduler_id != evidence.scheduler_id:
+        return None
+    if verified.normalized_state != evidence.normalized_state:
+        return None
+    if verified.source != "sacct" or evidence.source != "sacct":
+        # Accounting requires the submit identity fields of the accounting row.
+        return None
+    state = verified.normalized_state
+    if state is None:
+        return None
+    return verified, state
+
+
 def accounting_evidence_matches(
     record: JobRecord,
     evidence: ManagedBindingEvidence | None,
@@ -1794,39 +1836,10 @@ def accounting_evidence_matches(
     False; cancelled-before-start is accepted only with a definitive cancel
     state, identity, parseable submit/end and valid bounds.
     """
-    if not isinstance(record, JobRecord):
+    bound = _accounting_binding_evidence(record, evidence, row, expected)
+    if bound is None:
         return False
-    if not isinstance(evidence, ManagedBindingEvidence):
-        return False
-    if not isinstance(row, Mapping):
-        return False
-    if expected.managed_job_id != record.job_id:
-        return False
-    if expected.job_name != managed_job_name(record.job_id):
-        return False
-    if expected.target != record.target:
-        return False
-    if expected.partition != record.partition:
-        return False
-    if not evidence.scheduler_id or not _is_plain_scheduler_id(evidence.scheduler_id):
-        return False
-    if record.slurm_job_id is not None and str(record.slurm_job_id) != evidence.scheduler_id:
-        return False
-    if expected.scheduler_id is not None and expected.scheduler_id != evidence.scheduler_id:
-        return False
-    verified = verify_managed_binding_row(expected, row)
-    if verified is None:
-        return False
-    if verified.scheduler_id != evidence.scheduler_id:
-        return False
-    if verified.normalized_state != evidence.normalized_state:
-        return False
-    if verified.source != "sacct" or evidence.source != "sacct":
-        # Accounting requires the submit identity fields of the accounting row.
-        return False
-    state = verified.normalized_state
-    if state is None:
-        return False
+    _verified, state = bound
     submit = parse_scheduler_timestamp(row.get("submit"))
     start = parse_scheduler_timestamp(row.get("start"))
     end = parse_scheduler_timestamp(row.get("end"))
@@ -1844,6 +1857,61 @@ def accounting_evidence_matches(
         return False
     if not accounting_interval_matches(record, submit, start, end, now=now):
         return False
+    return True
+
+
+def accounting_active_observation_matches(
+    record: JobRecord,
+    evidence: ManagedBindingEvidence | None,
+    row: Mapping[str, Any],
+    *,
+    expected: ManagedBindingExpectation,
+    now: float | None = None,
+) -> bool:
+    """Return True only for identity-bound nonterminal accounting observation.
+
+    Active rows are read-only observations and never terminal evidence.  They
+    require a nonterminal durable record, nonterminal row state, null end, a
+    parseable submit and bounds inside the record admission/current interval.
+    """
+    bound = _accounting_binding_evidence(record, evidence, row, expected)
+    if bound is None:
+        return False
+    _verified, state = bound
+    if record.terminal_at is not None or record.state == TERMINAL:
+        return False
+    state_class = scheduler_state_class(state)
+    if state_class not in ("pending", "running", "other"):
+        return False
+    if parse_scheduler_timestamp(row.get("end")) is not None:
+        return False
+    submit = parse_scheduler_timestamp(row.get("submit"))
+    if submit is None:
+        return False
+    start = parse_scheduler_timestamp(row.get("start"))
+    if start is None and state_class != "pending":
+        return False
+    created = _record_timestamp(record, "created_at")
+    if created is None:
+        return False
+    tolerance = max(0.0, float(ACCOUNTING_TIME_TOLERANCE_SECONDS))
+    lower = created - tolerance
+    if submit < lower:
+        return False
+    if start is not None and start < lower:
+        return False
+    submitted = _record_timestamp(record, "submitted_at")
+    if submitted is not None and submit > submitted + tolerance:
+        return False
+    upper = (time.time() if now is None else float(now)) + tolerance
+    if submit > upper:
+        return False
+    if start is not None and start > upper:
+        return False
+    if start is not None:
+        order_tolerance = max(0.0, float(ACCOUNTING_ORDER_TOLERANCE_SECONDS))
+        if start < submit - order_tolerance:
+            return False
     return True
 
 
