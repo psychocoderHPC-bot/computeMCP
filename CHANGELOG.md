@@ -403,6 +403,13 @@ semantic versioning.
 
 ### Fixed
 
+- Missing remote files and directories on `/v1/files/*` now return HTTP 404
+  with bounded structured JSON `not_found` (`"message": "remote path not
+  found"`, no path echo) instead of HTTP 502 `transport_error`; genuine
+  SSH/SFTP transport failures remain 502, job scoping/auth is unchanged, and
+  missing paths are rejected before any open or mutation. MCP file tools
+  convert gateway request/stream errors into stable structured tool errors so
+  the code/message reaches the caller.
 - Session revocation epochs, unservable rate waiters and all-v2 layout
   separation: session operations resolve the live client/config snapshot and
   revocation increments a per-client epoch captured at operation start, so

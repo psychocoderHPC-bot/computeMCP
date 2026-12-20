@@ -372,6 +372,58 @@ async def test_gateway_files_502_when_dialed_with_route_user(
         await gw.stop()
 
 
+async def test_gateway_missing_remote_path_is_bounded_404_not_found(
+    container_sshd,
+):
+    """Real SFTP missing-file/dir errors map to 404 not_found, not 502."""
+    from compute_mcp.files import REMOTE_PATH_NOT_FOUND_MESSAGE
+
+    port, pin, client_path, sftp_root = container_sshd
+    target = _hal_target(port, pin, client_path, user="rwidera")
+    gw = _make_gateway(target)
+    client = await _start_container_client(gw)
+    try:
+        await _connect(client)
+        for route, path, params in (
+            ("/v1/files/stat", "/missing-file", {"target": "hal"}),
+            ("/v1/files/read", "/missing-file", {"target": "hal"}),
+            (
+                "/v1/files/read",
+                "/missing-file",
+                {"target": "hal", "encoding": "stream"},
+            ),
+            ("/v1/files/list", "/missing-dir", {"target": "hal"}),
+        ):
+            resp = await client.get(
+                route,
+                headers=auth("hal-client-token"),
+                params={**params, "path": path},
+            )
+            body = await resp.text()
+            assert resp.status == 404, (route, path, resp.status, body)
+            assert "Traceback" not in body
+            assert "missing-file" not in body
+            assert "missing-dir" not in body
+            payload = json.loads(body)
+            assert payload["code"] == "not_found"
+            assert payload["message"] == REMOTE_PATH_NOT_FOUND_MESSAGE
+        resp = await client.post(
+            "/v1/files/remove",
+            headers=auth("hal-client-token"),
+            params={"target": "hal"},
+            json={"path": "/missing-file"},
+        )
+        body = await resp.text()
+        assert resp.status == 404, (resp.status, body)
+        payload = json.loads(body)
+        assert payload["code"] == "not_found"
+        assert payload["message"] == REMOTE_PATH_NOT_FOUND_MESSAGE
+        assert not os.path.exists(os.path.join(sftp_root, "missing-file"))
+    finally:
+        await client.close()
+        await gw.stop()
+
+
 async def test_c01_e2e_legacy_http_surface_keeps_fields_and_adds_capabilities():
     target = _hal_target(9, "SHA256:abcdefghijklmnopqrstuvwxyz0123456789", "/tmp/missing-key")
     gw = _make_gateway(target)

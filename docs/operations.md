@@ -1820,7 +1820,11 @@ POST   /v1/enroll-requests/{request}/deny    # admin
 
 `GET /v1/files/read?encoding=stream` streams raw bytes; `PUT
 /v1/files/upload` streams the request body into SFTP without buffering; both
-support large files.
+support large files. A missing remote file or directory on `/v1/files/*`
+returns HTTP 404 with bounded structured JSON `not_found` (`"message":
+"remote path not found"`) and no path echo; genuine SSH/SFTP transport
+failures remain HTTP 502 `transport_error`. The MCP file tools surface the
+same structured code/message.
 
 `POST /v1/targets/{target}/connect` accepts an optional JSON body
 `{"factor": "...", "set": {"gpus-per-node": 2, ...}}` carrying the per-request
