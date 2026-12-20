@@ -4414,7 +4414,12 @@ class TransportClient:
                         "operator_action_required", status="unavailable"
                     )
                 return _reject("transport_error", status="unavailable")
-            exit_status, stdout, stderr = self._coerce_helper_result(result)
+            try:
+                exit_status, stdout, stderr = self._coerce_helper_result(result)
+            except (TypeError, ValueError, UnicodeError):
+                return _reject("malformed_response", status="inconclusive")
+            except Exception:  # noqa: BLE001 - runner result contract failure
+                return _reject("transport_error", status="unavailable")
             if not stdout:
                 if exit_status not in (None, 0):
                     detail = stderr.decode("utf-8", errors="replace")

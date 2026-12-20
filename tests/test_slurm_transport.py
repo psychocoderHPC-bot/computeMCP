@@ -1458,6 +1458,42 @@ async def test_i04_malformed_truncated_oversize_fail_closed_without_cache():
     assert fresh is not malformed
 
 
+async def test_i04_malformed_runner_result_returns_remote_result():
+    results = [
+        object(),
+        {"value": object()},
+        {"value": float("nan")},
+        {"nested": {1: "non-string key", "bad": object()}},
+    ]
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        return results.pop(0)
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    for index in range(4):
+        result = await client.inspect(target, _inspect(f"i04-bad-result-{index}"))
+        assert result.status in ("inconclusive", "unavailable"), (index, result)
+        assert result.code in ("malformed_response", "transport_error"), (
+            index,
+            result,
+        )
+        assert result.remote_cost == 0
+    assert results == []
+
+
 async def test_i04_timeout_cancel_and_oversize_process_cleanup():
     # Timeout and cancellation terminate the helper process.
     class _HangingReader:
