@@ -1412,11 +1412,11 @@ def test_render_enrollments_suggests_explicit_approval_command():
     assert "REQUEST" in text and "STATUS" in text
     assert (
         "computeMCP-gatewayctl approve req-hal "
-        "--access-json '{\"hal\": {}, \"rosi\": {}}'"
+        "--access-target hal --access-target rosi"
     ) in text
     assert (
         "computeMCP-gatewayctl approve req-empty "
-        "--access-json '{\"<target>\": {}}'"
+        "--access-target '<target>'"
     ) in text
 
 
@@ -1556,14 +1556,17 @@ async def test_control_approve_without_access_tree_exits_locally(
     assert "explicit access tree" in message
     assert "--access-target" in message
     expected_suggestion = (
-        f"computeMCP-gatewayctl approve {request_id} --access-json "
-        "'{\"<target>\": {}}'"
+        f"computeMCP-gatewayctl approve {request_id} --access-target '<target>'"
     )
     assert expected_suggestion in message
     tokens = shlex.split(message.split("Example: ", 1)[1])
-    assert tokens[:3] == ["computeMCP-gatewayctl", "approve", request_id]
-    assert tokens[3] == "--access-json"
-    assert json.loads(tokens[4]) == {"<target>": {}}
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        request_id,
+        "--access-target",
+        "<target>",
+    ]
     assert calls == []
 
 
@@ -1580,26 +1583,26 @@ async def test_control_approve_resource_limit_without_access_tree_exits(
     message = payload["message"]
     assert "explicit access tree" in message
     assert (
-        "computeMCP-gatewayctl approve req --access-json "
-        "'{\"<target>\": {}}'"
+        "computeMCP-gatewayctl approve req --access-target '<target>'"
     ) in message
     assert calls == []
 
 
-def test_suggested_approve_command_quotes_request_id_and_json():
+def test_suggested_approve_command_quotes_request_id_and_targets():
     from compute_mcp.control import _suggested_approve_command
 
     request_id = "req id'x"
-    command = _suggested_approve_command(request_id, ("hal",))
+    command = _suggested_approve_command(request_id, ("hal", "rosi"))
     tokens = shlex.split(command)
     assert tokens == [
         "computeMCP-gatewayctl",
         "approve",
         request_id,
-        "--access-json",
-        '{"hal": {}}',
+        "--access-target",
+        "hal",
+        "--access-target",
+        "rosi",
     ]
-    assert json.loads(tokens[4]) == {"hal": {}}
 
 
 async def test_control_approve_invalid_access_grant_exits(monkeypatch):
@@ -2328,6 +2331,25 @@ async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatc
     ]
 
 
+async def test_control_approve_accepts_bare_access_target(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "approve", "req",
+            "--access-target", "hal",
+            "--access-target", "rosi=max-jobs=2",
+        ],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/req/approve",
+            {"access": {"hal": {}, "rosi": {"max-jobs": 2}}},
+        )
+    ]
+
+
 async def test_control_approve_rejects_malformed_and_removed_grant_flags(monkeypatch):
     parser = build_parser()
     for flag, value in (
@@ -2398,6 +2420,8 @@ async def test_control_approve_local_validation_is_structured_exit_2(
         ["approve", "req", "--resource-limit", "pool-only"],
         ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
         ["approve", "req", "--access-target", "rosi=bogus=1"],
+        ["approve", "req", "--access-target", "rosi="],
+        ["approve", "req", "--access-target", "=max-jobs=1"],
         ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
         ["approve", "req", "--access-json", "not-json"],
         ["approve", "req", "--access-json", "[]"],

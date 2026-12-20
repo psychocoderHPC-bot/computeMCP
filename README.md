@@ -317,15 +317,15 @@ computeMCP-gatewayctl approve <request-id> \
 ```
 
 `computeMCP-gatewayctl enrollments` prints a concrete suggested
-`computeMCP-gatewayctl approve <request-id> --access-json '{"myTargetHost": {}}'`
-command for each pending request using its requested target names, or a
-`{"<target>": {}}` placeholder when the request named no target or `*`. The
+`computeMCP-gatewayctl approve <request-id> --access-target myTargetHost`
+command for each pending request using its requested target names, or an
+`--access-target '<target>'` placeholder when the request named no target or `*`. The
 gateway console prints the same suggestion. Approval requires an explicit
 config v2 access tree; a bare `approve <request-id>` grants nothing and fails
 locally before any HTTP call with a structured error on stderr (exit 2) and an
 example command; the gateway HTTP 400 remains authoritative for API callers.
 Use repeatable
-`--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+`--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
 `--access-environment TARGET:QUEUE:ENV`,
 `--access-queue-max-jobs TARGET:QUEUE=N`,
 `--access-queue-test/-associations/-shared-use TARGET:QUEUE=BOOL`,
@@ -1104,7 +1104,7 @@ partition.
   and atomic rollback; failed writes restore bytes and keep the lock file. `--generate-tokens`
   validates the full v2/include graph with placeholder tokens and writes
   atomically 0600 under `<token>.lock`; malformed wizard answers exit 2;
-  bootstrap prints the explicit `--access-json` approval command;
+  bootstrap prints an explicit access-tree approval command;
   `--config-version` accepts only 2. MCP schemas are closed
   (`additionalProperties: false`), tools carry explicit read-only/destructive
   annotations, identifiers are validated as safe single segments and quoted,
@@ -1282,7 +1282,7 @@ partition.
   for non-interactive runs, and prompt-time validators cover ports, memory,
   durations, literal names, image references and `default-time <= limits.time`.
   Malformed answer files/values exit 2, and bootstrap prints the explicit
-  `--access-json` approval command.
+  explicit access-tree approval command.
   Optional schema keys not emitted active are written as commented
   `# key = <loader default>  # hint` lines in their table (keys active in the
   same table are skipped; grouped features use complete commented blocks, and
@@ -1303,8 +1303,7 @@ partition.
   `admin` and request-level quota flags are not accepted. A bare `approve`
   without an access tree fails locally with a structured error (exit 2) and an
   example command before contacting the gateway; the gateway HTTP 400 remains
-  authoritative. `enrollments` and the console print a concrete suggested
-  `--access-json` approval command for pending requests.
+  authoritative. `enrollments` and the console print a concrete suggested approval command for pending requests.
   Capabilities add `capability_version=2`, `queue_environments`,
   `config_versions = [2]` and `environment_support`; helpers without it fail
   closed with `unsupported`.

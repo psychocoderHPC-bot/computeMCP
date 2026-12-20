@@ -36,12 +36,12 @@ input, for example `connect --2fa myTargetHost`. `open` accepts `--2fa` too.
 `refresh`, `shared`, and `sbatch` have no `--2fa` and only work while the
 target already has a live connection.
 
-The console `approve` does not grant access directly; it prints the matching
-`computeMCP-gatewayctl approve <request-id> --access-json '<tree>'` command
-with a concrete tree built from the pending request's target names (or the
+The console `approve` does not grant access directly; it prints a concrete
+`computeMCP-gatewayctl approve <request-id> --access-target '<target>'` command
+built from the pending request's target names (or the
 `<target>` placeholder when the request named none or `*`). The console
 `enrollments` command prints the same suggested
-`computeMCP-gatewayctl approve <request-id> --access-json '{"<target>": {}}'`
+`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
 command for each pending request. Use the operator CLI with an explicit access
 tree (or edit the client access tree and reload) after reviewing the request.
 A bare `computeMCP-gatewayctl approve <request-id>` without an access tree
@@ -1493,15 +1493,15 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
 - **Approval on the host**: a human operator action only. `computeMCP-gatewayctl
   enrollments` lists live PENDING and APPROVED requests with a STATUS column plus
   bounded terminal history and prints a concrete suggested
-  `computeMCP-gatewayctl approve <request-id> --access-json '{"<target>": {}}'`
+  `computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
   command for each pending request (request target names, or the `<target>`
   placeholder when none or `*`); `approve <request-id>` or `deny <request-id>`
   decides. Approval requires an explicit access tree via `--access-json JSON`
   or repeated `--access-*` flags; bootstrap guidance prints the approve command
   with an explicit `--access-json` tree (for example
   `approve <request-id> --access-json '{"rosi":{"max-jobs":1,"queues":{"gpu":{"environments":["development"],"max-jobs":1}}}}'`). The console lists requests, supports `deny`, and prints
-  the matching concrete
-  `computeMCP-gatewayctl approve <request-id> --access-json ...` command for
+  a concrete
+  `computeMCP-gatewayctl approve <request-id> --access-target TARGET` command for
   approval; it does not grant access itself.
   A bare `approve <request-id>` without an access tree (or `--resource-limit`
   without access flags) fails locally with a structured error and exit 2 plus

@@ -404,7 +404,7 @@ optional `resource_limits`); the unauthenticated request cannot request `admin`
 or grants. `computeMCP-gatewayctl enrollments` lists live PENDING/APPROVED
 requests with a STATUS column plus bounded terminal history and prints a
 concrete suggested
-`computeMCP-gatewayctl approve <request-id> --access-json '{"<target>": {}}'`
+`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
 command for each pending request (target names from the request, or the
 `<target>` placeholder when it named none or `*`); the console prints the same
 suggestion and supports `deny`. A bare `approve <request-id>`
@@ -1324,7 +1324,7 @@ in the terminal payload and audit log. The HTTP route is
 `POST /v1/jobs/{job_id}/release`.
 
 `approve` requires an explicit access tree and accepts `--access-json JSON`
-(alias `--access`), `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+(alias `--access`), `--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
 `--access-environment TARGET:QUEUE:ENV`,
 `--access-queue-max-jobs TARGET:QUEUE=N`,
 `--access-queue-test TARGET:QUEUE=BOOL`,
@@ -1347,10 +1347,9 @@ Grants are never widened by token rotation or reload. A concurrent claim or
 approval of the same request returns 409 `EnrollmentBusy`; the `enrollments`
 command lists live PENDING/APPROVED requests with STATUS plus bounded terminal
 history and prints a concrete suggested
-`computeMCP-gatewayctl approve <request-id> --access-json '{"<target>": {}}'`
+`computeMCP-gatewayctl approve <request-id> --access-target '<target>'`
 command for each pending request (request target names, or the `<target>`
-placeholder when none or `*`). The console `approve` prints the explicit
-concrete `--access-json` CLI command and does not grant access itself.
+placeholder when none or `*`). The console `approve` prints an explicit concrete approval command and does not grant access itself.
 
 The interactive gateway console offers `open`, `shared`, `sbatch`,
 `jobs [target]`, `job <job-id>`, `job-cancel <job-id>`, `enrollments`,

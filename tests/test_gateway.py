@@ -2263,15 +2263,15 @@ async def test_console_enrollments_and_approve_print_explicit_command():
         "computeMCP-gatewayctl",
         "approve",
         pending.request_id,
-        "--access-json",
-        '{"hal": {}}',
+        "--access-target",
+        "hal",
     ) in parsed
     assert (
         "computeMCP-gatewayctl",
         "approve",
         empty.request_id,
-        "--access-json",
-        '{"<target>": {}}',
+        "--access-target",
+        "<target>",
     ) in parsed
 
     def _parse_console_approve(output: str) -> tuple[list[str], str]:
@@ -2291,10 +2291,9 @@ async def test_console_enrollments_and_approve_print_explicit_command():
         "computeMCP-gatewayctl",
         "approve",
         pending.request_id,
-        "--access-json",
-        '{"hal": {}}',
+        "--access-target",
+        "hal",
     ]
-    assert json.loads(tokens[4]) == {"hal": {}}
     assert "does not grant access" in line
     assert pending.status == "pending"
 
@@ -2307,8 +2306,8 @@ async def test_console_enrollments_and_approve_print_explicit_command():
         "computeMCP-gatewayctl",
         "approve",
         "<request-id>",
-        "--access-json",
-        '{"<target>": {}}',
+        "--access-target",
+        "<target>",
     ]
 
     # A request id with a shell quote still roundtrips via shlex.
@@ -2325,8 +2324,8 @@ async def test_console_enrollments_and_approve_print_explicit_command():
         "computeMCP-gatewayctl",
         "approve",
         quoted_id,
-        "--access-json",
-        '{"hal": {}}',
+        "--access-target",
+        "hal",
     ]
 
 

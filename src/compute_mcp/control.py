@@ -107,16 +107,15 @@ def _suggested_approve_command(
     concrete = [
         str(target) for target in (targets or ()) if str(target) and str(target) != "*"
     ]
-    tree = {target: {} for target in concrete} if concrete else {"<target>": {}}
-    access_json = json.dumps(tree)
     raw_id = str(request_id)
     request_token = (
         "<request-id>" if raw_id == "<request-id>" else shlex.quote(raw_id)
     )
-    return (
-        f"computeMCP-gatewayctl approve {request_token} "
-        f"--access-json {shlex.quote(access_json)}"
+    target_args = " ".join(
+        f"--access-target {shlex.quote(target)}"
+        for target in (concrete or ["<target>"])
     )
+    return f"computeMCP-gatewayctl approve {request_token} {target_args}"
 
 
 def _target_visibility_hint(
@@ -378,13 +377,20 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
     tree: dict = {}
     for entry in getattr(args, "access_target", None) or ():
         target_part, sep, rest = entry.partition("=")
-        if not sep or not target_part.strip() or not rest.strip():
+        if not target_part.strip():
             raise _approval_error(
-                f"malformed --access-target {entry!r}: expected "
+                f"malformed --access-target {entry!r}: expected TARGET or "
                 "TARGET=max-jobs=N,shared-create=BOOL"
             )
         target = _access_name(target_part, entry, "--access-target", "target")
         tdata = _access_target_table(tree, target, entry, "--access-target")
+        if not sep:
+            continue
+        if not rest.strip():
+            raise _approval_error(
+                f"malformed --access-target {entry!r}: expected key=value "
+                "options (max-jobs, shared-create), or omit '=' for defaults"
+            )
         for item in rest.split(","):
             item = item.strip()
             key_raw, eq, raw = item.partition("=")
@@ -852,8 +858,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--access-target", dest="access_target", action="append", default=None,
-        metavar="TARGET=OPTIONS",
-        help="config v2 target access options (repeatable), e.g. "
+        metavar="TARGET[=OPTIONS]",
+        help="grant target access (repeatable). TARGET alone grants the target "
+        "with defaults (max-jobs=1); TARGET=OPTIONS sets options, e.g. "
         "--access-target rosi=max-jobs=2,shared-create=true",
     )
     p.add_argument(

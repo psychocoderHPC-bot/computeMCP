@@ -2922,7 +2922,7 @@ CLI/MCP/HTTP additions:
   alias may be used as `target-sbatch TARGET` for private preview/submit;
   `job-release JOB_ID --reason TEXT [--scheduler-evidence TEXT]
   [--confirm-absent]` is administrator-only.
-- `approve REQUEST_ID --access-target TARGET=max-jobs=N,shared-create=BOOL
+- `approve REQUEST_ID --access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`
   --access-environment TARGET:QUEUE:ENV --access-queue-max-jobs
   TARGET:QUEUE=N --access-queue-test TARGET:QUEUE=BOOL
   --access-queue-associations TARGET:QUEUE=BOOL --access-queue-shared-use
