@@ -46,6 +46,7 @@ from .config import (
     CONTAINER_USER_RE,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     DISCOVERY_FIELDS,
+    INSPECT_OPERATIONS,
     MAPPING_VOCABULARY,
     MAX_ACCOUNTING_LOOKBACK_SECONDS,
     MAX_CHARGED_RESOURCE,
@@ -545,6 +546,18 @@ class InspectionPolicy:
     accounting_lookback_seconds: int = DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
 
     def __post_init__(self) -> None:
+        operations = _normalize_inspection_names(
+            self.operations,
+            field_name="operations",
+            allowed=INSPECT_OPERATIONS,
+        )
+        fields = _normalize_inspection_names(
+            self.fields,
+            field_name="fields",
+            allowed=DISCOVERY_FIELDS,
+        )
+        object.__setattr__(self, "operations", operations)
+        object.__setattr__(self, "fields", fields)
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, int)
@@ -566,6 +579,15 @@ class InspectionPolicy:
                 f"1..{MAX_INSPECTION_OUTPUT_BYTES} bytes"
             )
         if (
+            isinstance(self.cache_seconds, bool)
+            or not isinstance(self.cache_seconds, int)
+            or not 0 <= self.cache_seconds <= MAX_POLICY_COUNT
+        ):
+            raise ConfigError(
+                "inspection cache_seconds must be a non-negative integer in "
+                f"0..{MAX_POLICY_COUNT} seconds"
+            )
+        if (
             isinstance(self.accounting_lookback_seconds, bool)
             or not isinstance(self.accounting_lookback_seconds, int)
             or not 1
@@ -576,6 +598,27 @@ class InspectionPolicy:
                 "inspection accounting lookback must be an integer in "
                 f"1..{MAX_ACCOUNTING_LOOKBACK_SECONDS} seconds"
             )
+
+
+def _normalize_inspection_names(
+    value: object, *, field_name: str, allowed: frozenset[str]
+) -> frozenset[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (list, tuple, set, frozenset)
+    ):
+        raise ConfigError(
+            f"inspection {field_name} must be a collection of names"
+        )
+    normalized: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, str) or entry not in allowed:
+            raise ConfigError(
+                f"inspection {field_name} contains unsupported entry {entry!r}"
+            )
+        normalized.add(entry)
+    if not normalized:
+        raise ConfigError(f"inspection {field_name} must not be empty")
+    return frozenset(normalized)
 
 
 def _validate_test_policy_name(value: object, *, what: str) -> str:
@@ -1081,6 +1124,14 @@ def _freeze_test_policy(test: TestPolicy | None) -> TestPolicy | None:
     )
 
 
+def _freeze_inspection_policy(policy: InspectionPolicy) -> InspectionPolicy:
+    return replace(
+        policy,
+        operations=frozenset(policy.operations),
+        fields=frozenset(policy.fields),
+    )
+
+
 def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
     if isinstance(value, StubQueue):
         return replace(value, test=_freeze_test_policy(value.test))
@@ -1111,11 +1162,7 @@ def _freeze_target_policy(policy: TargetSlurmPolicy) -> TargetSlurmPolicy:
     )
     inspect = policy.inspect
     if inspect is not None:
-        inspect = replace(
-            inspect,
-            operations=frozenset(inspect.operations),
-            fields=frozenset(inspect.fields),
-        )
+        inspect = _freeze_inspection_policy(inspect)
     return replace(policy, queues=queues, inspect=inspect)
 
 

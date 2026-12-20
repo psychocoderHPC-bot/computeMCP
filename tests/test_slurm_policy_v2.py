@@ -2691,6 +2691,7 @@ def test_short_option_n_maps_to_ntasks():
     assert policy_module._canonical_opt_name("n") == "ntasks"
     assert policy_module._canonical_opt_name("N") == "nodes"
 
+
 def test_test_policy_validates_normalizes_and_isolates_inputs():
     base = _next_test_policy()
     pairs = [["project123", "normal"]]
@@ -2791,6 +2792,69 @@ def test_test_policy_validates_normalizes_and_isolates_inputs():
         {"min_interval_seconds": -1},
         {"min_interval_seconds": True},
         {"max_nodes": 2**31},
+    ]
+    for changes in malformed:
+        with pytest.raises(ConfigError):
+            dataclasses.replace(base, **changes)
+
+
+def test_inspection_policy_validates_normalizes_and_isolates_inputs():
+    base = _complete_policy().inspect
+    assert base is not None
+    operations = ["partitions", "jobs"]
+    fields = ["partition-limits", "node-shapes"]
+    policy = InspectionPolicy(
+        operations=operations,
+        timeout_seconds=10,
+        max_output_bytes=262144,
+        cache_seconds=0,
+        fields=fields,
+    )
+    assert policy.operations == frozenset({"partitions", "jobs"})
+    assert policy.fields == frozenset({"partition-limits", "node-shapes"})
+    operations.append("diagnose")
+    fields[0] = "own-associations"
+    assert policy.operations == frozenset({"partitions", "jobs"})
+    assert policy.fields == frozenset({"partition-limits", "node-shapes"})
+
+    # Snapshot freezing copies and freezes inspection policy collections.
+    target_policy = _replace_queue(
+        _complete_policy(),
+        "next",
+        StubQueue(
+            name="next",
+            partition="gpu-next",
+            explicit_partition=True,
+            test=_next_test_policy(),
+        ),
+    )
+    frozen_policy = dataclasses.replace(target_policy, inspect=policy)
+    snapshot = build_policy_snapshot(
+        _fixture(policy=frozen_policy)[0]
+    )
+    snapshot_inspect = snapshot.targets["rosi"].inspect
+    assert snapshot_inspect is not None
+    assert snapshot_inspect.operations == frozenset({"partitions", "jobs"})
+    assert snapshot_inspect.fields == frozenset({"partition-limits", "node-shapes"})
+    assert snapshot_inspect is not policy
+
+    malformed = [
+        {"operations": []},
+        {"operations": "jobs"},
+        {"operations": ["jobs", "unknown"]},
+        {"operations": ["jobs", 1]},
+        {"fields": []},
+        {"fields": "node-shapes"},
+        {"fields": ["node-shapes", "unknown"]},
+        {"fields": ["node-shapes", 1]},
+        {"cache_seconds": -1},
+        {"cache_seconds": True},
+        {"cache_seconds": 1.5},
+        {"cache_seconds": 2**31},
+        {"timeout_seconds": 0},
+        {"timeout_seconds": True},
+        {"max_output_bytes": 0},
+        {"accounting_lookback_seconds": 0},
     ]
     for changes in malformed:
         with pytest.raises(ConfigError):
