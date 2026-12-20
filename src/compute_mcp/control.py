@@ -1344,6 +1344,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_success_body(text: str) -> dict:
+    """Parse a 2xx response body and require a JSON object."""
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        _fail_structured(
+            {
+                "code": "invalid_response",
+                "message": "gateway returned invalid JSON",
+            }
+        )
+    if not isinstance(parsed, dict):
+        _fail_structured(
+            {
+                "code": "invalid_response",
+                "message": "gateway returned a non-object response",
+            }
+        )
+    return parsed
+
+
 class Control:
     def __init__(self, base: str, token: str, timeout: float) -> None:
         self.base = base.rstrip("/")
@@ -1378,7 +1401,7 @@ class Control:
             text = await response.text()
             if response.status >= 400:
                 raise SystemExit(f"gateway error {response.status}: {text[:500]}")
-            return json.loads(text) if text else {}
+            return _parse_success_body(text)
 
     async def job_request(
         self,
@@ -1398,7 +1421,9 @@ class Control:
                 method, path, json_body=json_body, timeout=timeout
             )
         except SystemExit as exc:
-            raise SystemExit(_normalize_gateway_error(str(exc))) from None
+            if not isinstance(exc.code, str):
+                raise
+            raise SystemExit(_normalize_gateway_error(exc.code)) from None
 
     async def slurm_request(
         self,
@@ -1425,7 +1450,7 @@ class Control:
                 payload = parse_gateway_error_payload(response.status, text)
                 print(json.dumps(payload, sort_keys=True), file=sys.stderr)
                 raise SystemExit(1)
-            return json.loads(text) if text else {}
+            return _parse_success_body(text)
 
 
 async def _structured_request(
@@ -2013,8 +2038,9 @@ async def _run(args: argparse.Namespace) -> int:
             rc = 0 if body.get("status") == "passed" else 1
         elif cmd == "job-list":
             path = "/v1/jobs"
-            if args.target:
-                path = f"{path}?target={_quote_path(args.target)}"
+            if args.target is not None:
+                target = _checked_selector(args.target)
+                path = f"{path}?target={_quote_path(target)}"
             body = await control.request("GET", path)
             _emit_jobs(args, body)
         elif cmd == "job-status":
@@ -2093,9 +2119,11 @@ async def _client_action(
     args, control: Control, config: GatewayConfig, action: str
 ) -> None:
     name = args.name
-    if getattr(args, "target", None):
+    target = getattr(args, "target", None)
+    if target is not None:
+        target = _checked_selector(target)
         _reject_alias_surface(
-            config, args.target,
+            config, target,
             command=f"client-{action}",
             client_id=getattr(args, "client", None),
         )
@@ -2112,7 +2140,7 @@ async def _client_action(
     if action == "sessions":
         _emit_sessions(args, body)
         return
-    targets = args.target and [args.target] or body["targets"]
+    targets = [target] if target is not None else body["targets"]
     request_timeout = (
         _resolve_timeout(args, config, targets)
         if action in ("connect", "refresh")
@@ -2934,20 +2962,34 @@ def _run_draft_export(args: argparse.Namespace) -> int:
     from .slurm_draft import SlurmDraftService
 
     try:
+        for flag, value in (
+            ("--owner", args.owner),
+            ("--state-dir", args.state_dir),
+            ("--output-dir", args.output_dir),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value.strip()
+            ):
+                raise InterfaceError(
+                    "invalid_request", f"{flag} must be a non-empty value"
+                )
         config = load_config(args.config, token_file=args.token_file)
         snapshot = config.policy_snapshot
         if snapshot is None:
             raise PolicyError(
                 "invalid_request", "configuration has no policy snapshot"
             )
-        state_root = args.state_dir or os.environ.get("COMPUTEMCP_STATE_DIR")
+        if args.state_dir is not None:
+            state_root = args.state_dir
+        else:
+            state_root = os.environ.get("COMPUTEMCP_STATE_DIR")
         if not state_root and getattr(config, "config_path", None):
             state_root = str(Path(config.config_path).resolve().parent / "state")
         if not state_root:
             raise PolicyError(
                 "invalid_request", "no draft state root is configured"
             )
-        owner = args.owner or args.client
+        owner = args.owner if args.owner is not None else args.client
         service = SlurmDraftService(state_root=state_root)
         revision = service.get(
             owner, args.draft_id, args.revision, snapshot=snapshot
@@ -2963,7 +3005,7 @@ def _run_draft_export(args: argparse.Namespace) -> int:
             "partition": revision.partition,
             "artifacts": artifacts.to_dict(),
         }
-        if args.output_dir:
+        if args.output_dir is not None:
             written = _write_export_artifacts(
                 args.output_dir, revision, artifacts
             )
@@ -3008,7 +3050,22 @@ def _run_installer_local(args: argparse.Namespace) -> int:
         installer_preview,
     )
 
-    config_path = getattr(args, "config_file", None) or args.config
+    config_file = getattr(args, "config_file", None)
+    config_path = config_file if config_file is not None else args.config
+    if not isinstance(config_path, str) or not config_path.strip():
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "invalid_config",
+                        "message": "configuration path must not be empty",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
     try:
         fragment = Path(args.fragment).read_text(encoding="utf-8")
     except OSError:

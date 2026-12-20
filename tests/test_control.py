@@ -3179,3 +3179,131 @@ async def test_control_slurm_inspect_text_marks_incomplete_page(monkeypatch, cap
     payload = json.loads(capsys.readouterr().out)
     assert payload["incomplete"] is True
     assert payload["code"] == "cursor_max_offset_exceeded"
+
+
+# -- Review 6.6: reject empty explicit inputs and malformed 2xx bodies -------
+
+@pytest.mark.parametrize(
+    "command",
+    ["client-connect", "client-refresh", "client-stop", "client-kill"],
+)
+async def test_control_client_actions_reject_empty_target_before_http(
+    monkeypatch, capsys, command
+):
+    code, calls = await _run_control_local_error(
+        monkeypatch, [command, "alpaka", ""]
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    assert calls == []
+
+
+async def test_control_job_list_rejects_empty_explicit_target_before_http(
+    monkeypatch, capsys
+):
+    code, calls = await _run_control_local_error(
+        monkeypatch, ["job-list", "--target", ""]
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "flag", ["--owner", "--state-dir", "--output-dir"]
+)
+def test_draft_export_rejects_empty_explicit_option(tmp_path, capsys, flag):
+    import compute_mcp.control as control_mod
+
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'config-version = 2\nclients = { admin = { token = "x", admin = true, access = { rosi = { max-jobs = 1 } } } }\n'
+        '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
+        'remote_port = 2222\nuser = "agent"\nnative_access = true\n',
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+    rc = control_mod.main([
+        "--config", str(config), "draft-export", "draft-" + "a" * 24,
+        flag, "",
+    ])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["error"]["code"] == "invalid_request"
+    assert flag in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("command", ["installer-preview", "installer-apply"])
+def test_installer_rejects_empty_positional_config_path(
+    tmp_path, capsys, command
+):
+    import compute_mcp.control as control_mod
+
+    config = tmp_path / "config.toml"
+    config.write_text("config-version = 2\n", encoding="utf-8")
+    fragment = tmp_path / "fragment.toml"
+    fragment.write_text("fragment = true\n", encoding="utf-8")
+    before = config.read_bytes()
+    argv = [
+        "--config", str(config), command, "",
+        "--fragment", str(fragment), "--target", "t",
+    ]
+    if command == "installer-apply":
+        argv.extend([
+            "--expected-revision", "1", "--confirm-digest", "abc",
+        ])
+    rc = control_mod.main(argv)
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["error"]["code"] == "invalid_config"
+    assert "configuration path" in payload["error"]["message"]
+    assert config.read_bytes() == before
+
+
+class _FakeHTTPResponse:
+    def __init__(self, text: str) -> None:
+        self.status = 200
+        self._text = text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def text(self) -> str:
+        return self._text
+
+
+class _FakeHTTPSession:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def request(self, *args, **kwargs):
+        return _FakeHTTPResponse(self._text)
+
+
+@pytest.mark.parametrize(
+    "method_name", ["request", "job_request", "slurm_request"]
+)
+@pytest.mark.parametrize(
+    "body,message",
+    [
+        ("not-json", "gateway returned invalid JSON"),
+        ("[]", "gateway returned a non-object response"),
+    ],
+)
+async def test_control_malformed_2xx_response_is_structured_error(
+    capsys, method_name, body, message
+):
+    import compute_mcp.control as control_mod
+
+    control = control_mod.Control("http://x", "tok", 5.0)
+    control._session = _FakeHTTPSession(body)
+    with pytest.raises(SystemExit) as excinfo:
+        await getattr(control, method_name)("GET", "/v1/targets")
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload == {"code": "invalid_response", "message": message}
