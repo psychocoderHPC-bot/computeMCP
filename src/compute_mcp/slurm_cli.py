@@ -618,9 +618,9 @@ def parse_gateway_error_payload(status: int, text: str) -> dict[str, object]:
         raw_code = candidate.get("code")
         raw_message = candidate.get("message")
         if isinstance(raw_code, str) and raw_code:
-            code = raw_code
+            code = raw_code[:500]
         if isinstance(raw_message, str) and raw_message:
-            message = raw_message
+            message = raw_message[:500]
         raw_retry = candidate.get("retry_after")
         if (
             not isinstance(raw_retry, bool)

@@ -1701,6 +1701,14 @@ def test_parse_gateway_error_payload_handles_non_object_bodies():
     }
 
 
+def test_parse_gateway_error_payload_bounds_structured_code_and_message():
+    payload = slurm_cli.parse_gateway_error_payload(
+        422,
+        json.dumps({"code": "c" * 900, "message": "m" * 900}),
+    )
+    assert payload == {"code": "c" * 500, "message": "m" * 500}
+
+
 def test_validate_overrides_and_build_plan_body_presence_contract():
     for overrides in (
         {"nodes": None},
