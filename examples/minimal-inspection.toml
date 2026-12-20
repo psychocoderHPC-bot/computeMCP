@@ -78,6 +78,8 @@ max-jobs = 0
 [clients.alpaka.access.rosi_min.queues.gpu-h100]
 # associations = true  # explicit opt-in for own_associations
 
-# No admin/wildcard grant is implied. Add another explicit access entry for a
-# different client, reload, then open the route with target-open (no job) and
-# inspect or generate a full draft target TOML.
+# No admin/wildcard grant is implied. `admin = true` synthesizes full
+# target/queue/environment access across configured targets, while non-admin
+# clients still need explicit access entries. Add another explicit access
+# entry for a different client, reload, then open the route with target-open
+# (no job) and inspect or generate a full draft target TOML.

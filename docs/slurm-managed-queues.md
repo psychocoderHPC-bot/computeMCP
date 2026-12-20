@@ -27,7 +27,7 @@ The gateway distinguishes these operating modes from the operator configuration:
 | config v2 target | `config-version = 2` entry file (always required) | Closed schema with canonical queues, queue-local environments, nested queue limits, locked presets, resource pools, scoped inspection, accounting and client access trees. Target keys define route, bundle, container, node, allocation and stage defaults. |
 | canonical queue | Full `T.queues.<alias>` table | Owns partition, account/QoS or explicit site defaults, nested `.limits`, node shape, stages, hooks, optional test policy and queue-local environments. Requires a resource pool and (for a full queue) an explicit default queue. |
 | stub queue | Empty or subset `{partition, test}` queue table | Registers discovery-only hardware; never runnable, cannot be default/shared, grants nobody access. A client needs its own empty queue entry to see and draft it. |
-| minimal inspection-only target | Pure stub target with optional container omitted, `[bundle]` explicit `deploy-dir`, route fields and active `slurm.inspect` | Created by `--add-target --minimal`/`target-add --minimal`; opens the tunnel route, deploys the fixed inspection helper and allows scoped inspection/drafts only. No image, runnable queue, environment, node/allocation/stage or job/exec/PTY/SFTP/native access; explicit client grants remain required. |
+| minimal inspection-only target | Pure stub target with optional container omitted, `[bundle]` explicit `deploy-dir`, route fields and active `slurm.inspect` | Created by `--add-target --minimal`/`target-add --minimal`; opens the tunnel route, deploys the fixed inspection helper and allows scoped inspection/drafts only. No image, runnable queue, environment, node/allocation/stage or job/exec/PTY/SFTP/native access; non-admin client grants remain required (`admin = true` synthesizes full target/queue/environment access). |
 | pooled target | References a `[resource_pools.<pool>]` entry | The target joins durable aggregate admission, resource accounting and rate limits. Membership is an operator declaration. |
 | native host target | Non-Slurm v2 target with `native_access = true` | Containerless explicit opt-in with unsandboxed host privileges and a connect warning; rejected on Slurm targets and with container/bundle/provision_command. |
 
@@ -67,7 +67,7 @@ of the idle watcher. Containerless host access requires explicit
 | Shared start/use | Pinned `T.slurm.shared-queue` with its default environment, `shared-use = true` and named environment grant on that queue for attach/use; creation additionally needs `shared-create = true` and positive target/queue allowances, with `shared-create = true` validated at load against the pinned runnable shared queue, `shared-use` and named default-environment grant. No overrides, root/home changes or queue switching. |
 | Status, wait, diagnose, accounting | Current access to the owned record. Scheduler queries additionally require the enabled inspection operation. Another client's private job is never exposed. |
 | Stop | Existing authorized private owner or operator, with exact managed-record and verified scheduler binding to the live job. Ambiguous/recycled/mismatched evidence refuses cancellation (zero `scancel` calls) and retains quota; a documented residual verify-to-cancel race remains because Slurm has no atomic verify+scancel. After revocation, operator cleanup and reconciliation remain available. |
-| Install, reload, change policy, edit ACLs | Existing operator control plane only. No MCP tool exists for configuration writes, installation, reload or raw argv. Draft confirmation and the `association_confirmed` create field are admin-only (`admin = true` plus target access); clients cannot confirm their own proposed association. |
+| Install, reload, change policy, edit ACLs | Existing operator control plane only. No MCP tool exists for configuration writes, installation, reload or raw argv. Draft confirmation and the `association_confirmed` create field are admin-only (`admin = true`, which grants full target/queue/environment access across configured targets); clients cannot confirm their own proposed association. |
 
 Administrative `computeMCP-gatewayctl` credentials may substitute for client
 grants only on operator paths. New operations still require target feature
@@ -88,8 +88,11 @@ access anchor even for alias-only clients; the anchor grants no runnable queue.
 Administrator identity requires explicit `admin = true`. Wildcard access never
 makes a client an administrator. Enrollment, approval and generated clients
 cannot set or elevate `admin`; bootstrap emits `admin = true` only for the
-operator client. `admin = true` authorizes admin routes only and never widens
-the access tree or alias rights. See
+operator client. `admin = true` authorizes admin routes and synthesizes full
+target, queue, environment and private-job access across every configured
+target without access-tree entries, bypassing client-level slot grants and
+resource-limit ceilings while site/pool-level caps still apply; admin never
+grants alias rights. See
 [config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use).
 
 ## 3. Configuration (config v2)
@@ -164,8 +167,11 @@ stub queues only. It writes no container/image, runnable queue, environment,
 node/allocation/stages, default-queue, shared-queue, provision-env, token or
 client grant. The completion output prints an explicit grant snippet
 (`[clients.<id>.access.<target>] max-jobs = 0` plus one empty queue entry per
-stub; add `associations = true` for own associations). `admin = true` grants
-nothing without those entries. Current discovery scope covers only configured,
+stub; add `associations = true` for own associations). `admin = true`
+synthesizes full target/queue/environment and private-job access across
+configured targets without those entries, while non-admin clients still need
+them for inspection, test and private-job rights. Current
+discovery scope covers only configured,
 visible stub partitions, so add one stub per partition; wildcard/unscoped
 discovery is not implemented. After reload, `target-open` opens the route and
 deploys the fixed helper without starting a container or job; then
@@ -1084,7 +1090,7 @@ A client-proposed association is labeled provisional/provenance
 has no installer artifact, cannot be tested, and export/installer preview/apply
 are blocked (HTTP 409 `unresolved_artifact`). Only an administrator may confirm
 it through `POST /v1/targets/{target}/drafts/{draft_id}/confirm` (body
-`{"revision": N?}`, admin `admin = true` and target access) or by supplying the
+`{"revision": N?}`, admin `admin = true`) or by supplying the
 admin-only `association_confirmed = true` create field; a non-admin attempt is
 403 `operation_denied`, so a client cannot self-confirm. Confirmation is
 idempotent for the current revision and switches provenance to
@@ -1860,12 +1866,12 @@ New commands and flags:
 | `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, v2 `--environment E`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
 | `target-shared TARGET` | `--environment E`, `--set`, `--root-mode`, `--clean-home`, `--dry-run`; pins the fixed shared queue/default environment | `--dry-run` sends `kind = "shared"` on managed targets. No `--preset` flag. |
 | `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; there is no `--preset` flag | `--dry-run` still calls only `/preview` and is strictly offline. `--set gpus-per-node=0` is structurally valid for CPU-only presets; the gateway decides preset lock equality and range bounds. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
-| `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches a schema-3 or schema-4 record. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with target access may diagnose a revoked owner's job. |
+| `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches a schema-3 or schema-4 record. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with `admin = true` (full target/queue/environment access across configured targets) may diagnose a revoked owner's job. |
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision`, `--confirm-digest` | Explicit local apply with shared config lock, backups, owner-preserving writes and rollback; missing/empty `--expected-revision` fails `expected_revision_required`, busy lock fails `lock_busy`, and failed rollback retains referenced fragments/backups. |
 | `approve REQUEST_ID` | `--access-json JSON`/`--access` and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` | Approves enrollment and writes an explicit access tree plus optional pool limits; no `--job-limit` or legacy grant fields exist. `--resource-limit` accepts whole-MiB memory strings and rejects unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts; enrollment input is validated before any token/config mutation. |
-| `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; refuses a live in-flight submission with 409 conflict, enforces the admin's target ACL (404 when absent) before body validation, uses stored target identity for removed/retargeted targets, and records operator, reason and evidence. |
+| `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; refuses a live in-flight submission with 409 conflict, requires explicit `admin = true` (full target/queue/environment access across configured targets; no separate access-tree entry needed) before body validation, uses stored target identity for removed/retargeted targets, and records operator, reason and evidence. |
 
 New-route errors use structured JSON (`{"code","message"[,"retry_after"[,"path","reason","correlation_id"]]}`)
 on stderr; local validation/enrollment errors exit 2 with the same structured
@@ -1956,7 +1962,7 @@ Error mapping for new interfaces:
 
 | Condition | Response / action |
 |---|---|
-| Malformed/non-object JSON body, missing path/target parameter, bad integer, unknown field, forbidden override or raw parameters | 400 `invalid_request`; no scheduler I/O. Exec, session and file routes share the same validation; on `job-release` the admin target ACL is authorized first so a scoped admin without access still gets 404. |
+| Malformed/non-object JSON body, missing path/target parameter, bad integer, unknown field, forbidden override or raw parameters | 400 `invalid_request`; no scheduler I/O. Exec, session and file routes share the same validation; `job-release` requires explicit `admin = true`, which grants full target/queue/environment access across configured targets. |
 | Missing identity | 401; no token echo. |
 | Known target or object but operation forbidden | Structured JSON 403 `operation_denied`; no hidden inventory. |
 | Unknown or inaccessible job, draft, partition or alias | Identical 404 per object type (`not_found`). The unauthenticated `POST /enroll` route returns one uniform unknown-target error with no target inventory. |
@@ -2105,9 +2111,10 @@ Pool charging and recovery:
   scheduler id through `POST /v1/jobs/{job_id}/release` or
   `computeMCP-gatewayctl job-release`, requiring `--confirm-absent`, scheduler
   evidence and a fresh binding check; a record with a scheduler id is never
-  released, a live in-flight submission is refused with 409, and the admin's
-  target ACL is authorized before body validation or mutation (404 when
-  absent). Schema >= 3 records missing legacy internal
+  released, a live in-flight submission is refused with 409, and explicit
+  `admin = true` (which grants full target/queue/environment access across configured targets) is
+  authorized before body validation or mutation. Schema >= 3 records missing
+  legacy internal
   `correlation_token`/`scheduler_binding` and schema-4 records with
   missing/mismatched selector or deployment identity metadata fail closed at
   load. Operator, reason, evidence and confirmation are stored in the job
@@ -2121,7 +2128,8 @@ Pool charging and recovery:
   target, queue, environment and pool counters remain physical and direct jobs
   and all aliases compete for them. Owner visibility and cleanup use stored
   schema-4 identity after retargeting or revocation; admin cleanup uses the
-  stored old target ACL. Preview preset slot accounting matches this scope.
+  stored old target identity under the explicit `admin = true` identity.
+  Preview preset slot accounting matches this scope.
 - Schema 1/2 or unpriced active records on a pool member, a target moved
   between pools with active records, corrupt state or disk-full writes fail
   closed for new admissions in the affected pool. Preview and status return
@@ -2456,7 +2464,7 @@ Before enabling a site, verify that:
 | Config v2 `environment-limits` | Optional non-negative target-wide private cap across queues; grants no access |
 | Queue limits | Nested `limits.nodes`/`limits.time` mandatory; optional `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted and pin when explicit; `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms and mixed spellings rejected |
 | Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema-4 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
-| Admin and native access | `admin = true` explicit, never implied by wildcard; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
+| Admin and native access | `admin = true` explicit, never implied by wildcard; authorizes admin routes and synthesizes full target/queue/environment and private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
 | Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars) so rotating a client key blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3 (schema 4 for locked preset jobs) and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
 
 ## 11. Compatibility and clean start
@@ -2484,7 +2492,10 @@ Rollout sequence:
    rotation does not alter grants.
 6. Administrators set explicit `admin = true`; wildcard access never implies
    administration. Bootstrap emits explicit `admin = true` only for its
-   operator.
+   operator, which gets full target/queue/environment and private-job access
+   across configured targets immediately without editing its access tree
+   (bypassing client-level slot/resource-limit ceilings; site/pool caps still
+   apply).
 7. Deploy the gateway before installing configs with locked presets or nested
    queue limits. Drain schema-4 preset jobs before an older reader would see
    them. `allocation.max-nodes` is bounded to 100000 at load and by the helper
@@ -2748,8 +2759,8 @@ Operator-only site checklist, separate from automated tests:
   after lease expiry, and corrupt/unreadable locks recover as stale without
   deleting a renewed lock; `dispatch_owner` fences lease clears,
   `authorization_failed` clears the lease and quarantines uncertain charge, and
-  reconciliation preserves a concurrent live lease; scoped-admin release
-  requires the record target ACL.
+  reconciliation preserves a concurrent live lease; administrator release
+  requires explicit `admin = true` (full target/queue/environment access across configured targets).
 - Pilot read-only inspection first, then authorized test-only on a known small
   shape, then, only under separate explicit approval, one bounded managed canary
   with accounting, cleanup and cancellation verification. Sites unable to
@@ -2889,7 +2900,7 @@ migration tool. The full schema and examples are in
 | Queue limits | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms rejected; config writers emit nested only. |
 | Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization with load-time validated candidate pairs, invalid candidates are excluded from discovery and return `not_found`; alias selectors private preview/submit only and authorized before body validation so ungranted aliases return the same 404; preset slots count schema-4 records on the planned physical target; preview quota fails closed on uncharged active records and mismatched pool membership; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
 | Discovery and test policy | discovery fields live in `T.slurm.inspect.fields`; test policy lives in `Q.test` per queue/stub; inspection, draft and discovery capabilities require at least one visible queue, so anchor-only and alias-only clients advertise no inspection. |
-| Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` admin-route identity with no grant widening; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or v1 grant lists. |
+| Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` authorizes admin routes and synthesizes full target/queue/environment/private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or v1 grant lists. |
 | Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
 | Environment selection | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback. |
 | Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation with `shared-create = true` validated at load; preview and `/shared` compare the frozen deployment identity digest including `container.host_home` and target `clean_home`, and compare persisted login/compute provision-env hooks against recomputed current values, so pin/`home_base`/`storage-root`/`host_home`/`clean_home` or hook rotation reports `settings_conflict`/`shared_profile_conflict` and creates a new plan after the old job terminates; prior identities lacking the new fields fail closed; no overrides/root/home/env switching. |

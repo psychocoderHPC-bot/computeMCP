@@ -695,10 +695,12 @@ operator release. Operator action when a job stays uncertain:
    fresh binding check, refuses a live in-flight submission with 409 conflict,
    requires confirmation and bounded scheduler evidence for `submission_unknown`,
    releases the slot once, and records the reason, operator and evidence in the
-   terminal payload and audit log. The administrator must have access to the
-   record's target ACL; a scoped administrator without it gets 404, and
-   cleanup of a removed or retargeted target uses the stored deployment
-   identity rather than a sibling target. Otherwise keep the charge and
+   terminal payload and audit log. Administrator identity (`admin = true`)
+   synthesizes full target/queue/environment access across configured targets,
+   so no separate access-tree entry is required; cleanup of a removed or
+   retargeted target uses the stored deployment identity rather than a sibling
+   target. Otherwise
+   keep the charge and
    escalate with the target, `job_id`, token and evidence.
 
 A missing `squeue` entry alone does not prove that the submission failed.
@@ -960,9 +962,12 @@ optional `code:` (for example `cursor_max_offset_exceeded`) and `next_cursor:`
   gateway, which reloads and returns applied rights.
 - Administrator routes require an explicit admin identity. `admin = true` is a
   strict boolean and authorizes reload/enrollment/client/session/operator views
-  and `job-release`; it never grants target/queue/environment access or widens
-  limits, and target restrictions still apply. Wildcard access never implies
-  admin. Bootstrap writes `admin = true` for the operator client; enrollment
+  and `job-release`, and synthesizes full target, queue, environment and
+  private-job access across every configured target without access-tree
+  entries. Admin bypasses client-level slot grants and resource-limit ceilings;
+  site/pool-level caps still apply. Wildcard access never implies admin.
+  Bootstrap writes `admin = true` for the operator client, which gets full
+  target/queue/environment access without editing its access tree; enrollment
   and approval cannot set or elevate `admin`. Other clients receive structured
   JSON `operation_denied` with HTTP 403.
 - Config v2 grants use the access tree flags above, `T.slurm.inspect.fields`
@@ -1097,8 +1102,8 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   routes/scheduler/trust/home/quota keys. Job visibility and refresh use the
   stored identity, so the owner keeps access after retargeting or grant
   revocation and sibling-target masquerading jobs are denied. Owner cleanup
-  works regardless of the current alias target; administrator cleanup requires
-  access to the stored old physical target ACL (or an operator principal).
+  works regardless of the current alias target; administrator cleanup uses the
+  stored old physical target identity under the explicit admin identity.
   Alias slot counters are keyed by physical target and count schema-4 records
   only, so old-target jobs do not consume a retargeted alias grant and unsent
   old-target intents fail dispatch authorization. Schema >= 3 records fail load
@@ -1202,11 +1207,13 @@ operator bucket is reserved separately. Rate decisions (including both draft TES
 the explicit locked policy snapshot. Operator cancellation, reconciliation and audited
 `job-release` of a proven-unsent or confirmed-absent record remain available
 after grant revocation; never use release on a record with a scheduler id.
-`job-release` enforces the administrator's target ACL (404 when absent, before
-body validation or mutation) and refuses a live in-flight dispatch lease with
-409 conflict. Route stop and refresh on an operator/shared-only route are
-admin-only and return the non-enumerating hidden-target 404 to non-admin
-callers; `job-diagnose` accepts an owner or an operator/admin caller.
+`job-release` requires an explicit administrator (`admin = true`, which covers
+full target/queue/environment access to configured targets) and refuses a live in-flight
+dispatch lease with 409 conflict. Route stop and refresh on an
+operator/shared-only route are admin-only and return the non-enumerating
+hidden-target 404 to non-admin callers; `job-diagnose` accepts an owner or an
+operator/admin caller (admin full target/queue/environment access applies to
+all configured targets; site/pool caps still apply).
 
 ### Rollback and site limitations
 
@@ -1272,8 +1279,8 @@ plaintext token in the tokens file).
 
 | Command | Purpose |
 | --- | --- |
-| `status [target]` | Target states (default: all); one target with detail. Non-JSON output prints a local-config note when locally configured targets are hidden by the caller ACL (hidden target names for an admin client, only a count for a non-admin client, and no note for `--json`), explaining that `admin = true` does not grant target access and to add `[clients.<id>.access.<target>]` then run `computeMCP-gatewayctl reload` |
-| `targets` | List targets allowed by the caller's ACL. Non-JSON output prints the same hidden-target note when configured targets are hidden (when the visible list is empty); `--json` omits it |
+| `status [target]` | Target states (default: all); one target with detail. Administrators see every configured target; non-JSON output prints a count-only local-config note for a non-admin client whose access tree hides locally configured targets, suggesting `[clients.<id>.access.<target>]` plus `computeMCP-gatewayctl reload`. If an admin response omits locally configured targets (stale gateway), the note suggests `computeMCP-gatewayctl reload`. `--json` omits the note |
+| `targets` | List targets allowed by the caller's ACL, with `admin = true` returning every configured target. Non-JSON output prints the same hidden-target note for non-admin clients (count-only, when the visible list is empty) or the reload suggestion for a stale admin gateway; `--json` omits it |
 | `clients` | All clients: label, target ACL, session count (admin) |
 | `client <name>` | One client: labels, short token fingerprint, ACL, sessions (admin) |
 | `sessions [target]` | The caller's sessions; `--client <name>`/`all` for admins |
@@ -1294,8 +1301,8 @@ plaintext token in the tokens file).
 | `job-status <job_id>` | Show one job, its scheduler state, effective settings, readiness booleans (`scheduler_running`/`endpoint_published`/`authenticated_ready`) when returned, and `multi_node_scope` for multi-node jobs |
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; timeout is finite in 0..86400 seconds (default 30; subcommand `--timeout` overrides global), and the job stays intact |
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
-| `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, requires the admin's target ACL (404 when absent) and runs a fresh binding check |
-| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match the schema-3 or schema-4 record; an operator/admin with target access may diagnose a revoked owner's job while the revoked owner still receives 404 |
+| `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, uses the admin identity's full target/queue/environment access (all configured targets; no access-tree entry required) and runs a fresh binding check |
+| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match the schema-3 or schema-4 record; an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
 | `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
@@ -1316,10 +1323,14 @@ fields; retention is the operator's logging configuration.
 
 `client*` and the all-clients `sessions` view require an admin token. The
 explicit strict boolean `[clients.<id>] admin = true` authorizes admin routes
-only and never widens target/queue/environment access or limits; wildcard
-access never implies admin. Bootstrap creates the operator token with
-`admin = true`; enrollment and approval cannot set or elevate `admin`. Other
-clients receive structured JSON `operation_denied` with HTTP 403. Token values
+and synthesizes full target/queue/environment and private-job access across
+every configured target without access-tree entries, bypassing client-level
+slot and resource-limit ceilings while site/pool-level caps still apply;
+wildcard access never implies admin. Bootstrap creates the operator token with
+`admin = true`, so the generated operator client gets full target/queue/
+environment access immediately without editing its access tree; enrollment
+and approval cannot set or elevate `admin`. Other clients receive
+structured JSON `operation_denied` with HTTP 403. Token values
 and full hashes are never returned, only a short `sha256:` fingerprint.
 Local CLI validation and enrollment/approval errors print structured JSON
 (`{code,message[,correlation_id]}`) to stderr and exit 2 before contacting the
@@ -1710,12 +1721,16 @@ shield:
 - Enrollment grants nothing on its own: `/v1/enroll` is unauthenticated but
   only queues a bounded, expiring request; access exists only after an explicit
   operator approval, and the delivered token is readable exactly once, gated by
-  a poll secret. The unauthenticated endpoint only queues bounded requests;
-  approval stays manual, and `admin = true` never grants target access.
-  `status`/`targets` diagnose locally configured targets hidden by the caller
-  ACL (hidden names for an admin client, only a count for a non-admin client,
-  never with `--json`) and point to `[clients.<id>.access.<target>]` plus
-  `computeMCP-gatewayctl reload`.
+  a poll secret. The unauthenticated endpoint only queues bounded requests and
+  approval stays manual. `admin = true` synthesizes full
+  target/queue/environment and private-job access across configured targets,
+  bypasses client-level slot/resource-limit ceilings, and keeps site/pool-level
+  caps. `status`/`targets` diagnose locally
+  configured targets hidden by a non-admin caller's ACL in non-JSON output
+  (count only, suggesting `[clients.<id>.access.<target>]` plus
+  `computeMCP-gatewayctl reload`); a stale gateway admin response that omits
+  configured targets suggests `computeMCP-gatewayctl reload`, and `--json`
+  omits the note.
 - Managed Slurm policy is gateway authority. Clients cannot select account, QoS,
   partition, scripts, scheduler ids or raw options; queue aliases, typed
   overrides, walltime and closed inspection operations are the only selectors.
@@ -1739,10 +1754,11 @@ shield:
   roots or a more permissive root mode. Recipes never inherit host pins,
   private keys or host-home paths. Hidden/absent target, queue, environment and
   partition names return identical not-found errors; access grants never union
-  across physical aliases. Admin identity (`admin = true`)
-  authorizes admin routes only; wildcard targets never imply admin, enrollment
-  cannot elevate admin, and admin never widens target/queue/environment access
-  or limits.
+  across physical aliases. Admin identity (`admin = true`) authorizes admin
+  routes and synthesizes full target/queue/environment and private-job access
+  across configured targets without access-tree entries, bypassing client-level
+  slot and resource-limit ceilings while site/pool-level caps still apply;
+  wildcard targets never imply admin and enrollment cannot elevate admin.
 - Native host access is an explicit fail-closed opt-in (`native_access = true`,
   default false) for non-Slurm targets only: bare targets fail config load,
   conflicts with container/bundle/provision_command and Slurm targets are
@@ -1978,9 +1994,12 @@ or client is restored before completion; a revoked or removed client publishes
 no PTY or channel and the created process and connection are cleaned up, and
 listing hides sessions whose target or job is no longer visible.
 
-`GET /v1/targets` and `GET /v1/targets/{target}` return only targets allowed by
-the caller's ACL. Admin/ACL denials use structured JSON `operation_denied` with
-HTTP 403; hidden or absent objects return identical `not_found` 404. The
+`GET /v1/targets` and `GET /v1/targets/{target}` return targets allowed by the
+caller's ACL, with `admin = true` seeing every configured target and its
+synthesized full target/queue/environment access. Admin route/ACL denials use
+structured
+JSON `operation_denied` with HTTP 403; hidden or absent objects return
+identical `not_found` 404. The
 unauthenticated `POST /v1/enroll` endpoint returns one uniform unknown-target
 error and never enumerates targets. `GET /v1/enroll-requests` includes live
 PENDING/APPROVED requests with STATUS and bounded terminal history; concurrent

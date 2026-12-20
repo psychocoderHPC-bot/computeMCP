@@ -588,10 +588,13 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   modify it, and an unsafe/missing boundary fails closed (sites disable
   fakeroot rather than weakening it).
 - `admin = true` is an explicit operator identity for admin routes
-  (reload/enrollment approval/operator views/job-release); access entries never
-  imply admin, enrollment cannot elevate admin, and admin never grants
-  target/queue/environment access or widens limits. You never have config-write,
-  install, unredacted export, host pin enrollment or reload tools.
+  (reload/enrollment approval/operator views/job-release) that synthesizes full
+  target, queue, environment and private-job access across every configured
+  target without access-tree entries, bypassing client-level slot and
+  resource-limit ceilings while site/pool-level caps still apply; access
+  entries never imply admin and enrollment cannot elevate admin. You never have
+  config-write, install, unredacted export, host pin enrollment or reload
+  tools.
   Operator-only commands:
   `approve REQUEST_ID --access-target ... --access-environment ...
   --access-queue-max-jobs ... --access-queue-test ... --access-queue-associations
@@ -1109,9 +1112,13 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   to bypass key/host-key checks.
 - Administrator actions (`clients`, `reload`, `enrollments`/`approve`,
   `job-release`, cross-client views) require the operator's explicit
-  `admin = true`; a wildcard client or enrollment is not admin. Never ask to
-  release a job that has a scheduler id; confirmed-absent no-id release is an
-  audited operator action with scheduler evidence.
+  `admin = true`; a wildcard client or enrollment is not admin. Admin identity
+  synthesizes full target/queue/environment and private-job access across
+  configured targets and bypasses client-level slot and resource-limit
+  ceilings; site/pool-level caps still apply. Never ask to release a job that
+  has a scheduler id;
+  confirmed-absent no-id release is an audited operator action with scheduler
+  evidence.
 - Keep discovery, scheduler testing, submission and installation separate.
   Preview reserves nothing, TEST_ONLY never submits or returns a job id, a
   test pass is not a submission grant, drafts never write live config and only

@@ -161,9 +161,12 @@ job), deployment of the fixed inspection helper bundle, `slurm.inspect`
 operations `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`
 and `own_associations` when explicitly granted, and offline drafts. It never
 grants preview/submit/test jobs, exec, PTY, SFTP, native host access or a raw
-host shell. No client grants or tokens are written, and `admin = true` grants
-nothing without explicit access entries. Add the printed grant snippet to the
-entry config, for example:
+host shell. No client grants or tokens are written. `admin = true` synthesizes
+full target/queue/environment access across every configured target and
+bypasses client-level slot and resource-limit ceilings (site/pool-level caps
+still apply), while non-admin clients still require the printed explicit
+access entries for inspection, test and private-job rights. Add the printed
+grant snippet to the entry config, for example:
 
 ```toml
 [clients.alpaka.access.rosi_min]
@@ -207,13 +210,19 @@ native host dials honor the configured `container_user` and `client_key` (the
 wizard ensures those are set). `native_access` conflicts with any container,
 bundle or provision_command and is rejected on Slurm targets. The generated
 operator client has explicit `admin = true` and an empty or commented access
-tree that grants nothing until the operator edits or supplies grants. `admin =
-true` authorizes admin routes only and never grants target access:
-`computeMCP-gatewayctl status` and `targets` print a local-config diagnostic
-when configured targets are hidden by the caller ACL (hidden target names for
-an admin client, only a count for a non-admin client, and no hint with
-`--json`), and point to adding `[clients.<id>.access.<target>]` then running
-`computeMCP-gatewayctl reload`.
+tree. It gets full target, queue, environment and private-job access across
+every configured target immediately without editing the access tree, and
+bypasses client-level slot and resource-limit ceilings (site/pool-level caps
+still apply). Explicit `[clients.<id>.access.<target>]` entries remain the
+only grant source for non-admin clients. `admin = true` authorizes admin
+routes and synthesizes the full access scope; access entries and wildcard
+targets never imply admin, and enrollment/approval never grants or elevates
+admin. `computeMCP-gatewayctl status` and `targets` print a local-config note
+for a non-admin client when its access tree hides locally configured targets
+(count only, suggesting `[clients.<id>.access.<target>]` plus
+`computeMCP-gatewayctl reload`); if an admin response omits locally configured
+targets (stale gateway), the note suggests `computeMCP-gatewayctl reload`.
+`--json` omits the note.
 
 For scripts, supply deterministic ordered answers through
 `COMPUTEMCP_SETUP_ANSWERS=/path` (a JSON/TOML answers file) with
@@ -814,12 +823,12 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   auto-abort on dispatch failure, restart or cancel. The background monitor
   schedules lone managed no-id records while uncertain, wakes on
   `SubmissionUncertain`, and uses fast transitional / steady running polling
-  (defaults 30 s / 120 s). An administrator with access to the record target
-  ACL can release a proven-unsent or confirmed-absent job without a scheduler
-  id through the audited `job-release` API/CLI with reason, confirmation and
-  scheduler evidence; a live in-flight dispatch lease returns 409, a same-host
-  live pid remains authoritative after lease expiry, and scoped admins without
-  target access receive 404. Schema >= 3 records missing
+  (defaults 30 s / 120 s). An administrator (`admin = true`) can release a
+  proven-unsent or confirmed-absent job without a scheduler id through the
+  audited `job-release` API/CLI with reason, confirmation and scheduler
+  evidence; full target/queue/environment access to all configured targets comes from the admin
+  identity, a live in-flight dispatch lease returns 409, and a same-host live
+  pid remains authoritative after lease expiry. Schema >= 3 records missing
   token/binding and schema-4 records with mismatched selector/deployment identity
   metadata fail closed at load; retargeted alias visibility/cleanup uses the
   stored identity and counters are keyed by physical target.
@@ -939,15 +948,17 @@ partition.
   `shared-use` false, `test`, `associations`). Missing/empty environments mean
   no runnable environment; `0` disables new private starts; no wildcards or
   hidden-name disclosure. `admin = true` (strict boolean) is an explicit
-  admin-route identity; wildcard targets are not supported and access entries
-  never imply admin, bootstrap creates the operator with `admin = true`,
-  enrollment cannot elevate admin, and admin never widens target/queue/
-  environment access or limits. `status` and `targets` print a local-config
-  diagnostic when configured targets are hidden by the caller ACL (hidden names
-  for an admin client, only a count for a non-admin client, and never with
-  `--json`), explaining that `admin = true` does not grant target access and
-  how to add `[clients.<id>.access.<target>]` then run
-  `computeMCP-gatewayctl reload`.
+  admin-route identity that synthesizes full target/queue/environment and
+  private-job access across every configured target without access-tree
+  entries, bypassing client-level slot and resource-limit ceilings while
+  site/pool-level caps still apply; wildcard targets are not supported and
+  access entries never imply admin, bootstrap creates the operator with
+  `admin = true`, and enrollment cannot elevate admin.
+  `status` and `targets` print a local-config note for a non-admin client when
+  its access tree hides locally configured targets (count only, suggesting
+  `[clients.<id>.access.<target>]` plus `computeMCP-gatewayctl reload`); if an
+  admin response omits locally configured targets (stale gateway), the note
+  suggests `computeMCP-gatewayctl reload`; `--json` omits the note.
 - Managed config v2 `sbatch` and `srun` stages share the expanded allocation
   allowlist and accept only scalar values; submission-only `comment`,
   `job-name`, `output` and `error` are renderer-owned and rejected at
@@ -1383,16 +1394,19 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
   container/bundle/provision_command and any Slurm target are rejected.
 - **`403` on admin routes or gatewayctl `clients`/`reload`/`job-release`**:
   access grants target rights only and never imply administrator privileges.
-  Add explicit `admin = true` to the operator client and an explicit access
-  tree; bootstrap writes the admin flag automatically, enrollment cannot
-  elevate admin, and admin never grants target access.
+  Add explicit `admin = true` to the operator client; bootstrap writes the
+  admin flag automatically and enrollment cannot elevate admin. `admin = true`
+  synthesizes full target/queue/environment/private-job access across every
+  configured target and bypasses client-level slot and resource-limit ceilings
+  (site/pool caps still apply); non-admin clients still need explicit access
+  entries.
 - **`status` or `targets` notes that locally configured targets are hidden
-  from the client**: `admin = true` does not grant target access, and an empty
-  or commented access tree hides every target. Add
+  from the client**: a non-admin client's access tree omits those targets; add
   `[clients.<id>.access.<target>]` (for example `max-jobs = 1`) and run
-  `computeMCP-gatewayctl reload`. The hint names hidden targets only for an
-  admin client, shows a count for a non-admin client, and is omitted for
-  `--json`.
+  `computeMCP-gatewayctl reload`. The hint is count-only for non-admin clients.
+  If an admin response omits locally configured targets, the gateway is stale
+  and the note suggests `computeMCP-gatewayctl reload`. `--json` omits the
+  note.
 - **`preset_locked` or unexpected queue-cap error**: a preset locks exact
   request values; omit a locked field or supply one equal normalized value.
   Keep queue caps in `[targets.T.queues.Q.limits]` with mandatory `nodes`
@@ -1469,7 +1483,7 @@ max_per_client = 16
 
 [clients.admin]
 token_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # replace with the operator token hash
-admin = true                     # explicit admin routes; access never implies admin
+admin = true                     # admin routes + full target/queue/environment access; site/pool caps apply
 
 [clients.admin.access.myTargetHost]
 max-jobs = 1

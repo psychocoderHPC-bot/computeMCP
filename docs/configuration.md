@@ -135,7 +135,7 @@ include = ["systems/myTargetHost.toml", "systems/secondTarget.toml"]
 
 [clients.admin]
 token_hash = "sha256:0123456789abcdef"
-admin = true              # administration; access is still granted by the tree
+admin = true              # admin routes + full target/queue/environment access; site/pool caps apply
 
 [clients.admin.access.myTargetHost]
 max-jobs = 1
@@ -319,7 +319,7 @@ is the table name and must match the target name grammar:
 |---|---|---|---|---|---|
 | `token` | optional (one of `token_hash` / `token` / tokens-file entry is mandatory per client) | string | Plaintext token. Hashed via `sha256:` at load time. Takes precedence over an external tokens-file entry for the same client id; prefer `token_hash` for long-lived deployments. | e.g. `pTc-…` (random string) | not set |
 | `token_hash` | optional (same condition) | string | Precomputed token hash. Must start with `sha256:`. Highest precedence in the token resolution chain. | `sha256:<64 hex chars>` | not set |
-| `admin` | optional | bool | Explicit gateway administrator identity. Strict boolean, default `false`. Authorizes administrator routes only; never grants target, queue or environment access and never widens limits. `admin = true` is never implied by access entries or wildcard aliases. | `true` / `false` | `false` |
+| `admin` | optional | bool | Explicit gateway administrator identity. Strict boolean, default `false`. Authorizes administrator routes and synthesizes full target/queue/environment and private-job access across every configured target without access-tree entries, bypassing client-level slot grants and resource-limit ceilings; site/pool-level caps still apply. `admin = true` is never implied by access entries or wildcard aliases. | `true` / `false` | `false` |
 | `label` | optional | string | Free-form human-readable label for this client (shown in list output). | e.g. `"opencode for issue 42"` | not set |
 | `access` | required | table | Required client access tree keyed by exact target name (it may be empty). Entries grant private/queue/environment rights; omitted entries hide targets/queues. | see below | required (may be empty) |
 | `resource_limits` | optional | table | Per-pool client limits keyed by literal pool name using the five resource dimensions. A value may exceed a partition cap but not the pool maximum; effective limits clamp to `min(pool maximum, partition cap, client limit)`. | `{ "rosi-site" = { max-active-jobs = 2 } }` | not set |
@@ -379,20 +379,25 @@ two affected ids); a directly built authenticator also fails closed with
 `multiple clients share the same token`.
 
 **Administrator identity.** `admin` is an optional strict boolean (default
-`false`). It authorizes administrator routes only (reload, enrollment
+`false`). It authorizes administrator routes (reload, enrollment
 listing/approval, client/session views, operator job control including
-`job-release`, draft export/installer and admin views). It never grants target,
-queue or environment access and never widens limits, and a configured target
-restriction still applies to target operations. Bootstrap writes `admin = true`
-for the generated operator client, with an empty or commented access tree;
-enrollment and approval never accept or set `admin`, so an approved client
-cannot elevate itself. Admin/ACL denial returns structured JSON
-`operation_denied` with HTTP 403. `computeMCP-gatewayctl status` and `targets`
-print a local-config visibility hint when locally configured targets are hidden
-by the caller ACL: hidden target names are listed for an admin client, only a
-count is shown for a non-admin client, and `--json` omits the hint. The hint
-explains that `admin = true` does not grant target access and points to adding
-`[clients.<id>.access.<target>]` then running `computeMCP-gatewayctl reload`.
+`job-release`, draft export/installer and admin views) and synthesizes full
+target, queue, environment and private-job access across every configured
+target without `[clients.<id>.access.<target>]` entries. No wildcard
+configuration is needed, and bootstrap writes `admin = true` for the generated
+operator client, which therefore gets full target/queue/environment access
+immediately with an empty or commented access tree. Admin bypasses client-level
+slot grants and resource-limit ceilings; site/pool-level caps still apply.
+Access entries and wildcard aliases never imply admin; enrollment and approval
+never accept or set `admin`, so an approved client cannot elevate itself.
+Admin route or ACL denial returns
+structured JSON `operation_denied` with HTTP 403. `computeMCP-gatewayctl
+status` and `targets` print a local-config visibility hint in non-JSON output
+for a non-admin client whose access tree hides locally configured targets
+(count only, suggesting `[clients.<id>.access.<target>]` plus
+`computeMCP-gatewayctl reload`); if an admin response omits locally configured
+targets (stale gateway), the note suggests `computeMCP-gatewayctl reload`.
+`--json` omits the hint.
 
 **Enrollment.** Human operator approval requires an explicit `access` tree (and
 optional `resource_limits`); the unauthenticated request cannot request `admin`
@@ -1612,7 +1617,9 @@ Partition, account, QoS, pool and cluster names are literal identifiers
 (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`), never ranges, lists, patterns or
 option fragments. Memory must convert exactly to whole MiB; time must convert
 exactly to whole minutes and be bounded. Explicit administrator `admin = true`
-authorizes admin routes only.
+authorizes admin routes and synthesizes full target/queue/environment and
+private-job access across configured targets, bypassing client-level slot and
+resource-limit ceilings while site/pool-level caps still apply.
 Tiered accounting recovery uses `accounting-lookback-seconds` (default 86400);
 the canonical JobName needs no site accounting store flag, and operators run a
 `TZ=UTC`/zone-less `sacct` canary before enabling binding recovery.
@@ -1694,8 +1701,11 @@ the quoted string `"0"`, and those writers reject unknown dimensions,
 non-literal pool names, pool-maximum overruns and counts above the policy
 count bound. Effective per-dimension pool limits take
 `min(pool maximum, partition cap, client limit)`, so a later layer never widens
-an earlier ceiling. `admin = true` is never implied by access
-entries or wildcard target access.
+an earlier ceiling. `admin = true` synthesizes full target/queue/environment
+and private-job access across configured targets without access-tree entries
+and bypasses client-level slot grants and resource-limit ceilings; site and
+pool-level caps still apply. `admin = true` is never implied by access entries
+or wildcard target access.
 
 ## 22. Draft and pagination defaults
 
