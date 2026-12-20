@@ -1596,10 +1596,9 @@ def _clean_stage_options(
 ) -> dict[str, object]:
     if not isinstance(options, Mapping):
         return {}
-    from .allocation import manual_resource_owners
+    from .allocation import manual_resource_family_keys
 
-    owners = manual_resource_owners(options)
-    owned = set(owners.values())
+    owned = manual_resource_family_keys(options)
     cleaned: dict[str, object] = {}
     for key, value in options.items():
         name = str(key)

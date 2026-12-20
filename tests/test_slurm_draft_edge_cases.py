@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -478,6 +479,40 @@ async def test_failed_index_write_leaves_no_unrecovered_orphan(
     assert draft_a.draft_id in listed_ids
     assert len(listed_ids) == len(draft_files) == 2
     assert len(store._load_index("alpaka")) == 2
+
+
+async def test_draft_drops_manual_mem_per_gpu_for_injected_memory_mapping(
+    tmp_path,
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    target = env.snapshot.config.targets["rosi"]
+    stage = dataclasses.replace(
+        target.slurm.sbatch,
+        options={**target.slurm.sbatch.options, "mem-per-gpu": "8G"},
+    )
+    modified_target = dataclasses.replace(
+        target, slurm=dataclasses.replace(target.slurm, sbatch=stage)
+    )
+    modified_config = dataclasses.replace(
+        env.snapshot.config,
+        targets={**env.snapshot.config.targets, "rosi": modified_target},
+    )
+    snapshot = dataclasses.replace(env.snapshot, config=modified_config)
+    draft = await env.service.create(
+        snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-mem",
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    sbatch = parsed["targets"]["rosi-mem"]["slurm"]["sbatch"]
+    assert "mem-per-gpu" not in sbatch
+    assert sbatch["mapping"]["memory-per-node"] == "mem"
+    assert draft_module._clean_stage_options(
+        {"mem": "2G", "mem-per-gpu": "8G"}
+    ) == {}
 
 
 @pytest.mark.parametrize("now", [10**400, 1e20, -1e20])
