@@ -229,6 +229,7 @@ def test_installer_rejects_group_or_world_writable_root_dir(tmp_path):
         ("node_info", ("GPU nvidia", "x86 CPU")),
         ("provision_timeout", 300.0),
         ("connect_command_mode", "always"),
+        ("route_control", "operator"),
     ],
 )
 async def test_source_revision_digests_rendered_target_fields(
@@ -487,6 +488,22 @@ def test_toml_quote_escapes_delete_character():
     rendered = draft_module._render_generic_toml({"value": "a\x7fb"})
     assert "\\u007f" in rendered
     assert tomllib.loads(rendered) == {"value": "a\x7fb"}
+
+
+async def test_non_default_route_control_preserved_in_draft_fragment(tmp_path):
+    raw = d.raw_without_hooks()
+    raw["targets"]["rosi"]["route_control"] = "operator"
+    env = d.make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-route",
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    assert parsed["targets"]["rosi-route"]["route_control"] == "operator"
 
 
 async def test_draft_drops_manual_mem_per_gpu_for_injected_memory_mapping(

@@ -1426,6 +1426,7 @@ def _source_revision_for(
         "connect_command_timeout": target_config.connect_command_timeout,
         "connect_command_mode": target_config.connect_command_mode,
         "auto_connect": bool(target_config.auto_connect),
+        "route_control": target_config.route_control,
         "connect_backoff_initial": target_config.connect_backoff_initial,
         "connect_backoff_max": target_config.connect_backoff_max,
         "root_mode": target_config.root_mode,
@@ -3037,6 +3038,8 @@ def _v2_candidate_render_context(
             )
         if source_target_config.interactive_auth:
             items.append(("interactive_auth", True))
+        if source_target_config.route_control != "client":
+            items.append(("route_control", source_target_config.route_control))
         if source_target_config.node_info:
             items.append(("node_info", list(source_target_config.node_info)))
         if cluster_id is not None:
