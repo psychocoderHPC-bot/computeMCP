@@ -193,6 +193,27 @@ computeMCP_job_stop(job_id)                   # cancel, safe to repeat
 computeMCP_job_diagnose(job_id, environment?) # owned job state/reason/estimate, never cancels
 ```
 
+The first private submission on a queue/environment can remain in `submitting`
+for minutes while the gateway deploys the bundle, builds or pulls the container
+image, and prepares the job. Do not wrap `computeMCP_job_start` or
+`target-sbatch` in a short client timeout, and do not treat `submitting` with
+`slurm_job_id: null` as a failure.
+
+If a client or transport timeout occurs during submission, the outcome is
+unknown, not failed. Recover without duplicating the job:
+
+1. Reuse the same `request_id`; never retry with a new id.
+2. Call `computeMCP_job_list(target=...)` and `computeMCP_job_status` to look
+   for an existing `submitting`/`pending` record.
+3. If a record exists, keep its `job_id` and call
+   `computeMCP_job_wait(job_id, timeout=...)`; report the wait state rather
+   than submitting again.
+4. Retry the submission only after confirming that no record exists for that
+   `request_id`, and still pass the same `request_id`.
+5. If a record stays `submitting` with no `slurm_job_id`, use
+   `computeMCP_job_diagnose` and ask the operator for gateway/helper logs; do
+   not create a second job.
+
 ### 1.2 Managed Slurm queues, inspection and validation
 
 Every configuration is config v2 (`config-version = 2` in the operator entry
@@ -1062,6 +1083,11 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   the current shared job.
 - A pending job is not a failure. Wait with `computeMCP_job_wait`; never
   resubmit to make a queued job start sooner.
+- A timeout during `computeMCP_job_start` or `target-sbatch` is an unknown
+  submission outcome, not a failure. Reuse the same `request_id`, check
+  `computeMCP_job_list`/`computeMCP_job_status` for an existing
+  `submitting`/`pending` record, and wait on that job instead of submitting a
+  duplicate. First-time environment builds can spend minutes in `submitting`.
 - Stop only your own private jobs. Only an operator may stop the shared job.
 - Check route state and job state separately. A connected route can still have
   no ready job; scheduler `RUNNING` does not prove the container sshd answers.
