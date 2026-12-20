@@ -17,6 +17,7 @@ from compute_mcp.jobs import (
     ManagedBindingError,
     ManagedBindingEvidence,
     ManagedBindingExpectation,
+    accounting_active_observation_matches,
     accounting_cancelled_before_start,
     accounting_evidence_matches,
     accounting_interval_matches,
@@ -473,6 +474,190 @@ def test_accounting_evidence_matches_unknown_not_affirmative_and_bounds():
     assert not accounting_interval_matches(
         record, 1699990000.0, 1699990001.0, 1699990002.0, now=1700000100.0
     )
+
+
+def test_accounting_active_observation_matches_and_terminal_strictness():
+    record = _record()
+    expected = _expectation(record)
+    now = 1700000100.0
+
+    # Active rows are verified nonterminal observations, never terminal proof.
+    running = _accounting_row(record, state="RUNNING", end="Unknown")
+    evidence_running = verify_managed_binding_row(expected, running)
+    assert accounting_active_observation_matches(
+        record, evidence_running, running, expected=expected, now=now
+    )
+    assert not accounting_evidence_matches(
+        record, evidence_running, running, expected=expected, now=now
+    )
+    pending = _accounting_row(
+        record, state="PENDING", start="Unknown", end="Unknown"
+    )
+    evidence_pending = verify_managed_binding_row(expected, pending)
+    assert accounting_active_observation_matches(
+        record, evidence_pending, pending, expected=expected, now=now
+    )
+    assert not accounting_evidence_matches(
+        record, evidence_pending, pending, expected=expected, now=now
+    )
+    commented = _accounting_row(
+        record, state="RUNNING", end=None, comment="ignored-comment"
+    )
+    assert accounting_active_observation_matches(
+        record,
+        verify_managed_binding_row(expected, commented),
+        commented,
+        expected=expected,
+        now=now,
+    )
+    non_utc = _accounting_row(
+        record, state="RUNNING", end="Unknown",
+        start="2023-11-14T17:13:30-05:00",
+    )
+    assert accounting_active_observation_matches(
+        record,
+        verify_managed_binding_row(expected, non_utc),
+        non_utc,
+        expected=expected,
+        now=now,
+    )
+
+    # Terminal rows require a valid end and remain non-active observations.
+    terminal_row = _accounting_row(record)
+    evidence_terminal = verify_managed_binding_row(expected, terminal_row)
+    assert accounting_evidence_matches(
+        record, evidence_terminal, terminal_row, expected=expected, now=now
+    )
+    assert not accounting_active_observation_matches(
+        record, evidence_terminal, terminal_row, expected=expected, now=now
+    )
+
+    # Durable terminal records reject active rows and keep strict terminal proof.
+    terminal_record = _record(state=jobs.TERMINAL, terminal_at=1700000045.0)
+    expected_terminal = _expectation(terminal_record)
+    terminal_running = _accounting_row(
+        terminal_record, state="RUNNING", end="Unknown"
+    )
+    assert not accounting_active_observation_matches(
+        terminal_record,
+        verify_managed_binding_row(expected_terminal, terminal_running),
+        terminal_running,
+        expected=expected_terminal,
+        now=now,
+    )
+    terminal_completed = _accounting_row(terminal_record)
+    evidence_terminal_completed = verify_managed_binding_row(
+        expected_terminal, terminal_completed
+    )
+    assert accounting_evidence_matches(
+        terminal_record,
+        evidence_terminal_completed,
+        terminal_completed,
+        expected=expected_terminal,
+        now=now,
+    )
+    assert not accounting_active_observation_matches(
+        terminal_record,
+        evidence_terminal_completed,
+        terminal_completed,
+        expected=expected_terminal,
+        now=now,
+    )
+    inconsistent_record = _record(state=jobs.TERMINAL)
+    inconsistent_running = _accounting_row(
+        inconsistent_record, state="RUNNING", end=None
+    )
+    assert not accounting_active_observation_matches(
+        inconsistent_record,
+        verify_managed_binding_row(
+            _expectation(inconsistent_record), inconsistent_running
+        ),
+        inconsistent_running,
+        expected=_expectation(inconsistent_record),
+        now=now,
+    )
+
+    # Active rows reject concrete end, nonterminal-unknown/running-without-start,
+    # and missing/unparseable submit.
+    for overrides in (
+        {"state": "RUNNING", "end": "2023-11-14T22:14:00+00:00"},
+        {"state": "RUNNING", "start": "Unknown", "end": "Unknown"},
+        {"state": "MYSTERY_STATE", "end": None},
+        {"state": "RUNNING", "submit": "Unknown", "end": None},
+        {"state": "RUNNING", "submit": None, "end": None},
+    ):
+        bad = _accounting_row(record, **overrides)
+        evidence_bad = verify_managed_binding_row(expected, bad)
+        assert not accounting_active_observation_matches(
+            record, evidence_bad, bad, expected=expected, now=now
+        ), overrides
+
+    # Timing bounds use the record admission/submit interval and current time.
+    for overrides, case_now in (
+        (
+            {
+                "state": "RUNNING",
+                "end": None,
+                "submit": "2022-11-14T22:13:22+00:00",
+                "start": "2022-11-14T22:13:30+00:00",
+            },
+            now,
+        ),
+        (
+            {
+                "state": "RUNNING",
+                "end": None,
+                "submit": "2023-11-14T22:20:00+00:00",
+                "start": "2023-11-14T22:20:10+00:00",
+            },
+            1700001000.0,
+        ),
+        (
+            {
+                "state": "RUNNING",
+                "end": None,
+                "start": "2023-11-14T23:00:00+00:00",
+            },
+            now,
+        ),
+        (
+            {
+                "state": "RUNNING",
+                "end": None,
+                "start": "2023-11-14T22:12:00+00:00",
+            },
+            now,
+        ),
+        (
+            {
+                "state": "RUNNING",
+                "end": None,
+                "start": "2023-11-14T21:00:00+00:00",
+            },
+            now,
+        ),
+    ):
+        bad = _accounting_row(record, **overrides)
+        evidence_bad = verify_managed_binding_row(expected, bad)
+        assert not accounting_active_observation_matches(
+            record, evidence_bad, bad, expected=expected, now=case_now
+        ), overrides
+
+    # Identity and source mismatches fail closed.
+    for overrides in (
+        {"state": "RUNNING", "end": None, "job_name": "computemcp-job-other"},
+        {"state": "RUNNING", "end": None, "partition": "p2"},
+        {"state": "RUNNING", "end": None, "user": "other"},
+        {"state": "RUNNING", "end": None, "cluster": "cluster-2"},
+        {"state": "RUNNING", "end": None, "source": "squeue"},
+        {"state": "RUNNING", "end": None, "scheduler_id": "43"},
+    ):
+        bad = _accounting_row(record, **overrides)
+        evidence_bad = verify_managed_binding_row(expected, bad)
+        if evidence_bad is not None:
+            assert not accounting_active_observation_matches(
+                record, evidence_bad, bad, expected=expected, now=now
+            ), overrides
 
 
 def test_verify_requires_job_name_even_with_managed_hint_and_ignores_accounting_comment():

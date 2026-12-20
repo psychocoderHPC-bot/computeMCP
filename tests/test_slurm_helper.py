@@ -3467,6 +3467,73 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
         assert module.normalize_scheduler_timestamp(unknown) is None
 
 
+def test_inspect_accounting_active_row_null_end_binding(scheduler):
+    running_row = (
+        "12348|RUNNING|gpu-long|proj|{user}|00:05:00|0:0|"
+        "2026-12-17T12:00:00|Unknown|2026-12-17T11:59:00|"
+        "computemcp-3f780462ba7cf120cccb||testcluster\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=running_row, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12348"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-delimited-v3"
+    row = result["records"][0]
+    assert row["scheduler_id"] == "12348"
+    assert row["state"] == "RUNNING"
+    assert row["normalized_state"] == "RUNNING"
+    assert row["state_class"] == "running"
+    assert row["start"] == "2026-12-17T12:00:00Z"
+    assert row["end"] is None
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert row["job_name"] == "computemcp-3f780462ba7cf120cccb"
+    assert row["comment"] == ""
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "12348",
+        "-u",
+        USER,
+        "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
+        "Start,End,Submit,JobName,Comment,Cluster",
+        "--local",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert invocation["env"]["TZ"] == "UTC"
+
+    pending_row = (
+        "12349|PENDING|gpu-long|proj|{user}|00:00:00|0:0|"
+        "Unknown|Unknown|2026-12-17T11:59:00|"
+        "computemcp-eba17a01097a2a7b6840||cluster-rosi\n"
+    ).format(user=USER)
+    scheduler.reset_log()
+    scheduler.set_behavior("sacct", stdout=pending_row, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-2", "scheduler_id": "12349"},
+        )
+    )
+    assert result["status"] == "ok", result
+    row = result["records"][0]
+    assert row["scheduler_id"] == "12349"
+    assert row["state"] == "PENDING"
+    assert row["state_class"] == "pending"
+    assert row["start"] is None
+    assert row["end"] is None
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert row["job_name"] == "computemcp-eba17a01097a2a7b6840"
+    assert row["comment"] == ""
+    assert row["cluster"] == "cluster-rosi"
+
+
 def test_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch(
     scheduler,
 ):

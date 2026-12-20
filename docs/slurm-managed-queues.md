@@ -832,7 +832,7 @@ use a closed operation enum:
 |---|---|---|---|
 | `partitions` | optional `queue` alias | `inspect.operations` includes `partitions` | One row per observed partition: `partition`, `queues`, `partition_state`, `partition_unavailable`, `time_limit_minutes`, `time_limit_unlimited`, `configured_node_count`, `total_nodes`, `idle_nodes`, `mixed_nodes`, `allocated_nodes`, `unavailable_nodes`, `unknown_nodes`, `total_cpus`, `total_gpus`, `total_memory_mib`, `memory_complete`, `heterogeneous`, `features`, `node_shapes`. |
 | `jobs` | optional `queue` alias | `inspect.operations` includes `jobs` | Caller-visible registry jobs enriched only from verified scheduler matches: `managed_job_id`, `scheduler_id`, `state` (canonical), `partition`, `queue`, `job_name`, `cpus`, `nodes`, `time`, `nodelist`, `reason`, `estimated_start`. |
-| `accounting` | owned `job_id` | `inspect.operations` includes `accounting` | Selected fields for one owned job after binding and accounting-evidence checks: `managed_job_id`, `scheduler_id`, canonical `state`, `partition`, `account`, `elapsed`, `exit_code`, `start`, `end` (canonical UTC ISO with `Z` or null). |
+| `accounting` | owned `job_id` | `inspect.operations` includes `accounting` | Selected fields for one owned job after binding and accounting-evidence checks: `managed_job_id`, `scheduler_id`, canonical `state`, `partition`, `account`, `elapsed`, `exit_code`, `start`, `end` (canonical UTC ISO with `Z` or null). Active nonterminal rows are verified read-only observations with nullable `start`/`end` and are never terminal or authoritative evidence; terminal rows retain strict end/ordering/interval bounds. |
 | `diagnose` | owned `job_id` | `inspect.operations` includes `diagnose` | `job_id`, `state`, `reason`, `estimated_start`, `observed_at`, `suggestion`, `unavailable`, `stale`. |
 | `discover_partitions` | optional physical `partition` | discovery scope intersection | Same partition and node-shape projection as `partitions`, restricted to authorized discovery partitions. Remote cost is 2. |
 | `own_associations` | optional physical `partition` | discovery scope plus `own-associations` field | `account`, `partition`, `qos`, `default_qos`, `max_nodes`, `max_nodes_unlimited`. `qos` may be a comma-separated set from `sacctmgr`; blank/unlimited `MaxNodes` normalize to null plus `max_nodes_unlimited = true`. Multiple rows are retained; no billing default is guessed. |
@@ -858,7 +858,8 @@ drafts return indistinguishable not-found errors. Accounting and diagnose use
 the owned record's scheduler binding and partition; no caller-supplied
 scheduler ID is accepted. Recycled scheduler IDs and same-UID rows are verified
 by binding, partition, cluster (when known), canonical managed name and
-submit/terminal time bounds; ambiguous or unmatched rows fail closed as
+submit/terminal time bounds (active nonterminal rows use submit/start/current
+bounds with nullable end); ambiguous or unmatched rows fail closed as
 unavailable, never guessed.
 
 Binding and row rules for inspection:
@@ -947,6 +948,14 @@ Binding and row rules for inspection:
   (`start = null`) is accepted only for a definitive normalized `CANCELLED` or
   `REVOKED` row with submit/end and identity. Empty accounting is
   available-empty; conflicting, duplicate or insufficient rows are unavailable.
+  Active nonterminal rows (`pending`, `running`, other known nonterminal) with
+  canonical binding, null `end`, parseable `submit`, a valid `start` when
+  present and nullable `start` only while pending return as verified
+  observations bounded by the record's admission/submit/current interval; they
+  never terminalize, release quota or authorize cancellation. Terminal rows
+  retain the strict end/ordering/interval checks; a terminal durable record
+  with an active row or a terminal row with missing/unparseable end stays
+  unavailable.
   Own-user binding recovery uses
   `targets.<name>.slurm.inspect.accounting-lookback-seconds` (integer 1 to
   2592000, default 86400 preserving `now-1days`, i.e.

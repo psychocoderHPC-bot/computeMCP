@@ -735,6 +735,175 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
     assert len(array_page.rows) == 1
 
 
+async def test_accounting_active_row_projection_and_terminal_strictness(
+    tmp_path,
+):
+    now = _epoch("2026-12-17T12:20:00Z")
+    created = _epoch("2026-12-17T11:58:00Z")
+    env = await _service_with_rows(tmp_path / "acct-active-base", [])
+    active_rec = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="710",
+        partition="gpu",
+        queue="long",
+        state="ready",
+        created_at=created,
+        terminal_at=None,
+        request_id="inspect-acct-active",
+    )
+    terminal_rec = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="711",
+        partition="gpu",
+        queue="long",
+        state="terminal",
+        created_at=created,
+        terminal_at=_epoch("2026-12-17T12:15:00Z"),
+        request_id="inspect-acct-terminal",
+    )
+
+    async def project(record, rows, prefix="acct-active-case"):
+        if isinstance(rows, dict):
+            rows = [rows]
+        service_env = await _service_with_rows(
+            _unique_dir(tmp_path, prefix), rows
+        )
+        service_env.store.save_record(record)
+        return await service_env.service.inspect(
+            service_env.snapshot,
+            "A",
+            "rosi",
+            "accounting",
+            job_id=record.job_id,
+            now=now,
+        )
+
+    # Active RUNNING and PENDING rows from the real helper parser project as
+    # verified observations with nullable end (and pending start).
+    running = _parsed_sacct_row(active_rec, state="RUNNING", end="Unknown")
+    assert running["state_class"] == "running"
+    assert running["start"] == "2026-12-17T12:00:00Z"
+    assert running["end"] is None
+    page = await project(active_rec, running)
+    assert page.unavailable is False
+    assert page.observed_at == OBSERVED
+    assert len(page.rows) == 1
+    bound = page.rows[0]
+    assert bound["managed_job_id"] == active_rec.job_id
+    assert bound["scheduler_id"] == "710"
+    assert bound["state"] == "RUNNING"
+    assert bound["partition"] == "gpu"
+    assert bound["account"] == "proj"
+    assert bound["elapsed"] == "00:10:00"
+    assert bound["exit_code"] == "0:0"
+    assert bound["start"] == "2026-12-17T12:00:00Z"
+    assert bound["end"] is None
+    dumped = json.dumps(page.to_dict())
+    assert "comment" not in bound
+    assert "correlation_token" not in dumped
+    assert "scheduler_binding" not in dumped
+
+    pending = _parsed_sacct_row(
+        active_rec, state="PENDING", start="Unknown", end="Unknown"
+    )
+    assert pending["start"] is None
+    assert pending["end"] is None
+    pending_page = await project(active_rec, pending, "acct-active-pending")
+    assert pending_page.unavailable is False
+    assert pending_page.observed_at == OBSERVED
+    assert pending_page.rows[0]["state"] == "PENDING"
+    assert pending_page.rows[0]["start"] is None
+    assert pending_page.rows[0]["end"] is None
+
+    # Terminal rows keep strict timing and require a parseable end.
+    canonical = _parsed_sacct_row(terminal_rec)
+    assert (await project(terminal_rec, canonical, "acct-term-ok")).unavailable is False
+    terminal_missing_end = _parsed_sacct_row(
+        terminal_rec, end="Unknown"
+    )
+    missing_page = await project(
+        terminal_rec, terminal_missing_end, "acct-term-missing-end"
+    )
+    assert missing_page.unavailable is True
+    assert missing_page.rows == ()
+    assert missing_page.code == "accounting_unavailable"
+
+    # A durable terminal record with an active scheduler row fails closed.
+    active_on_terminal = _parsed_sacct_row(
+        terminal_rec, state="RUNNING", end="Unknown"
+    )
+    stale_record_page = await project(
+        terminal_rec, active_on_terminal, "acct-term-active-row"
+    )
+    assert stale_record_page.unavailable is True
+    assert stale_record_page.rows == ()
+
+    # An active record can carry a verified terminal row, but only with a
+    # valid end; a missing end stays unavailable.
+    active_terminal = _parsed_sacct_row(active_rec, state="COMPLETED")
+    active_term_page = await project(
+        active_rec, active_terminal, "acct-active-terminal-row"
+    )
+    assert active_term_page.unavailable is False
+    assert active_term_page.rows[0]["state"] == "COMPLETED"
+    assert active_term_page.rows[0]["end"] == "2026-12-17T12:10:00Z"
+    active_terminal_missing = _parsed_sacct_row(
+        active_rec, state="COMPLETED", end="Unknown"
+    )
+    missing_active_page = await project(
+        active_rec, active_terminal_missing, "acct-active-term-missing"
+    )
+    assert missing_active_page.unavailable is True
+    assert missing_active_page.rows == ()
+
+    # A nonterminal row with a concrete end is rejected, as are identity,
+    # timing and duplicate-row mismatches.
+    with_end = _parsed_sacct_row(
+        active_rec, state="RUNNING", end="2026-12-17T12:10:00"
+    )
+    assert (await project(active_rec, with_end, "acct-active-end")).unavailable is True
+    duplicate_page = await project(
+        active_rec, [running, running], "acct-active-duplicate"
+    )
+    assert duplicate_page.unavailable is True
+    assert duplicate_page.rows == ()
+    for index, kwargs in enumerate(
+        (
+            {"job_name": managed_job_name("job-" + "0" * 32)},
+            {"partition": "cpu"},
+            {"user": "other"},
+            {"cluster": "other-cluster"},
+            {"start": "2026-12-17T10:00:00"},
+            {"submit": "2026-12-17T11:50:00"},
+            {"start": "2026-12-17T13:00:00"},
+        )
+    ):
+        bad_row = _parsed_sacct_row(
+            active_rec, state="RUNNING", end="Unknown", **kwargs
+        )
+        bad_page = await project(
+            active_rec, bad_row, f"acct-active-bad-{index}"
+        )
+        assert bad_page.unavailable is True, kwargs
+        assert bad_page.rows == ()
+        assert bad_page.code == "accounting_unavailable"
+        bad_dump = json.dumps(bad_page.to_dict())
+        assert "correlation_token" not in bad_dump
+        assert "computemcp-job-other" not in bad_dump
+
+    unknown_state = dict(running)
+    unknown_state["state"] = "MYSTERYSTATE"
+    unknown_state["normalized_state"] = "MYSTERYSTATE"
+    unknown_state["state_class"] = "unknown"
+    unknown_page = await project(
+        active_rec, unknown_state, "acct-active-unknown-state"
+    )
+    assert unknown_page.unavailable is True
+    assert unknown_page.rows == ()
+
+
 async def test_helper_unknown_state_class_matches_gateway_inspection(tmp_path):
     helper = _helper_module()
     env = await _service_with_rows(tmp_path / "unknown-state", [])

@@ -670,7 +670,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   the charge, and a recognized purged-job response triggers only a bounded
   own-user accounting fallback. Accounting requires
   submit identity, valid timezone-explicit timestamps and ordering/bounds
-  evidence; missing/unknown time is unavailable, never affirmative. Binding
+  evidence; missing/unknown time is unavailable, never affirmative. Active
+  nonterminal accounting rows are verified read-only observations with nullable
+  start/end and never terminal or authoritative evidence; terminal rows keep
+  strict end/ordering/interval bounds. Binding
   recovery uses configurable `accounting-lookback-seconds` (default 86400,
   range 1..2592000) and requires no site accounting-store flag; a `TZ=UTC`/
   zone-less `sacct` canary confirms timestamp behavior, and out-of-window or
