@@ -490,6 +490,47 @@ def test_toml_quote_escapes_delete_character():
     assert tomllib.loads(rendered) == {"value": "a\x7fb"}
 
 
+async def test_non_default_target_scalars_preserved_in_draft_fragment(tmp_path):
+    raw = d.raw_without_hooks()
+    target_raw = raw["targets"]["rosi"]
+    target_raw["connect_backoff_initial"] = 30.0
+    target_raw["connect_backoff_max"] = 300.0
+    target_raw["agent"] = [{"agent": "opencode", "model": "test-model"}]
+    target_raw["close_command_timeout"] = 45.0
+    target_raw["connect_command_timeout"] = 55.0
+    env = d.make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-scalars",
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    rendered = parsed["targets"]["rosi-scalars"]
+    assert rendered["connect_backoff_initial"] == 30.0
+    assert rendered["connect_backoff_max"] == 300.0
+    assert rendered["agent"] == [{"agent": "opencode", "model": "test-model"}]
+    assert rendered["close_command_timeout"] == 45.0
+    assert rendered["connect_command_timeout"] == 55.0
+
+    policy = env.snapshot.targets["rosi"]
+    source_target = env.snapshot.config.targets["rosi"]
+    for field, value in (
+        ("connect_backoff_initial", 31.0),
+        ("connect_backoff_max", 301.0),
+        ("agent", (("opencode", "other-model"),)),
+        ("close_command_timeout", 46.0),
+        ("connect_command_timeout", 56.0),
+    ):
+        changed = dataclasses.replace(source_target, **{field: value})
+        assert (
+            draft_module._source_revision_for(changed, policy)
+            != draft.source_revision
+        )
+
+
 async def test_non_default_route_control_preserved_in_draft_fragment(tmp_path):
     raw = d.raw_without_hooks()
     raw["targets"]["rosi"]["route_control"] = "operator"

@@ -3040,6 +3040,44 @@ def _v2_candidate_render_context(
             items.append(("interactive_auth", True))
         if source_target_config.route_control != "client":
             items.append(("route_control", source_target_config.route_control))
+        if source_target_config.agent:
+            items.append(
+                (
+                    "agent",
+                    [
+                        {"agent": agent_name, "model": model}
+                        for agent_name, model in source_target_config.agent
+                    ],
+                )
+            )
+        if source_target_config.close_command_timeout != 120.0:
+            items.append(
+                (
+                    "close_command_timeout",
+                    source_target_config.close_command_timeout,
+                )
+            )
+        if source_target_config.connect_command_timeout != 120.0:
+            items.append(
+                (
+                    "connect_command_timeout",
+                    source_target_config.connect_command_timeout,
+                )
+            )
+        if source_target_config.connect_backoff_initial != 1.0:
+            items.append(
+                (
+                    "connect_backoff_initial",
+                    source_target_config.connect_backoff_initial,
+                )
+            )
+        if source_target_config.connect_backoff_max != 60.0:
+            items.append(
+                (
+                    "connect_backoff_max",
+                    source_target_config.connect_backoff_max,
+                )
+            )
         if source_target_config.node_info:
             items.append(("node_info", list(source_target_config.node_info)))
         if cluster_id is not None:
