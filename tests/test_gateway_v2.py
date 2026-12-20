@@ -5802,3 +5802,80 @@ async def test_gateway_lifecycle_submit_payload_carries_partition_constraints(
     finally:
         await client.close()
         await env.gw.stop()
+
+
+async def test_managed_submit_type_error_after_invocation_is_ambiguous_not_retried(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    calls = []
+
+    async def post_submit_type_error(target, plan, **kwargs):
+        calls.append(kwargs)
+        raise TypeError("response decode failed after successful submission")
+
+    transport.submit_plan = post_submit_type_error
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "type-error-no-retry",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        assert len(calls) == 1
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.state == jobcore.SUBMISSION_UNKNOWN
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_managed_submit_legacy_signature_selected_before_invocation(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    calls = []
+
+    async def legacy_submit(target, plan, *, managed_job_id, request_id):
+        calls.append((managed_job_id, request_id))
+        return SimpleNamespace(
+            status="ok",
+            code="accepted",
+            records=[
+                {"scheduler_id": "88888", "cluster": "testcluster"}
+            ],
+        )
+
+    transport.submit_plan = legacy_submit
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "legacy-submit-signature",
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(calls) == 1
+        record = env.gw.job_store.load_record((await resp.json())["job_id"])
+        assert record.slurm_job_id == "88888"
+    finally:
+        await client.close()
+        await env.gw.stop()

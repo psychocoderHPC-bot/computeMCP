@@ -3710,6 +3710,25 @@ class Gateway:
             "use_site_qos": use_site_qos,
         }
 
+    @staticmethod
+    def _bind_transport_call(
+        func: Any,
+        args: tuple[Any, ...],
+        candidate_kwargs: tuple[Mapping[str, Any], ...],
+    ) -> dict[str, Any] | None:
+        """Select the first keyword candidate that binds without invoking it."""
+        try:
+            signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            return None
+        for kwargs in candidate_kwargs:
+            try:
+                signature.bind(*args, **kwargs)
+            except TypeError:
+                continue
+            return dict(kwargs)
+        return None
+
     async def _dispatch_managed_submit_plan(
         self, record: "jobcore.JobRecord", plan
     ) -> str:
@@ -3765,39 +3784,39 @@ class Gateway:
         try:
             submit_plan = getattr(transport, "submit_plan", None)
             if callable(submit_plan):
-                try:
-                    outcome = submit_plan(
-                        target_cfg,
-                        plan,
-                        managed_job_id=record.job_id,
-                        request_id=request_id,
-                        rendered=rendered,
-                        settings=record.settings,
-                        settings_path=record.settings_path,
-                        timeout_s=timeout_s,
-                        cluster=expected_cluster,
-                        timeout=float(timeout_s) + 10.0,
-                    )
-                except TypeError:
-                    try:
-                        outcome = submit_plan(
-                            target_cfg,
-                            plan,
-                            managed_job_id=record.job_id,
-                            request_id=request_id,
-                            rendered=rendered,
-                            settings=record.settings,
-                            settings_path=record.settings_path,
-                            timeout_s=timeout_s,
-                            timeout=float(timeout_s) + 10.0,
-                        )
-                    except TypeError:
-                        outcome = submit_plan(
-                            target_cfg,
-                            plan,
-                            managed_job_id=record.job_id,
-                            request_id=request_id,
-                        )
+                common = {
+                    "managed_job_id": record.job_id,
+                    "request_id": request_id,
+                }
+                call_kwargs = self._bind_transport_call(
+                    submit_plan,
+                    (target_cfg, plan),
+                    (
+                        {
+                            **common,
+                            "rendered": rendered,
+                            "settings": record.settings,
+                            "settings_path": record.settings_path,
+                            "timeout_s": timeout_s,
+                            "cluster": expected_cluster,
+                            "timeout": float(timeout_s) + 10.0,
+                        },
+                        {
+                            **common,
+                            "rendered": rendered,
+                            "settings": record.settings,
+                            "settings_path": record.settings_path,
+                            "timeout_s": timeout_s,
+                            "timeout": float(timeout_s) + 10.0,
+                        },
+                        common,
+                    ),
+                )
+                if call_kwargs is None:
+                    raise jobcore.SchedulerRejected("unsupported")
+                outcome = submit_plan(
+                    target_cfg, plan, **call_kwargs
+                )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
