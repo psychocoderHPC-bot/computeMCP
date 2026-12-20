@@ -682,7 +682,19 @@ configuration (no args rendered).
 
 The setup wizard (`computeMCP-gateway --bootstrap` and
 `computeMCP-gatewayctl --add-target`) keeps a short basic path (server/operator,
-target connection, container or native/Slurm choice). When bootstrapping or
+target connection, container or native/Slurm choice).
+`computeMCP-gatewayctl target-add` is the equivalent local subcommand and
+accepts `--minimal`; `--minimal` is rejected without a target-add form. Minimal
+mode asks only target name, SSH alias, remote user, endpoint/bundle key path,
+optional route host-key pin, 2FA, bundle deploy dir, discovery stub token(s)
+and a resource pool when the config has multiple pools. It writes no container,
+image, runnable queue, node/allocation/stage, environment or provision-env and
+prints an explicit client grant snippet instead of mutating ACLs.
+The pre-provision prompt asks for one answer line with commands separated by
+commas (`source /etc/profile.d/lmod.sh, module load apptainer/1.5.0`). Press
+Enter only after the full list; do not press Enter between commands. A `;`-separated single
+line stays one shell line; a JSON array string is accepted in noninteractive
+answers; the wizard reports the stored line count. When bootstrapping or
 adding to a config v2 entry the wizard asks the canonical single queue and
 queue-local environment questions; bootstrap also asks for one resource pool
 while `--add-target` uses an existing resource pool or, when the config has none,
@@ -1078,8 +1090,12 @@ without `client_key` or `client_public_key` is a load error. Bundle values use
 exact TOML types: `source` is a string, `auto-deploy` requires `true`/`false`,
 and `provision-env` requires an array of strings (a bare string is rejected);
 errors name `targets.<name>.bundle.<key>`. A canonical config v2 Slurm target
-with any runnable queue also requires this block at load; a discovery-only stub
-target may omit it.
+with any runnable queue requires this block at load; a pure discovery-only stub
+target may omit the container block only when this bundle has an explicit
+`deploy-dir`, which keeps live helper inspection possible. A bundle-less stub
+target still loads route metadata but cannot execute helper inspection, so
+minimal inspection targets always include `[bundle]` with an explicit
+`deploy-dir`.
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
@@ -1198,8 +1214,10 @@ Global flags:
 | `--json` | optional | false | Print raw JSON instead of human output. |
 | `--timeout SECONDS` | optional | derived | Global HTTP timeout. Subcommand-level `--timeout` (if set) overrides this. |
 | `--add-target` | optional | false | Interactively write `systems/<name>.toml` with the new target, append its include entry to the entry config (never append a target block to the entry itself), synthesize and append a default `[resource_pools.<name>]` block to the entry when the chosen pool does not exist and the config has no pools, validate the include graph, and exit. No running gateway required. |
+| `--minimal` | optional (requires `--add-target` or `target-add`) | false | With target addition, create an inspection-only target: tunnel route, fixed inspection bundle with explicit `deploy-dir`, active `slurm.inspect`, resource pool and discovery-only stub queue(s). No container/image, runnable queue, environment, node/allocation/stage policy or client grant is written. |
 
-Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
+Subcommands: `target-add` (local target addition; accepts `--minimal`),
+`status`, `targets`, `clients`, `sessions`, `reload`,
 `enrollments`, `approve <request_id>`, `deny <request_id>`,
 `client <name>`, `target-connect <target>`, `target-refresh <target>`,
 `target-stop <target>`, `target-open <target>`, `target-shared <target>`,
@@ -1576,8 +1594,10 @@ Canonical v2 Slurm targets with runnable queues require both
 `container.storage-root` and `home_base` must be absolute safe paths validated
 at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed
 characters, `$HOME` or `~`; the loader normalizes one trailing slash, while the
-setup wizard rejects a trailing slash), and stub-only targets may omit the
-bundle. Unset `home_base` derives `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+setup wizard rejects a trailing slash). A pure discovery-only stub target may
+omit `[container]` only when `[bundle]` has an explicit `deploy-dir` for the
+inspection helper; a bundle-less stub loads metadata but cannot run live helper
+inspection. Minimal targets always include the explicit bundle deploy-dir. Unset `home_base` derives `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
 (`<storage-root>-homes/<deployment_id>` in the direct shell fallback); the
 policy fallback rejects storage root `/` without an explicit home base.
 Canonical layout separation applies to all v2 container/bundle targets,

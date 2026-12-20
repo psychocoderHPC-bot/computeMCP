@@ -278,7 +278,14 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
     documented_commands = (
         CLI_COMMANDS
         + NEW_CLI_COMMANDS
-        + ("approve", "target-connect", "reload", "enrollments", "deny")
+        + (
+            "target-add",
+            "approve",
+            "target-connect",
+            "reload",
+            "enrollments",
+            "deny",
+        )
     )
     for command in documented_commands:
         assert command in subcommands, f"gatewayctl parser missing {command}"
@@ -326,10 +333,12 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
             "--expected-digest",
             "--confirm-digest",
         },
+        "target-add": {"--minimal"},
         "approve": {
             "--resource-limit",
         },
     }
+    assert "--minimal" in _option_strings(parser)
     for command, flags in expected_flags.items():
         available = _option_strings(subcommands[command])
         missing = flags - available

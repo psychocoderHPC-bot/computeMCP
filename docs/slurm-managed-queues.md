@@ -27,6 +27,7 @@ The gateway distinguishes these operating modes from the operator configuration:
 | config v2 target | `config-version = 2` entry file (always required) | Closed schema with canonical queues, queue-local environments, nested queue limits, locked presets, resource pools, scoped inspection, accounting and client access trees. Target keys define route, bundle, container, node, allocation and stage defaults. |
 | canonical queue | Full `T.queues.<alias>` table | Owns partition, account/QoS or explicit site defaults, nested `.limits`, node shape, stages, hooks, optional test policy and queue-local environments. Requires a resource pool and (for a full queue) an explicit default queue. |
 | stub queue | Empty or subset `{partition, test}` queue table | Registers discovery-only hardware; never runnable, cannot be default/shared, grants nobody access. A client needs its own empty queue entry to see and draft it. |
+| minimal inspection-only target | Pure stub target with optional container omitted, `[bundle]` explicit `deploy-dir`, route fields and active `slurm.inspect` | Created by `--add-target --minimal`/`target-add --minimal`; opens the tunnel route, deploys the fixed inspection helper and allows scoped inspection/drafts only. No image, runnable queue, environment, node/allocation/stage or job/exec/PTY/SFTP/native access; explicit client grants remain required. |
 | pooled target | References a `[resource_pools.<pool>]` entry | The target joins durable aggregate admission, resource accounting and rate limits. Membership is an operator declaration. |
 | native host target | Non-Slurm v2 target with `native_access = true` | Containerless explicit opt-in with unsandboxed host privileges and a connect warning; rejected on Slurm targets and with container/bundle/provision_command. |
 
@@ -112,9 +113,16 @@ Errors name the offending config path.
 
 Every canonical v2 Slurm target requires `[targets.<name>.container]` with
 `runtime` and a non-empty `storage-root`; load rejects a missing container
-block or storage root even when `home_base` is set. A target with any runnable
-queue also requires `[targets.<name>.bundle]`; a discovery-only stub target may
-omit the bundle and advertises no preview or submit. Canonical
+block or storage root even when `home_base` is set. The one exception is a
+pure discovery-only stub target (every queue table is a stub) whose
+`[targets.<name>.bundle]` names an explicit `deploy-dir`: that inspection-only
+target may omit `[container]` because route-open helper deployment needs no
+image or runtime. Without that explicit bundle deploy-dir the stub target
+stays rejected. A target with any runnable queue requires
+`[targets.<name>.bundle]`; a bundle-less stub loads route metadata but cannot
+execute helper inspection and advertises no preview or submit. Minimal
+inspection targets therefore always render `[bundle]` with `source` and
+`deploy-dir`. Canonical
 `container.storage-root` and `home_base` must be absolute safe paths: load
 rejects relative paths, `$HOME`/`~`, control or disallowed characters, `.`/`..`
 components and repeated slashes, and normalizes one trailing slash away. When
@@ -143,6 +151,31 @@ bundle resolution and in the runtime deployment-layout helper; it is also a
 protected path for homes (shell helpers enforce the default path only).
 Non-Slurm v2 targets keep the existing container and native-access
 rules.
+
+`computeMCP-gatewayctl --add-target --minimal` and
+`computeMCP-gatewayctl target-add --minimal` collect the inspection-only
+target. Prompts cover target name, SSH alias (tunnel route), remote user,
+endpoint/bundle key path, optional `SHA256:...` route host-key pin, 2FA, bundle
+deploy directory, one or more discovery stubs (`ALIAS=PARTITION` or
+`PARTITION`) and a resource pool only when the config has multiple pools;
+noninteractive `COMPUTEMCP_SETUP_ANSWERS` uses the same order. The output has
+route fields, `[bundle]`, `[slurm] resource-pool`, active `[slurm.inspect]` and
+stub queues only. It writes no container/image, runnable queue, environment,
+node/allocation/stages, default-queue, shared-queue, provision-env, token or
+client grant. The completion output prints an explicit grant snippet
+(`[clients.<id>.access.<target>] max-jobs = 0` plus one empty queue entry per
+stub; add `associations = true` for own associations). `admin = true` grants
+nothing without those entries. Current discovery scope covers only configured,
+visible stub partitions, so add one stub per partition; wildcard/unscoped
+discovery is not implemented. After reload, `target-open` opens the route and
+deploys the fixed helper without starting a container or job; then
+`slurm-inspect`/`computeMCP_slurm` can run `partitions`, `jobs`, `accounting`,
+`diagnose`, `discover_partitions` and (with `associations = true`)
+`own_associations`, and `target-draft`/`computeMCP_target_draft` can produce an
+incomplete full TOML fragment. Drafts from a container-less source report
+`container_runtime_required` and `environment_image_required`; the operator
+adds `[container]` runtime/storage-root, image or clean recipe, node/allocation
+stages and queue-local environment pins before enabling runnable queues.
 
 ### 3.2 Queue policy and nested limits
 
@@ -2778,8 +2811,10 @@ Failure modes and unsupported cases:
   command arguments, so oversized helpers deploy without `E2BIG`. Canonical
   Slurm targets (including bundle-less stub targets) are route-open only and
   reject `provision_command` at config load; legacy provisioning can never run
-  for them. Closed direct/mux routes report `route_not_connected`; missing
-  manifests/tools/deploy layouts report `operator_action_required`. Shared-job
+  for them. Minimal container-less inspection-only stubs deploy the same fixed
+  helper over the route with no container/build step. Closed direct/mux routes
+  report `route_not_connected`; missing manifests/tools/deploy layouts report
+  `operator_action_required`. Shared-job
   reuse compares the rendered sbatch/srun argv fingerprint (association, stage
   options and mapped values), the persisted `COMPUTEMCP_PROVISION_ENV` and
   `COMPUTEMCP_COMPUTE_PROVISION_ENV` hooks against current recomputed values,
@@ -2847,7 +2882,7 @@ migration tool. The full schema and examples are in
 | Queue collection | `[targets.<name>.queues.<alias>]`; removed v1 policy tables are rejected. |
 | Runnable software selection | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only. |
 | Recipe precedence | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors. |
-| Required target setup | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root`; targets with any runnable queue also require `[targets.<name>.bundle]`, while discovery-only stub targets may omit it and advertise no preview/submit. `storage-root` and `home_base` must be absolute safe paths validated at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed characters, `$HOME`/`~`; loader normalizes one trailing slash, setup rejects it); unset `home_base` derives `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root `/` cannot derive a default (the policy fallback rejects it without an explicit `home_base`), and resolved homes/`host_home` reject bidirectional overlap with storage/environment/image/writable/state/deploy paths. Canonical layout separation applies to all v2 container/bundle targets including non-Slurm/direct and dotted environments, and runtime helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against homes/deploy/environment/image/writable and reject state containing storage-root. Setup/add-target default `home_base` to `/scratch/USER/computemcp-homes`. `bundle.deploy-dir` accepts an absolute or exact `$HOME`/`~` prefix under the same canonical rules and rejects root `/` and state-path overlap at config load, bundle resolution and runtime layout (custom deploy-dir is a protected path for homes; direct shell overlap checks cover only the default deploy path). `container.gpus` deduplicates vendors first-seen. |
+| Required target setup | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root`; a pure discovery-only stub target may omit `[container]` only when `[targets.<name>.bundle]` has an explicit `deploy-dir` for live helper inspection. Targets with any runnable queue also require `[targets.<name>.bundle]`; a bundle-less stub loads metadata but cannot execute helper inspection and advertises no preview/submit. Minimal inspection targets always include the explicit bundle deploy-dir. `storage-root` and `home_base` must be absolute safe paths validated at load (at most 1024 characters, no `.`/`..`/`//`, control or disallowed characters, `$HOME`/`~`; loader normalizes one trailing slash, setup rejects it); unset `home_base` derives `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root `/` cannot derive a default (the policy fallback rejects it without an explicit `home_base`), and resolved homes/`host_home` reject bidirectional overlap with storage/environment/image/writable/state/deploy paths. Canonical layout separation applies to all v2 container/bundle targets including non-Slurm/direct and dotted environments, and runtime helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against homes/deploy/environment/image/writable and reject state containing storage-root. Setup/add-target default `home_base` to `/scratch/USER/computemcp-homes`. `bundle.deploy-dir` accepts an absolute or exact `$HOME`/`~` prefix under the same canonical rules and rejects root `/` and state-path overlap at config load, bundle resolution and runtime layout (custom deploy-dir is a protected path for homes; direct shell overlap checks cover only the default deploy path). `container.gpus` deduplicates vendors first-seen. |
 | TOML schema | Exact TOML types and bounded ranges: booleans require `true`/`false`, integers reject booleans and strings, array/argv fields reject bare strings, non-finite numbers (`nan`/`inf`/`-inf`) and negative timeouts reject, and errors name the config path. |
 | Resource pool caps | On a referenced pool, `.partitions.<physical>` caps must name a partition used by a canonical queue or stub on that pool; unused or unknown caps fail load; unreferenced pools keep caps. |
 | Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
@@ -2861,7 +2896,7 @@ migration tool. The full schema and examples are in
 | Deployment paths | `D = S/<target>/queues/<queue>/environments/<environment>` holds `{images/<generation>,identity,writable/<generation>}`; homes default to the disjoint sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct shell fallback `<storage-root>-homes/<deployment_id>`) or `<home_base>/<target>/queues/<queue>/environments/<environment>` when `home_base` is set, with per-client directories; storage root `/` cannot derive a default home (the policy fallback rejects it without explicit `home_base`); runtime helpers validate explicit state against homes/deploy/environment/image/writable and reject state containing storage-root; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`); login prepare/configure take the writable-sandbox lock before any generation/build/configure/home write. |
 | Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init. |
 | Host trust | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed. |
-| Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm always requires container/image and rejects `native_access`; wizard keeps container defaults and opts in explicitly when declined. |
+| Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm with runnable queues requires container/image and rejects `native_access`; a pure discovery-only minimal stub may omit the container only with an explicit bundle deploy-dir for helper inspection; wizard keeps container defaults and opts in explicitly when declined. |
 | Selectors and CLI | granted preset alias works in the existing `target` selector for private preview/submit; no `--preset` flag, MCP `preset` argument or raw preset markers; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views. |
 | Freeze/persistence | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness, dispatch lease with `dispatch_owner` and binding fields; schema-4 preset records add selector/alias/binding/lock/parent chain and fail closed on old readers; durable store locks use a persistent flock guard with token/inode fencing and live-local-pid authority after lease expiry; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; schema 1/2 records are rejected. |
 | Rollback | stop new admissions/probes, reconcile/drain schema-3/v2 intents, restore compatible config/clients only when survivors are compatible, keep observation/cleanup available; deploy gateway before preset/nested configs; never delete deployment dirs/old generations/schema-4 records or restore quota over stale jobs or incomplete-scan zero usage. |

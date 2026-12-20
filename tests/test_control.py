@@ -568,6 +568,48 @@ def test_parser_accepts_add_target():
     args = parser.parse_args(["--config", "x.toml", "--add-target"])
     assert args.add_target is True
     assert args.command is None
+    assert args.minimal is False
+
+
+def test_parser_accepts_minimal_for_both_target_add_forms():
+    parser = build_parser()
+    flag = parser.parse_args(
+        ["--config", "x.toml", "--add-target", "--minimal"]
+    )
+    assert flag.add_target is True
+    assert flag.minimal is True
+    command = parser.parse_args(
+        ["--config", "x.toml", "target-add", "--minimal"]
+    )
+    assert command.command == "target-add"
+    assert command.minimal_sub is True
+    def compact(text):
+        return "".join(text.split())
+
+    help_output = compact(build_parser().format_help())
+    assert "--minimal" in help_output
+    assert "inspection-only" in help_output
+    sub_help = compact(
+        parser._subparsers._group_actions[0].choices[
+            "target-add"
+        ].format_help()
+    )
+    assert "--minimal" in sub_help
+    assert "inspection-only" in sub_help
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--config", "x.toml", "--minimal"],
+        ["--config", "x.toml", "--minimal", "status"],
+    ],
+)
+def test_minimal_requires_target_add_and_status_rejects_it(argv):
+    import compute_mcp.control as control_mod
+
+    with pytest.raises(SystemExit):
+        control_mod.main(argv)
 
 
 def test_add_target_dispatches_to_setup_without_gateway(monkeypatch):
@@ -576,9 +618,10 @@ def test_add_target_dispatches_to_setup_without_gateway(monkeypatch):
 
     seen = {}
 
-    def fake_add_target(config_path, *, wizard=None):
+    def fake_add_target(config_path, *, wizard=None, minimal=False):
         seen["config"] = str(config_path)
         seen["wizard"] = wizard
+        seen["minimal"] = minimal
         return 0
 
     def explode(*a, **k):  # aiohttp must never be reached
@@ -591,17 +634,51 @@ def test_add_target_dispatches_to_setup_without_gateway(monkeypatch):
     assert rc == 0
     assert seen["config"] == "x.toml"
     assert seen["wizard"] is not None
+    assert seen["minimal"] is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--config", "x.toml", "--add-target", "--minimal"],
+        ["--config", "x.toml", "target-add", "--minimal"],
+        ["--config", "x.toml", "target-add"],
+    ],
+)
+def test_target_add_dispatch_forwards_minimal_without_gateway(
+    monkeypatch, argv
+):
+    import compute_mcp.control as control_mod
+    import compute_mcp.setup as setup_mod
+
+    seen = {}
+
+    def fake_add_target(config_path, *, wizard=None, minimal=False):
+        seen["minimal"] = minimal
+        seen["wizard"] = wizard
+        return 0
+
+    def explode(*a, **k):
+        raise AssertionError("gateway must not be contacted for target addition")
+
+    monkeypatch.setattr(setup_mod, "run_add_target", fake_add_target)
+    monkeypatch.setattr(control_mod.aiohttp, "ClientSession", explode)
+    assert control_mod.main(argv) == 0
+    assert seen["minimal"] is ("--minimal" in argv)
+    assert seen["wizard"] is not None
 
 
 def test_add_target_wizard_abort_returns_2(monkeypatch):
     import compute_mcp.control as control_mod
     import compute_mcp.setup as setup_mod
 
-    def fake_add_target(config_path, *, wizard=None):
+    def fake_add_target(config_path, *, wizard=None, minimal=False):
         raise setup_mod.WizardAbort("boom")
 
     monkeypatch.setattr(setup_mod, "run_add_target", fake_add_target)
     rc = control_mod.main(["--config", "x.toml", "--add-target"])
+    assert rc == 2
+    rc = control_mod.main(["--config", "x.toml", "target-add", "--minimal"])
     assert rc == 2
 
 

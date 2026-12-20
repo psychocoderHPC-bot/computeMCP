@@ -697,10 +697,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--add-target",
         action="store_true",
-        help="interactively append a [targets.X] block to the config and exit "
-        "(no running gateway required)",
+        help="interactively write systems/<name>.toml for a new target, append "
+        "its include entry, and exit (no running gateway required)",
+    )
+    parser.add_argument(
+        "--minimal",
+        action="store_true",
+        help="with --add-target/target-add, create an inspection-only target: "
+        "route + bundle helper + stub queue(s) + active slurm.inspect; no "
+        "container image, runnable queue, node/allocation or job grants",
     )
     sub = parser.add_subparsers(dest="command", required=False)
+
+    p = sub.add_parser(
+        "target-add",
+        help="interactively write a new target include file (local; no gateway)",
+    )
+    p.add_argument(
+        "--minimal",
+        dest="minimal_sub",
+        action="store_true",
+        help="create an inspection-only target: route + bundle helper + stub "
+        "queue(s) + active slurm.inspect; no container image, runnable queue, "
+        "node/allocation or job grants",
+    )
 
     p = sub.add_parser(
         "status", help="show targets and their state, or one target in detail"
@@ -2898,24 +2918,37 @@ def _run_installer_local(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    target_add = bool(
+        getattr(args, "add_target", False)
+        or getattr(args, "command", None) == "target-add"
+    )
+    minimal = bool(
+        getattr(args, "minimal", False)
+        or getattr(args, "minimal_sub", False)
+    )
+    if minimal and not target_add:
+        parser.error("--minimal requires --add-target or target-add")
     if getattr(args, "command", None) == "draft-export":
         return _run_draft_export(args)
     if getattr(args, "command", None) in ("installer-preview", "installer-apply"):
         return _run_installer_local(args)
-    if args.add_target:
+    if target_add:
         # Setup wizard: no gateway connection, no token needed.
         from .setup import Wizard, WizardAbort, run_add_target
 
         try:
             return run_add_target(
-                args.config, wizard=Wizard(terminal=None)
+                args.config,
+                wizard=Wizard(terminal=None),
+                minimal=minimal,
             )
         except WizardAbort as exc:
             print(f"add-target: {exc}", file=sys.stderr)
             return 2
     if not getattr(args, "command", None):
-        build_parser().error("a command is required (or use --add-target)")
+        parser.error("a command is required (or use --add-target)")
     import asyncio
 
     return asyncio.run(_run(args))

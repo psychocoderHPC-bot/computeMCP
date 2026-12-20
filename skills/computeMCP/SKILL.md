@@ -370,6 +370,23 @@ computeMCP-gatewayctl target-sbatch rosi --queue short --environment development
 computeMCP-gatewayctl job-diagnose job-example --environment development
 ```
 
+For an inspection-only target on a new site, the host operator can run
+`computeMCP-gatewayctl --add-target --minimal` or `target-add --minimal`. It
+opens the tunnel route, deploys the fixed helper bundle into an explicit
+deploy dir, enables `slurm.inspect` and declares discovery-only stub queues,
+with no container/image, runnable queue or job grant. Add one stub per
+partition (`ALIAS=PARTITION` or `PARTITION`); inspection scope covers only
+configured visible stub partitions. Explicit client queue grants are still
+required and the target reports no preview/submit/test, exec, PTY, SFTP or
+native host access. Use inspection (`partitions`, `discover_partitions`,
+`own_associations` with `associations = true`) and `computeMCP_target_draft`
+to prepare a full reviewed target TOML that adds `[container]` runtime and
+storage-root, image or clean recipe, node/allocation stages and queue-local
+environment pins. The full setup wizard takes pre-provision commands on one
+comma-separated answer line (for example
+`source /etc/profile.d/lmod.sh, module load apptainer/1.5.0`); press Enter
+only after the full list, not between commands.
+
 Use only the real commands listed in
 [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md#71-computemcp-gatewayctl):
 `computeMCP-gatewayctl slurm-inspect`, `target-draft`, `target-sbatch-test`,

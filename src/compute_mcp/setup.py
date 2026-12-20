@@ -346,6 +346,7 @@ class TargetAnswers:
     agent_path: str | None = None
     container_user: str | None = None
     host_key_sha256: str | None = None
+    route_host_key_sha256: str | None = None
     host_key_check: str = "on"
     host_key_algorithms: tuple[str, ...] = ()
     known_hosts: str | None = None
@@ -402,6 +403,10 @@ class TargetAnswers:
     # supported schema; include fragments never carry config-version.
     config_version: int = CONFIG_VERSION_V2
     environment_recipes: tuple[QueueEnvironmentAnswers, ...] = ()
+    # Inspection-only minimal target (route + bundle helper + stub queues +
+    # active slurm.inspect; no container/image, runnable queue, node,
+    # allocation or stages).  Also selects the minimal renderer.
+    minimal: bool = False
     extra: dict = field(default_factory=dict)
 
 
@@ -853,6 +858,145 @@ def _validate_duration_not_after(limit: str):
         return None
 
     return check
+
+
+def _parse_shell_lines_answer(raw: str) -> tuple[str, ...]:
+    """Parse one pre-provision shell-line answer into ordered single lines.
+
+    The interactive wizard asks for one answer line so pressing Enter ends the
+    prompt.  Accepted forms are comma-separated shell lines (the documented
+    default), a single line containing shell separators such as ``;`` (kept as
+    one line and evaluated by bash), and an optional JSON array of strings
+    (useful in noninteractive answers files).  Every stored entry must be a
+    non-empty single line without control characters; order and duplicates are
+    preserved.  Semicolons are never split because they are shell syntax.
+    """
+    if not isinstance(raw, str):
+        raise ConfigError("pre-provision shell lines must be a string")
+    text = raw.strip()
+    if not text:
+        return ()
+    if text.startswith("["):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(
+                "invalid JSON array of pre-provision shell lines"
+            ) from exc
+        if not isinstance(data, list):
+            raise ConfigError(
+                "pre-provision JSON input must be an array of shell lines"
+            )
+        parsed: list[str] = []
+        for index, item in enumerate(data):
+            if not isinstance(item, str):
+                raise ConfigError(
+                    f"pre-provision line {index + 1} must be a string"
+                )
+            line = item.strip()
+            if not line:
+                raise ConfigError(
+                    f"pre-provision line {index + 1} must not be empty"
+                )
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+                raise ConfigError("no control characters or newlines")
+            parsed.append(line)
+        if not parsed:
+            raise ConfigError(
+                "pre-provision JSON array must contain at least one shell line"
+            )
+        return tuple(parsed)
+    parsed = []
+    for item in text.split(","):
+        line = item.strip()
+        if not line:
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise ConfigError("no control characters or newlines")
+        parsed.append(line)
+    return tuple(parsed)
+
+
+def _validate_shell_lines_answer(value: str) -> str | None:
+    try:
+        _parse_shell_lines_answer(value)
+    except ConfigError as exc:
+        return str(exc)
+    return None
+
+
+def _validate_route_host_key(value: str) -> str | None:
+    """Accept only a SHA256 route/login host pin (never accept-new/off)."""
+    if not value.startswith("SHA256:") or len(value) < 12:
+        return "expected 'SHA256:...' (leave blank to use local known_hosts)"
+    return None
+
+
+def _validate_endpoint_key_path(value: str) -> str | None:
+    message = _validate_bundle_deploy_path(value)
+    if message:
+        return message.replace(
+            "enter an absolute path or a $HOME/... reference",
+            "enter an absolute path or a $HOME/... reference for the endpoint key",
+        )
+    return None
+
+
+def _parse_discovery_stubs(value: str) -> tuple[QueueProfileAnswers, ...]:
+    """Parse ``ALIAS=PARTITION`` or ``PARTITION`` discovery stub tokens.
+
+    Minimal targets use discovery-only queue stubs because current inspection
+    scope accepts only configured, visible stub partitions.  Duplicate stub
+    aliases or physical partitions are rejected.
+    """
+    stubs: list[QueueProfileAnswers] = []
+    seen_aliases: set[str] = set()
+    seen_partitions: set[str] = set()
+    for raw in value.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        if token.count("=") > 1:
+            raise ConfigError(
+                f"invalid discovery stub {token!r}; use ALIAS=PARTITION or PARTITION"
+            )
+        if "=" in token:
+            alias, partition = (part.strip() for part in token.split("=", 1))
+        else:
+            alias = partition = token
+        if not alias or not partition:
+            raise ConfigError(
+                f"invalid discovery stub {token!r}; use ALIAS=PARTITION or PARTITION"
+            )
+        try:
+            validate_target_name(alias)
+            validate_literal_name(partition, what="partition name")
+        except ConfigError as exc:
+            raise ConfigError(str(exc)) from exc
+        if alias in seen_aliases:
+            raise ConfigError(f"duplicate discovery stub alias {alias!r}")
+        if partition in seen_partitions:
+            raise ConfigError(
+                f"duplicate discovery stub partition {partition!r}"
+            )
+        seen_aliases.add(alias)
+        seen_partitions.add(partition)
+        stubs.append(
+            QueueProfileAnswers(name=alias, partition=partition, stub=True)
+        )
+    if not stubs:
+        raise ConfigError(
+            "enter at least one discovery stub as ALIAS=PARTITION or PARTITION"
+        )
+    return tuple(stubs)
+
+
+def _validate_discovery_stubs(value: str) -> str | None:
+    try:
+        _parse_discovery_stubs(value)
+    except ConfigError as exc:
+        return str(exc)
+    return None
 
 
 def _expand_local_home(value: str) -> str:
@@ -2578,6 +2722,164 @@ def _commented_v2_preset_snippet(
     ]
 
 
+def render_minimal_target_block(answers: TargetAnswers) -> str:
+    """Render an inspection-only config v2 target (route + helper + stubs).
+
+    The minimal target opens the SSH route, deploys the fixed inspection
+    helper bundle into an explicit deploy directory, enables the active
+    ``slurm.inspect`` policy and declares discovery-only stub queues.  It never
+    emits a container/image, runnable queue, environment, node, allocation,
+    stage/mapping, default queue, provision-env, native access or trust
+    relaxation.
+    """
+    if answers.native_access:
+        raise ConfigError("minimal target cannot set native_access")
+    if (
+        answers.container_runtime
+        or answers.container_storage_root
+        or answers.container_image
+        or answers.container_gpus
+        or answers.container_host_home
+    ):
+        raise ConfigError(
+            "minimal target cannot configure a container or image; add the "
+            "container/image in the full target TOML before running jobs"
+        )
+    if answers.transport != "tunnel" or not answers.ssh_targets:
+        raise ConfigError("minimal target requires tunnel SSH alias transport")
+    if not answers.client_key:
+        raise ConfigError(
+            "minimal target requires an endpoint/bundle key path"
+        )
+    if answers.job_transport != "direct":
+        raise ConfigError("minimal target requires direct job transport")
+    if answers.host_key_check != "on":
+        raise ConfigError(
+            "minimal target keeps container endpoint verification at the "
+            "'on' default; route trust uses route_host_key_sha256 or "
+            "~/.ssh/known_hosts"
+        )
+    if not answers.bundle or not answers.bundle_deploy_dir:
+        raise ConfigError(
+            "minimal target requires [bundle] with an explicit deploy-dir"
+        )
+    deploy_message = _validate_bundle_deploy_path(answers.bundle_deploy_dir)
+    if deploy_message:
+        raise ConfigError(f"bundle deploy-dir: {deploy_message}")
+    if answers.bundle_provision_env:
+        raise ConfigError(
+            "minimal target does not configure provision-env; add runtime "
+            "setup in the full target TOML"
+        )
+    if (
+        answers.node_cpus is not None
+        or answers.node_gpus is not None
+        or answers.node_memory
+        or answers.allocation_single
+        or answers.allocation_multi
+        or answers.allocation_max_nodes is not None
+        or answers.allocation_default_gpus is not None
+        or answers.allocation_default_cpus is not None
+        or answers.sbatch_partition
+        or answers.sbatch_time
+        or answers.sbatch_account
+        or answers.srun_cpu_bind
+        or answers.environment_recipes
+        or answers.default_queue
+        or answers.shared_queue
+    ):
+        raise ConfigError(
+            "minimal target cannot configure runnable queue, node, allocation, "
+            "stage or environment fields"
+        )
+    if not answers.queue_profiles or any(
+        not profile.stub for profile in answers.queue_profiles
+    ):
+        raise ConfigError(
+            "minimal target requires at least one discovery-only stub queue"
+        )
+    if not answers.resource_pool:
+        raise ConfigError("minimal target requires a resource pool")
+    if not answers.inspect_operations:
+        raise ConfigError("minimal target requires active slurm.inspect operations")
+    name = validate_target_name(answers.name)
+    if answers.host_key_sha256:
+        raise ConfigError("minimal target must not pin a container host key")
+    if answers.route_host_key_sha256 is not None:
+        message = _validate_route_host_key(answers.route_host_key_sha256)
+        if message:
+            raise ConfigError(f"route host-key pin: {message}")
+
+    lines: list[str] = ["", f"[{_toml_key_path(('targets', name))}]"]
+    lines.append(f"ssh_targets = {_toml_array(tuple(answers.ssh_targets))}")
+    if answers.user:
+        lines.append(f"user = {_toml_str(answers.user)}")
+    lines.append(f"client_key = {_toml_str(answers.client_key)}")
+    if answers.route_host_key_sha256:
+        lines.append(
+            f"route_host_key_sha256 = {_toml_str(answers.route_host_key_sha256)}"
+        )
+    if answers.interactive_auth:
+        lines.append("interactive_auth = true")
+    if answers.auto_connect:
+        lines.append("auto_connect = true")
+    root_active = {
+        "user",
+        "client_key",
+        "route_host_key_sha256",
+        "interactive_auth",
+        "auto_connect",
+        "transport",
+        "remote_host",
+        "remote_port",
+    }
+    lines += _commented_defaults(
+        TARGET_ROOT_OPTIONALS, skip=tuple(sorted(root_active))
+    )
+
+    lines.append("")
+    lines.append(f"[{_toml_key_path(('targets', name, 'bundle'))}]")
+    lines.append('source = "computemcp-container"')
+    lines.append(f"deploy-dir = {_toml_str(answers.bundle_deploy_dir)}")
+    lines += _commented_defaults(
+        TARGET_BUNDLE_OPTIONALS, skip=("deploy-dir",)
+    )
+
+    lines.append("")
+    lines.append(f"[{_toml_key_path(('targets', name, 'slurm'))}]")
+    lines.append(
+        f"resource-pool = {_toml_str(_literal(answers.resource_pool, 'resource pool name'))}"
+    )
+    lines.append(
+        "# Discovery-only stubs are not runnable, so default-queue and "
+        "shared-queue are omitted."
+    )
+    lines.append(
+        "# cluster_id = \"example-cluster\"  # optional stable cluster id for pooled targets"
+    )
+    lines.append("")
+    lines.extend(
+        render_inspect_block(
+            name,
+            answers.inspect_operations,
+            timeout_seconds=answers.inspect_timeout_seconds,
+            max_output_bytes=answers.inspect_max_output_bytes,
+            cache_seconds=answers.inspect_cache_seconds,
+            fields=answers.discovery_fields or None,
+        )
+        .rstrip("\n")
+        .splitlines()
+    )
+    for profile in answers.queue_profiles:
+        lines.append("")
+        lines.extend(
+            render_v2_queue_block(name, profile)
+            .rstrip("\n")
+            .splitlines()
+        )
+    return "\n".join(lines) + "\n"
+
+
 def render_target_block(
     answers: TargetAnswers, *, config_version: int | None = None
 ) -> str:
@@ -2592,6 +2894,8 @@ def render_target_block(
         raise ConfigError(
             f"unsupported target config_version {version!r}; config v2 is required"
         )
+    if answers.minimal:
+        return render_minimal_target_block(answers)
     if answers.home_base:
         _validate_safe_absolute_path_text(
             answers.home_base, what=f"target {answers.name!r} home_base"
@@ -2651,6 +2955,10 @@ def render_target_block(
         lines.append(f"agent_path = {_toml_str(answers.agent_path)}")
     if answers.host_key_sha256:
         lines.append(f"host_key_sha256 = {_toml_str(answers.host_key_sha256)}")
+    if answers.route_host_key_sha256:
+        lines.append(
+            f"route_host_key_sha256 = {_toml_str(answers.route_host_key_sha256)}"
+        )
     if answers.host_key_check != "on":
         lines.append(f'host_key_check = {_toml_str(answers.host_key_check)}')
     if answers.host_key_algorithms:
@@ -2696,6 +3004,7 @@ def render_target_block(
             ("client_public_key", bool(answers.client_public_key)),
             ("agent_path", bool(answers.agent_path)),
             ("host_key_sha256", bool(answers.host_key_sha256)),
+            ("route_host_key_sha256", bool(answers.route_host_key_sha256)),
             ("host_key_check", answers.host_key_check != "on"),
             ("host_key_algorithms", bool(answers.host_key_algorithms)),
             ("known_hosts", bool(answers.known_hosts)),
@@ -3907,16 +4216,23 @@ def collect_target(
                     validator=_validate_bundle_deploy_path,
                 )
             raw_provision_env = wizard.ask(
-                "Pre-provision environment (comma-separated shell lines)",
-                description="lines run on the remote before the container runtime "
-                "is used; if a line calls module, initialize it first, e.g. "
-                "'source /etc/profile.d/modules.sh, module load apptainer'; empty "
-                "is a no-op",
+                "Pre-provision shell lines (one line; separate multiple commands with commas)",
+                description="All commands go in this one answer, separated by commas. "
+                "Press Enter only after the full list; do not press Enter between "
+                "commands. Example: 'source /etc/profile.d/modules.sh, module load "
+                "apptainer' or 'source /etc/profile.d/lmod.sh, module load "
+                "apptainer/1.5.0'. A single line with shell separators such as ';' is "
+                "stored as one shell line and run by bash. Empty is a no-op.",
                 default=None,
                 required=False,
+                validator=_validate_shell_lines_answer,
             )
-            answers.bundle_provision_env = tuple(
-                line.strip() for line in raw_provision_env.split(",") if line.strip()
+            answers.bundle_provision_env = _parse_shell_lines_answer(
+                raw_provision_env
+            )
+            wizard.say(
+                "  stored "
+                f"{len(answers.bundle_provision_env)} ordered pre-provision line(s)."
             )
 
     # -- Slurm allocation (only for a Slurm target) ------------------------
@@ -4151,6 +4467,168 @@ def collect_target(
         answers.inspect_timeout_seconds = 10
         answers.inspect_max_output_bytes = 262144
         answers.inspect_cache_seconds = 30
+    return answers
+
+
+def collect_minimal_target(
+    wizard: Wizard,
+    existing: set[str],
+    *,
+    config_version: int | None = CONFIG_VERSION_V2,
+    existing_resource_pools: tuple[str, ...] = (),
+) -> TargetAnswers:
+    """Ask only the questions needed for an inspection-only target.
+
+    The result opens a tunnel SSH route, deploys the fixed inspection helper
+    bundle into an explicit deploy directory and enables active
+    ``slurm.inspect`` for one or more discovery-only stub queues.  It never
+    asks for or emits a container image, runnable queue, environment, node,
+    allocation or stages.
+    """
+    if config_version is None:
+        config_version = CONFIG_VERSION_V2
+    if isinstance(config_version, bool) or config_version != CONFIG_VERSION_V2:
+        raise WizardAbort(
+            f"unsupported config version {config_version!r}; config v2 is required"
+        )
+    existing_lower = {name.lower() for name in existing}
+
+    def unique_name(value: str) -> str | None:
+        message = _validate_target_name(value)
+        if message:
+            return message
+        if value.lower() in existing_lower:
+            return f"target {value!r} already exists"
+        return None
+
+    wizard.section("Inspection-only target")
+    wizard.say(
+        "  This target opens the SSH route and deploys the fixed inspection"
+    )
+    wizard.say(
+        "  helper bundle. It never builds or starts a container and never runs"
+    )
+    wizard.say(
+        "  jobs. No image is requested; configure runtime, image and"
+    )
+    wizard.say(
+        "  provision-env in the full target TOML before running jobs."
+    )
+    name = wizard.ask(
+        "Target name",
+        description="short label, e.g. hal or rosi",
+        validator=unique_name,
+    )
+    alias = wizard.ask(
+        "SSH alias",
+        description="one or more ~/.ssh/config Host names for the tunnel "
+        "route, tried in order; comma-separate for failover, e.g. ex_rosi",
+        validator=_validate_aliases,
+    )
+    answers = TargetAnswers(
+        name=name,
+        transport="tunnel",
+        job_transport="direct",
+        ssh_targets=_split_list(alias),
+        minimal=True,
+        use_slurm=True,
+        host_key_check="on",
+    )
+    session_user = os.environ.get("USER") or ""
+    probed = probe_ssh_alias(answers.ssh_targets[0])
+    default_user = (probed or {}).get("user") or session_user
+    remote_user = wizard.ask(
+        "Remote user",
+        description="login user for the SSH route; press Enter for the current "
+        "user, or type - to leave it unset and let the SSH config decide",
+        default=default_user,
+        required=False,
+    )
+    answers.user = _normalize_user(remote_user)
+    default_key = str(Path.home() / ".ssh" / "computemcp_container")
+    answers.client_key = wizard.ask(
+        "Endpoint/bundle key path",
+        description="key path for the future container/bundle slot; the SSH "
+        "route itself uses your SSH config/agent identities",
+        default=default_key,
+        validator=_validate_endpoint_key_path,
+    )
+    route_pin = wizard.ask(
+        "Route host-key fingerprint",
+        description="optional SHA256:... pin for the login/route host; leave "
+        "blank to use local ~/.ssh/known_hosts; verification is never disabled",
+        required=False,
+        validator=_validate_route_host_key,
+    )
+    answers.route_host_key_sha256 = route_pin or None
+    answers.interactive_auth = wizard.confirm(
+        "Does the login node require a second factor (password/OTP)?",
+        default=False,
+        description="2FA targets connect only on an explicit target-connect --2fa",
+    )
+    answers.auto_connect = not answers.interactive_auth
+    if answers.interactive_auth:
+        wizard.say(
+            "  Auto-connect is unavailable for 2FA targets; the gateway "
+            "connects only on an explicit connect with --2fa."
+        )
+    answers.bundle_deploy_dir = wizard.ask(
+        "Bundle deploy directory",
+        description="remote directory on storage shared by login and compute "
+        "nodes for the inspection helper; $HOME or ~ is expanded on the target",
+        default="$HOME/computemcp/bundle",
+        validator=_validate_bundle_deploy_path,
+    )
+    answers.bundle = True
+    stubs_answer = wizard.ask(
+        "Discovery queue stub(s)",
+        description="one or more comma-separated ALIAS=PARTITION tokens, or "
+        "PARTITION when alias and partition match; only configured, visible "
+        "stub partitions can be inspected, e.g. gpu-v100-int or "
+        "gpu-v100=gpu-v100-int,gpu-h100=gpu-h100",
+        validator=_validate_discovery_stubs,
+    )
+    answers.queue_profiles = _parse_discovery_stubs(stubs_answer)
+    pools = tuple(sorted(existing_resource_pools))
+
+    def validate_pool(value: str) -> str | None:
+        message = _validate_literal_name(value, "resource pool name")
+        if message:
+            return message
+        if pools and value not in pools:
+            return "choose an existing resource pool: " + ", ".join(pools)
+        return None
+
+    if not pools:
+        pool = f"{name}-pool"
+        pool_message = validate_pool(pool)
+        if pool_message:
+            raise WizardAbort(f"could not derive resource pool: {pool_message}")
+        answers.resource_pool = pool
+    elif len(pools) == 1:
+        answers.resource_pool = pools[0]
+    else:
+        answers.resource_pool = wizard.ask(
+            "Resource pool",
+            description="existing [resource_pools.<name>] table for this target",
+            default=pools[0],
+            validator=validate_pool,
+        )
+    answers.inspect_operations = (
+        "partitions",
+        "jobs",
+        "accounting",
+        "diagnose",
+    )
+    answers.discovery_fields = (
+        "partition-limits",
+        "node-shapes",
+        "gpu-types",
+        "own-associations",
+    )
+    answers.inspect_timeout_seconds = 10
+    answers.inspect_max_output_bytes = 262144
+    answers.inspect_cache_seconds = 30
     return answers
 
 
@@ -4589,13 +5067,15 @@ def run_add_target(
     *,
     wizard: Wizard | None = None,
     answers: object | None = None,
+    minimal: bool = False,
 ) -> int:
     """Add one target to an existing config v2 configuration as an include file.
 
     The entry file must declare ``config-version = 2``; config v1 is rejected.
     The new include fragment is rendered in config v2, existing clients and
     grants are never modified, and ``answers`` supplies an ordered answer
-    sequence/file for deterministic non-interactive generation.
+    sequence/file for deterministic non-interactive generation.  ``minimal``
+    selects the inspection-only route/helper/stub collection and rendering.
     """
     if wizard is not None and answers is not None:
         raise WizardAbort("pass either wizard or answers, not both")
@@ -4629,7 +5109,8 @@ def run_add_target(
             "config v2 is required"
         )
     existing_pools = set(getattr(config, "resource_pools", {}))
-    answers = collect_target(
+    collector = collect_minimal_target if minimal else collect_target
+    answers = collector(
         wizard,
         set(config.targets),
         config_version=CONFIG_VERSION_V2,
@@ -4723,13 +5204,49 @@ def run_add_target(
         ) from exc
 
     wizard.section("Done")
-    wizard.say(f"  wrote target {answers.name!r} to {target_path}")
+    if answers.minimal:
+        wizard.say(f"  wrote inspection-only target {answers.name!r} to {target_path}")
+    else:
+        wizard.say(f"  wrote target {answers.name!r} to {target_path}")
     if new_pool is not None:
         wizard.say(
             f"  wrote default resource pool {new_pool.name!r} to {path}"
         )
     wizard.say(f"  included it from {path}")
-    wizard.say("  grant client queue access before use; additional queues, clean-image")
-    wizard.say("  recipes and existing-client grants remain manual config edits")
-    wizard.say("  reload a running gateway:  computeMCP-gatewayctl reload")
+    if answers.minimal:
+        target_key = _toml_key_path((answers.name,))
+        wizard.say("  Minimal mode wrote no client grants and no tokens.")
+        wizard.say("  Add explicit access to the entry config; an empty queue entry")
+        wizard.say("  grants filtered inspection inventory and offline drafts only:")
+        wizard.say(f"    [clients.<client>.access.{target_key}]")
+        wizard.say("    max-jobs = 0")
+        for profile in answers.queue_profiles:
+            queue_key = _toml_key_path((profile.name,))
+            wizard.say(
+                f"    [clients.<client>.access.{target_key}.queues.{queue_key}]"
+            )
+        wizard.say("    # add associations = true per queue for own_associations")
+        wizard.say("  allowed without an image/container: route open, helper deployment,")
+        wizard.say("  slurm.inspect partitions/jobs/accounting/diagnose, discovery and")
+        wizard.say("  offline target-draft. No jobs, exec, PTY, SFTP or host shell.")
+        wizard.say("  Next:")
+        wizard.say("    1. reload a running gateway: computeMCP-gatewayctl reload")
+        wizard.say(
+            "    2. open the route without a job: "
+            f"computeMCP-gatewayctl target-open {answers.name}"
+        )
+        wizard.say(
+            "    3. inspect: computeMCP_slurm(target=..., operation="
+            "\"partitions\"|\"discover_partitions\"|\"own_associations\")"
+        )
+        wizard.say(
+            "    4. generate a full reviewed TOML with target-draft / "
+            "computeMCP_target_draft"
+        )
+        wizard.say("       and supply [container] runtime/storage-root, image or clean")
+        wizard.say("       recipe, node/allocation/stages and queue environment pins.")
+    else:
+        wizard.say("  grant client queue access before use; additional queues, clean-image")
+        wizard.say("  recipes and existing-client grants remain manual config edits")
+        wizard.say("  reload a running gateway:  computeMCP-gatewayctl reload")
     return 0
