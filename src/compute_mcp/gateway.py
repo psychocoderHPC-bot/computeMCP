@@ -4556,6 +4556,10 @@ class Gateway:
     async def _managed_observe_dispatch(
         self, record: "jobcore.JobRecord"
     ) -> jobcore.SchedulerObservation:
+        if not self._managed_record_complete(record):
+            return jobcore.SchedulerObservation(
+                state=None, status="inconclusive", code="incomplete_binding"
+            )
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None:
             return jobcore.SchedulerObservation(
