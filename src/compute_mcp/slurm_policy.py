@@ -616,13 +616,16 @@ def _normalize_inspection_names(
                 f"inspection {field_name} contains unsupported entry {entry!r}"
             )
         normalized.add(entry)
-    if not normalized:
-        raise ConfigError(f"inspection {field_name} must not be empty")
     return frozenset(normalized)
 
 
+_TEST_POLICY_ACCEPTED_TOKENS = frozenset(
+    {SITE_DEFAULT_SENTINEL, "@site-account", "@site-qos"}
+)
+
+
 def _validate_test_policy_name(value: object, *, what: str) -> str:
-    if isinstance(value, str) and value == SITE_DEFAULT_SENTINEL:
+    if isinstance(value, str) and value in _TEST_POLICY_ACCEPTED_TOKENS:
         return value
     return validate_literal_name(value, what=what)
 
@@ -654,23 +657,18 @@ class TestPolicy:
     max_cpus_per_node: int
     max_mem_mib_per_node: int
     max_time_minutes: int
-    max_attempts_per_draft: int
-    min_interval_seconds: int
+    max_attempts_per_draft: int | None
+    min_interval_seconds: int | None
 
     def __post_init__(self) -> None:
         validate_literal_name(self.partition, what="partition name")
         accounts = self._normalize_names(self.accounts, field_name="accounts", what="account name")
         qos = self._normalize_names(self.qos, field_name="qos", what="qos name")
         pairs = self._normalize_pairs(self.pairs)
-        if pairs is not None:
-            if accounts is not None or qos is not None:
-                raise ConfigError(
-                    "test policy must use either pairs or accounts with qos, "
-                    "never a mixed form"
-                )
-        elif accounts is None or qos is None:
+        if pairs is not None and (accounts is not None or qos is not None):
             raise ConfigError(
-                "test policy requires either pairs or both accounts and qos"
+                "test policy must use either pairs or accounts with qos, "
+                "never a mixed form"
             )
         object.__setattr__(self, "accounts", accounts)
         object.__setattr__(self, "qos", qos)
@@ -714,23 +712,25 @@ class TestPolicy:
                 "test policy max_time_minutes must be an integer in "
                 f"1..{MAX_POLICY_MINUTES} minutes"
             )
-        object.__setattr__(
-            self,
-            "max_attempts_per_draft",
-            _validate_test_policy_int(
-                self.max_attempts_per_draft,
-                field_name="max_attempts_per_draft",
-            ),
-        )
-        object.__setattr__(
-            self,
-            "min_interval_seconds",
-            _validate_test_policy_int(
-                self.min_interval_seconds,
-                field_name="min_interval_seconds",
-                allow_zero=True,
-            ),
-        )
+        if self.max_attempts_per_draft is not None:
+            object.__setattr__(
+                self,
+                "max_attempts_per_draft",
+                _validate_test_policy_int(
+                    self.max_attempts_per_draft,
+                    field_name="max_attempts_per_draft",
+                ),
+            )
+        if self.min_interval_seconds is not None:
+            object.__setattr__(
+                self,
+                "min_interval_seconds",
+                _validate_test_policy_int(
+                    self.min_interval_seconds,
+                    field_name="min_interval_seconds",
+                    allow_zero=True,
+                ),
+            )
 
     @staticmethod
     def _normalize_names(
@@ -742,8 +742,6 @@ class TestPolicy:
             raise ConfigError(
                 f"test policy {field_name} must be an array of {what}s"
             )
-        if not value:
-            raise ConfigError(f"test policy {field_name} must not be empty")
         normalized: list[str] = []
         for entry in value:
             name = _validate_test_policy_name(entry, what=what)
@@ -762,8 +760,6 @@ class TestPolicy:
             return None
         if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
             raise ConfigError("test policy pairs must be an array of account/qos pairs")
-        if not value:
-            raise ConfigError("test policy pairs must not be empty")
         normalized: list[tuple[str, str]] = []
         for index, pair in enumerate(value):
             if (

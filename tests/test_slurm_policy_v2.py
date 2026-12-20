@@ -1552,13 +1552,29 @@ def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
     assert caps_assoc.queue_profiles["next"]["can_test"] is False
     assert caps_assoc.queue_profiles["next"]["can_associate"] is True
 
-    # Missing/invalid test policy pairs are rejected at construction.
-    with pytest.raises(ConfigError):
-        dataclasses.replace(_next_test_policy(), pairs=())
-    with pytest.raises(ConfigError):
-        dataclasses.replace(
+    # Missing/invalid test policy pair fails closed.
+    bad_stub = StubQueue(
+        name="next",
+        partition="gpu-next",
+        explicit_partition=True,
+        test=dataclasses.replace(_next_test_policy(), pairs=()),
+    )
+    policy = _replace_queue(_complete_policy(), "next", bad_stub)
+    _c3, snap3, _ = _fixture(policy=policy)
+    with pytest.raises(PolicyDenied):
+        _plan(snap3, queue="next", mode="test")
+    no_pair_stub = StubQueue(
+        name="next",
+        partition="gpu-next",
+        explicit_partition=True,
+        test=dataclasses.replace(
             _next_test_policy(), pairs=None, accounts=None, qos=None
-        )
+        ),
+    )
+    policy = _replace_queue(_complete_policy(), "next", no_pair_stub)
+    _c4, snap4, _ = _fixture(policy=policy)
+    with pytest.raises(PolicyDenied):
+        _plan(snap4, queue="next", mode="test")
 
     # Hidden association: own-associations requires both field and client flag.
     policy_no_assoc = _complete_policy(
@@ -2766,6 +2782,12 @@ def test_test_policy_validates_normalizes_and_isolates_inputs():
         Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
     )
 
+    inherited = dataclasses.replace(
+        base, max_attempts_per_draft=None, min_interval_seconds=None
+    )
+    assert inherited.max_attempts_per_draft is None
+    assert inherited.min_interval_seconds is None
+
     malformed = [
         {"partition": "bad partition"},
         {"partition": 123},
@@ -2778,8 +2800,7 @@ def test_test_policy_validates_normalizes_and_isolates_inputs():
         {"pairs": [("bad account", "normal")]},
         {"pairs": [("project123", "normal"), ("project123", "normal")]},
         {"pairs": [("project123", "normal")], "accounts": ("project123",), "qos": ("normal",)},
-        {"pairs": None, "accounts": (), "qos": ("normal",)},
-        {"pairs": None, "accounts": None, "qos": None},
+        {"pairs": [("project123", "normal")], "accounts": ("project123",), "qos": None},
         {"max_nodes": True},
         {"max_nodes": 0},
         {"max_nodes": -1},
@@ -2812,6 +2833,15 @@ def test_inspection_policy_validates_normalizes_and_isolates_inputs():
     )
     assert policy.operations == frozenset({"partitions", "jobs"})
     assert policy.fields == frozenset({"partition-limits", "node-shapes"})
+    empty_policy = InspectionPolicy(
+        operations=[],
+        timeout_seconds=10,
+        max_output_bytes=262144,
+        cache_seconds=30,
+        fields=[],
+    )
+    assert empty_policy.operations == frozenset()
+    assert empty_policy.fields == frozenset()
     operations.append("diagnose")
     fields[0] = "own-associations"
     assert policy.operations == frozenset({"partitions", "jobs"})
@@ -2839,11 +2869,9 @@ def test_inspection_policy_validates_normalizes_and_isolates_inputs():
     assert snapshot_inspect is not policy
 
     malformed = [
-        {"operations": []},
         {"operations": "jobs"},
         {"operations": ["jobs", "unknown"]},
         {"operations": ["jobs", 1]},
-        {"fields": []},
         {"fields": "node-shapes"},
         {"fields": ["node-shapes", "unknown"]},
         {"fields": ["node-shapes", 1]},
