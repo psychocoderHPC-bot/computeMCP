@@ -296,11 +296,13 @@ build location, architecture, clean image and digest, root mode, container
 account, runtime, canonical source identity and its verified flag, the selected
 build-stage setup digest, the build helper revision and `build-revision`.
 
-- **Selected build-stage setup digest:** a login build hashes only the queue
-  `login` hooks; a compute build hashes only the queue `compute` hooks (a
-  queue without `provision-env` uses the target bundle `provision-env` for
-  login). Editing runtime-only or non-selected hooks does not force a rebuild;
-  editing the selected stage's hooks does.
+- **Selected build-stage setup digest:** a login build hashes the effective
+  `login` hooks; a compute build hashes the effective `compute` hooks. Queue
+  `provision-env` login and compute lists resolve independently per stage; an
+  absent queue table or an empty stage list falls back to the target bundle
+  `provision-env` lines for that stage. Editing runtime-only or non-selected
+  hooks does not force a rebuild; editing the effective selected-stage hooks
+  does.
 - **Build helper revision:** digest of the bundle revision, the full shipped
   bundle content digest and the individual SHA-256 of
   `computemcp-container.sh`, `computemcp-provision.sh` and
@@ -1116,8 +1118,10 @@ therefore yields `settings_conflict` in preview and `shared_profile_conflict`
 the next request creates a new plan and job.
 
 Queue `provision-env` login and compute lists are independently resolved per
-stage; `COMPUTEMCP_PROVISION_ENV` carries login hooks and the multi-line
-`COMPUTEMCP_COMPUTE_PROVISION_ENV` carries compute hooks. Environments cannot
+stage, and an empty stage list or absent queue table falls back to the target
+bundle `provision-env` lines for that stage; `COMPUTEMCP_PROVISION_ENV` carries
+login hooks and the multi-line `COMPUTEMCP_COMPUTE_PROVISION_ENV` carries
+compute hooks. Environments cannot
 inject host code, and previews/inspection/drafts never run either hook. The
 login stage applies its hook once at helper startup before Slurm/prerequisite
 tool detection and explicitly for `attach`/`shell` actions (a guard prevents a

@@ -107,13 +107,24 @@ preceding answer excludes them:
    allocation mode`, `Multi-node allocation mode`, `Maximum nodes`, `Slurm
    partition`, `Time limit`, `Slurm account`, `srun cpu-bind`). The wizard then
    asks the config v2 queue fields: `Queue alias`, `Queue partition`, `Queue
-   account`, `Queue QoS`, `Environment name`, `Environment image`, `Maximum
-   time`, `Default time`, and `Resource pool`.
+   account` (blank reuses an earlier sbatch account when supplied, otherwise
+   `use-site-account = true`), `Queue QoS` (blank uses `use-site-qos = true`),
+   `Environment name`, `Environment image`, `Maximum
+   time`, `Default time`, and `Resource pool`. Generated Slurm targets contain
+   active sbatch/srun mappings (`gpus-per-node = "gres"` emits `--gres=gpu:N`)
+   and an active safe `slurm.inspect` policy (`partitions`, `jobs`,
+   `accounting`, `diagnose` and the discovery fields including
+   `own-associations`). Queue `provision-env` login/compute hooks override the
+   target bundle `provision-env` lines per stage; an empty stage list falls back
+   to the target bundle hooks, so wizard pre-provision lines apply on both login
+   and compute nodes.
 
 The wizard defaults to a short basic path: server/operator, target connection,
 container or native choice, and for a Slurm target one canonical queue with its
 queue-local environment and a resource pool. It does not ask separate grouped
-prompts for presets, client access trees or additional resource pools. Every
+prompts for presets, client access trees or additional resource pools; adding
+extra queues or environments, clean-image recipes and explicit client access
+grants remain manual config edits. Every
 optional schema key the loader accepts appears either active (when the wizard
 sets it) or as a commented `# key = <loader default>  # hint` line in its
 table; keys already emitted active are skipped so no duplicate active key is

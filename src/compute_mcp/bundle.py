@@ -1142,17 +1142,10 @@ def environment_settings_for_plan(
     build_location = (
         str(values["build_location"]) if eff_root == "fakeroot" else "login"
     )
-    if profile is not None and hasattr(profile, "provision_env"):
-        login_hooks = tuple(getattr(profile.provision_env, "login", ()) or ())
-        compute_hooks = tuple(getattr(profile.provision_env, "compute", ()) or ())
-    else:
-        bundle_cfg = getattr(target, "bundle", None)
-        hooks = tuple(getattr(bundle_cfg, "provision_env", ()) or ()) if bundle_cfg else ()
-        login_hooks = hooks
-        compute_hooks = ()
     from .slurm_policy import (
         build_helper_revision,
         build_setup_digest_for,
+        resolved_provision_env_hooks,
     )
 
     bundle_cfg = getattr(target, "bundle", None)
@@ -1160,6 +1153,9 @@ def environment_settings_for_plan(
         tuple(getattr(bundle_cfg, "provision_env", ()) or ())
         if bundle_cfg is not None
         else ()
+    )
+    login_hooks, compute_hooks = resolved_provision_env_hooks(
+        profile, bundle_provision_env=bundle_hooks
     )
     build_setup_digest = build_setup_digest_for(
         profile,

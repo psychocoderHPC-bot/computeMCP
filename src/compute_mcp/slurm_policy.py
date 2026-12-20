@@ -3590,6 +3590,33 @@ def build_setup_digest_from_hooks(stage: str, hooks: Any) -> str:
     return _digest({"stage": stage, "hooks": normalized})
 
 
+def resolved_provision_env_hooks(
+    profile: QueueProfile | StubQueue | None,
+    *,
+    bundle_provision_env: Any = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Effective ``(login, compute)`` provision-env hooks for one queue.
+
+    Queue ``provision-env`` login and compute lists resolve independently per
+    stage.  An absent queue table (or an empty stage list) falls back to the
+    target bundle ``provision-env`` lines, so a target-level pre-provision
+    setup still applies to both the login and compute runtime paths.
+    """
+    bundle_hooks = tuple(bundle_provision_env or ())
+    login_hooks: tuple[str, ...] = ()
+    compute_hooks: tuple[str, ...] = ()
+    provision_env = (
+        getattr(profile, "provision_env", None) if profile is not None else None
+    )
+    if provision_env is not None:
+        login_hooks = tuple(getattr(provision_env, "login", ()) or ())
+        compute_hooks = tuple(getattr(provision_env, "compute", ()) or ())
+    return (
+        login_hooks or bundle_hooks,
+        compute_hooks or bundle_hooks,
+    )
+
+
 def build_setup_digest_for(
     profile: QueueProfile | StubQueue | None,
     *,
@@ -3602,21 +3629,16 @@ def build_setup_digest_for(
     included: the queue ``compute`` hooks for a compute-node build and the
     queue ``login`` hooks for a login build.  Non-selected hooks (runtime-only
     for that build location) are deliberately excluded so editing them does not
-    force an image rebuild.  A profile without queue provision-env uses the
-    target bundle ``provision-env`` lines for the login stage.
+    force an image rebuild.  A queue stage without hooks uses the target
+    bundle ``provision-env`` lines for that stage.
     """
     stage = build_location
     if stage not in ("login", "compute"):
         raise PlanInvalid("build_location must be login or compute")
-    provision_env = getattr(profile, "provision_env", None) if profile is not None else None
-    if provision_env is not None:
-        hooks = tuple(
-            getattr(provision_env, stage, ()) or ()
-        )
-    elif stage == "login":
-        hooks = tuple(bundle_provision_env or ())
-    else:
-        hooks = ()
+    login_hooks, compute_hooks = resolved_provision_env_hooks(
+        profile, bundle_provision_env=bundle_provision_env
+    )
+    hooks = login_hooks if stage == "login" else compute_hooks
     return build_setup_digest_from_hooks(stage, hooks)
 
 
