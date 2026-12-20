@@ -122,6 +122,7 @@ auto_connect = false
 # node_info = []  # free-form operator hints for agents
 # agent = []  # ordered remote agent entries with agent and model
 # interactive_auth = false  # login/route 2FA gate (password/OTP or key passphrase; no listener/per-channel 2FA); forces auto_connect off
+# route_control = "client"  # client allows target clients to start/reopen/refresh/stop the route; operator limits route control to an admin or the gateway operator
 # provision_command = []  # trusted argv run on the login node to print host:port
 # provision_timeout = 900.0  # provision_command timeout seconds
 # close_command = []  # trusted argv run remotely to release an allocation

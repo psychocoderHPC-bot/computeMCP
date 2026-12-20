@@ -508,6 +508,13 @@ MANAGED_SBATCH_OPTIONS: frozenset[str] = ALLOCATION_SBATCH_OPTIONS
 # base image.  Non-Slurm Docker targets keep their own behaviour.
 ROOT_MODES = ("fakeroot", "clean")
 
+# Target-level route control policy.  ``client`` keeps the default behaviour:
+# any client with target access may start, reopen, refresh or stop the route.
+# ``operator`` limits route start/reopen/refresh/stop to an administrator
+# (``admin = true``) or the internal gateway operator principal; clients keep
+# access to an already-live route for exec, files, PTY sessions and jobs.
+ROUTE_CONTROLS = ("client", "operator")
+
 # Validators shared by config v2 queue-local environments and target recipes.
 _V2_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _V2_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1756,6 +1763,11 @@ class TargetConfig:
     # the container already runs.
     connect_command_mode: str = "on_failure"
     auto_connect: bool = False
+    # Who may start, reopen, refresh or stop this target's route: "client"
+    # (default; any client with target access) or "operator" (administrator or
+    # internal gateway operator only).  Non-admin clients keep target access on
+    # an already-live route for exec, files, PTY sessions and job operations.
+    route_control: str = "client"
     connect_backoff_initial: float = 1.0
     connect_backoff_max: float = 60.0
     # Optional Slurm resource description and allocation policy (see the
@@ -1949,6 +1961,11 @@ class TargetConfig:
             raise ConfigError(
                 f"target {self.name!r} root_mode must be one of "
                 f"{', '.join(ROOT_MODES)}"
+            )
+        if self.route_control not in ROUTE_CONTROLS:
+            raise ConfigError(
+                f"target {self.name!r} route_control must be one of "
+                f"{', '.join(ROUTE_CONTROLS)}"
             )
         for label, value in (
             ("clean_home", self.clean_home),
@@ -2378,6 +2395,7 @@ _STRICT_TARGET_KEYS = frozenset(
         "connect_command_timeout",
         "connect_command_mode",
         "auto_connect",
+        "route_control",
         "connect_backoff_initial",
         "connect_backoff_max",
         "node",
@@ -2498,6 +2516,14 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         value, "connect_command_mode", where, default="on_failure"
     )
     auto_connect = _field_bool(value, "auto_connect", where, default=False)
+    route_control = _field_string(
+        value, "route_control", where, default="client"
+    )
+    if route_control not in ROUTE_CONTROLS:
+        raise ConfigError(
+            f"{where}.route_control must be one of "
+            f"{', '.join(ROUTE_CONTROLS)}"
+        )
     connect_backoff_initial = _field_number(
         value,
         "connect_backoff_initial",
@@ -2565,6 +2591,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         "connect_command_timeout": connect_command_timeout,
         "connect_command_mode": connect_command_mode,
         "auto_connect": auto_connect,
+        "route_control": route_control,
         "connect_backoff_initial": connect_backoff_initial,
         "connect_backoff_max": connect_backoff_max,
         "container": _load_container_config(name, value.get("container")),
@@ -3827,6 +3854,7 @@ _RECIPE_V2_HINTS = {
     "host-home": "host-home is a target setting, not an environment recipe",
     "host_home": "host-home is a target setting, not an environment recipe",
     "auto_connect": "auto_connect is a target setting, not an environment recipe",
+    "route_control": "route_control is a target setting, not an environment recipe",
     "idle_stop": "idle_stop is a target setting, not an environment recipe",
     "node_info": "node_info is a target setting, not an environment recipe",
     "limits": "queue limits belong to the queue, not an environment recipe",

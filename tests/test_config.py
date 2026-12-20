@@ -223,6 +223,20 @@ def test_interactive_auth_default_and_true():
     assert parse_config(base_raw(interactive_auth=True)).targets["hal"].interactive_auth is True
 
 
+def test_route_control_default_client_and_operator_values():
+    assert parse_config(base_raw()).targets["hal"].route_control == "client"
+    assert (
+        parse_config(base_raw(route_control="operator"))
+        .targets["hal"]
+        .route_control
+        == "operator"
+    )
+    with pytest.raises(ConfigError, match="route_control"):
+        parse_config(base_raw(route_control="admin"))
+    with pytest.raises(ConfigError, match="route_control"):
+        parse_config(base_raw(route_control=1))
+
+
 def test_sharing_default_and_values():
     assert parse_config(base_raw()).targets["hal"].sharing == "unknown"
     assert parse_config(base_raw(sharing="exclusive")).targets["hal"].sharing == "exclusive"
@@ -2586,6 +2600,8 @@ def test_mapping_cpus_per_node_ntasks_on_unprofiled_target_rejected():
         lambda r: r["clients"]["alpaka"].__setitem__("token_hash", 5),
         lambda r: r["targets"]["hal"].__setitem__("interactive_auth", "false"),
         lambda r: r["targets"]["hal"].__setitem__("auto_connect", "false"),
+        lambda r: r["targets"]["hal"].__setitem__("route_control", 1),
+        lambda r: r["targets"]["hal"].__setitem__("route_control", "admin"),
         lambda r: r["targets"]["hal"].__setitem__("remote_port", True),
         lambda r: r["targets"]["hal"].__setitem__("remote_port", 70000),
         lambda r: r["targets"]["hal"].__setitem__("ssh_targets", "hal"),

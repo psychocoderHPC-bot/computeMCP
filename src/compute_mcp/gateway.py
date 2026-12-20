@@ -1631,6 +1631,13 @@ class Gateway:
         self._session_client: contextvars.ContextVar[Client | None] = (
             contextvars.ContextVar("compute_mcp_session_client", default=None)
         )
+        # Request-scoped authenticated client for implicit route dials that do
+        # not flow through the job-specific file/session context vars (exec,
+        # lazy job route attaches and other HTTP operations).  Middleware resets
+        # it at every request boundary; internal gateway paths leave it unset.
+        self._operation_client: contextvars.ContextVar[Client | None] = (
+            contextvars.ContextVar("compute_mcp_operation_client", default=None)
+        )
         self.sessions = SessionManager(
             self.backend,
             self._connection_provider,
@@ -1753,10 +1760,89 @@ class Gateway:
     def _operator_only_route_target(
         self, target: TargetConfig | None
     ) -> bool:
-        """Whether stopping/refreshing this target's route is admin-only."""
+        """Whether stopping/refreshing this target's route is operator-only.
+
+        This unifies the explicit ``route_control = "operator"`` policy with
+        the existing route-only managed Slurm stop/refresh restriction.
+        """
         return bool(
-            target is not None and self._route_only_slurm_target(target)
+            target is not None
+            and (
+                getattr(target, "route_control", "client") == "operator"
+                or self._route_only_slurm_target(target)
+            )
         )
+
+    @staticmethod
+    def _is_operator_route_client(client: Client | None) -> bool:
+        """Whether *client* may control any target route.
+
+        ``None`` is the internal gateway/operator path (startup auto-connect,
+        recovery and teardown).  Explicit administrators and the reserved
+        internal operator principal are allowed; ordinary clients are not.
+        """
+        if client is None:
+            return True
+        return bool(
+            getattr(client, "is_admin", False)
+            or getattr(client, "client_id", None)
+            == jobcore.OPERATOR_PRINCIPAL
+        )
+
+    @staticmethod
+    def _route_control_error(target_name: str) -> PolicyError:
+        return PolicyError(
+            "operation_denied",
+            f"target {target_name!r}: route is operator-managed; ask an "
+            f"administrator to run target-connect {target_name}",
+        )
+
+    def _route_control_route_live(
+        self, target: TargetConfig, runtime: TargetRuntime | None
+    ) -> bool:
+        """Whether *target* has an already-live route for route-control reuse.
+
+        A tunnel must also still match the target's route definition; a stale
+        tunnel would be torn down and redialed by open/connect, which is a
+        route start and therefore needs operator control.
+        """
+        if runtime is None or not self._target_connected_live(target, runtime):
+            return False
+        if target.transport.kind == "tunnel":
+            if runtime.tunnel is None:
+                return False
+            if not self._tunnel_matches_target(runtime.tunnel, target):
+                return False
+        return True
+
+    def _check_route_control(
+        self,
+        target: TargetConfig | None,
+        client: Client | None,
+        operation: str,
+        *,
+        route_live: bool = False,
+    ) -> None:
+        """Enforce target-level route control for one route operation.
+
+        ``refresh`` and ``stop`` are operator-only whenever the target is
+        operator-managed (explicit ``route_control = "operator"`` or the
+        existing route-only managed Slurm restriction).  Starting or reopening
+        a route (``connect``/``open`` and implicit lazy dials) is operator-only
+        only when the route is not already live, so non-admin target clients
+        keep working against an established route.
+        """
+        if target is None or self._is_operator_route_client(client):
+            return
+        if operation in ("refresh", "stop"):
+            if self._operator_only_route_target(target):
+                raise self._route_control_error(target.name)
+            return
+        if (
+            getattr(target, "route_control", "client") == "operator"
+            and not route_live
+        ):
+            raise self._route_control_error(target.name)
 
     def _principal_for_managed(self, client: Client | None) -> str:
         if client is not None:
@@ -5110,7 +5196,12 @@ class Gateway:
         target = self._target(target_name)
         runtime = self.runtimes.get(target_name)
         if runtime is None or not self._target_connected_live(target, runtime):
-            await self.open_target(target_name)
+            client = (
+                self._operation_client.get()
+                or self._session_client.get()
+                or self._file_client.get()
+            )
+            await self.open_target(target_name, client=client)
             runtime = self.runtimes.get(target_name)
         if runtime is None:
             raise JobNotReady(target_name)
@@ -6316,12 +6407,26 @@ class Gateway:
         return env
 
     # -- state machine -----------------------------------------------------
-    async def ensure_connected(self, name: str) -> TargetRuntime:
+    async def ensure_connected(
+        self, name: str, *, client: Client | None = None
+    ) -> TargetRuntime:
+        if client is None:
+            client = (
+                self._session_client.get()
+                or self._file_client.get()
+                or self._operation_client.get()
+            )
         route_only = False
         reopened = False
         async with self._lock(name):
             target = self._target(name)
             runtime = self.runtimes[name]
+            self._check_route_control(
+                target,
+                client,
+                "connect",
+                route_live=self._route_control_route_live(target, runtime),
+            )
             # Any canonical/policy-enabled Slurm target (including a bundle-less
             # route-only stub) is route-open only here.  It must never fall
             # through to the legacy provision path: provision_command could
@@ -6543,6 +6648,14 @@ class Gateway:
         """
         self._deny_alias_operation(name, client, "connect")
         target = self._target(name)
+        self._check_route_control(
+            target,
+            client,
+            "connect",
+            route_live=self._route_control_route_live(
+                target, self.runtimes.get(name)
+            ),
+        )
         if self._route_only_slurm_target(target):
             if overrides:
                 raise PolicyError(
@@ -6565,6 +6678,12 @@ class Gateway:
             # leave this request dialing the previous target definition.
             target = self._target(name)
             runtime = self.runtimes[name]
+            self._check_route_control(
+                target,
+                client,
+                "connect",
+                route_live=self._route_control_route_live(target, runtime),
+            )
             if runtime.state == "connected":
                 if overrides:
                     # A connect with overrides on a live target must not
@@ -6635,18 +6754,7 @@ class Gateway:
             # under the target lock so a concurrent apply_config that turns it
             # into a route-only target cannot slip past the HTTP pre-check.
             target = self._target(name)
-            if (
-                self._operator_only_route_target(target)
-                and client is not None
-                and not getattr(client, "is_admin", False)
-            ):
-                # Route-only stop/refresh is administrator-only and must not
-                # reveal the target to a non-admin: return the same hidden
-                # not_found answer as an absent target (also under the lock
-                # after a concurrent reload promotes the target).
-                raise PolicyError(
-                    "not_found", "the requested object is not available"
-                )
+            self._check_route_control(target, client, "refresh")
             if self._route_only_slurm_target(target):
                 if overrides and self._policy_enabled_target(name):
                     raise PolicyError(
@@ -7335,18 +7443,7 @@ class Gateway:
             # any teardown mutation; a concurrent apply_config reload cannot
             # promote the target to route-only after the HTTP pre-check.
             target = self._target(name)
-            if (
-                self._operator_only_route_target(target)
-                and client is not None
-                and not getattr(client, "is_admin", False)
-            ):
-                # Route-only stop/refresh is administrator-only and must not
-                # reveal the target to a non-admin: return the same hidden
-                # not_found answer as an absent target (also under the lock
-                # after a concurrent reload promotes the target).
-                raise PolicyError(
-                    "not_found", "the requested object is not available"
-                )
+            self._check_route_control(target, client, "stop")
             multijob = self._is_multijob(target)
             if multijob:
                 # Slurm teardown detaches the route; cancellation is a job
@@ -8370,7 +8467,11 @@ class Gateway:
         selects the local environment whose host key is verified or enrolled.
         """
         if client is None:
-            client = self._session_client.get() or self._file_client.get()
+            client = (
+                self._session_client.get()
+                or self._file_client.get()
+                or self._operation_client.get()
+            )
         target = self._target(name)
         self.runtimes[name].last_used = asyncio.get_running_loop().time()
         try:
@@ -9367,6 +9468,14 @@ class Gateway:
         """
         self._deny_alias_operation(name, client, "open")
         target = self._target(name)
+        self._check_route_control(
+            target,
+            client,
+            "open",
+            route_live=self._route_control_route_live(
+                target, self.runtimes.get(name)
+            ),
+        )
         if overrides and self._policy_enabled_target(name):
             raise PolicyError(
                 "invalid_request",
@@ -9379,7 +9488,13 @@ class Gateway:
                 target = self._target(name)
                 runtime = self.runtimes[name]
                 if self._route_only_slurm_target(target):
-                    was_live = self._target_connected_live(target, runtime)
+                    was_live = self._route_control_route_live(target, runtime)
+                    self._check_route_control(
+                        target,
+                        client,
+                        "open",
+                        route_live=was_live,
+                    )
                     await self._open_slurm_route_locked(target, runtime, factor)
                     reopened = not was_live and self._target_connected_live(
                         target, runtime
@@ -10444,6 +10559,7 @@ class Gateway:
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
         _set_audit_context(request, principal=client.client_id)
+        self._operation_client.set(client)
         return client
 
     async def h_list_targets(self, request: web.Request) -> web.Response:
@@ -10578,13 +10694,7 @@ class Gateway:
         self._deny_alias_operation(name, client, "refresh")
         self._require_http_target_access(client, name)
         target_cfg = self.config.targets.get(name)
-        if self._operator_only_route_target(target_cfg) and not client.is_admin:
-            # A destructive route refresh (and any future shared-job replace)
-            # is operator-only; non-admin callers receive the hidden-target
-            # not_found rather than an admin-only disclosure.
-            raise PolicyError(
-                "not_found", "the requested object is not available"
-            )
+        self._check_route_control(target_cfg, client, "refresh")
         managed = target_cfg is not None and self._policy_enabled_target(name)
         if managed:
             self._begin_audit(request, client, name, "refresh")
@@ -10725,10 +10835,7 @@ class Gateway:
         self._deny_alias_operation(name, client, "stop")
         self._require_http_target_access(client, name)
         target_cfg = self.config.targets.get(name)
-        if self._operator_only_route_target(target_cfg) and not client.is_admin:
-            raise PolicyError(
-                "not_found", "the requested object is not available"
-            )
+        self._check_route_control(target_cfg, client, "stop")
         return web.json_response(await self.stop_target(name, client=client))
 
     # -- route/job HTTP endpoints -----------------------------------------
@@ -10757,7 +10864,9 @@ class Gateway:
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
-            await self.open_target(name, factor=factor, overrides=overrides)
+            await self.open_target(
+                name, factor=factor, overrides=overrides, client=client
+            )
         )
 
     async def h_target_shared(self, request: web.Request) -> web.Response:
@@ -12849,6 +12958,16 @@ class Gateway:
     def create_app(self) -> web.Application:
         app = web.Application(client_max_size=self.config.server.max_body_bytes)
         app.middlewares.append(_error_middleware)
+
+        @web.middleware
+        async def _operation_client_middleware(request, handler):
+            token = self._operation_client.set(None)
+            try:
+                return await handler(request)
+            finally:
+                self._operation_client.reset(token)
+
+        app.middlewares.append(_operation_client_middleware)
         router = app.router
         router.add_get("/v1/health", self.h_health)
         router.add_get("/v1/targets", self.h_list_targets)

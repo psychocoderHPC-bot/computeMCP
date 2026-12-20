@@ -698,6 +698,13 @@ Rules:
   authenticated shared login without a second factor. If a call fails with
   `requires a live route connection` or `route_not_connected`, ask the operator
   to run `target-open <target>` (with `--2fa` when required), then retry.
+  On a target with `route_control = "operator"`, only an administrator or the
+  gateway operator may start/reopen/refresh/stop the route; a non-admin client
+  keeps access on an already-live route for exec, files, PTY sessions and job
+  operations, while absent-route control and implicit lazy dials return
+  `operation_denied` (403, `route is operator-managed; ask an administrator to
+  run target-connect <target>`). The default `route_control = "client"` keeps
+  client route control.
 - `kind="shared"` gets or creates the target's one shared job. It requires the
   pinned `shared-queue` default environment, `shared-use` plus the named
   environment grant, and for creation `shared-create = true` plus positive

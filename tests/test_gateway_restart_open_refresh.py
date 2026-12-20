@@ -144,14 +144,15 @@ async def test_restart_nonadmin_open_admin_refresh_reuses_job_without_resubmit(
             assert restarted.helper.submission_requests == 0
             assert _target_used(restarted) == 1
 
-            hidden = await client2.post(
+            denied = await client2.post(
                 "/v1/targets/rosi/refresh",
                 headers=auth("tok-a"),
                 json={},
             )
-            assert hidden.status == 404, await hidden.text()
-            hidden_body = await hidden.json()
-            assert hidden_body["code"] == "not_found"
+            assert denied.status == 403, await denied.text()
+            denied_body = await denied.json()
+            assert denied_body["code"] == "operation_denied"
+            assert "route is operator-managed" in denied_body["message"]
             absent = await client2.post(
                 "/v1/targets/absent/refresh",
                 headers=auth("tok-a"),
@@ -160,7 +161,6 @@ async def test_restart_nonadmin_open_admin_refresh_reuses_job_without_resubmit(
             assert absent.status == 404
             absent_body = await absent.json()
             assert absent_body["code"] == "not_found"
-            assert hidden_body["message"] == absent_body["message"]
 
             before_admin_generation = reused.generation
             refreshed = await client2.post(

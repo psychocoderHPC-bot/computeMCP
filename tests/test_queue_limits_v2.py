@@ -1368,6 +1368,7 @@ def test_l09_setup_wizard_path_omits_per_node_caps(tmp_path):
             "",
             "n",
             "y",  # auto-connect
+            "client",  # route control
             "y",  # configure container
             "apptainer",
             "/scratch/u/computemcp",
