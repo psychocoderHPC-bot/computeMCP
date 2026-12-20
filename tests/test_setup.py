@@ -1507,7 +1507,7 @@ def test_validate_remote_path_requires_absolute_safe_path():
     )
 
     assert _validate_remote_path("/scratch/x") is None
-    assert _validate_remote_path("/") is None
+    assert _validate_remote_path("/") is not None
     for bad in (
         "$HOME/computemcp",
         "~/computemcp",
@@ -4401,6 +4401,116 @@ def test_native_direct_wizard_generates_usable_target_fields(tmp_path):
     assert target.transport.kind == "direct"
     assert target.transport.remote_port == 22222
     assert target.container is None and target.bundle is None
+
+
+def test_direct_container_wizard_stores_validated_container_user(tmp_path):
+    from compute_mcp.config import container_login_user
+
+    answers = collect_target(
+        _wizard(
+            [
+                "devbox", "direct", "10.0.0.5", "2222",
+                "root", "alice",  # invalid root is rejected and re-asked
+                "", "n", "n", "client",
+                "y", "apptainer", "/scratch/u/computemcp",
+                "docker://ubuntu:24.04", "",
+            ]
+        ),
+        set(),
+    )
+    assert answers.user == ""
+    assert answers.container_user == "alice"
+    assert answers.direct_port == 2222
+    block = render_target_block(answers)
+    active = [line for line in block.splitlines() if not line.startswith("#")]
+    assert 'container_user = "alice"' in active
+    assert not any(line.startswith("user = ") for line in active)
+    cfg, _ = _write_and_load(tmp_path, answers)
+    target = cfg.targets["devbox"]
+    assert target.container is not None
+    assert target.container_user == "alice"
+    assert container_login_user(target) == "alice"
+    assert target.transport.kind == "direct"
+    assert target.transport.remote_port == 2222
+
+
+def test_native_wizard_targets_use_host_sshd_port_22(tmp_path):
+    tunnel_answers = collect_target(
+        _wizard(
+            [
+                "hostnative", "tunnel", "hostnative", "agent", "/k",
+                "", "n", "n", "client", "n",
+            ]
+        ),
+        set(),
+    )
+    assert tunnel_answers.native_access is True
+    tunnel_block = render_target_block(tunnel_answers)
+    tunnel_active = [
+        line for line in tunnel_block.splitlines() if not line.startswith("#")
+    ]
+    assert "native_access = true" in tunnel_active
+    assert "remote_port = 22" in tunnel_active
+    tunnel_dir = tmp_path / "tunnel"
+    tunnel_dir.mkdir()
+    cfg, _ = _write_and_load(tunnel_dir, tunnel_answers)
+    tunnel_target = cfg.targets["hostnative"]
+    assert tunnel_target.native_access is True
+    assert tunnel_target.transport.kind == "tunnel"
+    assert tunnel_target.transport.remote_port == 22
+    assert tunnel_target.container is None and tunnel_target.bundle is None
+
+    direct_answers = collect_target(
+        _wizard(
+            [
+                "hostdirect", "direct", "10.0.0.5", "2222", "agent",
+                "", "n", "n", "client", "n",
+            ]
+        ),
+        set(),
+    )
+    assert direct_answers.native_access is True
+    assert direct_answers.container_user == "agent"
+    assert direct_answers.direct_port == 22
+    direct_block = render_target_block(direct_answers)
+    direct_active = [
+        line for line in direct_block.splitlines() if not line.startswith("#")
+    ]
+    assert "remote_port = 22" in direct_active
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    cfg, _ = _write_and_load(direct_dir, direct_answers)
+    direct_target = cfg.targets["hostdirect"]
+    assert direct_target.native_access is True
+    assert direct_target.transport.kind == "direct"
+    assert direct_target.transport.remote_port == 22
+
+
+def test_wizard_rejects_filesystem_root_storage_root(tmp_path):
+    answers = collect_target(
+        _wizard(
+            [
+                "devbox", "direct", "10.0.0.5", "2222", "alice",
+                "", "n", "n", "client",
+                "y", "apptainer", "/", "/scratch/u/computemcp",
+                "docker://ubuntu:24.04", "",
+            ]
+        ),
+        set(),
+    )
+    assert answers.container_storage_root == "/scratch/u/computemcp"
+    cfg, _ = _write_and_load(tmp_path, answers)
+    assert cfg.targets["devbox"].container.storage_root == "/scratch/u/computemcp"
+    with pytest.raises(ConfigError, match="filesystem root"):
+        render_target_block(
+            TargetAnswers(
+                name="bad",
+                transport="direct",
+                direct_host="10.0.0.5",
+                container_runtime="apptainer",
+                container_storage_root="/",
+            )
+        )
 
 
 def test_v2_active_queue_and_client_comment_coverage(tmp_path):
