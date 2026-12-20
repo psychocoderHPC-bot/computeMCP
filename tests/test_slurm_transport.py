@@ -2031,6 +2031,56 @@ async def test_managed_plan_rendered_digest_must_be_string_and_match():
     assert called == []
 
 
+async def test_managed_plan_constraints_require_strict_integers():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("invalid constraints reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+
+    def _set(owner: str, attr: str, value):
+        def mutate(plan):
+            container = plan if owner == "__plan__" else getattr(plan, owner)
+            setattr(container, attr, value)
+
+        return mutate
+
+    mutations = []
+    for bad in (True, 10.0, "10", None):
+        mutations.append(_set("__plan__", "walltime_minutes", bad))
+        mutations.append(_set("resources", "nodes", bad))
+        mutations.append(_set("node_shape", "gpus", bad))
+        mutations.append(_set("node_shape", "cpus", bad))
+        mutations.append(_set("node_shape", "memory_mib", bad))
+    mutations.append(_set("resources", "gpus", "24"))
+    mutations.append(lambda plan: setattr(plan.resources, "cpus", 25.0))
+    for index, mutate in enumerate(mutations):
+        plan = _managed_plan()
+        mutate(plan)
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-constraints-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_constraints", (index, result)
+        assert result.remote_cost == 0
+    assert called == []
+
+
 async def test_site_default_plan_transport_transmits_authorization_bits():
     captured: list[dict] = []
 

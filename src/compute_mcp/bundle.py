@@ -4501,8 +4501,13 @@ class SlurmOpsTransport(TransportClient):
             raise _RequestRejected("invalid_constraints")
         if not isinstance(partition, str) or not partition:
             raise _RequestRejected("invalid_partition")
+        def _strict_int(value: object) -> int:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _RequestRejected("invalid_constraints")
+            return value
+
         resources = getattr(plan, "resources", None)
-        nodes = int(getattr(resources, "nodes", 0) or 0)
+        nodes = _strict_int(getattr(resources, "nodes", None))
         if nodes <= 0:
             raise _RequestRejected("invalid_constraints")
 
@@ -4510,9 +4515,9 @@ class SlurmOpsTransport(TransportClient):
             total = getattr(resources, attr, None)
             if total is None:
                 total = getattr(node, shape_attr, None)
-            if total is None:
+            value = _strict_int(total)
+            if value < 0:
                 raise _RequestRejected("invalid_constraints")
-            value = int(total)
             if attr != "nodes" and value % nodes != 0:
                 raise _RequestRejected("invalid_constraints")
             return value if attr == "nodes" else value // nodes
@@ -4521,7 +4526,7 @@ class SlurmOpsTransport(TransportClient):
             account=account,
             partition=partition,
             qos=qos,
-            time_minutes=int(getattr(plan, "walltime_minutes")),
+            time_minutes=_strict_int(getattr(plan, "walltime_minutes", None)),
             nodes=nodes,
             gpus_per_node=_per_node("gpus", "gpus"),
             cpus_per_node=_per_node("cpus", "cpus"),
