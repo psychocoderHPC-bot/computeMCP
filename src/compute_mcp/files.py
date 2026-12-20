@@ -42,6 +42,15 @@ DEFAULT_MAX_SFTP_SESSIONS = 8
 # "exists but belongs to someone else".
 JOB_ACCESS_DENIED_MESSAGE = "job not found or not accessible"
 
+# Bounded public message for an absent remote path.  It never echoes the
+# caller path or raw SFTP error text, which can contain host-side details.
+REMOTE_PATH_NOT_FOUND_MESSAGE = "remote path not found"
+
+_MISSING_PATH_ERRORS = (
+    asyncssh.SFTPNoSuchFile,
+    asyncssh.SFTPNoSuchPath,
+)
+
 
 class JobAccessError(RuntimeError):
     """One indistinguishable error for an unknown or foreign job id.
@@ -55,11 +64,25 @@ class JobAccessError(RuntimeError):
         super().__init__(JOB_ACCESS_DENIED_MESSAGE)
 
 
+class RemotePathNotFound(SSHError):
+    """A requested remote file or directory does not exist.
+
+    The gateway maps this to a bounded 404 ``not_found`` client error instead
+    of an upstream transport failure.  It remains an :class:`SSHError` for
+    callers that catch the shared file-operation error type.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(REMOTE_PATH_NOT_FOUND_MESSAGE)
+
+
 ConnectionResolver = Callable[[str], Awaitable[asyncssh.SSHClientConnection]]
 JobAuthorizer = Callable[[str], Awaitable[bool]]
 
 
 def _sftp_error(exc: Exception) -> SSHError:
+    if isinstance(exc, _MISSING_PATH_ERRORS):
+        return RemotePathNotFound()
     if isinstance(exc, asyncssh.SFTPError):
         return SSHError(f"SFTP error: {exc}")
     return SSHError(f"file operation failed: {exc}")
@@ -450,7 +473,7 @@ class FileService:
         async with self._sftp(job_id) as sftp:
             try:
                 await sftp.stat(path)
-            except asyncssh.SFTPNoSuchFile:
+            except _MISSING_PATH_ERRORS:
                 return False
             except (asyncssh.Error, OSError) as exc:
                 raise _sftp_error(exc) from exc

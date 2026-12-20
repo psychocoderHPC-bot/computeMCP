@@ -226,6 +226,23 @@ def _reject_shared_selector(
         )
 
 
+def _gateway_tool_error_from_exception(exc: BaseException) -> GatewayToolError:
+    if isinstance(exc, GatewayRequestError):
+        payload = parse_gateway_error_payload(exc.status, exc.text)
+        return _gateway_tool_error_from_payload(
+            payload, default_code="gateway_error"
+        )
+    matched = re.search(r"failed with (\d+):\s*(.*)", str(exc), re.S)
+    if matched:
+        payload = parse_gateway_error_payload(
+            int(matched.group(1)), matched.group(2)
+        )
+        return _gateway_tool_error_from_payload(
+            payload, default_code="gateway_error"
+        )
+    return GatewayToolError("gateway_unavailable", "gateway request failed")
+
+
 async def _request_structured(
     client: Any,
     method: str,
@@ -239,23 +256,8 @@ async def _request_structured(
         return await client.request(
             method, path, json=json, params=params, timeout=timeout
         )
-    except GatewayRequestError as exc:
-        payload = parse_gateway_error_payload(exc.status, exc.text)
-        raise _gateway_tool_error_from_payload(
-            payload, default_code="gateway_error"
-        ) from None
     except RuntimeError as exc:
-        matched = re.search(r"failed with (\d+):\s*(.*)", str(exc), re.S)
-        if matched:
-            payload = parse_gateway_error_payload(
-                int(matched.group(1)), matched.group(2)
-            )
-            raise _gateway_tool_error_from_payload(
-                payload, default_code="gateway_error"
-            ) from None
-        raise GatewayToolError(
-            "gateway_unavailable", "gateway request failed"
-        ) from None
+        raise _gateway_tool_error_from_exception(exc) from None
 
 
 def _split_route_job(result: Any) -> Any:
@@ -1440,7 +1442,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target, "path": path}
         if job_id:
             params["job_id"] = job_id
-        return await client.request("GET", "/v1/files/read", params=params)
+        return await _request_structured(
+            client, "GET", "/v1/files/read", params=params
+        )
 
     @mcp.tool()
     async def computeMCP_file_read_base64(
@@ -1450,7 +1454,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target, "path": path, "encoding": "base64"}
         if job_id:
             params["job_id"] = job_id
-        return await client.request("GET", "/v1/files/read", params=params)
+        return await _request_structured(
+            client, "GET", "/v1/files/read", params=params
+        )
 
     @mcp.tool()
     async def computeMCP_file_write(
@@ -1461,7 +1467,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target}
         if job_id:
             params["job_id"] = job_id
-        return await client.request(
+        return await _request_structured(
+            client,
             "PUT",
             "/v1/files/write",
             params=params,
@@ -1476,7 +1483,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target, "path": path}
         if job_id:
             params["job_id"] = job_id
-        return await client.request("GET", "/v1/files/list", params=params)
+        return await _request_structured(
+            client, "GET", "/v1/files/list", params=params
+        )
 
     @mcp.tool()
     async def computeMCP_file_stat(
@@ -1486,7 +1495,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target, "path": path}
         if job_id:
             params["job_id"] = job_id
-        return await client.request("GET", "/v1/files/stat", params=params)
+        return await _request_structured(
+            client, "GET", "/v1/files/stat", params=params
+        )
 
     @mcp.tool()
     async def computeMCP_file_mkdir(
@@ -1496,8 +1507,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target}
         if job_id:
             params["job_id"] = job_id
-        return await client.request(
-            "POST", "/v1/files/mkdir", params=params, json={"path": path}
+        return await _request_structured(
+            client, "POST", "/v1/files/mkdir", params=params,
+            json={"path": path},
         )
 
     @mcp.tool()
@@ -1508,8 +1520,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target}
         if job_id:
             params["job_id"] = job_id
-        return await client.request(
-            "POST", "/v1/files/remove", params=params, json={"path": path}
+        return await _request_structured(
+            client, "POST", "/v1/files/remove", params=params,
+            json={"path": path},
         )
 
     @mcp.tool()
@@ -1521,7 +1534,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target}
         if job_id:
             params["job_id"] = job_id
-        return await client.request(
+        return await _request_structured(
+            client,
             "POST",
             "/v1/files/rename",
             params=params,
@@ -1559,11 +1573,14 @@ def build_server(client: GatewayClient) -> MCPServer:
         if not os.path.isfile(local_path):
             raise ValueError(f"not a regular file: {local_path}")
         length = os.path.getsize(local_path)
-        with open(local_path, "rb") as handle:
-            return await client.upload(
-                target, remote_path, handle, length, append=append,
-                parents=parents, job_id=job_id,
-            )
+        try:
+            with open(local_path, "rb") as handle:
+                return await client.upload(
+                    target, remote_path, handle, length, append=append,
+                    parents=parents, job_id=job_id,
+                )
+        except RuntimeError as exc:
+            raise _gateway_tool_error_from_exception(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_upload_tree(
@@ -1615,10 +1632,13 @@ def build_server(client: GatewayClient) -> MCPServer:
                 client, target, remote_path, local_path, job_id
             )
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-        with open(local_path, "wb") as handle:
-            return await client.download(
-                target, remote_path, handle, job_id=job_id
-            )
+        try:
+            with open(local_path, "wb") as handle:
+                return await client.download(
+                    target, remote_path, handle, job_id=job_id
+                )
+        except RuntimeError as exc:
+            raise _gateway_tool_error_from_exception(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_chmod(
@@ -1631,7 +1651,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         params = {"target": target}
         if job_id:
             params["job_id"] = job_id
-        return await client.request(
+        return await _request_structured(
+            client,
             "POST",
             "/v1/files/chmod",
             params=params,

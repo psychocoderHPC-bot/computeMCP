@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import stat as stat_module
 
 import asyncssh
@@ -26,8 +27,10 @@ import pytest
 
 from compute_mcp.files import (
     JOB_ACCESS_DENIED_MESSAGE,
+    REMOTE_PATH_NOT_FOUND_MESSAGE,
     FileService,
     JobAccessError,
+    RemotePathNotFound,
 )
 from compute_mcp.ssh_backend import SSHError
 
@@ -94,13 +97,15 @@ class FakeSFTP:
         self.started = asyncio.Event()
         self.gated_paths: set[str] = set()
         self.missing_reason = "nope"
+        self.missing_error_cls = asyncssh.SFTPNoSuchFile
+        self.readdir_missing_error_cls = asyncssh.SFTPNoSuchPath
 
     async def stat(self, path):
         self.calls.append(("stat", path))
         if path in self.entries:
             return _Attrs(0, stat_module.S_IFDIR | 0o755)
         if path not in self.files:
-            raise asyncssh.SFTPNoSuchFile(self.missing_reason)
+            raise self.missing_error_cls(self.missing_reason)
         return _Attrs(len(self.files[path]))
 
     def open(self, path, mode="rb"):
@@ -108,6 +113,8 @@ class FakeSFTP:
 
     async def readdir(self, path):
         self.calls.append(("readdir", path))
+        if path not in self.entries:
+            raise self.readdir_missing_error_cls(self.missing_reason)
         names = self.entries.get(path, [])
         result = [_DirEntry(".", _Attrs(0, stat_module.S_IFDIR | 0o755)),
                   _DirEntry("..", _Attrs(0, stat_module.S_IFDIR | 0o755))]
@@ -370,39 +377,63 @@ async def test_default_sftp_session_opens_and_closes_the_channel():
     assert sftp.closed == 1
 
 
-async def test_missing_path_read_and_stat_are_bounded_errors_without_side_effects():
-    """A missing SFTP path is a bounded SSHError, not a traceback or a write."""
+@pytest.mark.parametrize(
+    "error_cls", [asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath]
+)
+async def test_missing_path_operations_are_bounded_errors_without_side_effects(
+    error_cls,
+):
+    """A missing SFTP file or directory is a bounded 404-class error, not I/O."""
     harness = _harness("A")
     sftp = harness.jobs["A"].sftp
-    sftp.missing_reason = "No such file"
+    sftp.missing_reason = "/container/private/secret: No such file"
+    sftp.missing_error_cls = error_cls
+    sftp.readdir_missing_error_cls = error_cls
 
     for operation in (
-        harness.service.stat,
-        lambda job_id, path: harness.service.read(job_id, path),
+        lambda: harness.service.stat("A", "/missing"),
+        lambda: harness.service.read("A", "/missing"),
+        lambda: harness.service.list_dir("A", "/missing"),
+        lambda: harness.service.remove("A", "/missing"),
     ):
-        with pytest.raises(SSHError) as excinfo:
-            await operation("A", "/missing")
+        with pytest.raises(RemotePathNotFound) as excinfo:
+            await operation()
         message = str(excinfo.value)
-        assert message == "SFTP error: No such file"
+        assert message == REMOTE_PATH_NOT_FOUND_MESSAGE
+        assert isinstance(excinfo.value, SSHError)
         assert len(message) < 64
         assert "Traceback" not in message
-        assert isinstance(excinfo.value.__cause__, asyncssh.SFTPNoSuchFile)
+        assert "secret" not in message
+        assert "/container" not in message
+        assert isinstance(excinfo.value.__cause__, error_cls)
 
-    assert sftp.calls == [
-        ("stat", "/missing"),
-        ("stat", "/missing"),
-    ]
+    assert await harness.service.exists("A", "/missing") is False
+    assert not any(call[0] == "open" for call in sftp.calls)
+    assert not any(
+        call[0] in {"remove", "rmtree", "makedirs", "rename", "chmod"}
+        for call in sftp.calls
+    )
     assert sftp.files == {}
     assert sftp.exited == 0
 
 
-async def test_gateway_missing_path_file_read_and_stat_return_bounded_502(
-    monkeypatch,
-):
-    """Gateway file read/stat surface the bounded D1 502 and leave no artifacts."""
-    import asyncssh
-    from aiohttp.test_utils import TestClient, TestServer
+async def test_non_missing_sftp_failure_remains_plain_ssh_error():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
 
+    async def failing_stat(path):
+        sftp.calls.append(("stat", path))
+        raise asyncssh.SFTPFailure("connection lost")
+
+    sftp.stat = failing_stat
+    with pytest.raises(SSHError) as excinfo:
+        await harness.service.stat("A", "/f")
+    assert not isinstance(excinfo.value, RemotePathNotFound)
+    assert str(excinfo.value) == "SFTP error: connection lost"
+    assert isinstance(excinfo.value.__cause__, asyncssh.SFTPFailure)
+
+
+def _legacy_gateway_for_sftp():
     from compute_mcp.auth import hash_token
     from compute_mcp.config import (
         ClientConfig,
@@ -436,41 +467,156 @@ async def test_gateway_missing_path_file_read_and_stat_return_bounded_502(
             )
         },
     )
-    gw = Gateway(config)
+    return Gateway(config)
 
-    class _MissingSftp:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, str]] = []
-            self.opened = 0
 
-        async def stat(self, path):
-            self.calls.append(("stat", path))
-            raise asyncssh.SFTPNoSuchFile("No such file")
+class _RecordingSftp:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.opened = 0
+        self.mutations: list[tuple[str, str]] = []
+        self.stat_error = asyncssh.SFTPNoSuchFile
+        self.readdir_error = asyncssh.SFTPNoSuchPath
+        self.reason = "/container/private/secret: No such file"
 
-        def open(self, path, mode="rb"):
-            self.opened += 1
-            raise AssertionError("missing path must not be opened")
+    async def stat(self, path):
+        self.calls.append(("stat", path))
+        raise self.stat_error(self.reason)
 
-        def exit(self):
-            return None
+    async def readdir(self, path):
+        self.calls.append(("readdir", path))
+        raise self.readdir_error(self.reason)
 
-        async def wait_closed(self):
-            return None
+    async def remove(self, path):
+        self.mutations.append(("remove", path))
 
-    sftp = _MissingSftp()
+    async def rmtree(self, path):
+        self.mutations.append(("rmtree", path))
 
-    class _SftpContext:
-        async def __aenter__(self):
-            return sftp
+    def open(self, path, mode="rb"):
+        self.opened += 1
+        raise AssertionError("missing path must not be opened")
 
-        async def __aexit__(self, *exc):
-            return False
+    def exit(self):
+        return None
+
+    async def wait_closed(self):
+        return None
+
+
+class _SftpContext:
+    def __init__(self, sftp) -> None:
+        self.sftp = sftp
+
+    async def __aenter__(self):
+        return self.sftp
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+async def test_gateway_missing_path_file_operations_return_bounded_404_not_found(
+    monkeypatch,
+):
+    """Missing file/directory paths are bounded 404 not_found with no I/O."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    gw = _legacy_gateway_for_sftp()
+    sftp = _RecordingSftp()
 
     async def fake_provider(name):
         return gw.config.targets[name], object()
 
     monkeypatch.setattr(gw, "_connection_provider", fake_provider)
-    monkeypatch.setattr(gw.backend, "sftp_client", lambda conn: _SftpContext())
+    monkeypatch.setattr(
+        gw.backend, "sftp_client", lambda conn: _SftpContext(sftp)
+    )
+
+    client = TestClient(TestServer(gw.create_app()))
+    await client.start_server()
+    auth = {"Authorization": "Bearer alpaka-token"}
+    try:
+        requests = (
+            (
+                "GET",
+                "/v1/files/stat",
+                {"params": {"target": "hal", "path": "/missing-file"}},
+            ),
+            (
+                "GET",
+                "/v1/files/read",
+                {"params": {"target": "hal", "path": "/missing-file"}},
+            ),
+            (
+                "GET",
+                "/v1/files/read",
+                {
+                    "params": {
+                        "target": "hal",
+                        "path": "/missing-file",
+                        "encoding": "stream",
+                    }
+                },
+            ),
+            (
+                "GET",
+                "/v1/files/list",
+                {"params": {"target": "hal", "path": "/missing-dir"}},
+            ),
+            (
+                "POST",
+                "/v1/files/remove",
+                {
+                    "params": {"target": "hal"},
+                    "json": {"path": "/missing-file"},
+                },
+            ),
+        )
+        for method, route, kwargs in requests:
+            response = await client.request(
+                method, route, headers=auth, **kwargs
+            )
+            body = await response.text()
+            assert response.status == 404, (route, response.status, body)
+            assert len(body) < 256
+            assert "Traceback" not in body
+            assert "/home/" not in body
+            assert "private" not in body
+            payload = json.loads(body)
+            assert payload["code"] == "not_found"
+            assert payload["message"] == REMOTE_PATH_NOT_FOUND_MESSAGE
+        assert sftp.calls == [
+            ("stat", "/missing-file"),
+            ("stat", "/missing-file"),
+            ("stat", "/missing-file"),
+            ("readdir", "/missing-dir"),
+            ("stat", "/missing-file"),
+        ]
+        assert sftp.opened == 0
+        assert sftp.mutations == []
+        assert gw.backend.known_targets() == []
+        assert "hal" in gw.runtimes
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_gateway_sftp_transport_failure_remains_bounded_502(monkeypatch):
+    """A genuine SFTP transport failure is still an upstream 502."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    gw = _legacy_gateway_for_sftp()
+    sftp = _RecordingSftp()
+    sftp.stat_error = asyncssh.SFTPFailure
+    sftp.reason = "connection lost"
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    monkeypatch.setattr(gw, "_connection_provider", fake_provider)
+    monkeypatch.setattr(
+        gw.backend, "sftp_client", lambda conn: _SftpContext(sftp)
+    )
 
     client = TestClient(TestServer(gw.create_app()))
     await client.start_server()
@@ -480,22 +626,12 @@ async def test_gateway_missing_path_file_read_and_stat_return_bounded_502(
             response = await client.get(
                 route,
                 headers=auth,
-                params={"target": "hal", "path": "/missing"},
-            )
-            assert response.status == 502, (
-                route,
-                response.status,
-                await response.text(),
+                params={"target": "hal", "path": "/work/x"},
             )
             body = await response.text()
-            assert body == "SFTP error: No such file"
-            assert len(body) < 64
-            assert "Traceback" not in body
-            assert "/home/" not in body
-        assert sftp.calls == [
-            ("stat", "/missing"),
-            ("stat", "/missing"),
-        ]
+            assert response.status == 502, (route, response.status, body)
+            assert body == "SFTP error: connection lost"
+            assert "not_found" not in body
         assert sftp.opened == 0
         assert gw.backend.known_targets() == []
         assert "hal" in gw.runtimes

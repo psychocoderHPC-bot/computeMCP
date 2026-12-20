@@ -810,6 +810,83 @@ async def test_job_diagnose_tool_route_and_structured_error_mapping():
         assert "the requested object is not available" in text
 
 
+async def test_file_tools_surface_bounded_not_found_errors(tmp_path):
+    from compute_mcp.files import REMOTE_PATH_NOT_FOUND_MESSAGE
+    from compute_mcp.mcp_server import GatewayRequestError, build_server
+
+    payload = json.dumps(
+        {
+            "code": "not_found",
+            "message": REMOTE_PATH_NOT_FOUND_MESSAGE,
+            "correlation_id": "corr-test",
+        }
+    )
+
+    class FailingFileClient(RecordingClient):
+        async def request(
+            self, method, path, *, json=None, params=None, timeout=None
+        ):
+            raise GatewayRequestError(method, path, 404, payload)
+
+        async def upload(
+            self, target, remote_path, data, length,
+            *, append=False, parents=False, job_id=None,
+        ):
+            raise RuntimeError(f"gateway upload failed with 404: {payload}")
+
+        async def download(self, target, remote_path, sink, *, job_id=None):
+            raise RuntimeError(f"gateway download failed with 404: {payload}")
+
+    server = build_server(FailingFileClient())
+    for tool, args in (
+        ("computeMCP_file_stat", {"target": "hal", "path": "/missing"}),
+        ("computeMCP_file_read", {"target": "hal", "path": "/missing"}),
+        (
+            "computeMCP_file_read_base64",
+            {"target": "hal", "path": "/missing"},
+        ),
+        ("computeMCP_file_list", {"target": "hal", "path": "/missing"}),
+        ("computeMCP_file_remove", {"target": "hal", "path": "/missing"}),
+    ):
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(tool, args)
+        text = str(excinfo.value)
+        assert "not_found" in text, (tool, text)
+        assert REMOTE_PATH_NOT_FOUND_MESSAGE in text, (tool, text)
+        assert len(text) < 512
+        assert "Traceback" not in text
+        assert "/missing" not in text
+
+    local_file = tmp_path / "payload.bin"
+    local_file.write_bytes(b"data")
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload",
+            {
+                "target": "hal",
+                "local_path": str(local_file),
+                "remote_path": "/missing/x",
+            },
+        )
+    text = str(excinfo.value)
+    assert "not_found" in text and REMOTE_PATH_NOT_FOUND_MESSAGE in text
+    assert "/missing" not in text
+
+    out_file = tmp_path / "out.bin"
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_download",
+            {
+                "target": "hal",
+                "remote_path": "/missing",
+                "local_path": str(out_file),
+            },
+        )
+    text = str(excinfo.value)
+    assert "not_found" in text and REMOTE_PATH_NOT_FOUND_MESSAGE in text
+    assert "/missing" not in text
+
+
 async def test_status_passthrough_includes_slurm_capabilities():
     from compute_mcp.mcp_server import build_server
 

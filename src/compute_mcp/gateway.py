@@ -79,7 +79,13 @@ from .enrollment import (
     normalize_enrollment_grants,
 )
 from .factor import FactorPromptError, prompt_factor
-from .files import JOB_ACCESS_DENIED_MESSAGE, FileService, JobAccessError
+from .files import (
+    JOB_ACCESS_DENIED_MESSAGE,
+    REMOTE_PATH_NOT_FOUND_MESSAGE,
+    FileService,
+    JobAccessError,
+    RemotePathNotFound,
+)
 from .files import chmod as files_chmod
 from .files import list_dir as files_list
 from .files import mkdir as files_mkdir
@@ -13227,6 +13233,21 @@ async def _error_middleware(request: web.Request, handler):
     except InteractiveAuthRequired as exc:
         _audit_error("unavailable", 503)
         raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc
+    except (
+        RemotePathNotFound,
+        asyncssh.SFTPNoSuchFile,
+        asyncssh.SFTPNoSuchPath,
+    ):
+        # A missing user-requested remote path is a bounded client error, not
+        # an upstream transport failure; never echo the path or raw SFTP text.
+        response = _structured_error(
+            code="not_found",
+            message=REMOTE_PATH_NOT_FOUND_MESSAGE,
+            status=404,
+            correlation_id=correlation_id,
+        )
+        _audit_error("not_found", 404)
+        return response
     except (HostKeyError, SSHError, TunnelError) as exc:
         _audit_error("transport_error", 502)
         raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
