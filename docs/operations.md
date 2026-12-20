@@ -245,6 +245,12 @@ The typical day-to-day sequence on the host:
 ```bash
 # 1. Add a system (wizard; no running gateway needed).
 computeMCP-gatewayctl --add-target
+# Same action spelled as a subcommand:
+computeMCP-gatewayctl target-add
+# Inspection-only target (route + helper bundle + stubs + slurm.inspect; no
+# container/image/runnable queue/job grant):
+computeMCP-gatewayctl --add-target --minimal
+computeMCP-gatewayctl target-add --minimal
 
 # 2. Make a running gateway pick up new/changed files (config, tokens, systems/).
 computeMCP-gatewayctl reload
@@ -271,11 +277,24 @@ computeMCP-gatewayctl approve <request-id> --access-json \
 computeMCP-gatewayctl deny <request-id>
 ```
 
-`--add-target` writes one `systems/<name>.toml` file and appends its include
-entry to the main config; it never appends a target block to the entry file. It
-uses an existing resource pool or, when the config has no resource pool table,
-synthesizes and appends a default `[resource_pools.<name>]` block to the entry
-config. It then re-validates the whole include graph and rolls back the entry
+`--add-target` and `target-add` write one `systems/<name>.toml` file and append
+its include entry to the main config; neither appends a target block to the
+entry file. They use an existing resource pool or, when the config has no
+resource pool table (minimal: when no pool exists), synthesize and append a
+default `[resource_pools.<name>]` block to the entry config. `--minimal` is
+accepted only with `--add-target` or `target-add`; it creates an
+inspection-only target (route, explicit bundle deploy-dir, active
+`slurm.inspect`, stub queues) with no container/image, runnable queue,
+environment, node/allocation/stage policy, provision-env or client grant, and
+prints an explicit grant snippet plus the inspection/draft workflow. Its
+discovery scope covers only configured visible stub partitions, so name each
+partition as a stub (`ALIAS=PARTITION` or `PARTITION`); wildcard/unscoped
+discovery is not implemented. The full wizard's pre-provision prompt expects
+one answer line with comma-separated commands
+(`source /etc/profile.d/lmod.sh, module load apptainer/1.5.0`). Press Enter
+only after the full list; do not press Enter between commands. A `;`-separated single line
+stays one shell entry and noninteractive answers also accept a JSON array of
+strings; the wizard reports the stored line count. It then re-validates the whole include graph and rolls back the entry
 file and removes the new target file on failure. It needs no gateway and no
 token. `reload` is what a running gateway then needs to see the new file.
 `--bootstrap` and `--add-target` accept only config v2 (gateway
@@ -845,8 +864,10 @@ and `--walltime` (and other policy-only body fields) with 400
 booleans, booleans or strings in integer fields, bare-string arrays and
 out-of-range values fail load with the config path. Canonical v2 Slurm targets with runnable queues require
 `[targets.<name>.bundle]`, `[targets.<name>.container]`, and absolute safe
-`storage-root`/`home_base` paths validated at load; stub-only targets may omit
-the bundle. Pool partition caps must match a queue or stub partition on that
+`storage-root`/`home_base` paths validated at load. A pure discovery-only stub
+target may omit `[container]` only with an explicit bundle `deploy-dir` for
+live helper inspection; a bundle-less stub cannot execute helper inspection.
+Minimal inspection targets always include the explicit bundle deploy-dir. Pool partition caps must match a queue or stub partition on that
 pool, and `shared-create = true` is validated at load against a pinned runnable
 shared queue, positive target/queue caps, `shared-use` and a named
 default-environment grant. Complete schema, deployment paths, trust, rollback,

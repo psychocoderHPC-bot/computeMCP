@@ -1,0 +1,79 @@
+# minimal-inspection.toml
+#
+# Complete synthetic config v2 example: inspection-only Slurm target with no
+# container runtime, image, runnable queue, node/allocation/stage policy or
+# environment. It opens the tunnel route, deploys the fixed inspection helper
+# bundle, enables active slurm.inspect and declares discovery-only stub queues.
+#
+# This is a full loadable entry file (`config-version = 2`), not a fragment.
+# Replace every SSH alias, pin, deploy path and token; never install this
+# example over an existing file. A canonical target may omit [container] only
+# when all queues are stubs and [bundle] has an explicit deploy-dir.
+#
+# Generate the equivalent target interactively or from answers with:
+#   computeMCP-gatewayctl --config config.toml --add-target --minimal
+#   computeMCP-gatewayctl --config config.toml target-add --minimal
+#
+# Inspection scope covers only configured, visible stub partitions. Add one
+# stub per physical partition; wildcard/unscoped partition discovery is not
+# implemented. Preview/submit/test/exec/PTY/SFTP stay unavailable until a full
+# target TOML adds [container] runtime/storage-root and runnable queues.
+config-version = 2
+
+[server]
+listen = "127.0.0.1"
+port = 2222
+allow_enrollment = false
+
+[resource_pools.rosi-min-pool]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 768
+max-total-memory = "2048000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+[targets.rosi_min]
+ssh_targets = ["ex_rosi"]
+user = "widera"
+client_key = "/home/operator/.ssh/computemcp_container"
+# Optional login/route host-key pin; blank/omitted uses local known_hosts and
+# never disables verification with host_key_check = "off".
+route_host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+auto_connect = true
+
+[targets.rosi_min.bundle]
+source = "computemcp-container"
+deploy-dir = "$HOME/computemcp/bundle"
+
+[targets.rosi_min.slurm]
+resource-pool = "rosi-min-pool"
+
+[targets.rosi_min.slurm.inspect]
+operations = ["partitions", "jobs", "accounting", "diagnose"]
+fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+timeout-seconds = 10
+max-output-bytes = 262144
+cache-seconds = 30
+
+[targets.rosi_min.queues.gpu-v100-int]
+
+[targets.rosi_min.queues.gpu-h100]
+
+[clients.alpaka]
+label = "Example inspection and draft client"
+token = "REPLACE_WITH_MY_TARGET_TOKEN"
+
+[clients.alpaka.access.rosi_min]
+max-jobs = 0
+
+[clients.alpaka.access.rosi_min.queues.gpu-v100-int]
+
+[clients.alpaka.access.rosi_min.queues.gpu-h100]
+# associations = true  # explicit opt-in for own_associations
+
+# No admin/wildcard grant is implied. Add another explicit access entry for a
+# different client, reload, then open the route with target-open (no job) and
+# inspect or generate a full draft target TOML.

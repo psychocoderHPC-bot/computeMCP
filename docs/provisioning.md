@@ -85,6 +85,47 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
 | `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. In config v2 an absent queue `provision-env` table or an empty stage list falls back to these target bundle lines for that stage, while non-empty queue stage hooks override them. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
 
+The setup wizard asks for `provision-env` as one answer line. Separate
+multiple commands with commas (`source /etc/profile.d/lmod.sh, module load
+apptainer/1.5.0`) and press Enter only after the full list; do not press Enter
+between commands. A line containing shell separators such as `;` stays one
+entry and runs through bash. Noninteractive answers also accept a JSON array
+of strings, and the wizard reports the stored line count. An empty answer is a
+no-op.
+
+### 1.2.1 Minimal inspection-only target (no container/image)
+
+To discover queues and node shapes before choosing a runtime or image, create
+an inspection-only target with `computeMCP-gatewayctl --add-target --minimal`
+or `computeMCP-gatewayctl target-add --minimal` (`--minimal` requires one of
+those target-add forms). The flow asks target name, SSH alias (tunnel route),
+remote user, endpoint/bundle key path, optional route host-key fingerprint
+(`SHA256:...`; blank uses local `~/.ssh/known_hosts` and never disables
+verification), 2FA, bundle deploy directory, one or more discovery stubs
+(`ALIAS=PARTITION` or `PARTITION`) and a resource pool only when several pools
+exist. It writes route fields, `[bundle]` with `source = "computemcp-container"`
+and explicit `deploy-dir`, `[slurm] resource-pool`, active `[slurm.inspect]`
+and stub queues only. No `[container]`, image, runnable queue, environment,
+node/allocation/stages, default-queue, shared-queue, provision-env, token or
+client grant is written.
+
+A pure stub target may omit `[container]` only with that explicit bundle
+deploy dir; runnable queues still require container runtime and storage-root.
+Route open (`target-open`, no job) deploys the fixed inspection helper. Allowed
+operations are route open, `slurm.inspect` (`partitions`, `jobs`, `accounting`,
+`diagnose`), `discover_partitions`, `own_associations` when explicitly granted,
+and offline drafts. Jobs/preview/submit/test, exec, PTY, SFTP, native host
+access and raw host shells remain unavailable. Grants are explicit: `admin =
+true` alone grants nothing, and the printed snippet adds
+`[clients.<id>.access.<T>] max-jobs = 0` plus empty queue entries (add
+`associations = true` per queue for own associations). Current discovery scope
+covers only configured, visible stub partitions, so supply each partition as a
+stub; wildcard/unscoped discovery is not implemented. After inspection, generate
+a full target TOML with `target-draft`/`computeMCP_target_draft` and add
+`[container]` runtime/storage-root, image or clean recipe, node/allocation/stage
+policy and queue-local environment pins; drafts from this source report
+`container_runtime_required` and `environment_image_required`.
+
 Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
 `srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer` or
 `docker`). Compute nodes need the same runtime and `python3`.
@@ -1003,10 +1044,20 @@ D/writable/<generation>/shared/sandbox/                shared job root
   preset tables while preserving root/client tables and comments. Deploy the
   new gateway before installing nested limits or preset tables because older
   strict parsers reject the new keys; old readers reject schema-4 preset job
-  records fail closed. The setup wizard keeps a short basic path and asks one
-  canonical queue/queue-local-environment question set plus a resource pool for
-  a config v2 Slurm target; presets, client access trees and additional pools
-  are not separate prompts. Generated Slurm targets include active sbatch/srun
+  records fail closed. The setup wizard keeps a short basic path and asks one canonical target
+  form per invocation: the full flow (one canonical queue/queue-local
+  environment plus pool) or `--minimal` inspection-only target (route, explicit
+  bundle deploy-dir, active inspect, stub queues, pool only when multiple pools
+  exist). The pre-provision prompt keeps multiple commands in one comma-
+  separated answer line (`source /etc/profile.d/lmod.sh, module load
+  apptainer/1.5.0`; press Enter only after the full list; do not press Enter
+  between commands), keeps a `;`-separated single line as one shell entry, accepts a
+  JSON array string in noninteractive answers and reports the stored count.
+  Minimal mode writes no client grants and prints an explicit access snippet;
+  an empty queue entry grants filtered inspection and drafts only. The full
+  flow asks one canonical queue/queue-local-environment question set plus a
+  resource pool for a config v2 Slurm target; presets, client access trees and
+  additional pools are not separate prompts. Generated Slurm targets include active sbatch/srun
   mappings (`gpus-per-node = "gres"`), active safe `slurm.inspect`
   operations/fields, and per-stage fallback from empty queue `provision-env`
   lists to the target bundle `provision-env` lines. A blank queue QoS answer
@@ -1150,6 +1201,7 @@ The full six-column table is at
 | [`examples/non-slurm-docker-host.toml`](../examples/non-slurm-docker-host.toml) | Non-Slurm Docker-host bundle target (workflow A) | Docker on the route host; no Slurm needed | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root` | Gateway config parse; helper runs on the route node | `[targets.X.bundle]`, `[targets.X.container]` |
 | [`examples/manual-connect-recovery.toml`](../examples/manual-connect-recovery.toml) | Manual target: `provision_command` + `connect_command` + `close_command` (workflow B) | Operator-maintained scripts on the remote host, Docker container exists | `provision_command` / `close_command` / `connect_command` absolute paths | Gateway config parse; scripts run on the remote host | `provision_command`, `close_command`, `connect_command` (no `[bundle]` block) |
 | [`examples/config-v2.example.toml`](../examples/config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, access trees, stubs, clean/fakeroot and deployment identity | Config v2 compatible gateway/helper, Apptainer prepared SIF for clean mode, synthetic token file for loading | SSH aliases, pins, images, modules, accounts, paths, hardware, token file | Gateway config loader/tests; helper runs on login/compute nodes | `config-version = 2`, `T.queues`, `Q.environments`, `clients.<id>.access`, `T.slurm.inspect.fields`, `Q.test` |
+| [`examples/minimal-inspection.toml`](../examples/minimal-inspection.toml) | Complete synthetic config v2 example for an inspection-only Slurm target: no container/image/runnable queue, explicit bundle deploy-dir, active `slurm.inspect`, stub queues and explicit empty queue grants | Tunnel SSH route; fixed inspection helper bundle; no container runtime needed for inspection | SSH alias, route pin or local known_hosts, bundle deploy-dir, stub partitions, token/grant | Route open and helper inspection; agent drafts a full target TOML | `--add-target --minimal`/`target-add --minimal`, `[bundle] deploy-dir`, `slurm.inspect`, discovery stubs |
 
 `examples/README.md` holds the index page with usage and prerequisites. It is
 not itself an executable example, so it is not listed in the table above.

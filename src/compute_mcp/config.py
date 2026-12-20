@@ -2697,6 +2697,36 @@ def _require_canonical_slurm_container(
     )
 
 
+def _raw_queues_are_discovery_stubs(value: object) -> bool:
+    """Return true when every raw queue table is a discovery-only stub.
+
+    A stub is an empty table or a table containing only ``partition`` and
+    ``test``.  An empty/malformed queue mapping is not stub-only so the normal
+    validation errors stay in charge.
+    """
+    if not isinstance(value, Mapping) or not value:
+        return False
+    for table in value.values():
+        if not isinstance(table, Mapping):
+            return False
+        if not set(table) <= {"partition", "test"}:
+            return False
+    return True
+
+
+def _canonical_stub_bundle_allows_container_omission(
+    *, stub_only: bool, bundle: BundleConfig | None
+) -> bool:
+    """Pure discovery-only targets need a helper deploy-dir, not a runtime.
+
+    A canonical Slurm target may omit ``[container]`` only when every queue is
+    a discovery-only stub and ``[bundle]`` names an explicit ``deploy-dir`` so
+    the fixed inspection helper can still be deployed over the tunnel route.
+    Runnable queues and every target without that explicit bundle stay strict.
+    """
+    return bool(stub_only and bundle is not None and bundle.deploy_dir)
+
+
 def _require_provisioning_mode(target: TargetConfig) -> None:
     """Reject implicit containerless targets; native access needs opt-in."""
     if (
@@ -4706,6 +4736,7 @@ def _load_target_v2_canonical(
                 f"[targets.{name}] sets cluster id in both the target and slurm tables"
             )
         target_cluster_id = slurm_base.cluster_id
+    bundle = common["bundle"]
     if not native_access:
         # Validate and normalize canonical deployment roots before queues and
         # policy are built; preview later reuses the same safe-path policy.
@@ -4722,7 +4753,16 @@ def _load_target_v2_canonical(
                     f"targets.{name}.container.host_home",
                 )
                 container = replace(container, host_home=normalized_host_home)
-        _require_canonical_slurm_container(name, container)
+        if not (
+            container is None
+            and _canonical_stub_bundle_allows_container_omission(
+                stub_only=_raw_queues_are_discovery_stubs(
+                    value.get("queues", {})
+                ),
+                bundle=bundle,
+            )
+        ):
+            _require_canonical_slurm_container(name, container)
         if home_base is not None:
             home_base = _validate_canonical_deployment_path(
                 home_base, f"targets.{name}.home_base"
@@ -4732,7 +4772,6 @@ def _load_target_v2_canonical(
             common.get("clean_home"), f"targets.{name}.clean_home"
         )
         common["clean_home"] = clean_home
-    bundle = common["bundle"]
     recipes = _load_environment_recipes_v2(name, value.get("environments"))
     queues = _load_queues_v2(
         name,

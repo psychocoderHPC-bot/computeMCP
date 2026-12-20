@@ -1806,6 +1806,50 @@ async def test_open_job_route_direct_deploys_bundle_without_helper(monkeypatch):
     assert deployed == [(conn, "$HOME/cmcp")]
 
 
+async def test_open_job_route_containerless_minimal_stub_deploys_inspection_bundle(
+    monkeypatch,
+):
+    """A containerless inspection-only stub opens the route and deploys the
+    fixed helper bundle without any container runtime or provision hook."""
+    target = dataclasses.replace(
+        make_target("min-stub", ("route",)),
+        container=None,
+        host_key_sha256=None,
+        bundle=BundleConfig(
+            source="computemcp-container",
+            deploy_dir="$HOME/computemcp/bundle",
+        ),
+    )
+    assert target.container is None
+    conn = _FakeConn(("login", 22))
+    deployed = []
+
+    class NoMux:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("minimal direct route must not start mux")
+
+    async def fake_deploy(connection, target_):
+        deployed.append((connection, target_.bundle.deploy_dir))
+        return "/data/home2/agent/computemcp/bundle"
+
+    async def forbidden_provision(*args, **kwargs):
+        raise AssertionError("minimal route deployment must not provision")
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", NoMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    monkeypatch.setattr(mgr, "_provision_on_connection", forbidden_provision)
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert isinstance(tunnel, JobRouteTunnel)
+    assert tunnel.is_direct and tunnel.mux is None
+    assert tunnel.deploy_dir == "/data/home2/agent/computemcp/bundle"
+    assert deployed == [(conn, "$HOME/computemcp/bundle")]
+
+
 async def test_open_job_route_without_argv_needs_a_bundle():
     target = dataclasses.replace(make_target("t", ("route",)), job_transport="mux")
     mgr = TunnelManager(SSHConfig())
