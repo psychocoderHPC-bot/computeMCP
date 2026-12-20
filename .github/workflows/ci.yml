@@ -20,7 +20,7 @@ concurrency:
 jobs:
   docs-contract:
     name: Docs and package contract
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -43,7 +43,7 @@ jobs:
 
   config-policy:
     name: Config and policy tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -86,7 +86,7 @@ jobs:
 
   gateway-jobs:
     name: Gateway and jobs tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -133,7 +133,7 @@ jobs:
 
   slurm-shell:
     name: Slurm helpers, bundles and shell tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -183,7 +183,7 @@ jobs:
 
   integration:
     name: Integration tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -207,7 +207,7 @@ jobs:
 
   e2e:
     name: End-to-end tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
