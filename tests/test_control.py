@@ -413,6 +413,57 @@ async def test_control_sessions_scopes_and_admin_filters(monkeypatch, capsys):
         assert "client=alpaka" in out
 
 
+async def test_control_client_kill_rejects_target_before_http(monkeypatch, capsys):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    args = build_parser().parse_args(
+        ["--config", "x.toml", "client-kill", "alpaka", "hal"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    assert "target" in payload["message"]
+    assert calls == []
+
+
+async def test_control_client_kill_without_target_closes_all_sessions(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch, ["client-kill", "alpaka"], {"closed": 2}
+    )
+    assert calls == [
+        ("GET", "/v1/clients/alpaka", None),
+        ("DELETE", "/v1/clients/alpaka/sessions", None),
+    ]
+
+
 async def test_control_target_connect_sends_factor(monkeypatch, capsys):
     calls, _ = await _run_control(
         monkeypatch,

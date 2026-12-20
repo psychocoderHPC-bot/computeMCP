@@ -2094,6 +2094,15 @@ async def _client_action(
 ) -> None:
     name = args.name
     if getattr(args, "target", None):
+        if action == "kill":
+            _fail_structured(
+                InterfaceError(
+                    "invalid_request",
+                    "client-kill closes every live session of a client and "
+                    "does not accept a target selector",
+                ).to_dict(),
+                code=2,
+            )
         _reject_alias_surface(
             config, args.target,
             command=f"client-{action}",
