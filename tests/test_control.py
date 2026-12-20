@@ -806,6 +806,92 @@ def test_alias_definition_falls_back_to_raw_preset_definitions():
     assert _alias_physical_target(cfg, "hal-short") == "hal"
 
 
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), float("-inf"), -1.0, 0.0]
+)
+def test_resolve_timeout_rejects_nonfinite_and_nonpositive(bad):
+    cfg = make_config_with_target(provision_timeout=900.0)
+    args = _parse(["target-connect", "hal"])
+    args.action_timeout = bad
+    with pytest.raises(SystemExit):
+        _resolve_timeout(args, cfg, ["hal"])
+    args = _parse([f"--timeout={bad}", "target-connect", "hal"])
+    with pytest.raises(SystemExit):
+        _resolve_timeout(args, cfg, ["hal"])
+
+
+async def test_control_rejects_invalid_timeouts_before_http(monkeypatch):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    for bad in ("nan", "inf", "-inf", "-1", "0"):
+        for argv in (
+            [f"--timeout={bad}", "status"],
+            ["target-connect", "hal", f"--timeout={bad}"],
+            [
+                "target-sbatch-test", "rosi", "--queue", "short",
+                f"--timeout={bad}",
+            ],
+        ):
+            with pytest.raises(SystemExit):
+                args = build_parser().parse_args(
+                    ["--config", "x.toml"] + argv
+                )
+                await control_mod._run(args)
+    assert calls == []
+
+
+async def test_control_request_and_slurm_request_reject_bad_timeout_before_http():
+    from compute_mcp.control import Control
+
+    calls = []
+
+    class NoHTTP:
+        def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("HTTP must not be sent")
+
+    control = Control("http://x", "tok", 10.0)
+    control._session = NoHTTP()
+    for method_name in ("request", "slurm_request"):
+        method = getattr(control, method_name)
+        for bad in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0):
+            with pytest.raises(SystemExit):
+                await method("GET", "/v1/targets", timeout=bad)
+    for bad in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0):
+        control = Control("http://x", "tok", bad)
+        control._session = NoHTTP()
+        for method_name in ("request", "slurm_request"):
+            with pytest.raises(SystemExit):
+                await getattr(control, method_name)("GET", "/v1/targets")
+    assert calls == []
+
+
 async def test_target_connect_sends_provision_timeout_to_request(monkeypatch):
     cfg = make_config_with_target(provision_timeout=900.0)
     _, timeouts = await _run_control(

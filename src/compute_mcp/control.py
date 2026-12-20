@@ -255,6 +255,18 @@ def _resolve_token(config_path: str, token_file: str | None,
     )
 
 
+def _validated_timeout(value: float) -> float:
+    """Reject client timeouts that would disable or break the HTTP timeout."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise SystemExit("--timeout must be a finite positive number of seconds")
+    return float(value)
+
+
 def _resolve_timeout(
     args: argparse.Namespace,
     config: GatewayConfig,
@@ -268,9 +280,9 @@ def _resolve_timeout(
     """
     action_timeout = getattr(args, "action_timeout", None)
     if action_timeout is not None:
-        return action_timeout
+        return _validated_timeout(action_timeout)
     if getattr(args, "timeout", None) is not None:
-        return args.timeout
+        return _validated_timeout(args.timeout)
     provisions = []
     for selector in target_names:
         physical = selector
@@ -282,7 +294,9 @@ def _resolve_timeout(
         ):
             provisions.append(config.targets[physical].provision_timeout)
     if provisions:
-        return max(provisions) + PROVISION_HANDSHAKE_MARGIN
+        return _validated_timeout(
+            max(provisions) + PROVISION_HANDSHAKE_MARGIN
+        )
     return DEFAULT_TIMEOUT
 
 
@@ -1368,8 +1382,10 @@ class Control:
         json_body: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
+        effective_timeout = _validated_timeout(
+            self.timeout if timeout is None else timeout
+        )
         assert self._session is not None
-        effective_timeout = self.timeout if timeout is None else timeout
         async with self._session.request(
             method, f"{self.base}{path}",
             json=json_body,
@@ -1413,8 +1429,10 @@ class Control:
         retry_after).  The base ``request``/``job_request`` behavior and error
         text stay unchanged.
         """
+        effective_timeout = _validated_timeout(
+            self.timeout if timeout is None else timeout
+        )
         assert self._session is not None
-        effective_timeout = self.timeout if timeout is None else timeout
         async with self._session.request(
             method, f"{self.base}{path}",
             json=json_body,
@@ -1622,7 +1640,7 @@ async def _run(args: argparse.Namespace) -> int:
     base = _resolve_gateway(config, args.gateway)
     token = _resolve_token(args.config, args.token_file, args.client, args.token)
 
-    default_timeout = (
+    default_timeout = _validated_timeout(
         args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
     )
     try:
