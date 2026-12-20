@@ -1717,6 +1717,91 @@ def test_approve_conflicting_request_id_sources_rejected(capsys):
     )
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["approve", "-abc", "--request-id=-def"],
+        ["approve", "-abc", "--request-id", "-def"],
+        ["approve", "", "--access-target", "rosi=max-jobs=1"],
+        ["approve", "--request-id=", "--access-target", "rosi=max-jobs=1"],
+        ["approve", "--request-id", "", "--access-target", "rosi=max-jobs=1"],
+        ["deny", ""],
+        ["deny", "--request-id="],
+    ],
+)
+async def test_control_invalid_request_id_exits_before_http(
+    monkeypatch, capsys, argv
+):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            calls.append(("init", a, k))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append(("request", a, k))
+            raise AssertionError("gateway must not be contacted")
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    with pytest.raises(SystemExit) as exc:
+        args = build_parser().parse_args(["--config", "x.toml"] + argv)
+        await control_mod._run(args)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    if "-abc" in argv:
+        assert "both positionally and via --request-id" in err
+    else:
+        assert "request_id must not be empty" in err
+    assert calls == []
+
+
+def test_parser_approve_abbreviated_resource_limit_consumes_value():
+    args = build_parser().parse_args([
+        "--config", "x.toml", "approve", "--resource-lim",
+        "rosi-site:max-active-jobs=2", "-abc_def",
+    ])
+    assert args.request_id == "-abc_def"
+    assert args.resource_limits == ["rosi-site:max-active-jobs=2"]
+
+
+@pytest.mark.parametrize(
+    "argv,request_id",
+    [
+        (["approve", "--request-i=abc"], "abc"),
+        (["approve", "--request-i", "abc"], "abc"),
+    ],
+)
+def test_parser_approve_abbreviated_request_id_tracked(argv, request_id):
+    args = build_parser().parse_args(["--config", "x.toml"] + argv)
+    assert args.request_id == request_id
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["approve", "--request-i=abc", "-def"],
+        ["approve", "--request-i", "abc", "-def"],
+    ],
+)
+def test_parser_abbreviated_request_id_rejects_extra_argument(capsys, argv):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["--config", "x.toml"] + argv)
+    assert exc.value.code == 2
+    assert "unrecognized arguments: -def" in capsys.readouterr().err
+
+
 def test_normalize_gateway_error_collapses_job_not_found():
     from compute_mcp.control import JOB_NOT_FOUND_TEXT, _normalize_gateway_error
 

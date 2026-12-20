@@ -610,20 +610,28 @@ def _option_value_arity(parser: argparse.ArgumentParser) -> dict[str, bool]:
     return arity
 
 
-def _is_known_option(token: str, known: set[str]) -> bool:
+def _resolve_option(token: str, known: set[str]) -> str | None:
+    """Return the canonical option string for an exact or abbreviated token."""
     if token in known:
-        return True
-    if token.startswith("--"):
-        name = token.split("=", 1)[0]
-        if name in known:
-            return True
-        # argparse accepts unambiguous long-option prefixes; keep those for
-        # argparse so typos/abbreviations still produce the usual errors.
-        if len(token) > 2 and any(
-            option.startswith(token) for option in known if option.startswith("--")
-        ):
-            return True
-    return False
+        return token
+    name = token.split("=", 1)[0] if token.startswith("--") else token
+    if name in known:
+        return name
+    if not name.startswith("--") or name == "--":
+        return None
+    # argparse accepts unambiguous long-option prefixes; resolve them to the
+    # full option string so value arity and request-id tracking stay accurate.
+    matches = [
+        option for option in known
+        if option.startswith("--") and option.startswith(name)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _is_known_option(token: str, known: set[str]) -> bool:
+    return _resolve_option(token, known) is not None
 
 
 def _subparser_for(
@@ -639,17 +647,22 @@ def _subparser_for(
     return None
 
 
+_POSITIONAL_REQUEST_ID_OPTION = "--_request-id-positional"
+
+
 def _normalize_request_id_tail(
     parser: argparse.ArgumentParser, tail: list[str]
 ) -> list[str]:
-    """Rewrite a leading-dash positional request id to ``--request-id=ID``.
+    """Rewrite a leading-dash positional request id to a hidden positional option.
 
     ``argparse`` treats a positional token beginning with ``-`` as an option,
     so a URL-safe enrollment id that starts with ``-`` makes
-    ``approve <id>`` fail with ``request_id required``.  Known options and
-    option values are left untouched; other leading-dash tokens in the
-    request-id position are converted to the explicit equals form, which also
-    keeps later grant flags working.  A literal ``--`` delimiter is preserved.
+    ``approve <id>`` fail with ``request_id required``.  Known exact or
+    abbreviated options and their values are left untouched; other leading-dash
+    tokens in the request-id position are converted to an internal equals-form
+    option that feeds the positional namespace.  Keeping the rewritten token
+    distinct from ``--request-id`` lets the duplicate-source conflict check see
+    both.  A literal ``--`` delimiter is preserved.
     """
     option_arity = _option_value_arity(parser)
     known = set(option_arity)
@@ -662,7 +675,15 @@ def _normalize_request_id_tail(
         if token == "--":
             out.extend(tail[i:])
             break
-        if token == "--request-id":
+        if token.startswith("--") and "=" in token:
+            out.append(token)
+            resolved = _resolve_option(token.split("=", 1)[0], known)
+            if resolved in ("--request-id", _POSITIONAL_REQUEST_ID_OPTION):
+                seen_request_id = True
+            i += 1
+            continue
+        resolved = _resolve_option(token, known)
+        if resolved == "--request-id":
             if next_token is not None:
                 is_option_like = (
                     next_token != "-"
@@ -685,16 +706,12 @@ def _normalize_request_id_tail(
             out.append(token)
             i += 1
             continue
-        if token.startswith("--") and "=" in token:
+        if resolved is not None:
             out.append(token)
-            if token.split("=", 1)[0] == "--request-id":
+            if resolved == _POSITIONAL_REQUEST_ID_OPTION:
                 seen_request_id = True
-            i += 1
-            continue
-        if _is_known_option(token, known):
-            out.append(token)
             if (
-                option_arity.get(token)
+                option_arity.get(resolved)
                 and next_token is not None
             ):
                 next_is_option = (
@@ -716,7 +733,7 @@ def _normalize_request_id_tail(
             and not token.startswith("--")
         ):
             if not seen_request_id:
-                out.append(f"--request-id={token}")
+                out.append(f"{_POSITIONAL_REQUEST_ID_OPTION}={token}")
                 seen_request_id = True
             else:
                 out.append(token)
@@ -737,6 +754,7 @@ def _normalize_control_argv(
     if getattr(parser, "_subparsers", None) is None:
         return argv
     root_options = _option_value_arity(parser)
+    known_root = set(root_options)
     i = 0
     while i < len(argv):
         token = argv[i]
@@ -744,9 +762,10 @@ def _normalize_control_argv(
             return argv
         if token.startswith("-") and token != "-":
             name = token.split("=", 1)[0]
-            if name not in root_options:
+            resolved = _resolve_option(name, known_root)
+            if resolved is None:
                 return argv
-            if "=" not in token and root_options[name]:
+            if "=" not in token and root_options[resolved]:
                 i += 2
             else:
                 i += 1
@@ -767,7 +786,20 @@ def _validate_request_id_namespace(
     parser: argparse.ArgumentParser | None, args: argparse.Namespace
 ) -> None:
     positional = getattr(args, "request_id", None)
+    rewritten = getattr(args, "_request_id_positional", None)
     option = getattr(args, "request_id_option", None)
+    if rewritten is not None:
+        if positional is not None and positional != rewritten:
+            message = "request_id given both positionally and via --request-id"
+            if parser is not None:
+                parser.error(message)
+            raise SystemExit(message)
+        positional = rewritten
+    if positional == "" or option == "":
+        message = "request_id must not be empty"
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
     if positional is not None and option is not None and positional != option:
         message = "request_id given both positionally and via --request-id"
         if parser is not None:
@@ -778,8 +810,7 @@ def _validate_request_id_namespace(
         if parser is not None:
             parser.error(message)
         raise SystemExit(message)
-    if positional is None:
-        args.request_id = option
+    args.request_id = option if positional is None else positional
 
 
 class _TrackedTimeoutAction(argparse.Action):
@@ -895,6 +926,13 @@ def build_parser() -> argparse.ArgumentParser:
         "use --request-id=ID when the id begins with '-')",
     )
     p.add_argument(
+        _POSITIONAL_REQUEST_ID_OPTION,
+        dest="_request_id_positional",
+        default=argparse.SUPPRESS,
+        metavar="ID",
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
         "--resource-limit", dest="resource_limits", action="append", default=None,
         metavar="POOL:KEY=VALUE",
         help="config v2 client resource-pool limit, used with access flags "
@@ -956,6 +994,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--request-id", dest="request_id_option", default=None, metavar="ID",
         help="enrollment request id (alternative to the positional form; "
         "use --request-id=ID when the id begins with '-')",
+    )
+    p.add_argument(
+        _POSITIONAL_REQUEST_ID_OPTION,
+        dest="_request_id_positional",
+        default=argparse.SUPPRESS,
+        metavar="ID",
+        help=argparse.SUPPRESS,
     )
 
     p = sub.add_parser("client", help="show one client")
