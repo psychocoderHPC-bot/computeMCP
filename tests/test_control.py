@@ -1555,6 +1555,20 @@ async def test_control_job_wait_timeout_precedence(monkeypatch):
         )
 
 
+async def test_control_job_wait_accepts_global_zero_timeout(monkeypatch):
+    calls, timeouts = await _run_control(
+        monkeypatch, ["--timeout", "0", "job-wait", "J7"], JOB
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=0", None)]
+    assert timeouts == [15.0]
+
+    calls, timeouts = await _run_control(
+        monkeypatch, ["job-wait", "J7", "--timeout", "0"], JOB
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=0", None)]
+    assert timeouts == [15.0]
+
+
 def test_render_enrollments_labels_live_status():
     from compute_mcp.control import _render_enrollments
 

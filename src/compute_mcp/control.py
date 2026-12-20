@@ -1640,9 +1640,10 @@ async def _run(args: argparse.Namespace) -> int:
     base = _resolve_gateway(config, args.gateway)
     token = _resolve_token(args.config, args.token_file, args.client, args.token)
 
-    default_timeout = _validated_timeout(
-        args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
-    )
+    cmd = args.command
+    default_timeout = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
+    if cmd != "job-wait":
+        default_timeout = _validated_timeout(default_timeout)
     try:
         factor = (
             prompt_factor()
@@ -1654,7 +1655,6 @@ async def _run(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from None
     rc = 0
     async with Control(base, token, default_timeout) as control:
-        cmd = args.command
         if cmd == "targets":
             body = await control.request("GET", "/v1/targets")
             _emit(args, body, lambda b: "\n".join(t["name"] for t in b["targets"]))
