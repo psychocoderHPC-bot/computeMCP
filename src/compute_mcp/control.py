@@ -149,18 +149,16 @@ def _target_visibility_hint(
     client_cfg = clients.get(client_id) if isinstance(clients, Mapping) else None
     is_admin = bool(getattr(client_cfg, "admin", False))
     if is_admin:
-        example = hidden[0]
         return (
-            f"note: local config defines target(s) not visible to client "
-            f"{client_id!r}: {', '.join(hidden)}. admin = true does not grant "
-            f"target access; add an entry under "
-            f"[clients.{client_id}.access.{example}] (for example max-jobs = 1) "
-            "and run 'computeMCP-gatewayctl reload'."
+            f"note: gateway response omitted configured target(s) for admin "
+            f"client {client_id!r}: {', '.join(hidden)}. "
+            "Run 'computeMCP-gatewayctl reload' if the gateway is stale."
         )
     return (
         f"note: {len(hidden)} target(s) in the local config are not visible to "
-        f"client {client_id!r}. admin = true does not grant target access; add "
-        "[clients.<id>.access.<target>] and run 'computeMCP-gatewayctl reload'."
+        f"client {client_id!r}. Add an entry under "
+        f"[clients.{client_id}.access.<target>] and run "
+        "'computeMCP-gatewayctl reload'."
     )
 
 

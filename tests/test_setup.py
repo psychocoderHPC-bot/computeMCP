@@ -1002,7 +1002,8 @@ def test_bootstrap_writes_config_and_hashed_token(tmp_path):
     # Bootstrap mints only the operator token, not a per-project one.
     assert set(cfg.clients) == {"admin"}
     assert cfg.clients["admin"].allow_all is False
-    assert cfg.clients["admin"].slurm_policy.access == {}
+    assert set(cfg.clients["admin"].slurm_policy.access) == {"rosi"}
+    assert cfg.clients["admin"].slurm_policy.access["rosi"].max_jobs == 2147483647
     assert cfg.clients["admin"].admin is True
     assert "admin = true" in config_path.read_text()
     assert "config-version = 2" in config_path.read_text()
@@ -3466,7 +3467,7 @@ def test_v2_bootstrap_answers_creates_default_pool_nested_limits_and_explicit_ad
     assert set(cfg.resource_pools) == {"rosi-site"}
     assert set(cfg.clients) == {"admin"}
     assert cfg.clients["admin"].admin is True
-    assert cfg.clients["admin"].slurm_policy.access == {}
+    assert set(cfg.clients["admin"].slurm_policy.access) == {"rosi"}
 
     main_text = config_path.read_text()
     assert "admin = true" in main_text

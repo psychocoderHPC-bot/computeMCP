@@ -692,7 +692,7 @@ def test_p05_v2_rotation_replace_clients_preserves_access_without_widening():
     assert auth.authenticate_bearer("Bearer alpaka-rotated-v2").client_id == "alpaka"
 
 
-def test_v2_explicit_admin_requires_admin_without_target_widening():
+def test_v2_explicit_admin_grants_target_access_without_resource_grants():
     auth = Authenticator(
         {
             "operator": ClientConfig(
@@ -711,11 +711,14 @@ def test_v2_explicit_admin_requires_admin_without_target_widening():
     assert client.config_version == 2
     assert client.is_admin is True
     client.require_admin()
-    assert not client.may_access("site")
-    with pytest.raises(ForbiddenTarget):
-        client.require_target("site")
+    # Admin identity grants target-level access without an access-tree entry.
+    assert client.may_access("site")
+    client.require_target("site")
+    # Queue/environment/private-job resource grants stay empty.
+    assert client.job_limit("site") == 0
+    assert dict(client.slurm_policy.access) == {}
     known = auth.known_client("operator-token")
-    assert known is not None and known.is_admin and not known.may_access("site")
+    assert known is not None and known.is_admin and known.may_access("site")
     # A wildcard target ACL without explicit admin is target access only.
     legacy = make_auth().authenticate_bearer("Bearer admin-token")
     assert legacy.allow_all is True and legacy.admin is True

@@ -469,11 +469,14 @@ def test_minimal_add_target_cli_noninteractive_no_implicit_grant(
     assert "[clients.<client>.access.rosi_min]" in out
     assert "[clients.<client>.access.rosi_min.queues.v100]" in out
     assert "[clients.<client>.access.rosi_min.queues.gpu-h100]" in out
-    # Existing clients and grants are untouched by target-add.
+    # Existing raw client blocks are untouched by target-add; the explicit
+    # admin still gains the synthesized full access tree for the new target.
     cfg = load_config(config_path)
     admin = cfg.clients["admin"]
     assert admin.admin is True
-    assert admin.may_access("rosi_min") is False
+    assert admin.may_access("rosi_min") is True
+    assert "rosi_min" in admin.slurm_policy.access
+    assert admin.job_limit("rosi_min") == 2147483647
     assert tomllib.loads(before_text)["clients"] == tomllib.loads(
         config_path.read_text()
     )["clients"]
@@ -482,20 +485,14 @@ def test_minimal_add_target_cli_noninteractive_no_implicit_grant(
     assert "access.rosi_min" not in config_path.read_text()
     assert before_text != config_path.read_text()
 
-    # Admin flag alone grants nothing; an explicit target+queue grant enables
-    # inspect/discovery only and never preview/submit/test.
+    # Stub-only targets remain inspection/discovery-only even for admin:
+    # no runnable queue, preview/submit/test or environments exist.
     snapshot = cfg.policy_snapshot
-    with pytest.raises(PolicyDenied):
-        snapshot.capabilities("admin", "rosi_min")
-    config_path.write_text(
-        config_path.read_text()
-        + "\n[clients.admin.access.rosi_min]\nmax-jobs = 0\n"
-        + "[clients.admin.access.rosi_min.queues.v100]\n"
-        + "[clients.admin.access.rosi_min.queues.gpu-h100]\n"
-    )
-    granted = load_config(config_path)
-    caps = granted.policy_snapshot.capabilities("admin", "rosi_min")
-    assert caps.operations == frozenset({"inspect", "discover_partitions"})
+    caps = snapshot.capabilities("admin", "rosi_min")
+    assert {"inspect", "discover_partitions"} <= set(caps.operations)
+    assert "submit" not in caps.operations
+    assert "preview" not in caps.operations
+    assert "test" not in caps.operations
     assert caps.inspect_operations == frozenset(
         {"partitions", "jobs", "accounting", "diagnose"}
     )
@@ -506,22 +503,24 @@ def test_minimal_add_target_cli_noninteractive_no_implicit_grant(
         assert profile["runnable"] is False
         assert profile["can_submit"] is False
         assert profile["can_test"] is False
-        assert profile["can_associate"] is False
+        assert profile["can_associate"] is True
         assert profile["environments"] == {}
     assert caps.drafts is True
+    assert "own_associations" in caps.operations
 
-    # associations = true is an explicit per-queue opt-in for own_associations.
+    # Explicit access entries for admin neither grant nor restrict the
+    # synthesized effective tree.
     config_path.write_text(
-        config_path.read_text().replace(
-            "[clients.admin.access.rosi_min.queues.v100]\n",
-            "[clients.admin.access.rosi_min.queues.v100]\nassociations = true\n",
-        )
+        config_path.read_text()
+        + "\n[clients.admin.access.rosi_min]\nmax-jobs = 0\n"
+        + "[clients.admin.access.rosi_min.queues.v100]\n"
+        + "[clients.admin.access.rosi_min.queues.gpu-h100]\n"
     )
-    associated = load_config(config_path)
-    caps2 = associated.policy_snapshot.capabilities("admin", "rosi_min")
-    assert "own_associations" in caps2.operations
+    narrowed = load_config(config_path)
+    caps2 = narrowed.policy_snapshot.capabilities("admin", "rosi_min")
     assert caps2.queue_profiles["v100"]["can_associate"] is True
-    assert caps2.queue_profiles["gpu-h100"]["can_associate"] is False
+    assert caps2.queue_profiles["gpu-h100"]["can_associate"] is True
+    assert narrowed.clients["admin"].job_limit("rosi_min") == 2147483647
 
 
 def test_minimal_run_add_target_answers_and_duplicate_rejection(tmp_path):

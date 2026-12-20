@@ -2890,7 +2890,7 @@ async def test_v2_scoped_admin_draft_routes_hide_foreign_target_before_body(
 # ---------------------------------------------------------------------------
 
 
-async def test_v2_explicit_admin_client_http_operator_routes_and_no_grant_widening(
+async def test_v2_explicit_admin_client_http_operator_routes_and_full_access(
     tmp_path,
 ):
     raw = gateway_raw()
@@ -2921,31 +2921,31 @@ async def test_v2_explicit_admin_client_http_operator_routes_and_no_grant_wideni
     client = await http_client(env.gw, env.gw.create_app())
     try:
         # Admin-only client listing is reachable with the configured operator
-        # identity, and the operator flag does not imply wildcard target access.
+        # identity, which has full access to every configured target.
         listed = await client.get("/v1/clients", headers=auth("tok-operator"))
         assert listed.status == 200, await listed.text()
         by_name = {item["name"]: item for item in (await listed.json())["clients"]}
         assert by_name["operator"]["admin"] is True
         assert by_name["operator"]["allow_all"] is False
-        assert by_name["operator"]["targets"] == []
+        assert by_name["operator"]["targets"] == ["rosi"]
         denied = await client.get("/v1/clients", headers=auth("tok-alpaka"))
         assert denied.status == 403
         denied_body = await denied.json()
         assert denied_body["code"] == "operation_denied"
         assert denied_body["message"] == "forbidden"
-        # Target access still comes only from the access tree: empty access
-        # hides the target and never widens preview/submit rights.
-        hidden = await client.post(
+        # Admin full policy grants preview/submit rights on configured targets
+        # even with an empty explicit access tree.
+        preview = await client.post(
             "/v1/targets/rosi/preview",
             headers=auth("tok-operator"),
             json={"queue": "q-v100", "environment": "development"},
         )
-        assert hidden.status == 404
-        assert (await hidden.json())["code"] == "not_found"
+        assert preview.status == 200, await preview.text()
         operator = env.gw._operator_client()
         assert operator.client_id == "operator"
         assert operator.is_admin is True and operator.allow_all is False
-        assert operator.may_access("rosi") is False
+        assert operator.may_access("rosi") is True
+        assert operator.job_limit("rosi") == 2147483647
         # Reload admin route works from the real v2 config file.
         reloaded = await client.post("/v1/reload", headers=auth("tok-operator"))
         assert reloaded.status == 200, await reloaded.text()

@@ -24,6 +24,7 @@ import pytest
 
 from compute_mcp.config import (
     CONFIG_VERSION_KEY,
+    MAX_POLICY_COUNT,
     ConfigError,
     _load_toml_files,
     append_client,
@@ -1350,7 +1351,7 @@ def test_p05_grant_rejections_missing_anchor_unknown_alias_max_jobs_and_conflict
     assert ok.clients["newcl"].preset_grants["fixed"].max_jobs == 1
 
 
-def test_p05_admin_flag_never_widens_preset_or_queue_rights():
+def test_p05_admin_flag_grants_full_queue_access_but_presets_stay_explicit():
     raw = _with_presets(
         """\
         [presets.short]
@@ -1365,24 +1366,33 @@ def test_p05_admin_flag_never_widens_preset_or_queue_rights():
         "admin": True,
         "access": {},
     }
-    # Admin still cannot be granted a preset without a physical anchor.
-    raw["clients"]["admin_only"]["presets"] = {"short": {"max-jobs": 1}}
-    with pytest.raises(ConfigError, match="access.rosi"):
-        parse_config(raw)
-    # Without a grant admin gets no preset grants and no queue grants.
-    del raw["clients"]["admin_only"]["presets"]
+    # Without an explicit preset grant admin gets no preset-alias rights, but
+    # the synthesized effective access tree covers every configured queue.
     cfg = parse_config(raw)
     admin_client = cfg.clients["admin_only"]
     assert admin_client.admin is True
     assert dict(admin_client.preset_grants) == {}
-    assert admin_client.slurm_policy.access == {}
-    # An admin with anchor + explicit grant still gets exactly that grant.
+    target_access = admin_client.slurm_policy.access["rosi"]
+    assert target_access.max_jobs == MAX_POLICY_COUNT
+    assert set(target_access.queues) == {"gpu-v100", "gpu-h100", "gpu-stub"}
+    assert set(target_access.queues["gpu-v100"].environments) == {
+        "development",
+        "benchmark",
+    }
+    # A preset grant may anchor on the admin's implicit full target budget;
+    # explicit access entries never narrow it.
     raw["clients"]["admin_only"]["access"] = {"rosi": {"max-jobs": 2}}
     raw["clients"]["admin_only"]["presets"] = {"short": {"max-jobs": 1}}
     cfg = parse_config(raw)
     assert cfg.clients["admin_only"].admin is True
     assert cfg.clients["admin_only"].preset_grants["short"].max_jobs == 1
-    assert cfg.clients["admin_only"].slurm_policy.access["rosi"].queues == {}
+    full_access = cfg.clients["admin_only"].slurm_policy.access["rosi"]
+    assert full_access.max_jobs == MAX_POLICY_COUNT
+    assert full_access.queues["gpu-v100"].max_jobs == MAX_POLICY_COUNT
+    assert set(full_access.queues["gpu-v100"].environments) == {
+        "development",
+        "benchmark",
+    }
 
 
 def test_queue_limits_nested_schema_is_consumed_by_preset_validation():

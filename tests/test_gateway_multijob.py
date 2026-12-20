@@ -1330,7 +1330,7 @@ async def test_d03_unsupported_site_never_falls_back_and_direct_mux_v3(tmp_path)
             await env.harness.close()
 
 
-async def test_console_operator_identity_configured_admin_and_no_widening(
+async def test_console_operator_identity_configured_admin_full_access(
     tmp_path,
 ):
     env = await open_managed_gateway(tmp_path)
@@ -1338,49 +1338,20 @@ async def test_console_operator_identity_configured_admin_and_no_widening(
         operator = env.gw._operator_client()
         assert operator.client_id == "admin"
         assert operator.is_admin
-        # Admin has no configured queue/shared grants: the console still fails
-        # closed rather than widening normal client grants.
-        with pytest.raises(PolicyError) as denied:
-            await env.gw.target_shared("rosi", operator)
-        assert denied.value.code == "operation_denied"
-        assert env.helper.submission_requests == 0
+        # Explicit admin bypasses queue/shared and client resource ceilings
+        # (managed_raw explicitly sets admin access max-jobs = 0).
+        assert operator.job_limit("rosi") == 2147483647
+        result = await env.gw.target_shared("rosi", operator)
+        record = env.gw.job_store.load_record(result["job_id"])
+        assert record.owner_client_id == "admin"
+        # A configured administrator is still an ordinary creating principal
+        # for shared work: its jobs stay in its own pool bucket.
+        assert record.owner_bucket == "admin"
+        cancelled = await env.gw.cancel_job(operator, result["job_id"])
+        assert cancelled["state"] == "stopping"
     finally:
         await env.gw.stop()
         await env.harness.close()
-
-    raw = managed_raw()
-    raw["clients"]["admin"]["access"] = {
-        "rosi": {
-            "max-jobs": 1,
-            "shared-create": True,
-            "queues": {
-                "short": {
-                    "environments": ["development"],
-                    "max-jobs": 1,
-                    "shared-use": True,
-                },
-                "long": {
-                    "environments": ["development"],
-                    "max-jobs": 1,
-                },
-            },
-        }
-    }
-    env2 = await open_managed_gateway(tmp_path, raw=raw, state_name="state2")
-    try:
-        operator = env2.gw._operator_client()
-        assert operator.client_id == "admin"
-        result = await env2.gw.target_shared("rosi", operator)
-        record = env2.gw.job_store.load_record(result["job_id"])
-        assert record.owner_client_id == "admin"
-        # A configured administrator is still an ordinary creating principal
-        # for shared work: its jobs stay in its own pool bucket/limits.
-        assert record.owner_bucket == "admin"
-        cancelled = await env2.gw.cancel_job(operator, result["job_id"])
-        assert cancelled["state"] == "stopping"
-    finally:
-        await env2.gw.stop()
-        await env2.harness.close()
 
 
 def test_operator_client_fallback_uses_operator_principal(tmp_path):

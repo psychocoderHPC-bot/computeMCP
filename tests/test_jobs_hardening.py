@@ -678,7 +678,7 @@ def test_q01_pool_lock_is_released_before_scheduler_network_wait(tmp_path):
     assert observed["submission_status"] == "submitting"
 
 
-def test_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
+def test_admin_shared_work_uses_creator_bucket_without_client_limits(tmp_path):
     raw = base_managed_raw()
     raw["clients"]["admin"] = {
         "token": "token-admin",
@@ -705,6 +705,9 @@ def test_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     cfg, snapshot = snapshot_for(raw)
     assert cfg.clients["admin"].may_access("rosi") is True
     assert cfg.clients["admin"].admin is True
+    assert dict(cfg.clients["admin"].slurm_policy.resource_limits) == {}
+    assert snapshot.clients["admin"].resource_limits == {}
+    assert cfg.clients["admin"].slurm_policy.access["rosi"].shared_create is True
     assert jobs._owner_bucket_for(snapshot, "admin", "shared") == "admin"
     assert jobs._owner_bucket_for(snapshot, "operator", "shared") == (
         jobs.OPERATOR_BUCKET
@@ -744,13 +747,13 @@ def test_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     shared_plan = resolve_effective_plan(
         snapshot, shared_request, mode="shared_create"
     )
-    with pytest.raises(AdmissionDenied) as excinfo:
-        asyncio.run(
-            manager.submit_managed(shared_plan, shared_request, snapshot)
-        )
-    assert excinfo.value.code == "client_quota_exceeded"
-    assert scheduler.submit_calls == 1
-    assert len(manager.store.scan()) == 1
+    shared = asyncio.run(
+        manager.submit_managed(shared_plan, shared_request, snapshot)
+    )
+    assert shared.owner_bucket == "admin"
+    assert shared.state == jobs.PENDING
+    assert scheduler.submit_calls == 2
+    assert len(manager.store.scan()) == 2
 
 
 def test_operator_cleanup_bucket_unchanged(tmp_path):

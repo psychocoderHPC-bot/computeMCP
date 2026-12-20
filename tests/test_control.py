@@ -226,10 +226,11 @@ async def test_status_diagnoses_configured_targets_hidden_by_acl(
     )
     await _run_control(monkeypatch, ["status"], {"targets": []}, cfg=cfg)
     out = capsys.readouterr().out
-    assert "admin = true does not grant target access" in out
-    assert "[clients.admin.access.hal]" in out
+    assert "gateway response omitted configured target(s)" in out
+    assert "admin client 'admin'" in out
     assert "computeMCP-gatewayctl reload" in out
-    assert "rosi" in out
+    assert "hal" in out and "rosi" in out
+    assert "does not grant target access" not in out
 
     # --json keeps the raw payload clean.
     await _run_control(monkeypatch, ["--json", "status"], {"targets": []}, cfg=cfg)
@@ -247,8 +248,9 @@ async def test_targets_diagnoses_empty_hidden_targets_only_when_empty(
     )
     await _run_control(monkeypatch, ["targets"], {"targets": []}, cfg=cfg)
     out = capsys.readouterr().out
-    assert "not visible to client 'admin'" in out
-    assert "[clients.admin.access.hal]" in out
+    assert "gateway response omitted configured target(s)" in out
+    assert "admin client 'admin'" in out
+    assert "computeMCP-gatewayctl reload" in out
 
     # A partially visible target list is not empty; no extra diagnostic.
     await _run_control(
@@ -259,7 +261,7 @@ async def test_targets_diagnoses_empty_hidden_targets_only_when_empty(
     )
     out = capsys.readouterr().out
     assert "hal" in out
-    assert "admin = true" not in out
+    assert "note:" not in out
 
 
 async def test_status_visibility_hint_partial_admin_and_non_admin_count(
@@ -296,7 +298,9 @@ async def test_status_visibility_hint_partial_admin_and_non_admin_count(
     note = note_lines[0]
     assert "hidden-target" in note
     assert "hal" not in note
-    assert "admin = true does not grant target access" in note
+    assert "gateway response omitted configured target(s)" in note
+    assert "computeMCP-gatewayctl reload" in note
+    assert "does not grant target access" not in note
 
     await _run_control(
         monkeypatch, ["--client", "alpaka", "status"], response, cfg=cfg
@@ -309,7 +313,9 @@ async def test_status_visibility_hint_partial_admin_and_non_admin_count(
     assert "2 target(s)" not in note
     assert "not visible to client 'alpaka'" in note
     assert "hidden-target" not in note
-    assert "admin = true does not grant target access" in note
+    assert "[clients.alpaka.access.<target>]" in note
+    assert "computeMCP-gatewayctl reload" in note
+    assert "does not grant target access" not in note
 
 
 async def test_status_visibility_hint_absent_when_all_targets_visible(

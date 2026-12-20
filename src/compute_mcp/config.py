@@ -2087,10 +2087,12 @@ class ClientConfig:
     )
     # Explicit gateway administrator identity (default false).  It authorizes
     # the administrator-only gateway routes (reload, enrollment approval, draft
-    # export/installer, cross-client session/job views) but never implies
-    # ``allow_all`` or any target/queue/environment grant; target rights come
-    # only from the config v2 access tree.  Wildcard target ACLs never grant
-    # administration, and enrollment/approval never writes this flag.
+    # export/installer, cross-client session/job views), grants target-level
+    # access to all configured targets, and synthesizes full target/queue/
+    # environment/private-job grants at load (clearing client resource-limit
+    # ceilings; site/pool caps still apply).  It never implies ``allow_all``.
+    # Wildcard target ACLs never grant administration, and enrollment/approval
+    # never writes this flag.
     admin: bool = False
     # Config v2 schema marker; only version 2 is supported.
     config_version: int = CONFIG_VERSION_V2
@@ -2116,7 +2118,7 @@ class ClientConfig:
             )
 
     def may_access(self, target: str) -> bool:
-        return self.allow_all or target in self.targets
+        return self.allow_all or self.admin or target in self.targets
 
     def job_limit(self, target: str) -> int:
         """Effective private-job limit from the v2 access tree."""
@@ -5299,6 +5301,78 @@ def _load_client_preset_grants_v2(
     )
 
 
+def _effective_admin_access_v2(
+    targets: Mapping[str, TargetConfig],
+) -> Mapping[str, "TargetAccess"]:
+    """Build the full target/queue access tree granted to an explicit admin.
+
+    Admin identity grants every configured target, every runnable queue and
+    all of its environments with permissive private-job slots. Test,
+    association and shared-use grants are added only where the target policy
+    supports them; shared-create is enabled only when the target's pinned
+    shared queue/default environment can satisfy the normal invariants.
+    Client-level environment ceilings are intentionally left empty so admin
+    is not narrowed by explicit access entries. Site/pool caps still apply.
+    """
+    from .slurm_policy import (
+        QueueAccess,
+        QueueProfile,
+        StubQueue,
+        TargetAccess,
+        _effective_default_environment,
+    )
+
+    result: dict[str, TargetAccess] = {}
+    for target_name, target_config in targets.items():
+        policy = target_config.slurm_policy
+        queues: dict[str, QueueAccess] = {}
+        inspect_associations = bool(
+            policy is not None
+            and policy.inspect is not None
+            and "own-associations" in policy.inspect.fields
+        )
+        if policy is not None:
+            for alias, profile in policy.queues.items():
+                is_stub = isinstance(profile, StubQueue)
+                environments = (
+                    frozenset() if is_stub else frozenset(profile.environments)
+                )
+                queue_max = MAX_POLICY_COUNT if not is_stub else None
+                shared_use = bool(not is_stub and environments)
+                queues[alias] = QueueAccess(
+                    environments=environments,
+                    max_jobs=queue_max,
+                    test=profile.test is not None,
+                    associations=inspect_associations,
+                    shared_use=shared_use,
+                )
+        shared_create = False
+        if policy is not None and policy.shared_queue is not None:
+            shared_alias = policy.shared_queue
+            profile = policy.queues.get(shared_alias)
+            entry = queues.get(shared_alias)
+            if (
+                isinstance(profile, QueueProfile)
+                and entry is not None
+                and entry.shared_use
+                and entry.max_jobs is not None
+                and entry.max_jobs > 0
+            ):
+                default_environment = _effective_default_environment(profile)
+                if (
+                    default_environment is not None
+                    and default_environment in entry.environments
+                ):
+                    shared_create = True
+        result[target_name] = TargetAccess(
+            max_jobs=MAX_POLICY_COUNT,
+            shared_create=shared_create,
+            queues=MappingProxyType(queues),
+            environment_limits=MappingProxyType({}),
+        )
+    return MappingProxyType(result)
+
+
 def _load_clients_v2(
     raw: dict,
     targets: Mapping[str, TargetConfig],
@@ -5350,8 +5424,28 @@ def _load_clients_v2(
                 "listing target grants"
             )
         access = _load_client_access_v2(client_id, value.get("access"), targets)
+        resource_limits = _load_client_resource_limits(
+            client_id, value.get("resource_limits"), pools
+        )
+        admin = value.get("admin", False)
+        if type(admin) is not bool:
+            raise ConfigError(
+                f"[clients.{client_id}] admin must be true or false"
+            )
+        validate_client_identity(client_id, admin)
+        # Explicit admin is a full-access policy: it ignores client-specific
+        # access entries and resource ceilings, while preserving config
+        # validation above and site/pool caps at runtime.
+        effective_access = (
+            _effective_admin_access_v2(targets) if admin else access
+        )
+        effective_resource_limits = (
+            MappingProxyType({}) if admin else resource_limits
+        )
 
-        def _target_ceiling(target: str, _access: Mapping[str, object] = access) -> int:
+        def _target_ceiling(
+            target: str, _access: Mapping[str, object] = effective_access
+        ) -> int:
             entry = _access.get(target)
             if entry is None:
                 return 0
@@ -5364,18 +5458,9 @@ def _load_clients_v2(
             client_id,
             value.get("presets"),
             preset_definitions,
-            target_access=access,
+            target_access=effective_access,
             effective_target_max_jobs=_target_ceiling,
         )
-        resource_limits = _load_client_resource_limits(
-            client_id, value.get("resource_limits"), pools
-        )
-        admin = value.get("admin", False)
-        if type(admin) is not bool:
-            raise ConfigError(
-                f"[clients.{client_id}] admin must be true or false"
-            )
-        validate_client_identity(client_id, admin)
         label = value.get("label")
         if label is not None and not isinstance(label, str):
             raise ConfigError(f"clients.{client_id}.label must be a string")
@@ -5393,8 +5478,8 @@ def _load_clients_v2(
             allow_all=False,
             label=label,
             slurm_policy=ClientSlurmPolicy(
-                resource_limits=resource_limits,
-                access=access,
+                resource_limits=effective_resource_limits,
+                access=effective_access,
             ),
             admin=admin,
             config_version=CONFIG_VERSION_V2,
