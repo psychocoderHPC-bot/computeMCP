@@ -2706,3 +2706,48 @@ def test_short_option_n_maps_to_ntasks():
 
     assert policy_module._canonical_opt_name("n") == "ntasks"
     assert policy_module._canonical_opt_name("N") == "nodes"
+
+
+def test_short_option_aliases_canonicalize_attached_forms():
+    from compute_mcp import slurm_policy as policy_module
+
+    for short, canonical in (
+        ("G", "gpus"),
+        ("c", "cpus-per-task"),
+        ("D", "chdir"),
+        ("M", "clusters"),
+    ):
+        assert policy_module._canonical_opt_name(short) == canonical
+    assert policy_module._option_name("-G1") == ("G", "1")
+    assert policy_module._option_name("-G=1") == ("G", "1")
+    assert policy_module._option_name("-c8") == ("c", "8")
+    assert policy_module._option_name("-D/tmp") == ("D", "/tmp")
+    assert policy_module._option_name("-D=/tmp") == ("D", "/tmp")
+    assert policy_module._option_name("-Mcluster") == ("M", "cluster")
+    assert policy_module._argv_items(("-G1", "-D=/tmp", "-Mx")) == [
+        ("G", "gpus", "1"),
+        ("D", "chdir", "/tmp"),
+        ("M", "clusters", "x"),
+    ]
+
+
+def test_short_option_prohibitions_and_managed_helper_rejection():
+    from compute_mcp import slurm_policy as policy_module
+
+    for token in ("-D/tmp", "-D=/tmp", "-Mcluster"):
+        with pytest.raises(PlanInvalid):
+            policy_module._validate_argv(
+                (token,), stage="sbatch", mode="submit"
+            )
+    with pytest.raises(PlanInvalid):
+        policy_module._validate_argv(
+            ("-Z1",), stage="sbatch", mode="submit"
+        )
+    for token in ("-G1", "-c8", "-D=/tmp", "-n2"):
+        with pytest.raises(PlanInvalid):
+            policy_module._validate_argv(
+                (token, "--parsable"),
+                stage="sbatch",
+                mode="submit",
+                managed=True,
+            )
