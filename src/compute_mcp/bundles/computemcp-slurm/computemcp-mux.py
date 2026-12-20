@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
 """Login-node multiplexer helper for the computeMCP single-channel proxy.
 
 The gateway runs this file as a user process on the login node over one binary

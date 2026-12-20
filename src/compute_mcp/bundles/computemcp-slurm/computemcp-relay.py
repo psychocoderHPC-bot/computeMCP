@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
 """Loopback TCP relay for computemcp-provision.sh using Slurm job steps.
 
 The relay is started on the login node by computemcp-provision.sh.  It binds a

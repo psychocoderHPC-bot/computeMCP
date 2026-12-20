@@ -1803,3 +1803,65 @@ def test_no_review_round_labels_in_source_and_tests():
                     f"{path.relative_to(REPO)}:{line_no}: review-round "
                     f"label matching {pattern!r}: {line.strip()}"
                 )
+
+
+def test_isc_license_metadata_is_consistent():
+    license_text = (REPO / "LICENSE").read_text(encoding="utf-8")
+    assert license_text.startswith("ISC License\n")
+    assert "Copyright (c) René Widera" in license_text
+    assert (REPO / "LICENSES" / "ISC.txt").read_text(encoding="utf-8") == license_text
+
+    reuse = tomllib.loads((REPO / "REUSE.toml").read_text(encoding="utf-8"))
+    assert reuse["SPDX-PackageName"] == "computeMCP"
+    assert reuse["SPDX-PackageSupplier"] == "René Widera <r.widera@hzdr.de>"
+    annotations = reuse["annotations"]
+    assert annotations
+    annotated: list[str] = []
+    for annotation in annotations:
+        assert annotation["SPDX-License-Identifier"] == "ISC"
+        assert annotation["SPDX-FileCopyrightText"]
+        annotated.extend(annotation["path"])
+    assert len(annotated) == len(set(annotated)), "duplicate REUSE.toml annotation paths"
+
+    def is_annotated(rel: str) -> bool:
+        for pattern in annotated:
+            if rel == pattern:
+                return True
+            if pattern.endswith("/**") and rel.startswith(pattern[:-3] + "/"):
+                return True
+        return False
+
+    roots = [
+        REPO / ".github",
+        REPO / "docs",
+        REPO / "examples",
+        REPO / "scripts",
+        REPO / "skills",
+        REPO / "src",
+        REPO / "systemd",
+        REPO / "tests",
+    ]
+    paths = [
+        REPO / "pyproject.toml",
+        REPO / "config.example.toml",
+        *[p for root in roots for p in sorted(root.rglob("*")) if p.is_file()],
+    ]
+    suffixes = {".py", ".sh", ".toml", ".yml", ".yaml", ".service", ".json"}
+    for path in paths:
+        if path.is_symlink() or path == REPO / "REUSE.toml":
+            continue
+        if ".egg-info" in path.parts or "__pycache__" in path.parts:
+            continue
+        if path.suffix not in suffixes:
+            continue
+        rel = path.relative_to(REPO).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if not text:
+            continue
+        identifiers = re.findall(
+            "SPDX-License-Identifier" + r":\s*([A-Za-z0-9.+-]+)", text
+        )
+        if identifiers:
+            assert all(identifier == "ISC" for identifier in identifiers), rel
+        else:
+            assert is_annotated(rel), f"{rel} lacks ISC SPDX metadata"

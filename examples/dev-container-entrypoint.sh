@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # dev-container-entrypoint.sh - shared, idempotent entrypoint for the
 # manual Docker/Podman dev-container scripts in this examples/ directory.
 #
@@ -15,9 +19,6 @@
 # `prepare_entrypoint_vars` sets AGENT_UID and AGENT_GID from HOST_HOME and
 # prints the values to stdout so the calling script can decide whether the
 # bind mount will be reused and its owner is sensible.
-#
-# SPDX-License-Identifier: ISC
-# SPDX-FileCopyrightText: René Widera
 
 set -euo pipefail
 

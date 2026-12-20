@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # dev-container-amd.sh - create a persistent, AMD/ROCm-accelerated computeMCP
 # development container (workflow B: manual / pre-existing environment).
 #
@@ -32,9 +36,6 @@
 # `docker exec <container> rocminfo` (and `rocm-smi`) after install.
 #
 # Usage: see dev-container-nvidia.sh; CLI is identical.
-#
-# SPDX-License-Identifier: ISC
-# SPDX-FileCopyrightText: René Widera
 
 set -euo pipefail
 
