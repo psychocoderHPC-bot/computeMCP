@@ -1581,20 +1581,96 @@ def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):
     assert "first allocated node only" in notice
     assert "system MPI" in notice
 
-    test_text = slurm_cli.render_test_result(
-        {"status": "passed", "resources": {"nodes": 2}}
-    )
-    assert "multi_node_scope:" in test_text
-    assert "first allocated node only" in test_text
+    # DraftRevision.to_dict() carries tested shape labels and artifact report
+    # text, not a top-level nodes field.  Derive the notice from those schema
+    # fields.
+    shape_label = "nodes=4,gpus=4,cpus=48,memory_mib=128000,time_minutes=60"
     artifacts = slurm_cli.render_artifacts(
-        {"draft_id": "draft-1", "revision": 1, "nodes": 4}
+        {
+            "draft_id": "draft-1",
+            "revision": 1,
+            "tested_shapes": [shape_label],
+            "artifacts": {"report": "Scheduler test evidence"},
+        }
     )
     assert "multi_node_scope:" in artifacts
     assert "reserves 4 nodes" in artifacts
-    single = slurm_cli.render_test_result(
-        {"status": "passed", "resources": {"nodes": 1}}
+    assert "first allocated node only" in artifacts
+    report_fallback = slurm_cli.render_artifacts(
+        {
+            "draft_id": "draft-1",
+            "revision": 1,
+            "tested_shapes": [],
+            "artifacts": {
+                "report": (
+                    "Proposed target and queue profile:\n"
+                    "  request spec: overrides={'nodes': 3} walltime=None\n"
+                    "Offline validation:\n"
+                    "  plan_preview=ok (overrides={'nodes': 3}, "
+                    "walltime=None) digest=sha256:x\n"
+                )
+            },
+        }
+    )
+    assert "multi_node_scope:" in report_fallback
+    assert "reserves 3 nodes" in report_fallback
+    single = slurm_cli.render_artifacts(
+        {
+            "draft_id": "draft-1",
+            "revision": 1,
+            "tested_shapes": ["nodes=1,gpus=1,cpus=12,memory_mib=64000,time_minutes=60"],
+        }
     )
     assert "multi_node_scope" not in single
+    # Unknown/legacy payload keys are unsupported and must not create a false
+    # notice; real SchedulerTestResult payloads have no node-count field.
+    unsupported = slurm_cli.render_artifacts(
+        {"draft_id": "draft-1", "revision": 1, "nodes": 4}
+    )
+    assert "multi_node_scope" not in unsupported
+    test_text = slurm_cli.render_test_result(
+        {
+            "status": "passed",
+            "policy_valid": True,
+            "submitted": False,
+            "resources_allocated": False,
+            "authorization_guaranteed": False,
+            "tested_at": "2026-12-17T12:00:00Z",
+            "estimated_start": None,
+            "estimate_status": "unknown",
+            "plan_digest": "sha256:example",
+            "diagnostics": [],
+            "nodes": 2,
+            "resources": {"nodes": 2},
+        }
+    )
+    assert "multi_node_scope" not in test_text
+
+
+def test_render_artifacts_sanitizes_control_characters_preserving_lines_and_tabs():
+    from compute_mcp import slurm_cli
+
+    body = {
+        "draft_id": "draft-1",
+        "revision": 1,
+        "artifacts": {
+            "toml_fragment": (
+                "[targets.demo]\n"
+                "\tname = \"ok\"\x1b[31mRED\x07\x7f\x85\r\n"
+                "last\n"
+            ),
+            "report": "first\x1b]0;pwn\x07\nsecond\rthird",
+            "installer": "#!/bin/sh\necho \x9b31mok\x9b0m\n",
+        },
+    }
+    out = slurm_cli.render_artifacts(body)
+    for ch in out:
+        assert ch in "\n\t" or 32 <= ord(ch) < 127
+    assert "[targets.demo]\n" in out
+    assert "\tname = \"ok\" [31mRED" in out
+    assert "\nlast\n" in out
+    assert "first ]0;pwn \nsecond\nthird" in out
+    assert "echo  31mok 0m" in out
 
 
 # ---------------------------------------------------------------------------
