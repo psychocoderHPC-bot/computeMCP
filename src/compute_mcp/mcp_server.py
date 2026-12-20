@@ -1404,6 +1404,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         watching a build instead of polling in a loop. `job_id`, when supplied,
         must match the session's job.
         """
+        if (
+            not math.isfinite(wait)
+            or wait < 0
+            or wait > JOB_WAIT_MAX_TIMEOUT
+        ):
+            raise ValueError(
+                "wait must be a finite number between 0 and "
+                f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
+            )
         job_v = _optional_job_id(job_id)
         body: dict[str, Any] = {"max_bytes": max_bytes, "wait": wait}
         if job_v is not None:

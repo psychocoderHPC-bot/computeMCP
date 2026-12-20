@@ -334,6 +334,20 @@ async def test_job_wait_rejects_nonfinite_and_unbounded_timeout():
     assert client.calls == []
 
 
+async def test_session_read_rejects_nonfinite_negative_and_unbounded_wait():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"session_id": "s1", "data": ""})
+    server = build_server(client)
+    for bad in (float("inf"), float("nan"), 1e9, 86401, -1):
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "computeMCP_session_read",
+                {"session_id": "s1", "wait": bad},
+            )
+    assert client.calls == []
+
+
 async def test_job_stop_uses_cancel_endpoint():
     from compute_mcp.mcp_server import build_server
 
