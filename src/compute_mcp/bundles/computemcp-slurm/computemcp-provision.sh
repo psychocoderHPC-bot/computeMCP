@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # computeMCP Slurm provisioning entry point, run on the Slurm login node.
 #
 # Actions:

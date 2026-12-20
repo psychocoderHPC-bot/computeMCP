@@ -4,7 +4,27 @@ SPDX-PackageSupplier = "René Widera <r.widera@hzdr.de>"
 SPDX-PackageDownloadLocation = "https://github.com/psychocoderHPC-bot/computeMCP"
 
 [[annotations]]
-path = ["README.md", "LICENSE", ".gitignore", "skills/**"]
+path = ["LICENSE", ".gitignore", "skills/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "René Widera"
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = [
+    "CHANGELOG.md",
+    "docs/architecture.md",
+    "docs/config-v2.md",
+    "docs/slurm-managed-queues.md",
+    "examples/README.md",
+    "src/compute_mcp/bundles/computemcp-slurm/README.md",
+    "tests/fakes/fakes.md",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "René Widera"
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = ["src/compute_mcp/bundles/computemcp-slurm/bundle-manifest.json"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "René Widera"
 SPDX-License-Identifier = "ISC"

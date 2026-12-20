@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # non-slurm-docker-host.toml
 #
 # Complete synthetic config v2 example: Workflow A, non-Slurm Docker-host

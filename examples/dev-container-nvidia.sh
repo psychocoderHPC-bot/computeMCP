@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # dev-container-nvidia.sh - create a persistent, NVIDIA-accelerated computeMCP
 # development container (workflow B: manual / pre-existing environment).
 #
@@ -32,9 +36,6 @@
 #                  NEVER the private key)
 #   --image        base image (default ubuntu:24.04)
 #   --port         loopback port mapped to container 22 (default 2222)
-#
-# SPDX-License-Identifier: ISC
-# SPDX-FileCopyrightText: René Widera
 
 set -euo pipefail
 

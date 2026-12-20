@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # minimal-inspection.toml
 #
 # Complete synthetic config v2 example: inspection-only Slurm target with no

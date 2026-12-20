@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # computeMCP container runtime dispatcher.
 #
 # Actions: build | configure | update | start | stop | shell | fingerprint | endpoint

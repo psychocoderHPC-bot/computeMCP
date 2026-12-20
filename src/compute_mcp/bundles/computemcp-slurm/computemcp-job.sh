@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
 # computeMCP Slurm batch job.
 #
 # Runs inside the allocation on the compute node.  It starts the container via
