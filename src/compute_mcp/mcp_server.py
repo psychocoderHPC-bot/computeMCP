@@ -1237,6 +1237,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         submission grant; call computeMCP_job_preview/start separately under
         the approved managed policy.
         """
+        supplied = _take_supplied_fields()
         selector = _local_validate(
             lambda: _quote_target_segment(target)
         )
@@ -1248,6 +1249,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                 environment=environment,
                 walltime=walltime,
                 overrides=overrides,
+                supplied=supplied,
             )
         )
         return await _request_structured(
@@ -1754,6 +1756,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         (
             "computeMCP_job_start",
             "computeMCP_job_preview",
+            "computeMCP_job_test",
         ),
     )
     _apply_tool_annotations(mcp, _TOOL_SEMANTICS)

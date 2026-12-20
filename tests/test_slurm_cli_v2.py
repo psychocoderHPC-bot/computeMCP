@@ -1777,6 +1777,29 @@ def test_validate_overrides_and_build_plan_body_presence_contract():
         slurm_cli.build_plan_body(preset="legacy-a")
 
 
+def test_build_sbatch_test_body_preserves_explicit_null_selector_keys():
+    draft = "draft-" + "a" * 24
+    for raw in (
+        {"draft_id": draft, "revision": 1, "queue": None},
+        {"draft_id": draft, "revision": 1, "environment": None},
+        {"draft_id": draft, "revision": 1, "walltime": None},
+        {"draft_id": draft, "revision": 1, "overrides": None},
+        {"queue": None},
+    ):
+        with pytest.raises((slurm_cli.InterfaceError, PolicyError)):
+            slurm_cli.build_sbatch_test_body(
+                **raw, supplied=set(raw)
+            )
+    # A valid queue payload with explicit null extras is still accepted.
+    assert slurm_cli.build_sbatch_test_body(
+        queue="short",
+        environment=None,
+        walltime=None,
+        overrides=None,
+        supplied={"queue", "environment", "walltime", "overrides"},
+    ) == {"queue": "short"}
+
+
 def test_target_selector_validation_accepts_alias_names_rejects_junk():
     assert slurm_cli.validate_target_selector("rosi-short") == "rosi-short"
     assert slurm_cli.validate_target_selector("rosi.quick") == "rosi.quick"

@@ -839,15 +839,36 @@ async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
             "overrides": {"gpus-per-node": 1},
         },
     )
+    await server.call_tool(
+        "computeMCP_job_test",
+        {
+            "target": "rosi",
+            "queue": "short",
+            "environment": None,
+            "walltime": None,
+            "overrides": None,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/sbatch-test",
+        {"queue": "short"},
+    )
     assert all(path != "/v1/targets/rosi/sbatch" for _, path, _, _, _ in client.calls)
 
     before = len(client.calls)
+    draft = "draft-" + "a" * 24
     for args in (
         {},
-        {"draft_id": "draft-" + "a" * 24},
-        {"draft_id": "draft-" + "a" * 24, "revision": 1, "queue": "short"},
+        {"draft_id": draft},
+        {"draft_id": draft, "revision": 1, "queue": "short"},
+        {"draft_id": draft, "revision": 1, "queue": None},
+        {"draft_id": draft, "revision": 1, "environment": None},
+        {"draft_id": draft, "revision": 1, "walltime": None},
+        {"draft_id": draft, "revision": 1, "overrides": None},
+        {"queue": None},
         {"queue": "short", "overrides": {"wrap": "true"}},
-        {"draft_id": "draft-" + "a" * 24, "revision": True},
+        {"draft_id": draft, "revision": True},
     ):
         with pytest.raises(Exception):
             await server.call_tool("computeMCP_job_test", {"target": "rosi", **args})
