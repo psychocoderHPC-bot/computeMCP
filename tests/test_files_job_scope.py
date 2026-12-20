@@ -32,6 +32,7 @@ from compute_mcp.files import (
     JobAccessError,
     RemotePathNotFound,
     UploadTooLarge,
+    _type_of,
 )
 from compute_mcp.ssh_backend import SSHError
 
@@ -731,3 +732,53 @@ async def test_inline_read_stops_on_unbounded_growing_stream():
     with pytest.raises(SSHError):
         await harness.service.read("A", "/grow", max_bytes=5)
     assert handle.reads <= 4
+
+
+
+@pytest.mark.parametrize(
+    ("permissions", "expected"),
+    [
+        (stat_module.S_IFREG | 0o644, "file"),
+        (stat_module.S_IFDIR | 0o755, "directory"),
+        (stat_module.S_IFLNK | 0o777, "symlink"),
+        (stat_module.S_IFIFO | 0o600, "fifo"),
+        (stat_module.S_IFCHR | 0o600, "character-device"),
+        (stat_module.S_IFBLK | 0o600, "block-device"),
+        (stat_module.S_IFSOCK | 0o600, "socket"),
+        (0, "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_type_of_distinguishes_special_files(permissions, expected):
+    assert _type_of(_Attrs(0, permissions)) == expected
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        stat_module.S_IFIFO | 0o600,
+        stat_module.S_IFCHR | 0o600,
+        stat_module.S_IFBLK | 0o600,
+        stat_module.S_IFSOCK | 0o600,
+        None,
+    ],
+)
+async def test_special_files_are_rejected_before_open(permissions):
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/special"] = b"x"
+
+    async def special_stat(path):
+        sftp.calls.append(("stat", path))
+        return _Attrs(0, permissions)
+
+    sftp.stat = special_stat
+    with pytest.raises(SSHError, match="not a regular file"):
+        await harness.service.read("A", "/special")
+
+    async def consume():
+        return [chunk async for chunk in harness.service.download("A", "/special")]
+
+    with pytest.raises(SSHError, match="not a regular file"):
+        await consume()
+    assert not any(call[0] == "open" for call in sftp.calls)

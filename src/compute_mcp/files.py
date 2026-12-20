@@ -130,6 +130,8 @@ async def read(
         raise ValueError("max_bytes must be non-negative")
     try:
         info = await sftp.stat(path)
+        if _type_of(info) != "file":
+            raise SSHError("not a regular file")
         async with sftp.open(path, "rb") as handle:
             data = await _read_bounded(handle, max_bytes)
     except (asyncssh.Error, OSError) as exc:
@@ -535,6 +537,8 @@ class FileService:
             raise ValueError("max_bytes must be non-negative")
         async with self._sftp(job_id) as sftp:
             info = await _stat(sftp, path)
+            if info.get("type") != "file":
+                raise SSHError("not a regular file")
             size = info.get("size")
             if size is not None and size > max_bytes:
                 raise SSHError(
@@ -663,12 +667,22 @@ async def _iter_source(source: Any, chunk_size: int) -> AsyncIterator[bytes]:
 
 
 def _type_of(attrs) -> str:
-    perms = attrs.permissions or 0
+    perms = getattr(attrs, "permissions", None) or 0
     if stat_module.S_ISDIR(perms):
         return "directory"
     if stat_module.S_ISLNK(perms):
         return "symlink"
-    return "file"
+    if stat_module.S_ISREG(perms):
+        return "file"
+    if stat_module.S_ISFIFO(perms):
+        return "fifo"
+    if stat_module.S_ISCHR(perms):
+        return "character-device"
+    if stat_module.S_ISBLK(perms):
+        return "block-device"
+    if stat_module.S_ISSOCK(perms):
+        return "socket"
+    return "unknown"
 
 
 def _stat_dict(path: str, info) -> dict:
