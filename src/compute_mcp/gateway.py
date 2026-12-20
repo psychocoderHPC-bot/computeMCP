@@ -3894,7 +3894,7 @@ class Gateway:
                 outcome
             )
             if sid is not None and returned_cluster is not None:
-                cancel_proven = self._submit_outcome_cancel_proven(outcome)
+                cancel_proven = self._submit_outcome_cancel_proven(outcome, sid)
                 if not cancel_proven:
                     cancel_proven = await self._cancel_mismatched_submission(
                         target_cfg,
@@ -3996,8 +3996,11 @@ class Gateway:
         Generic ``status=ok`` / ``code=cancel_requested`` / a helper CANCEL
         row with ``cancel_requested=True`` only means scancel was accepted; it
         is not terminal proof and never releases the charge.  An explicit
-        ``cancel_unproven is False`` together with proof fields is required.
+        ``cancel_unproven is False`` together with proof fields bound to the
+        accepted scheduler id is required.
         """
+        if not isinstance(scheduler_id, str) or not scheduler_id.strip():
+            return False
         for warning in getattr(outcome, "warnings", ()) or ():
             lowered_warning = str(warning).lower()
             if "cancel" in lowered_warning and any(
@@ -4028,9 +4031,9 @@ class Gateway:
             if record_sid is None:
                 record_sid = record.get("slurm_job_id")
             if (
-                scheduler_id is not None
-                and record_sid is not None
-                and str(record_sid).strip() != str(scheduler_id).strip()
+                record_sid is None
+                or isinstance(record_sid, bool)
+                or str(record_sid).strip() != scheduler_id.strip()
             ):
                 continue
             status = record.get("cancel_status")

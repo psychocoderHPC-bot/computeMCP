@@ -5879,3 +5879,63 @@ async def test_managed_submit_legacy_signature_selected_before_invocation(
     finally:
         await client.close()
         await env.gw.stop()
+
+
+@pytest.mark.parametrize("proof_sid", [None, "99999"])
+async def test_helper_inconclusive_cluster_mismatch_cancel_proof_bound_to_scheduler_id(
+    tmp_path, proof_sid
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        proof = {
+            "cancel_requested": True,
+            "cancel_status": "ok",
+            "cancel_code": "cancel_requested",
+            "cancel_unproven": False,
+        }
+        if proof_sid is not None:
+            proof["scheduler_id"] = proof_sid
+        return SimpleNamespace(
+            status="inconclusive",
+            code="cluster_mismatch",
+            records=[
+                {"scheduler_id": "77780", "cluster": "othercluster"},
+                proof,
+            ],
+        )
+
+    async def unavailable_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="unavailable", code="scancel_unavailable", records=()
+        )
+
+    transport.submit_plan = inconclusive_submit
+    transport.cancel_job = unavailable_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": f"cancel-proof-unbound-{proof_sid}",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        assert len(transport.cancel_calls) == 1
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "77780"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
+    finally:
+        await client.close()
+        await env.gw.stop()
