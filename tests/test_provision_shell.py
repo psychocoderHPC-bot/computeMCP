@@ -410,8 +410,10 @@ case "$CMD" in
             # Inherit descriptors like conmon: production code must close its locks.
             nohup python3 "$BANNER_BIN" "$PORT" >"$DIR/banner.out" 2>&1 </dev/null &
             echo "$!" > "$DIR/banner.pid"
-            nohup python3 "$BANNER_BIN" "$PUBLISHED" >"$DIR/banner-published.out" 2>&1 </dev/null &
-            echo "$!" > "$DIR/banner-published.pid"
+            if [ "$PUBLISHED" != "$PORT" ]; then
+                nohup python3 "$BANNER_BIN" "$PUBLISHED" >"$DIR/banner-published.out" 2>&1 </dev/null &
+                echo "$!" > "$DIR/banner-published.pid"
+            fi
             touch "$DIR/running"
         fi
         exit 0
@@ -1452,11 +1454,13 @@ def test_slurm_mode_settings_roundtrip_preserves_hook(tmp_path, stubs):
     """
     container_port = _free_port()
     forward_port = _free_port()
+    published_port = _published_port(container_port)
     workdir = tmp_path / "slurmhk"
     workdir.mkdir()
     storage = workdir / "storage"
 
     env = _base_env("slurmhk", storage, container_port)
+    env["DOCKER_STUB_PUBLISHED_PORT"] = str(published_port)
     env["COMPUTEMCP_FORWARD_PORT"] = str(forward_port)
     env["SLURM_STUB_LOG"] = str(workdir / "slurm.log")
     env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
