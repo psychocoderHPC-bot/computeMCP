@@ -3977,6 +3977,160 @@ async def test_canonical_stub_provision_command_never_runs_legacy_path(
         await env.gw.stop()
 
 
+def _route_only_failover_raw(
+    ssh_targets, *, interactive_auth: bool = False
+) -> dict:
+    raw = _route_only_stub_raw()
+    raw["targets"]["site"].pop("provision_command")
+    raw["targets"]["site"]["ssh_targets"] = list(ssh_targets)
+    raw["targets"]["site"]["interactive_auth"] = interactive_auth
+    return raw
+
+
+async def test_route_only_slurm_open_fails_over_to_second_ssh_target(tmp_path):
+    from compute_mcp.tunnel import TunnelError
+
+    raw = _route_only_failover_raw(["broken-route", "working-route"])
+    gw = Gateway(
+        parse_config(copy.deepcopy(raw)),
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    dialed: list[str] = []
+
+    async def opener(target, route, factor):
+        dialed.append(route)
+        if route == "broken-route":
+            raise TunnelError("route broken-route failed")
+        tunnel = FakeTunnel()
+        tunnel.route = route
+        tunnel.target = target
+        return tunnel
+
+    gw.route_opener = opener
+    try:
+        result = await gw.open_target("site")
+        assert dialed == ["broken-route", "working-route"]
+        runtime = gw.runtimes["site"]
+        assert runtime.state == "connected"
+        assert runtime.active_route == "working-route"
+        assert runtime.tunnel is not None
+        assert runtime.tunnel.route == "working-route"
+        assert result["active_route"] == "working-route"
+    finally:
+        await gw.stop()
+
+
+async def test_route_only_slurm_open_reports_last_route_error(tmp_path):
+    from compute_mcp.tunnel import TunnelError
+
+    raw = _route_only_failover_raw(["first-route", "second-route"])
+    gw = Gateway(
+        parse_config(copy.deepcopy(raw)),
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    dialed: list[str] = []
+
+    async def opener(target, route, factor):
+        dialed.append(route)
+        raise TunnelError(f"failure from {route}")
+
+    gw.route_opener = opener
+    try:
+        with pytest.raises(TunnelError, match="failure from second-route"):
+            await gw.open_target("site")
+        assert dialed == ["first-route", "second-route"]
+        runtime = gw.runtimes["site"]
+        assert runtime.state == "failed"
+        assert runtime.tunnel is None
+        assert runtime.last_error is not None
+        assert "failure from second-route" in runtime.last_error
+        assert "failure from first-route" not in runtime.last_error
+    finally:
+        await gw.stop()
+
+
+async def test_route_only_slurm_open_never_replays_consumed_factor_on_next_route(
+    tmp_path,
+):
+    from compute_mcp.tunnel import TunnelError
+
+    raw = _route_only_failover_raw(
+        ["first-route", "second-route"], interactive_auth=True
+    )
+    gw = Gateway(
+        parse_config(copy.deepcopy(raw)),
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    dialed: list[str] = []
+    prompters = []
+
+    async def opener(target, route, factor, *, prompter=None):
+        dialed.append(route)
+        prompters.append(prompter)
+        assert prompter is not None
+        assert await prompter("Password:", False) == "SECRET"
+        raise TunnelError(f"authentication failed on {route}")
+
+    gw.route_opener = opener
+    try:
+        with pytest.raises(
+            TunnelError, match="already used|refusing to replay"
+        ) as exc_info:
+            await gw.open_target("site", factor="SECRET")
+        assert dialed == ["first-route"]
+        assert len(prompters) == 1
+        assert "SECRET" not in str(exc_info.value)
+        runtime = gw.runtimes["site"]
+        assert runtime.state == "failed"
+        assert runtime.tunnel is None
+        assert "SECRET" not in (runtime.last_error or "")
+    finally:
+        await gw.stop()
+
+
+async def test_route_only_slurm_open_shares_prompter_before_factor_used(
+    tmp_path,
+):
+    from compute_mcp.tunnel import TunnelError
+
+    raw = _route_only_failover_raw(
+        ["unreachable-route", "working-route"], interactive_auth=True
+    )
+    gw = Gateway(
+        parse_config(copy.deepcopy(raw)),
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    prompters = []
+
+    async def opener(target, route, factor, *, prompter=None):
+        prompters.append(prompter)
+        if route == "unreachable-route":
+            raise TunnelError("route unreachable before prompt")
+        assert prompter is not None
+        assert await prompter("Password:", False) == "SECRET"
+        assert await prompter("Password:", False) is None
+        tunnel = FakeTunnel()
+        tunnel.route = route
+        tunnel.target = target
+        return tunnel
+
+    gw.route_opener = opener
+    try:
+        await gw.open_target("site", factor="SECRET")
+        assert len(prompters) == 2
+        assert prompters[0] is not None
+        assert prompters[0] is prompters[1]
+        runtime = gw.runtimes["site"]
+        assert runtime.state == "connected"
+        assert runtime.active_route == "working-route"
+    finally:
+        await gw.stop()
+
+
 async def test_shared_profile_fingerprint_detects_association_and_stage_conflict(
     tmp_path, monkeypatch
 ):
