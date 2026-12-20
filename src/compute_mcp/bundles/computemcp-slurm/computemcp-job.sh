@@ -119,6 +119,19 @@ mkdir -p "$STATE"
 exec 8>"$STATE/job-run.lock"
 flock -n 8 || { echo 'Another job is already using this state directory.' >&2; exit 1; }
 
+# Fence per-attempt runtime publication to THIS allocation attempt.  Slurm
+# requeue/preemption re-runs this batch script on the same per-job state
+# directory; a ready node or container port/endpoint left by the previous
+# (dead) attempt must never make observe/attach report the old node or dial
+# the old port after the new attempt starts.
+rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
+for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
+    "$STATE"/container.endpoint.tmp.*; do
+    [ -e "$_STALE_FILE" ] || continue
+    rm -f -- "$_STALE_FILE"
+done
+unset _STALE_FILE
+
 # Canonical fakeroot deployments serialize writers with an exclusive lifetime
 # lock on the job's selected private/shared writable sandbox.  A second job for
 # the same client/environment (or shared copy) is refused before any build or
@@ -170,10 +183,13 @@ fi
 READY="$STATE/ready"
 STARTED=0
 cleanup() {
-    rm -f "$READY"
+    rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
+        "$STATE/container.endpoint"
     if [ "$STARTED" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop || true
     fi
+    rm -f "$STATE/container.port" "$STATE/container.endpoint" \
+        "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT

@@ -644,6 +644,7 @@ select_home() {
         fi
         V2_BASE="$(expand_home_prefix "$V2_BASE")"
         HOST_HOME="$(resolve_home "$V2_BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
+        export COMPUTEMCP_HOST_HOME="$HOST_HOME"
         return 0
     fi
     # Preserve the previous host-home behavior when neither the new home base
@@ -654,10 +655,12 @@ select_home() {
         [ -z "$CLIENT_ID" ] && [ -z "$CLEAN_HOME" ]; then
         if [ "$HAVE_SLURM" != 1 ]; then
             HOST_HOME="${COMPUTEMCP_HOST_HOME:-$SYSTEM_DIR/home}"
+            export COMPUTEMCP_HOST_HOME="$HOST_HOME"
             return 0
         fi
         if [ -n "${COMPUTEMCP_HOST_HOME:-}" ]; then
             HOST_HOME="$COMPUTEMCP_HOST_HOME"
+            export COMPUTEMCP_HOST_HOME="$HOST_HOME"
             return 0
         fi
     fi
@@ -666,6 +669,7 @@ select_home() {
     BASE="$(expand_home_prefix "$BASE")"
     RESOLVED="$(resolve_home "$BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
     HOST_HOME="$RESOLVED"
+    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
 }
 
 # Re-export the resolved layout so computemcp-container.sh uses the same paths
@@ -1348,13 +1352,70 @@ ensure_jobid() {
     return 0
 }
 
+# Verify that a live PID really is THIS job's relay, not a recycled PID that
+# now belongs to another process (for example another job's relay using the
+# shared bundle script path).  The command line must name this relay script,
+# carry this job id and this state directory's ready file, and agree on the
+# federation cluster when one is tracked.
+relay_pid_owned() {
+    local PID="$1"
+    local -a ARGV=()
+    [[ "$PID" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$PID" 2>/dev/null || return 1
+    [ -r "/proc/$PID/cmdline" ] || return 1
+    mapfile -d '' -t ARGV < "/proc/$PID/cmdline" 2>/dev/null || return 1
+    local SCRIPT_OK=0 JOB_OK=0 READY_OK=0 CLUSTER_FOUND=0
+    local EXPECT_CLUSTER="${CLUSTER:-}"
+    local I=0 ARG VALUE
+    while (( I < ${#ARGV[@]} )); do
+        ARG="${ARGV[I]}"
+        case "$ARG" in
+            "$RELAY"|"$STATE/relay.py") SCRIPT_OK=1 ;;
+            "$STATE/relay.ready") READY_OK=1 ;;
+            --job-id)
+                if (( I + 1 < ${#ARGV[@]} )); then
+                    I=$((I + 1))
+                    [ "${ARGV[I]}" = "$JOB_ID" ] && JOB_OK=1
+                fi
+                ;;
+            --job-id=*)
+                [ "${ARG#--job-id=}" = "$JOB_ID" ] && JOB_OK=1
+                ;;
+            --ready-file)
+                if (( I + 1 < ${#ARGV[@]} )); then
+                    I=$((I + 1))
+                    [ "${ARGV[I]}" = "$STATE/relay.ready" ] && READY_OK=1
+                fi
+                ;;
+            --ready-file=*)
+                [ "${ARG#--ready-file=}" = "$STATE/relay.ready" ] && READY_OK=1
+                ;;
+            --cluster)
+                if (( I + 1 < ${#ARGV[@]} )); then
+                    I=$((I + 1))
+                    VALUE="${ARGV[I]}"
+                    [ "$VALUE" = "$EXPECT_CLUSTER" ] || return 1
+                    CLUSTER_FOUND=1
+                fi
+                ;;
+            --cluster=*)
+                VALUE="${ARG#--cluster=}"
+                [ "$VALUE" = "$EXPECT_CLUSTER" ] || return 1
+                CLUSTER_FOUND=1
+                ;;
+        esac
+        I=$((I + 1))
+    done
+    [ "$SCRIPT_OK" = 1 ] && [ "$JOB_OK" = 1 ] && [ "$READY_OK" = 1 ] || return 1
+    if [ -n "$EXPECT_CLUSTER" ] && [ "$CLUSTER_FOUND" != 1 ]; then
+        return 1
+    fi
+    return 0
+}
 relay_running() {
     local PID
     PID="$(cat "$STATE/relay.pid" 2>/dev/null || true)"
-    [[ "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null &&
-        [ -r "/proc/$PID/cmdline" ] &&
-        tr '\0' '\n' < "/proc/$PID/cmdline" |
-        grep -Fxq -e "$RELAY" -e "$STATE/relay.py"
+    relay_pid_owned "$PID"
 }
 relay_ready_port() {
     local LINE READY_PID READY_PORT
@@ -1365,9 +1426,14 @@ relay_ready_port() {
     printf '%s\n' "$READY_PORT"
 }
 stop_relay() {
-    if relay_running; then
-        kill "$(cat "$STATE/relay.pid")"
-        for (( I = 0; I < 50; I++ )); do relay_running || break; sleep 0.1; done
+    local PID
+    PID="$(cat "$STATE/relay.pid" 2>/dev/null || true)"
+    if relay_pid_owned "$PID"; then
+        kill "$PID" 2>/dev/null || true
+        for (( I = 0; I < 50; I++ )); do
+            relay_pid_owned "$PID" || break
+            sleep 0.1
+        done
     fi
     rm -f "$STATE/relay.pid" "$STATE/tunnel-job" "$STATE/relay.ready" "$STATE/relay.port"
 }
@@ -1405,9 +1471,13 @@ job_container_port() {
 # attach report (or dial) the dead allocation's endpoint.
 clear_stale_runtime_state() {
     local MARKER
+    stop_relay
     rm -f -- "$STATE/ready" "$STATE/container.port" \
-        "$STATE/container.endpoint" "$STATE/cancelled"
-    for MARKER in "$STATE"/ready.*; do
+        "$STATE/container.endpoint" "$STATE/cancelled" \
+        "$STATE/relay.pid" "$STATE/relay.ready" "$STATE/relay.port" \
+        "$STATE/tunnel-job"
+    for MARKER in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
+        "$STATE"/container.endpoint.tmp.*; do
         [ -e "$MARKER" ] || continue
         rm -f -- "$MARKER"
     done
@@ -1655,11 +1725,15 @@ observe_job() {
     printf 'STATE %s\n' "$STATE_NAME"
     [ -z "$JOBID" ] || printf 'SLURM_JOB_ID %s\n' "$JOBID"
     [ -z "$CLUSTER" ] || printf 'CLUSTER %s\n' "$CLUSTER"
-    if [ -s "$STATE/ready" ]; then
+    # Readiness files are per-attempt state.  Only report them when the
+    # scheduler confirms this allocation is RUNNING and ready, never while it
+    # is requeued/preempted (a stale old-attempt ready file would otherwise
+    # point observe at the dead node and port).
+    if [ "$STATE_NAME" = ready ] && [ -s "$STATE/ready" ]; then
         printf 'NODE %s\n' "$(head -n 1 "$STATE/ready")"
     fi
     local CPORT
-    if CPORT="$(job_container_port 2>/dev/null)"; then
+    if [ "$STATE_NAME" = ready ] && CPORT="$(job_container_port 2>/dev/null)"; then
         printf 'CONTAINER_PORT %s\n' "$CPORT"
     fi
     return 0
@@ -1692,7 +1766,12 @@ attach_job() {
             ready)
                 [ -n "$NODE" ] && break
                 ;;
-            pending|starting) ;;
+            pending|starting)
+                # A ready file from an earlier allocation attempt is stale
+                # while the scheduler is requeued/pending/starting; never let
+                # it survive a timeout and look like a ready node.
+                NODE=""
+                ;;
             terminal)
                 tail -n 60 "$STATE/slurm-$JOBID.log" >&2 2>/dev/null || true
                 echo "Job $JOBID is terminal ($RAW)." >&2

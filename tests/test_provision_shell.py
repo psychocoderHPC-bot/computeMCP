@@ -4961,6 +4961,213 @@ def test_submit_clears_stale_runtime_state(tmp_path, stubs, fake_slurm_env):
         assert not (jobdir / name).exists(), name
 
 
+def test_direct_submit_reexports_selected_host_home(tmp_path, stubs):
+    """Direct submit passes the selected (not inherited stale) home to container.sh."""
+    workdir = tmp_path / "directhome"
+    workdir.mkdir()
+    storage = workdir / "storage"
+    bundle = workdir / "bundle"
+    bundle.mkdir()
+    shutil.copy2(PROVISION, bundle / "computemcp-provision.sh")
+    log = workdir / "container-home.log"
+    container = bundle / "computemcp-container.sh"
+    container.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s|%s\\n' \"${{1:-}}\" \"${{COMPUTEMCP_HOST_HOME:-}}\" >> {log}\n"
+        "case \"${1:-}\" in\n"
+        "  build|configure) exit 0 ;;\n"
+        "  start)\n"
+        "    printf '127.0.0.1:%s\\n' \"$COMPUTEMCP_CONTAINER_PORT\" > \"$COMPUTEMCP_STATE_DIR/container.endpoint\"\n"
+        "    printf '%s\\n' \"$COMPUTEMCP_CONTAINER_PORT\" > \"$COMPUTEMCP_STATE_DIR/container.port\"\n"
+        "    exit 0 ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    container.chmod(0o755)
+    port = _free_port()
+    env = _base_env("directhome", storage, port)
+    env["PATH"] = stubs.direct.shell_path
+    env["COMPUTEMCP_JOB_KIND"] = "private"
+    env["COMPUTEMCP_CLIENT_ID"] = "alice"
+    stale_home = workdir / "inherited-stale-home"
+    env["COMPUTEMCP_HOST_HOME"] = str(stale_home)
+
+    result = subprocess.run(
+        ["bash", str(bundle / "computemcp-provision.sh"), "submit", "dhome"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=workdir,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    expected = (storage / "directhome" / "home" / "agents" / "alice").resolve()
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert lines, result.stderr
+    for line in lines:
+        action, seen = line.split("|", 1)
+        assert seen == str(expected), (action, seen, expected)
+        assert seen != str(stale_home)
+    assert f"ENDPOINT 127.0.0.1:{port}" in result.stdout, result.stdout
+
+
+def _spawn_relay(relay_script: Path, args: list[str], cwd: Path):
+    env = dict(os.environ)
+    env["COMPUTEMCP_CONTAINER_PORT"] = "2222"
+    env["COMPUTEMCP_CPU_BIND"] = "none"
+    return subprocess.Popen(
+        ["python3", str(relay_script), *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def _wait_file(path: Path, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _kill_proc(proc) -> None:
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+def test_submit_stops_stale_relay_and_removes_endpoint_files(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A re-submit stops the old relay and removes its PID/ready/port/tunnel state."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "staleflow", job_id="stale"
+    )
+    jobdir = _job_dir(storage, "staleflow", "stale")
+    jobdir.mkdir(parents=True, exist_ok=True)
+    ready = jobdir / "relay.ready"
+    proc = _spawn_relay(
+        BUNDLE_DIR / "computemcp-relay.py",
+        [
+            "--job-id", "stale",
+            "--ready-file", str(ready),
+            "0", "4242", "fake-node",
+        ],
+        workdir,
+    )
+    try:
+        assert _wait_file(ready), "relay did not start"
+        (jobdir / "relay.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+        (jobdir / "relay.port").write_text("33333\n", encoding="utf-8")
+        (jobdir / "tunnel-job").write_text(
+            "default 4242 fake-node 33333 2222\n", encoding="utf-8"
+        )
+        stale = {
+            "ready": "dead-node\n",
+            "container.port": "23456\n",
+            "container.endpoint": "127.0.0.1:23456\n",
+            "ready.ABC123": "dead-node\n",
+            "cancelled": "cancelled\n",
+        }
+        for name, value in stale.items():
+            (jobdir / name).write_text(value, encoding="utf-8")
+
+        result = _run_provision(env, workdir, "submit", "stale")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        proc.wait(timeout=5)
+        for name in list(stale) + [
+            "relay.pid", "relay.ready", "relay.port", "tunnel-job"
+        ]:
+            assert not (jobdir / name).exists(), name
+    finally:
+        _kill_proc(proc)
+
+
+def test_detach_does_not_kill_recycled_pid_of_other_job_relay(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Ownership checks keep relay_running/stop_relay from killing another job's relay."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "relayown", job_id="own"
+    )
+    jobdir = _job_dir(storage, "relayown", "own")
+    other_dir = _job_dir(storage, "relayown", "other")
+    other_dir.mkdir(parents=True, exist_ok=True)
+    other_ready = other_dir / "relay.ready"
+    proc = _spawn_relay(
+        BUNDLE_DIR / "computemcp-relay.py",
+        [
+            "--job-id", "other",
+            "--cluster", fake_slurm_env.cluster,
+            "--ready-file", str(other_ready),
+            "0", "9999", "other-node",
+        ],
+        workdir,
+    )
+    try:
+        assert _wait_file(other_ready), "other relay did not start"
+        submit = _run_provision(env, workdir, "submit", "own")
+        assert submit.returncode == 0, submit.stderr
+        # Recycled PID: own relay.pid now names the other job's live relay.
+        (jobdir / "relay.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+        (jobdir / "relay.ready").write_text("0 1\n", encoding="utf-8")
+        detach = _run_provision(env, workdir, "detach", "own")
+        assert detach.returncode == 0, detach.stderr
+        time.sleep(0.3)
+        assert proc.poll() is None, "detach killed another job's relay"
+        assert not (jobdir / "relay.pid").exists()
+        assert not (jobdir / "relay.ready").exists()
+    finally:
+        _kill_proc(proc)
+
+
+def test_observe_and_attach_ignore_stale_ready_while_job_is_requeued(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Stale old-attempt ready/port is not reported or attached while requeued."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "requeuestale", job_id="rq"
+    )
+    jobdir = _job_dir(storage, "requeuestale", "rq")
+    assert _run_provision(env, workdir, "submit", "rq").returncode == 0
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    (jobdir / "ready").write_text("dead-node\n", encoding="utf-8")
+    (jobdir / "container.port").write_text("23456\n", encoding="utf-8")
+    (jobdir / "container.endpoint").write_text(
+        "127.0.0.1:23456\n", encoding="utf-8"
+    )
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["state"] = "REQUEUED"
+    fake_slurm_env.queue_path.write_text(json.dumps(queue), encoding="utf-8")
+
+    observed = _run_provision(env, workdir, "observe", "rq")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE starting" in observed.stdout, observed.stdout
+    assert "NODE " not in observed.stdout, observed.stdout
+    assert "CONTAINER_PORT " not in observed.stdout, observed.stdout
+
+    attach_env = dict(env)
+    attach_env["COMPUTEMCP_WAIT_SECONDS"] = "1"
+    attached = _run_provision(attach_env, workdir, "attach", "rq")
+    assert attached.returncode != 0, attached.stdout
+    assert "timed out" in (attached.stdout + attached.stderr).lower(), (
+        attached.stdout,
+        attached.stderr,
+    )
+    assert not (jobdir / "relay.ready").exists()
+
+
 def test_observe_and_attach_agree_on_non_terminal_states(
     tmp_path, stubs, fake_slurm_env
 ):
@@ -6077,6 +6284,111 @@ def test_sacct_ambiguous_duplicate_rows_fail_closed(
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
     )
+
+
+def test_job_sh_clears_stale_attempt_state_before_container_start(tmp_path):
+    """A restarted batch job fences ready/port/endpoint to the new attempt."""
+    state = tmp_path / "state"
+    state.mkdir()
+    for name, value in (
+        ("ready", "old-node\n"),
+        ("ready.OLD123", "old-node\n"),
+        ("container.port", "23456\n"),
+        ("container.endpoint", "127.0.0.1:23456\n"),
+    ):
+        (state / name).write_text(value, encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    marker = tmp_path / "container-observed"
+    container = bundle / "computemcp-container.sh"
+    container.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"${1:-}\" = start ]; then\n"
+        f"  printf '%s\\n' \"$1\" > {marker}\n"
+        "  for name in ready ready.OLD123 container.port container.endpoint; do\n"
+        "    if [ -e \"$COMPUTEMCP_STATE_DIR/$name\" ]; then\n"
+        f"      printf '%s\\n' \"$name\" >> {marker}\n"
+        "    fi\n"
+        "  done\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    container.chmod(0o755)
+    settings = tmp_path / "settings"
+    settings.write_text(
+        "\n".join(
+            [
+                f"export COMPUTEMCP_STATE_DIR={_shell_quote(str(state))}",
+                f"export COMPUTEMCP_BUNDLE_DIR={_shell_quote(str(bundle))}",
+                "export COMPUTEMCP_HOST_HOME=" + _shell_quote(str(tmp_path / "home")),
+                "export COMPUTEMCP_ROOT_MODE='clean'",
+                "export COMPUTEMCP_CONTAINER_RUNTIME='apptainer'",
+                "export COMPUTEMCP_CONTAINER_PORT=2222",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {"PATH": "/usr/bin:/bin", "SLURM_JOB_ID": "9201"}
+    result = subprocess.run(
+        ["bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, result.stdout
+    assert marker.read_text(encoding="utf-8").splitlines() == ["start"]
+
+
+def test_job_sh_cleanup_removes_runtime_publication(tmp_path):
+    """Normal/failed exit cleans ready plus container port/endpoint files."""
+    state = tmp_path / "state"
+    state.mkdir()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    port = _free_port()
+    container = bundle / "computemcp-container.sh"
+    container.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' {port} > \"$COMPUTEMCP_STATE_DIR/container.port\"\n"
+        f"printf '127.0.0.1:%s\\n' {port} > \"$COMPUTEMCP_STATE_DIR/container.endpoint\"\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    container.chmod(0o755)
+    settings = tmp_path / "settings"
+    settings.write_text(
+        "\n".join(
+            [
+                f"export COMPUTEMCP_STATE_DIR={_shell_quote(str(state))}",
+                f"export COMPUTEMCP_BUNDLE_DIR={_shell_quote(str(bundle))}",
+                "export COMPUTEMCP_HOST_HOME=" + _shell_quote(str(tmp_path / "home")),
+                "export COMPUTEMCP_ROOT_MODE='clean'",
+                "export COMPUTEMCP_CONTAINER_RUNTIME='apptainer'",
+                "export COMPUTEMCP_CONTAINER_PORT=2222",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {"PATH": "/usr/bin:/bin", "SLURM_JOB_ID": "9202"}
+    result = subprocess.run(
+        ["bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, result.stdout
+    assert not (state / "ready").exists()
+    assert not (state / "container.port").exists()
+    assert not (state / "container.endpoint").exists()
 
 
 def test_job_sh_recovers_home_user_before_compute_hook(tmp_path):
