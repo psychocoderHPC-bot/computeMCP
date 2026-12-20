@@ -967,7 +967,7 @@ def test_render_direct_target_omits_tunnel_only_defaults():
 
 def _bootstrap_answers(job_transport="direct"):
     return [
-        "127.0.0.1", "2222", "y",              # server + enrollment
+        "127.0.0.1", "2222", "",               # server + enrollment (default on)
         "y",                                   # set up a target
         "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k",
         "SHA256:" + "a" * 40,                  # fingerprint pins verification
@@ -1179,10 +1179,20 @@ def test_bootstrap_omits_slurm_account_when_empty(tmp_path):
 
 def test_bootstrap_enables_enrollment_by_default(tmp_path):
     config_path = tmp_path / "config.toml"
-    run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))
+    output: list[str] = []
+    run_bootstrap(
+        config_path,
+        wizard=Wizard(
+            answers=_bootstrap_answers(), terminal=False, print_fn=output.append
+        ),
+    )
     cfg = load_config(config_path)
     assert cfg.server.allow_enrollment is True
     assert "allow_enrollment = true" in config_path.read_text()
+    prompt_text = "\n".join(output)
+    assert "enabled by default" in prompt_text
+    assert "approval stays manual" in prompt_text
+    assert "[server] allow_enrollment" in prompt_text
 
 
 def test_bootstrap_can_disable_enrollment(tmp_path):
