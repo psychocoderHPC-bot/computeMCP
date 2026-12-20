@@ -626,7 +626,10 @@ has_vendor() {
     return 1
 }
 
-# Wait until a TCP endpoint serves an SSH banner; used by start.
+# Wait until a TCP endpoint serves an SSH banner; used by start.  One
+# wall-clock deadline bounds the whole wait, including reads: a server that
+# dribbles bytes without completing a valid banner cannot keep the read alive
+# past SSH_WAIT_SECONDS.
 wait_for_banner() {
     local HOST="$1" PORT="$2"
     python3 - "$HOST" "$PORT" "$SSH_WAIT_SECONDS" <<'PY'
@@ -636,19 +639,49 @@ import time
 
 host, port, timeout = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 deadline = time.monotonic() + timeout
-while time.monotonic() < deadline:
+
+
+def time_left():
+    return deadline - time.monotonic()
+
+
+while time_left() > 0:
     try:
-        with socket.create_connection((host, port), timeout=2) as conn:
-            with conn.makefile("rb") as stream:
-                for _ in range(20):
-                    line = stream.readline(4096)
+        with socket.create_connection(
+            (host, port), timeout=max(0.05, min(2.0, time_left()))
+        ) as conn:
+            buffer = b""
+            lines = 0
+            while time_left() > 0 and lines < 20:
+                conn.settimeout(max(0.05, min(2.0, time_left())))
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    if buffer.startswith(b"SSH-"):
+                        raise SystemExit(0)
+                    break
+                buffer += chunk
+                while lines < 20:
+                    newline = buffer.find(b"\n")
+                    if newline >= 0:
+                        line = buffer[:newline]
+                        buffer = buffer[newline + 1:]
+                    elif len(buffer) >= 4096:
+                        line = buffer[:4096]
+                        buffer = buffer[4096:]
+                    else:
+                        break
+                    lines += 1
                     if line.startswith(b"SSH-"):
                         raise SystemExit(0)
-                    if not line:
-                        break
     except OSError:
         pass
-    time.sleep(1)
+    left = time_left()
+    if left <= 0:
+        break
+    time.sleep(min(1.0, left))
 raise SystemExit("Container SSH server did not become ready on port %d" % port)
 PY
 }
@@ -721,12 +754,19 @@ canonical_arch() {
 }
 
 # Canonicalize this node's architecture.  Honors COMPUTEMCP_NODE_ARCH when it
-# is a recognized token; otherwise falls back to ``uname -m``.
+# is a recognized token; an invalid override is ignored with a warning and
+# falls back to ``uname -m``.
 node_arch() {
-    local RAW="${COMPUTEMCP_NODE_ARCH:-}"
-    if [ -z "$RAW" ]; then
-        RAW="$(uname -m 2>/dev/null || true)"
+    local RAW="${COMPUTEMCP_NODE_ARCH:-}" NORMALIZED
+    if [ -n "$RAW" ]; then
+        NORMALIZED="$(canonical_arch "$RAW")"
+        if [ -n "$NORMALIZED" ]; then
+            printf '%s' "$NORMALIZED"
+            return 0
+        fi
+        echo "WARNING: ignoring invalid COMPUTEMCP_NODE_ARCH='$RAW'; using uname -m." >&2
     fi
+    RAW="$(uname -m 2>/dev/null || true)"
     canonical_arch "$RAW"
 }
 
@@ -881,7 +921,17 @@ dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key
 chmod 600 /etc/dropbear/dropbear_ed25519_host_key
 CONTAINER_SETUP
 DEF
-    apptainer build --fakeroot --sandbox "$SANDBOX" "$DEF"
+    local BUILD_STATUS=0
+    apptainer build --fakeroot --sandbox "$SANDBOX" "$DEF" || BUILD_STATUS=$?
+    if [ "$BUILD_STATUS" -ne 0 ]; then
+        rm -f -- "$DEF"
+        trap - EXIT
+        if [ -n "$SANDBOX" ]; then
+            rm -rf -- "$SANDBOX"
+        fi
+        echo "Apptainer build failed (status $BUILD_STATUS); removed partial sandbox $SANDBOX." >&2
+        return "$BUILD_STATUS"
+    fi
     rm -f -- "$DEF"
     trap - EXIT
 }

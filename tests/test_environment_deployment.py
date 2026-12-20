@@ -114,7 +114,7 @@ def _write_tool(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _make_tools(tmp_path: Path, *, exec_fail: bool = False):
+def _make_tools(tmp_path: Path, *, exec_fail: bool = False, build_fail: bool = False):
     bindir = tmp_path / "fakebin"
     bindir.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "apptainer.log"
@@ -152,6 +152,7 @@ def _make_tools(tmp_path: Path, *, exec_fail: bool = False):
                 printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
                 printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
                 printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                if [ "{1 if build_fail else 0}" = 1 ]; then exit 3; fi
                 exit 0 ;;
               exec)
                 if [ "{1 if exec_fail else 0}" = 1 ]; then exit 1; fi
@@ -695,6 +696,35 @@ def test_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
     )
     assert arch.returncode != 0
     assert "architecture" in arch.stderr.lower()
+
+
+def test_fakeroot_build_failure_is_not_promoted(tmp_path):
+    """A failed apptainer build in the conditional staging path must fail.
+
+    ``v2_fakeroot_prepare`` calls ``apptainer_build`` inside ``if !``, where
+    bash suppresses errexit for the whole function body.  The build status must
+    be checked explicitly, the staged partial sandbox removed, and no image
+    generation published even when the failed stub left a complete tree.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path, build_fail=True)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="build-fail"
+    )
+    prepared = _prepare(env, tmp_path, "build-fail")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "Apptainer build failed" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
 
 
 def test_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):

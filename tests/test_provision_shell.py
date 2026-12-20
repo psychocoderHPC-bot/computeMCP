@@ -243,6 +243,34 @@ with socket.socket() as listener:
         threading.Thread(target=serve, args=(conn,), daemon=True).start()
 '''
 
+DRIBBLE_BANNER_SERVER = '''#!/usr/bin/env python3
+"""TCP server that dribbles bytes forever without sending an SSH banner."""
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+
+
+def serve(conn):
+    try:
+        with conn:
+            while True:
+                conn.sendall(b"x")
+                time.sleep(0.1)
+    except OSError:
+        pass
+
+
+with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(16)
+    while True:
+        conn, _ = listener.accept()
+        serve(conn)
+'''
+
 CONNECT_BRIDGE = '''#!/usr/bin/env python3
 """Bridge stdin/stdout to 127.0.0.1:<port> (the srun --connect relay step)."""
 import socket
@@ -2686,6 +2714,9 @@ def _run_apptainer_start(
     node_arch: str,
     ssh_user: str = "ubuntu",
     endianness: str = "little",
+    ssh_wait_seconds: int = 2,
+    dribble_banner: bool = False,
+    timeout: int = 60,
 ) -> tuple[subprocess.CompletedProcess, Path]:
     """Configure a fake sandbox, give ``bin/sh`` an ELF machine, then ``start``.
 
@@ -2702,11 +2733,24 @@ def _run_apptainer_start(
 
     stub = root / "bin" / "apptainer"
     calls = root / "apptainer-calls.log"
-    stub.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\nexit 0\n",
-        encoding="utf-8",
-    )
+    if dribble_banner:
+        dribbler = root / "dribble_banner.py"
+        dribbler.write_text(DRIBBLE_BANNER_SERVER, encoding="utf-8")
+        stub_body = (
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> '{calls}'\n"
+            'if [ "$1" = instance ] && [ "$2" = start ]; then\n'
+            f'  PORT="$(cat "$COMPUTEMCP_STATE_DIR/runtime/container.port")"\n'
+            f'  nohup python3 "{dribbler}" "$PORT" >/dev/null 2>&1 </dev/null &\n'
+            '  echo "$!" > "$COMPUTEMCP_STATE_DIR/runtime/dribble.pid"\n'
+            'fi\n'
+            "exit 0\n"
+        )
+    else:
+        stub_body = f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\nexit 0\n"
+    stub.write_text(stub_body, encoding="utf-8")
 
+    state = root / "storage" / "archtest" / "state"
     env = dict(os.environ)
     env.update(
         {
@@ -2714,10 +2758,11 @@ def _run_apptainer_start(
             "COMPUTEMCP_SYSTEM": "archtest",
             "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
             "COMPUTEMCP_HOST_HOME": str(host_home),
+            "COMPUTEMCP_STATE_DIR": str(state),
             "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
             "COMPUTEMCP_STORAGE_ROOT": str(root / "storage"),
             "COMPUTEMCP_SSH_USER": ssh_user,
-            "COMPUTEMCP_SSH_WAIT_SECONDS": "2",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": str(ssh_wait_seconds),
             "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
             "COMPUTEMCP_NODE_ARCH": node_arch,
         }
@@ -2727,7 +2772,7 @@ def _run_apptainer_start(
         ["bash", str(CONTAINER), "start"],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout,
         env=env,
         cwd=root,
     )
@@ -2815,6 +2860,59 @@ def test_apptainer_start_rejects_big_endian_arch_mismatch(tmp_path):
     assert "exec format error" in result.stderr, result.stderr
     calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
     assert "instance start" not in calls_text, calls_text
+
+
+def test_apptainer_start_ignores_invalid_node_arch_override(tmp_path):
+    """An invalid COMPUTEMCP_NODE_ARCH is not trusted as the node identity.
+
+    The override must be validated through canonical_arch; garbage falls back to
+    the real ``uname -m`` so a mismatched sandbox is still rejected instead of
+    the architecture check being silently skipped.
+    """
+    machine = os.uname().machine.lower()
+    if machine in ("x86_64", "amd64"):
+        sandbox_machine = 0xB7
+        expected_node_arch = "x86_64"
+    elif machine in ("aarch64", "arm64"):
+        sandbox_machine = 0x3E
+        expected_node_arch = "aarch64"
+    else:
+        pytest.skip(f"no ELF stub mapping for host architecture {machine!r}")
+
+    result, calls = _run_apptainer_start(
+        tmp_path,
+        sandbox_sh_machine=sandbox_machine,
+        node_arch="not-a-real-arch",
+    )
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "does not match" in result.stderr, result.stderr
+    assert expected_node_arch in result.stderr, result.stderr
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" not in calls_text, calls_text
+
+
+def test_apptainer_wait_for_banner_enforces_wall_clock_deadline(tmp_path):
+    """Dribbled bytes must not extend the banner read past SSH_WAIT_SECONDS."""
+    state = tmp_path / "apptainer" / "storage" / "archtest" / "state"
+    started = time.monotonic()
+    try:
+        result, _ = _run_apptainer_start(
+            tmp_path,
+            sandbox_sh_machine=0x3E,
+            node_arch="x86_64",
+            ssh_wait_seconds=2,
+            dribble_banner=True,
+            timeout=15,
+        )
+    finally:
+        pidfile = state / "runtime" / "dribble.pid"
+        if pidfile.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pidfile.read_text(encoding="utf-8").strip()), 15)
+    elapsed = time.monotonic() - started
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "Container SSH server did not become ready" in result.stderr, result.stderr
+    assert elapsed < 10, f"banner wait ignored its wall-clock deadline: {elapsed:.1f}s"
 
 
 def test_batch_job_start_rejects_stale_login_arch_sandbox(tmp_path):
@@ -2946,7 +3044,11 @@ def test_batch_job_start_rejects_stale_login_arch_sandbox(tmp_path):
 
 
 def _run_apptainer_build(
-    tmp_path: Path, image: str
+    tmp_path: Path,
+    image: str,
+    *,
+    build_exit: int = 0,
+    partial_sandbox: bool = False,
 ) -> tuple[subprocess.CompletedProcess, Path]:
     """Run the real ``apptainer_build`` with an argv/def-capturing stub.
 
@@ -2960,12 +3062,27 @@ def _run_apptainer_build(
     def_capture = root / "definition"
     calls = root / "apptainer.log"
     stub = bin_dir / "apptainer"
+    partial = (
+        "  SANDBOX_PATH=''\n"
+        "  PREV=''\n"
+        "  for ARG in \"$@\"; do\n"
+        "    [ \"$PREV\" = '--sandbox' ] && SANDBOX_PATH=\"$ARG\"\n"
+        "    PREV=\"$ARG\"\n"
+        "  done\n"
+        "  [ -n \"$SANDBOX_PATH\" ] && mkdir -p \"$SANDBOX_PATH/partial\"\n"
+        if partial_sandbox
+        else ""
+    )
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f"printf 'apptainer %s\\n' \"$*\" >> '{calls}'\n"
-        "# The definition path is the final argv element of ``apptainer build``.\n"
-        "for LAST in \"$@\"; do :; done\n"
-        f"[ -f \"$LAST\" ] && cp -- \"$LAST\" '{def_capture}'\n"
+        "if [ \"$1\" = build ]; then\n"
+        "  # The definition path is the final argv element of ``apptainer build``.\n"
+        "  for LAST in \"$@\"; do :; done\n"
+        f"  [ -f \"$LAST\" ] && cp -- \"$LAST\" '{def_capture}'\n"
+        + partial
+        + f"  exit {build_exit}\n"
+        "fi\n"
         "exit 0\n",
         encoding="utf-8",
     )
@@ -3039,6 +3156,20 @@ def test_apptainer_build_leaves_unsupported_scheme_untouched(tmp_path):
     result, _ = _run_apptainer_build(tmp_path, "oras://ghcr.io/org/img:tag")
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "must use docker://" in result.stderr, result.stderr
+
+
+def test_apptainer_build_failure_removes_partial_sandbox(tmp_path):
+    """A failed build must exit non-zero and leave no sandbox behind."""
+    result, _ = _run_apptainer_build(
+        tmp_path,
+        "docker://ubuntu:24.04",
+        build_exit=7,
+        partial_sandbox=True,
+    )
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "Apptainer build failed" in result.stderr, result.stderr
+    sandbox = tmp_path / "appbuild" / "sandbox"
+    assert not sandbox.exists(), "failed apptainer build promoted a partial sandbox"
 
 
 def test_docker_build_collapses_doubled_docker_prefix(tmp_path, stubs):
