@@ -1307,6 +1307,40 @@ async def test_binding_parser_gate_missing_or_malformed_capability_fails_closed(
         await gw.stop()
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    [None, 1, ["squeue-binding-v4"]],
+    ids=["none", "int", "list"],
+)
+async def test_binding_parser_gate_rejects_non_string_advertised_versions(
+    tmp_path, bad_value
+):
+    transport = ScriptedManagedTransport()
+    gw, record = await _submitted_managed_record(
+        tmp_path, transport, f"parser-non-string-{type(bad_value).__name__}"
+    )
+    try:
+        original_capabilities = transport.capabilities
+
+        def malformed_capabilities(target=None):
+            raw = original_capabilities(target)
+            raw["parser_versions"] = {
+                "squeue_binding": bad_value,
+                "sacct_binding": "sacct-binding-v4",
+            }
+            return raw
+
+        transport.capabilities = malformed_capabilities
+        observes_before = len(transport.ops("OBSERVE"))
+        observation = await gw._managed_observe_dispatch(record)
+        assert observation.status == "unavailable"
+        assert observation.code == "unsupported_capability"
+        assert observation.state is None
+        assert len(transport.ops("OBSERVE")) == observes_before
+    finally:
+        await gw.stop()
+
+
 async def test_binding_parser_gate_rejects_stale_parser_with_single_capability_fetch(
     tmp_path,
 ):

@@ -10448,7 +10448,7 @@ class Gateway:
             )
         parser_versions = raw.get("parser_versions")
         raw["parser_versions"] = (
-            {str(k): str(v) for k, v in parser_versions.items()}
+            dict(parser_versions)
             if isinstance(parser_versions, Mapping)
             else {}
         )
