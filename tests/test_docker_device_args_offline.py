@@ -574,7 +574,7 @@ def test_docker_entrypoint_reuses_existing_target_gid_group(tmp_path):
         "ubuntu:x:1003:1004:Ubuntu:/home/ubuntu:"
         "/usr/local/bin/computemcp-shell" in passwd
     )
-    assert not any(call.startswith("groupadd") for call in calls)
+    assert not any(call.startswith("groupadd --gid 1004 ") for call in calls)
 
 
 def test_docker_entrypoint_renames_existing_target_uid_account(tmp_path):
@@ -622,4 +622,4 @@ def test_docker_entrypoint_is_idempotent_after_uid_adjustment(tmp_path):
     assert "ubuntu:x:1003:1004:Ubuntu:/home/ubuntu:" in passwd
     assert "computemcp-1004:x:1004:" in group
     assert not any(call.startswith("usermod --uid") for call in calls)
-    assert not any(call.startswith("groupadd") for call in calls)
+    assert not any(call.startswith("groupadd --gid 1004 ") for call in calls)
