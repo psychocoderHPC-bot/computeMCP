@@ -1861,6 +1861,65 @@ async def test_presets_draft_denies_alias_selectors_and_emits_no_presets(tmp_pat
     assert not (root_dir / "systems").exists()
 
 
+async def test_preset_fallback_resolves_inherits_chain_for_alias_authorization(
+    tmp_path,
+):
+    env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
+    config = env.snapshot.config
+    raw_view = config.raw
+    raw_view["presets"] = {
+        "rosi-base": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+        },
+        "rosi-child": {"inherits": "rosi-base"},
+    }
+    raw_view["clients"]["alpaka"]["presets"] = {
+        "rosi-child": {"max-jobs": 1}
+    }
+
+    with pytest.raises(PolicyError) as granted_raw:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi-child",
+            "q-v100",
+            "alias-child-raw",
+            now=env.clock.now(),
+        )
+    assert granted_raw.value.code == "operation_denied"
+    with pytest.raises(PolicyError) as ungranted_raw:
+        await env.service.create(
+            env.snapshot,
+            "restricted",
+            "rosi-child",
+            "q-v100",
+            "alias-child-raw-restricted",
+            now=env.clock.now(),
+        )
+    assert ungranted_raw.value.code == "not_found"
+
+    from compute_mcp import presets as presets_module
+
+    definitions = presets_module.parse_preset_definitions_v2(
+        copy.deepcopy(raw_view["presets"]),
+        real_target_names=frozenset(config.targets),
+    )
+    object.__setattr__(config, "preset_definitions", definitions)
+    raw_view.pop("presets", None)
+    with pytest.raises(PolicyError) as granted_defs:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi-child",
+            "q-v100",
+            "alias-child-defs",
+            now=env.clock.now(),
+        )
+    assert granted_defs.value.code == "operation_denied"
+
+
 def test_presets_installer_include_insert_preserves_root_tables_and_comments():
     original = (
         "# operator header\n"

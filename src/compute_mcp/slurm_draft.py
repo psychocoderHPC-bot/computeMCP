@@ -721,6 +721,25 @@ def _preset_alias_names(snapshot: PolicySnapshot) -> set[str]:
     return names
 
 
+def _raw_preset_target(raw_presets: Mapping, alias: str) -> object:
+    """Resolve the root target of a raw preset definition through ``inherits``."""
+    seen: set[str] = set()
+    current = alias
+    while current not in seen and len(seen) < 16:
+        seen.add(current)
+        raw_def = raw_presets.get(current)
+        if not isinstance(raw_def, Mapping):
+            return None
+        target = raw_def.get("target")
+        if isinstance(target, str) and target:
+            return target
+        inherits = raw_def.get("inherits")
+        if not isinstance(inherits, str) or not inherits:
+            return None
+        current = inherits
+    return None
+
+
 def _client_preset_alias_authorized(
     snapshot: PolicySnapshot, principal: str, alias: str
 ) -> bool:
@@ -754,15 +773,38 @@ def _client_preset_alias_authorized(
     config = getattr(snapshot, "config", None)
     resolved_target: object = None
     config_defs = getattr(config, "preset_definitions", None)
-    if isinstance(config_defs, Mapping) and alias in config_defs:
-        resolved_target = getattr(config_defs[alias], "target", None)
+    has_config_definition = (
+        isinstance(config_defs, Mapping) and alias in config_defs
+    )
+    if has_config_definition:
+        definition = config_defs[alias]
+        direct_target = getattr(definition, "target", None)
+        if direct_target is None and isinstance(definition, Mapping):
+            direct_target = definition.get("target")
+        if isinstance(direct_target, str) and direct_target:
+            resolved_target = direct_target
+        else:
+            from .presets import resolve_preset_definitions
+
+            try:
+                resolved_defs = resolve_preset_definitions(config_defs)
+            except Exception:  # noqa: BLE001 - fail closed on broken definitions
+                return False
+            resolved = (
+                resolved_defs.get(alias)
+                if isinstance(resolved_defs, Mapping)
+                else None
+            )
+            resolved_target = getattr(resolved, "target", None)
     raw = getattr(config, "raw", None)
-    if resolved_target is None and isinstance(raw, Mapping):
+    if (
+        not has_config_definition
+        and not isinstance(resolved_target, str)
+        and isinstance(raw, Mapping)
+    ):
         raw_presets = raw.get("presets")
         if isinstance(raw_presets, Mapping):
-            raw_def = raw_presets.get(alias)
-            if isinstance(raw_def, Mapping):
-                resolved_target = raw_def.get("target")
+            resolved_target = _raw_preset_target(raw_presets, alias)
     if not isinstance(resolved_target, str) or not resolved_target:
         return False
     max_jobs: object = None
