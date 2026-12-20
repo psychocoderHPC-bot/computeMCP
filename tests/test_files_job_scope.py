@@ -680,3 +680,54 @@ async def test_gateway_sftp_transport_failure_remains_bounded_502(monkeypatch):
     finally:
         await client.close()
         await gw.stop()
+
+
+
+@pytest.mark.parametrize("reported_size", [0, None])
+async def test_inline_read_bounds_bytes_actually_read(reported_size):
+    """Stat size is only a hint; zero-size/growing streams still stay bounded."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/stream"] = b"0123456789"
+
+    async def lying_stat(path):
+        sftp.calls.append(("stat", path))
+        return _Attrs(reported_size, stat_module.S_IFREG | 0o644)
+
+    sftp.stat = lying_stat
+    with pytest.raises(SSHError):
+        await harness.service.read("A", "/stream", max_bytes=4)
+    assert any(call[0] == "open" for call in sftp.calls)
+
+
+async def test_inline_read_stops_on_unbounded_growing_stream():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/grow"] = b""
+
+    class GrowingHandle:
+        def __init__(self):
+            self.reads = 0
+
+        async def __aenter__(self):
+            sftp.calls.append(("open", "/grow", "rb"))
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def read(self, size=-1):
+            self.reads += 1
+            return b"xx"
+
+    handle = GrowingHandle()
+
+    async def lying_stat(path):
+        sftp.calls.append(("stat", path))
+        return _Attrs(0, stat_module.S_IFREG | 0o644)
+
+    sftp.stat = lying_stat
+    sftp.open = lambda path, mode="rb": handle
+    with pytest.raises(SSHError):
+        await harness.service.read("A", "/grow", max_bytes=5)
+    assert handle.reads <= 4

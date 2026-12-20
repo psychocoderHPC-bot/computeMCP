@@ -96,11 +96,42 @@ def _sftp_error(exc: Exception) -> SSHError:
     return SSHError(f"file operation failed: {exc}")
 
 
-async def read(sftp: asyncssh.SFTPClient, path: str) -> tuple[bytes, dict]:
+async def _read_bounded(handle: Any, max_bytes: int) -> bytes:
+    """Read *handle* in bounded chunks, rejecting more than *max_bytes*.
+
+    The stat size is only a hint: a stream can grow after ``stat`` or report a
+    zero size.  Count the bytes actually read and stop before buffering more
+    than the configured bound.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        request = min(65536, max_bytes - total + 1)
+        chunk = await handle.read(request)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise SSHError(
+                f"file is too large for an inline read ({total} > "
+                f"{max_bytes} bytes); use download"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def read(
+    sftp: asyncssh.SFTPClient,
+    path: str,
+    *,
+    max_bytes: int = MAX_INLINE_READ,
+) -> tuple[bytes, dict]:
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
     try:
         info = await sftp.stat(path)
         async with sftp.open(path, "rb") as handle:
-            data = await handle.read()
+            data = await _read_bounded(handle, max_bytes)
     except (asyncssh.Error, OSError) as exc:
         raise _sftp_error(exc) from exc
     return data, _stat_dict(path, info)
@@ -500,6 +531,8 @@ class FileService:
         *,
         max_bytes: int = MAX_INLINE_READ,
     ) -> tuple[bytes, dict]:
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
         async with self._sftp(job_id) as sftp:
             info = await _stat(sftp, path)
             size = info.get("size")
@@ -508,7 +541,7 @@ class FileService:
                     f"file is too large for an inline read ({size} > "
                     f"{max_bytes} bytes); use download"
                 )
-            data, info = await _read(sftp, path)
+            data, info = await _read(sftp, path, max_bytes=max_bytes)
             return data, info
 
     async def write(
