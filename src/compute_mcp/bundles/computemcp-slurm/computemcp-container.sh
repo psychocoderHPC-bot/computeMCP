@@ -305,7 +305,7 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def component(value, what):
-    if value in (".", "..") or not COMPONENT.match(value):
+    if value in (".", "..") or not COMPONENT.fullmatch(value):
         fail("invalid %s" % what)
     return value
 
@@ -316,7 +316,7 @@ def safe_path(value, what):
         or len(value) > 1024
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
         or not value.startswith("/")
-        or not PATH_RE.match(value)
+        or not PATH_RE.fullmatch(value)
     ):
         fail("invalid %s" % what)
     if value == "/":
@@ -346,7 +346,7 @@ prefix = "%s/images/" % environment_dir
 if not image_dir.startswith(prefix):
     fail("image dir is outside the environment")
 generation = image_dir[len(prefix):]
-if "/" in generation or generation in (".", "..") or not COMPONENT.match(generation):
+if "/" in generation or generation in (".", "..") or not COMPONENT.fullmatch(generation):
     fail("invalid generation")
 safe_path(sandbox_dir, "sandbox dir")
 if sandbox_dir != "%s/sandbox" % image_dir:
@@ -368,19 +368,21 @@ else:
     fail("invalid job kind")
 if writable != expected_writable:
     fail("writable sandbox path mismatch")
-if not REV_RE.match(revision):
+if not REV_RE.fullmatch(revision):
     fail("invalid recipe build revision")
+if revision.split(":", 1)[-1] != generation:
+    fail("recipe build revision does not match generation")
 if root_mode not in ("fakeroot", "clean"):
     fail("invalid root mode")
-if container_user == "root" or not USER_RE.match(container_user):
+if container_user == "root" or not USER_RE.fullmatch(container_user):
     fail("invalid container_user")
-if architecture and not ARCH_RE.match(architecture):
+if architecture and not ARCH_RE.fullmatch(architecture):
     fail("invalid architecture")
 if root_mode == "clean":
     if not clean_image:
         fail("clean root mode requires clean-image")
     safe_path(clean_image, "clean image")
-    if not DIGEST_RE.match(image_digest):
+    if not DIGEST_RE.fullmatch(image_digest):
         fail("clean root mode requires a valid image-digest")
 elif clean_image or image_digest:
     fail("clean-image/image-digest require root mode clean")

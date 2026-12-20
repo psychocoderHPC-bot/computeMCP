@@ -1845,3 +1845,77 @@ async def test_clean_sif_shared_host_key_pin_mismatch_rejected(tmp_path):
             assert connection is not None
         finally:
             await backend.close_all()
+
+
+def test_container_v2_layout_rejects_revision_generation_mismatch_and_newlines(
+    tmp_path,
+):
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = environment_dir / "writable" / generation / "shared" / "sandbox"
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_STATE_DIR": str(tmp_path / "state" / "job-1"),
+        "COMPUTEMCP_HOST_HOME": str(tmp_path / "safe-home"),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+    }
+    cases = (
+        (
+            "revision-generation-mismatch",
+            {"COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + "b" * 16},
+            "does not match generation",
+        ),
+        (
+            "revision-newline",
+            {"COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation + "\n"},
+            "invalid recipe build revision",
+        ),
+        (
+            "architecture-newline",
+            {"COMPUTEMCP_ARCHITECTURE": "x86_64\n"},
+            "invalid architecture",
+        ),
+        (
+            "storage-root-newline",
+            {"COMPUTEMCP_STORAGE_ROOT": str(storage) + "\n"},
+            "invalid storage root",
+        ),
+    )
+    for label, overrides, expected in cases:
+        env = dict(base_env)
+        env.update(overrides)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "endpoint"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 2, (label, result.stdout, result.stderr)
+        assert expected in result.stderr, (label, result.stderr)
+        assert not storage.exists(), label
