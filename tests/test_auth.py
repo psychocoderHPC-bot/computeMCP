@@ -147,6 +147,37 @@ def test_lookup_single_match_ok():
     assert client.client_id == "alpaka"
 
 
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:" + "\u00e9" * 64,
+        "sha256:" + "A" * 64,
+        "sha256:abc",
+        "sha256:" + "0" * 65,
+        "plain-token",
+        "",
+        None,
+    ],
+)
+def test_lookup_rejects_noncanonical_token_hash_fail_closed(bad_hash):
+    # Direct Authenticator construction bypasses loader validation.  A
+    # non-ASCII or non-canonical hash must fail closed with AuthError, never
+    # leak TypeError (HTTP 500).
+    auth = Authenticator(
+        {
+            "bad": ClientConfig(
+                client_id="bad",
+                token_sha256=bad_hash,  # type: ignore[arg-type]
+                targets=("hal",),
+            )
+        }
+    )
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer("Bearer any-token")
+    with pytest.raises(AuthError):
+        auth.known_client("any-token")
+
+
 def test_v2_client_job_limit_defaults_zero_without_access_grant():
     auth = make_auth()
     client = auth.authenticate_bearer("Bearer alpaka-token")

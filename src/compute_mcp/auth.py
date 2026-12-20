@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -26,6 +27,7 @@ from .slurm_policy import (
 )
 
 TOKEN_PREFIX = "sha256:"
+_CANONICAL_TOKEN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _default_client_slurm_policy() -> "ClientSlurmPolicy":
@@ -266,7 +268,16 @@ class Authenticator:
         candidate = hash_token(token)
         match: ClientConfig | None = None
         for client in self._clients.values():
-            if hmac.compare_digest(candidate, client.token_sha256):
+            configured = client.token_sha256
+            if not (
+                isinstance(configured, str)
+                and _CANONICAL_TOKEN_HASH_RE.fullmatch(configured)
+            ):
+                # Directly built Authenticators can bypass loader validation.
+                # Reject non-canonical (e.g. non-ASCII) hashes fail-closed:
+                # hmac.compare_digest raises TypeError on non-ASCII str.
+                raise AuthError("invalid configured token hash")
+            if hmac.compare_digest(candidate, configured):
                 if match is not None:
                     raise AuthError("multiple clients share the same token")
                 match = client
