@@ -2112,6 +2112,68 @@ async def test_managed_plan_constraints_require_strict_integers():
     assert called == []
 
 
+async def test_managed_plan_rejects_malformed_sbatch_argv_before_helper():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("malformed sbatch_argv reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+
+    def _set_argv(argv):
+        return lambda plan: setattr(plan.rendered, "sbatch_argv", argv)
+
+    def _delete_argv(plan):
+        del plan.rendered.sbatch_argv
+
+    mutations = [
+        _set_argv(None),
+        _set_argv("--account=proj"),
+        _set_argv(("--account=proj", None)),
+        _set_argv(("--account=proj", 123)),
+        _set_argv(()),
+        _delete_argv,
+    ]
+    for index, mutate in enumerate(mutations):
+        plan = _managed_plan()
+        mutate(plan)
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-test-argv-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_sbatch_argv", (index, result)
+        assert result.remote_cost == 0
+    for index, mutate in enumerate(mutations):
+        plan = _managed_plan(mode="submit", argv=SUBMIT_ARGV)
+        mutate(plan)
+        result = await client.submit_plan(
+            target,
+            plan,
+            managed_job_id="job-1",
+            request_id=f"bad-submit-argv-{index}",
+            settings=MANAGED_SETTINGS,
+            settings_path=SETTINGS_PATH,
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_sbatch_argv", (index, result)
+        assert result.remote_cost == 0
+    assert called == []
+
+
 async def test_site_default_plan_transport_transmits_authorization_bits():
     captured: list[dict] = []
 

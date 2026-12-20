@@ -4446,24 +4446,24 @@ class TransportClient:
 
 
 def _validate_binding_argv(
-    argv: tuple[str, ...], managed_job_id: str
-) -> None:
+    argv: object, managed_job_id: str
+) -> tuple[str, ...]:
     if not isinstance(managed_job_id, str) or not _JOB_ID_RE.fullmatch(
         managed_job_id
     ):
         raise _RequestRejected("invalid_managed_job_id")
-    if not argv:
-        raise _RequestRejected("invalid_sbatch_argv")
-    if not _argv_option_values(list(argv), "parsable"):
+    argv_list = _argv_list(argv)
+    if not _argv_option_values(argv_list, "parsable"):
         raise _RequestRejected("parsable_required")
-    if _argv_option_values(list(argv), "comment"):
+    if _argv_option_values(argv_list, "comment"):
         raise _RequestRejected("constraint_mismatch")
     from .slurm_policy import managed_job_name
 
     expected = managed_job_name(managed_job_id)
-    names = _argv_option_values(list(argv), "job-name")
+    names = _argv_option_values(argv_list, "job-name")
     if len(names) != 1 or names[0] != expected:
         raise _RequestRejected("constraint_mismatch")
+    return tuple(argv_list)
 
 
 class SlurmOpsTransport(TransportClient):
@@ -4541,20 +4541,21 @@ class SlurmOpsTransport(TransportClient):
         candidate = rendered if rendered is not None else getattr(plan, "rendered", None)
         if candidate is None:
             raise _RequestRejected("missing_rendered_plan")
+        candidate_argv = _argv_list(
+            getattr(candidate, "sbatch_argv", None)
+        )
         if mode == "test_only":
-            has_flag = "--test-only" in tuple(
-                getattr(candidate, "sbatch_argv", ())
-            )
-            if not has_flag:
+            if "--test-only" not in candidate_argv:
                 try:
                     from .slurm_policy import render_plan as _render_plan
                 except Exception:  # noqa: BLE001
                     raise _RequestRejected("renderer_unavailable") from None
                 candidate = _render_plan(plan, mode="test_only")
+                candidate_argv = _argv_list(
+                    getattr(candidate, "sbatch_argv", None)
+                )
         else:
-            if getattr(candidate, "mode", None) == "test_only" or "--test-only" in tuple(
-                getattr(candidate, "sbatch_argv", ())
-            ):
+            if getattr(candidate, "mode", None) == "test_only" or "--test-only" in candidate_argv:
                 raise _RequestRejected("test_only_not_allowed")
         plan_digest = getattr(plan, "plan_digest", None)
         rendered_digest = getattr(candidate, "plan_digest", None)
@@ -4584,13 +4585,16 @@ class SlurmOpsTransport(TransportClient):
             script = getattr(candidate, "sbatch_script", None)
             if not script:
                 raise _RequestRejected("invalid_sbatch_script")
+            argv = tuple(
+                _argv_list(getattr(candidate, "sbatch_argv", None))
+            )
             request = TestOnlyRequest(
                 request_id=request_id,
                 plan_digest=str(getattr(plan, "plan_digest")),
                 renderer_revision=str(
                     getattr(candidate, "renderer_revision")
                 ),
-                sbatch_argv=tuple(getattr(candidate, "sbatch_argv")),
+                sbatch_argv=argv,
                 sbatch_script=script,
                 constraints=constraints,
             )
@@ -4619,8 +4623,9 @@ class SlurmOpsTransport(TransportClient):
                 raise _RequestRejected("invalid_sbatch_script")
             if not settings or not settings_path:
                 raise _RequestRejected("managed_settings_required")
-            argv = tuple(getattr(candidate, "sbatch_argv"))
-            _validate_binding_argv(argv, managed_job_id)
+            argv = _validate_binding_argv(
+                getattr(candidate, "sbatch_argv", None), managed_job_id
+            )
             constraints = self._constraints_from_plan(plan)
             request = LifecycleRequest(
                 request_id=request_id,
