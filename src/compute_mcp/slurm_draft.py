@@ -2230,6 +2230,9 @@ def _shape_label(plan: EffectivePlan) -> str:
 def _is_gpu_representation_rejection(evidence: Mapping[str, object] | None) -> bool:
     if not isinstance(evidence, Mapping):
         return False
+    status = evidence.get("status")
+    if not isinstance(status, str) or status.strip().lower() != "rejected":
+        return False
     strings: list[str] = []
     for key in ("code", "diagnostic_code"):
         value = evidence.get(key)
@@ -3434,6 +3437,102 @@ _KNOWN_DIAGNOSTIC_CODES = frozenset(
 )
 
 
+_DIAGNOSTIC_REJECTION_WORD = (
+    r"(?:invalid|unsupported|unknown|unrecognized|unrecognised|bad|"
+    r"malformed|illegal|exceed(?:s|ed)?|not\s+supported|not\s+available|"
+    r"unavailable|not\s+allowed|not\s+permitted|denied|not\s+found|"
+    r"does\s+not\s+exist|out\s+of\s+range)"
+)
+_BENIGN_SCHEDULER_OUTPUT_RE = re.compile(
+    r"^(?:sbatch:\s*)?job\s+\S+\s+to\s+start\s+at(?:\s+[^\s]+)?"
+    r"(?:\s+in\s+partition\s+[^\s]+)?[.,;:]*$"
+    r"|^(?:sbatch:\s*)?job\s+validation\s+passed(?:\s+\(test-only\))?"
+    r"[.,;:]*$"
+    r"|^(?:sbatch:\s*)?submitted\s+batch\s+job\s+\d+[.,;:]*$"
+)
+_DIAGNOSTIC_PATTERNS = (
+    (
+        "invalid_account",
+        re.compile(
+            r"\binvalid\s+account\b|\baccount\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b"
+        ),
+    ),
+    (
+        "unsupported_gres",
+        re.compile(
+            r"\b(?:invalid|unsupported|unknown|unrecognized|unrecognised|"
+            r"bad|malformed|illegal)\s+(?:generic\s+resource|gres|gpus?|"
+            r"-{1,2}gpus?)\b|\b(?:gres|gpus?)\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b"
+        ),
+    ),
+    (
+        "time_limit",
+        re.compile(
+            r"\b(?:invalid|unsupported|unknown|unrecognized|unrecognised|"
+            r"bad|malformed|illegal|exceed(?:s|ed)?|too\s+(?:long|high)|"
+            r"error)\b[^\n]{0,40}\b(?:time[\s-]+limit|walltime)\b|"
+            r"\b(?:time[\s-]+limit|walltime)\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b"
+        ),
+    ),
+    (
+        "invalid_partition",
+        re.compile(
+            r"\binvalid\s+partition\b|\bpartition\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b|\bunknown\s+partition\b"
+        ),
+    ),
+    (
+        "invalid_qos",
+        re.compile(
+            r"\binvalid\s+qos\b|\bqos\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b"
+        ),
+    ),
+    (
+        "invalid_memory",
+        re.compile(
+            r"\b(?:invalid|unsupported|unknown|unrecognized|unrecognised|"
+            r"bad|malformed|illegal)\s+(?:--)?(?:memory|mem)\b|"
+            r"\b(?:memory|mem)\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b"
+        ),
+    ),
+    (
+        "invalid_cpu",
+        re.compile(
+            r"\b(?:invalid|unsupported|unknown|unrecognized|unrecognised|"
+            r"bad|malformed|illegal)\s+(?:--)?cpus?\b|"
+            r"\bcpus?\b[^\n]{0,80}\b"
+            + _DIAGNOSTIC_REJECTION_WORD
+            + r"\b"
+        ),
+    ),
+    (
+        "unsupported_option",
+        re.compile(
+            r"\bunsupported\b|\bnot\s+supported\b|\binvalid\s+option\b"
+        ),
+    ),
+    (
+        "invalid_request",
+        re.compile(r"\binvalid\b|\berror\b"),
+    ),
+    (
+        "scheduler_warning",
+        re.compile(r"\bwarning\b"),
+    ),
+)
+
+
 def _classify_diagnostic(value: object) -> str | None:
     if not isinstance(value, str):
         return None
@@ -3443,20 +3542,16 @@ def _classify_diagnostic(value: object) -> str | None:
     lowered = text.lower()
     if lowered in _KNOWN_DIAGNOSTIC_CODES:
         return lowered
-    patterns = (
-        ("invalid_account", ("invalid account", "account")),
-        ("unsupported_gres", ("gres", "gpu", "gpus")),
-        ("time_limit", ("time limit", "time-limit", "walltime")),
-        ("invalid_partition", ("invalid partition", "partition")),
-        ("invalid_qos", ("qos",)),
-        ("invalid_memory", ("memory", "mem")),
-        ("invalid_cpu", ("cpu", "cpus")),
-        ("unsupported_option", ("unsupported", "not supported", "invalid option")),
-        ("invalid_request", ("invalid", "error")),
-        ("scheduler_warning", ("warning",)),
-    )
-    for category, needles in patterns:
-        if any(needle in lowered for needle in needles):
+    # Never classify documented scheduler success/estimate/ack lines, even
+    # when a partition name contains words such as ``gpu`` or ``invalid``.
+    if _BENIGN_SCHEDULER_OUTPUT_RE.fullmatch(lowered):
+        return None
+    # Topic words alone (``gpu``, ``partition``, ``account``, ``mem``) occur in
+    # benign success/estimate text such as the Slurm timeout partition name.
+    # Require an explicit rejection word in the line or adjacent to the topic.
+    normalized = lowered.replace("_", " ")
+    for category, pattern in _DIAGNOSTIC_PATTERNS:
+        if pattern.search(normalized):
             return category
     return None
 

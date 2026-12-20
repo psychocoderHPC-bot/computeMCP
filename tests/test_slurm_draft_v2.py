@@ -2389,6 +2389,128 @@ async def test_export_and_validation_reject_changed_source_revision(tmp_path):
     assert stale_install.value.code == "stale_revision"
 
 
+async def test_cross_revision_passed_gpu_estimate_no_diagnostic_or_switch(
+    tmp_path,
+):
+    env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
+    env.helper.set_result(
+        "TEST_ONLY",
+        status="ok",
+        code="test_passed",
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "diagnostics": [
+                    "sbatch: Job 4242 to start at 2026-12-17T12:00:00 "
+                    "in partition gpu-v100-int"
+                ],
+                "estimated_start": 1797508800,
+                "estimate_status": "parsed",
+            }
+        ],
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100-pass",
+        now=env.clock.now(),
+    )
+    assert 'gpus-per-node = "gres"' in draft.artifacts.toml_fragment
+    tested = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 1,
+    )
+    assert tested.status == "passed"
+    assert tested.diagnostics == ()
+    request = env.helper.requests[-1]
+    assert request["op"] == "TEST_ONLY"
+    assert "--test-only" in request["sbatch_argv"]
+    assert any(arg.startswith("--gres=") for arg in request["sbatch_argv"])
+
+    second = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100-pass",
+        previous=draft.draft_id,
+        now=env.clock.now() + 2,
+    )
+    assert second.revision == 2
+    assert 'gpus-per-node = "gres"' in second.artifacts.toml_fragment
+    assert "switched GPU representation" not in second.artifacts.report
+    assert "gpu representation: gres" in second.artifacts.report
+    assert env.helper.real_submissions == 0
+    assert_no_job_records(env.store)
+
+
+async def test_cross_revision_rejected_gres_switches_representation(tmp_path):
+    env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
+    env.helper.set_result(
+        "TEST_ONLY",
+        status="rejected",
+        code="scheduler_rejected",
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 1,
+                "diagnostics": [
+                    "sbatch: error: Invalid generic resource "
+                    "(gres) specification"
+                ],
+            }
+        ],
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100-reject",
+        now=env.clock.now(),
+    )
+    assert 'gpus-per-node = "gres"' in draft.artifacts.toml_fragment
+    rejected = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 1,
+    )
+    assert rejected.status == "rejected"
+    assert any(
+        entry.get("code") == "unsupported_gres"
+        for entry in rejected.diagnostics
+    )
+    second = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100-reject",
+        previous=draft.draft_id,
+        now=env.clock.now() + 2,
+    )
+    assert second.revision == 2
+    assert (
+        'gpus-per-node = "gpus-per-node"'
+        in second.artifacts.toml_fragment
+    )
+    assert "switched GPU representation" in second.artifacts.report
+    assert env.helper.real_submissions == 0
+    assert_no_job_records(env.store)
+
+
 async def test_cross_draft_attempt_budget_respects_effective_global_limits(tmp_path):
     env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
     snapshot = replace_queue_test(
