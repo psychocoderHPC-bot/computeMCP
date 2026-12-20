@@ -1099,6 +1099,35 @@ def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == PIN_A
 
 
+def test_v2_layout_fails_closed_on_unresolved_symbolic_deploy_state_overlap():
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/site/state"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/site/state/bundle"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    # Clearly disjoint absolute paths still load and keep the explicit layout.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/u/bundle"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].bundle.deploy_dir == "/scratch/u/bundle"
+
+    # A symbolic deploy suffix that does not meet the absolute state segments
+    # remains valid at load; the runtime revalidates the resolved path.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/computemcp/bundle"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].bundle.deploy_dir == "$HOME/computemcp/bundle"
+
+
 def test_v2_non_slurm_layout_rejects_deploy_state_and_home_overlaps():
     def fixture():
         return {

@@ -569,6 +569,57 @@ async def test_ensure_deployed_expands_home_for_sftp(tmp_path):
     assert f"/home/remote/computemcp/bundle/{marker_name(digest)}" in store
 
 
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_resolved_home_deploy_into_state_before_remote_ops(
+    tmp_path,
+):
+    """Unknown remote HOME must not turn $HOME into the absolute state tree."""
+    state_path = "/scratch/agent/computemcp/rosi/state"
+    target = _bundle_target(tmp_path, deploy_dir="$HOME/agent/state")
+    conn = _HomeConn(state_path)
+    store: dict[str, bytes] = {}
+
+    def exploding_factory(_conn):
+        raise AssertionError("resolved state overlap must reject before SFTP")
+
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+
+    assert conn.commands == [bundle_module.HOME_COMMAND]
+    assert not any(command.startswith("test -f ") for command in conn.commands)
+    assert not any(command.startswith("mkdir -p ") for command in conn.commands)
+    assert store == {}
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_unresolved_symbolic_state_overlap_early(
+    tmp_path,
+):
+    target = _bundle_target(tmp_path, deploy_dir="$HOME/rosi/state/bundle")
+    conn = _HomeConn("/scratch/agent/computemcp")
+
+    def exploding_factory(_conn):
+        raise AssertionError("symbolic state overlap must reject before SFTP")
+
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_accepts_clearly_disjoint_absolute_paths(tmp_path):
+    target = _bundle_target(tmp_path, deploy_dir="/scratch/remote/bundle")
+    store: dict[str, bytes] = {}
+    conn = _HomeConn("/home/remote")
+    resolved = await ensure_deployed(
+        conn, target, sftp_factory=_sftp_factory(store)
+    )
+    assert resolved == "/scratch/remote/bundle"
+    digest = load_bundle("computemcp-container").digest
+    assert f"/scratch/remote/bundle/{marker_name(digest)}" in store
+    assert any(command.startswith("mkdir -p ") for command in conn.commands)
+
+
 class _CloseTrackingSFTP:
     def __init__(self, events):
         self.events = events
