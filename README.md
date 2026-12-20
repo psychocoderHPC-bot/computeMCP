@@ -39,9 +39,9 @@ Three machines, named by the step captions:
 - **Terok agent container** - runs the agent and the `computeMCP-mcp` bridge.
 - **Remote host** - where the gateway provisions the development container.
 
-Prerequisites: on the gateway host, `pipx`, Python 3.11+, and an SSH alias
-that already reaches the remote host (here `myTargetHost`, from
-`~/.ssh/config`); in the agent container, `pipx` and `git`.
+Prerequisites: on the gateway host, `pipx`, Python 3.11+ (CI tests 3.11, 3.12,
+and 3.14), and an SSH alias that already reaches the remote host (here
+`myTargetHost`, from `~/.ssh/config`); in the agent container, `pipx` and `git`.
 
 ### 1. Gateway host - install
 
