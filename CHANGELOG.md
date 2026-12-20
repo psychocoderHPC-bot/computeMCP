@@ -8,6 +8,11 @@ semantic versioning.
 
 ### Changed
 
+- The Docker runtime entrypoint now adjusts an existing image account
+  (`container_user`) to the host home owner's UID/GID when the target UID is
+  free, instead of refusing to start; a UID collision with another image
+  account still fails closed with an actionable error, and the bind-mounted
+  home and SSH file ownership update to the adjusted IDs.
 - Managed Slurm binding now uses the single non-secret job-name token
   `computemcp-<20hex>` derived as `sha256("computemcp-job-name-v1:" + job_id)[:20]`
   in the canonical `JobName` (31 characters) mirrored by gateway and helper.

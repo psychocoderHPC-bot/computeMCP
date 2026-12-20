@@ -240,3 +240,386 @@ def test_docker_mixed_vendor_keeps_deterministic_both_flag_sets(tmp_path):
         [VIDEO_GID, RENDER_GID]
     )
     assert "absent; skipping" not in stderr
+
+
+FAKE_ACCOUNT_TOOL = r'''#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_ACCOUNT_STATE"])
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (state / "calls.log").open("a", encoding="utf-8") as log:
+    log.write(tool + (" " + " ".join(args) if args else "") + "\n")
+
+
+def lines(name):
+    path = state / name
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def write_lines(name, values):
+    (state / name).write_text(
+        "".join(line + "\n" for line in values), encoding="utf-8"
+    )
+
+
+def passwd_rows():
+    return [line.split(":") for line in lines("passwd") if line]
+
+
+def group_rows():
+    return [line.split(":") for line in lines("group") if line]
+
+
+def find_user(key):
+    for row in passwd_rows():
+        if row[0] == key or (key.isdigit() and row[2] == key):
+            return row
+    return None
+
+
+def find_group(key):
+    for row in group_rows():
+        if row[0] == key or (key.isdigit() and row[2] == key):
+            return row
+    return None
+
+
+if tool == "getent":
+    if len(args) >= 2 and args[0] in ("passwd", "group"):
+        row = find_user(args[1]) if args[0] == "passwd" else find_group(args[1])
+        if row is not None:
+            print(":".join(row))
+            raise SystemExit(0)
+    raise SystemExit(2)
+
+if tool == "id":
+    if args == ["-G"]:
+        print("0")
+        raise SystemExit(0)
+    if len(args) == 2 and args[0] in ("-u", "-g"):
+        row = find_user(args[1])
+        if row is None:
+            raise SystemExit(1)
+        print(row[2] if args[0] == "-u" else row[3])
+        raise SystemExit(0)
+    raise SystemExit(2)
+
+if tool == "groupadd":
+    gid = name = None
+    index = 0
+    while index < len(args):
+        if args[index] == "--gid":
+            gid = args[index + 1]
+            index += 2
+        else:
+            name = args[index]
+            index += 1
+    if find_group(gid) or find_group(name):
+        print("groupadd: group exists", file=sys.stderr)
+        raise SystemExit(9)
+    rows = lines("group")
+    rows.append(f"{name}:x:{gid}:")
+    write_lines("group", rows)
+    raise SystemExit(0)
+
+if tool == "useradd":
+    uid = gid = home = shell = name = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--uid":
+            uid = args[index + 1]
+            index += 2
+        elif arg == "--gid":
+            gid = args[index + 1]
+            index += 2
+        elif arg == "--home-dir":
+            home = args[index + 1]
+            index += 2
+        elif arg == "--shell":
+            shell = args[index + 1]
+            index += 2
+        elif arg == "--no-create-home":
+            index += 1
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            name = arg
+            index += 1
+    if find_user(name) or find_user(uid):
+        print("useradd: account or uid exists", file=sys.stderr)
+        raise SystemExit(9)
+    if find_group(gid) is None:
+        print("useradd: group does not exist", file=sys.stderr)
+        raise SystemExit(6)
+    rows = lines("passwd")
+    rows.append(
+        f"{name}:x:{uid}:{gid}:{name}:{home or '/home/' + name}:"
+        f"{shell or '/bin/sh'}"
+    )
+    write_lines("passwd", rows)
+    raise SystemExit(0)
+
+if tool == "usermod":
+    options = {
+        "--login": None,
+        "--uid": None,
+        "--gid": None,
+        "--home": None,
+        "--shell": None,
+        "--password": None,
+        "--groups": None,
+    }
+    user = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in options:
+            options[arg] = args[index + 1]
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            user = arg
+            index += 1
+    rows = passwd_rows()
+    target = next(
+        (idx for idx, row in enumerate(rows) if row[0] == user), None
+    )
+    if target is None:
+        print("usermod: user does not exist", file=sys.stderr)
+        raise SystemExit(6)
+    row = rows[target]
+    if options["--login"]:
+        new_name = options["--login"]
+        if new_name != user and find_user(new_name):
+            print("usermod: account exists", file=sys.stderr)
+            raise SystemExit(6)
+        row[0] = new_name
+    if options["--uid"]:
+        new_uid = options["--uid"]
+        if any(
+            idx != target and other[2] == new_uid
+            for idx, other in enumerate(rows)
+        ):
+            print("usermod: uid is in use", file=sys.stderr)
+            raise SystemExit(6)
+        row[2] = new_uid
+    if options["--gid"]:
+        new_gid = options["--gid"]
+        if find_group(new_gid) is None:
+            print("usermod: group does not exist", file=sys.stderr)
+            raise SystemExit(6)
+        row[3] = new_gid
+    if options["--home"]:
+        row[5] = options["--home"]
+    if options["--shell"]:
+        row[6] = options["--shell"]
+    rows[target] = row
+    write_lines("passwd", [":".join(entry) for entry in rows])
+    raise SystemExit(0)
+
+raise SystemExit(2)
+'''
+
+
+def _entrypoint_from_build(tmp_path: Path) -> str:
+    _argv, _stderr, entrypoint = _run_build(tmp_path, "", devices=False)
+    return entrypoint
+
+
+def _run_entrypoint_fix_groups(
+    tmp_path: Path,
+    entrypoint: str,
+    *,
+    passwd: list[str],
+    groups: list[str],
+    uid: int,
+    gid: int,
+):
+    case = tmp_path / "entrypoint-case"
+    case.mkdir()
+    state = case / "state"
+    state.mkdir()
+    (state / "passwd").write_text(
+        "".join(line + "\n" for line in passwd), encoding="utf-8"
+    )
+    (state / "group").write_text(
+        "".join(line + "\n" for line in groups), encoding="utf-8"
+    )
+    stubbin = case / "bin"
+    stubbin.mkdir()
+    tool = stubbin / "fake-account-tool"
+    tool.write_text(FAKE_ACCOUNT_TOOL, encoding="utf-8")
+    tool.chmod(0o755)
+    for name in ("getent", "id", "usermod", "useradd", "groupadd"):
+        (stubbin / name).symlink_to(tool)
+    script = case / "entrypoint"
+    script.write_text(entrypoint, encoding="utf-8")
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": str(stubbin) + os.pathsep + os.environ.get("PATH", ""),
+            "FAKE_ACCOUNT_STATE": str(state),
+            "AGENT_UID": str(uid),
+            "AGENT_GID": str(gid),
+            "SSH_USER": "ubuntu",
+            "CONTAINER_PORT": "2222",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(script), "--fix-groups"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=case,
+    )
+    calls_path = state / "calls.log"
+    calls = (
+        calls_path.read_text(encoding="utf-8").splitlines()
+        if calls_path.exists()
+        else []
+    )
+    return (
+        result,
+        calls,
+        (state / "passwd").read_text(encoding="utf-8"),
+        (state / "group").read_text(encoding="utf-8"),
+    )
+
+
+def test_docker_entrypoint_adjusts_existing_account_uid_and_gid(tmp_path):
+    entrypoint = _entrypoint_from_build(tmp_path)
+
+    result, calls, passwd, group = _run_entrypoint_fix_groups(
+        tmp_path,
+        entrypoint,
+        passwd=[
+            "root:x:0:0:root:/root:/bin/bash",
+            "ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
+        ],
+        groups=["root:x:0:", "ubuntu:x:1000:"],
+        uid=1003,
+        gid=1004,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        "ubuntu:x:1003:1004:Ubuntu:/home/ubuntu:"
+        "/usr/local/bin/computemcp-shell" in passwd
+    )
+    assert "computemcp-1004:x:1004:" in group
+    assert "usermod --uid 1003 ubuntu" in calls
+    assert any(
+        call.startswith("usermod --gid 1004 ") and call.endswith(" ubuntu")
+        for call in calls
+    )
+    # The bind-mounted home and SSH files still receive the host home UID/GID.
+    assert 'chown "$AGENT_UID:$AGENT_GID" "$CONTAINER_HOME"' in entrypoint
+    assert '"$CONTAINER_HOME/.ssh/authorized_keys"' in entrypoint
+
+
+def test_docker_entrypoint_refuses_uid_conflict_with_other_account(tmp_path):
+    entrypoint = _entrypoint_from_build(tmp_path)
+
+    result, calls, passwd, _group = _run_entrypoint_fix_groups(
+        tmp_path,
+        entrypoint,
+        passwd=[
+            "root:x:0:0:root:/root:/bin/bash",
+            "ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
+            "builder:x:1003:1003:Builder:/home/builder:/bin/bash",
+        ],
+        groups=["root:x:0:", "ubuntu:x:1000:", "builder:x:1003:"],
+        uid=1003,
+        gid=1004,
+    )
+
+    assert result.returncode != 0
+    assert "already used by account 'builder'" in result.stderr
+    assert "container_user" in result.stderr
+    assert "ubuntu:x:1000:1000:" in passwd
+    assert not any(call.startswith("usermod") for call in calls)
+    assert not any(call.startswith("groupadd") for call in calls)
+
+
+def test_docker_entrypoint_reuses_existing_target_gid_group(tmp_path):
+    entrypoint = _entrypoint_from_build(tmp_path)
+
+    result, calls, passwd, _group = _run_entrypoint_fix_groups(
+        tmp_path,
+        entrypoint,
+        passwd=[
+            "root:x:0:0:root:/root:/bin/bash",
+            "ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
+        ],
+        groups=[
+            "root:x:0:",
+            "ubuntu:x:1000:",
+            "hostgroup:x:1004:",
+        ],
+        uid=1003,
+        gid=1004,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        "ubuntu:x:1003:1004:Ubuntu:/home/ubuntu:"
+        "/usr/local/bin/computemcp-shell" in passwd
+    )
+    assert not any(call.startswith("groupadd") for call in calls)
+
+
+def test_docker_entrypoint_renames_existing_target_uid_account(tmp_path):
+    entrypoint = _entrypoint_from_build(tmp_path)
+
+    result, calls, passwd, group = _run_entrypoint_fix_groups(
+        tmp_path,
+        entrypoint,
+        passwd=[
+            "root:x:0:0:root:/root:/bin/bash",
+            "builder:x:1003:2000:Builder:/home/builder:/bin/bash",
+        ],
+        groups=["root:x:0:", "builder:x:2000:"],
+        uid=1003,
+        gid=1004,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        "ubuntu:x:1003:1004:Builder:/home/ubuntu:"
+        "/usr/local/bin/computemcp-shell" in passwd
+    )
+    assert "ubuntu:x:1004:" in group
+    assert "usermod --login ubuntu builder" in calls
+    assert not any(call.startswith("usermod --uid") for call in calls)
+
+
+def test_docker_entrypoint_is_idempotent_after_uid_adjustment(tmp_path):
+    entrypoint = _entrypoint_from_build(tmp_path)
+
+    result, calls, passwd, group = _run_entrypoint_fix_groups(
+        tmp_path,
+        entrypoint,
+        passwd=[
+            "root:x:0:0:root:/root:/bin/bash",
+            "ubuntu:x:1003:1004:Ubuntu:/home/ubuntu:"
+            "/usr/local/bin/computemcp-shell",
+        ],
+        groups=["root:x:0:", "ubuntu:x:1000:", "computemcp-1004:x:1004:"],
+        uid=1003,
+        gid=1004,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "ubuntu:x:1003:1004:Ubuntu:/home/ubuntu:" in passwd
+    assert "computemcp-1004:x:1004:" in group
+    assert not any(call.startswith("usermod --uid") for call in calls)
+    assert not any(call.startswith("groupadd") for call in calls)
