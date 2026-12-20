@@ -752,7 +752,7 @@ Semantic rule (**mandatory**):
 | Gateway shutdown | **Yes** |
 | Refresh (`target-refresh`, `client-refresh`, console `refresh`: requires a live connection; releases the old allocation before the new `provision_command` starts) | **Yes** |
 | Config reload that **removes** a target | **No** |
-| Config reload that **modifies** an existing target | **No** (the target is marked `needs_refresh`; release happens on the next refresh / stop) |
+| Config reload that **modifies** an existing target | **No** (active changed targets are marked `needs_refresh`; a container-only change inherited by a never-connected or stopped environment only updates its applied config; release happens on the next refresh / stop) |
 
 Recovery rule: refresh only runs while the target connection is live. After
 route loss, use `target-open` (multi-job) or `target-connect` to

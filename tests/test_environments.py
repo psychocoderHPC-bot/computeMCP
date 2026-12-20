@@ -604,3 +604,56 @@ async def test_slurm_environments_share_one_route(config_file, tmp_path):
     )
     with pytest.raises(ConfigError, match="unprofiled Slurm target"):
         load_config(config_file)
+
+
+async def test_container_only_reload_does_not_start_never_connected_environments(
+    machine, make_gateway, config_file
+):
+    gateway = await make_gateway()
+    text = config_file.read_text()
+    config_file.write_text(
+        text.replace("[targets.host.container]\n", "[targets.host.container]\ncpus = 1\n")
+    )
+    report = await gateway.reload()
+    assert "host" in report["changed"]
+    for name in ("host.a", "host.b"):
+        assert name in report["unchanged"]
+        assert gateway.runtimes[name].needs_refresh is False
+        assert gateway.runtimes[name].recoverable is False
+        assert gateway.runtimes[name].applied_target.container.cpus == 1
+    # The 0.05 s recovery watcher must not auto-provision inherited envs.
+    await asyncio.sleep(0.4)
+    assert "host.a" not in machine.containers
+    assert "host.b" not in machine.containers
+
+
+async def test_idle_stop_stays_stopped_across_reload_and_recovery(
+    machine, make_gateway, config_file
+):
+    gateway = await make_gateway()
+    assert await run(gateway, "host.b") == "host.b"
+    assert "host.b" in machine.containers
+    text = config_file.read_text()
+    config_file.write_text(
+        text.replace("[targets.host.container]\n", "[targets.host.container]\ncpus = 1\n")
+    )
+    report = await gateway.reload()
+    assert "host.b" in report["changed"]
+    runtime = gateway.runtimes["host.b"]
+    assert runtime.state == "connected"
+    assert runtime.needs_refresh is False
+    assert runtime.applied_target.container.cpus == 1
+    runtime.last_used -= 61
+    await gateway._check_environment("host.b")
+    assert "host.b" not in machine.containers
+    assert runtime.state == "disconnected"
+    assert runtime.needs_refresh is False
+    assert runtime.recoverable is False
+    # Multiple watcher ticks and several backoff windows must not restart it.
+    await asyncio.sleep(0.5)
+    assert "host.b" not in machine.containers
+    assert runtime.state == "disconnected"
+    assert runtime.recovery_task is None
+    # An explicit command still restarts the idle-stopped environment.
+    assert await run(gateway, "host.b") == "host.b"
+    assert "host.b" in machine.containers

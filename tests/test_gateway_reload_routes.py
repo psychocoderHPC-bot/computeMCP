@@ -325,3 +325,204 @@ async def test_inflight_container_dial_racing_reload_cannot_cache_old_config(
     finally:
         await gw.backend.close_all()
         await gw.stop()
+
+
+# -- environment / container-only reload policy -----------------------------
+
+
+def _user_environment_raw():
+    return {
+        "config-version": 2,
+        "clients": {
+            "admin": {
+                "token": "admin-token",
+                "admin": True,
+                "access": {"host": {}, "host.idle": {}},
+            }
+        },
+        "targets": {
+            "host": {
+                "user": "me",
+                "ssh_targets": ["host"],
+                "client_key": "/tmp/key",
+                "host_key_check": "off",
+                "connect_backoff_initial": 0.01,
+                "container": {
+                    "runtime": "docker",
+                    "storage-root": "/srv/computemcp",
+                    "image": "ubuntu:24.04",
+                },
+                "bundle": {"source": "computemcp-container"},
+                "environments": {"idle": {"idle_stop": 5.0}},
+            }
+        },
+    }
+
+
+def _attach_connected_env(gw):
+    runtime = gw.runtimes["host.idle"]
+    target = gw.config.targets["host.idle"]
+    tunnel = _TrackedTunnel(target, "host", 31000)
+    runtime.state = "connected"
+    runtime.tunnel = tunnel
+    runtime.active_route = "host"
+    runtime.local_port = tunnel.local_port
+    runtime.recoverable = True
+    return runtime, tunnel
+
+
+async def test_container_only_reload_skips_never_connected_inherited_environment(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    runtime = gw.runtimes["host.idle"]
+    assert runtime.state == "disconnected"
+    assert runtime.needs_refresh is False
+    dials = []
+
+    async def fake_ensure(name):
+        dials.append(name)
+        return gw.runtimes[name]
+
+    monkeypatch.setattr(gw, "ensure_connected", fake_ensure)
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["container"]["cpus"] = 1
+    try:
+        report = await gw.apply_config(parse_config(changed))
+        assert report["changed"] == ["host"], report
+        assert "host.idle" in report["unchanged"], report
+        assert runtime.needs_refresh is False
+        assert runtime.recoverable is False
+        assert runtime.applied_target.container.cpus == 1
+        await gw._recover_tunnels_once()
+        await asyncio.sleep(0)
+        assert runtime.recovery_task is None
+        assert dials == []
+    finally:
+        await gw.stop()
+
+
+async def test_inherited_container_reload_keeps_connected_env_without_recovery(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    runtime, tunnel = _attach_connected_env(gw)
+    dials = []
+
+    async def fake_ensure(name):
+        dials.append(name)
+        return gw.runtimes[name]
+
+    async def no_close(name):
+        return None
+
+    monkeypatch.setattr(gw, "ensure_connected", fake_ensure)
+    monkeypatch.setattr(gw, "_run_close_command", no_close)
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["container"]["cpus"] = 1
+    try:
+        report = await gw.apply_config(parse_config(changed))
+        assert "host.idle" in report["changed"], report
+        assert runtime.state == "connected"
+        assert runtime.tunnel is tunnel
+        assert tunnel.stopped is False
+        assert runtime.applied_target.container.cpus == 1
+        assert runtime.needs_refresh is False
+        # Explicit stop clears both markers and is never undone by recovery,
+        # even if a stale needs_refresh marker appears.
+        stopped = await gw.stop_target("host.idle")
+        assert stopped["state"] == "disconnected"
+        assert runtime.needs_refresh is False
+        assert runtime.recoverable is False
+        runtime.needs_refresh = True
+        await gw._recover_tunnels_once()
+        await asyncio.sleep(0.05)
+        assert runtime.recovery_task is None
+        assert dials == []
+    finally:
+        await gw.stop()
+
+
+async def test_explicit_environment_change_still_reconciles_connected_env(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    runtime, tunnel = _attach_connected_env(gw)
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["environments"]["idle"]["image"] = "ubuntu:26.04"
+    try:
+        report = await gw.apply_config(parse_config(changed))
+        assert "host.idle" in report["changed"], report
+        assert "host" in report["unchanged"], report
+        assert runtime.state == "connected"
+        assert runtime.tunnel is tunnel
+        assert tunnel.stopped is False
+        assert runtime.applied_target.container.image == "ubuntu:26.04"
+        assert runtime.needs_refresh is True
+    finally:
+        await gw.stop()
+
+
+async def test_inherited_route_reload_still_recovers_connected_environment(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    runtime, tunnel = _attach_connected_env(gw)
+    dials = []
+
+    async def fake_ensure(name):
+        dials.append(name)
+        return gw.runtimes[name]
+
+    monkeypatch.setattr(gw, "ensure_connected", fake_ensure)
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["user"] = "operator2"
+    try:
+        report = await gw.apply_config(parse_config(changed))
+        assert "host.idle" in report["changed"], report
+        assert tunnel.stopped is True
+        assert runtime.state == "disconnected"
+        assert runtime.needs_refresh is True
+        assert runtime.recoverable is True
+        assert runtime.route_invalidated_by_reload is True
+        await gw._recover_tunnels_once()
+        task = runtime.recovery_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5.0)
+        assert dials == ["host.idle"]
+    finally:
+        await gw.stop()
+
+
+async def test_explicit_environment_change_on_inactive_env_reconciles_without_start(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    runtime = gw.runtimes["host.idle"]
+    dials = []
+
+    async def fake_ensure(name):
+        dials.append(name)
+        return gw.runtimes[name]
+
+    monkeypatch.setattr(gw, "ensure_connected", fake_ensure)
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["environments"]["idle"]["image"] = "ubuntu:26.04"
+    try:
+        report = await gw.apply_config(parse_config(changed))
+        assert "host.idle" in report["changed"], report
+        assert runtime.state == "disconnected"
+        assert runtime.applied_target.container.image == "ubuntu:26.04"
+        assert runtime.needs_refresh is False
+        assert runtime.recoverable is False
+        await gw._recover_tunnels_once()
+        await asyncio.sleep(0.05)
+        assert runtime.recovery_task is None
+        assert dials == []
+    finally:
+        await gw.stop()

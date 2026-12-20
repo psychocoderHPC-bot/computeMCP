@@ -1217,6 +1217,11 @@ class TargetRuntime:
     last_error: str | None = None
     connected_since: datetime | None = None
     needs_refresh: bool = False
+    # True only while this runtime has an established connection that may be
+    # auto-recovered.  A never-connected target, an explicitly stopped target
+    # and an idle-stopped environment stay False so reload never provisions
+    # them just because their configuration changed.
+    recoverable: bool = False
     backoff: float = 0.0
     provisioned_endpoint: str | None = None
     # True while an interactive (2FA) target still needs a factor before it can
@@ -6449,6 +6454,7 @@ class Gateway:
                 target.name,
             )
         runtime.state = "connected"
+        runtime.recoverable = True
         runtime.applied_target = target
         runtime.route_invalidated_by_reload = False
         # A successful connect resolves any outstanding factor: the invariant
@@ -6856,6 +6862,7 @@ class Gateway:
             runtime.backoff = 0.0
             runtime.last_error = None
             runtime.state = "connected"
+            runtime.recoverable = True
             runtime.applied_target = target
             runtime.route_invalidated_by_reload = False
             runtime.awaiting_factor = False
@@ -7482,6 +7489,10 @@ class Gateway:
         runtime.restore = False
         runtime.silent_since = None
         runtime.route_invalidated_by_reload = False
+        # Stop is authoritative: neither an explicit stop nor idle_stop may be
+        # undone by a stale reload marker or by the recovery watcher.
+        runtime.needs_refresh = False
+        runtime.recoverable = False
 
     # -- environments ------------------------------------------------------
     @contextlib.contextmanager
@@ -7594,21 +7605,26 @@ class Gateway:
         try:
             while not self._stopping:
                 await asyncio.sleep(RECOVERY_POLL_SECONDS)
-                for name, runtime in list(self.runtimes.items()):
-                    target = self.config.targets.get(name)
-                    if target is None or target.transport.kind == "direct":
-                        continue
-                    if runtime.state == "connected" and runtime.tunnel is not None:
-                        if not runtime.tunnel.is_alive():
-                            await self._handle_loss(name, "tunnel connection closed")
-                    elif (
-                        runtime.state in ("disconnected", "failed")
-                        and runtime.needs_refresh
-                        and not target.interactive_auth
-                    ):
-                        self._schedule_recovery(name, runtime)
+                await self._recover_tunnels_once()
         except asyncio.CancelledError:
             raise
+
+    async def _recover_tunnels_once(self) -> None:
+        """Run one tunnel-recovery scan (separated for deterministic tests)."""
+        for name, runtime in list(self.runtimes.items()):
+            target = self.config.targets.get(name)
+            if target is None or target.transport.kind == "direct":
+                continue
+            if runtime.state == "connected" and runtime.tunnel is not None:
+                if not runtime.tunnel.is_alive():
+                    await self._handle_loss(name, "tunnel connection closed")
+            elif (
+                runtime.state in ("disconnected", "failed")
+                and runtime.needs_refresh
+                and runtime.recoverable
+                and not target.interactive_auth
+            ):
+                self._schedule_recovery(name, runtime)
 
     async def _handle_loss(self, name: str, reason: str) -> None:
         async with self._lock(name):
@@ -7618,6 +7634,7 @@ class Gateway:
             target = self.config.targets.get(name)
             log.warning("target %s lost: %s", name, reason)
             self._mark_lost(runtime, reason)
+            runtime.recoverable = True
             if target is not None and target.interactive_auth:
                 # Fail closed: reconnecting needs a second factor that only a
                 # new target-connect request can supply.  Do not auto-reconnect.
@@ -8669,6 +8686,7 @@ class Gateway:
         # Re-apply the test/debug transport override to the new config.
         prepared = self._config_with_transport_override(new_config)
         snapshot = self._snapshot_for(prepared)
+        previous_config = self.config
         previous_targets = dict(self.config.targets)
         previous_clients = dict(self.config.clients)
         revoked_clients: list[str] = []
@@ -8700,9 +8718,14 @@ class Gateway:
             name
             for name, target in prepared.targets.items()
             if name in self.runtimes
-            and self._target_config_changed(
-                self.runtimes[name], target, previous_targets.get(name)
-            )
+            and self._reload_change_kind(
+                name,
+                target,
+                previous_config,
+                prepared,
+                self.runtimes[name],
+            )[0]
+            == "changed"
         ]
         locks_needed = sorted(
             set(preliminary_removed) | set(preliminary_changed)
@@ -8724,15 +8747,21 @@ class Gateway:
             for name, target in prepared.targets.items():
                 if name not in self.runtimes:
                     continue
-                if self._target_config_changed(
-                    self.runtimes[name], target, previous_targets.get(name)
-                ):
+                kind, _inherited = self._reload_change_kind(
+                    name,
+                    target,
+                    previous_config,
+                    prepared,
+                    self.runtimes[name],
+                )
+                if kind == "changed":
                     changed_names.append(name)
                 else:
                     unchanged_names.append(name)
 
             cleanup: list[tuple[str, TargetRuntime, Any | None, str]] = []
             removed_runtimes: dict[str, TargetRuntime] = {}
+            rearm_needs_refresh: dict[str, bool] = {}
 
             # Publish the validated config, snapshot, credential/grant table,
             # runtime invalidation and backend generations in ONE synchronous
@@ -8774,6 +8803,7 @@ class Gateway:
                 self._clear_runtime_route(runtime)
                 runtime.state = "disconnected"
                 runtime.needs_refresh = False
+                runtime.recoverable = False
                 runtime.route_invalidated_by_reload = False
                 cleanup.append((name, runtime, old_tunnel, "target removed"))
                 report["removed"].append(name)
@@ -8781,6 +8811,15 @@ class Gateway:
             for name in changed_names:
                 runtime = self.runtimes[name]
                 target = prepared.targets[name]
+                inherited_deployment = (
+                    self._reload_change_is_inherited_deployment_only(
+                        name, previous_config, prepared, runtime
+                    )
+                )
+                was_connected = runtime.state == "connected"
+                was_recovering = runtime.needs_refresh
+                if was_connected:
+                    runtime.recoverable = True
                 previous = runtime.applied_target or previous_targets.get(name)
                 route_changed = (
                     previous is None
@@ -8808,7 +8847,19 @@ class Gateway:
                     # invalidated below.
                     tunnel_to_close = None
                     runtime.route_invalidated_by_reload = False
-                runtime.needs_refresh = True
+                if inherited_deployment:
+                    # A container-only change inherited from the declaring
+                    # target reconciles an active environment but must not arm
+                    # recovery/refresh for it.  Only an already pending
+                    # reconnect keeps its marker.
+                    arm_recovery = was_recovering
+                else:
+                    # Never arm recovery for a target that was never connected;
+                    # lazy targets, stopped targets and idle-stopped
+                    # environments stay stopped until an explicit request.
+                    arm_recovery = was_connected or was_recovering
+                runtime.needs_refresh = arm_recovery
+                rearm_needs_refresh[name] = arm_recovery
                 cleanup.append(
                     (name, runtime, tunnel_to_close, "target config changed")
                 )
@@ -8856,7 +8907,7 @@ class Gateway:
                     self._locks.pop(name, None)
                 else:
                     runtime.applied_target = prepared.targets[name]
-                    runtime.needs_refresh = True
+                    runtime.needs_refresh = rearm_needs_refresh.get(name, False)
             # Grant removal / client removal terminates already-open PTY
             # sessions for that principal; their next write/read sees a closed
             # session, and every new request re-authenticates against the new
@@ -8944,6 +8995,121 @@ class Gateway:
         return previous is not None and self._target_connection_signature(
             previous
         ) != self._target_connection_signature(target)
+
+    @classmethod
+    def _flatten_target_fields(cls, value: object) -> dict[str, object]:
+        """Flatten nested dataclass fields for inherited-change comparison."""
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            flattened: dict[str, object] = {}
+            for field_info in dataclasses.fields(value):
+                prefix = f"{field_info.name}."
+                nested = cls._flatten_target_fields(
+                    getattr(value, field_info.name)
+                )
+                flattened.update(
+                    {
+                        (prefix + key if key else field_info.name): item
+                        for key, item in nested.items()
+                    }
+                )
+            return flattened
+        return {"": value}
+
+    @staticmethod
+    def _target_deployment_only_change(
+        previous: TargetConfig, target: TargetConfig
+    ) -> bool:
+        """Whether the connection signature changed only in container/bundle."""
+        if previous.container == target.container and previous.bundle == target.bundle:
+            return False
+        adjusted = dataclasses.replace(
+            previous, container=target.container, bundle=target.bundle
+        )
+        return Gateway._target_connection_signature(
+            adjusted
+        ) == Gateway._target_connection_signature(target)
+
+    def _reload_change_is_inherited_deployment_only(
+        self,
+        name: str,
+        previous_config: GatewayConfig,
+        new_config: GatewayConfig,
+        runtime: TargetRuntime,
+    ) -> bool:
+        """Whether an environment changed only through its declaring target's
+        container/deployment policy, not through its own recipe table."""
+        target = new_config.targets.get(name)
+        if target is None or target.environment_of is None:
+            return False
+        base_name = target.environment_of
+        previous_base = previous_config.targets.get(base_name)
+        new_base = new_config.targets.get(base_name)
+        if previous_base is None or new_base is None:
+            return False
+        previous = runtime.applied_target or previous_config.targets.get(name)
+        if previous is None or not self._target_deployment_only_change(
+            previous, target
+        ):
+            return False
+        old_env_fields = self._flatten_target_fields(previous)
+        new_env_fields = self._flatten_target_fields(target)
+        old_base_fields = self._flatten_target_fields(previous_base)
+        new_base_fields = self._flatten_target_fields(new_base)
+        for key, old_env_value in old_env_fields.items():
+            new_env_value = new_env_fields.get(key)
+            if old_env_value == new_env_value:
+                continue
+            # Every effective env change must be exactly the same old -> new
+            # transition inherited from the declaring target.  An explicit env
+            # override edit (or simultaneous mixed edit) has no matching base
+            # transition and stays a normal reconciliation.
+            if key not in old_base_fields or key not in new_base_fields:
+                return False
+            if old_base_fields[key] == new_base_fields[key]:
+                return False
+            if (
+                old_base_fields[key] != old_env_value
+                or new_base_fields[key] != new_env_value
+            ):
+                return False
+        return True
+
+    def _runtime_has_reload_state(self, name: str, runtime: TargetRuntime) -> bool:
+        """Whether an environment has live/active state worth reconciling."""
+        return (
+            runtime.state != "disconnected"
+            or runtime.tunnel is not None
+            or runtime.needs_refresh
+            or runtime.recoverable
+            or runtime.active_requests > 0
+            or self.sessions.count_for_target(name) > 0
+            or self.backend.has_connection(name)
+        )
+
+    def _reload_change_kind(
+        self,
+        name: str,
+        target: TargetConfig,
+        previous_config: GatewayConfig,
+        new_config: GatewayConfig,
+        runtime: TargetRuntime,
+    ) -> tuple[str, bool]:
+        """Classify one reload target for locking and reconciliation."""
+        if not self._target_config_changed(
+            runtime, target, previous_config.targets.get(name)
+        ):
+            return "unchanged", False
+        inherited_deployment = self._reload_change_is_inherited_deployment_only(
+            name, previous_config, new_config, runtime
+        )
+        if inherited_deployment and not self._runtime_has_reload_state(
+            name, runtime
+        ):
+            # A never-connected or stopped environment inherits the new target
+            # container config through its applied target marker; it must not
+            # be invalidated, marked or auto-provisioned by the reload.
+            return "unchanged", inherited_deployment
+        return "changed", inherited_deployment
 
     def _target_changed(
         self,
@@ -9068,6 +9234,7 @@ class Gateway:
             # A direct target has no separate login hop; the route is available
             # before any container exists.
             runtime.state = "connected"
+            runtime.recoverable = True
             runtime.applied_target = target
             runtime.route_invalidated_by_reload = False
             runtime.last_error = None
@@ -9112,6 +9279,7 @@ class Gateway:
         runtime.needs_refresh = False
         runtime.backoff = 0.0
         runtime.state = "connected"
+        runtime.recoverable = True
         runtime.applied_target = target
         runtime.route_invalidated_by_reload = False
         runtime.last_error = None

@@ -340,6 +340,13 @@ have separate containers but use one SSH login:
   are kept, and the next command starts it again. A target-level `idle_stop` is
   inherited by environments only; the declaring target's default container is
   not idle-stopped.
+- A container-only reload of the declaring target updates inherited environment
+  settings. A never-connected or stopped environment is not marked
+  `needs_refresh` and is not auto-provisioned; a connected environment keeps
+  its route and reconciles cached container state without arming an automatic
+  restart. Explicit stop and `idle_stop` clear `needs_refresh` and recovery
+  state, so the environment stays stopped across reloads and recovery scans
+  until an explicit connect/refresh or command starts it again.
 
 The crash-recovery and idle-stop rules apply to environment containers of such
 a target only. A target without environments, and the declaring target's own
