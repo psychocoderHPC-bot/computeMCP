@@ -1797,6 +1797,42 @@ async def test_sibling_tunnels_same_endpoint_drain_only_owned_channels(monkeypat
     assert second.closed is False
 
 
+class _RemoteOnlyChannel(_PeerChannel):
+    def get_extra_info(self, name):
+        if name == "local_peername":
+            return None
+        return super().get_extra_info(name)
+
+
+async def test_origin_tracking_falls_back_when_local_peername_unavailable(
+    monkeypatch,
+):
+    from compute_mcp.tunnel import RouteTunnel
+
+    target = make_target("hal", ["hal"])
+    bucket = {}
+    channel = _RemoteOnlyChannel(bucket, ("127.0.0.1", 41999), ("cn7", 2222))
+    bucket[id(channel)] = channel
+    monkeypatch.setattr(
+        "compute_mcp.tunnel._forwarded_tcp_channels",
+        lambda connection: list(bucket.values()),
+    )
+    tunnel = RouteTunnel(
+        target=target,
+        route="hal",
+        local_port=31639,
+        connection=_ChanConn(),
+        channel_endpoint=("cn7", 2222),
+    )
+    tunnel._tracks_origins = True
+    assert tunnel._accept_forward("127.0.0.1", 44001) is True
+
+    await tunnel.drain_forwarded_channels(timeout=1.0)
+
+    assert channel.closed and channel.waited
+    assert bucket == {}
+
+
 async def test_shared_login_drains_channels_without_provisioned_endpoint(monkeypatch):
     from compute_mcp.tunnel import LoginLease, RouteTunnel, _Shared
 
@@ -2004,7 +2040,7 @@ async def test_retire_forward_releases_reserved_port_when_cancelled():
     assert released == [40011]
 
 
-async def test_forward_job_pops_all_stale_forwards_before_awaiting_retire():
+async def test_forward_job_cleans_remaining_stales_on_cancel_during_retire():
     target = make_target("t", ("route",))
     released = []
 
@@ -2018,6 +2054,18 @@ async def test_forward_job_pops_all_stale_forwards_before_awaiting_retire():
         async def drain_forwarded_channels(self):
             pass
 
+    class CleanForward:
+        def __init__(self, local_port):
+            self.local_port = local_port
+            self.fenced = False
+            self.drained = False
+
+        async def fence_forward(self):
+            self.fenced = True
+
+        async def drain_forwarded_channels(self):
+            self.drained = True
+
     tunnel = JobRouteTunnel(
         target=target,
         route="route",
@@ -2025,14 +2073,17 @@ async def test_forward_job_pops_all_stale_forwards_before_awaiting_retire():
         mux=None,
         _release_port=lambda port: released.append(port),
     )
+    remaining = CleanForward(40021)
     tunnel._forwards[("A", 1)] = CancellingForward(40020)
-    tunnel._forwards[("A", 2)] = CancellingForward(40021)
+    tunnel._forwards[("A", 2)] = remaining
 
     with pytest.raises(asyncio.CancelledError):
         await tunnel.forward_job("A", "h", 1111, generation=3)
 
     assert tunnel._forwards == {}
-    assert released == [40020]
+    assert remaining.fenced is True
+    assert remaining.drained is True
+    assert released == [40020, 40021]
 
 
 @pytest.mark.parametrize("status", [124, 137])

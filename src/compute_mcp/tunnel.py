@@ -699,7 +699,7 @@ class RouteTunnel:
         has_peer_info = any(
             peer is not _MISSING and peer is not None for peer in local_peers
         )
-        if not has_peer_info and not self._owned_origins:
+        if not has_peer_info:
             return None
         owned: list = []
         live: set = set()
@@ -1050,12 +1050,24 @@ class JobRouteTunnel:
                 if old_key[0] == job_id
                 and (old_key[1] < generation or old_key == key)
             ]
-            # Pop every stale entry before awaiting so cancellation while
-            # retiring one cannot leave another unreachable in the table.
-            for old_key, _old in stale:
-                self._forwards.pop(old_key, None)
-            for _old_key, old in stale:
-                await self._retire_forward(old)
+            try:
+                for old_key, old in stale:
+                    # Remove this entry immediately before its own await; if
+                    # retirement is cancelled, the handler below still cleans
+                    # up the remaining stale forwards and their ports.
+                    self._forwards.pop(old_key, None)
+                    await self._retire_forward(old)
+            except BaseException:
+                for rem_key, rem in list(self._forwards.items()):
+                    if rem_key[0] == job_id and (
+                        rem_key[1] < generation or rem_key == key
+                    ):
+                        self._forwards.pop(rem_key, None)
+                        try:
+                            await self._retire_forward(rem)
+                        except BaseException:
+                            self._release_local_port(rem.local_port)
+                raise
             if not self.is_alive():
                 raise TunnelError(
                     f"target {self.target.name!r}: route connection is not alive"
