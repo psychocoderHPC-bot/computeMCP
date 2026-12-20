@@ -1552,29 +1552,13 @@ def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
     assert caps_assoc.queue_profiles["next"]["can_test"] is False
     assert caps_assoc.queue_profiles["next"]["can_associate"] is True
 
-    # Missing/invalid test policy pair fails closed.
-    bad_stub = StubQueue(
-        name="next",
-        partition="gpu-next",
-        explicit_partition=True,
-        test=dataclasses.replace(_next_test_policy(), pairs=()),
-    )
-    policy = _replace_queue(_complete_policy(), "next", bad_stub)
-    _c3, snap3, _ = _fixture(policy=policy)
-    with pytest.raises(PolicyDenied):
-        _plan(snap3, queue="next", mode="test")
-    no_pair_stub = StubQueue(
-        name="next",
-        partition="gpu-next",
-        explicit_partition=True,
-        test=dataclasses.replace(
+    # Missing/invalid test policy pairs are rejected at construction.
+    with pytest.raises(ConfigError):
+        dataclasses.replace(_next_test_policy(), pairs=())
+    with pytest.raises(ConfigError):
+        dataclasses.replace(
             _next_test_policy(), pairs=None, accounts=None, qos=None
-        ),
-    )
-    policy = _replace_queue(_complete_policy(), "next", no_pair_stub)
-    _c4, snap4, _ = _fixture(policy=policy)
-    with pytest.raises(PolicyDenied):
-        _plan(snap4, queue="next", mode="test")
+        )
 
     # Hidden association: own-associations requires both field and client flag.
     policy_no_assoc = _complete_policy(
@@ -2706,3 +2690,108 @@ def test_short_option_n_maps_to_ntasks():
 
     assert policy_module._canonical_opt_name("n") == "ntasks"
     assert policy_module._canonical_opt_name("N") == "nodes"
+
+def test_test_policy_validates_normalizes_and_isolates_inputs():
+    base = _next_test_policy()
+    pairs = [["project123", "normal"]]
+    list_policy = QueueTestPolicy(
+        partition=base.partition,
+        accounts=None,
+        qos=None,
+        pairs=pairs,
+        max_nodes=base.max_nodes,
+        max_gpus_per_node=base.max_gpus_per_node,
+        max_cpus_per_node=base.max_cpus_per_node,
+        max_mem_mib_per_node=base.max_mem_mib_per_node,
+        max_time_minutes=base.max_time_minutes,
+        max_attempts_per_draft=base.max_attempts_per_draft,
+        min_interval_seconds=base.min_interval_seconds,
+    )
+    assert list_policy.pairs == (("project123", "normal"),)
+    assert association_matches_test_policy(
+        list_policy,
+        Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+    pairs[0][0] = "evil"
+    pairs.append(["other", "normal"])
+    assert list_policy.pairs == (("project123", "normal"),)
+    assert association_matches_test_policy(
+        list_policy,
+        Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+    assert not association_matches_test_policy(
+        list_policy,
+        Association(account="evil", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+
+    accounts = ["project123"]
+    qos = ["normal"]
+    list_form = QueueTestPolicy(
+        partition=base.partition,
+        accounts=accounts,
+        qos=qos,
+        pairs=None,
+        max_nodes=base.max_nodes,
+        max_gpus_per_node=base.max_gpus_per_node,
+        max_cpus_per_node=base.max_cpus_per_node,
+        max_mem_mib_per_node=base.max_mem_mib_per_node,
+        max_time_minutes=base.max_time_minutes,
+        max_attempts_per_draft=base.max_attempts_per_draft,
+        min_interval_seconds=base.min_interval_seconds,
+    )
+    assert list_form.accounts == ("project123",)
+    assert list_form.qos == ("normal",)
+    accounts.append("evil")
+    qos[0] = "debug"
+    assert list_form.accounts == ("project123",)
+    assert list_form.qos == ("normal",)
+
+    # Snapshot freezing copies the test policy and preserves decisions.
+    stub = StubQueue(
+        name="next",
+        partition=base.partition,
+        explicit_partition=True,
+        test=list_policy,
+    )
+    snapshot = build_policy_snapshot(
+        _fixture(policy=_replace_queue(_complete_policy(), "next", stub))[0]
+    )
+    snapshot_test = snapshot.targets["rosi"].queues["next"].test
+    assert snapshot_test is not None
+    assert snapshot_test.pairs == (("project123", "normal"),)
+    assert snapshot_test is not list_policy
+    assert association_matches_test_policy(
+        snapshot_test,
+        Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+
+    malformed = [
+        {"partition": "bad partition"},
+        {"partition": 123},
+        {"accounts": "project123", "qos": ("normal",), "pairs": None},
+        {"accounts": [123], "qos": ("normal",), "pairs": None},
+        {"accounts": ("project123",), "qos": ("normal",), "pairs": (("project123", "normal"),)},
+        {"pairs": [("project123",)]},
+        {"pairs": [["project123", "normal", "extra"]]},
+        {"pairs": [("", "normal")]},
+        {"pairs": [("bad account", "normal")]},
+        {"pairs": [("project123", "normal"), ("project123", "normal")]},
+        {"pairs": [("project123", "normal")], "accounts": ("project123",), "qos": ("normal",)},
+        {"pairs": None, "accounts": (), "qos": ("normal",)},
+        {"pairs": None, "accounts": None, "qos": None},
+        {"max_nodes": True},
+        {"max_nodes": 0},
+        {"max_nodes": -1},
+        {"max_gpus_per_node": -1},
+        {"max_cpus_per_node": 0},
+        {"max_mem_mib_per_node": 0},
+        {"max_mem_mib_per_node": True},
+        {"max_time_minutes": 0},
+        {"max_attempts_per_draft": 0},
+        {"min_interval_seconds": -1},
+        {"min_interval_seconds": True},
+        {"max_nodes": 2**31},
+    ]
+    for changes in malformed:
+        with pytest.raises(ConfigError):
+            dataclasses.replace(base, **changes)

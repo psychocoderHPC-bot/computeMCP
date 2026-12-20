@@ -578,6 +578,28 @@ class InspectionPolicy:
             )
 
 
+def _validate_test_policy_name(value: object, *, what: str) -> str:
+    if isinstance(value, str) and value == SITE_DEFAULT_SENTINEL:
+        return value
+    return validate_literal_name(value, what=what)
+
+
+def _validate_test_policy_int(
+    value: object, *, field_name: str, allow_zero: bool = False
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"test policy {field_name} must be an integer")
+    minimum = 0 if allow_zero else 1
+    if value < minimum:
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise ConfigError(
+            f"test policy {field_name} must be a {qualifier} integer"
+        )
+    if value > MAX_POLICY_COUNT:
+        raise ConfigError(f"test policy {field_name} is out of range")
+    return value
+
+
 @dataclass(frozen=True)
 class TestPolicy:
     partition: str
@@ -591,6 +613,133 @@ class TestPolicy:
     max_time_minutes: int
     max_attempts_per_draft: int
     min_interval_seconds: int
+
+    def __post_init__(self) -> None:
+        validate_literal_name(self.partition, what="partition name")
+        accounts = self._normalize_names(self.accounts, field_name="accounts", what="account name")
+        qos = self._normalize_names(self.qos, field_name="qos", what="qos name")
+        pairs = self._normalize_pairs(self.pairs)
+        if pairs is not None:
+            if accounts is not None or qos is not None:
+                raise ConfigError(
+                    "test policy must use either pairs or accounts with qos, "
+                    "never a mixed form"
+                )
+        elif accounts is None or qos is None:
+            raise ConfigError(
+                "test policy requires either pairs or both accounts and qos"
+            )
+        object.__setattr__(self, "accounts", accounts)
+        object.__setattr__(self, "qos", qos)
+        object.__setattr__(self, "pairs", pairs)
+        object.__setattr__(
+            self,
+            "max_nodes",
+            _validate_test_policy_int(self.max_nodes, field_name="max_nodes"),
+        )
+        object.__setattr__(
+            self,
+            "max_gpus_per_node",
+            _validate_test_policy_int(
+                self.max_gpus_per_node,
+                field_name="max_gpus_per_node",
+                allow_zero=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_cpus_per_node",
+            _validate_test_policy_int(
+                self.max_cpus_per_node, field_name="max_cpus_per_node"
+            ),
+        )
+        if (
+            isinstance(self.max_mem_mib_per_node, bool)
+            or not isinstance(self.max_mem_mib_per_node, int)
+            or not 1 <= self.max_mem_mib_per_node <= MAX_POLICY_MEMORY_MIB
+        ):
+            raise ConfigError(
+                "test policy max_mem_mib_per_node must be an integer in "
+                f"1..{MAX_POLICY_MEMORY_MIB} MiB"
+            )
+        if (
+            isinstance(self.max_time_minutes, bool)
+            or not isinstance(self.max_time_minutes, int)
+            or not 1 <= self.max_time_minutes <= MAX_POLICY_MINUTES
+        ):
+            raise ConfigError(
+                "test policy max_time_minutes must be an integer in "
+                f"1..{MAX_POLICY_MINUTES} minutes"
+            )
+        object.__setattr__(
+            self,
+            "max_attempts_per_draft",
+            _validate_test_policy_int(
+                self.max_attempts_per_draft,
+                field_name="max_attempts_per_draft",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "min_interval_seconds",
+            _validate_test_policy_int(
+                self.min_interval_seconds,
+                field_name="min_interval_seconds",
+                allow_zero=True,
+            ),
+        )
+
+    @staticmethod
+    def _normalize_names(
+        value: object, *, field_name: str, what: str
+    ) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ConfigError(
+                f"test policy {field_name} must be an array of {what}s"
+            )
+        if not value:
+            raise ConfigError(f"test policy {field_name} must not be empty")
+        normalized: list[str] = []
+        for entry in value:
+            name = _validate_test_policy_name(entry, what=what)
+            if name in normalized:
+                raise ConfigError(
+                    f"test policy {field_name} contains duplicate {name!r}"
+                )
+            normalized.append(name)
+        return tuple(normalized)
+
+    @staticmethod
+    def _normalize_pairs(
+        value: object,
+    ) -> tuple[tuple[str, str], ...] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ConfigError("test policy pairs must be an array of account/qos pairs")
+        if not value:
+            raise ConfigError("test policy pairs must not be empty")
+        normalized: list[tuple[str, str]] = []
+        for index, pair in enumerate(value):
+            if (
+                isinstance(pair, (str, bytes))
+                or not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+            ):
+                raise ConfigError(
+                    f"test policy pairs[{index}] must contain account and qos"
+                )
+            account = _validate_test_policy_name(pair[0], what="account name")
+            qos = _validate_test_policy_name(pair[1], what="qos name")
+            item = (account, qos)
+            if item in normalized:
+                raise ConfigError(
+                    f"test policy pairs contains duplicate ({account!r}, {qos!r})"
+                )
+            normalized.append(item)
+        return tuple(normalized)
 
 
 @dataclass(frozen=True)
@@ -917,9 +1066,24 @@ def _freeze_queue_environment(environment: QueueEnvironment) -> QueueEnvironment
     )
 
 
+def _freeze_test_policy(test: TestPolicy | None) -> TestPolicy | None:
+    if test is None:
+        return None
+    return replace(
+        test,
+        accounts=tuple(test.accounts) if test.accounts is not None else None,
+        qos=tuple(test.qos) if test.qos is not None else None,
+        pairs=(
+            tuple(tuple(pair) for pair in test.pairs)
+            if test.pairs is not None
+            else None
+        ),
+    )
+
+
 def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
     if isinstance(value, StubQueue):
-        return value
+        return replace(value, test=_freeze_test_policy(value.test))
     if not isinstance(value, QueueProfile):
         return value
     environments = MappingProxyType(
@@ -937,6 +1101,7 @@ def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
         stages=stages,
         environments=environments,
         provision_env=provision_env,
+        test=_freeze_test_policy(value.test),
     )
 
 
