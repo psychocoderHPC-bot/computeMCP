@@ -330,7 +330,11 @@ async def chmod(sftp: asyncssh.SFTPClient, path: str, mode: int) -> dict:
 
 def parse_mode(mode: str | int) -> int:
     """Accept ``644``, ``"644"`` or ``"0o644"`` and return an int mode."""
+    if isinstance(mode, bool):
+        raise SSHError(f"invalid mode {mode!r}")
     if isinstance(mode, int):
+        if not 0 <= mode <= 0o7777:
+            raise SSHError(f"mode out of range: {mode!r}")
         return mode
     text = str(mode).strip().lower()
     if text.startswith("0o"):

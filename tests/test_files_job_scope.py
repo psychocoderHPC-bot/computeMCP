@@ -33,6 +33,7 @@ from compute_mcp.files import (
     RemotePathNotFound,
     UploadTooLarge,
     _type_of,
+    parse_mode,
 )
 from compute_mcp.ssh_backend import SSHError
 
@@ -782,3 +783,12 @@ async def test_special_files_are_rejected_before_open(permissions):
     with pytest.raises(SSHError, match="not a regular file"):
         await consume()
     assert not any(call[0] == "open" for call in sftp.calls)
+
+
+
+def test_parse_mode_rejects_bool_and_out_of_range_ints():
+    for bad in (True, False, -1, 0o10000, 1 << 40):
+        with pytest.raises(SSHError):
+            parse_mode(bad)
+    assert parse_mode(0) == 0
+    assert parse_mode(0o7777) == 0o7777
