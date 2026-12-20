@@ -93,13 +93,14 @@ class FakeSFTP:
         self.gate = asyncio.Event()
         self.started = asyncio.Event()
         self.gated_paths: set[str] = set()
+        self.missing_reason = "nope"
 
     async def stat(self, path):
         self.calls.append(("stat", path))
         if path in self.entries:
             return _Attrs(0, stat_module.S_IFDIR | 0o755)
         if path not in self.files:
-            raise asyncssh.SFTPNoSuchFile("nope")
+            raise asyncssh.SFTPNoSuchFile(self.missing_reason)
         return _Attrs(len(self.files[path]))
 
     def open(self, path, mode="rb"):
@@ -367,3 +368,137 @@ async def test_default_sftp_session_opens_and_closes_the_channel():
     assert info["size"] == 4
     assert sftp.exited == 1
     assert sftp.closed == 1
+
+
+async def test_missing_path_read_and_stat_are_bounded_errors_without_side_effects():
+    """A missing SFTP path is a bounded SSHError, not a traceback or a write."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.missing_reason = "No such file"
+
+    for operation in (
+        harness.service.stat,
+        lambda job_id, path: harness.service.read(job_id, path),
+    ):
+        with pytest.raises(SSHError) as excinfo:
+            await operation("A", "/missing")
+        message = str(excinfo.value)
+        assert message == "SFTP error: No such file"
+        assert len(message) < 64
+        assert "Traceback" not in message
+        assert isinstance(excinfo.value.__cause__, asyncssh.SFTPNoSuchFile)
+
+    assert sftp.calls == [
+        ("stat", "/missing"),
+        ("stat", "/missing"),
+    ]
+    assert sftp.files == {}
+    assert sftp.exited == 0
+
+
+async def test_gateway_missing_path_file_read_and_stat_return_bounded_502(
+    monkeypatch,
+):
+    """Gateway file read/stat surface the bounded D1 502 and leave no artifacts."""
+    import asyncssh
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from compute_mcp.auth import hash_token
+    from compute_mcp.config import (
+        ClientConfig,
+        GatewayConfig,
+        ServerConfig,
+        SessionConfig,
+        SSHConfig,
+        TargetConfig,
+        TransportConfig,
+    )
+    from compute_mcp.gateway import Gateway
+
+    target = TargetConfig(
+        name="hal",
+        user="agent",
+        transport=TransportConfig(
+            kind="direct", remote_host="127.0.0.1", remote_port=9
+        ),
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    config = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"hal": target},
+        clients={
+            "alpaka": ClientConfig(
+                client_id="alpaka",
+                token_sha256=hash_token("alpaka-token"),
+                targets=("hal",),
+            )
+        },
+    )
+    gw = Gateway(config)
+
+    class _MissingSftp:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+            self.opened = 0
+
+        async def stat(self, path):
+            self.calls.append(("stat", path))
+            raise asyncssh.SFTPNoSuchFile("No such file")
+
+        def open(self, path, mode="rb"):
+            self.opened += 1
+            raise AssertionError("missing path must not be opened")
+
+        def exit(self):
+            return None
+
+        async def wait_closed(self):
+            return None
+
+    sftp = _MissingSftp()
+
+    class _SftpContext:
+        async def __aenter__(self):
+            return sftp
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    monkeypatch.setattr(gw, "_connection_provider", fake_provider)
+    monkeypatch.setattr(gw.backend, "sftp_client", lambda conn: _SftpContext())
+
+    client = TestClient(TestServer(gw.create_app()))
+    await client.start_server()
+    auth = {"Authorization": "Bearer alpaka-token"}
+    try:
+        for route in ("/v1/files/stat", "/v1/files/read"):
+            response = await client.get(
+                route,
+                headers=auth,
+                params={"target": "hal", "path": "/missing"},
+            )
+            assert response.status == 502, (
+                route,
+                response.status,
+                await response.text(),
+            )
+            body = await response.text()
+            assert body == "SFTP error: No such file"
+            assert len(body) < 64
+            assert "Traceback" not in body
+            assert "/home/" not in body
+        assert sftp.calls == [
+            ("stat", "/missing"),
+            ("stat", "/missing"),
+        ]
+        assert sftp.opened == 0
+        assert gw.backend.known_targets() == []
+        assert "hal" in gw.runtimes
+    finally:
+        await client.close()
+        await gw.stop()
