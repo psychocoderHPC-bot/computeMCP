@@ -226,6 +226,60 @@ def test_resolve_deploy_dir_prefers_explicit_then_storage_root(tmp_path):
     assert resolve_deploy_dir(derived) == "/scratch/agent/computemcp/bundle"
 
 
+def test_resolve_deploy_dir_rejects_symbolic_host_home_state_overlap(tmp_path):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path)
+    bad = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="$HOME/rosi/state/agent",
+        ),
+    )
+    with pytest.raises(
+        BundleError, match="host_home.*overlaps the state path"
+    ):
+        resolve_deploy_dir(bad)
+
+    bad_storage = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="~/u",
+        ),
+    )
+    with pytest.raises(BundleError, match="host_home.*overlaps"):
+        resolve_deploy_dir(bad_storage)
+
+
+def test_resolve_deploy_dir_rejects_home_base_ancestor_of_deploy(tmp_path):
+    from dataclasses import replace
+
+    target = _bundle_target(
+        tmp_path, deploy_dir="/scratch/agent/computemcp/bundle"
+    )
+    bad = replace(target, home_base="/scratch/agent")
+    with pytest.raises(BundleError, match="home_base.*overlaps"):
+        resolve_deploy_dir(bad)
+
+    explicit_deploy = _bundle_target(
+        tmp_path, deploy_dir="/scratch/agent-homes/deploy"
+    )
+    bad_explicit = replace(
+        explicit_deploy, home_base="/scratch/agent-homes"
+    )
+    with pytest.raises(
+        BundleError, match="home_base.*overlaps the deploy path"
+    ):
+        resolve_deploy_dir(bad_explicit)
+
+    good = replace(target, home_base="/scratch/agent-homes")
+    assert resolve_deploy_dir(good) == "/scratch/agent/computemcp/bundle"
+
+
 def test_resolve_deploy_dir_rejects_deploy_and_host_home_overlap(tmp_path):
     from dataclasses import replace
 
@@ -589,6 +643,33 @@ async def test_ensure_deployed_rejects_resolved_home_deploy_into_state_before_re
     assert not any(command.startswith("test -f ") for command in conn.commands)
     assert not any(command.startswith("mkdir -p ") for command in conn.commands)
     assert store == {}
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_symbolic_host_home_overlap_before_remote_ops(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path)
+    target = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="$HOME/rosi/state/agent",
+        ),
+    )
+    conn = _HomeConn("/scratch/u")
+
+    def exploding_factory(_conn):
+        raise AssertionError("host_home overlap must reject before SFTP")
+
+    with pytest.raises(
+        BundleError, match="host_home.*overlaps the state path"
+    ):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == []
 
 
 @pytest.mark.asyncio

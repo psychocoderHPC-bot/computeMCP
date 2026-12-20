@@ -4588,7 +4588,12 @@ def _symbolic_layout_parts_may_overlap(
             return True
     for start in range(0, abs_len):
         suffix = absolute_parts[start:]
-        if suffix and len(suffix) <= sym_len and symbolic_parts[: len(suffix)] == suffix:
+        if (
+            suffix
+            and len(suffix) <= sym_len
+            and (len(suffix) >= 2 or sym_len <= 2)
+            and symbolic_parts[: len(suffix)] == suffix
+        ):
             return True
     return False
 
@@ -4710,12 +4715,7 @@ def _validate_canonical_layout_separation(
             raise ConfigError(f"target {name!r}: {exc}") from exc
     if host_home is not None:
         for label, protected_path in base_protected:
-            overlap = (
-                _layout_paths_overlap_fail_closed(host_home, protected_path)
-                if label == "deploy"
-                else _layout_paths_overlap(host_home, protected_path)
-            )
-            if overlap:
+            if _layout_paths_overlap_fail_closed(host_home, protected_path):
                 raise ConfigError(
                     f"target {name!r}: container.host_home {host_home!r} overlaps "
                     f"the {label} path {protected_path!r}; keep job state, the "
@@ -4733,12 +4733,10 @@ def _validate_canonical_layout_separation(
     from .slurm_policy import QueueProfile
 
     base_prefix = "" if home_base == "/" else home_base
-    checked_environment = False
     for queue_name, queue in sorted(queues.items()):
         if not isinstance(queue, QueueProfile):
             continue
         for environment_name in sorted(queue.environments):
-            checked_environment = True
             env_home = (
                 f"{base_prefix}/{name}/queues/{queue_name}/environments/"
                 f"{environment_name}"
@@ -4768,13 +4766,16 @@ def _validate_canonical_layout_separation(
                         f"the environment path {environment_dir!r}; keep the "
                         "deploy directory and environment trees separate"
                     )
-            for label, protected_path in protected:
-                overlap = (
-                    _layout_paths_overlap_fail_closed(env_home, protected_path)
-                    if label == "deploy"
-                    else _layout_paths_overlap(env_home, protected_path)
+            if host_home is not None and _layout_paths_overlap_fail_closed(
+                host_home, environment_dir
+            ):
+                raise ConfigError(
+                    f"target {name!r}: container.host_home {host_home!r} overlaps "
+                    f"the environment path {environment_dir!r}; keep mounted "
+                    "homes and the environment tree separate"
                 )
-                if overlap:
+            for label, protected_path in protected:
+                if _layout_paths_overlap_fail_closed(env_home, protected_path):
                     raise ConfigError(
                         f"target {name!r}: queue {queue_name!r} environment "
                         f"{environment_name!r} resolved home_base {env_home!r} "
@@ -4782,22 +4783,16 @@ def _validate_canonical_layout_separation(
                         "state, the environment and the deploy directory "
                         "outside mounted homes"
                     )
-    if not checked_environment:
-        # Non-Slurm v2 container/bundle targets (and Slurm targets without
-        # runnable queue-local environments) still protect the resolved base
-        # home from the state, deploy and storage trees.
-        for label, protected_path in base_protected:
-            overlap = (
-                _layout_paths_overlap_fail_closed(home_base, protected_path)
-                if label == "deploy"
-                else _layout_paths_overlap(home_base, protected_path)
+    # Protect the configured/derived base home itself even when runnable
+    # queue environments exist; otherwise a base ancestor of storage/deploy
+    # passes config load but fails bundle runtime validation.
+    for label, protected_path in base_protected:
+        if _layout_paths_overlap_fail_closed(home_base, protected_path):
+            raise ConfigError(
+                f"target {name!r}: resolved home_base {home_base!r} overlaps "
+                f"the {label} path {protected_path!r}; keep job state, the "
+                "storage root and the deploy directory outside mounted homes"
             )
-            if overlap:
-                raise ConfigError(
-                    f"target {name!r}: resolved home_base {home_base!r} overlaps "
-                    f"the {label} path {protected_path!r}; keep job state, the "
-                    "storage root and the deploy directory outside mounted homes"
-                )
 
 
 _STRICT_V2_TARGET_KEYS = frozenset(set(_STRICT_TARGET_KEYS) | {"queues"})

@@ -662,6 +662,7 @@ def environment_deployment_layout(
     from .config import (
         ConfigError,
         _layout_paths_overlap,
+        _layout_paths_overlap_fail_closed,
         _validate_canonical_host_home,
     )
 
@@ -682,8 +683,6 @@ def environment_deployment_layout(
             raise DeploymentLayoutError(
                 "bundle.deploy_dir must not be the filesystem root"
             )
-        from .config import _layout_paths_overlap_fail_closed
-
         if _layout_paths_overlap_fail_closed(state_path, deploy_dir):
             raise DeploymentLayoutError(
                 f"deploy path {deploy_dir!r} overlaps the state path "
@@ -699,8 +698,6 @@ def environment_deployment_layout(
         ]
     )
     if bundle_cfg is not None:
-        from .config import _layout_paths_overlap_fail_closed
-
         for label, protected_path in (
             ("environment", environment_dir),
             ("image", image_dir),
@@ -724,29 +721,18 @@ def environment_deployment_layout(
         except ConfigError as exc:
             raise DeploymentLayoutError(str(exc)) from exc
     for label, protected_path in protected_paths:
-        from .config import _layout_paths_overlap_fail_closed
-
-        overlaps_home = (
-            _layout_paths_overlap_fail_closed(home_base, protected_path)
-            if label == "deploy"
-            else _layout_paths_overlap(home_base, protected_path)
-        )
-        if overlaps_home:
+        if _layout_paths_overlap_fail_closed(home_base, protected_path):
             raise DeploymentLayoutError(
                 f"resolved home_base {home_base!r} overlaps the {label} "
                 f"path {protected_path!r}"
             )
-        if host_home is not None:
-            overlaps_host = (
-                _layout_paths_overlap_fail_closed(host_home, protected_path)
-                if label == "deploy"
-                else _layout_paths_overlap(host_home, protected_path)
+        if host_home is not None and _layout_paths_overlap_fail_closed(
+            host_home, protected_path
+        ):
+            raise DeploymentLayoutError(
+                f"container host-home {host_home!r} overlaps the {label} "
+                f"path {protected_path!r}"
             )
-            if overlaps_host:
-                raise DeploymentLayoutError(
-                    f"container host-home {host_home!r} overlaps the {label} "
-                    f"path {protected_path!r}"
-                )
     shared_home = _join_safe(home_base, "shared")
     private_home = (
         _join_safe(home_base, "agents", principal)
@@ -1324,6 +1310,7 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         ConfigError,
         _layout_path_contains,
         _layout_paths_overlap,
+        _layout_paths_overlap_fail_closed,
         _validate_canonical_host_home,
     )
 
@@ -1337,14 +1324,14 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         default_deploy_dir,
         default_state_dir,
     ):
-        if _layout_paths_overlap(home_base, forbidden):
+        if _layout_paths_overlap_fail_closed(home_base, forbidden):
             raise _RequestRejected("invalid_settings")
     state_dir = settings.get("COMPUTEMCP_STATE_DIR", "")
     if state_dir:
         state_dir = _validate_managed_path_bundle(state_dir, "invalid_settings")
-        if _layout_paths_overlap(home_base, state_dir) or _layout_paths_overlap(
-            home_base, default_state_dir
-        ):
+        if _layout_paths_overlap_fail_closed(
+            home_base, state_dir
+        ) or _layout_paths_overlap_fail_closed(home_base, default_state_dir):
             raise _RequestRejected("invalid_settings")
         for forbidden in (
             environment_dir,
@@ -1352,7 +1339,7 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
             f"{environment_dir}/writable/{generation}",
             default_deploy_dir,
         ):
-            if _layout_paths_overlap(state_dir, forbidden):
+            if _layout_paths_overlap_fail_closed(state_dir, forbidden):
                 raise _RequestRejected("invalid_settings")
         # An explicit state directory may live under storage-root (the default
         # layout), but it must not contain the storage root itself.
@@ -1374,11 +1361,11 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
             default_deploy_dir,
             default_state_dir,
         ):
-            if _layout_paths_overlap(host_home, forbidden):
+            if _layout_paths_overlap_fail_closed(host_home, forbidden):
                 raise _RequestRejected("invalid_settings")
-        if state_dir and _layout_paths_overlap(host_home, state_dir):
+        if state_dir and _layout_paths_overlap_fail_closed(host_home, state_dir):
             raise _RequestRejected("invalid_settings")
-        if _layout_paths_overlap(host_home, default_state_dir):
+        if _layout_paths_overlap_fail_closed(host_home, default_state_dir):
             raise _RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
