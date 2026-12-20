@@ -1271,9 +1271,12 @@ partition.
   reason, confirmation and scheduler evidence. Deployment identity and the
   policy revision include `container.host_home` and target `clean_home`;
   rotating either conflicts with an active shared job, and prior identities
-  lacking those fields fail closed for shared reuse and reconstruction. Refresh
-  and stop re-read the target and re-check the route-only gate under the target
-  lock.
+  lacking those fields fail closed for shared reuse and reconstruction. Target
+  `route_control` defaults to `"client"`; `"operator"` limits route
+  start/reopen/refresh/stop to admin/operator while non-admin clients keep an
+  already-live route for exec/files/PTY/jobs and absent-route control returns
+  403 `operation_denied`. Refresh and stop re-read the target and re-check the
+  route-control/route-only gate under the target lock.
 - The setup wizard keeps a short basic path (server/operator, target
   connection, container/native or Slurm, and one canonical queue with its
   queue-local environment and resource pool for config v2 Slurm targets);
@@ -1496,6 +1499,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 host_key_algorithms = ["ssh-ed25519"]
 host_key_check = "off"           # verification off; pin the container key later (see Host-key verification)
 auto_connect = true
+route_control = "client"         # client (default) or operator; operator gates route control to admin/operator
 
 [targets.myTargetHost.bundle]
 source = "computemcp-container"  # canonical bundle name

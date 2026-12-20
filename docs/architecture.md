@@ -535,7 +535,8 @@ legacy internal correlation_token/scheduler_binding identity (new records derive
 both from the job-name token), schema-4 records require stored preset
 target/deployment identity metadata, and capability gates fail closed with
 `stale_policy` when a reload removed the target. Refresh and stop re-read the
-target and re-check the route-only gate under the target lock.
+target and re-check the route-control (route_control/route-only) gate under
+the target lock.
 Canonical Slurm targets are route-open only and reject `provision_command`
 (config load); shared reuse compares rendered sbatch/srun argv fingerprints,
 persisted login/compute provision-env hooks against current recomputed values,

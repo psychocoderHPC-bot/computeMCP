@@ -705,6 +705,7 @@ def test_environment_default_selection_and_fail_closed_no_fallback():
         "bindings",
         "presets",
         "default-preset",
+        "route_control",
         "unknown-key",
     ],
 )
@@ -715,11 +716,24 @@ def test_privileged_queue_local_environment_keys_rejected(key):
         parse_config(raw)
 
 
+def test_route_control_default_and_operator_values():
+    assert parse_config(_v2_raw()).targets["site"].route_control == "client"
+    raw = _v2_raw()
+    raw["targets"]["site"]["route_control"] = "operator"
+    assert parse_config(raw).targets["site"].route_control == "operator"
+    for bad in ("admin", "true", 1, ["client"]):
+        bad_raw = _v2_raw()
+        bad_raw["targets"]["site"]["route_control"] = bad
+        with pytest.raises(ConfigError, match="route_control"):
+            parse_config(bad_raw)
+
+
 def test_privileged_recipe_and_injected_values_rejected():
     for key, value in (
         ("host_key_sha256", PIN_A),
         ("host-home", "/host/home"),
         ("auto_connect", False),
+        ("route_control", "operator"),
         ("idle_stop", 5),
         ("node_info", []),
         ("cpus", 2),
@@ -3083,6 +3097,8 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
         lambda r: r["targets"]["site"].__setitem__("interactive_auth", "false"),
         lambda r: r["targets"]["site"].__setitem__("auto_connect", "false"),
         lambda r: r["targets"]["site"].__setitem__("auto_connect", 0),
+        lambda r: r["targets"]["site"].__setitem__("route_control", 1),
+        lambda r: r["targets"]["site"].__setitem__("route_control", "admin"),
         lambda r: r["targets"]["site"].__setitem__("ssh_targets", "site"),
         lambda r: r["targets"]["site"].__setitem__(
             "provision_command", "/bin/prov"

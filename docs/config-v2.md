@@ -1403,9 +1403,10 @@ change the allocation charge.
   (`environment_support`, `build_manifest_v2`, `stdout_stderr_separated`) fail
   closed with `stale_policy` when a reload removed the target instead of
   returning early. `refresh_target` and `stop_target` re-read the target and
-  re-check the operator-only route gate under the per-target lock before
-  mutation, closing the reload race between the HTTP pre-check and the
-  operation.
+  re-check the route-control gate (`route_control = "operator"` or the
+  route-only managed Slurm restriction; non-admin denial is `operation_denied`
+  403) under the per-target lock before mutation, closing the reload race
+  between the HTTP pre-check and the operation.
 - **Operator release:** `POST /v1/jobs/{job_id}/release` and
   `computeMCP-gatewayctl job-release JOB_ID --reason TEXT
   [--scheduler-evidence TEXT] [--confirm-absent]` are explicit administrator
@@ -1655,10 +1656,15 @@ New or extended selectors:
 
 `--set gpus-per-node=0` is structurally valid for CPU-only presets; the
 gateway decides preset lock equality and range bounds. On a managed target
-`target-shared --dry-run` sends `kind = "shared"` in its preview body. Route
-stop and refresh on a shared/operator-only route require an administrator
-(`admin = true`) and return the non-enumerating hidden-target 404 to non-admin
-callers rather than disclosing the target. `job-stop`, `job-diagnose` and
+`target-shared --dry-run` sends `kind = "shared"` in its preview body. Target
+`route_control` defaults to `"client"`; `"operator"` limits route
+start/reopen/refresh/stop to `admin = true` or the internal operator principal
+(gateway auto-connect/recovery counts as an operator start). Non-admin clients
+keep access to an already-live route for exec, files, PTY sessions and jobs;
+when the route is absent, connect/open/refresh/stop and implicit lazy-dial paths
+fail with `operation_denied` (403, `route is operator-managed; ask an
+administrator to run target-connect <target>`). Route-only managed Slurm
+stop/refresh uses the same check. `job-stop`, `job-diagnose` and
 `job-release` enforce target-level authorization; `admin = true` synthesizes
 full target/queue/environment access across configured targets (bypassing
 client-level slot and resource-limit ceilings; site/pool caps still apply). The
@@ -1840,9 +1846,11 @@ remove/rename/chmod routes. Malformed or non-object bodies on job release are
 mapped to 400 after the caller is authorized as an explicit administrator
 (`admin = true` grants full target/queue/environment access across configured targets).
 A release of a live in-flight submission returns 409 conflict. A shared dry-run
-on a managed v2 target carries `kind = "shared"` in the preview body. On a
-route-only stop/refresh surface non-admin callers receive the hidden-target
-404. `job-diagnose` authorizes an owner or an operator/admin caller; with
+on a managed v2 target carries `kind = "shared"` in the preview body. On an
+operator-managed route (`route_control = "operator"`) or route-only managed
+Slurm stop/refresh, non-admin callers receive `operation_denied` (403) with the
+operator-managed route message. `job-diagnose` authorizes an owner or an
+operator/admin caller; with
 `environment`, it matches schema-3/schema-4 records, and schema-4 alias
 diagnosis requires current direct visibility or an active preset grant with
 revoked/no-grant callers receiving the hidden 404.
@@ -1886,8 +1894,9 @@ pending-trust prerequisite is resolved only by the operator-only API above,
 never by an agent route. Capability gates (`environment_support`,
 `build_manifest_v2`, `stdout_stderr_separated`) return `stale_policy` when a
 reload removed the target. `refresh_target` and `stop_target` re-read the
-target and re-check the operator-only route gate under the target lock before
-mutation, so a concurrent reload cannot bypass the route-only restriction.
+target and re-check the route-control gate under the target lock before
+mutation, so a concurrent reload cannot bypass the route-control/route-only
+restriction.
 Scheduler observation failures persist sanitized
 `scheduler_status`/`scheduler_code` on the record (for example
 `binding_mismatch`, `binding_not_found`, `accounting_unavailable`,
@@ -2395,7 +2404,7 @@ Operator-only site validation, separate from repository tests:
   and a conflicting scheduler id for a terminal record reopens it as charged
   `submission_unknown` with `scheduler_id_conflict` while preserving superseded
   terminal evidence. Confirm refresh and stop re-read the target and re-check
-  the route-only gate under the target lock, capability gates return
+  the route-control/route-only gate under the target lock, capability gates return
   `stale_policy` when a reload removed the target, and OBSERVE/CANCEL use the
   905 s gateway client deadline.
 - Verify pending-trust operation: with no fixed pin or `accept-new` operation,

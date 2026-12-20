@@ -159,7 +159,7 @@ def test_wizard_agent_only_bundle_round_trip(tmp_path, monkeypatch):
     answers = collect_target(_wizard([
         "login", "tunnel", "login", "tester", "-", public, "",
         "", "n", "n",  # fingerprint, interactive auth, auto-connect
-        "y", "docker", str(tmp_path / "storage"), "ubuntu:24.04", "",
+        "client", "y", "docker", str(tmp_path / "storage"), "ubuntu:24.04", "",
         "y", "", "n",  # provision, environment, Slurm
     ]), set())
     assert answers.client_key == ""
@@ -974,6 +974,7 @@ def _bootstrap_answers(job_transport="direct"):
         "ssh-ed25519",                         # host-key algorithms
         "n",                                   # no 2FA
         "y",                                   # auto-connect on gateway start
+        "client",                              # route control
         "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "nvidia",
         "y",                                   # build/start the container? yes
         "",                                    # pre-provision environment (none)
@@ -1345,7 +1346,7 @@ def test_add_target_appends_and_validates(tmp_path):
     # name, transport, host, port, user, fingerprint, 2FA, auto-connect, container
     rc = run_add_target(
         config_path,
-        wizard=_wizard(["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]),
+        wizard=_wizard(["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]),
     )
     assert rc == 0
     # The target lives in its own include file, listed from the main config.
@@ -1366,7 +1367,7 @@ def test_add_target_rejects_duplicate_name(tmp_path):
     config_path = _minimal_bootstrap(tmp_path)
     run_add_target(
         config_path,
-        wizard=_wizard(["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]),
+        wizard=_wizard(["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]),
     )
     # Second attempt reuses the name; the validator re-asks, so supply it twice.
     before = config_path.read_text()
@@ -1375,7 +1376,7 @@ def test_add_target_rejects_duplicate_name(tmp_path):
         # runs out, proving the duplicate was refused rather than accepted.
         run_add_target(
             config_path,
-            wizard=_wizard(["hal", "hal", "direct", "h", "2222", "agent", "", "n", "y", "n", "n"]),
+            wizard=_wizard(["hal", "hal", "direct", "h", "2222", "agent", "", "n", "y", "client", "n", "n"]),
         )
     assert config_path.read_text() == before
 
@@ -1398,7 +1399,7 @@ def test_add_target_rolls_back_target_file_on_invalid_append(tmp_path, monkeypat
     with pytest.raises(WizardAbort):
         run_add_target(
             config_path,
-            wizard=_wizard(["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]),
+            wizard=_wizard(["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]),
         )
     # The orphaned target file is removed; append_include reverts the main file.
     assert not (tmp_path / "systems" / "hal.toml").exists()
@@ -1436,7 +1437,7 @@ def test_target_relative_path_isolated_under_systems():
 def test_collect_target_rejects_duplicate_existing_name():
     # The duplicate 'hal' is refused, so the next input is consumed as the name.
     w = _wizard(
-        ["hal", "hal2", "direct", "h", "2222", "agent", "", "n", "y", "n", "n", "n", "n"]
+        ["hal", "hal2", "direct", "h", "2222", "agent", "", "n", "y", "client", "n", "n", "n", "n"]
     )
     answers = collect_target(w, {"hal"})
     assert answers.name == "hal2"
@@ -1470,7 +1471,7 @@ def test_collect_target_accepts_alias_list():
     w = _wizard(
         [
             "rosi", "tunnel", "rosi,ex_rosi", "agent", "/home/u/.ssh/k", "",
-            "n", "y", "n", "n", "n",
+            "n", "y", "client", "n", "n", "n",
         ]
     )
     answers = collect_target(w, set())
@@ -1530,7 +1531,7 @@ def test_collect_target_blank_fingerprint_disables_verification():
     # name, transport, aliases, user, key, blank fingerprint, 2FA, auto-connect,
     # container n, bundle n
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "y", "n", "n"]
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "y", "client", "n", "n"]
     )
     answers = collect_target(w, set())
     assert answers.host_key_sha256 is None
@@ -1545,7 +1546,7 @@ def test_collect_target_unpinned_host_key_round_trip(tmp_path, answer, policy):
     from compute_mcp.setup import collect_target
 
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", answer, "n", "y", "n", "n"]
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", answer, "n", "y", "client", "n", "n"]
     )
     answers = collect_target(w, set())
     block = render_target_block(answers)
@@ -1583,7 +1584,7 @@ def test_collect_target_pin_sets_algorithms():
     w = _wizard(
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k",
-            "SHA256:" + "a" * 40, "ssh-ed25519,rsa-sha2-512", "n", "y", "n", "n",
+            "SHA256:" + "a" * 40, "ssh-ed25519,rsa-sha2-512", "n", "y", "client", "n", "n",
         ]
     )
     answers = collect_target(w, set())
@@ -1596,7 +1597,7 @@ def test_collect_target_empty_user_is_omitted():
 
     # "-" asks for no explicit user: the SSH config or local account decides.
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "-", "/home/u/.ssh/k", "", "n", "y", "n", "n"]
+        ["rosi", "tunnel", "rosi", "-", "/home/u/.ssh/k", "", "n", "y", "client", "n", "n"]
     )
     answers = collect_target(w, set())
     assert answers.user == ""
@@ -1615,6 +1616,7 @@ def test_no_slurm_question_without_bundle():
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
             "y",  # auto-connect on gateway start
+            "client",
             "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "n",  # build/start the container? no
         ]
@@ -1635,6 +1637,7 @@ def test_wizard_container_target_without_slurm_gets_bundle():
         [
             "hal", "tunnel", "hal", "agent", "/home/u/.ssh/k", "", "n",
             "y",  # auto-connect on gateway start
+            "client",
             "y", "docker", "/scratch/u/computemcp", "ubuntu:24.04", "nvidia",
             "y",   # build and start this container? yes
             "",    # pre-provision environment (none)
@@ -1685,6 +1688,7 @@ def test_wizard_default_container_bundle_and_explicit_native_opt_in(tmp_path):
     w = _wizard(
         [
             "hal", "tunnel", "hal", "agent", "/home/u/.ssh/k", "", "n", "y",
+            "client",
             "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "y", "", "n",
         ]
@@ -1706,7 +1710,7 @@ def test_wizard_default_container_bundle_and_explicit_native_opt_in(tmp_path):
     # Declining the container asks no native question but renders the
     # explicit opt-in key so the generated target is never implicitly bare.
     w = _wizard(
-        ["plain", "tunnel", "plain", "agent", "/home/u/.ssh/k", "", "n", "n", "n"]
+        ["plain", "tunnel", "plain", "agent", "/home/u/.ssh/k", "", "n", "n", "client", "n"]
     )
     answers = collect_target(w, set())
     assert answers.container_runtime is None
@@ -1728,6 +1732,7 @@ def test_collect_target_bundle_provision_env_comma_separated():
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
             "y",  # auto-connect on gateway start
+            "client",
             "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "y",  # build/start the container? yes
             "module load apptainer, source /etc/profile.d/spack.sh",
@@ -1753,6 +1758,7 @@ def test_wizard_module_init_example_is_explicit_and_generated_config_loads(tmp_p
     values = iter([
         "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
         "y",  # auto-connect on gateway start
+        "client",
         "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
         "y",  # build/start the container? yes
         "source /etc/profile.d/modules.sh, module load apptainer",
@@ -1855,7 +1861,7 @@ def test_wizard_auto_connect_yes_renders_and_loads_true(tmp_path):
     # name, transport, aliases, user, key, blank fingerprint, 2FA no,
     # auto-connect yes, container no
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "y", "n"]
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "y", "client", "n"]
     )
     answers = collect_target(w, set())
     assert answers.interactive_auth is False
@@ -1873,7 +1879,7 @@ def test_wizard_auto_connect_no_loads_false(tmp_path):
     # name, transport, aliases, user, key, blank fingerprint, 2FA no,
     # auto-connect no, container no
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "n", "n"]
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "n", "client", "n"]
     )
     answers = collect_target(w, set())
     assert answers.auto_connect is False
@@ -1893,7 +1899,7 @@ def test_wizard_2fa_skips_auto_connect_and_loads_false(tmp_path):
     # no.  The auto-connect question is never asked, so no input is consumed
     # for it: after "y" (2FA) the wizard moves straight to the container.
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "y", "n"]
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "y", "client", "n"]
     )
     answers = collect_target(w, set())
     assert answers.interactive_auth is True
@@ -1918,6 +1924,7 @@ def test_wizard_2fa_container_yes_still_valid(tmp_path):
     w = _wizard(
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "y",
+            "client",
             "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "n",  # build/start the container? no
         ]
@@ -1927,6 +1934,51 @@ def test_wizard_2fa_container_yes_still_valid(tmp_path):
     assert answers.auto_connect is False
     assert answers.container_runtime == "apptainer"
     assert "auto_connect = true" not in render_target_block(answers)
+
+
+def test_wizard_route_control_prompt_default_client_and_operator(tmp_path):
+    from compute_mcp.setup import collect_target
+
+    # Default answer keeps existing behavior: omitted active key, loader
+    # default "client", and the commented default is discoverable.
+    w = _wizard(
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "n",
+         "client", "n"]
+    )
+    answers = collect_target(w, set())
+    assert answers.route_control == "client"
+    block = render_target_block(answers)
+    active = [line for line in block.splitlines() if not line.startswith("#")]
+    assert not any(line.startswith("route_control = ") for line in active)
+    assert '# route_control = "client"' in block
+    (tmp_path / "client").mkdir()
+    cfg, _ = _write_and_load(tmp_path / "client", answers)
+    assert cfg.targets["rosi"].route_control == "client"
+
+    w = _wizard(
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "n",
+         "operator", "n"]
+    )
+    answers = collect_target(w, set())
+    assert answers.route_control == "operator"
+    block = render_target_block(answers)
+    assert 'route_control = "operator"' in block
+    (tmp_path / "operator").mkdir()
+    cfg, _ = _write_and_load(tmp_path / "operator", answers)
+    assert cfg.targets["rosi"].route_control == "operator"
+
+
+def test_answers_file_bootstrap_route_control_operator(tmp_path):
+    answers = list(_bootstrap_answers())
+    answers[answers.index("client")] = "operator"
+    answers_path = tmp_path / "answers.json"
+    answers_path.write_text(json.dumps({"answers": answers}))
+    config_path = tmp_path / "config.toml"
+    assert run_bootstrap(config_path, answers=answers_path) == 0
+    cfg = load_config(config_path)
+    assert cfg.targets["rosi"].route_control == "operator"
+    target_text = (tmp_path / "systems" / "rosi.toml").read_text()
+    assert 'route_control = "operator"' in target_text
 
 
 def test_bootstrap_writes_readable_operator_token(tmp_path):
@@ -2861,6 +2913,7 @@ def test_v2_add_target_detects_config_version_and_preserves_grants(tmp_path):
         wizard=_wizard(
             [
                 "hal", "tunnel", "hal", "agent", "/k", "", "n", "n",
+                "client",
                 "y", "apptainer", "/scratch/u/comp", "docker://ubuntu:24.04",
                 "nvidia",
                 "y", "",
@@ -3194,6 +3247,7 @@ def _v2_bootstrap_answers():
         "127.0.0.1", "2222", "n",          # server
         "y",                                # set up a target
         "rosi", "tunnel", "rosi", "agent", "/k", "", "n", "n",
+        "client",
         "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "nvidia",
         "y", "",                            # bundle + pre-provision env
         "y", "direct", "y",                 # slurm + node capacities
@@ -3372,7 +3426,7 @@ def test_answers_file_and_env_support_deterministic_generation(tmp_path, monkeyp
         base_path, wizard=_wizard(["127.0.0.1", "2222", "n", "n"])
     )
     add_answers = [
-        "hal", "direct", "10.0.0.5", "2222", "agent", "", "n", "n", "n"
+        "hal", "direct", "10.0.0.5", "2222", "agent", "", "n", "n", "client", "n"
     ]
     assert run_add_target(base_path, answers=add_answers) == 0
     added = load_config(base_path)
@@ -3432,6 +3486,7 @@ def test_prompt_time_validation_for_ports_durations_and_memory():
     # and reprompts instead of failing only after all questions were answered.
     values = [
         "rosi", "tunnel", "rosi", "agent", "/k", "", "n", "n",
+        "client",
         "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "nvidia",
         "y", "",
         "y", "direct", "y",
@@ -3497,6 +3552,7 @@ def test_v2_bootstrap_answers_creates_default_pool_nested_limits_and_explicit_ad
             Wizard(
                 answers=[
                     "hal", "tunnel", "hal", "agent", "/k", "", "n", "n",
+                    "client",
                     "y", "apptainer", "/scratch/u/computemcp",
                     "docker://ubuntu:24.04", "", "y", "", "y", "direct",
                     "y", "24", "4", "378000M", "", "", "1", "gpu",
@@ -3531,6 +3587,7 @@ def test_v2_add_target_creates_default_pool_when_config_has_none(
     assert getattr(before, "resource_pools", {}) == {}
     answers = [
         "hal", "tunnel", "hal", "agent", "/k", "", "n", "n",
+        "client",
         "y", "apptainer", "/scratch/u/comp", "docker://ubuntu:24.04",
         "nvidia",
         "y", "",
@@ -4285,6 +4342,7 @@ def test_v2_add_target_cpu_only_blank_gpu_omits_node_and_env_gpus(tmp_path):
     answers = [
         "hal2", "tunnel", "hal2", "agent", "/home/u/.ssh/k", "",
         "n", "n",
+        "client",
         "y", "apptainer", "/scratch/u/computemcp2", "docker://ubuntu:24.04", "",
         "y", "",
         "y", "direct", "y",
@@ -4314,7 +4372,7 @@ def test_v2_add_target_cpu_only_blank_gpu_omits_node_and_env_gpus(tmp_path):
 def test_native_direct_wizard_generates_usable_target_fields(tmp_path):
     answers = collect_target(
         _wizard(
-            ["plain", "direct", "10.0.0.5", "22222", "agent", "accept-new", "n", "n", "n"]
+            ["plain", "direct", "10.0.0.5", "22222", "agent", "accept-new", "n", "n", "client", "n"]
         ),
         set(),
     )
@@ -4558,6 +4616,7 @@ def test_add_target_dotted_v2_names_append_pool_and_preserve_hints(tmp_path):
     )
     answers = [
         "site.a", "tunnel", "site", "agent", "/k", "", "n", "n",
+        "client",
         "y", "apptainer", "/scratch/u/comp", "docker://ubuntu:24.04",
         "nvidia",
         "y", "",
@@ -4652,7 +4711,7 @@ def test_setup_writers_share_persistent_config_lock(tmp_path):
         lambda: run_add_target(
             config_path,
             wizard=_wizard(
-                ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+                ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]
             ),
         ),
     )
@@ -4705,7 +4764,7 @@ def test_add_target_fails_closed_on_lock_timeout(tmp_path, monkeypatch):
             run_add_target(
                 config_path,
                 wizard=_wizard(
-                    ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+                    ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]
                 ),
             )
     finally:
@@ -4771,7 +4830,7 @@ def test_concurrent_add_targets_do_not_lose_updates(tmp_path):
             rc = run_add_target(
                 config_path,
                 wizard=_wizard(
-                    [name, "direct", host, "2222", "agent", "", "n", "y", "n"]
+                    [name, "direct", host, "2222", "agent", "", "n", "y", "client", "n"]
                 ),
             )
             results.append((name, rc))
@@ -4812,7 +4871,7 @@ def test_concurrent_duplicate_add_target_one_writer_wins(tmp_path):
             rc = run_add_target(
                 config_path,
                 wizard=_wizard(
-                    ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+                    ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]
                 ),
             )
             successes.append(rc)
@@ -4860,7 +4919,7 @@ def test_add_target_failed_rollback_preserves_modes_and_existing_target(
         run_add_target(
             config_path,
             wizard=_wizard(
-                ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+                ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]
             ),
         )
     assert config_path.read_text() == before
@@ -4883,7 +4942,7 @@ def test_setup_writes_preserve_existing_permissions(tmp_path):
     run_add_target(
         config_path,
         wizard=_wizard(
-            ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+            ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "client", "n"]
         ),
     )
     assert (config_path.stat().st_mode & 0o777) == 0o640

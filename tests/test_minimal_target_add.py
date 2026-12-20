@@ -68,6 +68,7 @@ MINIMAL_ANSWERS = [
     "/home/operator/.ssh/computemcp_container",
     ROUTE_PIN,
     "n",
+    "client",
     "$HOME/computemcp/bundle",
     "v100=gpu-v100-int,gpu-h100",
 ]
@@ -188,6 +189,7 @@ def test_provision_prompt_guidance_count_and_sequence(capsys):
             "",
             "n",
             "y",
+            "client",
             "y",
             "apptainer",
             "/scratch/u/computemcp",
@@ -310,6 +312,8 @@ def test_collect_minimal_target_render_and_answers(tmp_path):
     assert "image" not in parsed["bundle"]
     assert "provision-env" not in parsed["bundle"]
     assert "host_key_check = \"off\"" not in text
+    assert '# route_control = "client"' in text
+    assert "route_control" not in parsed
 
     # The generated target loads through the real loader and resolves the
     # explicit deploy directory for route-only helper inspection.
@@ -336,6 +340,7 @@ def test_minimal_target_two_factor_route_pin_and_pool_prompts():
         "/home/operator/.ssh/key",
         "",
         "y",
+        "client",
         "$HOME/computemcp/bundle",
         "gpu-v100-int",
     ]
@@ -364,6 +369,7 @@ def test_minimal_target_two_factor_route_pin_and_pool_prompts():
         "/home/operator/.ssh/key",
         "",
         "n",
+        "client",
         "$HOME/computemcp/bundle",
         "gpu-h100",
         "missing-pool",
@@ -400,6 +406,7 @@ def test_minimal_discovery_stub_validation_rejects_bad_tokens(bad):
                     "/home/operator/.ssh/key",
                     "",
                     "n",
+                    "client",
                     "$HOME/computemcp/bundle",
                     bad,
                 ]
@@ -539,6 +546,20 @@ def test_minimal_run_add_target_answers_and_duplicate_rejection(tmp_path):
         run_add_target(
             config_path, answers=MINIMAL_ANSWERS, minimal=True
         )
+
+
+def test_minimal_add_target_route_control_operator_answers_file(tmp_path, monkeypatch):
+    config_path = _minimal_bootstrap(tmp_path)
+    answers = list(MINIMAL_ANSWERS)
+    answers[answers.index("client")] = "operator"
+    answers_path = _add_answers_file(tmp_path, answers)
+    monkeypatch.setenv(setup_mod.SETUP_ANSWERS_ENV, str(answers_path))
+    assert run_add_target(config_path, answers=answers_path, minimal=True) == 0
+    target_text = (tmp_path / "systems" / "rosi_min.toml").read_text()
+    parsed = tomllib.loads(target_text)["targets"]["rosi_min"]
+    assert parsed["route_control"] == "operator"
+    cfg = load_config(config_path)
+    assert cfg.targets["rosi_min"].route_control == "operator"
 
 
 # ---------------------------------------------------------------------------

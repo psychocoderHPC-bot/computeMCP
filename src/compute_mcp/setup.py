@@ -49,6 +49,7 @@ from .config import (
     MULTI_NODE_MODES,
     OPERATOR_TOKEN_NAME,
     ROOT_MODES,
+    ROUTE_CONTROLS,
     ConfigError,
     _atomic_write,
     _ensure_include_trailing_comma,
@@ -353,6 +354,7 @@ class TargetAnswers:
     proxy_jump: str | None = None
     interactive_auth: bool = False
     auto_connect: bool = True
+    route_control: str = "client"
     # Root-mode contract and per-client home selection defaults for private
     # Slurm/Apptainer jobs (see config.py).  Left at their defaults for every
     # existing target.
@@ -1143,6 +1145,11 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("connect_command_timeout", 120.0, "connect_command timeout seconds"),
     ("connect_command_mode", "on_failure", "on_failure or always"),
     ("auto_connect", False, "connect at gateway start and reload"),
+    (
+        "route_control",
+        "client",
+        "client allows target clients; operator limits route control to admin/operator",
+    ),
     ("connect_backoff_initial", 1.0, "initial reconnect backoff seconds"),
     ("connect_backoff_max", 60.0, "maximum reconnect backoff seconds"),
     ("root_mode", "fakeroot", "fakeroot or clean for private container jobs"),
@@ -2823,6 +2830,13 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
         lines.append("interactive_auth = true")
     if answers.auto_connect:
         lines.append("auto_connect = true")
+    if answers.route_control != "client":
+        if answers.route_control not in ROUTE_CONTROLS:
+            raise ConfigError(
+                f"target {answers.name!r} route_control must be one of "
+                f"{', '.join(ROUTE_CONTROLS)}"
+            )
+        lines.append(f"route_control = {_toml_str(answers.route_control)}")
     root_active = {
         "user",
         "client_key",
@@ -2833,6 +2847,8 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
         "remote_host",
         "remote_port",
     }
+    if answers.route_control != "client":
+        root_active.add("route_control")
     lines += _commented_defaults(
         TARGET_ROOT_OPTIONALS, skip=tuple(sorted(root_active))
     )
@@ -2979,6 +2995,13 @@ def render_target_block(
     # false) would fall back to the loader default and never auto-connect.
     if answers.auto_connect:
         lines.append("auto_connect = true")
+    if answers.route_control != "client":
+        if answers.route_control not in ROUTE_CONTROLS:
+            raise ConfigError(
+                f"target {answers.name!r} route_control must be one of "
+                f"{', '.join(ROUTE_CONTROLS)}"
+            )
+        lines.append(f"route_control = {_toml_str(answers.route_control)}")
     if answers.root_mode != "fakeroot":
         lines.append(f"root_mode = {_toml_str(answers.root_mode)}")
     if answers.home_base:
@@ -3012,6 +3035,7 @@ def render_target_block(
             ("interactive_auth", answers.interactive_auth),
             ("job_transport", answers.job_transport != "direct"),
             ("auto_connect", answers.auto_connect),
+            ("route_control", answers.route_control != "client"),
             ("root_mode", answers.root_mode != "fakeroot"),
             ("home_base", bool(answers.home_base)),
             ("clean_home", bool(answers.clean_home)),
@@ -4113,6 +4137,15 @@ def collect_target(
             description="disabled targets connect only on an explicit "
             "connect/refresh",
         )
+    answers.route_control = wizard.ask(
+        "Route control",
+        description="who may start/reopen/refresh/stop the route: 'client' "
+        "allows any client with target access; 'operator' limits route control "
+        "to an administrator or the gateway operator (clients keep access to "
+        "an already-live route for exec, files, PTY sessions and jobs)",
+        default="client",
+        choices=ROUTE_CONTROLS,
+    )
 
     # -- container ---------------------------------------------------------
     wizard.section("Container")
@@ -4572,6 +4605,15 @@ def collect_minimal_target(
             "  Auto-connect is unavailable for 2FA targets; the gateway "
             "connects only on an explicit connect with --2fa."
         )
+    answers.route_control = wizard.ask(
+        "Route control",
+        description="who may start/reopen/refresh/stop the route: 'client' "
+        "allows any client with target access; 'operator' limits route control "
+        "to an administrator or the gateway operator (clients keep access to "
+        "an already-live route for exec, files, PTY sessions and jobs)",
+        default="client",
+        choices=ROUTE_CONTROLS,
+    )
     answers.bundle_deploy_dir = wizard.ask(
         "Bundle deploy directory",
         description="remote directory on storage shared by login and compute "

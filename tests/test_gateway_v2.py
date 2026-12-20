@@ -3435,12 +3435,14 @@ async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path
                 headers=auth("ci-token"),
                 json={},
             )
-            # A target-authorized non-admin receives the same hidden-target
-            # not_found as an outsider/absent target; admin-only status is
-            # never disclosed.
-            assert denied.status == 404, await denied.text()
+            # A target-authorized non-admin receives operation_denied (403)
+            # under the unified route-control gate; an outsider without
+            # target access still receives the hidden-target 404.
+            assert denied.status == 403, await denied.text()
             denied_body = await denied.json()
-            assert denied_body["code"] == "not_found"
+            assert denied_body["code"] == "operation_denied"
+            assert "route is operator-managed" in denied_body["message"]
+            assert "target-connect site" in denied_body["message"]
             hidden = await client.post(
                 f"/v1/targets/site/{path}",
                 headers=auth("outsider-token"),
@@ -3449,16 +3451,17 @@ async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path
             assert hidden.status == 404, await hidden.text()
             hidden_body = await hidden.json()
             assert hidden_body["code"] == "not_found"
-            assert denied_body["message"] == hidden_body["message"]
             assert called == []
-        # Direct locked paths enforce the same hidden not_found answer.
+        # Direct locked paths enforce the same unified route-control gate.
         ci = gw.auth.authenticate_bearer("Bearer ci-token")
         with pytest.raises(PolicyError) as locked_stop:
             await Gateway.stop_target(gw, "site", client=ci)
-        assert locked_stop.value.code == "not_found"
+        assert locked_stop.value.code == "operation_denied"
+        assert "route is operator-managed" in str(locked_stop.value)
         with pytest.raises(PolicyError) as locked_refresh:
             await Gateway.refresh_target(gw, "site", client=ci)
-        assert locked_refresh.value.code == "not_found"
+        assert locked_refresh.value.code == "operation_denied"
+        assert "route is operator-managed" in str(locked_refresh.value)
         assert called == []
         allowed_stop = await client.post(
             "/v1/targets/site/stop",
@@ -3786,8 +3789,10 @@ async def test_gateway_v2_refresh_stop_revalidate_operator_gate_after_reload(
             await gw.apply_config(parse_config(copy.deepcopy(raw_b)))
             lock.release()
             response = await task
-            assert response.status == 404, (action, await response.text())
-            assert (await response.json())["code"] == "not_found"
+            assert response.status == 403, (action, await response.text())
+            body = await response.json()
+            assert body["code"] == "operation_denied"
+            assert "route is operator-managed" in body["message"]
             assert touched == []
         finally:
             if lock.locked():

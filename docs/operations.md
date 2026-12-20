@@ -726,12 +726,19 @@ terminal evidence. Stale endpoints are not published. Residual race: Slurm has
 no atomic verify-and-cancel binding, so the numeric id could be recycled
 between verification and `scancel`; the window is narrowed but remains.
 `target-refresh` does not detach the route: it reuses the live route and
-reattaches ready jobs. `target-stop` and `target-refresh` on a
-shared/operator-only route require an administrator (`admin = true`);
-non-admin callers receive the non-enumerating hidden-target 404. Both
-operations re-read the target and re-check that operator-only route gate under
-the target lock before mutation, so a concurrent reload cannot bypass the check
-between the HTTP gate and the teardown or refresh.
+reattaches ready jobs. Target-level `route_control` defaults to `"client"`.
+With `route_control = "operator"`, only an administrator (`admin = true`) or
+the internal gateway operator principal may start/reopen, refresh or stop the
+route (gateway `auto_connect` startup and recovery count as operator starts);
+non-admin clients keep access on an already-live route for exec, files, PTY
+sessions and job operations. An absent operator-managed route rejects
+non-admin connect/open/refresh/stop and implicit lazy dials with
+`operation_denied` (403, `route is operator-managed; ask an administrator to
+run target-connect <target>`). Route-only managed Slurm stop/refresh uses the
+same gate. Both refresh and stop re-read the target and re-check that
+route-control gate under the target lock before mutation, so a concurrent
+reload cannot bypass the check between the HTTP gate and the teardown or
+refresh.
 Public job responses distinguish `scheduler_running`, `endpoint_published`
 and `authenticated_ready` (`authenticated_ready` requires a verified post-dial
 mark) and add `multi_node_scope` for multi-node jobs.
@@ -1209,11 +1216,15 @@ the explicit locked policy snapshot. Operator cancellation, reconciliation and a
 after grant revocation; never use release on a record with a scheduler id.
 `job-release` requires an explicit administrator (`admin = true`, which covers
 full target/queue/environment access to configured targets) and refuses a live in-flight
-dispatch lease with 409 conflict. Route stop and refresh on an
-operator/shared-only route are admin-only and return the non-enumerating
-hidden-target 404 to non-admin callers; `job-diagnose` accepts an owner or an
-operator/admin caller (admin full target/queue/environment access applies to
-all configured targets; site/pool caps still apply).
+dispatch lease with 409 conflict. Route start/reopen/refresh/stop on an
+operator-managed route (`route_control = "operator"` or route-only managed
+Slurm stop/refresh) are admin/operator-only and return `operation_denied` (403)
+with the operator-managed route message to non-admin callers; non-admin
+callers on absent routes also fail connect/open and implicit lazy dials with
+403 `operation_denied`. Non-admin clients keep target access on an already-live
+route for exec, files, PTY sessions and job operations; `job-diagnose` accepts
+an owner or an operator/admin caller (admin full target/queue/environment
+access applies to all configured targets; site/pool caps still apply).
 
 ### Rollback and site limitations
 
@@ -1289,8 +1300,8 @@ plaintext token in the tokens file).
 | `client-stop <name> [target]` | Stop a client's targets |
 | `client-kill <name>` | Close all of a client's sessions |
 | `target-connect <target>` | Connect a target (allocation defaults, or `--set` overrides); accepts `--2fa`. On a multi-job Slurm target this opens the route and gets or creates the shared job |
-| `target-refresh <target>` | Re-apply retained/`--set` settings over an existing live connection, recreating the allocation. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect`. Re-reads the target and re-checks the operator-only route gate under the target lock before mutation; non-admin route-only callers receive the hidden-target 404 |
-| `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the operator-only route gate under the target lock before mutation; non-admin route-only callers receive the hidden-target 404 |
+| `target-refresh <target>` | Re-apply retained/`--set` settings over an existing live connection, recreating the allocation. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
+| `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment); `--dry-run` sends `kind = "shared"` on managed v2 targets; no `--preset` flag; no `--2fa` |
 | `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue`, v2 `--environment`, `--set` typed overrides and `--walltime`; `--set gpus-per-node=0` is valid for CPU-only presets (gateway decides lock/range); `--root-mode`/`--clean-home`; `--dry-run` stays offline; a granted preset alias uses the target selector; no `--2fa` |
@@ -1338,6 +1349,12 @@ gateway; gateway/HTTP errors exit 1. CLI path identifiers are sent as safely
 quoted single segments.
 
 ### Second factor (`--2fa`)
+
+Target `route_control = "operator"` follows the same explicit-control model:
+administrators (or the gateway operator) start/reopen/refresh/stop the route;
+non-admin target clients keep using an already-live route for exec, files, PTY
+sessions and job operations, while absent-route connect/open/refresh/stop and
+lazy dials return `operation_denied` (403).
 
 For an `interactive_auth` target, `target-connect` and `target-open` need
 `--2fa`; the command prompts for the per-request second factor on the terminal
