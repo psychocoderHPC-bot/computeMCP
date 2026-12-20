@@ -481,6 +481,14 @@ async def test_failed_index_write_leaves_no_unrecovered_orphan(
     assert len(store._load_index("alpaka")) == 2
 
 
+def test_toml_quote_escapes_delete_character():
+    quoted = draft_module._toml_quote("a\x7fb")
+    assert quoted == '"a\\u007fb"'
+    rendered = draft_module._render_generic_toml({"value": "a\x7fb"})
+    assert "\\u007f" in rendered
+    assert tomllib.loads(rendered) == {"value": "a\x7fb"}
+
+
 async def test_draft_drops_manual_mem_per_gpu_for_injected_memory_mapping(
     tmp_path,
 ):

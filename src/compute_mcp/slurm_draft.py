@@ -1529,7 +1529,7 @@ def _require_current_source_revision(
 
 
 def _toml_quote(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _toml_key(key: str) -> str:
