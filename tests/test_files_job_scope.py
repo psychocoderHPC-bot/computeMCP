@@ -32,8 +32,10 @@ from compute_mcp.files import (
     JobAccessError,
     RemotePathNotFound,
     UploadTooLarge,
+    _iter_source,
     _type_of,
     parse_mode,
+    upload as files_upload,
 )
 from compute_mcp.ssh_backend import SSHError
 
@@ -792,3 +794,32 @@ def test_parse_mode_rejects_bool_and_out_of_range_ints():
             parse_mode(bad)
     assert parse_mode(0) == 0
     assert parse_mode(0o7777) == 0o7777
+
+
+
+@pytest.mark.parametrize("bad_chunk", [0, -1])
+async def test_nonpositive_chunk_size_rejected_without_modifying_destination(
+    bad_chunk,
+):
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/existing"] = b"keep"
+
+    with pytest.raises(ValueError):
+        await harness.service.upload(
+            "A", "/existing", [b"new"], chunk_size=bad_chunk
+        )
+    with pytest.raises(ValueError):
+        harness.service.download("A", "/existing", chunk_size=bad_chunk)
+    with pytest.raises(ValueError):
+        await files_upload(
+            sftp, "/direct", [b"new"], chunk_size=bad_chunk
+        )
+    with pytest.raises(ValueError):
+        _iter_source([b"new"], bad_chunk)
+
+    assert sftp.files == {"/existing": b"keep"}
+    assert not any(
+        call[0] in {"open", "remove", "rmtree", "makedirs", "rename"}
+        for call in sftp.calls
+    )

@@ -185,6 +185,8 @@ async def upload(
     destination untouched.  Only a completely written, in-limit temporary file
     replaces the destination (or is appended to it for ``append=True``).
     """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     if (
         max_bytes is not None
         and content_length is not None
@@ -578,6 +580,8 @@ class FileService:
         streamed body; an oversized transfer removes its temporary file and
         leaves the destination unchanged.
         """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         async with self._sftp(job_id) as sftp:
             return await _upload(
                 sftp,
@@ -590,7 +594,7 @@ class FileService:
                 content_length=content_length,
             )
 
-    async def download(
+    def download(
         self,
         job_id: str | None,
         path: str,
@@ -598,6 +602,17 @@ class FileService:
         chunk_size: int = 262144,
     ) -> AsyncIterator[bytes]:
         """Yield a regular file in bounded chunks."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        return self._download(job_id, path, chunk_size=chunk_size)
+
+    async def _download(
+        self,
+        job_id: str | None,
+        path: str,
+        *,
+        chunk_size: int,
+    ) -> AsyncIterator[bytes]:
         async with self._sftp(job_id) as sftp:
             try:
                 info = await _stat(sftp, path)
@@ -641,33 +656,39 @@ class FileService:
         return True
 
 
-async def _iter_source(source: Any, chunk_size: int) -> AsyncIterator[bytes]:
+def _iter_source(source: Any, chunk_size: int) -> AsyncIterator[bytes]:
     """Adapt the source shapes the gateway uses into an async byte stream."""
-    if hasattr(source, "readany"):
-        while True:
-            chunk = await source.readany()
-            if not chunk:
-                break
-            yield chunk
-        return
-    if hasattr(source, "__aiter__"):
-        async for chunk in source:
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    async def _iterate() -> AsyncIterator[bytes]:
+        if hasattr(source, "readany"):
+            while True:
+                chunk = await source.readany()
+                if not chunk:
+                    break
+                yield chunk
+            return
+        if hasattr(source, "__aiter__"):
+            async for chunk in source:
+                if chunk:
+                    yield chunk
+            return
+        read = getattr(source, "read", None)
+        if read is not None:
+            while True:
+                chunk = read(chunk_size)
+                if hasattr(chunk, "__await__"):
+                    chunk = await chunk
+                if not chunk:
+                    break
+                yield chunk
+            return
+        for chunk in source:  # type: ignore[union-attr]
             if chunk:
                 yield chunk
-        return
-    read = getattr(source, "read", None)
-    if read is not None:
-        while True:
-            chunk = read(chunk_size)
-            if hasattr(chunk, "__await__"):
-                chunk = await chunk
-            if not chunk:
-                break
-            yield chunk
-        return
-    for chunk in source:  # type: ignore[union-attr]
-        if chunk:
-            yield chunk
+
+    return _iterate()
 
 
 def _type_of(attrs) -> str:
