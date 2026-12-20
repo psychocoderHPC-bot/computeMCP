@@ -240,6 +240,12 @@ def test_environments_get_separate_home_bases():
 
 # -- the machine -----------------------------------------------------------
 class _Container(asyncssh.SSHServer):
+    def __init__(self, connections):
+        self.connections = connections
+
+    def connection_made(self, conn):
+        self.connections.add(conn)
+
     def begin_auth(self, username):
         return False
 
@@ -297,10 +303,11 @@ class Machine:
         return sum(not conn.is_closed() for conn in self.connections)
 
     def crash(self, name):
-        server, clients = self.containers.pop(name)
+        server, clients, connections = self.containers.pop(name)
         server.close()
-        for process in list(clients):
-            process.channel.get_connection().abort()
+        for connection in list(connections):
+            if not connection.is_closed():
+                connection.abort()
 
     async def _host_command(self, process):
         command = process.command
@@ -322,6 +329,7 @@ class Machine:
 
     async def _start_container(self, name):
         clients = set()
+        connections = set()
 
         async def run(process):
             clients.add(process)
@@ -334,10 +342,10 @@ class Machine:
             "127.0.0.1",
             0,
             server_host_keys=[self.key],
-            server_factory=_Container,
+            server_factory=lambda: _Container(connections),
             process_factory=run,
         )
-        self.containers[name] = (server, clients)
+        self.containers[name] = (server, clients, connections)
 
 
 @pytest.fixture

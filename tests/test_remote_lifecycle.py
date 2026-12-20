@@ -60,6 +60,8 @@ async def test_remote_deadline_releases_child_locks_but_leaves_detached_monitor(
         ]
     )
     command = f"""
+        set +m
+        exec >/dev/null 2>&1
         exec 9>{shlex.quote(str(lock))}
         flock 9
         setsid {monitor} >/dev/null 2>&1 </dev/null &

@@ -611,13 +611,15 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
     assert all("SLURM_" not in key and "SBATCH_" not in key for key in sbatch["env"])
 
 
-def test_t01_helper_environment_rejects_hostile_overrides():
-    env = helper_environment(tools_dir="/opt/slurm-tools")
+def test_t01_helper_environment_rejects_hostile_overrides(tmp_path):
+    tools_dir = tmp_path / "slurm-tools"
+    tools_dir.mkdir()
+    env = helper_environment(tools_dir=str(tools_dir))
     assert env == {
-        "PATH": "/opt/slurm-tools:/usr/local/bin:/usr/bin:/bin",
+        "PATH": f"{tools_dir}:/usr/local/bin:/usr/bin:/bin",
         "LANG": "C",
         "LC_ALL": "C",
-        "COMPUTEMCP_SLURM_TOOLS_DIR": "/opt/slurm-tools",
+        "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools_dir),
     }
     for hostile in (
         {"LD_PRELOAD": "/tmp/x.so"},
@@ -637,13 +639,15 @@ def test_t01_helper_environment_rejects_hostile_overrides():
 
 
 def test_t01_helper_environment_accepts_site_path_and_slurm_conf(tmp_path):
+    tools_dir = tmp_path / "slurm-tools"
     site = tmp_path / "site-bin"
     wrappers = tmp_path / "wrappers"
+    tools_dir.mkdir()
     site.mkdir()
     wrappers.mkdir()
     site_path = f"{site}:{wrappers}"
     env = helper_environment(
-        tools_dir="/opt/slurm-tools",
+        tools_dir=str(tools_dir),
         extra={
             "COMPUTEMCP_SLURM_PATH": site_path,
             "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
@@ -651,12 +655,12 @@ def test_t01_helper_environment_accepts_site_path_and_slurm_conf(tmp_path):
     )
     assert env == {
         "PATH": (
-            f"/opt/slurm-tools:{site}:{wrappers}:"
+            f"{tools_dir}:{site}:{wrappers}:"
             "/usr/local/bin:/usr/bin:/bin"
         ),
         "LANG": "C",
         "LC_ALL": "C",
-        "COMPUTEMCP_SLURM_TOOLS_DIR": "/opt/slurm-tools",
+        "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools_dir),
         "COMPUTEMCP_SLURM_PATH": site_path,
         "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
     }
@@ -687,10 +691,12 @@ class _EnvironmentCapturingConnection:
 async def test_route_mux_transport_launches_helper_with_clean_configured_env(
     tmp_path,
 ):
+    tools_dir = tmp_path / "slurm-tools"
     site = tmp_path / "site-bin"
+    tools_dir.mkdir()
     site.mkdir()
     env = helper_environment(
-        tools_dir="/opt/slurm-tools",
+        tools_dir=str(tools_dir),
         extra={
             "COMPUTEMCP_SLURM_PATH": str(site),
             "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
@@ -712,9 +718,9 @@ async def test_route_mux_transport_launches_helper_with_clean_configured_env(
         if "=" in token and token.split("=", 1)[0].isupper()
     )
     assert assignments["PATH"] == (
-        f"/opt/slurm-tools:{site}:/usr/local/bin:/usr/bin:/bin"
+        f"{tools_dir}:{site}:/usr/local/bin:/usr/bin:/bin"
     )
-    assert assignments["COMPUTEMCP_SLURM_TOOLS_DIR"] == "/opt/slurm-tools"
+    assert assignments["COMPUTEMCP_SLURM_TOOLS_DIR"] == str(tools_dir)
     assert assignments["COMPUTEMCP_SLURM_PATH"] == str(site)
     assert assignments["COMPUTEMCP_SLURM_CONF"] == "/etc/slurm/site-slurm.conf"
     assert "SLURM_CONF" not in assignments
