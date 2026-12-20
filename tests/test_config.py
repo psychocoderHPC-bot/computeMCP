@@ -1021,6 +1021,106 @@ def test_load_tokens_malformed_wrapped_as_config_error(tmp_path):
         load_tokens(tok)
 
 
+def test_load_tokens_invalid_utf8_wrapped_as_config_error(tmp_path):
+    tok = tmp_path / "tokens.toml"
+    tok.write_bytes(b"\xff\xfe[tokens]\nci = \"secret\"\n")
+    with pytest.raises(ConfigError, match="malformed token file"):
+        load_tokens(tok)
+
+
+def test_load_tokens_flat_file_with_client_id_tokens(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text('tokens = "flat-secret"\n')
+    assert load_tokens(tok) == {"tokens": "flat-secret"}
+    raw = base_raw()
+    raw["clients"] = {"tokens": {"access": {"hal": {"max-jobs": 1}}}}
+    cfg = parse_config(raw, token_file=str(tok))
+    assert cfg.clients["tokens"].token_sha256 == hash_token("flat-secret")
+
+
+def test_append_token_hash_treats_flat_client_id_tokens_as_root(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text('tokens = "old-secret"\n')
+    from compute_mcp.config import append_token_hash
+
+    append_token_hash(tok, "other", "new-secret")
+    parsed = tomllib.loads(tok.read_text())
+    assert parsed["tokens"] == "old-secret"
+    assert parsed["other"] == hash_token("new-secret")
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:",
+        "sha256:" + "a" * 63,
+        "sha256:" + "a" * 65,
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "SHA256:" + "a" * 64,
+        "md5:" + "a" * 64,
+    ],
+)
+def test_malformed_inline_token_hash_rejected(bad_hash):
+    raw = base_raw()
+    raw["clients"] = {
+        "a": {"token_hash": bad_hash, "access": {"hal": {"max-jobs": 1}}}
+    }
+    with pytest.raises(ConfigError, match="token_hash must be"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:",
+        "sha256:" + "a" * 63,
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "SHA256:" + "a" * 64,
+    ],
+)
+def test_malformed_file_token_hash_rejected(tmp_path, bad_hash):
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(f'[tokens]\na = "{bad_hash}"\n')
+    raw = base_raw()
+    raw["clients"] = {"a": {"access": {"hal": {"max-jobs": 1}}}}
+    with pytest.raises(ConfigError, match="token hash for 'a'"):
+        parse_config(raw, token_file=str(tok))
+
+
+def test_canonical_inline_token_hash_and_duplicate_detected():
+    from compute_mcp.auth import hash_token
+
+    raw = base_raw()
+    digest = hash_token("SAME")
+    raw["clients"] = {
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"token_hash": digest, "access": {}},
+    }
+    with pytest.raises(ConfigError, match="unique token"):
+        parse_config(raw)
+
+
+def test_uppercase_token_hash_duplicate_not_silently_bypassed(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    digest = hash_token("SAME")
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(f'[tokens]\nb = "sha256:{digest.split(":", 1)[1].upper()}"\n')
+    raw = base_raw()
+    raw["clients"] = {
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"access": {}},
+    }
+    with pytest.raises(ConfigError, match="token hash for 'b'"):
+        parse_config(raw, token_file=str(tok))
+
+
 def test_legacy_hash_keyed_token_table_rejected(tmp_path):
     tokens = tmp_path / "tokens.toml"
     tokens.write_text(

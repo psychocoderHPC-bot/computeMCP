@@ -519,6 +519,7 @@ ROUTE_CONTROLS = ("client", "operator")
 _V2_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _V2_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _V2_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_TOKEN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _V2_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _V2_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _V2_GPU_VENDORS = frozenset({"nvidia", "amd", "intel"})
@@ -2984,7 +2985,15 @@ def _token_hashes_from_file_table(table: dict) -> dict[str, str]:
                 "token table must be keyed by client id; hash-as-key form is "
                 "not supported"
             )
-        result[key] = value if value.startswith("sha256:") else hash_token(value)
+        if value.lower().startswith("sha256:"):
+            if not _TOKEN_HASH_RE.fullmatch(value):
+                raise ConfigError(
+                    f"token hash for {key!r} must be 'sha256:' followed by "
+                    "64 lowercase hex characters"
+                )
+            result[key] = value
+        else:
+            result[key] = hash_token(value)
     return result
 
 
@@ -5442,9 +5451,12 @@ def _load_clients_v2(
             raise ConfigError(
                 f"[clients.{client_id}] needs token_hash, token, or an entry in the tokens file"
             )
-        if not isinstance(token_hash, str) or not token_hash.startswith("sha256:"):
+        if not isinstance(token_hash, str) or not _TOKEN_HASH_RE.fullmatch(
+            token_hash
+        ):
             raise ConfigError(
-                f"[clients.{client_id}] token_hash must look like 'sha256:...'"
+                f"[clients.{client_id}] token_hash must be 'sha256:' followed "
+                "by 64 lowercase hex characters"
             )
         if "access" not in value:
             raise ConfigError(
@@ -5680,11 +5692,10 @@ def load_tokens(path: str | Path) -> dict[str, str]:
     try:
         with path.open("rb") as handle:
             raw = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"{path}: malformed token file: {exc}") from exc
-    table = raw.get("tokens", raw)
-    if not isinstance(table, dict):
-        raise ConfigError(f"{path}: token file must contain a [tokens] table")
+    wrapped = raw.get("tokens")
+    table = wrapped if isinstance(wrapped, dict) else raw
     return {str(k): str(v) for k, v in table.items()}
 
 
@@ -6626,19 +6637,15 @@ def append_token_hash(
             _atomic_write(path, text, mode=0o600)
             return
 
-        original = path.read_text()
         try:
+            original = path.read_text()
             raw = tomllib.loads(original)
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             raise ConfigError(f"{path}: malformed token file: {exc}") from exc
-        if "tokens" in raw:
-            if not isinstance(raw["tokens"], dict):
-                raise ConfigError(f"{path}: token file must contain a [tokens] table")
+        if isinstance(raw.get("tokens"), dict):
             has_tokens_table = True
             target_raw = raw["tokens"]
         else:
-            if not isinstance(raw, dict):
-                raise ConfigError(f"{path}: token file must contain a [tokens] table")
             has_tokens_table = False
             target_raw = raw
 
