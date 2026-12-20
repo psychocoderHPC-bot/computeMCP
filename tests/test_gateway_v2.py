@@ -234,6 +234,15 @@ class FakeTransport:
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
+            "parser_versions": {
+                "sinfo": "fake-v2",
+                "squeue": "fake-v2",
+                "sacct": "fake-v2",
+                "sacctmgr": "fake-v2",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "fake-v2",
+            },
         }
 
     async def inspect(self, target, request, *, timeout=None):
@@ -338,7 +347,12 @@ class FakeTransport:
                 },
             )
         )
-        return SimpleNamespace(status="ok", code="ok", records=records)
+        return SimpleNamespace(
+            status="ok",
+            code="ok",
+            records=records,
+            parser_version="squeue-binding-v4",
+        )
 
     async def cancel_job(self, target, **kwargs):
         self.cancel_calls.append(kwargs)

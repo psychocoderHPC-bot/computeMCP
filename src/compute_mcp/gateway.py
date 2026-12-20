@@ -4301,26 +4301,33 @@ class Gateway:
         """Require an available helper explicitly advertising *key* as True."""
         return helper.get("available") is True and helper.get(key) is True
 
+    @classmethod
+    def _managed_binding_helper_supported(
+        cls, helper: Mapping[str, Any]
+    ) -> bool:
+        """Whether a helper snapshot advertises the binding scheme and parsers."""
+        return cls._helper_supports(helper, "job_name_binding_v1") and bool(
+            cls._binding_parser_versions(helper)
+        )
+
     async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
         """Whether the deployed helper advertises the job-name binding scheme."""
         helper = await self._transport_capability_dict(target_cfg)
-        return self._helper_supports(helper, "job_name_binding_v1")
+        return self._managed_binding_helper_supported(helper)
 
     @staticmethod
-    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str] | None:
+    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str]:
+        """Advertised binding parser versions; malformed/missing yields empty."""
         parser_versions = helper.get("parser_versions")
         if not isinstance(parser_versions, Mapping) or not parser_versions:
-            return None
-        squeue = parser_versions.get("squeue_binding")
-        sacct = parser_versions.get("sacct_binding")
-        if (
-            not isinstance(squeue, str)
-            or not squeue
-            or not isinstance(sacct, str)
-            or not sacct
-        ):
             return frozenset()
-        return frozenset({squeue, sacct})
+        versions: list[str] = []
+        for key in ("squeue_binding", "sacct_binding"):
+            value = parser_versions.get(key)
+            if not isinstance(value, str) or not value.strip():
+                return frozenset()
+            versions.append(value)
+        return frozenset(versions)
 
     def _managed_expectation(
         self,
@@ -4479,8 +4486,10 @@ class Gateway:
             expectation = self._managed_expectation(record, target_cfg)
         except jobcore.ManagedBindingError:
             return None
-        if not await self._managed_binding_capability(target_cfg):
+        helper = await self._transport_capability_dict(target_cfg)
+        if not self._managed_binding_helper_supported(helper):
             return None
+        expected_parsers = self._binding_parser_versions(helper)
         transport = self._slurm_transport()
         request_id = "observe-binding-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
@@ -4534,14 +4543,11 @@ class Gateway:
             return None
         if str(getattr(outcome, "status", "")) != "ok":
             return None
-        helper = await self._transport_capability_dict(target_cfg)
-        expected_parsers = self._binding_parser_versions(helper)
-        if expected_parsers is not None:
-            parser_version = str(
-                getattr(outcome, "parser_version", "") or ""
-            )
-            if parser_version not in expected_parsers:
-                return None
+        parser_version = str(
+            getattr(outcome, "parser_version", "") or ""
+        )
+        if parser_version not in expected_parsers:
+            return None
         if not record.slurm_job_id:
             # Recovery binds a previously unknown scheduler id; accounting
             # bounds still apply to a terminal sacct row.
@@ -4579,10 +4585,12 @@ class Gateway:
             return jobcore.SchedulerObservation(
                 status="inconclusive", code="invalid_scheduler_id"
             )
-        if not await self._managed_binding_capability(target_cfg):
+        helper = await self._transport_capability_dict(target_cfg)
+        if not self._managed_binding_helper_supported(helper):
             return jobcore.SchedulerObservation(
                 status="unavailable", code="unsupported_capability"
             )
+        expected_parsers = self._binding_parser_versions(helper)
         transport = self._slurm_transport()
         request_id = "observe-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
@@ -4661,18 +4669,15 @@ class Gateway:
                 status=status or "unavailable",
                 code=code or status or "unavailable",
             )
-        helper = await self._transport_capability_dict(target_cfg)
-        expected_parsers = self._binding_parser_versions(helper)
-        if expected_parsers is not None:
-            parser_version = str(
-                getattr(outcome, "parser_version", "") or ""
+        parser_version = str(
+            getattr(outcome, "parser_version", "") or ""
+        )
+        if parser_version not in expected_parsers:
+            return jobcore.SchedulerObservation(
+                state=None,
+                status="unavailable",
+                code="unsupported_capability",
             )
-            if parser_version not in expected_parsers:
-                return jobcore.SchedulerObservation(
-                    state=None,
-                    status="unavailable",
-                    code="unsupported_capability",
-                )
         records = getattr(outcome, "records", ()) or ()
         evidence, failure_code = self._verify_managed_observe_rows(
             record, expectation, records
