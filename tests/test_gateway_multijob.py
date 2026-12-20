@@ -3058,12 +3058,12 @@ async def test_managed_observe_failure_logs_bounded_redacted_warning(
         job_id = (await resp.json())["job_id"]
         record = env.gw.job_store.load_record(job_id)
         secret = record.correlation_token
-        assert secret.startswith("cmcp-")
+        assert secret == jobs.job_name_token(job_id)
 
         async def failing_observe(*args, **kwargs):
             raise RuntimeError(
-                f"transport exploded token={secret} Bearer tok-a "
-                + ("z" * 600)
+                f"transport exploded token={secret} legacy=cmcp-legacy-token "
+                f"Bearer tok-a " + ("z" * 600)
             )
 
         monkeypatch.setattr(env.transport, "observe_job", failing_observe)
