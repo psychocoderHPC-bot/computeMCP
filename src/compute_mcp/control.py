@@ -101,21 +101,43 @@ def _approval_error(message: str) -> InterfaceError:
 
 
 def _suggested_approve_command(
-    request_id: object, targets: Sequence[str] | None = None
+    request_id: object,
+    targets: Sequence[str] | None = None,
+    *,
+    explicit_defaults: bool = False,
 ) -> str:
-    """Build an explicit access-tree approval command for operator guidance."""
+    """Build a shorthand approval command for operator guidance."""
     concrete = [
-        str(target) for target in (targets or ()) if str(target) and str(target) != "*"
+        str(target)
+        for target in (targets or ())
+        if str(target) and str(target) != "*"
     ]
+    names = concrete or ["<target>"]
     raw_id = str(request_id)
     request_token = (
         "<request-id>" if raw_id == "<request-id>" else shlex.quote(raw_id)
     )
-    target_args = " ".join(
-        f"--access-target {shlex.quote(target)}"
-        for target in (concrete or ["<target>"])
-    )
+    if explicit_defaults:
+        target_args = " ".join(
+            "--access-target "
+            + shlex.quote(f"{name}=max-jobs=1")
+            for name in names
+        )
+    else:
+        target_args = "--access-target " + shlex.quote(",".join(names))
     return f"computeMCP-gatewayctl approve {request_token} {target_args}"
+
+
+def _suggested_approve_commands(
+    request_id: object, targets: Sequence[str] | None = None
+) -> tuple[str, str]:
+    """Return the shorthand and explicit-default approval commands."""
+    return (
+        _suggested_approve_command(request_id, targets),
+        _suggested_approve_command(
+            request_id, targets, explicit_defaults=True
+        ),
+    )
 
 
 def _target_visibility_hint(
@@ -375,17 +397,45 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
             )
         return parsed
     tree: dict = {}
+    bare_targets: set[str] = set()
     for entry in getattr(args, "access_target", None) or ():
         target_part, sep, rest = entry.partition("=")
+        if not sep:
+            raw_targets = target_part.split(",")
+            if not target_part.strip() or any(
+                not part.strip() for part in raw_targets
+            ):
+                raise _approval_error(
+                    f"malformed --access-target {entry!r}: expected TARGET, "
+                    "comma-separated TARGET,TARGET, or "
+                    "TARGET=max-jobs=N,shared-create=BOOL"
+                )
+            for part in raw_targets:
+                target = _access_name(
+                    part, entry, "--access-target", "target"
+                )
+                if target in tree:
+                    raise _approval_error(
+                        f"malformed --access-target {entry!r}: duplicate "
+                        f"target {target!r}"
+                    )
+                _access_target_table(
+                    tree, target, entry, "--access-target"
+                )
+                bare_targets.add(target)
+            continue
         if not target_part.strip():
             raise _approval_error(
                 f"malformed --access-target {entry!r}: expected TARGET or "
                 "TARGET=max-jobs=N,shared-create=BOOL"
             )
         target = _access_name(target_part, entry, "--access-target", "target")
+        if target in bare_targets:
+            raise _approval_error(
+                f"malformed --access-target {entry!r}: duplicate target "
+                f"{target!r}"
+            )
         tdata = _access_target_table(tree, target, entry, "--access-target")
-        if not sep:
-            continue
         if not rest.strip():
             raise _approval_error(
                 f"malformed --access-target {entry!r}: expected key=value "
@@ -858,9 +908,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--access-target", dest="access_target", action="append", default=None,
-        metavar="TARGET[=OPTIONS]",
-        help="grant target access (repeatable). TARGET alone grants the target "
-        "with defaults (max-jobs=1); TARGET=OPTIONS sets options, e.g. "
+        metavar="TARGET[,TARGET...][=OPTIONS]",
+        help="grant target access (repeatable). Bare TARGET or "
+        "comma-separated TARGET,TARGET grants each target with defaults "
+        "(max-jobs=1, no queues/environments); TARGET=OPTIONS sets explicit "
+        "options, e.g. --access-target hal,rosi or "
         "--access-target rosi=max-jobs=2,shared-create=true",
     )
     p.add_argument(
@@ -2742,10 +2794,10 @@ def _render_enrollments(body: dict) -> str:
     for r in pending:
         status = r.get("status") or "pending"
         if status == "pending":
-            lines.append(
-                "approve: "
-                + _suggested_approve_command(r["request_id"], r.get("targets"))
-            )
+            for command in _suggested_approve_commands(
+                r["request_id"], r.get("targets")
+            ):
+                lines.append("approve: " + command)
     return "\n".join(lines)
 
 

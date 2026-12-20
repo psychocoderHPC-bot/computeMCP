@@ -140,7 +140,11 @@ async def test_handshake_printed_approval_command_has_explicit_access_tree(
     out = capsys.readouterr().out
     assert (
         "computeMCP-gatewayctl approve req-1 "
-        "--access-json '{\"hal\": {}}'"
+        "--access-target hal,rosi"
+    ) in out
+    assert (
+        "computeMCP-gatewayctl approve req-1 "
+        "--access-target hal=max-jobs=1 --access-target rosi=max-jobs=1"
     ) in out
 
     args = handshake_mod.build_parser().parse_args(
@@ -150,7 +154,11 @@ async def test_handshake_printed_approval_command_has_explicit_access_tree(
     out = capsys.readouterr().out
     assert (
         "computeMCP-gatewayctl approve req-1 "
-        "--access-json '{\"<target>\": {}}'"
+        "--access-target '<target>'"
+    ) in out
+    assert (
+        "computeMCP-gatewayctl approve req-1 "
+        "--access-target '<target>=max-jobs=1'"
     ) in out
 
 

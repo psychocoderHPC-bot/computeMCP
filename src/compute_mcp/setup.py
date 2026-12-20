@@ -5051,12 +5051,15 @@ def run_bootstrap(
     wizard.say(f"         computeMCP-gatewayctl --config {path} status")
     wizard.say("       (or export COMPUTEMCP_TOKEN=<token> to override)")
     approval_target = targets[0].name if targets else "<target>"
-    access_example = json.dumps({approval_target: {}})
     wizard.say("    3. inside each Terok task run the handshake, then approve it:")
     wizard.say(f"         computeMCP-handshake <project-id> --port {port}")
     wizard.say(
         "         computeMCP-gatewayctl approve <request-id> "
-        f"--access-json '{access_example}'   # on the host"
+        f"--access-target {approval_target}   # on the host"
+    )
+    wizard.say(
+        "         computeMCP-gatewayctl approve <request-id> "
+        f"--access-target {approval_target}=max-jobs=1"
     )
     wizard.say("  Additional queues/environments, clean-image recipes and explicit")
     wizard.say("  client queue grants are manual config edits after generation.")

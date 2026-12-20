@@ -1412,11 +1412,20 @@ def test_render_enrollments_suggests_explicit_approval_command():
     assert "REQUEST" in text and "STATUS" in text
     assert (
         "computeMCP-gatewayctl approve req-hal "
-        "--access-target hal --access-target rosi"
+        "--access-target hal,rosi"
+    ) in text
+    assert (
+        "computeMCP-gatewayctl approve req-hal "
+        "--access-target hal=max-jobs=1 "
+        "--access-target rosi=max-jobs=1"
     ) in text
     assert (
         "computeMCP-gatewayctl approve req-empty "
         "--access-target '<target>'"
+    ) in text
+    assert (
+        "computeMCP-gatewayctl approve req-empty "
+        "--access-target '<target>=max-jobs=1'"
     ) in text
 
 
@@ -1593,15 +1602,24 @@ def test_suggested_approve_command_quotes_request_id_and_targets():
 
     request_id = "req id'x"
     command = _suggested_approve_command(request_id, ("hal", "rosi"))
-    tokens = shlex.split(command)
-    assert tokens == [
+    assert shlex.split(command) == [
         "computeMCP-gatewayctl",
         "approve",
         request_id,
         "--access-target",
-        "hal",
+        "hal,rosi",
+    ]
+    explicit = _suggested_approve_command(
+        request_id, ("hal", "rosi"), explicit_defaults=True
+    )
+    assert shlex.split(explicit) == [
+        "computeMCP-gatewayctl",
+        "approve",
+        request_id,
         "--access-target",
-        "rosi",
+        "hal=max-jobs=1",
+        "--access-target",
+        "rosi=max-jobs=1",
     ]
 
 
@@ -2348,6 +2366,18 @@ async def test_control_approve_accepts_bare_access_target(monkeypatch):
             {"access": {"hal": {}, "rosi": {"max-jobs": 2}}},
         )
     ]
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["approve", "req", "--access-target", "hal,rosi"],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/req/approve",
+            {"access": {"hal": {}, "rosi": {}}},
+        )
+    ]
 
 
 async def test_control_approve_rejects_malformed_and_removed_grant_flags(monkeypatch):
@@ -2422,6 +2452,17 @@ async def test_control_approve_local_validation_is_structured_exit_2(
         ["approve", "req", "--access-target", "rosi=bogus=1"],
         ["approve", "req", "--access-target", "rosi="],
         ["approve", "req", "--access-target", "=max-jobs=1"],
+        ["approve", "req", "--access-target", "hal,"],
+        ["approve", "req", "--access-target", ",hal"],
+        ["approve", "req", "--access-target", "hal,,rosi"],
+        ["approve", "req", "--access-target", "bad name"],
+        ["approve", "req", "--access-target", "*"],
+        ["approve", "req", "--access-target", "hal,hal"],
+        [
+            "approve", "req",
+            "--access-target", "hal",
+            "--access-target", "hal=max-jobs=1",
+        ],
         ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
         ["approve", "req", "--access-json", "not-json"],
         ["approve", "req", "--access-json", "[]"],

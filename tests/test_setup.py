@@ -1040,13 +1040,21 @@ async def test_bootstrap_approval_command_uses_explicit_access_tree_and_approves
         for line in output
         if "computeMCP-gatewayctl approve" in line
     ]
-    assert len(approve_lines) == 1
-    command = approve_lines[0].split("#", 1)[0].strip()
-    tokens = shlex.split(command)
-    assert tokens[:3] == ["computeMCP-gatewayctl", "approve", "<request-id>"]
-    access_json = tokens[tokens.index("--access-json") + 1]
-    assert json.loads(access_json) == {"rosi": {}}
-    assert "--admin" not in tokens
+    assert len(approve_lines) == 2
+    commands = [
+        shlex.split(line.split("#", 1)[0].strip())
+        for line in approve_lines
+    ]
+    assert commands[0][:3] == [
+        "computeMCP-gatewayctl", "approve", "<request-id>"
+    ]
+    assert commands[0][3:] == ["--access-target", "rosi"]
+    assert commands[1][3:] == [
+        "--access-target", "rosi=max-jobs=1"
+    ]
+    for tokens in commands:
+        assert "--admin" not in tokens
+        assert "--access-json" not in tokens
 
     cfg = load_config(config_path)
     gateway = Gateway(cfg)

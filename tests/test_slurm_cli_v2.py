@@ -853,6 +853,39 @@ async def test_approve_v2_access_flags_with_leading_dash_request_id(
     ]
 
 
+async def test_approve_v2_access_target_shorthand_and_commas(monkeypatch):
+    rc, calls = await _run_control(
+        monkeypatch,
+        ["approve", "req", "--access-target", "hal,rosi"],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert rc == 0
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/req/approve",
+            {"access": {"hal": {}, "rosi": {}}},
+        )
+    ]
+    rc, calls = await _run_control(
+        monkeypatch,
+        [
+            "approve", "req",
+            "--access-target", "hal",
+            "--access-target", "rosi=max-jobs=2",
+        ],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert rc == 0
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/req/approve",
+            {"access": {"hal": {}, "rosi": {"max-jobs": 2}}},
+        )
+    ]
+
+
 async def test_approve_v2_access_json_and_mixing_rejected(monkeypatch):
     rc, calls = await _run_control(
         monkeypatch,

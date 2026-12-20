@@ -1650,7 +1650,7 @@ New or extended selectors:
 | `target-draft SOURCE` | `--environment ENV`, `--partition`, `--name`, `--set`, `--walltime`, association flags, `--previous`. |
 | `slurm-inspect TARGET OP` | adds `--environment ENV` to the existing `--queue`, `--job-id`, `--partition`, `--cursor`. |
 | `job-diagnose JOB_ID` | `--environment ENV` matches a schema-3 or schema-4 record; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers get the hidden 404. |
-| `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`), `--access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
+| `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`) for complex trees, shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults: `max-jobs=1`, no queues/environments), or `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
 | `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`) or confirmed-absent submission (`--reason`, `--scheduler-evidence`, `--confirm-absent`). Never releases a job with a scheduler id; writes reason, operator and evidence to the record and audit log. |
 
 `--set gpus-per-node=0` is structurally valid for CPU-only presets; the
@@ -1708,11 +1708,13 @@ computeMCP-gatewayctl approve REQ \
   --access-environment-limit rosi:development=1
 ```
 
-Bootstrap guidance prints the approval command with an explicit access tree,
-for example `computeMCP-gatewayctl approve <request-id> --access-json
-'{"rosi":{"max-jobs":2,"queues":{"gpu-v100":{"environments":["development"],"max-jobs":2}}}}'`.
+Bootstrap guidance prints the shorthand approval command, for example
+`computeMCP-gatewayctl approve <request-id> --access-target rosi` (or explicit
+defaults `--access-target rosi=max-jobs=1`; complex trees use
+`--access-json '{"rosi":{"max-jobs":2,"queues":{"gpu-v100":{"environments":["development"],"max-jobs":2}}}}'`).
 The interactive console lists requests and supports `deny`; it does not grant
-access itself and prints the same explicit explicit access-tree approval command.
+access itself and prints the same shorthand and explicit-default approval
+commands.
 Enrollment requests cannot ask for `admin`, and approval never sets it.
 
 ### 7.2 MCP tools

@@ -569,14 +569,16 @@ max-total-gpus = 8
   the lock registry, error surfaces and denied operations.
 
 Human enrollment approval requires an explicit access tree. Admin approval uses
-`--access-json JSON` (alias `--access`), `--access-target`,
+`--access-json JSON` (alias `--access`) for complex trees, shorthand
+`--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults
+`max-jobs=1`, no queues/environments), `--access-target TARGET=OPTIONS`,
 `--access-environment`, `--access-queue-max-jobs`, `--access-queue-test`,
 `--access-queue-associations`, `--access-queue-shared-use`,
 `--access-environment-limit` and optional `--resource-limit`. The removed
 `--job-limit` flag and legacy grant fields are rejected, and approval never
 grants `admin`. The gateway console lists requests and supports `deny`; it
-prints the matching `computeMCP-gatewayctl approve ... --access-json` command
-for approval.
+prints the matching shorthand `computeMCP-gatewayctl approve <request-id>
+--access-target ...` and explicit-default commands for approval.
 
 ```sh
 computeMCP-gatewayctl approve REQ \
@@ -1870,7 +1872,7 @@ New commands and flags:
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision`, `--confirm-digest` | Explicit local apply with shared config lock, backups, owner-preserving writes and rollback; missing/empty `--expected-revision` fails `expected_revision_required`, busy lock fails `lock_busy`, and failed rollback retains referenced fragments/backups. |
-| `approve REQUEST_ID` | `--access-json JSON`/`--access` and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` | Approves enrollment and writes an explicit access tree plus optional pool limits; no `--job-limit` or legacy grant fields exist. `--resource-limit` accepts whole-MiB memory strings and rejects unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts; enrollment input is validated before any token/config mutation. |
+| `approve REQUEST_ID` | shorthand `--access-target TARGET[,TARGET...]` (defaults `max-jobs=1`, no queues/environments), `--access-target TARGET=OPTIONS`, `--access-json JSON`/`--access` for complex trees and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` | Approves enrollment and writes an explicit access tree plus optional pool limits; no `--job-limit` or legacy grant fields exist. `--resource-limit` accepts whole-MiB memory strings and rejects unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts; enrollment input is validated before any token/config mutation. |
 | `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; refuses a live in-flight submission with 409 conflict, requires explicit `admin = true` (full target/queue/environment access across configured targets; no separate access-tree entry needed) before body validation, uses stored target identity for removed/retargeted targets, and records operator, reason and evidence. |
 
 New-route errors use structured JSON (`{"code","message"[,"retry_after"[,"path","reason","correlation_id"]]}`)
@@ -1882,7 +1884,7 @@ segments, so `/`, `?` and `%` cannot split routes. `computeMCP-gateway`
 the full v2 config/include graph with placeholder tokens before minting and
 writes the hash file atomically under `<token>.lock` with mode 0600. Malformed
 JSON/TOML/type wizard answers (for example through `COMPUTEMCP_SETUP_ANSWERS`)
-exit 2, and bootstrap prints the explicit `--access-json` approval command.
+exit 2, and bootstrap prints the shorthand `--access-target` approval command (complex trees use `--access-json`).
 
 ### 7.2 MCP tools
 
@@ -2922,12 +2924,14 @@ CLI/MCP/HTTP additions:
   alias may be used as `target-sbatch TARGET` for private preview/submit;
   `job-release JOB_ID --reason TEXT [--scheduler-evidence TEXT]
   [--confirm-absent]` is administrator-only.
-- `approve REQUEST_ID --access-target TARGET` (defaults: `max-jobs=1`, no queues) or `--access-target TARGET=max-jobs=N,shared-create=BOOL`
-  --access-environment TARGET:QUEUE:ENV --access-queue-max-jobs
-  TARGET:QUEUE=N --access-queue-test TARGET:QUEUE=BOOL
+- `approve REQUEST_ID --access-target TARGET[,TARGET...]` (defaults:
+  `max-jobs=1`, no queues/environments), or `--access-target
+  TARGET=max-jobs=N,shared-create=BOOL --access-environment TARGET:QUEUE:ENV
+  --access-queue-max-jobs TARGET:QUEUE=N --access-queue-test TARGET:QUEUE=BOOL
   --access-queue-associations TARGET:QUEUE=BOOL --access-queue-shared-use
   TARGET:QUEUE=BOOL --access-environment-limit TARGET:ENV=N` or
-  `--access-json JSON`/`--access JSON`; no legacy grant flags exist.
+  `--access-json JSON`/`--access JSON` for complex trees; no legacy grant
+  flags exist.
 - MCP tools keep their names and closed schemas; optional `environment` is
   accepted on `computeMCP_job_start`, `computeMCP_job_preview`,
   `computeMCP_slurm`, `computeMCP_target_draft`, `computeMCP_job_test` and

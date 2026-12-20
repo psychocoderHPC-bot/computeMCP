@@ -1086,7 +1086,7 @@ D/writable/<generation>/shared/sandbox/                shared job root
   and restores overwritten content/mode on failure, removing only files created
   by that run, including with `--force` and malformed token files. Malformed
   wizard answers (JSON/TOML/type or aborted prompts) exit 2, and bootstrap
-  prints the explicit `--access-json` approval command. Config writers share the
+  prints the shorthand `--access-target` approval command (complex trees use `--access-json`). Config writers share the
   persistent sidecar `<config>.lock` (token files `<token>.lock`); setup and
   add-target acquire those locks in canonical path order with a bounded wait
   (default 10 s, `COMPUTEMCP_LOCK_WAIT_SECONDS` override; invalid/negative/
