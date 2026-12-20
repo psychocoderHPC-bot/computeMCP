@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: ISC
 import json
+import shlex
 
 import pytest
 
@@ -156,6 +157,37 @@ async def _run_control(monkeypatch, argv, response, cfg=None):
     return calls, timeouts
 
 
+async def _run_control_local_error(monkeypatch, argv):
+    """Drive control._run expecting a local structured error, not HTTP."""
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    args = build_parser().parse_args(["--config", "x.toml"] + argv)
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    return excinfo.value.code, calls
+
+
 @pytest.mark.parametrize("console", [False, True], ids=["gatewayctl", "console"])
 async def test_status_separates_long_columns(monkeypatch, capsys, console):
     from compute_mcp.gateway import Gateway
@@ -230,7 +262,7 @@ async def test_targets_diagnoses_empty_hidden_targets_only_when_empty(
     assert "admin = true" not in out
 
 
-async def test_status_visibility_hint_does_not_leak_names_to_non_admin(
+async def test_status_visibility_hint_partial_admin_and_non_admin_count(
     monkeypatch, capsys
 ):
     raw = {
@@ -253,16 +285,59 @@ async def test_status_visibility_hint_does_not_leak_names_to_non_admin(
         },
     }
     cfg = parse_config(raw)
+    response = {"targets": [{"name": "hal", "state": "disconnected"}]}
+
     await _run_control(
-        monkeypatch,
-        ["--client", "alpaka", "status"],
-        {"targets": [{"name": "hal", "state": "disconnected"}]},
-        cfg=cfg,
+        monkeypatch, ["--client", "admin", "status"], response, cfg=cfg
     )
     out = capsys.readouterr().out
-    assert "not visible to client 'alpaka'" in out
-    assert "hidden-target" not in out
-    assert "admin = true does not grant target access" in out
+    note_lines = [line for line in out.splitlines() if line.startswith("note:")]
+    assert len(note_lines) == 1
+    note = note_lines[0]
+    assert "hidden-target" in note
+    assert "hal" not in note
+    assert "admin = true does not grant target access" in note
+
+    await _run_control(
+        monkeypatch, ["--client", "alpaka", "status"], response, cfg=cfg
+    )
+    out = capsys.readouterr().out
+    note_lines = [line for line in out.splitlines() if line.startswith("note:")]
+    assert len(note_lines) == 1
+    note = note_lines[0]
+    assert "1 target(s)" in note
+    assert "2 target(s)" not in note
+    assert "not visible to client 'alpaka'" in note
+    assert "hidden-target" not in note
+    assert "admin = true does not grant target access" in note
+
+
+async def test_status_visibility_hint_absent_when_all_targets_visible(
+    monkeypatch, capsys
+):
+    cfg = make_config(targets={"hal": {"native_access": True}})
+    response = {"targets": [{"name": "hal", "state": "disconnected"}]}
+    await _run_control(monkeypatch, ["status"], response, cfg=cfg)
+    out = capsys.readouterr().out
+    assert "note:" not in out
+
+    await _run_control(monkeypatch, ["--json", "targets"], response, cfg=cfg)
+    assert json.loads(capsys.readouterr().out) == response
+
+
+async def test_targets_json_with_hidden_config_targets_is_bare_json(
+    monkeypatch, capsys
+):
+    cfg = make_config(
+        targets={
+            "hal": {"native_access": True},
+            "hidden-target": {"native_access": True},
+        }
+    )
+    await _run_control(monkeypatch, ["--json", "targets"], {"targets": []}, cfg=cfg)
+    out = capsys.readouterr().out
+    assert json.loads(out) == {"targets": []}
+    assert "note:" not in out
 
 
 async def test_control_status_target_detail(monkeypatch, capsys):
@@ -1451,44 +1526,74 @@ def test_control_approve_rejects_removed_job_limit_flag():
         )
 
 
+@pytest.mark.parametrize(
+    "argv,request_id",
+    [
+        (["approve", "req"], "req"),
+        (["approve", "--request-id", "req"], "req"),
+        (["approve", "--request-id=req"], "req"),
+        (["approve", "-abc_def"], "-abc_def"),
+        (["approve", "--", "-abc_def"], "-abc_def"),
+        (["approve", "--request-id", "-abc_def"], "-abc_def"),
+        (["approve", "--request-id=-abc_def"], "-abc_def"),
+    ],
+)
 async def test_control_approve_without_access_tree_exits_locally(
-    monkeypatch, capsys
+    monkeypatch, capsys, argv, request_id
 ):
-    calls = []
-
-    class NoCall:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def request(self, *a, **k):
-            calls.append((a, k))
-            raise AssertionError("gateway must not be contacted")
-
-    import compute_mcp.control as control_mod
-
-    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
-    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
-    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
-    monkeypatch.setattr(control_mod, "Control", NoCall)
-
-    args = build_parser().parse_args(["--config", "x.toml", "approve", "req"])
-    with pytest.raises(SystemExit) as excinfo:
-        await control_mod._run(args)
-    assert excinfo.value.code == 2
+    code, calls = await _run_control_local_error(monkeypatch, argv)
+    assert code == 2
     err = capsys.readouterr().err
     payload = json.loads(err)
     assert payload["code"] == "invalid_request"
     message = payload["message"]
     assert "explicit access tree" in message
-    assert "computeMCP-gatewayctl approve req --access-json" in message
     assert "--access-target" in message
+    expected_suggestion = (
+        f"computeMCP-gatewayctl approve {request_id} --access-json "
+        "'{\"<target>\": {}}'"
+    )
+    assert expected_suggestion in message
+    tokens = shlex.split(message.split("Example: ", 1)[1])
+    assert tokens[:3] == ["computeMCP-gatewayctl", "approve", request_id]
+    assert tokens[3] == "--access-json"
+    assert json.loads(tokens[4]) == {"<target>": {}}
     assert calls == []
+
+
+async def test_control_approve_resource_limit_without_access_tree_exits(
+    monkeypatch, capsys
+):
+    code, calls = await _run_control_local_error(
+        monkeypatch,
+        ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    message = payload["message"]
+    assert "explicit access tree" in message
+    assert (
+        "computeMCP-gatewayctl approve req --access-json "
+        "'{\"<target>\": {}}'"
+    ) in message
+    assert calls == []
+
+
+def test_suggested_approve_command_quotes_request_id_and_json():
+    from compute_mcp.control import _suggested_approve_command
+
+    request_id = "req id'x"
+    command = _suggested_approve_command(request_id, ("hal",))
+    tokens = shlex.split(command)
+    assert tokens == [
+        "computeMCP-gatewayctl",
+        "approve",
+        request_id,
+        "--access-json",
+        '{"hal": {}}',
+    ]
+    assert json.loads(tokens[4]) == {"hal": {}}
 
 
 async def test_control_approve_invalid_access_grant_exits(monkeypatch):

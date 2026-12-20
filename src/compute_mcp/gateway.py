@@ -13041,7 +13041,7 @@ class Gateway:
                     targets = pending.targets
             print(
                 "approval requires an access tree; run "
-                f"'{_suggested_approve_command(request_id, targets)}' "
+                f"{_suggested_approve_command(request_id, targets)} "
                 "(the console does not grant access itself)"
             )
         elif cmd == "deny":
