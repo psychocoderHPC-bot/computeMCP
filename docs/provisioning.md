@@ -193,7 +193,7 @@ canonicalized to `ntasks`), reject submission-only options and
 no legacy omission path), bind partition/account/QoS/argv/resources to the
 frozen settings (`settings_mismatch`/`constraint_mismatch` on mismatch,
 including exact provision-env hooks), require the
-canonical `computemcp-<job_id>` name, reserve up to 10 s for sbatch after
+canonical `computemcp-<20hex>` job-name token, reserve up to 10 s for sbatch after
 prepare (leaving at least 1 s for prepare; sbatch capped at 10 s with a 1 s
 floor), and on an unexpected cluster ack preserve the parsed scheduler
 id/cluster, attempt a safe cluster-scoped `scancel`, and return `inconclusive`
@@ -209,14 +209,14 @@ unproven and keep the charged uncertain record with its scheduler id/cluster
 until reconcile/operator action.
 Closed direct/mux routes report `route_not_connected`; missing manifests,
 tools or deploy layout report `operator_action_required`. The manifest pins helper
-protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
-`computemcp-slurm-ops-parser-v4` with per-scheduler `parser_versions`
+protocol 1, renderer revision `computemcp-slurm-renderer-v2`, parser version
+`computemcp-slurm-ops-parser-v5` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
 `sinfo-delimited-v2`), `inspect_kinds`, and additive capabilities
-`environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+`environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate` and `build_manifest_v2`; it participates in the bundle
 content digest so an upgraded bundle is redeployed on the next connect. Parser
-v4 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
+v5 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
 job names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed identities fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits
@@ -229,14 +229,14 @@ The gateway reads the deployed `bundle-manifest.json` over the route connection
 with a fixed bounded remote `head -c 262145 -- <quoted path>` read (one byte
 past the 256 KiB helper response bound, so missing, empty or oversized
 manifests fail closed without unbounded buffering) and applies
-operation-specific capability/parser gates (`managed_binding_v1` for managed
+operation-specific capability/parser gates (`job_name_binding_v1` for managed
 known-ID observe/cancel, `stdout_stderr_separated` for typed
 inspection/TEST_ONLY/managed results, `test_only_estimate` for TEST_ONLY,
 `build_manifest_v2` for new builds, `renderer_revision` and `inspect_kinds`
 equality, and `parser_version`/`parser_versions` plus response parser versions
 where applicable); helper `--capabilities` remains an operator diagnostic. An
 explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
-widens it. A helper without parser v4 or `managed_binding_v1` fails closed and
+widens it. A helper without parser v5 or `job_name_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
 the typed streams `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`,
 `ATTACH` and `DETACH` on the existing single channel; protocol 2 peers and
@@ -968,8 +968,8 @@ D/writable/<generation>/shared/sandbox/                shared job root
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
   build images, start containers or submit jobs. If the deployed manifest lacks
   `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
-  `build_manifest_v2`, `managed_binding_v1`, a matching `renderer_revision`,
-  an exact `inspect_kinds` set or matching parser v4 contracts as required by
+  `build_manifest_v2`, `job_name_binding_v1`, a matching `renderer_revision`,
+  an exact `inspect_kinds` set or matching parser v5 contracts as required by
   the operation, canonical actions fail closed with `unsupported` /
   `unsupported_capability` and no numeric fallback.
 - Queue limits and locked presets are operator config only and require no
@@ -1083,10 +1083,9 @@ D/writable/<generation>/shared/sandbox/                shared job root
 - Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
   (default 86400, range 1..2592000) forwarded only to no-ID OBSERVE binding
 recovery; known-ID accounting uses exact `-j` user/cluster with no lookback.
-Sites enabling
-  recovery must set `AccountingStoreFlags=job_comment` so `sacct` retains the
-  binding comment and run the `TZ=UTC` / zone-less `sacct` canary; an
-  out-of-window job fails closed as `binding_not_found` with the charge kept.
+The canonical JobName token is durable without site accounting flags; run the
+  `TZ=UTC` / zone-less `sacct` canary, and an out-of-window job fails closed as
+  `binding_not_found` with the charge kept.
 
 Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
 prepared SIF content and SHA-256, UID/GID and home permissions, protected
@@ -1100,7 +1099,7 @@ the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias fails closed), site-directory
 final/ancestor ownership/mode/symlink checks with `O_NOFOLLOW` revalidation
 (root-owned sticky `/tmp` ancestor allowed), `HOME` derivation and stripped
 inherited `SLURM_*`,
-`AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
+zone-less `sacct` `TZ=UTC` canary behavior,
 federated `sacct` `--clusters`/`--local` scoping, accounting/`own_associations`
 cluster scoping, unscoped `sinfo -a`/`squeue --all` discovery, the `Cluster`
 column and recovery conflict handling, `container.host_home` and target `clean_home`
@@ -1112,7 +1111,7 @@ fencing and live-local-pid lease authority, hidden partition/state visibility
 and array/step fail-closed handling, known-ID exact accounting versus no-ID
 lookback recovery, OBSERVE/CANCEL 905 s client deadline, container
 POST-start cleanup and minimal-`PATH`
-failure propagation, parser v4 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
+failure propagation, parser v5 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
 corrected suffix flags with planned and degraded capacity, sinfo row isolation
 bounds and distinct-row node counts, comma-QoS associations and blank
 `MaxNodes`), and scheduler output/timezone/accounting formats on the real site

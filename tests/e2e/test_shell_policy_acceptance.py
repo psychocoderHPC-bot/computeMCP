@@ -366,7 +366,8 @@ def test_provision_sacct_scopes_user_and_multi_row_binding(
         submit = P._run_provision(env, workdir, "submit", "dup")
         assert submit.returncode == 0, submit.stderr
         slurm_id = (jobdir / "jobid").read_text().strip()
-        token = (jobdir / "correlation_token").read_text().strip()
+        token = (jobdir / "job_name_token").read_text().strip()
+        expected_job_name = "computemcp-" + token
         started = fake_slurm_env.run("slurmctl", "start-job", slurm_id)
         assert started.returncode == 0, started.stderr
         fake_slurm_env.set_command_behavior(
@@ -384,27 +385,27 @@ def test_provision_sacct_scopes_user_and_multi_row_binding(
                     "State": "RUNNING",
                     "Cluster": cluster,
                     "User": user,
-                    "Comment": token,
+                    "JobName": expected_job_name,
                 },
                 {
                     "JobID": slurm_id,
                     "State": "COMPLETED",
                     "Cluster": cluster,
                     "User": user,
-                    "Comment": "recycled-other-binding",
+                    "JobName": "computemcp-job-deadbeef",
                 },
                 {
                     "JobID": slurm_id,
                     "State": "COMPLETED",
                     "Cluster": cluster,
                     "User": "somebody-else",
-                    "Comment": token,
+                    "JobName": expected_job_name,
                 },
             ]
         )
         observed = P._run_provision(env, workdir, "observe", "dup")
         assert observed.returncode == 0, observed.stderr
-        assert "STATE starting" in observed.stdout, observed.stdout
+        assert "STATE unavailable" in observed.stdout, observed.stdout
         assert "STATE terminal" not in observed.stdout, observed.stdout
         sacct_records = [
             r

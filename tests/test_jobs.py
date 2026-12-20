@@ -109,7 +109,10 @@ def test_job_id_is_opaque_unique_and_path_safe():
     assert len(ids) == 64
     for job_id in ids:
         assert jobs.validate_job_id(job_id) == job_id
-    assert jobs.new_correlation_token() != jobs.new_correlation_token()
+    first, second = sorted(ids)[:2]
+    assert jobs.job_name_token(first) != jobs.job_name_token(second)
+    assert jobs.managed_job_name(first).startswith("computemcp-")
+    assert len(jobs.managed_job_name(first)) == 31
 
 
 def test_remote_state_defaults_to_the_target_and_survives_a_round_trip():
@@ -936,10 +939,17 @@ def test_cr2_managed_binding_and_settings_are_persisted_before_dispatch(tmp_path
                 f"/scratch/agent/rosi/state/jobs/{record.job_id}"
                 "/srun-rosi.settings"
             )
-            assert "--comment=" + record.correlation_token in disk.rendered_sbatch_argv
+            expected_name = "--job-name=" + jobs.managed_job_name(
+                record.job_id
+            )
+            assert expected_name in disk.rendered_sbatch_argv
+            assert not any(
+                arg.split("=", 1)[0] == "--comment"
+                for arg in disk.rendered_sbatch_argv
+            )
             assert "--parsable" in disk.rendered_sbatch_argv
             assert disk.rendered_srun_argv == tuple(plan.rendered.srun_argv)
-            assert disk.rendered_renderer_revision == "computemcp-slurm-renderer-v1"
+            assert disk.rendered_renderer_revision == "computemcp-slurm-renderer-v2"
             assert disk.rendered_sbatch_script_digest.startswith("sha256:")
             job_dir = store.job_dir(record.job_id)
             assert (job_dir / "job.json").stat().st_mode & 0o077 == 0

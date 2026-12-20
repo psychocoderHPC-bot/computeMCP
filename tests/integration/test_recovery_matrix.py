@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import copy
 import json
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,22 @@ def _observe_ok(record, state: str, *, scheduler_id=None) -> dict:
         state=state,
         partition=record.partition,
     )
+    if jobs.scheduler_state_is_terminal(state):
+        now = time.time()
+
+        def stamp(seconds: float) -> str:
+            return datetime.fromtimestamp(
+                now - seconds, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        row.update(
+            {
+                "source": "sacct",
+                "submit": stamp(20.0),
+                "start": stamp(10.0),
+                "end": stamp(1.0),
+            }
+        )
     return {"status": "ok", "code": "ok", "records": [row]}
 
 
@@ -63,7 +81,7 @@ def _observe_binding_requests(helper, record) -> list[dict]:
         if isinstance(req, dict)
         and req.get("op") == "OBSERVE"
         and req.get("managed_job_id") == record.job_id
-        and req.get("correlation_token") == record.correlation_token
+        and "correlation_token" not in req
         and req.get("scheduler_id") is None
     ]
 
@@ -279,11 +297,6 @@ def _binding_mismatch_rows(crashed, case: str) -> list[dict]:
     row = H.managed_binding_row(crashed)
     if case == "mismatched_partition":
         return [H.managed_binding_row(crashed, partition="gpu-long")]
-    if case == "wrong_comment":
-        return [H.managed_binding_row(crashed, comment="cmcp-wrong")]
-    if case == "missing_comment":
-        row.pop("comment")
-        return [row]
     if case == "wrong_job_name":
         return [
             H.managed_binding_row(crashed, job_name="computemcp-job-deadbeef")
@@ -318,8 +331,6 @@ def _binding_mismatch_rows(crashed, case: str) -> list[dict]:
     "case",
     [
         "mismatched_partition",
-        "wrong_comment",
-        "missing_comment",
         "wrong_job_name",
         "missing_job_name",
         "invalid_user",
@@ -450,8 +461,8 @@ async def test_real_helper_binding_recovery_squeue_and_sacct(
     fake_jobs = fake_slurm.read_state()["jobs"]
     assert len(fake_jobs) == 1
     scheduler_id, scheduler_job = next(iter(fake_jobs.items()))
-    assert scheduler_job["name"] == f"computemcp-{crashed.job_id}"
-    assert scheduler_job["comment"] == crashed.correlation_token
+    assert scheduler_job["name"] == jobs.managed_job_name(crashed.job_id)
+    assert scheduler_job.get("comment") in (None, "")
     assert scheduler_job["partition"] == crashed.partition == "gpu-debug"
 
     if observation_path == "sacct":
@@ -475,13 +486,13 @@ async def test_real_helper_binding_recovery_squeue_and_sacct(
 
     squeue_records = fake_slurm.records("squeue")
     assert any(
-        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k" in " ".join(rec.argv)
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u" in " ".join(rec.argv)
         for rec in squeue_records
     ), [rec.argv for rec in squeue_records]
     if observation_path == "sacct":
         sacct_records = fake_slurm.records("sacct")
         assert any(
-            "JobID,State,Partition,Account,User,JobName,Comment"
+            "JobID,State,Partition,Account,User,JobName,Cluster,Submit,Start,End"
             in " ".join(rec.argv)
             for rec in sacct_records
         ), [rec.argv for rec in sacct_records]

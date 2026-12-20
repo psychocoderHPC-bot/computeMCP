@@ -1092,39 +1092,66 @@ if TOOL == "sbatch":
     raise SystemExit(0)
 if TOOL == "squeue":
     current = state.get("squeue_state", "RUNNING")
-    binding = "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k" in " ".join(ARGV)
+    binding = "%i\x1f%T\x1f%P\x1f%j\x1f%u" in " ".join(ARGV)
     if current != "NONE":
+        job_name = state.get("job_name")
+        partition = state.get("partition", "gpu-debug")
+        if not job_name:
+            try:
+                lines = open(REAL, encoding="utf-8").read().splitlines()
+                sub = json.loads(lines[-1])["argv"] if lines else []
+            except Exception:
+                sub = []
+            for arg in sub:
+                if arg.startswith("--job-name="):
+                    job_name = arg.split("=", 1)[1]
         if binding:
-            job_name = state.get("job_name")
-            comment = state.get("comment")
-            partition = state.get("partition", "gpu-debug")
-            if not job_name or not comment:
-                try:
-                    lines = open(REAL, encoding="utf-8").read().splitlines()
-                    sub = json.loads(lines[-1])["argv"] if lines else []
-                except Exception:
-                    sub = []
-                for arg in sub:
-                    if arg.startswith("--job-name="):
-                        job_name = arg.split("=", 1)[1]
-                    elif arg.startswith("--comment="):
-                        comment = arg.split("=", 1)[1]
-            if job_name and comment:
+            if job_name:
                 sys.stdout.write(
-                    "9001\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\\n"
-                    % (current, partition, job_name, USER, comment)
+                    "9001\x1f%s\x1f%s\x1f%s\x1f%s\\n"
+                    % (current, partition, job_name, USER)
                 )
         else:
             sys.stdout.write(
-                "9001\x1f%s\x1fgpu-debug\x1fcomputemcp-job-1\x1f%s\x1f24\x1f1\x1f0:01\x1fNone\x1f127.0.0.1\x1f2026-01-01T00:00:00\x1f\\n"
-                % (current, USER)
+                "9001\x1f%s\x1fgpu-debug\x1f%s\x1f%s\x1f24\x1f1\x1f0:01\x1fNone\x1f127.0.0.1\x1f2026-01-01T00:00:00\x1f\\n"
+                % (current, job_name or "computemcp-job-1", USER)
             )
     sys.stdout.flush()
     raise SystemExit(0)
 if TOOL == "scancel":
     raise SystemExit(0)
 if TOOL == "sacct":
-    raise SystemExit(1)
+    current = state.get("squeue_state", "RUNNING")
+    if current == "NONE":
+        raise SystemExit(1)
+    job_name = state.get("job_name")
+    if not job_name:
+        try:
+            lines = open(REAL, encoding="utf-8").read().splitlines()
+            sub = json.loads(lines[-1])["argv"] if lines else []
+        except Exception:
+            sub = []
+        for arg in sub:
+            if arg.startswith("--job-name="):
+                job_name = arg.split("=", 1)[1]
+    import datetime
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stamp = lambda delta: (
+        now - datetime.timedelta(seconds=delta)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sys.stdout.write(
+        "9001|%s|gpu-debug|proj|%s|%s|testcluster|%s|%s|%s\\n"
+        % (
+            current,
+            USER,
+            job_name or "computemcp-job-1",
+            stamp(5),
+            stamp(4),
+            stamp(0),
+        )
+    )
+    sys.stdout.flush()
+    raise SystemExit(0)
 raise SystemExit(2)
 """
     for tool in ("sbatch", "squeue", "scancel", "sacct"):
@@ -1443,7 +1470,12 @@ async def test_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
         assert record.settings_path == (
             f"{tmp_path}/store/rosi/state/jobs/{job_id}/srun-rosi.settings"
         )
-        assert "--comment=" + record.correlation_token in record.rendered_sbatch_argv
+        expected_name = "--job-name=" + jobs.managed_job_name(record.job_id)
+        assert expected_name in record.rendered_sbatch_argv
+        assert not any(
+            arg.split("=", 1)[0] == "--comment"
+            for arg in record.rendered_sbatch_argv
+        )
         assert "--parsable" in record.rendered_sbatch_argv
         assert record.settings["COMPUTEMCP_JOB_ID"] == job_id
         assert record.settings["COMPUTEMCP_STATE_DIR"].endswith(
@@ -1457,7 +1489,8 @@ async def test_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
         real = _read_jsonl(h.real_log)
         assert len(real) == 1
         argv = real[0]["argv"]
-        assert "--comment=" + record.correlation_token in argv
+        assert expected_name in argv
+        assert not any(arg.split("=", 1)[0] == "--comment" for arg in argv)
         assert "--partition=gpu-debug" in argv
         assert "--account=proj" in argv
         assert "--parsable" in argv

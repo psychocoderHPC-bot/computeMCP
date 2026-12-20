@@ -163,8 +163,9 @@ expanded allocation-option allowlist (`nodes`, `ntasks`, `ntasks-per-node`,
 `gpus-per-task`, `mem`, `mem-per-cpu`, `mem-per-gpu`, `exclusive`,
 `constraint`, `threads-per-core`, `ntasks-per-core`, `cpu-bind`, `mincpus`,
 `temporary-disk`, `tmp`), accept only scalar values (array values are
-rejected), reject submission-only `comment`/`job-name`/`output`/`error`
-(renderer-owned), and reject unlisted or prohibited options. Short option
+rejected), reject renderer-owned `job-name`/`output`/`error`, reject
+`comment` as an unsupported option with no comment-binding mode, and reject
+unlisted or prohibited options. Short option
 alias `n` maps to `ntasks`. Stage option insertion order is preserved in
 rendered argv and is included in the order-sensitive plan digest; the policy
 revision uses canonical key-sorted JSON, so it compares semantically and is
@@ -876,25 +877,26 @@ Binding and row rules for inspection:
   missing record clusters stay unscoped. The helper uses `--local` for local
   accounting and `--clusters=<cluster>` when a cluster is configured or
   observed.
-- General squeue `jobs`/`diagnose` rows carry the durable correlation-token
-  comment (`%k`) in the fixed bounded projection, using the ASCII unit
-  separator `0x1F` for both squeue and squeue-binding projections so a pipe in
-  a job name, comment or other free text cannot shift fields. The parser
-  accepts only bounded, control-free comment text (at most 256 characters) and
-  managed rows must match the exact comment/token, alongside the exact decimal
-  scheduler ID, partition, canonical `computemcp-<job_id>` name, site user from
-  the target configuration and cluster (present must match; absent is supplied
-  by the authenticated route). A missing or mismatched comment/token, recycled
-  numeric ID with spoofed managed name or other foreign metadata fails closed
-  as unavailable; unrelated rows that do not mention the managed identity are
-  filtered out. Accounting rows additionally require durable submit identity
-  (`JobName`/`Comment`), partition, user, cluster/id and valid timing. Public
-  projections and errors never include `comment`/correlation tokens; errors are
-  static and sanitized.
-- Parser v4 isolates malformed ordinary job and binding rows: it skips them
+- General squeue `jobs`/`diagnose` rows may carry an informational comment
+  (`%k`) in the fixed bounded projection, using the ASCII unit separator
+  `0x1F` for both squeue and squeue-binding projections so a pipe in a job name,
+  comment or other free text cannot shift fields. The parser accepts only
+  bounded, control-free comment text (at most 256 characters) but ignores
+  comment fields for binding. Managed rows must match the exact canonical
+  job-name token `computemcp-<20hex>`, the exact decimal scheduler ID,
+  partition, site user from the target configuration and cluster (present must
+  match; absent is supplied by the authenticated route). A missing or
+  mismatched job-name token, recycled numeric ID with spoofed managed name or
+  other foreign metadata fails closed as unavailable; unrelated rows that do
+  not mention the managed identity are filtered out. Accounting rows
+  additionally require durable submit identity for the canonical `JobName`,
+  partition, user, cluster/id and valid timing. Public projections and errors
+  never include internal correlation state; errors are static and sanitized.
+- Parser v5 isolates malformed ordinary job and binding rows: it skips them
   with bounded warnings (at most 64 skipped rows and 10 warnings, and an
   all-invalid page fails). Any malformed row, array/step row or conflicting row
-  that mentions a managed name, id or token still fails closed.
+  that mentions a managed canonical job name or managed id still fails closed;
+  comments are ignored.
 - `sinfo -N` ordinary rows use the same bounded isolation: at most 64 skipped
   malformed rows and 10 warnings; an all-malformed page, more than 64 malformed
   rows or conflicting duplicate node rows fail closed, while identical duplicate
@@ -950,10 +952,9 @@ Binding and row rules for inspection:
   2592000, default 86400 preserving `now-1days`, i.e.
   `--starttime=now-1days`) only for no-ID binding recovery; the gateway
   forwards the additive OBSERVE field only when widened and jobs outside the
-  window fail closed as `binding_not_found` with the charge retained. Sites must enable
-  `AccountingStoreFlags=job_comment` so `sacct` exposes the `Comment` binding
-  column and confirm via canary that the fixed `TZ=UTC` matches local zone-less
-  timestamps. Jobs inventory uses one `JobStore.snapshot()`; an
+  window fail closed as `binding_not_found` with the charge retained. No site
+  accounting-store flag is required; confirm via canary that the fixed `TZ=UTC`
+  matches local zone-less timestamps. Jobs inventory uses one `JobStore.snapshot()`; an
   incomplete/corrupt store returns unavailable with no scheduler RPC.
 
 Cache and pagination:
@@ -1260,11 +1261,12 @@ is a conflict. Pending and uncertain jobs keep their charge.
 Managed submission uses one frozen per-job binding for the whole lifecycle:
 
 - Managed sbatch stages permit only the allocation option allowlist. The
-  submission-only options `comment`, `job-name`, `output` and `error` are owned
-  by the managed binding renderer and rejected at config load, preview, plan
-  verification, rendering and binding with an option-naming error. The canonical submission rendering keeps the resolved
-  allocation options and adds exactly one `--comment=<correlation_token>`, `--job-name=computemcp-<job_id>`
-  and `--parsable`. The trusted `computemcp-job.sh` script is bound to the
+  renderer-owned options `job-name`, `output` and `error` are rejected at config
+  load, preview, plan verification, rendering and binding with an option-naming
+  error, and `comment` is rejected as an unsupported option with no managed
+  mode. The canonical submission rendering keeps the resolved allocation
+  options and adds exactly one `--job-name=computemcp-<20hex>` (derived from
+  `managed_job_id`) and `--parsable`; no `--comment` is emitted. The trusted `computemcp-job.sh` script is bound to the
   protected per-job settings path through an injected
   `export COMPUTEMCP_SRUN_SETTINGS_FILE='<state>/srun-<system>.settings'` line
   placed before the script's `SETTINGS=` lookup, so it survives
@@ -1273,8 +1275,9 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   wire-valid per-job rendering and `verify_rendered_plan` verifies both.
 - Before the first scheduler call the gateway atomically persists the frozen
   rendered plan (`sbatch_argv`, `srun_argv`, trusted script digest, renderer
-  revision), the plan digest/policy revision, the correlation token/scheduler
-  binding, the canonical settings path and the protected per-job settings
+  revision), the plan digest/policy revision, the legacy internal
+  correlation_token/scheduler_binding identity (derived from the job-name
+  token), the canonical settings path and the protected per-job settings
   mapping in the schema-3/schema-4 `JobRecord` (job directory 0700,
   record/settings files 0600, no secrets). The cluster-side settings file is
   `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`; its
@@ -1308,7 +1311,7 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   rechecks the current snapshot revision, plan/record identity and frozen
   preset binding digests; a reload or policy change aborts the pending intent
   rather than redirecting or resubmitting it. Schema >= 3 records without a
-  non-empty `correlation_token` or with a missing/mismatched
+  non-empty legacy internal `correlation_token` or with a missing/mismatched
   `scheduler_binding` fail closed at load, and schema-4 records require
   consistent `requested_selectors.target` and stored deployment identity
   target/deployment_id/queue/environment/partition metadata. Schema 1/2
@@ -1345,13 +1348,14 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   this helper invocation) without rebuilding the container, returning
   node/relay/container endpoints. `DETACH` stops the login
   relay and never calls `scancel`. `OBSERVE` with a known scheduler id requires the
-  gateway's expected managed binding (`managed_job_id`, `correlation_token`,
-  expected `partition`, `cluster` when known and authenticated `site_user`) and
-  the helper capability `managed_binding_v1`; the helper queries fixed
-  squeue/sacct projection templates (scoping squeue, accounting fallback and
-  `scancel` with `--clusters=<cluster>` when a cluster is known) and verifies
-  one unique row (plain decimal id, partition, cluster, canonical
-  `computemcp-<job_id>` name, comment/token and authenticated site user). Squeue rows use the parser v4 `0x1F` delimiter;
+  gateway's expected managed binding (`managed_job_id`, expected `partition`,
+  `cluster` when known and authenticated `site_user`) and the helper capability
+  `job_name_binding_v1`; the helper derives the canonical job name from
+  `managed_job_id`, queries fixed squeue/sacct projection templates (scoping
+  squeue, accounting fallback and `scancel` with `--clusters=<cluster>` when a
+  cluster is known) and verifies one unique row (plain decimal id, partition,
+  cluster, exact canonical `computemcp-<20hex>` job name and authenticated site
+  user). Squeue rows use the parser v5 `0x1F` delimiter;
   malformed ordinary rows are isolated with bounded warnings while managed
   identities stay fail-closed. For a known scheduler id only squeue's bounded
   single-line invalid-job-id stderr (empty stdout, bounded length, exact
@@ -1362,14 +1366,14 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   exact `-j`, authenticated user and configured/observed cluster and no
   lookback; successful empty accounting is inconclusive `binding_not_found`,
   not terminal. Accounting-sourced terminal state
-  additionally requires valid submit identity/timing evidence; sites need
-  `AccountingStoreFlags=job_comment` for the `Comment` column and a `TZ=UTC`
-  zone-less timestamp canary. Mismatch, duplicates, ambiguity, outage,
+  additionally requires valid submit identity/timing evidence for the canonical
+  JobName; no site accounting-store flag is required, and a `TZ=UTC` zone-less
+  timestamp canary confirms site behavior. Mismatch, duplicates, ambiguity, outage,
   permission failure or insufficient accounting return sanitized fail-closed
   codes (`binding_mismatch`, `binding_not_found`, `ambiguous_binding`,
   `accounting_unavailable`, `scheduler_unavailable`, `permission_denied`) with
   no state transition or quota release; a deployed manifest reporting
-  `managed_binding_v1 = false`/missing is `unsupported_capability`. Federated
+  `job_name_binding_v1 = false`/missing is `unsupported_capability`. Federated
   accounting rows include `Cluster` and `sacct` runs with `--clusters=<cluster>`
   when a cluster is known and `--local` otherwise, filtering rows by cluster;
   configured route `cluster_id` scopes accounting and `own_associations`,
@@ -1389,10 +1393,10 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   start as attempted before invoking `container.sh` so a post-start failure
   still stops the runtime object. When the id
   was lost after scheduler acceptance but before acknowledgment, `OBSERVE`
-  accepts the gateway-generated managed binding (`managed_job_id` and
-  `correlation_token`) and queries only the authenticated user's jobs with
-  fixed user-scoped squeue then bounded sacct templates, ignoring unrelated
-  valid array/step rows and matching the canonical job name/comment; a matching
+  accepts the managed job id (which derives the canonical job-name token) and
+  queries only the authenticated user's jobs with fixed user-scoped squeue then
+  bounded sacct templates, ignoring unrelated valid array/step rows and matching
+  the exact canonical job name; comments are ignored. A matching
   array/step row or duplicate/ambiguous evidence fails closed. A unique match
   recovers the scheduler id and keeps the charge; zero, multiple, ambiguous or
   conflict-verifying evidence leaves the record uncertain and retryable through
@@ -1402,8 +1406,8 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   numeric fallback. Residual race: Slurm has no atomic verify-and-cancel
   binding, so the numeric id could be recycled between verification and
   `scancel`; this verify-to-cancel window is narrowed but cannot be eliminated.
-  Public job responses, errors and logs never include `comment`/correlation
-  tokens.
+  Public job responses, errors and logs never include internal correlation
+  state.
 - Gateway polling moves a managed job from `starting` to `ready` through typed
   `ATTACH`; `exec`, PTY sessions and job-scoped files then use the existing
   job-keyed container connection under the same ownership, queue-grant,
@@ -1434,7 +1438,7 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   and only definitive terminal evidence leaves `STOPPING`. `stop`
   re-reads durable state through the CAS/guard immediately before `scancel` and
   again after the cancel await; if the record became terminal or its scheduler
-  id, correlation token or generation changed, it sends no `scancel`, returns
+  id, identity internal state or generation changed, it sends no `scancel`, returns
   the latest durable terminal state and releases quota idempotently. Durable
   store locks are published atomically (temporary file, fsync, guarded atomic
   link; hard-link-less filesystems use a guard-held absence check plus atomic
@@ -1784,8 +1788,8 @@ renderer, requesting one, two or four GPUs through `overrides` produces:
 | 4 | 96 | 256000M | gpu-long | proj-a | normal | 01:00:00 |
 
 Rendered allocation options for two GPUs (the submit renderer appends
-`--parsable`; the test-only renderer strips the submission-only protocol flags
-`comment`/`job-name`/`output`/`error` and adds `--test-only`):
+`--parsable`; the test-only renderer strips the renderer-owned protocol flags
+`job-name`/`output`/`error` and adds `--test-only`; `comment` is unsupported):
 
 ```text
 sbatch: --account=proj-a --partition=gpu-long --qos=normal --time=01:00:00 --ntasks-per-node=1 --nodes=1 --gres=gpu:2 --cpus-per-task=48 --mem=128000M
@@ -2030,8 +2034,9 @@ Pool charging and recovery:
   bounded missing-job response then bounded own-user accounting fallback;
   outage, permission failure and missing/ambiguous accounting keep the charge
   distinct. Binding evidence must match the exact managed job (record identity,
-  target/cluster, partition, canonical name, durable comment/token and site
-  user); uncertainty retains quota and public results never expose the token.
+  target/cluster, partition, exact canonical job-name token and site user;
+  comments are ignored); uncertainty retains quota and public results never
+  expose internal correlation state.
   Poll/reconcile apply observations through record revision CAS so a late reply
   cannot revert `STOPPING`, publish a stale endpoint or release after terminal;
   `stop` rechecks durable state before `scancel` and after the cancel await,
@@ -2060,9 +2065,10 @@ Pool charging and recovery:
   evidence and a fresh binding check; a record with a scheduler id is never
   released, a live in-flight submission is refused with 409, and the admin's
   target ACL is authorized before body validation or mutation (404 when
-  absent). Schema >= 3 records missing `correlation_token`/`scheduler_binding`
-  and schema-4 records with missing/mismatched selector or deployment identity
-  metadata fail closed at load. Operator, reason, evidence and confirmation are stored in the job
+  absent). Schema >= 3 records missing legacy internal
+  `correlation_token`/`scheduler_binding` and schema-4 records with
+  missing/mismatched selector or deployment identity metadata fail closed at
+  load. Operator, reason, evidence and confirmation are stored in the job
   and audit log.
 - Config v2 queue ceilings come from the frozen resolved `QueueProfile`
   (`min(limits.nodes, allocation.max-nodes)` and the effective per-node caps).
@@ -2153,7 +2159,7 @@ a denied managed request.
   `COMPUTEMCP_SLURM_HELPER_PATH` alias fail-closed (use
   `COMPUTEMCP_SLURM_PATH`), and
   wires them into the direct helper and persistent mux helper. Scheduler
-  projections use the parser v4 `0x1F`
+  projections use the parser v5 `0x1F`
   delimiter for squeue and squeue-binding rows, isolate malformed ordinary rows
   with bounded warnings, accept bounded comma partition lists, node-state
   suffixes and depth-aware GRES/feature lists, and keep managed rows
@@ -2186,10 +2192,10 @@ a denied managed request.
   `#SBATCH`, `#PBS` and `#BSUB` directives (case-insensitive, any leading
   whitespace) in scripts; the policy verifier, helper and bundle all enforce
   this. No live-submit fallback exists. For managed SUBMIT it additionally
-  requires the canonical job name `computemcp-<job_id>`, the canonical
-  `--comment` correlation token, the trusted script bound to the protected
-  settings path, the exact allowed settings mapping and path/state consistency,
-  and non-null validated plan `constraints` plus a non-null `partition`
+  requires the canonical job-name token `computemcp-<20hex>` (no `--comment`),
+  the trusted script bound to the protected settings path, the exact allowed
+  settings mapping and path/state consistency, and non-null validated plan
+  `constraints` plus a non-null `partition`
   binding (missing fields fail closed with `missing_constraints`/
   `partition_required`; there is no legacy omission path). It verifies the
   frozen settings file against the request (including exact
@@ -2235,15 +2241,15 @@ a denied managed request.
   rejected; TEST_ONLY is never downgraded to submit. The remote mux helper
   executes only the fixed sibling operations helper, never a shell or generic
   exec.
-- The bundle ships and validates `bundle-manifest.json` (bundle revision 1,
-  helper protocol 1, renderer `computemcp-slurm-renderer-v1`, parser version
-  `computemcp-slurm-ops-parser-v4`, `parser_versions` for
+- The bundle ships and validates `bundle-manifest.json` (bundle revision 2,
+  helper protocol 1, renderer `computemcp-slurm-renderer-v2`, parser version
+  `computemcp-slurm-ops-parser-v5`, `parser_versions` for
   `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
-  `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3` and
+  `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4` and
   `sbatch-delimited-v1`, declared file list, and additive capability booleans
-  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`). Federated accounting rows
-  carry `Cluster` (13 accounting fields; binding rows 11) and `sacct` queries
+  carry `Cluster` (13 accounting fields; binding rows 10 without Comment) and `sacct` queries
   use `--clusters=<cluster>` when a cluster is known and `--local` otherwise;
   the gateway sends `cluster` only to accounting/own-association queries using
   the configured route cluster and to `jobs`/diagnose only for an unambiguous
@@ -2266,7 +2272,7 @@ a denied managed request.
   `--capabilities` remains an operator diagnostic. An explicitly advertised
   `inspect_kinds` list is authoritative, so generic `INSPECT` never widens it
   and an empty list fails closed. Known-ID managed
-  observe/cancel requires `managed_binding_v1` and fails closed without numeric
+  observe/cancel requires `job_name_binding_v1` and fails closed without numeric
   fallback on an old deployed manifest; typed inspection/TEST_ONLY require
   `stdout_stderr_separated` (and `test_only_estimate` for TEST_ONLY); build
   generation requires `build_manifest_v2` and manifest format version 2; mixed
@@ -2397,11 +2403,11 @@ Before enabling a site, verify that:
 | Operator reserved rate capacity | 120 operations/min/pool |
 | Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
-| Managed job binding | Schema-3 `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, correlation token and scheduler binding, plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner`, and binding fields; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers. Schema 3/4 load requires non-empty `correlation_token` and matching `scheduler_binding`; schema 4 also requires consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; schema 1/2 records are rejected. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
-| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v4`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3`, `sbatch-delimited-v1`; `INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions/states remain visible; configured `cluster_id` scopes accounting/`own_associations` only, while `jobs`/diagnose use only an unambiguous observed record cluster and discovery/partitions stay unscoped; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; known-ID accounting uses exact `-j` user/cluster with no lookback, while no-ID binding recovery uses `accounting-lookback-seconds` default 86400 (range 1..2592000) |
+| Managed job binding | Schema-3 `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity (derived from the non-secret job-name token for new records), plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner`, and binding fields; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers. Schema 3/4 load requires non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema 4 also requires consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; schema 1/2 records are rejected. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
+| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v5`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`; `INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions/states remain visible; configured `cluster_id` scopes accounting/`own_associations` only, while `jobs`/diagnose use only an unambiguous observed record cluster and discovery/partitions stay unscoped; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; known-ID accounting uses exact `-j` user/cluster with no lookback, while no-ID binding recovery uses `accounting-lookback-seconds` default 86400 (range 1..2592000) |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Node memory and manual options | `node.memory` at target and queue scope is a non-empty memory string (bare TOML integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail at load and render |
-| Accounting prerequisites | `AccountingStoreFlags=job_comment` required so `sacct` exposes `Comment`; operator canary must confirm fixed `TZ=UTC` matches zone-less local `sacct` timestamps; lookback setting `targets.<name>.slurm.inspect.accounting-lookback-seconds` |
+| Accounting prerequisites | No site accounting-store flag required; the canonical `JobName` is durable in Slurm; operator canary must confirm fixed `TZ=UTC` matches zone-less local `sacct` timestamps; lookback setting `targets.<name>.slurm.inspect.accounting-lookback-seconds` |
 | Shared job in config v2 | Consumes no private slot; counts once in pool; requires pinned shared queue default environment, shared-use with named environment grant, and explicit shared-create plus positive allowances for creation |
 | Config v2 target `access.max-jobs` | 1 when omitted; non-negative integer; `0` disables private starts |
 | Config v2 queue `max-jobs` | Inherits target cap when omitted; effective `min(queue, target)`; positive value requires environments and a non-stub queue |
@@ -2457,25 +2463,26 @@ Rejected and unsupported forms:
   renderer fields on managed lifecycle requests. A helper without
   `ATTACH`/`DETACH` fails closed and never receives a target-default stage.
 - Managed known-ID observe/cancel requires the deployed manifest capability
-  `managed_binding_v1` and binding fields (`partition`, `cluster`, `site_user`);
+  `job_name_binding_v1` and binding fields (`partition`, `cluster`, `site_user`);
   a manifest reporting `false`/missing returns `unsupported_capability` with
   zero numeric cancel fallback. Inspector and lifecycle consume the v2 row
   schema (`normalized_state`/`state_class`, separate `reason`/`nodelist`,
-  canonical `start`/`end`/`submit`, `job_name`, `comment`, `cluster`) and
+  canonical `start`/`end`/`submit`, `job_name`, `cluster`) and
   reject a response whose `parser_version` differs from the expected
-  `parser_versions`. The shipped helper parser contract is v4 (`0x1F` squeue
+  `parser_versions`. The shipped helper parser contract is v5 (`0x1F` squeue
   delimiter, isolated ordinary rows, partition lists, corrected node-state
   suffixes with planned and degraded capacity, depth-aware GRES/features,
   distinct-row `sinfo -N` partition counts, comma-QoS and blank-`MaxNodes`
   association normalization). A mismatched deployed parser contract,
   `renderer_revision` or `inspect_kinds` set fails closed before dispatch.
 - Managed sbatch stages reject submission-only
-  `comment`/`job-name`/`output`/`error` at load/preview/render/bind. Build
+  `comment` as unsupported and `job-name`/`output`/`error` as renderer-owned at
+  load/preview/render/bind. Build
   manifest v2 uses `build_manifest_version = 2`,
   `source_identity`/`source_identity_verified`, `build_setup_digest`,
   `build_helper_revision` and `build-revision`; mixed/partial build settings
   fail closed; helper protocol 1, renderer
-  `computemcp-slurm-renderer-v1` and bundle revision 1 are unchanged.
+  `computemcp-slurm-renderer-v2` and bundle revision 2 is current.
 - Target-level `idle_stop` is inherited by environment targets only. The
   declaring target keeps its default container out of the idle watcher.
 - Managed-stage validation applies to all queue stages: prohibited options,
@@ -2539,7 +2546,7 @@ identity and use trusted scheduler evidence. For missing accounting, keep
 cleanup available and treat results as unavailable rather than zero. For a lost
 route, reopen the route with `target-open` (with `--2fa` when required) and let
 reconciliation adopt or report the job. Escalate unclear records with the
-target, managed job id, correlation token and sanitized scheduler evidence.
+target, managed job id and sanitized scheduler evidence.
 
 ## 13. Site checklist and unsupported cases
 
@@ -2574,7 +2581,7 @@ Operator-only site checklist, separate from automated tests:
   visible. Known-ID accounting uses exact `-j`, user and cluster with no
   lookback; only no-ID binding recovery uses the configured lookback. Also
   verify:
-  parser v4 `0x1F` squeue/squeue-binding delimiters, pending reasons, multi-node
+  parser v5 `0x1F` squeue/squeue-binding delimiters, pending reasons, multi-node
   compressed hostlists (comma groups and bracket ranges), bounded comma
   partition lists, `ALLOCATED+`/`ALLOC+` and the node-state suffix vocabulary
   (`*` not responding, `~` powered off, `#` powering up, `!` pending power
@@ -2590,9 +2597,9 @@ Operator-only site checklist, separate from automated tests:
   bounded warnings,
   unrelated array/step rows, cancellation suffixes (`CANCELLED by <uid>`,
   `CANCELED`, `DEADLINE`, `BOOT_FAIL`, `REVOKED`), purged-job missing-id stderr,
-  `sacct` `JobName`/`Comment`/`Submit` presence, missing/`Unknown` times,
-  `AccountingStoreFlags=job_comment`, and whether the helper's fixed `TZ=UTC`
-  matches the site's zone-less Slurm timestamps. Validate captured sanitized
+  `sacct` `JobName`/`Submit` presence (comments ignored), missing/`Unknown`
+  times, and whether the helper's fixed `TZ=UTC` matches the site's zone-less
+  Slurm timestamps; no site accounting-store flag is required. Validate captured sanitized
   scheduler output offline before enabling managed jobs. Set
   `slurm.inspect.accounting-lookback-seconds` only if the default 86400 s window
   is too short (range 1..2592000); jobs outside it fail closed as
@@ -2645,11 +2652,11 @@ Operator-only site checklist, separate from automated tests:
   adoption (`cluster_mismatch`, no writes) and per-job dial/attach (409
   `job ... is not ready (state cluster_mismatch)`; attach refused without
   transport; unset route cluster or null record cluster allowed), deployed
-  `bundle-manifest.json` `environment_support`, `managed_binding_v1`,
+  `bundle-manifest.json` `environment_support`, `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`,
   `renderer_revision`/`inspect_kinds` equality and parser-version matching
   (plus helper `--capabilities` as an operator diagnostic) with parser
-  v4/`0x1F` and capability checks, accounting `--clusters`/`--local` and
+  v5/`0x1F` and capability checks, accounting `--clusters`/`--local` and
   `Cluster` field checks, manifest v2 verification, mutable-tag
   source-identity boundary and `build-revision` rotation, generation/writable
   locks, and filesystem boundary isolation under `storage-root`/`home_base`.
@@ -2718,17 +2725,17 @@ Failure modes and unsupported cases:
 
 - `sacct -P` accounting and binding-recovery rows remain pipe-delimited:
   `parse_sacct_rows` requires exactly 13 fields and
-  `parse_sacct_binding_rows` exactly 11, so a literal `|` in a job name,
+  `parse_sacct_binding_rows` exactly 10, so a literal `|` in a job name,
   comment or other field fails closed as `parser_error` (inconclusive, no
-  rows) for the whole page; squeue and squeue-binding rows use parser v4
+  rows) for the whole page; squeue and squeue-binding rows use parser v5
   `0x1F` row isolation instead. Sites whose own-user job names or comments
   contain `|` cannot use the affected accounting queries.
 - Missing route, missing helper, protocol-incompatible helper, missing
-  capability (`environment_support`, `managed_binding_v1`,
+  capability (`environment_support`, `job_name_binding_v1`,
   `build_manifest_v2`), unsupported site feature or renderer mismatch: explicit
   unavailable or unsupported result; operator action required; never fall back
   to alternate submission, numeric cancellation, an old attach stage or a second
-  login. Helpers without `managed_binding_v1` refuse managed known-ID
+  login. Helpers without `job_name_binding_v1` refuse managed known-ID
   observe/cancel with zero `scancel` calls.
 - Missing or insecure (`group/world-readable`) per-job settings, an untrusted or
   misbound batch script, or a managed record with an incomplete frozen
@@ -2882,7 +2889,7 @@ CLI/MCP/HTTP additions:
   /v1/jobs/{job_id}/release` is administrator-only. Shared content remains
   physical; aliases are denied there and on inspection, test, draft, installer
   and admin routes. MCP and CLI preserve omitted versus supplied fields so
-  explicit `null` reaches lock validation. Parser v4 (`0x1F` delimiter) and
+  explicit `null` reaches lock validation. Parser v5 (`0x1F` delimiter) and
   `queue_limits`/preset additive fields appear consistently across HTTP, MCP
   and CLI.
 

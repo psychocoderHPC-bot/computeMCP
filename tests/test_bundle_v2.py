@@ -333,10 +333,10 @@ def test_manifest_environment_support_required(monkeypatch):
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.environment_support is True
     assert manifest.build_manifest_v2 is True
-    assert manifest.bundle_revision == 1
+    assert manifest.bundle_revision == 2
     assert manifest.helper_protocol == 1
     assert manifest.min_helper_protocol == 1
-    assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
+    assert manifest.renderer_revision == "computemcp-slurm-renderer-v2"
 
     raw = json.loads(
         (
@@ -682,7 +682,6 @@ def test_same_recipe_pin_rotation_stale_generation_and_transport_payload(
             plan_digest=plan_digest,
             settings=raw_settings,
             settings_path=settings_path,
-            correlation_token="tok-1",
         )
         mux = _Mux()
         mux_client = SlurmOpsTransport("site", mux=mux)
@@ -694,7 +693,6 @@ def test_same_recipe_pin_rotation_stale_generation_and_transport_payload(
             plan_digest=plan_digest,
             settings=raw_settings,
             settings_path=settings_path,
-            correlation_token="tok-1",
         )
         return session, direct_result, mux, mux_result
 

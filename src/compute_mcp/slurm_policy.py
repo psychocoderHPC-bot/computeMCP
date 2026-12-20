@@ -81,7 +81,7 @@ PlanMode = Literal["preview", "submit", "shared_create", "test"]
 RenderMode = Literal["submit", "test_only"]
 
 #: Renderer contract version sent to the trusted helper.
-RENDERER_REVISION = "computemcp-slurm-renderer-v1"
+RENDERER_REVISION = "computemcp-slurm-renderer-v2"
 #: Helper protocol revision advertised by policy capabilities.
 HELPER_PROTOCOL_VERSION = 1
 #: Additive policy capability contract version (queue-local environments).
@@ -92,7 +92,7 @@ TEST_ONLY_FLAG = "--test-only"
 #: Option families that only make sense for a real submission and are removed
 #: when rendering the test-only variant.
 SUBMISSION_ONLY_PROTOCOL_OPTIONS = frozenset(
-    {"parsable", "comment", "job-name", "output", "error"}
+    {"parsable", "job-name", "output", "error"}
 )
 #: Scheduler directives a managed plan must never render.
 PROHIBITED_RENDER_OPTIONS = (
@@ -105,12 +105,27 @@ _ALLOWED_OVERRIDE_KEYS = (
     "mem-per-node",
     "mode",
 )
-#: Canonical managed submission binding.  The helper requires
-#: ``--comment=<correlation_token>`` and a trusted script bound to the protected
-#: per-job settings path; the bonded rendering is the only wire-valid SUBMIT
-#: argv for managed targets.
-_CORRELATION_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+#: Canonical managed submission binding.  The helper requires the derived
+#: ``--job-name=computemcp-<20hex>`` token and a trusted script bound to the
+#: protected per-job settings path; the bonded rendering is the only wire-valid
+#: SUBMIT argv for managed targets.
+_JOB_NAME_TOKEN_DOMAIN = b"computemcp-job-name-v1:"
+_CANONICAL_MANAGED_JOB_NAME_RE = re.compile(r"^computemcp-[0-9a-f]{20}$")
 _JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def job_name_token(job_id: str) -> str:
+    """Return the deterministic non-secret token embedded in the Slurm JobName."""
+    if not isinstance(job_id, str) or not job_id:
+        raise PlanInvalid("managed job id is invalid")
+    return hashlib.sha256(
+        _JOB_NAME_TOKEN_DOMAIN + job_id.encode("utf-8")
+    ).hexdigest()[:20]
+
+
+def managed_job_name(job_id: str) -> str:
+    """Return the canonical ``computemcp-<20hex>`` Slurm job name."""
+    return "computemcp-" + job_name_token(job_id)
 _MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _JOB_SCRIPT_MARKER = (
     'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"'
@@ -523,9 +538,9 @@ class InspectionPolicy:
     cache_seconds: int
     fields: frozenset[str] = frozenset()
     # Own-user sacct binding-recovery lookback window (seconds).  The default
-    # preserves the historical one-day query; sites must enable
-    # AccountingStoreFlags=job_comment so sacct exposes the Comment column and
-    # confirm TZ=UTC matches local zone-less sacct timestamps via canary.
+    # preserves the historical one-day query; the binding is proven by the
+    # durable canonical JobName and operators should confirm TZ=UTC matches
+    # local zone-less sacct timestamps via canary.
     accounting_lookback_seconds: int = DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
 
     def __post_init__(self) -> None:
@@ -1590,7 +1605,6 @@ class SubmitBinding:
     """Per-job identity bound into a canonical managed SUBMIT rendering."""
 
     managed_job_id: str
-    correlation_token: str
     settings_path: str
     job_name: str | None = None
 
@@ -1606,7 +1620,6 @@ class RenderedPlan:
     # Additive per-job binding fields.  ``None`` for a plan template or a
     # test-only rendering; all three are set on a canonical managed submission.
     managed_job_id: str | None = None
-    correlation_token: str | None = None
     settings_path: str | None = None
     job_name: str | None = None
 
@@ -1781,13 +1794,8 @@ def _validated_binding(binding: SubmitBinding) -> tuple[str, SubmitBinding]:
         or job_id in (".", "..")
     ):
         raise PlanInvalid("managed job id is invalid")
-    if (
-        not isinstance(binding.correlation_token, str)
-        or not _CORRELATION_TOKEN_RE.fullmatch(binding.correlation_token)
-    ):
-        raise PlanInvalid("correlation token is invalid")
     settings_path = validate_managed_settings_path(binding.settings_path)
-    canonical_job_name = f"computemcp-{job_id}"
+    canonical_job_name = managed_job_name(job_id)
     job_name = (
         binding.job_name
         if binding.job_name is not None
@@ -1796,12 +1804,12 @@ def _validated_binding(binding: SubmitBinding) -> tuple[str, SubmitBinding]:
     if (
         not isinstance(job_name, str)
         or not _JOB_NAME_RE.fullmatch(job_name)
+        or not _CANONICAL_MANAGED_JOB_NAME_RE.fullmatch(job_name)
         or job_name != canonical_job_name
     ):
         raise PlanInvalid("job name is not the canonical managed job name")
     normalized = SubmitBinding(
         managed_job_id=job_id,
-        correlation_token=binding.correlation_token,
         settings_path=settings_path,
         job_name=job_name,
     )
@@ -6010,7 +6018,6 @@ def _validate_argv(
             "exclusive",
             "test-only",
             "parsable",
-            "comment",
             "job-name",
             "output",
             "error",
@@ -6052,7 +6059,6 @@ def _validate_argv(
         "exclusive",
         "test-only",
         "parsable",
-        "comment",
         "job-name",
         "output",
         "error",
@@ -7302,7 +7308,6 @@ def _render_plan_impl(
         sbatch_list.extend(
             (
                 f"--job-name={bound_job_name}",
-                f"--comment={normalized.correlation_token}",
                 "--parsable",
             )
         )
@@ -7324,9 +7329,6 @@ def _render_plan_impl(
         managed_job_id=(
             binding.managed_job_id if binding is not None else None
         ),
-        correlation_token=(
-            binding.correlation_token if binding is not None else None
-        ),
         settings_path=(
             binding.settings_path if binding is not None else None
         ),
@@ -7342,8 +7344,9 @@ def render_plan(
 
     A template submission carries allocation options and ``--parsable`` but no
     per-job identity; a managed submission must use
-    :func:`bind_submit_rendering`, which adds ``--comment=<correlation_token>``
-    and binds the trusted script to the protected settings path.
+    :func:`bind_submit_rendering`, which adds the canonical
+    ``--job-name=computemcp-<20hex>`` token and binds the trusted script to the
+    protected settings path.
     """
     if mode not in ("submit", "test_only"):
         raise _invalid_request("invalid render mode")
@@ -7358,14 +7361,12 @@ def bind_submit_rendering(
     plan: EffectivePlan,
     *,
     managed_job_id: str,
-    correlation_token: str,
     settings_path: str,
     job_name: str | None = None,
 ) -> RenderedPlan:
     """Return the canonical per-job SUBMIT rendering for a managed plan."""
     binding = SubmitBinding(
         managed_job_id=managed_job_id,
-        correlation_token=correlation_token,
         settings_path=settings_path,
         job_name=job_name,
     )
@@ -7399,7 +7400,6 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
     _validate_script(rendered.sbatch_script)
     has_binding = (
         rendered.managed_job_id is not None
-        or rendered.correlation_token is not None
         or rendered.settings_path is not None
     )
     if has_binding:
@@ -7407,13 +7407,11 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
             raise PlanInvalid("only submission rendering may carry a binding")
         if (
             rendered.managed_job_id is None
-            or rendered.correlation_token is None
             or rendered.settings_path is None
         ):
             raise PlanInvalid("rendered plan has an incomplete submission binding")
         binding = SubmitBinding(
             managed_job_id=rendered.managed_job_id,
-            correlation_token=rendered.correlation_token,
             settings_path=rendered.settings_path,
             job_name=rendered.job_name,
         )
@@ -7425,7 +7423,6 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
             or rendered.renderer_revision != expected.renderer_revision
             or rendered.plan_digest != expected.plan_digest
             or rendered.managed_job_id != expected.managed_job_id
-            or rendered.correlation_token != expected.correlation_token
             or rendered.settings_path != expected.settings_path
             or rendered.job_name != expected.job_name
         ):

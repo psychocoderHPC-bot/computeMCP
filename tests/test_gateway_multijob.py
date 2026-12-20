@@ -17,6 +17,8 @@ import json
 import logging
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1423,7 +1425,7 @@ async def test_managed_job_refuses_legacy_attach_and_keeps_charge(tmp_path):
                     "scheduler_id": "55555",
                     "state": "RUNNING",
                     "partition": "gpu-debug",
-                    "job_name": f"computemcp-{record.job_id}",
+                    "job_name": jobs.managed_job_name(record.job_id),
                     "comment": record.correlation_token,
                     "user": "agent",
                     "managed_job_id": record.job_id,
@@ -1490,7 +1492,7 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
                     "scheduler_id": "55555",
                     "state": "PENDING",
                     "partition": "gpu-debug",
-                    "job_name": f"computemcp-{record.job_id}",
+                    "job_name": jobs.managed_job_name(record.job_id),
                     "managed_job_id": record.job_id,
                     "comment": record.correlation_token,
                     "cluster": "testcluster",
@@ -1692,19 +1694,38 @@ async def test_managed_submit_without_settings_source_fails_closed(
 BINDING_SCHEDULER_ID = "55555"
 
 
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+
+
+def _sacct_timing():
+    now = time.time()
+    return {
+        "source": "sacct",
+        "submit": _iso(now - 20.0),
+        "start": _iso(now - 10.0),
+        "end": _iso(now - 1.0),
+    }
+
+
 def _binding_row(record, *, scheduler_id=BINDING_SCHEDULER_ID, state="PENDING",
                      partition="gpu-debug", job_name=None, comment=None,
-                     user="agent", managed_job_id=None):
-    return {
-        "source": "squeue",
+                     user="agent", managed_job_id=None, source="squeue",
+                     **overrides):
+    row = {
+        "source": source,
         "scheduler_id": scheduler_id,
         "state": state,
         "partition": partition,
-        "job_name": job_name if job_name is not None else f"computemcp-{record.job_id}",
-        "comment": comment if comment is not None else record.correlation_token,
+        "job_name": job_name if job_name is not None else jobs.managed_job_name(record.job_id),
+        "comment": comment if comment is not None else "ignored-comment",
         "user": user,
         "managed_job_id": managed_job_id if managed_job_id is not None else record.job_id,
     }
+    row.update(overrides)
+    return row
 
 
 def _observe_binding_requests(helper, record):
@@ -1714,7 +1735,7 @@ def _observe_binding_requests(helper, record):
         if isinstance(req, dict)
         and req.get("op") == "OBSERVE"
         and req.get("managed_job_id") == record.job_id
-        and req.get("correlation_token") == record.correlation_token
+        and "correlation_token" not in req
         and req.get("scheduler_id") is None
     ]
 
@@ -1822,7 +1843,23 @@ async def test_managed_recovery_by_binding_direct_and_mux(
             await client.close()
         assert env2.helper.submission_requests == 0
 
-        # Authoritative terminal evidence releases the charge exactly once.
+        # A terminal squeue row without accounting timing must not terminalize
+        # or release the charge.
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_binding_row(crashed, state="COMPLETED")],
+        )
+        await env2.gw.poll_jobs_once()
+        held = env2.gw.job_store.load_record(crashed.job_id)
+        assert held.state == jobs.PENDING
+        assert held.charged is True
+        assert held.scheduler_status == "unavailable"
+        assert held.scheduler_code == "accounting_unavailable"
+
+        # Authoritative accounting evidence with strict submit/start/end
+        # timing releases the charge exactly once.
         releases = []
         original_release = env2.gw.quota.release
 
@@ -1836,7 +1873,11 @@ async def test_managed_recovery_by_binding_direct_and_mux(
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_binding_row(crashed, state="COMPLETED")],
+            records=[
+                _binding_row(
+                    crashed, state="COMPLETED", **_sacct_timing()
+                )
+            ],
         )
         await env2.gw.poll_jobs_once()
         terminal = env2.gw.job_store.load_record(crashed.job_id)
@@ -1921,7 +1962,6 @@ async def test_no_match_ambiguity_and_retry_keep_charge_without_submit(
     "overrides",
     [
         {"partition": "gpu-long"},
-        {"comment": "cmcp-wrong"},
         {"job_name": "computemcp-job-deadbeef"},
         {"user": ""},
     ],
@@ -2610,7 +2650,7 @@ async def test_job9_signal_or_unknown_sbatch_is_uncertain_and_reconciles(
                     "test_only": False,
                     "exit_status": -9,
                     "plan_digest": "sha256:" + "a" * 64,
-                    "renderer_revision": "computemcp-slurm-renderer-v1",
+                    "renderer_revision": "computemcp-slurm-renderer-v2",
                     "diagnostics": [],
                 }
             ],
@@ -2681,7 +2721,7 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
                         {
                             "exit_status": 1,
                             "plan_digest": "sha256:" + "a" * 64,
-                            "renderer_revision": "computemcp-slurm-renderer-v1",
+                            "renderer_revision": "computemcp-slurm-renderer-v2",
                             "diagnostics": [
                                 "sbatch: error: Invalid partition"
                                 if code == "scheduler_rejected"

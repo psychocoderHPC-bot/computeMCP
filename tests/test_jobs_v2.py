@@ -660,7 +660,7 @@ def test_schema3_roundtrip_and_managed_completeness(tmp_path):
         settings={"COMPUTEMCP_SYSTEM": "site"},
         settings_path=f"{STORAGE_ROOT}/site/state/jobs/job-x/srun-site.settings",
         rendered_sbatch_argv=("--parsable",),
-        rendered_renderer_revision="computemcp-slurm-renderer-v1",
+        rendered_renderer_revision="computemcp-slurm-renderer-v2",
         rendered_sbatch_script_digest="sha256:" + "0" * 64,
         environment="dev",
         deployment_id="site/queues/q1/environments/dev",

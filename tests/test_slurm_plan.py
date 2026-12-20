@@ -31,6 +31,7 @@ from compute_mcp.slurm_policy import (
     ResourceVector,
     bind_job_script,
     bind_submit_rendering,
+    managed_job_name,
     managed_settings_path,
     plan_summary,
     render_plan,
@@ -763,27 +764,30 @@ def test_plan_summary_is_sanitized_deterministic_and_structured():
         plan_summary(dataclasses.replace(plan, partition="evil"))
 
 
-def test_cr2_bind_submit_rendering_adds_comment_and_binds_script():
+def test_cr2_bind_submit_rendering_adds_job_name_token_and_binds_script():
     _, snap = snapshot_for()
     plan = plan_for(snap, overrides={"gpus-per-node": 2})
     settings_path = "/scratch/agent/rosi/state/jobs/job-1/srun-rosi.settings"
-    token = "cmcp-0123456789abcdef"
+    expected_name = managed_job_name("job-1")
+    assert len(expected_name) == 31
     rendered = bind_submit_rendering(
         plan,
         managed_job_id="job-1",
-        correlation_token=token,
         settings_path=settings_path,
     )
     assert rendered.mode == "submit"
     assert rendered.plan_digest == plan.plan_digest
     assert rendered.managed_job_id == "job-1"
-    assert rendered.correlation_token == token
     assert rendered.settings_path == settings_path
-    assert rendered.job_name == "computemcp-job-1"
-    assert "--comment=" + token in rendered.sbatch_argv
-    assert "--job-name=computemcp-job-1" in rendered.sbatch_argv
+    assert rendered.job_name == expected_name
+    assert not any(
+        arg.split("=", 1)[0] == "--comment" for arg in rendered.sbatch_argv
+    )
+    job_name_args = [
+        arg for arg in rendered.sbatch_argv if arg.startswith("--job-name=")
+    ]
+    assert job_name_args == ["--job-name=" + expected_name]
     assert rendered.sbatch_argv[-1] == "--parsable"
-    assert rendered.sbatch_argv.count("--comment=" + token) == 1
     assert "--test-only" not in rendered.sbatch_argv
     assert rendered.srun_argv == plan.rendered.srun_argv
     trusted = (
@@ -800,7 +804,7 @@ def test_cr2_bind_submit_rendering_adds_comment_and_binds_script():
     verify_rendered_plan(plan, rendered)
     # Test-only stays submission-free and is derived from the plan template.
     test_only = render_plan(plan, mode="test_only")
-    assert "--comment=" + token not in test_only.sbatch_argv
+    assert "--job-name=" + expected_name not in test_only.sbatch_argv
     assert test_only.sbatch_script == trusted
 
 
@@ -808,20 +812,33 @@ def test_cr2_submit_binding_rejects_tampering_and_invalid_inputs():
     _, snap = snapshot_for()
     plan = plan_for(snap, overrides={"gpus-per-node": 2})
     settings_path = "/scratch/agent/rosi/state/jobs/job-1/srun-rosi.settings"
-    token = "cmcp-0123456789abcdef"
+    expected_name = managed_job_name("job-1")
     rendered = bind_submit_rendering(
         plan,
         managed_job_id="job-1",
-        correlation_token=token,
         settings_path=settings_path,
     )
-    tampered_argv = tuple(
-        arg.replace("--comment=" + token, "--comment=other")
+    tampered_name_argv = tuple(
+        arg.replace("--job-name=" + expected_name, "--job-name=computemcp-" + "0" * 20)
+        for arg in rendered.sbatch_argv
+    )
+    old_format_argv = tuple(
+        arg.replace("--job-name=" + expected_name, "--job-name=computemcp-job-1")
         for arg in rendered.sbatch_argv
     )
     bad_renders = [
-        replace_rendered(rendered, sbatch_argv=tampered_argv),
-        replace_rendered(rendered, correlation_token="cmcp-other"),
+        replace_rendered(rendered, sbatch_argv=tampered_name_argv),
+        replace_rendered(rendered, sbatch_argv=old_format_argv),
+        replace_rendered(
+            rendered,
+            sbatch_argv=tuple(
+                a for a in rendered.sbatch_argv if not a.startswith("--job-name=")
+            ),
+        ),
+        replace_rendered(
+            rendered,
+            sbatch_argv=rendered.sbatch_argv + ("--comment=ignored",),
+        ),
         replace_rendered(rendered, managed_job_id="job-2"),
         replace_rendered(rendered, settings_path="/tmp/other.settings"),
         replace_rendered(
@@ -833,10 +850,6 @@ def test_cr2_submit_binding_rejects_tampering_and_invalid_inputs():
                 .read_bytes(),
                 "/tmp/other.settings",
             ),
-        ),
-        replace_rendered(
-            rendered,
-            sbatch_argv=tuple(a for a in rendered.sbatch_argv if not a.startswith("--comment=")),
         ),
         replace_rendered(
             rendered, mode="test_only",
@@ -857,18 +870,26 @@ def test_cr2_submit_binding_rejects_tampering_and_invalid_inputs():
             bind_submit_rendering(
                 plan,
                 managed_job_id="job-1",
-                correlation_token=token,
                 settings_path=bad_path,
             )
     with pytest.raises(PlanInvalid):
         bind_submit_rendering(
             plan,
-            managed_job_id="job-1",
-            correlation_token="bad token",
+            managed_job_id="bad token",
             settings_path=settings_path,
         )
+    with pytest.raises(PlanInvalid):
+        bind_submit_rendering(
+            plan,
+            managed_job_id="job-1",
+            settings_path=settings_path,
+            job_name="computemcp-job-1",
+        )
     # Template rendering still works without per-job identity.
-    assert "--comment=" + token not in plan.rendered.sbatch_argv
+    assert not any(
+        arg.split("=", 1)[0] in ("--job-name", "--comment")
+        for arg in plan.rendered.sbatch_argv
+    )
 
 
 def test_cr2_managed_settings_path_validation():

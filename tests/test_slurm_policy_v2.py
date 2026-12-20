@@ -2413,7 +2413,10 @@ def test_managed_submission_only_sbatch_option_rejected_at_preview(option):
             environment="development",
         )
     assert option in excinfo.value.safe_message
-    assert "managed renderer" in excinfo.value.safe_message
+    if option == "comment":
+        assert "not permitted" in excinfo.value.safe_message
+    else:
+        assert "managed renderer" in excinfo.value.safe_message
 
 
 def test_host_home_and_clean_home_rotate_policy_revision_and_deployment_digest():

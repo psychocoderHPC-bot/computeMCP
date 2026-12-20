@@ -64,10 +64,10 @@ without running any scheduler command. `--version`, `--capabilities` and
   additive `sbatch_argv`/`sbatch_script` fields, a non-null validated plan
   `constraints` mapping and a non-null `partition` binding
   (`missing_constraints`/`partition_required`; no legacy omission path),
-  `--parsable`, the canonical
-  job name `computemcp-<managed_job_id>`, a matching
-  `--comment=<correlation_token>`, the exact allowlisted per-job `settings`
-  mapping, `settings_path` and `renderer_revision`.  SUBMIT binds partition,
+  `--parsable`, the exact canonical job name
+  `computemcp-<20hex>` derived from `managed_job_id` (no `--comment`), the
+  exact allowlisted per-job `settings` mapping, `settings_path` and
+  `renderer_revision`.  SUBMIT binds partition,
   account, QoS, walltime, the frozen rendered argv template and the resource
   vector
   (`ntasks`/`ntasks-per-node` multipliers, exclusive, CPU/GPU and memory
@@ -90,17 +90,16 @@ without running any scheduler command. `--version`, `--capabilities` and
   rebuilding the container, returning node/relay/container endpoints; `DETACH`
   stops the relay only.  OBSERVE
   uses fixed `squeue` with a `sacct` fallback; when `scheduler_id` is unknown it
-  accepts the gateway-generated managed binding (`managed_job_id` plus
-  `correlation_token`) and queries only the authenticated user's jobs with
-  fixed squeue/sacct templates, matching the canonical job name
-  `computemcp-<managed_job_id>` and comment token, failing closed on zero or
-  ambiguous matches. The known-ID `OBSERVE`/`CANCEL` accounting fallback uses
+  accepts the managed job id (which derives the canonical job-name token) and
+  queries only the authenticated user's jobs with fixed squeue/sacct templates,
+  matching the exact canonical job name `computemcp-<20hex>` and failing closed
+  on zero, duplicate or ambiguous matches. Comments are ignored. The known-ID `OBSERVE`/`CANCEL` accounting fallback uses
   exact `-j <scheduler_id>` with no lookback window; only binding recovery
   (unknown scheduler id) applies the bounded own-user accounting lookback.  Known-ID `OBSERVE` and `CANCEL` accept the optional
-  binding fields `partition`, `cluster` and `site_user` and require the
-  managed job id, correlation token and partition; the helper verifies the
-  canonical name, token comment, partition, authenticated user, exact numeric
-  scheduler id and, when supplied, cluster (squeue is scoped with
+  binding fields `partition`, `cluster` and `site_user` and require the managed
+  job id and partition; the helper verifies the exact canonical job-name token,
+  partition, authenticated user, exact numeric scheduler id and, when supplied,
+  cluster (squeue is scoped with
   `--clusters=<cluster>` and accounting carries `Cluster`) before returning
   state. Federated accounting projections include `Cluster`; `sacct` runs with
   `--clusters=<cluster>` when a cluster filter/route is known and `--local`
@@ -111,16 +110,19 @@ without running any scheduler command. `--version`, `--capabilities` and
   filter only when a cluster is configured (a helper that does not accept the
   field fails closed; there is no silent fallback).  `CANCEL` performs that bounded squeue/sacct binding verification
   immediately before the fixed `scancel <scheduler_id>` and never invokes
-  `scancel` on a missing, mismatched, contradictory or ambiguous row.  A
-  residual scheduler query-to-`scancel` reuse race remains documented.
+  `scancel` on a missing, mismatched, contradictory or ambiguous row. CANCEL is
+  strict: only a unique active non-terminal squeue row authorizes `scancel`;
+  accounting-only, absent or terminal rows never do. A residual scheduler
+  query-to-`scancel` reuse race remains documented.
 * Scheduler parsing accepts bounded Slurm hostlists (`gpu[01-02,06]`,
   multi-group lists) without expanding ranges, separates `%r` reason text from
   the `%N` node list, and parses then isolates unrelated valid array/step rows
   (`42_1`, `42_[1-9]`, `42.batch`).  `squeue-delimited-v4` and
-  `squeue-binding-v3` use the ASCII unit separator for their fixed projections
-  so pipes in job names or comments cannot shift fields; both include the
-  bounded `%k` comment needed to verify durable managed bindings on general
-  `jobs`/`diagnose` and binding-recovery rows.  Time parsing accepts single
+  `squeue-binding-v4` use the ASCII unit separator for their fixed projections
+  so pipes in job names or comments cannot shift fields; the general squeue
+  projection keeps the bounded informational `%k` comment (ignored for
+  binding), while the five-field binding projection omits `%k` and uses only
+  id, state, partition, canonical JobName and user.  Time parsing accepts single
   minutes above 59, `minutes:seconds`, `hours:minutes:seconds` and day forms
   (`days-hours[:minutes[:seconds]]`) with post-dash fields parsed as hours
   (`90`, `90:00`, `1-12` = 2160); a non-zero seconds field remains a lossy
@@ -138,9 +140,10 @@ without running any scheduler command. `--version`, `--capabilities` and
   rows include `Submit,JobName,Comment,Cluster` (13 accounting fields;
   binding rows include `Cluster`) and normalize timestamps with explicit
   `Z`/offsets or numeric epochs to canonical UTC ISO with preserved fractional
-  precision; missing/unparseable times remain null. Parser version strings
-  remain unchanged (for example `sacct-delimited-v3`) even with the added
-  `Cluster` column.
+  precision; missing/unparseable times remain null. Parser version strings are
+  pinned in `bundle-manifest.json` (`computemcp-slurm-ops-parser-v5` overall,
+  with `squeue-binding-v4`, `sacct-binding-v4`, and accounting
+  `sacct-delimited-v3`).
 * `sinfo -N` inventory parsing and association rows:
   - accepts a single trailing empty `+` segment (`ALLOCATED+`/`ALLOC+`
     completing flag); other empty or interior `+` segments are malformed;
@@ -176,16 +179,19 @@ without running any scheduler command. `--version`, `--capabilities` and
   `CANCELLED+`, other trailing `+` flags, parenthesized suffixes and leading
   tokens) to canonical states; it rebuilds its squeue arguments on every state
   query with the current tracked cluster, queries the tracked id with
-  `--noheader --user <user> --format '%i|%T|%u' --jobs <id> --all
-  --states=all` so hidden partitions and states are visible, and treats only
-  the bounded invalid-job-id stderr as absence while any other nonzero exit is
-  a query failure. Its `sacct` fallback runs `-X -n -P -j <id> -u <user>
-  --format=JobID,State,Cluster,User,Comment` with `--clusters=<cluster>` or
-  `--local` and filters rows by job id, cluster, user and correlation-token
-  comment, failing closed on ambiguous rows. A terminal squeue row is left to
-  accounting fallback, and `tracked_job_state` consults `sacct` before
-  declaring a tracked id absent; query failures report `unavailable` (never
-  terminal).
+  `--noheader --user <user> --format <four fields>` (`%i`, `%T`, `%u`, `%j`
+  joined by ASCII `0x1F`) `--jobs <id> --all --states=all` so hidden
+  partitions and states are visible, requires exact field counts and exact
+  job-id/user/JobName binding, and fails closed on duplicates or contradictory
+  rows. It treats only the bounded invalid-job-id stderr as absence while any
+  other nonzero exit is a query failure. Its `sacct` fallback runs
+  `-X -n -P -j <id> -u <user> --format=JobID,State,Cluster,User,JobName` with
+  `--clusters=<cluster>` or `--local`, requires exactly five fields and
+  filters rows by job id, cluster, user and exact canonical JobName, failing
+  closed on malformed, duplicate, ambiguous or contradictory rows. A terminal
+  squeue row is left to accounting fallback, and `tracked_job_state` consults
+  `sacct` before declaring a tracked id absent; query failures report
+  `unavailable` (never terminal).
 * `TEST_ONLY` never requires settings or creates submission side effects.
   Successful test-only records carry `diagnostics` from sanitized stderr plus
   `estimated_start` (integer epoch or null) and
@@ -253,17 +259,17 @@ without running any scheduler command. `--version`, `--capabilities` and
   (`uncertainty_code = cluster_mismatch`) until reconciliation or operator
   action.
 * `bundle-manifest.json` pins the renderer revision
-  (`computemcp-slurm-renderer-v1`), `inspect_kinds` and parser version
-  (`computemcp-slurm-ops-parser-v4`) consumed by the gateway, plus
+  (`computemcp-slurm-renderer-v2`), `inspect_kinds` and parser version
+  (`computemcp-slurm-ops-parser-v5`) consumed by the gateway, plus
   `parser_versions`. The mux honors validated `timeout_s` for every typed
   operation and uses the 900 s provision default when managed lifecycle
   requests, including `OBSERVE` and `CANCEL`, omit it; one-query operations
   keep the 15 s default.  The additive manifest/`--capabilities` fields
-  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` advertise optional helper
   behavior, and `inspect_kinds` lists the exact advertised inspection kinds;
-  `bundle_revision`, `helper_protocol` and `min_helper_protocol` stay `1` for
-  the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
+  `bundle_revision` is `2`, while `helper_protocol` and
+  `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
   The gateway verifies the deployed `bundle-manifest.json` over the route
@@ -740,20 +746,24 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 * `submit` builds/configures the container when needed, calls
   `sbatch --parsable`, persists the numeric id and cluster immediately, and
   returns. It never waits in the queue and never starts a relay. Before
-  `sbatch` it persists a correlation token (from `COMPUTEMCP_CORRELATION_TOKEN`
-  or generated) and passes it as `--comment=<token>`, so a crash between
-  acceptance and id persistence is recoverable.
+  `sbatch` it persists the derived `job_name_token` and passes the canonical
+  31-character `--job-name=computemcp-<20hex>`, so a crash between acceptance
+  and id persistence is recoverable from the durable JobName without any site
+  accounting flag.
 * `observe` reads `squeue` and the job's readiness file and prints
   `STATE pending|starting|ready|terminal` without blocking, plus
   `STATE unavailable` when a scheduler state query fails (never terminal).
-  It queries the tracked id with `--noheader --user <user> --format
-  '%i|%T|%u' --jobs <id> --all --states=all`, rebuilding argv with the current
-  cluster so hidden partitions and states are visible; only bounded
-  invalid-job-id stderr is absence and other nonzero errors remain query
-  failures. Terminal squeue rows and missing active rows fall back to `sacct`
-  (`-X -n -P -j <id> -u <user> --format=JobID,State,Cluster,User,Comment`,
-  scoped `--clusters=<cluster>` or `--local`, filtered by id/cluster/user/
-  comment token and fail-closed on ambiguous rows); only a proven absent row
+  It queries the tracked id with `--noheader --user <user> --format <four
+  fields>` (`%i`, `%T`, `%u`, `%j` joined by ASCII `0x1F`) `--jobs <id> --all
+  --states=all`, rebuilding argv with the current cluster so hidden partitions
+  and states are visible; exact field counts and id/user/JobName binding are
+  required, only bounded invalid-job-id stderr is absence and other nonzero
+  errors remain query failures. Terminal squeue rows and missing active rows
+  fall back to `sacct` (`-X -n -P -j <id> -u <user>
+  --format=JobID,State,Cluster,User,JobName`, scoped `--clusters=<cluster>`
+  or `--local`, exact five-field validation, filtered by id/cluster/user/
+  exact canonical JobName and fail-closed on malformed, ambiguous or
+  contradictory rows); only a proven absent row
   from successful queries (or a tracked id with no `sacct` installed after a
   successful empty `squeue`) is `terminal` so a quota slot cannot stick.
   Requeue, signal, stage, reservation-hold, suspend, canceling, power-up,
@@ -767,9 +777,11 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   and scopes squeue, accounting and relay `srun` with
   `--clusters=<tracked cluster>` when `sbatch --parsable` returned one; the
   relay start key includes the tracked cluster. If the persisted id was lost,
-  `observe`, `attach` and `cancel` recover it from the token via
-  `squeue`/`sacct` comments (including the recovered cluster) before doing
-  anything else.
+  `observe`, `attach` and `cancel` recover it by exact canonical JobName via
+  `squeue` (`%i`, `%j` separated by ASCII `0x1F`) and then `sacct`
+  (`JobID,State,Cluster,JobName`, exact four-field validation including the
+  recovered cluster), failing closed on malformed, duplicate or contradictory
+  rows before doing anything else.
 * `cancel` runs an explicit `scancel` for the tracked job, scoped with
   `--clusters=<tracked cluster>` when known, and stops its relay. A terminal
   row or an id proven absent from both the active view and accounting invokes
@@ -819,10 +831,10 @@ writes are preserved from the reference scripts.
 ## SBATCH and SRUN argument transport
 
 The helper parses `COMPUTEMCP_SBATCH_ARGS` into `SBATCH_ARGS` and appends only
-protocol options it owns (`--parsable`, `--job-name`, `--comment=<correlation
-token>`, and output/error when the deck has none). Managed config v2 stages
-reject `comment`, `job-name`, `output` and `error` because the binding renderer
-owns them; there is no legacy stripping path. It submits with:
+protocol options it owns (`--parsable`, `--job-name`, and output/error when
+the deck has none). Managed config v2 stages reject `job-name`, `output` and
+`error` because the binding renderer owns them, and reject `comment` as an
+unsupported option; there is no legacy stripping path. It submits with:
 
 ```bash
 sbatch "${SBATCH_ARGS[@]}" "${HELPER_ARGS[@]}" "$JOB_SCRIPT" "$SETTINGS"

@@ -17,6 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import i1_helpers as H
+from compute_mcp import jobs as jobcore
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
@@ -53,7 +54,7 @@ async def test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_discon
                 f"/rosi/state/jobs/{job_id}/srun-rosi.settings"
             )
             assert (
-                f"--job-name=computemcp-{job_id}"
+                f"--job-name={jobcore.managed_job_name(job_id)}"
                 in record.rendered_sbatch_argv
             )
             # Observe RUNNING so the typed poll attaches and publishes
@@ -88,7 +89,8 @@ async def test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_discon
             assert public_job["authenticated_ready"] is False
             assert public_job["readiness"]["endpoint_published"] is True
             status_text = json.dumps(public_job)
-            assert ready.correlation_token not in status_text
+            assert "correlation_token" not in status_text
+            assert "scheduler_binding" not in status_text
             assert "comment" not in status_text
             # Live PTY traffic on the separate container route.
             await env.harness.open_route("container")

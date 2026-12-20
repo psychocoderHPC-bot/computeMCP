@@ -28,6 +28,7 @@ from compute_mcp.jobs import (
     RateLimiter,
     accounting_evidence_matches,
     managed_binding_expectation,
+    managed_job_name,
     normalize_scheduler_state,
     parse_scheduler_timestamp,
     scheduler_state_class,
@@ -209,9 +210,9 @@ def managed_job(record, **overrides):
     values = dict(
         scheduler_id=record.slurm_job_id,
         partition=record.partition,
-        job_name="computemcp-" + record.job_id,
+        job_name=managed_job_name(record.job_id),
         user="agent",
-        comment=record.correlation_token,
+        comment="ignored-comment",
     )
     values.update(overrides)
     return job_row(**values)
@@ -222,8 +223,8 @@ def managed_accounting(record, **overrides):
         scheduler_id=record.slurm_job_id,
         partition=record.partition,
         user="agent",
-        job_name="computemcp-" + record.job_id,
-        comment=record.correlation_token,
+        job_name=managed_job_name(record.job_id),
+        comment="ignored-comment",
         cluster=None,
     )
     values.update(overrides)
@@ -335,8 +336,8 @@ def _sacct_line(
     return (
         f"{record.slurm_job_id}|{state}|{partition}|{account}|{user}|"
         f"{elapsed}|{exit_code}|{start}|{end}|{submit}|"
-        f"{job_name if job_name is not None else 'computemcp-' + record.job_id}|"
-        f"{comment if comment is not None else record.correlation_token}|"
+        f"{job_name if job_name is not None else managed_job_name(record.job_id)}|"
+        f"{comment if comment is not None else 'ignored-comment'}|"
         f"{cluster}\n"
     )
 
@@ -385,7 +386,7 @@ async def _service_with_rows(tmp_path, rows):
 # ---------------------------------------------------------------------------
 
 
-async def test_jobs_inventory_binding_identity_comment_and_redaction(
+async def test_jobs_inventory_binding_identity_job_name_and_redaction(
     tmp_path,
 ):
     env = await _service_with_rows(tmp_path / "jobs", [])
@@ -416,22 +417,26 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     assert page.unavailable is False
     assert len(page.rows) == 1
     assert page.rows[0]["managed_job_id"] == rec.job_id
-    assert page.rows[0]["job_name"] == "computemcp-" + rec.job_id
+    assert page.rows[0]["job_name"] == managed_job_name(rec.job_id)
     assert page.rows[0]["state"] == "PENDING"
     dumped = json.dumps(page.to_dict())
     assert "comment" not in page.rows[0]
-    assert rec.correlation_token not in dumped
+    assert "correlation_token" not in dumped
+    assert "scheduler_binding" not in dumped
 
-    # A job row that carries the matching durable comment is accepted, while a
-    # missing/mismatching comment or foreign metadata fails closed.
-    assert (
-        await project([managed_job(rec, comment=rec.correlation_token)])
-    ).unavailable is False
+    # Comments are ignored: absent/empty/arbitrary comments are accepted, while
+    # wrong/missing job name or foreign metadata fails closed.
+    for comment in (None, "", "cmcp-wrong", rec.correlation_token):
+        row = managed_job(rec)
+        if comment is None:
+            row.pop("comment", None)
+        else:
+            row["comment"] = comment
+        assert (await project([row])).unavailable is False, comment
     for mutation in (
-        {"comment": None},
-        {"comment": ""},
-        {"comment": "cmcp-wrong"},
         {"job_name": "computemcp-job-foreign"},
+        {"job_name": managed_job_name("job-" + "0" * 32)},
+        {"job_name": None},
         {"partition": "cpu"},
         {"user": "other"},
         {"cluster": "other-cluster"},
@@ -440,7 +445,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
         assert bad.unavailable is True, mutation
         assert bad.rows == ()
         bad_dump = json.dumps(bad.to_dict())
-        assert rec.correlation_token not in bad_dump
+        assert "correlation_token" not in bad_dump
         assert "cmcp-wrong" not in bad_dump
         assert "computemcp-job-foreign" not in bad_dump
 
@@ -475,7 +480,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
         [
             job_row(
                 "500_[1-9]", partition="gpu", user="agent",
-                job_name="computemcp-" + rec.job_id,
+                job_name=managed_job_name(rec.job_id),
             )
         ]
     )
@@ -545,7 +550,8 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
     assert bound["end"] == "2026-12-17T12:10:00Z"
     dumped = json.dumps(page.to_dict())
     assert "comment" not in bound
-    assert rec.correlation_token not in dumped
+    assert "correlation_token" not in dumped
+    assert "scheduler_binding" not in dumped
 
     # Non-UTC site: explicit offset is normalized by the helper and accepted
     # by the gateway; a raw offset row is also accepted with the same decision
@@ -658,11 +664,15 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
     assert _lifecycle_accounting(env, rec, cancelled_no_end, now) is False
     assert (await project(cancelled_no_end)).unavailable is True
 
-    # Recycled IDs / foreign metadata / duplicate rows fail closed and expose
-    # no foreign metadata or token.
+    # Wrong comments are ignored; wrong job-name/foreign metadata fails closed
+    # and exposes no foreign metadata or token.
+    arbitrary_comment = dict(canonical)
+    arbitrary_comment["comment"] = "cmcp-foreign-token"
+    assert _lifecycle_accounting(env, rec, arbitrary_comment, now) is True
+    assert (await project(arbitrary_comment)).unavailable is False
     for mutation in (
         {"job_name": "computemcp-job-other"},
-        {"comment": "cmcp-foreign-token"},
+        {"job_name": managed_job_name("job-" + "0" * 32)},
         {"partition": "cpu"},
         {"user": "other"},
         {"cluster": "other-cluster"},
@@ -675,7 +685,7 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
         assert bad_page.unavailable is True, mutation
         assert bad_page.rows == ()
         bad_dump = json.dumps(bad_page.to_dict())
-        assert rec.correlation_token not in bad_dump
+        assert "correlation_token" not in bad_dump
         assert "cmcp-foreign-token" not in bad_dump
         assert "computemcp-job-other" not in bad_dump
 
@@ -741,7 +751,7 @@ async def test_helper_unknown_state_class_matches_gateway_inspection(tmp_path):
             "500",
             "FUTURE_STATE",
             "gpu",
-            "computemcp-" + rec.job_id,
+            managed_job_name(rec.job_id),
             "agent",
             "1",
             "1",
@@ -749,7 +759,7 @@ async def test_helper_unknown_state_class_matches_gateway_inspection(tmp_path):
             "None",
             "",
             "N/A",
-            rec.correlation_token,
+            "ignored-comment",
         )
     )
     rows = helper.parse_squeue_rows(line)
@@ -803,7 +813,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
             {
                 "id": sid,
                 "state": state,
-                "name": "computemcp-" + recs[sid].job_id,
+                "name": managed_job_name(recs[sid].job_id),
                 "user": "agent",
                 "partition": "gpu",
                 "params": {"cpus-per-task": "48", "nodes": "2"},
@@ -815,7 +825,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
                 "%i": sid,
                 "%T": state,
                 "%P": "gpu",
-                "%j": "computemcp-" + recs[sid].job_id,
+                "%j": managed_job_name(recs[sid].job_id),
                 "%u": "agent",
                 "%C": "48",
                 "%D": "2",
@@ -823,7 +833,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
                 "%r": reason,
                 "%N": nodelist,
                 "%S": start,
-                "%k": recs[sid].correlation_token,
+                "%k": "ignored-comment",
             }
         )
         return fake_slurm._render_format(helper.SQUEUE_FORMAT, mapping)
@@ -952,7 +962,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
         [
             job_row(
                 "500_[1-9]", partition="gpu", user="agent",
-                job_name="computemcp-" + diag_rec.job_id,
+                job_name=managed_job_name(diag_rec.job_id),
             )
         ]
     )
@@ -963,7 +973,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
         [
             job_row(
                 "500_", partition="gpu", user="agent",
-                job_name="computemcp-" + diag_rec.job_id,
+                job_name=managed_job_name(diag_rec.job_id),
             )
         ]
     )
@@ -1164,10 +1174,12 @@ async def test_slm1_gateway_jobs_isolates_bad_rows_and_fails_closed_on_spoof(
     assert failed.unavailable is True
     assert failed.rows == ()
 
-    # A syntactically valid spoof with the wrong durable comment fails closed.
-    spoof = await project([managed_job(rec, comment="wrong")])
+    # A syntactically valid spoof with the wrong canonical job name fails
+    # closed; a wrong comment is ignored by design.
+    spoof = await project([managed_job(rec, job_name="computemcp-" + "0" * 20)])
     assert spoof.unavailable is True
     assert spoof.rows == ()
+    assert (await project([managed_job(rec, comment="wrong")])).unavailable is False
 
 
 async def test_slm2_helper_node_state_suffixes_and_gres_projection_parity(

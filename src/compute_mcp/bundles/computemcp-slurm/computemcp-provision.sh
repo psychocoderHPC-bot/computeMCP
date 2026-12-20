@@ -849,6 +849,29 @@ export COMPUTEMCP_SYSTEM="$SYSTEM"
 export COMPUTEMCP_STORAGE_ROOT="$STORAGE_ROOT"
 export COMPUTEMCP_STATE_DIR="$STATE"
 
+# --- Canonical Slurm job-name token -----------------------------------------
+# Non-secret, deterministic token derived from the immutable computeMCP job id;
+# the 31-char canonical JobName is the single durable scheduler binding and
+# requires no site accounting-store configuration.
+job_name_token() {
+    python3 -c 'import hashlib, sys
+print(hashlib.sha256(b"computemcp-job-name-v1:" + sys.argv[1].encode("utf-8")).hexdigest()[:20])' "$JOB_ID"
+}
+resolve_job_name_token() {
+    local TOKEN
+    TOKEN="$(job_name_token)"
+    [[ "$TOKEN" =~ ^[0-9a-f]{20}$ ]] || {
+        echo "Invalid job-name token derivation." >&2
+        exit 2
+    }
+    printf '%s\n' "$TOKEN" > "$STATE/job_name_token.tmp.$$"
+    mv -f "$STATE/job_name_token.tmp.$$" "$STATE/job_name_token"
+    printf '%s\n' "$TOKEN"
+}
+slurm_job_name() {
+    printf 'computemcp-%s\n' "$(job_name_token)"
+}
+
 # --- Runtime derivation for stop/status -------------------------------------
 if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
     [ "$ACTION" = detach ] || [ "$ACTION" = cancel ]; then
@@ -958,12 +981,17 @@ state_is_terminal() {
 }
 raw_job_state() {
     [ -n "$JOBID" ] || return 1
-    local USER_NAME QARGS ERR_FILE ERR OUTPUT RC=0 FOUND
+    local USER_NAME SLURM_JOB_NAME QARGS ERR_FILE ERR OUTPUT RC=0 FOUND
+    local SEP=$'\x1f' QFMT
     USER_NAME="$(id -un)"
+    SLURM_JOB_NAME="$(slurm_job_name)"
     # Build the argv on every call so a cluster recovered after startup is
     # honored.  Asking for the tracked id across all partitions and states
-    # exposes a job hidden from the default per-user queue view.
-    QARGS=(--noheader --user "$USER_NAME" --format '%i|%T|%u' --jobs "$JOBID" --all --states=all)
+    # exposes a job hidden from the default per-user queue view.  The exact
+    # canonical job name and authenticated user bind the active row.  Use the
+    # ASCII unit separator so a pipe inside JobName can never shift fields.
+    QFMT="%i${SEP}%T${SEP}%u${SEP}%j"
+    QARGS=(--noheader --user "$USER_NAME" --format "$QFMT" --jobs "$JOBID" --all --states=all)
     [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
     ERR_FILE="$STATE/.squeue.err.$$"
     OUTPUT="$(squeue "${QARGS[@]}" 2>"$ERR_FILE")" || RC=$?
@@ -978,7 +1006,24 @@ raw_job_state() {
         return 2
     fi
     rm -f -- "$ERR_FILE"
-    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v user="$USER_NAME" '$1 == job && ($3 == "" || $3 == user) && !found {print $2; found=1}')" || return 2
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F "$SEP" -v job="$JOBID" -v user="$USER_NAME" -v expected="$SLURM_JOB_NAME" '
+        $0 == "" { next }
+        NF != 4 { bad = 1; next }
+        {
+            if ($1 != job) {
+                if ($4 == expected) bad = 1
+                next
+            }
+            if ($3 != user || $4 != expected) { bad = 1; next }
+            if ($2 == "") { bad = 1; next }
+            count++
+            states[count] = $2
+        }
+        END {
+            if (bad || count > 1) exit 2
+            if (count == 1) { print states[1]; exit 0 }
+            exit 0
+        }')" || return 2
     FOUND="$(normalize_job_state "$FOUND")"
     if [ -n "$FOUND" ] && state_is_terminal "$FOUND"; then
         # Terminal rows belong to accounting; keep the active-view contract.
@@ -995,11 +1040,11 @@ raw_job_state() {
 sacct_job_state() {
     [ -n "$JOBID" ] || return 1
     command -v sacct >/dev/null 2>&1 || return 3
-    local USER_NAME TOKEN
+    local USER_NAME SLURM_JOB_NAME
     USER_NAME="$(id -un)"
-    TOKEN="$(correlation_token 2>/dev/null || true)"
+    SLURM_JOB_NAME="$(slurm_job_name)"
     local SARGS=(-X -n -P -j "$JOBID" -u "$USER_NAME"
-        --format=JobID,State,Cluster,User,Comment)
+        --format=JobID,State,Cluster,User,JobName)
     if [ -n "$CLUSTER" ]; then
         SARGS+=(--clusters="$CLUSTER")
     else
@@ -1011,7 +1056,7 @@ sacct_job_state() {
     OUTPUT="$(sacct "${SARGS[@]}" 2>/dev/null)" || RC=$?
     [ "$RC" -eq 0 ] || return 2
     FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' \
-        -v job="$JOBID" -v cluster="$CLUSTER" -v user="$USER_NAME" -v token="$TOKEN" '
+        -v job="$JOBID" -v cluster="$CLUSTER" -v user="$USER_NAME" -v expected="$SLURM_JOB_NAME" '
         function canon(value,    state) {
             state = value
             sub(/^[[:space:]]+/, "", state)
@@ -1023,42 +1068,32 @@ sacct_job_state() {
             if (state == "CANCELED") state = "CANCELLED"
             return state
         }
+        $0 == "" { next }
+        NF != 5 { bad = 1; next }
         {
-            if ($1 != job) next
-            if (cluster != "" && $3 != cluster) next
-            if ($4 != "" && $4 != user) next
-            if (token != "" && $5 != "" && $5 != token) next
+            if ($1 != job) {
+                if ($5 == expected) bad = 1
+                next
+            }
+            if (cluster != "" && $3 != "" && $3 != cluster) { bad = 1; next }
+            if ($4 != user) { bad = 1; next }
+            if ($5 != expected) { bad = 1; next }
             state = canon($2)
-            if (state == "") next
+            if (state == "") { bad = 1; next }
             count++
             states[count] = state
-            comments[count] = $5
-            if (token != "" && $5 == token) {
-                exact_count++
-                exact_state = state
-            }
         }
         END {
-            if (token != "" && exact_count > 0) {
-                if (exact_count > 1) {
-                    print "sacct returned multiple matching rows for job " job " (ambiguous)" > "/dev/stderr"
-                    exit 2
-                }
-                print exact_state
-                exit 0
+            if (bad) {
+                print "sacct returned a row that does not match the tracked job-name binding for job " job > "/dev/stderr"
+                exit 2
             }
-            selected = 0
-            for (i = 1; i <= count; i++) {
-                if (token != "" && comments[i] != "") continue
-                selected++
-                selected_state = states[i]
-            }
-            if (selected == 0) exit 1
-            if (selected > 1) {
+            if (count == 0) exit 1
+            if (count > 1) {
                 print "sacct returned multiple matching rows for job " job " (ambiguous)" > "/dev/stderr"
                 exit 2
             }
-            print selected_state
+            print states[1]
             exit 0
         }')" || RC=$?
     case "$RC" in
@@ -1163,46 +1198,61 @@ mapped_state() {
     fi
 }
 
-# --- Correlation token (crash-window recovery) -----------------------------
-# The token is persisted BEFORE sbatch runs and passed as --comment.  If the
-# helper dies between sbatch acceptance and writing state/jobid, observe and
-# attach can find the allocation again by its comment instead of leaking it.
-correlation_token() {
-    [ -s "$STATE/correlation_token" ] || return 1
-    head -n 1 "$STATE/correlation_token"
-}
-resolve_correlation_token() {
-    local TOKEN="${COMPUTEMCP_CORRELATION_TOKEN:-}"
-    if [ -z "$TOKEN" ]; then
-        TOKEN="computemcp-${JOB_ID}-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
-    fi
-    [[ "$TOKEN" =~ ^[A-Za-z0-9._:-]+$ ]] || {
-        echo "Invalid correlation token: $TOKEN" >&2
-        exit 2
-    }
-    printf '%s\n' "$TOKEN" > "$STATE/correlation_token.tmp.$$"
-    mv -f "$STATE/correlation_token.tmp.$$" "$STATE/correlation_token"
+# --- Job-name token (crash-window recovery) ---------------------------------
+# The deterministic token is persisted BEFORE sbatch runs and embedded in the
+# canonical Slurm JobName.  If the helper dies between sbatch acceptance and
+# writing state/jobid, observe and attach can find the allocation again by its
+# job name instead of leaking it.
+job_name_token_state() {
+    [ -s "$STATE/job_name_token" ] || return 1
+    local TOKEN
+    TOKEN="$(head -n 1 "$STATE/job_name_token")"
+    [[ "$TOKEN" =~ ^[0-9a-f]{20}$ ]] || return 1
     printf '%s\n' "$TOKEN"
 }
-# Find a tracked job by its comment token: squeue for active jobs, then sacct
-# for jobs that already left the default view (or were purged from it).
+# Find a tracked job by its canonical JobName token: squeue for active jobs,
+# then sacct for jobs that already left the default view (or were purged from
+# it).  Fail closed on duplicates, malformed rows or identity mismatches.
 # Return convention: 0 -> "id|cluster" printed; 1 -> proven absent (both
-# successful views had no matching row); 2 -> query failed or malformed row.
-recover_jobid_by_token() {
-    local TOKEN="$1" ID="" CLUSTER_HINT=""
-    [ -n "$TOKEN" ] || return 1
+# successful views had no matching row); 2 -> query failed/ambiguous/malformed.
+recover_jobid_by_job_name() {
+    local SLURM_JOB_NAME="$1" ID="" CLUSTER_HINT=""
+    [ -n "$SLURM_JOB_NAME" ] || return 1
     if command -v squeue >/dev/null 2>&1; then
-        local QARGS=(--noheader --user "$(id -un)" --format '%i|%T|%k')
+        local SEP=$'\x1f' QFMT QARGS
+        QFMT="%i${SEP}%j"
+        QARGS=(--noheader --user "$(id -un)" --format "$QFMT")
         [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
         local QOUT QRC=0
         QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
         [ "$QRC" -eq 0 ] || return 2
         ID="$(printf '%s\n' "$QOUT" |
-            awk -F '|' -v token="$TOKEN" '$3 == token {print $1; exit}')" || return 2
+            awk -F "$SEP" -v expected="$SLURM_JOB_NAME" '
+            $0 == "" { next }
+            NF != 2 { bad = 1; next }
+            {
+                id = $1
+                name = $2
+                if (name == expected) {
+                    if (id !~ /^[0-9]+$/) { bad = 1; next }
+                    if (id in seen_other) { bad = 1; next }
+                    count++
+                    ids[count] = id
+                    matched[id] = 1
+                } else {
+                    if (id in matched) { bad = 1; next }
+                    seen_other[id] = 1
+                }
+            }
+            END {
+                if (bad || count > 1) exit 2
+                if (count == 1) { print ids[1]; exit 0 }
+                exit 0
+            }')" || return 2
     fi
     if [ -z "$ID" ] && command -v sacct >/dev/null 2>&1; then
         local SARGS=(--noheader --parsable2 --allocations
-            --format=JobID,State,Comment,Cluster)
+            --format=JobID,State,Cluster,JobName)
         if [ -n "$CLUSTER" ]; then
             SARGS+=(--clusters="$CLUSTER")
         else
@@ -1212,12 +1262,42 @@ recover_jobid_by_token() {
         SOUT="$(sacct "${SARGS[@]}" -u "$(id -un)" -S now-30days 2>/dev/null)" || SRC=$?
         [ "$SRC" -eq 0 ] || return 2
         local MATCH
-        MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' -v token="$TOKEN" -v cluster="$CLUSTER" '
-            $3 == token && (cluster == "" || $4 == cluster) {
+        MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' \
+            -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" '
+            function canon(value,    state) {
+                state = value
+                sub(/^[[:space:]]+/, "", state)
+                sub(/[[:space:](].*$/, "", state)
+                state = toupper(state)
+                while (state ~ /\+$/) sub(/\+$/, "", state)
+                if (state == "CANCELED") state = "CANCELLED"
+                return state
+            }
+            $0 == "" { next }
+            NF != 4 { bad = 1; next }
+            {
                 id = $1
-                sub(/\..*$/, "", id)
-                print id "|" $4
-                exit
+                row_state = canon($2)
+                row_cluster = $3
+                name = $4
+                if (name != expected) {
+                    if (id in matched) { bad = 1; next }
+                    seen_other[id] = 1
+                    next
+                }
+                if (id !~ /^[0-9]+$/) { bad = 1; next }
+                if (cluster != "" && row_cluster != "" && row_cluster != cluster) { bad = 1; next }
+                if (row_state == "") { bad = 1; next }
+                if (id in seen_other) { bad = 1; next }
+                count++
+                ids[count] = id
+                clusters[count] = row_cluster
+                matched[id] = 1
+            }
+            END {
+                if (bad || count > 1) exit 2
+                if (count == 1) { print ids[1] "|" clusters[1]; exit 0 }
+                exit 0
             }')" || return 2
         ID="${MATCH%%|*}"
         if [[ "$MATCH" == *'|'* ]]; then
@@ -1240,10 +1320,9 @@ ensure_jobid() {
         [[ "$JOBID" =~ ^[0-9]+$ ]] || return 2
         return 0
     fi
-    local TOKEN RECOVERED RC=0
-    TOKEN="$(correlation_token || true)"
-    [ -n "$TOKEN" ] || return 1
-    RECOVERED="$(recover_jobid_by_token "$TOKEN")" || RC=$?
+    local SLURM_JOB_NAME RECOVERED RC=0
+    SLURM_JOB_NAME="$(slurm_job_name)"
+    RECOVERED="$(recover_jobid_by_job_name "$SLURM_JOB_NAME")" || RC=$?
     [ "$RC" -eq 0 ] || return "$RC"
     local RECOVERED_ID="${RECOVERED%%|*}" RECOVERED_CLUSTER=""
     if [[ "$RECOVERED" == *'|'* ]]; then
@@ -1261,7 +1340,7 @@ ensure_jobid() {
         CLUSTER="$RECOVERED_CLUSTER"
         printf '%s\n' "$CLUSTER" > "$STATE/cluster"
     fi
-    echo "Recovered Slurm job $JOBID from correlation token." >&2
+    echo "Recovered Slurm job $JOBID from job-name token." >&2
     return 0
 }
 
@@ -1524,7 +1603,9 @@ submit_allocation() {
     clear_stale_runtime_state
 
     local SETTINGS="$STATE/srun-$SYSTEM.settings"
-    local HELPER_ARGS=(--parsable --job-name="$NAME")
+    local SLURM_JOB_NAME
+    SLURM_JOB_NAME="$(slurm_job_name)"
+    local HELPER_ARGS=(--parsable --job-name="$SLURM_JOB_NAME")
     sbatch_has() {
         local WANTED="$1" ARG
         for ARG in ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"}; do
@@ -1534,9 +1615,9 @@ submit_allocation() {
     }
     sbatch_has --output || sbatch_has -o || HELPER_ARGS+=(--output="$STATE/slurm-%j.log")
     sbatch_has --error  || sbatch_has -e || HELPER_ARGS+=(--error="$STATE/slurm-%j.log")
-    local CORRELATION_TOKEN
-    CORRELATION_TOKEN="$(resolve_correlation_token)"
-    HELPER_ARGS+=(--comment="$CORRELATION_TOKEN")
+    # Persist the derived job-name token before sbatch so a lost numeric id
+    # is recoverable from the durable canonical JobName.
+    resolve_job_name_token >/dev/null
     write_settings "$SETTINGS"
     local RESULT
     RESULT="$(sbatch ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"} "${HELPER_ARGS[@]}" "$JOB_SCRIPT" "$SETTINGS")"
@@ -1545,14 +1626,14 @@ submit_allocation() {
     CLUSTER=""
     if [[ "$RESULT" == *';'* ]]; then CLUSTER="${RESULT#*;}"; fi
     # Persist the native id immediately: a later crash must not lose it.  The
-    # token was persisted before sbatch, so even this window is recoverable.
+    # job-name token was persisted before sbatch, so even this window is
+    # recoverable.
     printf '%s\n' "$JOBID" > "$STATE/jobid"
     printf '%s\n' "$CLUSTER" > "$STATE/cluster"
     echo "Submitted job $JOB_ID as Slurm $JOBID (cluster ${CLUSTER:-default})." >&2
     printf 'JOB_ID %s\n' "$JOB_ID"
     printf 'SLURM_JOB_ID %s\n' "$JOBID"
     printf 'CLUSTER %s\n' "${CLUSTER:-default}"
-    printf 'CORRELATION_TOKEN %s\n' "$CORRELATION_TOKEN"
     printf 'STATE pending\n'
 }
 
@@ -1570,9 +1651,6 @@ observe_job() {
     printf 'STATE %s\n' "$STATE_NAME"
     [ -z "$JOBID" ] || printf 'SLURM_JOB_ID %s\n' "$JOBID"
     [ -z "$CLUSTER" ] || printf 'CLUSTER %s\n' "$CLUSTER"
-    local TOKEN
-    TOKEN="$(correlation_token || true)"
-    [ -z "$TOKEN" ] || printf 'CORRELATION_TOKEN %s\n' "$TOKEN"
     if [ -s "$STATE/ready" ]; then
         printf 'NODE %s\n' "$(head -n 1 "$STATE/ready")"
     fi
@@ -1730,12 +1808,13 @@ cancel_job() {
             return 1
         }
         local RAW_STATE STATE_RC=0
-        RAW_STATE="$(tracked_job_state)" || STATE_RC=$?
+        # Strict cancel: only a unique active non-terminal squeue row with the
+        # exact tracked id, user and canonical job name authorizes scancel.
+        RAW_STATE="$(raw_job_state)" || STATE_RC=$?
         case "$STATE_RC" in
             0)
                 if state_is_terminal "$RAW_STATE"; then
-                    # Accounting shows a terminal allocation: repeated cancel
-                    # is an idempotent no-op and never calls scancel.
+                    # Terminal rows never authorize scancel.
                     :
                 else
                     local SCANCEL_ARGS=("$JOBID")
@@ -1749,8 +1828,8 @@ cancel_job() {
                 fi
                 ;;
             1)
-                # Proven absent from both the active view and accounting:
-                # repeated cancel is an idempotent no-op.
+                # Absent from the active view (already terminal/purged or no
+                # exact active identity match): idempotent no-op, no scancel.
                 ;;
             2)
                 echo "Slurm state query failed; refusing to report cancellation of $JOBID." >&2

@@ -17,8 +17,9 @@ parenthesized GRES (`gpu:a100:4(S:0,2)`), comma-separated partition lists and
 `|` in job names. `set_sacct_timestamp_mode("zoneless")` models zone-less
 local-time accounting output under the helper's fixed `TZ=UTC` environment;
 the default stays UTC `Z` for existing tests. Captured cluster fixtures and
-the real-site TZ/`AccountingStoreFlags=job_comment` operator canary remain a
-site-deployment gap and must not be claimed as tested here.
+the real-site TZ/canonical-JobName operator canary remain a
+site-deployment gap and must not be claimed as tested here; no site
+AccountingStoreFlags entry is required.
 
 ## Imports and fixtures
 
@@ -575,10 +576,11 @@ Session API (shared by `MuxSession` and `DirectSession`):
 await session.request(op, payload=None, *, request_id=None, timeout=None) -> dict
 await session.inspect(kind="partitions", *, filters=None, request_id=None, timeout=None)
 await session.test_only(sbatch_argv, *, sbatch_script=b"", constraints=None,
-                        plan_digest="plan-digest", renderer_revision="renderer-1",
+                        plan_digest="plan-digest",
+                        renderer_revision="computemcp-slurm-renderer-v2",
                         request_id=None, timeout=None)
 await session.submit(*, plan_digest=None, managed_job_id=None,
-                     correlation_token=None, request_id=None)
+                     request_id=None)
 await session.observe(*, managed_job_id=None, scheduler_id=None, request_id=None)
 await session.cancel(*, managed_job_id=None, scheduler_id=None, request_id=None)
 await session.close()

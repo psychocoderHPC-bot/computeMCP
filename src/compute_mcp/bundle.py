@@ -183,7 +183,6 @@ BASE_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_SRUN_ARGS",
         "COMPUTEMCP_PROVISION_ENV",
         "COMPUTEMCP_HOME_BASE",
-        "COMPUTEMCP_CORRELATION_TOKEN",
         "COMPUTEMCP_SBATCH_ARGS",
         "COMPUTEMCP_NODES",
         "COMPUTEMCP_MAX_NODES",
@@ -1423,7 +1422,7 @@ class BundleManifest:
     fixed_tools: tuple[str, ...] = ()
     remote_costs: Mapping[str, int] = field(default_factory=dict)
     environment_support: bool = False
-    managed_binding_v1: bool = False
+    job_name_binding_v1: bool = False
     stdout_stderr_separated: bool = False
     test_only_estimate: bool = False
     build_manifest_v2: bool = False
@@ -1633,7 +1632,7 @@ def _parse_manifest_mapping(
         return value
 
     environment_support = _required_current_bool(ENVIRONMENT_SUPPORT_KEY)
-    managed_binding_v1 = _required_current_bool("managed_binding_v1")
+    job_name_binding_v1 = _required_current_bool("job_name_binding_v1")
     stdout_stderr_separated = _required_current_bool(
         "stdout_stderr_separated"
     )
@@ -1674,7 +1673,7 @@ def _parse_manifest_mapping(
         "fixed_tools",
         "remote_costs",
         ENVIRONMENT_SUPPORT_KEY,
-        "managed_binding_v1",
+        "job_name_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
         "build_manifest_v2",
@@ -1700,7 +1699,7 @@ def _parse_manifest_mapping(
         fixed_tools=fixed_tools,
         remote_costs=remote_costs,
         environment_support=environment_support,
-        managed_binding_v1=managed_binding_v1,
+        job_name_binding_v1=job_name_binding_v1,
         stdout_stderr_separated=stdout_stderr_separated,
         test_only_estimate=test_only_estimate,
         build_manifest_v2=build_manifest_v2,
@@ -2271,7 +2270,6 @@ class LifecycleRequest:
     plan_digest: str | None = None
     managed_job_id: str | None = None
     scheduler_id: str | None = None
-    correlation_token: str | None = None
     rounded_walltime_minutes: int | None = None
     # Additive SUBMIT fields (helper protocol 1 schema).  The optional
     # renderer_revision/constraints fields let callers carry the rendered plan
@@ -2338,7 +2336,7 @@ class CapabilitySet:
     mux_protocol: int | None = None
     helper: str = SLURM_OPS_HELPER
     environment_support: bool = False
-    managed_binding_v1: bool = False
+    job_name_binding_v1: bool = False
     stdout_stderr_separated: bool = False
     test_only_estimate: bool = False
     build_manifest_v2: bool = False
@@ -2373,7 +2371,7 @@ class CapabilitySet:
             "mux_protocol": self.mux_protocol,
             "helper": self.helper,
             "environment_support": self.environment_support,
-            "managed_binding_v1": self.managed_binding_v1,
+            "job_name_binding_v1": self.job_name_binding_v1,
             "stdout_stderr_separated": self.stdout_stderr_separated,
             "test_only_estimate": self.test_only_estimate,
             "build_manifest_v2": self.build_manifest_v2,
@@ -2830,11 +2828,6 @@ def _build_lifecycle_payload(
     scheduler_id = _validate_optional_ident(
         request.scheduler_id, _SCHEDULER_ID_RE, "invalid_scheduler_id"
     )
-    correlation_token = _validate_optional_ident(
-        request.correlation_token,
-        re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
-        "invalid_correlation_token",
-    )
     rounded = request.rounded_walltime_minutes
     if rounded is not None and (
         isinstance(rounded, bool)
@@ -2867,12 +2860,10 @@ def _build_lifecycle_payload(
         if op != "OBSERVE" and accounting_lookback_seconds is not None:
             raise _RequestRejected("unknown_field")
         if op == "OBSERVE":
-            if scheduler_id is None and (
-                managed_job_id is None or correlation_token is None
-            ):
+            if scheduler_id is None and managed_job_id is None:
                 # Additive protocol-1 binding recovery: OBSERVE may omit the
-                # scheduler id only when the gateway-generated managed binding
-                # (managed job id + correlation token) is supplied.
+                # scheduler id only when the managed job id (which derives the
+                # canonical job-name token) is supplied.
                 raise _RequestRejected("missing_required_filter")
         elif scheduler_id is None:
             raise _RequestRejected("missing_required_filter")
@@ -2883,7 +2874,6 @@ def _build_lifecycle_payload(
             "plan_digest": plan_digest,
             "managed_job_id": managed_job_id,
             "scheduler_id": scheduler_id,
-            "correlation_token": correlation_token,
             "rounded_walltime_minutes": rounded,
             "partition": partition_extra,
             "cluster": cluster_extra,
@@ -2902,8 +2892,6 @@ def _build_lifecycle_payload(
             raise _RequestRejected("missing_plan_digest")
         if managed_job_id is None:
             raise _RequestRejected("missing_managed_job_id")
-        if correlation_token is None:
-            raise _RequestRejected("missing_correlation_token")
         if rounded is None:
             raise _RequestRejected("missing_rounded_walltime")
         if request.scheduler_id is not None:
@@ -2924,11 +2912,7 @@ def _build_lifecycle_payload(
         argv = _argv_list(request.sbatch_argv)
         if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
             raise _RequestRejected("test_only_not_allowed")
-        if not _argv_option_values(argv, "parsable"):
-            raise _RequestRejected("parsable_required")
-        comments = _argv_option_values(argv, "comment")
-        if len(comments) != 1 or comments[0] != correlation_token:
-            raise _RequestRejected("correlation_mismatch")
+        _validate_binding_argv(tuple(argv), managed_job_id)
         settings, settings_path = _validate_managed_binding_fields(
             settings=request.settings,
             settings_path=request.settings_path,
@@ -2944,7 +2928,6 @@ def _build_lifecycle_payload(
             "plan_digest": plan_digest,
             "managed_job_id": managed_job_id,
             "scheduler_id": None,
-            "correlation_token": correlation_token,
             "rounded_walltime_minutes": rounded,
             "renderer_revision": renderer_revision,
             "sbatch_argv": argv,
@@ -2980,7 +2963,6 @@ def _build_lifecycle_payload(
         "plan_digest": plan_digest,
         "managed_job_id": managed_job_id,
         "scheduler_id": scheduler_id,
-        "correlation_token": correlation_token,
         "rounded_walltime_minutes": rounded,
         "partition": partition_extra,
         "cluster": cluster_extra,
@@ -3483,7 +3465,7 @@ class TransportClient:
             bundle_digest=digest,
             helper=manifest.helper,
             environment_support=manifest.environment_support,
-            managed_binding_v1=manifest.managed_binding_v1,
+            job_name_binding_v1=manifest.job_name_binding_v1,
             stdout_stderr_separated=manifest.stdout_stderr_separated,
             test_only_estimate=manifest.test_only_estimate,
             build_manifest_v2=manifest.build_manifest_v2,
@@ -3843,7 +3825,7 @@ class TransportClient:
                 mux_protocol=view.mux_protocol,
                 helper=view.helper,
                 environment_support=view.environment_support,
-                managed_binding_v1=view.managed_binding_v1,
+                job_name_binding_v1=view.job_name_binding_v1,
                 stdout_stderr_separated=view.stdout_stderr_separated,
                 test_only_estimate=view.test_only_estimate,
                 build_manifest_v2=view.build_manifest_v2,
@@ -3945,13 +3927,38 @@ class TransportClient:
     async def lifecycle(self, target, request: LifecycleRequest, *, timeout=None):
         target = self._resolve_target(target)
         if isinstance(request, Mapping):
+            allowed_lifecycle_fields = {
+                "request_id",
+                "op",
+                "plan_digest",
+                "managed_job_id",
+                "scheduler_id",
+                "rounded_walltime_minutes",
+                "sbatch_argv",
+                "sbatch_script",
+                "renderer_revision",
+                "constraints",
+                "settings",
+                "settings_path",
+                "timeout_s",
+                "partition",
+                "cluster",
+                "site_user",
+                "accounting_lookback_seconds",
+            }
+            unknown_fields = sorted(
+                str(key)
+                for key in request
+                if key not in allowed_lifecycle_fields
+            )
+            if unknown_fields:
+                return _reject("unknown_field")
             request = LifecycleRequest(
                 request_id=str(request.get("request_id", "")),
                 op=str(request.get("op", "")),
                 plan_digest=request.get("plan_digest"),
                 managed_job_id=request.get("managed_job_id"),
                 scheduler_id=request.get("scheduler_id"),
-                correlation_token=request.get("correlation_token"),
                 rounded_walltime_minutes=request.get("rounded_walltime_minutes"),
                 sbatch_argv=request.get("sbatch_argv"),
                 sbatch_script=request.get("sbatch_script"),
@@ -4437,19 +4444,24 @@ class TransportClient:
 
 
 def _validate_binding_argv(
-    argv: tuple[str, ...], correlation_token: str
+    argv: tuple[str, ...], managed_job_id: str
 ) -> None:
-    if not isinstance(correlation_token, str) or not re.match(
-        r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", correlation_token
+    if not isinstance(managed_job_id, str) or not _JOB_ID_RE.fullmatch(
+        managed_job_id
     ):
-        raise _RequestRejected("invalid_correlation_token")
+        raise _RequestRejected("invalid_managed_job_id")
     if not argv:
         raise _RequestRejected("invalid_sbatch_argv")
     if not _argv_option_values(list(argv), "parsable"):
         raise _RequestRejected("parsable_required")
-    comments = _argv_option_values(list(argv), "comment")
-    if len(comments) != 1 or comments[0] != correlation_token:
-        raise _RequestRejected("correlation_mismatch")
+    if _argv_option_values(list(argv), "comment"):
+        raise _RequestRejected("constraint_mismatch")
+    from .slurm_policy import managed_job_name
+
+    expected = managed_job_name(managed_job_id)
+    names = _argv_option_values(list(argv), "job-name")
+    if len(names) != 1 or names[0] != expected:
+        raise _RequestRejected("constraint_mismatch")
 
 
 class SlurmOpsTransport(TransportClient):
@@ -4585,7 +4597,6 @@ class SlurmOpsTransport(TransportClient):
         plan,
         *,
         managed_job_id: str,
-        correlation_token: str,
         request_id: str,
         rendered=None,
         settings: Mapping[str, str] | None = None,
@@ -4602,7 +4613,7 @@ class SlurmOpsTransport(TransportClient):
             if not settings or not settings_path:
                 raise _RequestRejected("managed_settings_required")
             argv = tuple(getattr(candidate, "sbatch_argv"))
-            _validate_binding_argv(argv, correlation_token)
+            _validate_binding_argv(argv, managed_job_id)
             constraints = self._constraints_from_plan(plan)
             request = LifecycleRequest(
                 request_id=request_id,
@@ -4610,7 +4621,6 @@ class SlurmOpsTransport(TransportClient):
                 plan_digest=str(getattr(plan, "plan_digest")),
                 managed_job_id=managed_job_id,
                 scheduler_id=None,
-                correlation_token=correlation_token,
                 rounded_walltime_minutes=int(
                     getattr(plan, "walltime_minutes")
                 ),
@@ -4640,7 +4650,6 @@ class SlurmOpsTransport(TransportClient):
         plan_digest: str,
         settings: Mapping[str, str] | None,
         settings_path: str | None,
-        correlation_token: str | None = None,
         timeout_s: int | None = None,
         timeout=None,
     ) -> RemoteResult:
@@ -4653,7 +4662,6 @@ class SlurmOpsTransport(TransportClient):
                 plan_digest=plan_digest,
                 managed_job_id=managed_job_id,
                 scheduler_id=scheduler_id,
-                correlation_token=correlation_token,
                 settings=settings,
                 settings_path=settings_path,
                 timeout_s=timeout_s,
@@ -4672,7 +4680,6 @@ class SlurmOpsTransport(TransportClient):
         scheduler_id: str | None = None,
         settings: Mapping[str, str] | None,
         settings_path: str | None,
-        correlation_token: str | None = None,
         timeout_s: int | None = None,
         timeout=None,
     ) -> RemoteResult:
@@ -4685,7 +4692,6 @@ class SlurmOpsTransport(TransportClient):
                 plan_digest=plan_digest,
                 managed_job_id=managed_job_id,
                 scheduler_id=scheduler_id,
-                correlation_token=correlation_token,
                 settings=settings,
                 settings_path=settings_path,
                 timeout_s=timeout_s,
@@ -4702,7 +4708,6 @@ class SlurmOpsTransport(TransportClient):
         managed_job_id: str | None = None,
         scheduler_id: str | None = None,
         plan_digest: str | None = None,
-        correlation_token: str | None = None,
         partition: str | None = None,
         cluster: str | None = None,
         site_user: str | None = None,
@@ -4715,7 +4720,6 @@ class SlurmOpsTransport(TransportClient):
             plan_digest=plan_digest,
             managed_job_id=managed_job_id,
             scheduler_id=scheduler_id,
-            correlation_token=correlation_token,
             partition=partition,
             cluster=cluster,
             site_user=site_user,
@@ -4729,7 +4733,6 @@ class SlurmOpsTransport(TransportClient):
         *,
         request_id: str,
         managed_job_id: str,
-        correlation_token: str,
         plan_digest: str | None = None,
         partition: str | None = None,
         cluster: str | None = None,
@@ -4744,7 +4747,6 @@ class SlurmOpsTransport(TransportClient):
             managed_job_id=managed_job_id,
             scheduler_id=None,
             plan_digest=plan_digest,
-            correlation_token=correlation_token,
             partition=partition,
             cluster=cluster,
             site_user=site_user,
@@ -4760,7 +4762,6 @@ class SlurmOpsTransport(TransportClient):
         managed_job_id: str | None = None,
         scheduler_id: str | None = None,
         plan_digest: str | None = None,
-        correlation_token: str | None = None,
         partition: str | None = None,
         cluster: str | None = None,
         site_user: str | None = None,
@@ -4772,7 +4773,6 @@ class SlurmOpsTransport(TransportClient):
             plan_digest=plan_digest,
             managed_job_id=managed_job_id,
             scheduler_id=scheduler_id,
-            correlation_token=correlation_token,
             partition=partition,
             cluster=cluster,
             site_user=site_user,

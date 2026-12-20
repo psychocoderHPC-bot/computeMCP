@@ -280,9 +280,9 @@ async def test_combined_gateway_mux_helper_slow_prepare_real_rows_and_recovery(
                 record.slurm_job_id,
                 "RUNNING",
                 record.partition,
-                f"computemcp-{record.job_id}",
+                jobcore.managed_job_name(record.job_id),
                 user,
-                record.correlation_token,
+                "ignored-comment",
                 nodelist="gpu[01-02]",
                 start="2026-12-18T12:00:00",
             )
@@ -326,7 +326,8 @@ async def test_combined_gateway_mux_helper_slow_prepare_real_rows_and_recovery(
             assert projected["scheduler_id"] == record.slurm_job_id
             assert projected["nodelist"] == "gpu[01-02]"
             dumped = json.dumps(jobs_page)
-            assert record.correlation_token not in dumped
+            assert "correlation_token" not in dumped
+            assert "ignored-comment" not in dumped
             assert "name|with|pipes" not in dumped
 
             # Also assert the real helper's own typed rows through the real
@@ -402,9 +403,9 @@ async def test_combined_gateway_mux_helper_slow_prepare_real_rows_and_recovery(
             recovered_sid, scheduler_job = next(
                 (sid, job)
                 for sid, job in fake_state.items()
-                if job.get("name") == f"computemcp-{crashed.job_id}"
+                if job.get("name") == jobcore.managed_job_name(crashed.job_id)
             )
-            assert scheduler_job["comment"] == crashed.correlation_token
+            assert scheduler_job.get("comment") in (None, "")
             assert fake_slurm.real_submissions == 2
 
         await env.gw.stop()
@@ -418,7 +419,7 @@ async def test_combined_gateway_mux_helper_slow_prepare_real_rows_and_recovery(
         assert fake_slurm.real_submissions == 2
         squeue_records = fake_slurm.records("squeue")
         assert any(
-            "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k" in " ".join(rec.argv)
+            "%i\x1f%T\x1f%P\x1f%j\x1f%u" in " ".join(rec.argv)
             for rec in squeue_records
         ), [rec.argv for rec in squeue_records]
     finally:

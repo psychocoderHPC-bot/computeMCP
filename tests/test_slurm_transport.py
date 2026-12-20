@@ -77,7 +77,7 @@ from fakes.slurm_ops import (
 )
 
 PLAN_DIGEST = "sha256:" + "a" * 64
-RENDERER_REVISION = "computemcp-slurm-renderer-v1"
+RENDERER_REVISION = "computemcp-slurm-renderer-v2"
 TRUSTED_SCRIPT = b"#!/bin/bash\necho trusted-test-only-script\n"
 TEST_CONSTRAINTS = TestConstraints(
     account="proj",
@@ -111,8 +111,7 @@ SUBMIT_ARGV = (
     "--gres=gpu:1",
     "--cpus-per-task=24",
     "--mem=64000M",
-    "--job-name=computemcp-job-1",
-    "--comment=tok-abc123",
+    "--job-name=computemcp-3f780462ba7cf120cccb",
     "--parsable",
 )
 TEST_ARGV_NO_ACCOUNT = tuple(
@@ -192,7 +191,6 @@ def _managed_settings_for_storage(
             for arg in SUBMIT_ARGV
             if not (
                 arg.startswith("--job-name=")
-                or arg.startswith("--comment=")
                 or arg == "--parsable"
             )
         ),
@@ -293,7 +291,6 @@ def _submit(request_id: str = "req-submit", **overrides) -> LifecycleRequest:
         plan_digest=PLAN_DIGEST,
         managed_job_id="job-1",
         scheduler_id=None,
-        correlation_token="tok-abc123",
         rounded_walltime_minutes=10,
         sbatch_argv=SUBMIT_ARGV,
         sbatch_script=TRUSTED_SCRIPT,
@@ -315,7 +312,6 @@ def _observe(request_id: str = "req-observe") -> LifecycleRequest:
         plan_digest=PLAN_DIGEST,
         managed_job_id="job-1",
         scheduler_id="12345",
-        correlation_token="tok-abc123",
         partition="gpu-long",
     )
 
@@ -327,7 +323,6 @@ def _cancel(request_id: str = "req-cancel") -> LifecycleRequest:
         plan_digest=PLAN_DIGEST,
         managed_job_id="job-1",
         scheduler_id="12345",
-        correlation_token="tok-abc123",
         partition="gpu-long",
     )
 
@@ -828,7 +823,6 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
         "plan_digest",
         "managed_job_id",
         "scheduler_id",
-        "correlation_token",
         "rounded_walltime_minutes",
         "renderer_revision",
         "sbatch_argv",
@@ -1077,7 +1071,7 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
         helper_revision
         == manifest.renderer_revision
         == slurm_policy.RENDERER_REVISION
-        == "computemcp-slurm-renderer-v1"
+        == "computemcp-slurm-renderer-v2"
     )
 
     snapshot = parse_config(managed_raw()).policy_snapshot
@@ -2031,7 +2025,6 @@ async def test_site_default_plan_transport_transmits_authorization_bits():
         target,
         submit_plan,
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         request_id="wire-submit-test",
         settings=MANAGED_SETTINGS,
         settings_path=SETTINGS_PATH,
@@ -2110,7 +2103,6 @@ async def test_pol9_submit_plan_payload_binds_plan_partition_constraints_and_hoo
         target,
         plan,
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         request_id="pol9-submit-plan",
         settings=settings,
         settings_path=SETTINGS_PATH,
@@ -2520,13 +2512,13 @@ if TOOL == "squeue":
     fmt = ""
     if "-o" in ARGV:
         fmt = ARGV[ARGV.index("-o") + 1]
-    if fmt == "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k":
+    if fmt == "%i\x1f%T\x1f%P\x1f%j\x1f%u":
         sys.stdout.write(
-            "12345\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\\n"
+            "12345\x1fRUNNING\x1fgpu-long\x1fcomputemcp-3f780462ba7cf120cccb\x1f{user}\\n"
         )
     else:
         sys.stdout.write(
-            "12345\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:01\x1fNone\x1fgpu-node1\x1f2026-12-17T12:00:00\x1f\\n"
+            "12345\x1fRUNNING\x1fgpu-long\x1fcomputemcp-3f780462ba7cf120cccb\x1f{user}\x1f24\x1f1\x1f0:01\x1fNone\x1fgpu-node1\x1f2026-12-17T12:00:00\x1f\\n"
         )
     sys.stdout.flush()
     raise SystemExit(0)
@@ -2803,7 +2795,6 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
             plan_digest=PLAN_DIGEST,
             settings=settings,
             settings_path=settings_path,
-            correlation_token="tok-abc123",
             timeout_s=10,
         )
         assert attach_result.status == "ok", attach_result
@@ -2819,7 +2810,6 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
             scheduler_id="12345",
             settings=settings,
             settings_path=settings_path,
-            correlation_token="tok-abc123",
             timeout_s=10,
         )
         assert detach_result.status == "ok", detach_result
@@ -3020,7 +3010,6 @@ async def test_cr2_attach_and_detach_transport_payloads():
         plan_digest=PLAN_DIGEST,
         settings=MANAGED_SETTINGS,
         settings_path=SETTINGS_PATH,
-        correlation_token="tok-abc123",
         timeout_s=30,
     )
     assert attached.status == "ok", attached
@@ -3044,7 +3033,6 @@ async def test_cr2_attach_and_detach_transport_payloads():
         scheduler_id="12345",
         settings=MANAGED_SETTINGS,
         settings_path=SETTINGS_PATH,
-        correlation_token="tok-abc123",
         timeout_s=30,
     )
     assert detached.status == "ok", detached
@@ -3095,17 +3083,33 @@ async def test_cr2_transport_rejects_invalid_settings_and_binding():
             "settings_path_mismatch",
         ),
         (
-            _submit("bad-token", correlation_token="tok-other"),
-            "correlation_mismatch",
+            _submit(
+                "bad-job-name",
+                sbatch_argv=tuple(
+                    a.replace(
+                        "--job-name=computemcp-3f780462ba7cf120cccb",
+                        "--job-name=computemcp-job-1",
+                    )
+                    for a in SUBMIT_ARGV
+                ),
+            ),
+            "constraint_mismatch",
         ),
         (
             _submit(
-                "bad-argv",
+                "bad-comment-argv",
+                sbatch_argv=SUBMIT_ARGV + ("--comment=ignored",),
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            _submit(
+                "missing-job-name",
                 sbatch_argv=tuple(
-                    a for a in SUBMIT_ARGV if not a.startswith("--comment=")
+                    a for a in SUBMIT_ARGV if not a.startswith("--job-name=")
                 ),
             ),
-            "correlation_mismatch",
+            "constraint_mismatch",
         ),
         (
             _submit(
@@ -3140,7 +3144,6 @@ async def test_cr2_transport_rejects_invalid_settings_and_binding():
         target,
         plan,
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         request_id="plan-no-settings",
     )
     assert missing.status == "rejected"
@@ -3187,9 +3190,8 @@ BINDING_RECORD = {
     "scheduler_id": "55555",
     "state": "PENDING",
     "partition": "gpu-debug",
-    "job_name": "computemcp-job-1",
+    "job_name": "computemcp-3f780462ba7cf120cccb",
     "user": "agent",
-    "comment": "tok-abc123",
     "managed_job_id": "job-1",
 }
 
@@ -3207,7 +3209,7 @@ async def test_observe_binding_direct_payload_is_additive_protocol1():
             stdout=_ok_response(
                 code="ok",
                 records=[BINDING_RECORD],
-                parser_version="squeue-binding-v1",
+                parser_version="squeue-binding-v4",
                 remote_cost=1,
             ),
             stderr=b"",
@@ -3221,7 +3223,6 @@ async def test_observe_binding_direct_payload_is_additive_protocol1():
         target,
         request_id="observe-direct",
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
     )
     assert result.status == "ok", result
@@ -3234,7 +3235,6 @@ async def test_observe_binding_direct_payload_is_additive_protocol1():
         "plan_digest": PLAN_DIGEST,
         "managed_job_id": "job-1",
         "scheduler_id": None,
-        "correlation_token": "tok-abc123",
         "rounded_walltime_minutes": None,
         "partition": None,
         "cluster": None,
@@ -3249,12 +3249,11 @@ async def test_observe_binding_direct_payload_is_additive_protocol1():
         managed_job_id="job-1",
         scheduler_id=None,
         plan_digest=PLAN_DIGEST,
-        correlation_token="tok-abc123",
     )
     assert via_job.status == "ok"
     assert captured[-1]["request_id"] == "observe-direct-job"
     assert captured[-1]["scheduler_id"] is None
-    assert captured[-1]["correlation_token"] == "tok-abc123"
+    assert "correlation_token" not in captured[-1]
 
 
 async def test_observe_binding_accounting_lookback_payload_and_validation():
@@ -3270,7 +3269,7 @@ async def test_observe_binding_accounting_lookback_payload_and_validation():
             stdout=_ok_response(
                 code="ok",
                 records=[BINDING_RECORD],
-                parser_version="squeue-binding-v3",
+                parser_version="squeue-binding-v4",
                 remote_cost=1,
             ),
             stderr=b"",
@@ -3284,7 +3283,6 @@ async def test_observe_binding_accounting_lookback_payload_and_validation():
         target,
         request_id="observe-lookback",
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
         accounting_lookback_seconds=3600,
     )
@@ -3297,7 +3295,6 @@ async def test_observe_binding_accounting_lookback_payload_and_validation():
             target,
             request_id="observe-bad-lookback",
             managed_job_id="job-1",
-            correlation_token="tok-abc123",
             accounting_lookback_seconds=value,
         )
         assert rejected.status == "rejected"
@@ -3318,7 +3315,6 @@ async def test_observe_binding_accounting_lookback_payload_and_validation():
             op="CANCEL",
             managed_job_id="job-1",
             scheduler_id="55555",
-            correlation_token="tok-abc123",
             partition="gpu-debug",
             accounting_lookback_seconds=3600,
         ),
@@ -3348,7 +3344,7 @@ async def test_observe_binding_mux_stream_carries_token_and_returns_row():
                     _ok_response(
                         code="ok",
                         records=[BINDING_RECORD],
-                        parser_version="squeue-binding-v1",
+                        parser_version="squeue-binding-v4",
                         remote_cost=1,
                     )
                 )
@@ -3366,7 +3362,6 @@ async def test_observe_binding_mux_stream_carries_token_and_returns_row():
             target,
             request_id="observe-mux",
             managed_job_id="job-1",
-            correlation_token="tok-abc123",
             plan_digest=PLAN_DIGEST,
         )
         assert result.status == "ok", result
@@ -3379,7 +3374,7 @@ async def test_observe_binding_mux_stream_carries_token_and_returns_row():
         assert payload["op"] == "OBSERVE"
         assert payload["managed_job_id"] == "job-1"
         assert payload["scheduler_id"] is None
-        assert payload["correlation_token"] == "tok-abc123"
+        assert "correlation_token" not in payload
     finally:
         await mux_a.close()
         await mux_b.close()
@@ -3398,9 +3393,8 @@ async def test_observe_binding_rejects_missing_binding_and_v2_peer():
         LifecycleRequest(
             request_id="observe-missing",
             op="OBSERVE",
-            managed_job_id="job-1",
+            managed_job_id=None,
             scheduler_id=None,
-            correlation_token=None,
         ),
     )
     assert missing.status == "rejected"
@@ -3408,15 +3402,14 @@ async def test_observe_binding_rejects_missing_binding_and_v2_peer():
     malformed = await client.lifecycle(
         target,
         LifecycleRequest(
-            request_id="observe-bad-token",
+            request_id="observe-bad-job-id",
             op="OBSERVE",
-            managed_job_id="job-1",
+            managed_job_id="../job",
             scheduler_id=None,
-            correlation_token="bad token",
         ),
     )
     assert malformed.status == "rejected"
-    assert malformed.code == "invalid_correlation_token"
+    assert malformed.code == "invalid_managed_job_id"
     cancel_missing = await client.lifecycle(
         target,
         LifecycleRequest(
@@ -3424,7 +3417,6 @@ async def test_observe_binding_rejects_missing_binding_and_v2_peer():
             op="CANCEL",
             managed_job_id="job-1",
             scheduler_id=None,
-            correlation_token="tok-abc123",
         ),
     )
     assert cancel_missing.status == "rejected"
@@ -3435,14 +3427,13 @@ async def test_observe_binding_rejects_missing_binding_and_v2_peer():
         target,
         request_id="observe-session",
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
     )
     assert ok.status == "ok"
     op, payload, rid = session.requests[-1]
     assert (op, rid) == ("OBSERVE", "observe-session")
     assert payload["scheduler_id"] is None
-    assert payload["correlation_token"] == "tok-abc123"
+    assert "correlation_token" not in payload
     assert payload["managed_job_id"] == "job-1"
 
     old_session = _RecordingSession(protocol=2)
@@ -3451,7 +3442,6 @@ async def test_observe_binding_rejects_missing_binding_and_v2_peer():
         target,
         request_id="observe-v2",
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
     )
     assert unsupported.status == "unsupported"
@@ -3519,14 +3509,13 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
                         "normalized_state": "PENDING",
                         "state_class": "pending",
                         "partition": "gpu-debug",
-                        "job_name": "computemcp-job-1",
+                        "job_name": "computemcp-3f780462ba7cf120cccb",
                         "user": "agent",
-                        "comment": "tok-abc123",
                         "cluster": "testcluster",
                         "managed_job_id": "job-1",
                     }
                 ],
-                parser_version="squeue-binding-v3",
+                parser_version="squeue-binding-v4",
             ),
             stderr=b"",
         )
@@ -3542,7 +3531,6 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
         request_id="rem03-observe",
         managed_job_id="job-1",
         scheduler_id="55555",
-        correlation_token="tok-abc123",
         partition="gpu-debug",
         cluster="testcluster",
         site_user="agent",
@@ -3550,7 +3538,7 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
     assert observed.status == "ok", observed
     payload = captured[-1]
     assert payload["op"] == "OBSERVE"
-    assert payload["correlation_token"] == "tok-abc123"
+    assert "correlation_token" not in payload
     assert payload["partition"] == "gpu-debug"
     assert payload["cluster"] == "testcluster"
     assert payload["site_user"] == "agent"
@@ -3560,7 +3548,6 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
         request_id="rem03-cancel",
         managed_job_id="job-1",
         scheduler_id="55555",
-        correlation_token="tok-abc123",
         partition="gpu-debug",
         cluster="testcluster",
         site_user="agent",
@@ -3569,7 +3556,7 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
     assert cancelled.code == "cancel_requested"
     payload = captured[-1]
     assert payload["op"] == "CANCEL"
-    assert payload["correlation_token"] == "tok-abc123"
+    assert "correlation_token" not in payload
     assert payload["partition"] == "gpu-debug"
     assert payload["cluster"] == "testcluster"
     assert payload["site_user"] == "agent"
@@ -3580,7 +3567,6 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
         target,
         request_id="rem03-binding",
         managed_job_id="job-1",
-        correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
     )
     payload = captured[-1]
@@ -3610,7 +3596,6 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
                 op="OBSERVE",
                 managed_job_id="job-1",
                 scheduler_id="55555",
-                correlation_token="tok-abc123",
                 **fields,
             ),
         )
@@ -3625,7 +3610,6 @@ async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
         request_id="rem03-v2",
         managed_job_id="job-1",
         scheduler_id="55555",
-        correlation_token="tok-abc123",
         partition="gpu-debug",
     )
     assert unsupported.status == "unsupported"
@@ -3637,14 +3621,14 @@ async def test_transport_capabilities_and_v2_nodelist_rows(
     tmp_path,
 ):
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.managed_binding_v1 is True
+    assert manifest.job_name_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v4"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v5"
     assert manifest.parser_versions["squeue"] == "squeue-delimited-v4"
     assert manifest.parser_versions["sacct"] == "sacct-delimited-v3"
-    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v3"
-    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v3"
+    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v4"
+    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v4"
 
     async def fake_runner(
         connection, helper_argv, *, stdin, timeout, env, max_output_bytes
@@ -3684,12 +3668,12 @@ async def test_transport_capabilities_and_v2_nodelist_rows(
         deploy_dir="/scratch/agent/bundle",
     )
     caps = client.capabilities(target)
-    assert caps.managed_binding_v1 is True
+    assert caps.job_name_binding_v1 is True
     assert caps.stdout_stderr_separated is True
     assert caps.test_only_estimate is True
-    assert caps.to_dict()["managed_binding_v1"] is True
+    assert caps.to_dict()["job_name_binding_v1"] is True
     assert caps.to_dict()["parser_versions"]["squeue_binding"] == (
-        "squeue-binding-v3"
+        "squeue-binding-v4"
     )
     result = await client.inspect(target, _inspect("rem04"))
     assert result.status == "ok", result
@@ -3720,8 +3704,8 @@ async def test_transport_codes_state_and_accounting_fields(
                     "start": None,
                     "end": "2026-12-17T12:01:00Z",
                     "submit": "2026-12-17T11:59:00Z",
-                    "job_name": "computemcp-job-1",
-                    "comment": "tok-abc123",
+                    "job_name": "computemcp-3f780462ba7cf120cccb",
+                    "comment": "",
                     "cluster": None,
                 }
             ],
@@ -3730,12 +3714,12 @@ async def test_transport_codes_state_and_accounting_fields(
         "OBSERVE": _wire_response(
             "unavailable",
             "permission_denied",
-            parser_version="squeue-binding-v3",
+            parser_version="squeue-binding-v4",
         ),
         "CANCEL": _wire_response(
             "inconclusive",
             "accounting_ambiguous",
-            parser_version="sacct-binding-v3",
+            parser_version="sacct-binding-v4",
         ),
     }
 
@@ -3763,15 +3747,14 @@ async def test_transport_codes_state_and_accounting_fields(
     assert row["state_class"] == "terminal"
     assert row["start"] is None
     assert row["submit"] == "2026-12-17T11:59:00Z"
-    assert row["job_name"] == "computemcp-job-1"
-    assert row["comment"] == "tok-abc123"
+    assert row["job_name"] == "computemcp-3f780462ba7cf120cccb"
+    assert row["comment"] == ""
 
     permission = await client.observe_job(
         target,
         request_id="rem05-perm",
         managed_job_id="job-1",
         scheduler_id="55555",
-        correlation_token="tok-abc123",
         partition="gpu-debug",
     )
     assert permission.status == "unavailable"
@@ -3781,7 +3764,6 @@ async def test_transport_codes_state_and_accounting_fields(
         request_id="rem05-ambiguous",
         managed_job_id="job-1",
         scheduler_id="55555",
-        correlation_token="tok-abc123",
         partition="gpu-debug",
     )
     assert ambiguous.status == "inconclusive"
@@ -3869,7 +3851,7 @@ async def test_lifecycle_default_deadline_matches_mux_900_905(tmp_path):
             stdout=_ok_response(
                 code="ok",
                 records=[BINDING_RECORD],
-                parser_version="squeue-binding-v3",
+                parser_version="squeue-binding-v4",
                 remote_cost=1,
             ),
             stderr=b"",
@@ -3887,7 +3869,6 @@ async def test_lifecycle_default_deadline_matches_mux_900_905(tmp_path):
         managed_job_id="job-1",
         scheduler_id="55555",
         plan_digest=PLAN_DIGEST,
-        correlation_token="tok-abc123",
     )
     assert observed.status == "ok", observed
     assert seen[-1] == ("OBSERVE", None, 905.0)
@@ -3898,7 +3879,6 @@ async def test_lifecycle_default_deadline_matches_mux_900_905(tmp_path):
         managed_job_id="job-1",
         scheduler_id="55555",
         plan_digest=PLAN_DIGEST,
-        correlation_token="tok-abc123",
     )
     assert cancelled.status == "ok", cancelled
     assert seen[-1] == ("CANCEL", None, 905.0)
@@ -3914,3 +3894,21 @@ async def test_direct_missing_route_reports_route_not_connected(tmp_path):
     result = await client.inspect(target, _inspect("no-open-route"))
     assert result.status == "unavailable"
     assert result.code == "route_not_connected"
+
+
+async def test_lifecycle_mapping_rejects_removed_correlation_token_field():
+    session = _RecordingSession()
+    client = SlurmOpsTransport("rosi", session=session)
+    target = _target(Path("/tmp"))
+    result = await client.lifecycle(
+        target,
+        {
+            "request_id": "old-wire-token",
+            "op": "OBSERVE",
+            "managed_job_id": "job-1",
+            "correlation_token": "tok-abc123",
+        },
+    )
+    assert result.status == "rejected", result
+    assert result.code == "unknown_field", result
+    assert session.requests == []

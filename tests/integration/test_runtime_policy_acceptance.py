@@ -415,7 +415,6 @@ async def test_http_observe_cancel_905_deadline_and_legacy_timeout_fallback(
             scheduler_id,
             plan_digest,
             managed_job_id,
-            correlation_token,
             partition,
             site_user,
             cluster=None,
@@ -425,7 +424,6 @@ async def test_http_observe_cancel_905_deadline_and_legacy_timeout_fallback(
                 "scheduler_id": scheduler_id,
                 "plan_digest": plan_digest,
                 "managed_job_id": managed_job_id,
-                "correlation_token": correlation_token,
                 "partition": partition,
                 "site_user": site_user,
                 "cluster": cluster,
@@ -439,7 +437,7 @@ async def test_http_observe_cancel_905_deadline_and_legacy_timeout_fallback(
                         target, kwargs, state="PENDING", source="squeue"
                     )
                 ],
-                parser_version="squeue-binding-v3",
+                parser_version="squeue-binding-v4",
             )
 
         async def cancel_job(
@@ -450,7 +448,6 @@ async def test_http_observe_cancel_905_deadline_and_legacy_timeout_fallback(
             scheduler_id,
             plan_digest,
             managed_job_id,
-            correlation_token,
             partition,
             site_user,
             cluster=None,
@@ -460,7 +457,6 @@ async def test_http_observe_cancel_905_deadline_and_legacy_timeout_fallback(
                 "scheduler_id": scheduler_id,
                 "plan_digest": plan_digest,
                 "managed_job_id": managed_job_id,
-                "correlation_token": correlation_token,
                 "partition": partition,
                 "site_user": site_user,
                 "cluster": cluster,

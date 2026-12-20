@@ -390,12 +390,13 @@ Safety rules for managed Slurm:
   submit, numeric cancellation or the shim's native binary.
 - Managed scheduler identity and evidence are verified: stop/observe/inspect/
   accounting use the exact managed record and binding (cluster, scheduler id,
-  partition, canonical `computemcp-<job_id>` name, site user, internal
-  comment/token). Mismatch/ambiguity/recycled rows return sanitized fail-closed
-  codes (`binding_mismatch`, `binding_not_found`, `ambiguous_binding`,
-  `accounting_unavailable`, `scheduler_unavailable`, `permission_denied`,
-  `unsupported_capability`) and retain quota; comment/correlation tokens are
-  never exposed publicly. A documented residual verify-to-cancel race exists
+  partition, exact canonical `computemcp-<20hex>` job-name token, site user;
+  comments are ignored). Mismatch/ambiguity/recycled rows return sanitized
+  fail-closed codes (`binding_mismatch`, `binding_not_found`,
+  `ambiguous_binding`, `accounting_unavailable`, `scheduler_unavailable`,
+  `permission_denied`, `unsupported_capability`) and retain quota; internal
+  correlation state is never exposed publicly. The job-name token is a
+  non-secret routing identity. A documented residual verify-to-cancel race exists
   because Slurm has no atomic verify+scancel; never retry around it. Scheduler
   `RUNNING` does not prove container auth; `CANCELLED by <uid>`, `CANCELED`,
   `CANCELLED+`, `DEADLINE`, `BOOT_FAIL` and `REVOKED` are terminal.
@@ -405,10 +406,10 @@ Safety rules for managed Slurm:
   from sanitized stdout+stderr and treats any completed non-zero test-only exit
   as rejected; CLI test-only text renders `estimate_status:`. Runner output
   separates machine stdout from bounded sanitized stderr `diagnostics`, and
-  helper capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate`, `build_manifest_v2` and parser v4
-  (`computemcp-slurm-ops-parser-v4`) with per-scheduler `parser_versions`.
-  Parser v4 uses unit-separated (`0x1F`) squeue rows, isolates malformed
+  helper capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate`, `build_manifest_v2` and parser v5
+  (`computemcp-slurm-ops-parser-v5`) with per-scheduler `parser_versions`.
+  Parser v5 uses unit-separated (`0x1F`) squeue rows, isolates malformed
   ordinary rows with bounded warnings (64 skips/10 warnings; all-malformed,
   over-limit and conflicting duplicate pages fail closed) while managed rows
   fail closed, accepts bounded partition lists, `ALLOCATED+`/`ALLOC+` and
@@ -419,7 +420,9 @@ Safety rules for managed Slurm:
   partition counts from distinct accepted rows via `configured_node_count`,
   splits GRES only outside parentheses, and matches comma-separated
   `own_associations` QoS entries per literal policy intersection (blank
-  `MaxNodes` unlimited). Parser version strings remain unchanged. Mux honors
+  `MaxNodes` unlimited). Parser version strings are pinned in
+  `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v5`, binding v4).
+  Mux honors
   validated `timeout_s` for every typed operation. Binding lookback config is
   operator-owned (`accounting-lookback-seconds`, default 86400); missing
   accounting time or out-of-window/zone-less evidence is unavailable, never
@@ -726,7 +729,7 @@ Rules:
   `environment` and `walltime`. A preview reserves nothing and never opens a
   route. The operator CLI has `--dry-run` on `target-sbatch`.
 - A `submission_unknown` job may recover when the gateway reconciles by its
-  `--comment` token. Do not resubmit it.
+  canonical `--job-name=computemcp-<20hex>` token. Do not resubmit it.
 - A 502 that says `route mux helper did not complete its version handshake`
   carries the helper's own error after the colon. Report that text; retrying
   will not help.
@@ -926,7 +929,7 @@ target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 | `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); never submits or returns a job id |
 | `computeMCP_job_diagnose(job_id, environment?)` | Owned job state/reason/estimate and safe suggestion; never cancels or resubmits; v2 environment must match |
 | `computeMCP_job_list(target?)` | List your private jobs plus shared jobs |
-| `computeMCP_job_status(job_id)` | One job's state, effective settings and additive readiness fields (`scheduler_running`/`endpoint_published`/`authenticated_ready`), never correlation tokens |
+| `computeMCP_job_status(job_id)` | One job's state, effective settings and additive readiness fields (`scheduler_running`/`endpoint_published`/`authenticated_ready`), never internal correlation state |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal; leaves the job intact |
 | `computeMCP_job_stop(job_id)` | Cancel one job (operator-only for the shared job) |
 | `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | New PTY session |

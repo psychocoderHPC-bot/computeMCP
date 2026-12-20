@@ -50,6 +50,7 @@ from compute_mcp.bundle import (  # noqa: E402
 )
 from compute_mcp.config import parse_config, load_config  # noqa: E402
 from compute_mcp.gateway import Gateway  # noqa: E402
+from compute_mcp.jobs import managed_job_name  # noqa: E402
 from compute_mcp.mcp_server import GatewayClient, build_server  # noqa: E402
 from compute_mcp.ssh_backend import HelperResult, helper_environment  # noqa: E402
 
@@ -653,10 +654,10 @@ def managed_binding_row(
         "job_name": (
             job_name
             if job_name is not None
-            else f"computemcp-{record.job_id}"
+            else managed_job_name(record.job_id)
         ),
         "comment": (
-            comment if comment is not None else record.correlation_token
+            comment if comment is not None else "ignored-comment"
         ),
         "user": user,
         "managed_job_id": (
@@ -724,8 +725,7 @@ def managed_helper_results(
                 "scheduler_id": "55555",
                 "state": "PENDING",
                 "partition": "gpu-debug",
-                "job_name": "computemcp-job-x",
-                "comment": "cmcp-placeholder",
+                "job_name": managed_job_name("job-x"),
                 "user": "agent",
                 "managed_job_id": "job-x",
             }
@@ -1263,7 +1263,7 @@ class StubSlurmTransport:
             "min_helper_protocol": 1,
             "mux_protocol": 3,
             "environment_support": True,
-            "managed_binding_v1": True,
+            "job_name_binding_v1": True,
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
@@ -1272,8 +1272,8 @@ class StubSlurmTransport:
                 "squeue": "squeue-delimited-v4",
                 "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
-                "squeue_binding": "squeue-binding-v3",
-                "sacct_binding": "sacct-binding-v3",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
                 "sbatch": "sbatch-delimited-v1",
             },
         }
@@ -1325,7 +1325,6 @@ class StubSlurmTransport:
         plan,
         *,
         managed_job_id: str,
-        correlation_token: str,
         request_id: str,
         rendered=None,
         settings=None,
@@ -1374,7 +1373,6 @@ class StubSlurmTransport:
         managed_job_id=None,
         scheduler_id=None,
         plan_digest=None,
-        correlation_token=None,
         partition=None,
         cluster=None,
         site_user=None,
@@ -1388,7 +1386,6 @@ class StubSlurmTransport:
                 "managed_job_id": managed_job_id,
                 "scheduler_id": scheduler_id,
                 "plan_digest": plan_digest,
-                "correlation_token": correlation_token,
                 "partition": partition,
                 "cluster": cluster,
                 "site_user": site_user,
@@ -1401,11 +1398,10 @@ class StubSlurmTransport:
             "state": self.state,
             "partition": partition or "gpu",
             "job_name": (
-                "computemcp-" + str(managed_job_id)
+                managed_job_name(managed_job_id)
                 if managed_job_id is not None
                 else None
             ),
-            "comment": correlation_token,
             "user": site_user or getattr(target, "user", None),
             "managed_job_id": managed_job_id,
         }
@@ -1416,7 +1412,7 @@ class StubSlurmTransport:
             code="ok",
             records=(row,),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="squeue-binding-v3",
+            parser_version="squeue-binding-v4",
             remote_cost=1,
         )
 
@@ -1428,7 +1424,6 @@ class StubSlurmTransport:
         managed_job_id=None,
         scheduler_id=None,
         plan_digest=None,
-        correlation_token=None,
         partition=None,
         cluster=None,
         site_user=None,
@@ -1436,7 +1431,6 @@ class StubSlurmTransport:
     ):
         required = (
             managed_job_id,
-            correlation_token,
             partition,
             scheduler_id,
         )
@@ -1474,7 +1468,6 @@ class StubSlurmTransport:
         plan_digest: str | None = None,
         settings=None,
         settings_path=None,
-        correlation_token: str | None = None,
         timeout_s: int | None = None,
         timeout=None,
     ):
@@ -1514,7 +1507,6 @@ class StubSlurmTransport:
         scheduler_id: str | None = None,
         settings=None,
         settings_path=None,
-        correlation_token: str | None = None,
         timeout_s: int | None = None,
         timeout=None,
     ):
@@ -1547,7 +1539,7 @@ class StubSlurmTransport:
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v4")
+        }.get(kind, "computemcp-slurm-ops-parser-v5")
         return RemoteResult(
             status="ok",
             code="ok",
@@ -1563,7 +1555,6 @@ class StubSlurmTransport:
                 target,
                 None,
                 managed_job_id=request.managed_job_id or "job",
-                correlation_token=request.correlation_token or "tok",
                 request_id=request.request_id,
                 cluster=request.cluster,
             )
@@ -1573,7 +1564,6 @@ class StubSlurmTransport:
                 request_id=request.request_id,
                 managed_job_id=request.managed_job_id,
                 scheduler_id=request.scheduler_id,
-                correlation_token=request.correlation_token,
                 partition=request.partition,
                 cluster=request.cluster,
                 site_user=request.site_user,
@@ -1586,7 +1576,6 @@ class StubSlurmTransport:
             request_id=request.request_id,
             managed_job_id=request.managed_job_id,
             scheduler_id=request.scheduler_id,
-            correlation_token=request.correlation_token,
             partition=request.partition,
             cluster=request.cluster,
             site_user=request.site_user,

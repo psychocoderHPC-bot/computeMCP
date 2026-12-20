@@ -106,15 +106,14 @@ async def test_real_helper_mismatch_generic_cancel_keeps_charged_binding(
 ):
     fake_slurm = fake_slurm_env
     job_id = "job-" + "1" * 32
-    token = "cmcp-" + "2" * 32
+    expected_name = jobcore.managed_job_name(job_id)
     monkeypatch.setattr(jobcore, "new_job_id", lambda: job_id)
-    monkeypatch.setattr(jobcore, "new_correlation_token", lambda: token)
     _set_queue_row(
         fake_slurm,
         job_id=12345,
         cluster="foreigncluster",
-        name="computemcp-" + job_id,
-        comment=token,
+        name=expected_name,
+        comment="ignored-comment",
         user=getpass.getuser(),
         partition="gpu-debug",
     )
@@ -239,7 +238,6 @@ async def test_stub_transport_forwards_cluster_and_accounting_lookback(
             target_cfg,
             request_id="lookback",
             managed_job_id="job-x",
-            correlation_token="cmcp-x",
             scheduler_id="7001",
             partition="gpu-debug",
             cluster="testcluster",
@@ -255,7 +253,6 @@ async def test_stub_transport_forwards_cluster_and_accounting_lookback(
                 request_id="lookback-lifecycle",
                 op="OBSERVE",
                 managed_job_id="job-x",
-                correlation_token="cmcp-x",
                 scheduler_id="7001",
                 partition="gpu-debug",
                 cluster="testcluster",

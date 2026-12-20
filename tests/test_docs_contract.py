@@ -90,7 +90,7 @@ def test_bundle_helpers_exist_and_are_packaged():
     assert '"computemcp-slurm/*.py"' in pyproject
     assert '"computemcp-slurm/*.json"' in pyproject
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v1"
+    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
     assert manifest["helper_protocol"] == 1
     assert {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"} <= set(
         manifest["operations"]
@@ -1373,13 +1373,13 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     )
 
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["bundle_revision"] == 1
+    assert manifest["bundle_revision"] == 2
     assert manifest["helper_protocol"] == 1
-    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v1"
-    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v4"
+    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
+    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v5"
     for capability in (
         "environment_support",
-        "managed_binding_v1",
+        "job_name_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
         "build_manifest_v2",
@@ -1390,18 +1390,18 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "squeue": "squeue-delimited-v4",
         "sacct": "sacct-delimited-v3",
         "sacctmgr": "sacctmgr-delimited-v1",
-        "squeue_binding": "squeue-binding-v3",
-        "sacct_binding": "sacct-binding-v3",
+        "squeue_binding": "squeue-binding-v4",
+        "sacct_binding": "sacct-binding-v4",
         "sbatch": "sbatch-delimited-v1",
     }
     helper_source = (BUNDLE / "computemcp-slurm-ops.py").read_text()
     for term in (
-        "managed_binding_v1",
+        "job_name_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
         "build_manifest_v2",
         '"TZ": "UTC"',
-        "computemcp-slurm-ops-parser-v4",
+        "computemcp-slurm-ops-parser-v5",
     ):
         assert term in helper_source, f"helper omits {term}"
 
@@ -1476,7 +1476,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
         "not_pending",
         "scheduler_id_required",
         "verify-to-cancel",
-        "managed_binding_v1",
+        "job_name_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
         "profile.d/modules.sh",
@@ -1504,7 +1504,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
 
     managed = (REPO / "docs" / "slurm-managed-queues.md").read_text().lower()
     for phrase in (
-        "managed_binding_v1",
+        "job_name_binding_v1",
         "build_manifest_v2",
         "binding_mismatch",
         "binding_not_found",
@@ -1550,7 +1550,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
         REPO / "README.md": (
             "build-revision",
             "adopt_pending_job_host_key",
-            "managed_binding_v1",
+            "job_name_binding_v1",
             "build_manifest_v2",
             "scheduler_running",
             "endpoint_published",
@@ -1577,7 +1577,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "dispatch_owner",
             "905",
             "multi_node_scope",
-            "managed_binding_v1",
+            "job_name_binding_v1",
             "build-revision",
             "dropbear_ed25519_host_key",
         ),
@@ -1599,7 +1599,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "build-revision",
             "state_corrupt",
             "multi_node_scope",
-            "managed_binding_v1",
+            "job_name_binding_v1",
             "profile.d/modules.sh",
             "dropbear_ed25519_host_key",
             "pending_trust",
@@ -1635,10 +1635,10 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "dropbear_ed25519_host_key",
             "multi_node_scope",
             "no-replace",
-            "managed_binding_v1",
+            "job_name_binding_v1",
         ),
         REPO / "docs" / "architecture.md": (
-            "managed_binding_v1",
+            "job_name_binding_v1",
             "adopt_pending_job_host_key",
             "scheduler_running",
             "stale_policy",
@@ -1658,7 +1658,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "scheduler_running",
             "multi_node_scope",
             "state_corrupt",
-            "managed_binding_v1",
+            "job_name_binding_v1",
         ),
         REPO / "docs" / "troubleshooting.md": (
             "pending_trust",
@@ -1673,7 +1673,7 @@ def test_docs_cover_binding_readiness_and_release_checks():
             "dropbear_ed25519_host_key",
             "profile.d/modules.sh",
             "build manifest v2",
-            "managed_binding_v1",
+            "job_name_binding_v1",
             "identity_mismatch",
             "multi_node_scope",
         ),

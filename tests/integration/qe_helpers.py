@@ -39,7 +39,8 @@ from compute_mcp.config import (  # noqa: E402
     load_config,
     parse_config,
 )
-from compute_mcp.gateway import Gateway  # noqa: E402
+from compute_mcp.gateway import Gateway
+from compute_mcp.jobs import managed_job_name  # noqa: E402
 from compute_mcp.jobs import JobRecord  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -857,7 +858,7 @@ class QETransport:
             "min_helper_protocol": 1,
             "mux_protocol": 1,
             "environment_support": self.env_support,
-            "managed_binding_v1": True,
+            "job_name_binding_v1": True,
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
@@ -866,8 +867,8 @@ class QETransport:
                 "squeue": "squeue-delimited-v4",
                 "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
-                "squeue_binding": "squeue-binding-v3",
-                "sacct_binding": "sacct-binding-v3",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
                 "sbatch": "sbatch-delimited-v1",
             },
         }
@@ -900,7 +901,7 @@ class QETransport:
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v4")
+        }.get(kind, "computemcp-slurm-ops-parser-v5")
         return SimpleNamespace(
             status="ok",
             code="ok",
@@ -999,8 +1000,7 @@ class QETransport:
                 "scheduler_id": str(scheduler_id),
                 "state": getattr(self, "observe_state", "PENDING"),
                 "partition": kwargs.get("partition"),
-                "job_name": "computemcp-" + str(kwargs.get("managed_job_id")),
-                "comment": kwargs.get("correlation_token"),
+                "job_name": managed_job_name(kwargs.get("managed_job_id")),
                 "user": kwargs.get("site_user"),
                 "managed_job_id": kwargs.get("managed_job_id"),
             }
@@ -1010,7 +1010,7 @@ class QETransport:
         return SimpleNamespace(
             status="ok", code="ok", records=records,
             observed_at=OBSERVED_AT,
-            parser_version="squeue-binding-v3", remote_cost=1,
+            parser_version="squeue-binding-v4", remote_cost=1,
         )
 
     async def cancel_job(self, target, **kwargs):

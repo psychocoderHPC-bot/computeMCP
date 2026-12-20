@@ -490,10 +490,10 @@ ALLOCATION_SBATCH_OPTIONS: frozenset[str] = frozenset(
 )
 #: Submission-only options owned by the managed binding renderer.  The helper
 #: accepts them in ``SUBMIT`` mode, but managed config stages reject them:
-#: ``bind_submit_rendering`` supplies the canonical job name and correlation
-#: comment and the test-only renderer strips submission-only protocol flags.
+#: ``bind_submit_rendering`` supplies the canonical job name and the test-only
+#: renderer strips submission-only protocol flags.
 SBATCH_SUBMISSION_OPTIONS: frozenset[str] = frozenset(
-    {"comment", "job-name", "output", "error"}
+    {"job-name", "output", "error"}
 )
 #: Helper SUBMIT-mode allowlist mirror (including submission-only options).
 SUPPORTED_SBATCH_OPTIONS: frozenset[str] = (

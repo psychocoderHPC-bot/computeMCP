@@ -217,7 +217,6 @@ _JOB_OPTIONAL_KEYS = frozenset(
         "normalized_state",
         "state_class",
         "comment",
-        "correlation_token",
         "managed_job_id",
         "cluster",
     }
@@ -245,7 +244,6 @@ _ACCOUNTING_OPTIONAL_KEYS = frozenset(
         "comment",
         "cluster",
         "managed_job_id",
-        "correlation_token",
     }
 )
 _ASSOCIATION_KEYS = frozenset(
@@ -1712,10 +1710,6 @@ def _raw_job_row_protected(
             return True
         if raw.get("job_name") == expected.job_name:
             return True
-        if raw.get("comment") == expected.correlation_token:
-            return True
-        if raw.get("correlation_token") == expected.correlation_token:
-            return True
         if raw.get("managed_job_id") == expected.managed_job_id:
             return True
     return False
@@ -1806,7 +1800,7 @@ def _validate_job_record(raw: Mapping[str, object]) -> dict[str, object]:
         "reason": reason,
         "estimated_start": estimated,
     }
-    for key in ("comment", "correlation_token", "managed_job_id"):
+    for key in ("comment", "managed_job_id"):
         if key in raw:
             row[key] = _clean_str(
                 raw.get(key),
@@ -1906,7 +1900,7 @@ def _validate_accounting_records(
         if "submit" in raw:
             submit, _submit_epoch = _clean_timestamp_value(raw.get("submit"))
             row["submit"] = submit
-        for key in ("job_name", "comment", "correlation_token", "managed_job_id"):
+        for key in ("job_name", "comment", "managed_job_id"):
             if key in raw:
                 row[key] = _clean_str(
                     raw.get(key),
@@ -1938,12 +1932,6 @@ def _row_mentions_expected(
     managed = row.get("managed_job_id")
     if isinstance(managed, str) and managed == expected.managed_job_id:
         return True
-    comment = row.get("comment")
-    if isinstance(comment, str) and comment == expected.correlation_token:
-        return True
-    corr = row.get("correlation_token")
-    if isinstance(corr, str) and corr == expected.correlation_token:
-        return True
     return False
 
 
@@ -1964,9 +1952,10 @@ def _verify_squeue_binding_row(
 ) -> ManagedBindingEvidence | None:
     """Verify a squeue projection row against the managed expectation.
 
-    General squeue jobs/diagnose rows carry the durable correlation-token
-    comment (`%k`).  Every managed row must prove it with the shared strict
-    row verifier; a missing or mismatched comment/token fails closed.
+    General squeue jobs/diagnose rows may carry an informational comment column
+    (`%k`), which is ignored.  Every managed row must prove the exact canonical
+    job-name token through the shared strict row verifier; a missing or
+    mismatched name fails closed.
     """
     if not isinstance(row, Mapping):
         return None

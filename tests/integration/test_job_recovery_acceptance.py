@@ -20,19 +20,30 @@ def _binding_transport(transport, states):
     def observe(target, kwargs):
         scheduler_id = str(kwargs.get("scheduler_id"))
         state = states.get(scheduler_id, "PENDING")
+        terminal = jobs.scheduler_state_is_terminal(state)
+        row_kwargs = {
+            "scheduler_id": scheduler_id,
+            "state": state,
+            "source": "sacct" if terminal else "squeue",
+        }
+        if terminal:
+            now = time.time()
+            row_kwargs.update(
+                {
+                    "submit": R.iso(now - 20.0),
+                    "start": R.iso(now - 10.0),
+                    "end": R.iso(now - 1.0),
+                }
+            )
         return R.result(
             "ok",
             "ok",
-            [
-                R.binding_row(
-                    target,
-                    kwargs,
-                    scheduler_id=scheduler_id,
-                    state=state,
-                    source="squeue",
-                )
-            ],
-            parser_version="squeue-binding-v3",
+            [R.binding_row(target, kwargs, **row_kwargs)],
+            parser_version=(
+                "sacct-binding-v4"
+                if terminal
+                else "squeue-binding-v4"
+            ),
         )
 
     transport.observe_result = observe

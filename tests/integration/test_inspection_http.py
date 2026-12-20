@@ -13,7 +13,11 @@ import json
 
 import pytest
 
-from compute_mcp.jobs import normalize_scheduler_state, scheduler_state_class
+from compute_mcp.jobs import (
+    managed_job_name,
+    normalize_scheduler_state,
+    scheduler_state_class,
+)
 
 import i1_helpers as H
 
@@ -75,10 +79,10 @@ def _bound_job_row(record, scheduler_id, **overrides):
     row = H.job_row(
         scheduler_id,
         user="agent",
-        job_name="computemcp-" + record.job_id,
+        job_name=managed_job_name(record.job_id),
         partition=record.partition,
     )
-    row["comment"] = record.correlation_token
+    row["comment"] = "ignored-comment"
     row.update(overrides)
     state = row["state"]
     row["normalized_state"] = normalize_scheduler_state(state) or state
@@ -95,8 +99,8 @@ def _bound_accounting_row(record, scheduler_id, **overrides):
     row.update(
         {
             "submit": "2023-11-14T22:13:18Z",
-            "job_name": "computemcp-" + record.job_id,
-            "comment": record.correlation_token,
+            "job_name": managed_job_name(record.job_id),
+            "comment": "ignored-comment",
             "cluster": None,
         }
     )
