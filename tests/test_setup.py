@@ -396,18 +396,31 @@ def test_docker_container_commented_resource_limits():
     assert '# memory = "20G"' not in apptainer
 
 
-def test_slurm_target_commented_defaults_include_mappings():
+def test_slurm_target_active_mappings_and_commented_defaults():
     block = render_target_block(_full_target())
     assert "# [targets.rosi.node]" not in block  # active node values exist
     assert "# default-gpus = 1" in block
     assert "# default-cpus = 4" in block
-    assert "# [targets.rosi.slurm.sbatch.mapping]" in block
-    assert '# gpus-per-node = "gres"' in block
-    assert '# nodes = "nodes"' in block
-    assert '# cpus-per-node = "cpus-per-task"' in block
-    assert '# memory-per-node = "mem"' in block
-    assert '# exclusive = "exclusive"' in block
-    assert "# [targets.rosi.slurm.srun.mapping]" in block
+    assert "# [targets.rosi.slurm.sbatch.mapping]" not in block
+    assert "[targets.rosi.slurm.sbatch.mapping]" in block
+    assert 'gpus-per-node = "gres"' in block
+    assert 'nodes = "nodes"' in block
+    assert 'cpus-per-node = "cpus-per-task"' in block
+    assert 'memory-per-node = "mem"' in block
+    assert 'exclusive = "exclusive"' in block
+    assert "[targets.rosi.slurm.srun.mapping]" in block
+    parsed = tomllib.loads(block)
+    assert parsed["targets"]["rosi"]["slurm"]["sbatch"]["mapping"] == {
+        "nodes": "nodes",
+        "gpus-per-node": "gres",
+        "cpus-per-node": "cpus-per-task",
+        "memory-per-node": "mem",
+        "exclusive": "exclusive",
+    }
+    assert parsed["targets"]["rosi"]["slurm"]["srun"]["mapping"] == {
+        "nodes": "nodes",
+        "cpus-per-node": "cpus-per-task",
+    }
     minimal = render_target_block(
         TargetAnswers(
             name="rosi",
@@ -448,7 +461,7 @@ def test_slurm_target_commented_defaults_include_mappings():
     assert '# cpu-bind = "none"' in minimal
 
 
-def test_slurm_commented_defaults_load_when_uncommented():
+def test_slurm_active_mapping_defaults_load():
     for answers in (_full_target(), TargetAnswers(
         name="rosi",
         ssh_targets=("rosi",),
@@ -487,22 +500,7 @@ def test_slurm_commented_defaults_load_when_uncommented():
         ),
     )):
         block = render_target_block(answers)
-        lines = block.splitlines()
-        out = []
-        uncomment_next = False
-        for line in lines:
-            if line.strip() == f"# [targets.{answers.name}.slurm.sbatch.mapping]":
-                out.append(line[2:])
-                uncomment_next = True
-                continue
-            if uncomment_next:
-                if line.startswith("# "):
-                    out.append(line[2:])
-                    continue
-                uncomment_next = False
-            out.append(line)
-        candidate = "\n".join(out) + "\n"
-        parsed = tomllib.loads(candidate)
+        parsed = tomllib.loads(block)
         mapping = parsed["targets"][answers.name]["slurm"]["sbatch"]["mapping"]
         assert mapping == {
             "gpus-per-node": "gres",
@@ -511,10 +509,14 @@ def test_slurm_commented_defaults_load_when_uncommented():
             "memory-per-node": "mem",
             "exclusive": "exclusive",
         }
+        assert parsed["targets"][answers.name]["slurm"]["srun"]["mapping"] == {
+            "nodes": "nodes",
+            "cpus-per-node": "cpus-per-task",
+        }
         # Validate through the real loader.
         from compute_mcp.config import parse_config
 
-        raw = tomllib.loads(candidate)
+        raw = tomllib.loads(block)
         # parse_config takes a full gateway config; wrap target with a v2
         # client and the referenced resource pool.
         raw["config-version"] = 2
@@ -538,6 +540,10 @@ def test_slurm_commented_defaults_load_when_uncommented():
         }
         cfg = parse_config(raw)
         assert cfg.targets[answers.name].slurm.sbatch.mapping == mapping
+        assert cfg.targets[answers.name].slurm.srun.mapping == {
+            "nodes": "nodes",
+            "cpus-per-node": "cpus-per-task",
+        }
 
 
 def test_target_block_no_duplicate_key_across_comment_and_active():
@@ -4420,7 +4426,8 @@ def test_dotted_v2_setup_renderers_round_trip_and_preserve_hints(tmp_path):
         '[targets."site.a".queues."gpu.a".provision-env]',
         '[targets."site.a".queues."gpu.a".test]',
         '[targets."site.a".queues."gpu.a".environments."env.a"]',
-        '# [targets."site.a".slurm.sbatch.mapping]',
+        '[targets."site.a".slurm.sbatch.mapping]',
+        '[targets."site.a".slurm.srun.mapping]',
         '# [targets."site.a".queues."gpu.a".stages.sbatch]',
         '# [targets."site.a".queues."gpu.a".stages.srun]',
     ):
@@ -4558,7 +4565,8 @@ def test_add_target_dotted_v2_names_append_pool_and_preserve_hints(tmp_path):
     assert "# [resource_pools.rosi-site]" in main_text
     assert '[targets."site.a".queues."q.a"]' in target_text
     assert '[targets."site.a".queues."q.a".environments."env.a"]' in target_text
-    assert '# [targets."site.a".slurm.sbatch.mapping]' in target_text
+    assert '[targets."site.a".slurm.sbatch.mapping]' in target_text
+    assert '[targets."site.a".slurm.srun.mapping]' in target_text
     parsed_main = tomllib.loads(main_text)
     assert set(parsed_main["resource_pools"]) == {"pool.a"}
     parsed_target = tomllib.loads(target_text)

@@ -59,6 +59,7 @@ from compute_mcp.slurm_policy import (
     build_manifest_inputs_for,
     build_policy_snapshot,
     build_setup_digest_for,
+    build_setup_digest_from_hooks,
     deployment_digest_for,
     deployment_id_for,
     deployment_identity_for,
@@ -2196,6 +2197,40 @@ def test_login_build_depends_on_login_setup_compute_runtime_edit_does_not():
         recipe_build_revision_for(target, login_changed, "development")
         != original
     )
+
+
+def test_build_setup_digest_falls_back_to_bundle_provision_env_per_stage():
+    _cfg, _snapshot, target = _fixture()
+    policy = _complete_policy()
+    empty_profile = dataclasses.replace(
+        policy.queues["gpu-v100"],
+        provision_env=QueueProvisionEnv(),
+    )
+    bundle = ("source /etc/profile.d/lmod.sh", "module load apptainer")
+    assert build_setup_digest_for(
+        empty_profile,
+        build_location="login",
+        bundle_provision_env=bundle,
+    ) == build_setup_digest_from_hooks("login", bundle)
+    assert build_setup_digest_for(
+        empty_profile,
+        build_location="compute",
+        bundle_provision_env=bundle,
+    ) == build_setup_digest_from_hooks("compute", bundle)
+    login_only = dataclasses.replace(
+        empty_profile,
+        provision_env=QueueProvisionEnv(login=("module load apptainer/1.5",)),
+    )
+    assert build_setup_digest_for(
+        login_only,
+        build_location="login",
+        bundle_provision_env=bundle,
+    ) == build_setup_digest_from_hooks("login", ("module load apptainer/1.5",))
+    assert build_setup_digest_for(
+        login_only,
+        build_location="compute",
+        bundle_provision_env=bundle,
+    ) == build_setup_digest_from_hooks("compute", bundle)
 
 
 def test_compute_build_depends_on_compute_setup_login_edit_does_not():

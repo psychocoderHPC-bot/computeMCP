@@ -654,12 +654,23 @@ client blocks is written as a commented `# key = default` line with a short
 documentation hint, including nested `[limits]` per-node keys,
 `[drafts]`/`[pagination]`, preset definitions/grants and native access; no
 active admin, native or preset grant is emitted unless explicitly supplied and
-no active key is duplicated as a comment. For Slurm targets this includes the
-`node`, `allocation`, nested `slurm.sbatch.mapping`, and `slurm.srun`/
-`slurm.srun.mapping` tables.
-The commented sbatch map lists the default representations:
-`gpus-per-node = "gres"`, `nodes = "nodes"`, `cpus-per-node = "cpus-per-task"`,
-`memory-per-node = "mem"`, and `exclusive = "exclusive"`.
+no active key is duplicated as a comment. Generated Slurm targets therefore
+write active `node`, `allocation`, `slurm.sbatch.mapping`, `slurm.srun.mapping`
+and `slurm.inspect` tables so the target is directly previewable, submittable
+and inspectable after authorization: sbatch maps `nodes = "nodes"`,
+`gpus-per-node = "gres"` (`--gres=gpu:N`), `cpus-per-node = "cpus-per-task"`,
+`memory-per-node = "mem"` and `exclusive = "exclusive"`; srun maps `nodes` and
+`cpus-per-node`; inspect enables `partitions`, `jobs`, `accounting` and
+`diagnose` with `partition-limits`, `node-shapes`, `gpu-types` and
+`own-associations` fields plus the default timeout/output/cache values. A
+blank queue account answer reuses an earlier sbatch account when supplied and
+otherwise renders `use-site-account = true`; a blank queue QoS answer renders
+`use-site-qos = true`; a named answer renders `account` or `qos`. One canonical
+queue and queue-local environment are generated per invocation; adding more
+queues or environments, clean-image recipes and explicit client access grants
+remain manual edits. Queue `provision-env` login/compute lists override the
+target bundle `provision-env` lines per stage; an empty stage list falls back
+to the target bundle lines.
 Literal dotted identifiers are rendered as quoted TOML key components (for
 example `[targets."site.a".queues."gpu.a"]` and `[clients."ci.bot"]`); normal
 bare identifiers stay unquoted, so generated and appended target, client,
@@ -1030,7 +1041,7 @@ target may omit it.
 | `source` | required (when this block is present) | string | Bundle identifier shipped in the `compute_mcp.bundles` package. Only `"computemcp-container"` is accepted; the old alias is rejected. | `"computemcp-container"` | required |
 | `deploy-dir` | optional (conditionally mandatory if `container.storage-root` is not set) | string | Remote directory on shared storage where the bundle is deployed. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` under the canonical path policy; other prefixes such as `$HOMEfoo` or `~other`, control characters, relative paths, `.`/`..` components, repeated slashes and root `/` are rejected, one trailing slash is normalized (double trailing `//` rejected), and the path must not overlap the target state path at load or runtime layout. | e.g. `"/scratch/aaa/computemcp/bundle"`, `"$HOME/computemcp/bundle"` | not set → derived from `container.storage-root` + `/bundle` |
 | `auto-deploy` | optional | bool | Upload the bundle when the remote hash marker differs. `false` pins the existing copy and logs a warning when the marker is absent. | `true` / `false` | `true` |
-| `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote in non-interactive Bash with a minimal environment. The login stage applies `COMPUTEMCP_PROVISION_ENV` once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; the job stage applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` on the compute node. Non-empty; no NUL or carriage return. If a line begins with `module` while the module system is undefined, the helper fails closed before prerequisite checks/build/submit with an actionable message naming the stage; add an explicit trusted site initialization line first (for example `source /etc/profile.d/modules.sh`). The full login environment is never inherited. In config v2 the queue `provision-env` table separates `login` and `compute` lists and only the selected build stage's hooks feed the build manifest setup digest. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
+| `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote in non-interactive Bash with a minimal environment. The login stage applies `COMPUTEMCP_PROVISION_ENV` once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; the job stage applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` on the compute node. Non-empty; no NUL or carriage return. If a line begins with `module` while the module system is undefined, the helper fails closed before prerequisite checks/build/submit with an actionable message naming the stage; add an explicit trusted site initialization line first (for example `source /etc/profile.d/modules.sh`). The full login environment is never inherited. In config v2 the queue `provision-env` table separates `login` and `compute` lists and only the effective selected build stage's hooks feed the build manifest setup digest; an absent queue table or empty stage list falls back to these target bundle `provision-env` lines for that stage, while non-empty queue stage hooks override them. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
 
 Unknown keys under `[targets.<name>.bundle]` are a load error. When the bundle
 is present, `COMPUTEMCP_SSH_PUBLIC_KEY` (from `client_public_key` or `client_key`) and

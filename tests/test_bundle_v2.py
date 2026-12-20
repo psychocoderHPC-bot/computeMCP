@@ -44,7 +44,13 @@ from compute_mcp.config import (
     load_config,
     parse_config,
 )
-from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+from compute_mcp.slurm_policy import (
+    PlanInput,
+    QueueProvisionEnv,
+    build_setup_digest_for,
+    build_setup_digest_from_hooks,
+    resolve_effective_plan,
+)
 
 
 PIN_A = "SHA256:" + "A" * 43
@@ -67,6 +73,7 @@ def _config_text(
     home_base: str | None = None,
     dev_image: str | None = None,
     accept_new_env_pin: bool = False,
+    q1_provision_env: bool = True,
 ) -> str:
     tmp = tmp_path
     clean_sif = tmp / "prepared" / "benchmark.sif"
@@ -108,6 +115,15 @@ def _config_text(
         else ""
     )
     bench_access = ', "bench"' if clean else ""
+    q1_hooks_block = (
+        f'''[targets.site.queues.q1.provision-env]
+login = ["{login_hook.format(tmp=tmp)}"]
+compute = ["{compute_hook.format(tmp=tmp)}"]
+
+'''
+        if q1_provision_env
+        else ""
+    )
     text = f'''config-version = 2
 
 [auth]
@@ -201,11 +217,7 @@ cpus = 48
 gpus = 4
 memory = "300000M"
 
-[targets.site.queues.q1.provision-env]
-login = ["{login_hook.format(tmp=tmp)}"]
-compute = ["{compute_hook.format(tmp=tmp)}"]
-
-[targets.site.queues.q1.environments.dev]
+{q1_hooks_block}[targets.site.queues.q1.environments.dev]
 architecture = "x86_64"
 {dev_image_line}{dev_pin}nodes = 1
 gpus-per-node = 1
@@ -804,6 +816,34 @@ def test_login_compute_hooks_settings_paths_preview_and_side_effects(tmp_path):
             settings_path=f"{cross['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
             managed_job_id="job-1",
         )
+
+
+def test_environment_settings_falls_back_to_bundle_provision_env_per_stage(tmp_path):
+    path, config, target = _load(tmp_path, q1_provision_env=False)
+    plan = _plan(config, queue="q1")
+    settings = environment_settings_for_plan(target, plan)
+    profile = config.policy_snapshot.targets["site"].queues["q1"]
+    assert profile.provision_env == QueueProvisionEnv()
+    assert settings["COMPUTEMCP_PROVISION_ENV"] == "true"
+    assert settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"] == "true"
+    assert settings["COMPUTEMCP_BUILD_SETUP_DIGEST"] == build_setup_digest_for(
+        profile,
+        build_location="login",
+        bundle_provision_env=("true",),
+    )
+    assert build_setup_digest_for(
+        profile,
+        build_location="compute",
+        bundle_provision_env=("true",),
+    ) == build_setup_digest_from_hooks("compute", ("true",))
+    # Explicit queue stage hooks still override the target-level fallback.
+    explicit_path, explicit_config, explicit_target = _load(
+        tmp_path / "explicit", q1_provision_env=True
+    )
+    explicit_plan = _plan(explicit_config, queue="q1")
+    explicit_settings = environment_settings_for_plan(explicit_target, explicit_plan)
+    assert "login-hook" in explicit_settings["COMPUTEMCP_PROVISION_ENV"]
+    assert "compute-hook" in explicit_settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"]
 
 
 # -- account precedence / reload mismatch --------------------------------

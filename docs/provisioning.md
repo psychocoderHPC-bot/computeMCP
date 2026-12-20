@@ -83,7 +83,7 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | `source` | string | `computemcp-container` only; the old alias is rejected. |
 | `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...` under the canonical path policy: control/disallowed characters, `.`/`..` components, repeated slashes, relative paths and root `/` are rejected; one trailing slash is normalized (double trailing `//` rejected); the path is validated at config load, bundle resolution deploy recheck and runtime deployment layout, must not overlap the target state path, and is a protected path for resolved homes/`host_home`. Default: `<container.storage-root>/bundle`. The direct shell provision helper checks only the default `<storage-root>/bundle` deploy path for home overlap; custom `deploy-dir` is enforced at config/bundle layout. Runtime provision/container helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against homes, `home_base`, `host_home`, deploy, environment, image and writable paths and reject a state directory containing the storage root (state may live under the storage root). Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
-| `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
+| `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. In config v2 an absent queue `provision-env` table or an empty stage list falls back to these target bundle lines for that stage, while non-empty queue stage hooks override them. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
 
 Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
 `srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer` or
@@ -999,11 +999,19 @@ D/writable/<generation>/shared/sandbox/                shared job root
   records fail closed. The setup wizard keeps a short basic path and asks one
   canonical queue/queue-local-environment question set plus a resource pool for
   a config v2 Slurm target; presets, client access trees and additional pools
-  are not separate prompts. Those advanced options and every unset optional key
-  are discoverable as commented `# key = default` lines and concrete commented
-  TOML blocks in the generated config (preset definitions/client grant, client
-  access/resource limits, nested limits, native access, drafts/pagination and
-  queue/pool snippets). The wizard supports deterministic JSON/TOML answers
+  are not separate prompts. Generated Slurm targets include active sbatch/srun
+  mappings (`gpus-per-node = "gres"`), active safe `slurm.inspect`
+  operations/fields, and per-stage fallback from empty queue `provision-env`
+  lists to the target bundle `provision-env` lines. A blank queue QoS answer
+  selects `use-site-qos = true` and a blank queue account without an earlier
+  sbatch account selects `use-site-account = true`; extra queues or
+  environments, clean-image recipes and explicit client access grants remain
+  manual edits. Those advanced
+  options and every unset optional key are discoverable as commented
+  `# key = default` lines and concrete commented TOML blocks in the generated
+  config (preset definitions/client grant, client access/resource limits,
+  nested limits, native access, drafts/pagination and queue/pool snippets).
+  The wizard supports deterministic JSON/TOML answers
   files through `COMPUTEMCP_SETUP_ANSWERS` for non-interactive runs and
   validates prompts (ports, memory, durations, literal names, image references
   and `default-time <= limits.time`); no active admin, native or preset grant

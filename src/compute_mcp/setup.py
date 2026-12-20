@@ -1504,6 +1504,32 @@ def render_inspect_block(
     return "\n".join(lines) + "\n"
 
 
+def _render_active_mapping_lines(
+    target_name: str, stage: str, keys: tuple[str, ...]
+) -> list[str]:
+    """Render one active calculated-value mapping table for a generated target.
+
+    The mapping owns every calculated field it names, so the preview and
+    submission emit the mapped spelling instead of the implicit defaults.
+    """
+    target = validate_target_name(target_name)
+    entries = {
+        key: (value, hint) for key, value, hint in TARGET_MAPPING_OPTIONALS
+    }
+    lines = [
+        f"[{_toml_key_path(('targets', target, 'slurm', stage, 'mapping'))}]"
+    ]
+    for key in keys:
+        if key not in entries:
+            raise ConfigError(f"unknown Slurm mapping key {key!r}")
+        value, hint = entries[key]
+        line = f"{key} = {_toml_value(value)}"
+        if hint:
+            line += f"  # {hint}"
+        lines.append(line)
+    return lines
+
+
 def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
     if policy.pairs and (policy.accounts or policy.qos):
         raise ConfigError(
@@ -2917,13 +2943,20 @@ def render_target_block(
         lines += _commented_defaults(
             TARGET_SLURM_STAGE_SBATCH_OPTIONALS, skip=tuple(sbatch_active)
         )
-        # Calculated-value mapping defaults.  An enabled mapping overrides only
-        # the fields it names; these entries describe the implicit sbatch
-        # defaults the gateway emits when a mapping field is omitted.
-        lines.append(
-            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'sbatch', 'mapping'))}]"
+        # Active calculated-value mappings: each enabled mapping owns its field
+        # and emits the site-compatible spelling instead of implicit defaults.
+        lines.append("")
+        lines += _render_active_mapping_lines(
+            answers.name,
+            "sbatch",
+            (
+                "nodes",
+                "gpus-per-node",
+                "cpus-per-node",
+                "memory-per-node",
+                "exclusive",
+            ),
         )
-        lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
 
         lines.append("")
         lines.append(
@@ -2937,10 +2970,10 @@ def render_target_block(
         lines += _commented_defaults(
             TARGET_SLURM_STAGE_SRUN_OPTIONALS, skip=tuple(srun_active)
         )
-        lines.append(
-            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'srun', 'mapping'))}]"
+        lines.append("")
+        lines += _render_active_mapping_lines(
+            answers.name, "srun", ("nodes", "cpus-per-node")
         )
-        lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
         if not answers.resource_pool:
             raise ConfigError(
                 "config v2 canonical Slurm targets require a resource pool"
@@ -4006,14 +4039,19 @@ def collect_target(
         )
         account = wizard.ask(
             "Queue account",
-            description="Slurm account (or leave the earlier sbatch account)",
+            description="Slurm account; leave blank to reuse the earlier sbatch "
+            "account, or the site default account (use-site-account = true) "
+            "when none was set",
             default=answers.sbatch_account or None,
+            required=False,
             validator=lambda value: _validate_literal_name(value, "account name"),
         )
         qos = wizard.ask(
             "Queue QoS",
-            description="Slurm QoS",
-            default="normal",
+            description="Slurm QoS; leave blank to use the site default QoS "
+            "(use-site-qos = true)",
+            default=None,
+            required=False,
             validator=lambda value: _validate_literal_name(value, "qos name"),
         )
         env_name = wizard.ask(
@@ -4069,7 +4107,9 @@ def collect_target(
                 name=queue_alias,
                 partition=partition,
                 account=account or None,
-                qos=qos,
+                qos=qos or None,
+                use_site_account=not account,
+                use_site_qos=not qos,
                 max_nodes=1,
                 # Keep the numeric max_* fields aligned with the node for
                 # commented discovery defaults; v2 rendering omits the actual
@@ -4094,6 +4134,23 @@ def collect_target(
                 ),
             ),
         )
+        # Safe active inspection defaults matching the shipped capability
+        # surface; client grants still decide which principal may inspect.
+        answers.inspect_operations = (
+            "partitions",
+            "jobs",
+            "accounting",
+            "diagnose",
+        )
+        answers.discovery_fields = (
+            "partition-limits",
+            "node-shapes",
+            "gpu-types",
+            "own-associations",
+        )
+        answers.inspect_timeout_seconds = 10
+        answers.inspect_max_output_bytes = 262144
+        answers.inspect_cache_seconds = 30
     return answers
 
 
@@ -4522,6 +4579,8 @@ def run_bootstrap(
         "         computeMCP-gatewayctl approve <request-id> "
         f"--access-json '{access_example}'   # on the host"
     )
+    wizard.say("  Additional queues/environments, clean-image recipes and explicit")
+    wizard.say("  client queue grants are manual config edits after generation.")
     return 0
 
 
@@ -4670,5 +4729,7 @@ def run_add_target(
             f"  wrote default resource pool {new_pool.name!r} to {path}"
         )
     wizard.say(f"  included it from {path}")
+    wizard.say("  grant client queue access before use; additional queues, clean-image")
+    wizard.say("  recipes and existing-client grants remain manual config edits")
     wizard.say("  reload a running gateway:  computeMCP-gatewayctl reload")
     return 0
