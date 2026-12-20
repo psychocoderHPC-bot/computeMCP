@@ -85,6 +85,7 @@ from .files import (
     FileService,
     JobAccessError,
     RemotePathNotFound,
+    UploadTooLarge,
 )
 from .files import chmod as files_chmod
 from .files import list_dir as files_list
@@ -94,6 +95,7 @@ from .files import read as files_read
 from .files import remove as files_remove
 from .files import rename as files_rename
 from .files import stat as files_stat
+from .files import upload as files_upload
 from .files import write as files_write
 from .mux import MuxError
 from .sessions import (
@@ -12484,7 +12486,8 @@ class Gateway:
         """Stream a request body into a remote file without buffering it all.
 
         The body is written chunk-by-chunk to SFTP; nothing is held in memory
-        beyond one chunk and no bytes are returned to the caller.
+        beyond one chunk and no bytes are returned to the caller.  The streamed
+        body is bounded by ``server.max_body_bytes``.
         """
         client = self._auth(request)
         path = _query_required_string(request, "path")
@@ -12492,46 +12495,49 @@ class Gateway:
         parents = request.query.get("parents", "false").lower() in ("1", "true", "yes")
         content_length = request.content_length
         job_id = self._file_job_id(client, request)
-        if job_id is not None:
-            result = await self._run_file_op(
-                client,
-                job_id,
-                lambda j: self.files.upload(
-                    j, path, request.content, append=append, parents=parents
-                ),
+        max_bytes = self.config.server.max_body_bytes
+        if content_length is not None and content_length > max_bytes:
+            raise PolicyError(
+                "request_too_large", "request body exceeds the permitted size"
             )
-            written = result["written"]
-            return web.json_response(
-                {
-                    "path": path,
-                    "written": written,
-                    "content_length": content_length,
-                    "complete": content_length is None or written == content_length,
-                    "stat": result["stat"],
-                }
-            )
-        async with self._sftp_session(client, request) as sftp:
-            if parents:
-                parent = posixpath.dirname(path)
-                if parent:
-                    with contextlib.suppress(Exception):
-                        await sftp.makedirs(parent, exist_ok=True)
-            written = 0
-            async with sftp.open(path, "ab" if append else "wb") as handle:
-                while True:
-                    chunk = await request.content.readany()
-                    if not chunk:
-                        break
-                    await handle.write(chunk)
-                    written += len(chunk)
-            info = await files_stat(sftp, path)
+        try:
+            if job_id is not None:
+                result = await self._run_file_op(
+                    client,
+                    job_id,
+                    lambda j: self.files.upload(
+                        j,
+                        path,
+                        request.content,
+                        append=append,
+                        parents=parents,
+                        max_bytes=max_bytes,
+                        content_length=content_length,
+                    ),
+                )
+            else:
+                async with self._sftp_session(client, request) as sftp:
+                    result = await files_upload(
+                        sftp,
+                        path,
+                        request.content,
+                        append=append,
+                        parents=parents,
+                        max_bytes=max_bytes,
+                        content_length=content_length,
+                    )
+        except UploadTooLarge:
+            raise PolicyError(
+                "request_too_large", "request body exceeds the permitted size"
+            ) from None
+        written = result["written"]
         return web.json_response(
             {
                 "path": path,
                 "written": written,
                 "content_length": content_length,
                 "complete": content_length is None or written == content_length,
-                "stat": info,
+                "stat": result["stat"],
             }
         )
 

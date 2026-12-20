@@ -887,6 +887,44 @@ async def test_file_tools_surface_bounded_not_found_errors(tmp_path):
     assert "/missing" not in text
 
 
+async def test_file_upload_surfaces_request_too_large(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    payload = json.dumps(
+        {
+            "code": "request_too_large",
+            "message": "request body exceeds the permitted size",
+            "correlation_id": "corr-upload",
+        }
+    )
+
+    class FailingUploadClient(RecordingClient):
+        async def upload(
+            self, target, remote_path, data, length,
+            *, append=False, parents=False, job_id=None,
+        ):
+            raise RuntimeError(f"gateway upload failed with 413: {payload}")
+
+    local_file = tmp_path / "oversize.bin"
+    local_file.write_bytes(b"x" * 70)
+    server = build_server(FailingUploadClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload",
+            {
+                "target": "hal",
+                "local_path": str(local_file),
+                "remote_path": "/tmp/oversize.bin",
+            },
+        )
+    text = str(excinfo.value)
+    assert "request_too_large" in text
+    assert "request body exceeds the permitted size" in text
+    assert "Traceback" not in text
+    assert str(local_file) not in text
+    assert len(text) < 512
+
+
 async def test_status_passthrough_includes_slurm_capabilities():
     from compute_mcp.mcp_server import build_server
 

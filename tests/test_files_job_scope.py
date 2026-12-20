@@ -31,6 +31,7 @@ from compute_mcp.files import (
     FileService,
     JobAccessError,
     RemotePathNotFound,
+    UploadTooLarge,
 )
 from compute_mcp.ssh_backend import SSHError
 
@@ -60,10 +61,12 @@ class _Handle:
 
     async def __aenter__(self):
         self.sftp.calls.append(("open", self.path, self.mode))
+        if "a" in self.mode:
+            self._writes.extend(self.sftp.files.get(self.path, b""))
         return self
 
     async def __aexit__(self, *exc):
-        if "w" in self.mode or "a" in self.mode:
+        if exc[0] is None and ("w" in self.mode or "a" in self.mode):
             self.sftp.files[self.path] = bytes(self._writes)
         return False
 
@@ -139,6 +142,10 @@ class FakeSFTP:
 
     async def rename(self, source, destination):
         self.calls.append(("rename", source, destination))
+        if source in self.files:
+            self.files[destination] = self.files.pop(source)
+        else:
+            raise asyncssh.SFTPNoSuchFile(source)
 
     async def chmod(self, path, mode):
         self.calls.append(("chmod", path, mode))
@@ -208,7 +215,7 @@ async def test_every_operation_forwards_job_id():
     await harness.service.chmod("A", "/f", 0o600)
     assert await harness.service.exists("A", "/missing") is False
     await harness.service.upload("A", "/up", [b"a", b"b"])
-    chunks = [chunk async for chunk in harness.service.download("A", "/f")]
+    chunks = [chunk async for chunk in harness.service.download("A", "/g")]
 
     assert b"".join(chunks) == b"hello"
     # Every resolver/authorizer call carried the explicit id.
@@ -346,7 +353,14 @@ async def test_paths_are_forwarded_unchanged():
     stat_paths = [call[1] for call in sftp.calls if call[0] == "stat"]
     assert "../escape" in stat_paths
     assert "../../missing" in stat_paths
-    assert ("open", "/../up", "wb") in sftp.calls
+    uploads = [
+        call for call in sftp.calls
+        if call[0] == "open" and call[2] == "wb"
+    ]
+    assert len(uploads) == 1
+    assert uploads[0][1].startswith("/../.up.computeMCP-upload-")
+    assert ("rename", uploads[0][1], "/../up") in sftp.calls
+    assert sftp.files["/../up"] == b"z"
     # The directory listing still drops "."/".." entries as before.
     listed = await harness.service.list_dir("A", "/")
     assert [entry["name"] for entry in listed] == ["file"]
@@ -358,6 +372,34 @@ async def test_inline_read_is_bounded():
 
     with pytest.raises(SSHError):
         await harness.service.read("A", "/big", max_bytes=4)
+
+
+async def test_upload_limit_preserves_destination_and_cleans_temp():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/existing"] = b"keep"
+
+    with pytest.raises(UploadTooLarge):
+        await harness.service.upload(
+            "A", "/existing", [b"x" * 10, b"y" * 10], max_bytes=15
+        )
+    assert sftp.files["/existing"] == b"keep"
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+
+    calls = list(sftp.calls)
+    with pytest.raises(UploadTooLarge):
+        await harness.service.upload(
+            "A", "/new", [b"x"], max_bytes=2, content_length=3
+        )
+    assert sftp.calls == calls
+    assert "/new" not in sftp.files
+
+    result = await harness.service.upload(
+        "A", "/existing", [b"x" * 15], max_bytes=15, content_length=15
+    )
+    assert result["written"] == 15
+    assert sftp.files["/existing"] == b"x" * 15
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
 
 
 async def test_default_sftp_session_opens_and_closes_the_channel():

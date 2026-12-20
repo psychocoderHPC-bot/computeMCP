@@ -38,7 +38,7 @@ token_file = "/etc/computemcp/tokens.toml"
 # [server]
 # request_timeout = 30.0  # seconds per HTTP request
 # exec_timeout = 900.0  # default exec timeout in seconds
-# max_body_bytes = 268435456  # maximum request body bytes
+# max_body_bytes = 268435456  # maximum request body bytes, including streamed uploads
 # allow_enrollment = false  # expose interactive enrollment
 # enroll_ttl = 600.0  # pending enrollment lifetime seconds
 # enroll_max_pending = 32  # maximum pending enrollment requests
