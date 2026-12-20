@@ -3003,7 +3003,12 @@ def _proc_start_ticks(pid: int) -> int | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or pid > 2**31 - 1
+    ):
         return False
     try:
         os.kill(pid, 0)
@@ -3011,7 +3016,7 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 

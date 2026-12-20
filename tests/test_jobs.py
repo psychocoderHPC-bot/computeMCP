@@ -335,6 +335,22 @@ def test_lock_stale_by_dead_pid_and_remote_expired_lease(tmp_path):
     acquired.release()
 
 
+def test_lock_oversized_pid_is_stale_without_overflow(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    for oversized in (2**31, 2**63, 10**100):
+        assert jobs._pid_alive(oversized) is False
+        lock_path.write_text(
+            json.dumps(_lock_payload(pid=oversized, start_ticks=None)),
+            encoding="utf-8",
+        )
+        assert store.lock_is_stale(job_id) is True
+        acquired = store.acquire_lock(job_id, timeout=0.5)
+        acquired.release()
+
+
 def test_lock_live_local_pid_not_stale_after_lease_expiry(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
