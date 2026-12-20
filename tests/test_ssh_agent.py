@@ -479,6 +479,9 @@ def test_socket_environment_reference(tmp_path, monkeypatch):
     path = str(tmp_path / "socket")
     monkeypatch.setenv("MY_AGENT", path)
     assert agent_socket("$MY_AGENT") == path
+    assert agent_socket("${MY_AGENT}") == path
+    assert agent_socket("$MY_AGENT/sub") == path + "/sub"
+    assert agent_socket("${MY_AGENT}/sub") == path + "/sub"
     assert agent_socket("none") == ""
 
 

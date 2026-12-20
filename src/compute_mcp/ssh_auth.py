@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
@@ -16,14 +17,21 @@ class AgentError(RuntimeError):
     """The requested SSH agent cannot supply an authentication identity."""
 
 
+_ENV_REFERENCE = re.compile(
+    r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(.*)$", re.DOTALL
+)
+
+
 def agent_socket(value: str | None = None) -> str:
     """Resolve an OpenSSH IdentityAgent value, defaulting to SSH_AUTH_SOCK."""
     if value == "none":
         return ""
     if value in (None, "SSH_AUTH_SOCK"):
         return os.environ.get("SSH_AUTH_SOCK", "")
-    if value.startswith("$") and not value.startswith("${"):
-        value = os.environ.get(value[1:], "")
+    match = _ENV_REFERENCE.match(value)
+    if match:
+        name = match.group(1) or match.group(2)
+        value = os.environ.get(name, "") + match.group(3)
     return os.path.expanduser(os.path.expandvars(value))
 
 
