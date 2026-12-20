@@ -1404,9 +1404,12 @@ CPU-only, and manual (`provision_command`) targets, see
 ### Include and per-target files
 
 A top-level `include` key splits the configuration across files. Relative
-entries resolve against the including file's directory; absolute entries are
-used as-is. Each included file keeps its full `[targets.NAME]` structure and
-never carries `config-version = 2` (the entry file owns that key only).
+entries resolve against the declaring file's directory; absolute entries are
+used as-is. Included files may declare their own `include` lists; see
+[docs/configuration.md](docs/configuration.md#include-and-merge-semantics) for
+the full merge, duplicate and preset-alias rules. Each included file keeps its
+full `[targets.NAME]` structure and never carries `config-version = 2` (the
+entry file owns that key only).
 `--bootstrap` and `--add-target` give every target its own `systems/<name>.toml`
 file and list it under `include`:
 

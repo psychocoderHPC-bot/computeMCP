@@ -77,35 +77,56 @@ Files involved:
 
 ### `include` and merge semantics
 
-`include` is a top-level array of strings. TOML requires it (like any bare
-key) to precede the first table. If `include` is present:
+`include` is a top-level array of strings, allowed in the entry file and in any
+included file. TOML requires it (like any bare key) to precede the first table
+of its declaring file. If `include` is present:
 
 - A missing file raises `configuration file not found: <path>`; malformed TOML
   raises `malformed TOML in <path>: <details>`; `include` itself must be a list
   of strings or the load fails.
 - Relative entries resolve against the **declaring file's directory**, never
   the process working directory. Absolute entries are used as-is.
-- Files are visited depth-first. Each file is visited at most once: a repeated
-  include is a no-op (first-seen wins), so a diamond include with no cycle is
-  fine. A cycle raises `include cycle detected: <chain>`.
-- Two files that define the same leaf `dotted.key` raise
+- Included files may declare their own `include` lists. Files are visited
+  depth-first in first-seen preorder with no configured depth limit; each file
+  is visited at most once, so a repeated reference is skipped and a diamond
+  include with no cycle is fine. A cycle raises
+  `include cycle detected: <chain>`.
+- Any configuration table can be split across files: different leaf keys under
+  the same table may come from different files. Two files that define the same
+  leaf `dotted.key` raise
   `duplicate configuration value '<leaf>': defined in both <prev> and <p>` -
   duplicates are rejected, never silently overridden.
-- Empty tables are ignored except semantically meaningful v2 empty tables:
-  discovery queue stubs (`[targets.<name>.queues.<alias>]`), empty client
-  queue/access grants, queue-local environment tables, empty resource-pool or
-  preset definition/grant tables, and non-Slurm environment tables. These
+- Preset alias tables are stricter than leaf merging: each definition
+  `[presets.<alias>]` and grant `[clients.<id>.presets.<alias>]` must be
+  declared in exactly one file. Splitting disjoint keys of one alias across
+  files, or repeating even an empty alias declaration, raises
+  `duplicate preset alias ...`.
+- Empty table declarations are additive: another file may contribute keys to
+  the same table, and repeated empty declarations do not collide. Empty tables
   survive flattening so strict load validation and declaring-file write-back
-  see them.
+  see them. Semantically meaningful v2 empty tables are accepted: discovery
+  queue stubs (`[targets.<name>.queues.<alias>]`), empty client queue/access
+  grants, queue-local environment tables, empty resource-pool or preset
+  definition/grant tables, and non-Slurm environment tables.
 - `config-version = 2` may appear only in the entry file; a version leaf in an
   included file is a load error. `include_paths` records included files in
   first-seen preorder (entry excluded).
 - The `include` key itself is stripped from the merged body before the rest
   of the configuration is processed; comment-only files contribute nothing
-  and therefore never collide.
+  and therefore never collide. Strict root validation then applies to the
+  merged table, so unknown root keys fail load even when an included file
+  declares them.
+- `tokens.toml` is not part of the include graph: `load_tokens` parses the
+  token file directly and does not process `include`.
+- Manual configuration loading resolves include paths but does not apply the
+  stricter installer checks. `installer-preview`, `installer-apply`,
+  draft-export artifacts and generated target fragments validate include paths
+  and reject symlinks, untrusted owners, group/world-writable root/include
+  directories and unsafe destination modes; see
+  [slurm-managed-queues.md](slurm-managed-queues.md#55-operator-export-and-installer).
 
-Splitting a large configuration across `systems/` works by keeping only
-`include` and the target tables in the files it names:
+One common layout keeps `include` in the entry file and one target table per
+file under `systems/`:
 
 ````toml
 # `config.toml`:
@@ -132,9 +153,29 @@ user = "alice"
 remote_host = "myTargetHost.example.org"
 ````
 
-The merged configuration then contains the entry file's `[clients]` table plus
-the included files' `[targets]` tables; the `include` keys never appear in the
-result. The gateway records the *included* files (in first-seen order, entry
+A nested include resolves relative to its declaring file:
+
+````toml
+# `systems/site.toml`, included by `config.toml`:
+include = ["shared/container.toml"]
+
+[targets.myTargetHost]
+ssh_targets = ["myTargetHost"]
+user = "alice"
+host_key_sha256 = "SHA256:example"
+````
+
+````toml
+# `systems/shared/container.toml`, included by `systems/site.toml`:
+[targets.myTargetHost.container]
+runtime = "apptainer"
+storage-root = "/scratch/alice/computemcp"
+````
+
+For the first layout, the merged configuration contains the entry file's
+`[clients]` table plus the included files' `[targets]` tables; in general any
+table can be split across files. The `include` keys never appear in the
+result. The gateway records the *included* files (in first-seen preorder, entry
 excluded) as `include_paths` for diagnostics; `config_path` is always the
 entry file the operator named.
 
@@ -167,7 +208,9 @@ temporary fallback.
 ## 2. Files and token resolution
 
 `tokens.toml` is read at load time and its entries are normalized to
-`client_id -> "sha256:<hash>"`. Entries are keyed by client id:
+`client_id -> "sha256:<hash>"`. Entries are keyed by client id. Token files are
+parsed directly and do not support `include`; see
+[`include` and merge semantics](#include-and-merge-semantics).
 
 ```toml
 # tokens.toml:
