@@ -15,6 +15,7 @@ import asyncio
 import copy
 import json
 import multiprocessing
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +50,12 @@ from compute_mcp.slurm_policy import (
     resolve_effective_plan,
 )
 from test_jobs_v2 import v2_raw
+from test_slurm_inspect_v2 import (
+    StubTransport,
+    make_service,
+    managed_accounting,
+    result,
+)
 
 _REAL_RESOLVE = resolve_effective_plan
 STORAGE_ROOT = "/scratch/operator/computemcp"
@@ -727,6 +734,294 @@ def test_alias_usage_report_counts_active_states_and_hides_ungranted(
     assert revoked["preset_slots"] == {}
     dumped = json.dumps(revoked, sort_keys=True)
     assert "short" not in dumped and "secret-" not in dumped
+
+
+async def test_alias_only_accounting_active_terminal_and_acl_boundaries(
+    tmp_path, alias_resolver
+):
+    """Preset-only owners get job-scoped accounting without queue grants.
+
+    Mirrors the live V6 failure: a schema-4 alias job owned by a client with
+    only a target anchor + locked preset grant (empty direct queue map) must
+    project verified active and terminal accounting rows, while foreign
+    clients, revoked/ungranted presets and revoked direct queues stay hidden.
+    """
+
+    def epoch(iso: str) -> float:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+    raw = _raw(ci_max_jobs=2)
+    raw["targets"]["site"]["slurm"]["inspect"] = {
+        "operations": ["partitions", "jobs", "accounting", "diagnose"],
+        "fields": ["own-associations"],
+    }
+    _cfg, snapshot = _snapshot(
+        raw, policy=_preset_policy(short_max=2, ci_short_max=2)
+    )
+    ci_access = snapshot.clients["CI"].access["site"]
+    assert ci_access.queues == {}
+    assert ci_access.max_jobs == 2
+
+    store = JobStore(tmp_path / "preset-accounting")
+    created = epoch("2026-12-17T11:58:00Z")
+    terminal_at = epoch("2026-12-17T12:15:00Z")
+    now = epoch("2026-12-17T12:20:00Z")
+
+    def create_preset_job(request_id: str, sid: str, *, terminal=False):
+        req, plan = _alias_plan(snapshot, "CI", "short", request_id)
+        admitted = store.reserve_intent(
+            snapshot,
+            req,
+            plan,
+            now=created,
+            settings_factory=_settings_factory,
+        )
+        assert admitted.status == "reserved"
+        record = store.record_ack(
+            admitted.record.job_id, sid, now=created
+        )
+        assert record.schema_version == 4
+        assert record.owner_client_id == "CI"
+        assert record.selector == record.preset_alias == "short"
+        assert record.queue == "q1"
+        assert record.environment == "dev"
+        assert record.partition == "p1"
+        assert record.has_managed_binding is True
+        if terminal:
+            record = store.record_terminal(
+                record.job_id,
+                "scheduler_cancelled",
+                scheduler_state="CANCELLED",
+                now=terminal_at,
+            )
+        return record
+
+    active_rec = create_preset_job("preset-acct-active", "710")
+    terminal_rec = create_preset_job(
+        "preset-acct-terminal", "711", terminal=True
+    )
+    active_row = managed_accounting(
+        active_rec,
+        state="RUNNING",
+        submit="2026-12-17T11:59:00Z",
+        start="2026-12-17T12:00:00Z",
+        end="Unknown",
+        elapsed="00:10:00",
+    )
+    terminal_row = managed_accounting(
+        terminal_rec,
+        state="CANCELLED",
+        submit="2026-12-17T11:59:00Z",
+        start="2026-12-17T12:00:00Z",
+        end="2026-12-17T12:15:00Z",
+        elapsed="00:15:00",
+    )
+
+    # Ordinary direct queue accounting stays available while B has q1; after
+    # its direct queue grant is revoked the same owned job is hidden.
+    direct_req = PlanInput(
+        principal="B",
+        target="site",
+        kind="private",
+        queue="q1",
+        environment="dev",
+        request_id="b-direct-accounting",
+    )
+    direct_plan = _REAL_RESOLVE(snapshot, direct_req, mode="submit")
+    direct_adm = store.reserve_intent(
+        snapshot,
+        direct_req,
+        direct_plan,
+        now=created,
+        settings_factory=_settings_factory,
+    )
+    assert direct_adm.status == "reserved"
+    direct_rec = store.record_ack(
+        direct_adm.record.job_id, "720", now=created
+    )
+    assert direct_rec.schema_version == 3
+    assert direct_rec.owner_client_id == "B"
+
+    rows_by_sid = {
+        "710": active_row,
+        "711": terminal_row,
+        "720": managed_accounting(
+            direct_rec,
+            state="RUNNING",
+            submit="2026-12-17T11:59:00Z",
+            start="2026-12-17T12:00:00Z",
+            end="Unknown",
+            elapsed="00:10:00",
+        ),
+    }
+
+    def handler(_target, request):
+        if request.kind == "accounting":
+            return result([rows_by_sid[request.filters.scheduler_id]])
+        return result()
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path / "service",
+        snapshot=snapshot,
+        transport=transport,
+        store=store,
+    )
+
+    active_page = await env.service.inspect(
+        snapshot,
+        "CI",
+        "site",
+        "accounting",
+        job_id=active_rec.job_id,
+        now=now,
+    )
+    assert active_page.unavailable is False
+    assert len(active_page.rows) == 1
+    active = active_page.rows[0]
+    assert active["managed_job_id"] == active_rec.job_id
+    assert active["scheduler_id"] == "710"
+    assert active["state"] == "RUNNING"
+    assert active["partition"] == "p1"
+    assert active["queue"] == "q1"
+    assert active["environment"] == "dev"
+    assert active["end"] is None
+    assert active_page.selection["queues"] == {}
+
+    terminal_page = await env.service.inspect(
+        snapshot,
+        "CI",
+        "site",
+        "accounting",
+        job_id=terminal_rec.job_id,
+        now=now,
+    )
+    assert terminal_page.unavailable is False
+    assert len(terminal_page.rows) == 1
+    terminal = terminal_page.rows[0]
+    assert terminal["managed_job_id"] == terminal_rec.job_id
+    assert terminal["scheduler_id"] == "711"
+    assert terminal["state"] == "CANCELLED"
+    assert terminal["queue"] == "q1"
+    assert terminal["environment"] == "dev"
+    assert terminal["end"] == "2026-12-17T12:15:00Z"
+    assert terminal_page.selection["queues"] == {}
+
+    # Terminal strictness is unchanged for the preset owner: a terminal row
+    # without a parseable end fails closed as unavailable, not as a bypass.
+    bad_terminal_row = dict(terminal_row)
+    bad_terminal_row["end"] = "Unknown"
+    bad_transport = StubTransport(
+        lambda _target, _request: result([bad_terminal_row])
+    )
+    bad_env = make_service(
+        tmp_path / "bad-terminal",
+        snapshot=snapshot,
+        transport=bad_transport,
+        store=store,
+    )
+    bad_page = await bad_env.service.inspect(
+        snapshot,
+        "CI",
+        "site",
+        "accounting",
+        job_id=terminal_rec.job_id,
+        now=now,
+    )
+    assert bad_page.unavailable is True
+    assert bad_page.rows == ()
+    assert bad_page.code == "accounting_unavailable"
+
+    # Direct queue accounting works before the queue grant is revoked.
+    direct_page = await env.service.inspect(
+        snapshot,
+        "B",
+        "site",
+        "accounting",
+        job_id=direct_rec.job_id,
+        now=now,
+    )
+    assert direct_page.unavailable is False
+    assert direct_page.rows[0]["managed_job_id"] == direct_rec.job_id
+
+    # Foreign clients with direct queue and/or admin access cannot inspect
+    # the preset owner's record; absent and forbidden look identical.
+    calls_before = len(transport.calls)
+    for principal in ("A", "B", "ADMIN"):
+        with pytest.raises(PolicyError) as denied:
+            await env.service.inspect(
+                snapshot,
+                principal,
+                "site",
+                "accounting",
+                job_id=active_rec.job_id,
+                now=now,
+            )
+        assert denied.value.code == "not_found"
+    with pytest.raises(PolicyError) as absent:
+        await env.service.inspect(
+            snapshot,
+            "CI",
+            "site",
+            "accounting",
+            job_id="job-" + "0" * 32,
+            now=now,
+        )
+    assert absent.value.code == "not_found"
+    assert denied.value.safe_message == absent.value.safe_message
+    assert len(transport.calls) == calls_before
+
+    # Revoking the preset grant hides accounting and diagnose for the same
+    # persisted schema-4 job; stored ownership alone is not an inspection
+    # grant when no direct queue visibility remains.
+    _revoked_cfg, revoked_snapshot = _snapshot(
+        raw, policy=_preset_policy(short_max=2, ci_short_max=None)
+    )
+    revoked_transport = StubTransport(handler)
+    revoked_env = make_service(
+        tmp_path / "revoked-preset",
+        snapshot=revoked_snapshot,
+        transport=revoked_transport,
+        store=store,
+    )
+    for operation in ("accounting", "diagnose"):
+        with pytest.raises(PolicyError) as revoked_denied:
+            await revoked_env.service.inspect(
+                revoked_snapshot,
+                "CI",
+                "site",
+                operation,
+                job_id=active_rec.job_id,
+                now=now,
+            )
+        assert revoked_denied.value.code == "not_found"
+    assert revoked_transport.calls == []
+
+    # Revoking B's direct queue grant hides its owned schema-3 job; the fix
+    # never widens queue access for non-preset records.
+    queue_raw = copy.deepcopy(raw)
+    queue_raw["clients"]["B"]["access"]["site"]["queues"] = {}
+    _queue_cfg, queue_snapshot = _snapshot(
+        queue_raw, policy=_preset_policy(short_max=2, ci_short_max=2)
+    )
+    queue_transport = StubTransport(handler)
+    queue_env = make_service(
+        tmp_path / "revoked-queue",
+        snapshot=queue_snapshot,
+        transport=queue_transport,
+        store=store,
+    )
+    with pytest.raises(PolicyError) as queue_denied:
+        await queue_env.service.inspect(
+            queue_snapshot,
+            "B",
+            "site",
+            "accounting",
+            job_id=direct_rec.job_id,
+            now=now,
+        )
+    assert queue_denied.value.code == "not_found"
+    assert queue_transport.calls == []
 
 
 # ---------------------------------------------------------------------------

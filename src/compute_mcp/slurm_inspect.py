@@ -1320,6 +1320,65 @@ def _record_visible(
     return False
 
 
+def _record_authorized_for_job_inspect(
+    snapshot: PolicySnapshot,
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    record: JobRecord,
+    *,
+    principal: str,
+    operator_request: bool,
+    environment_filter: str | None,
+) -> bool:
+    """Authorize job-scoped accounting/diagnose for one stored record."""
+    environment_matches = True
+    if environment_filter is not None:
+        record_env = _record_environment(record)
+        if record_env is not None and record_env != environment_filter:
+            environment_matches = False
+    if _record_has_preset_identity(record):
+        # Schema-4 alias jobs authorize ownership from stored provenance
+        # (never sibling masquerading), matching the gateway job routes.
+        if not preset_job_record_authorized(
+            snapshot,
+            record,
+            principal=principal,
+            admin_control=operator_request,
+            operation="use",
+        ):
+            return False
+        if not operator_request:
+            if not environment_matches:
+                return False
+            direct_visible = _record_visible(
+                target_policy,
+                client_policy,
+                target,
+                record,
+                operator=operator_request,
+                snapshot=snapshot,
+                principal=principal,
+                environment_filter=environment_filter,
+            )
+            if not direct_visible and not _active_preset_grant_visible(
+                snapshot, principal, record
+            ):
+                return False
+        return True
+    return environment_matches and _record_visible(
+        target_policy,
+        client_policy,
+        target,
+        record,
+        operator=operator_request
+        or operator_principal_allowed(snapshot, principal),
+        snapshot=snapshot,
+        principal=principal,
+        environment_filter=environment_filter,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Record validation and projection
 # ---------------------------------------------------------------------------
@@ -3927,14 +3986,14 @@ class SlurmInspectionService:
             store, snapshot, principal, target, job_id
         )
         operator = operator_principal_allowed(snapshot, principal)
-        if not _record_visible(
+        if not _record_authorized_for_job_inspect(
+            snapshot,
             target_policy,
             client_policy,
             target,
             record,
-            operator=operator,
-            snapshot=snapshot,
             principal=principal,
+            operator_request=operator,
             environment_filter=env_filter,
         ):
             raise _not_found()
@@ -4153,48 +4212,14 @@ class SlurmInspectionService:
                 environment_filter,
                 base=visible,
             )
-        environment_matches = True
-        if environment_filter is not None:
-            record_env = _record_environment(record)
-            if record_env is not None and record_env != environment_filter:
-                environment_matches = False
-        if _record_has_preset_identity(record):
-            # Schema-4 alias jobs authorize ownership from stored provenance
-            # (never sibling masquerading), matching the gateway job routes.
-            if not preset_job_record_authorized(
-                snapshot,
-                record,
-                principal=principal,
-                admin_control=operator_request,
-                operation="use",
-            ):
-                raise _not_found()
-            if not operator_request:
-                if not environment_matches:
-                    raise _not_found()
-                direct_visible = _record_visible(
-                    target_policy,
-                    client_policy,
-                    target,
-                    record,
-                    operator=operator_request,
-                    snapshot=snapshot,
-                    principal=principal,
-                    environment_filter=environment_filter,
-                )
-                if not direct_visible and not _active_preset_grant_visible(
-                    snapshot, principal, record
-                ):
-                    raise _not_found()
-        elif not environment_matches or not _record_visible(
+        if not _record_authorized_for_job_inspect(
+            snapshot,
             target_policy,
             client_policy,
             target,
             record,
-            operator=operator_request
-            or operator_principal_allowed(snapshot, principal),
-            snapshot=snapshot,
             principal=principal,
+            operator_request=operator_request,
             environment_filter=environment_filter,
         ):
             raise _not_found()
