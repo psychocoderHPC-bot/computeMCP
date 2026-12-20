@@ -3066,16 +3066,20 @@ def test_docker_build_collapses_doubled_docker_prefix(tmp_path, stubs):
         _cleanup()
 
 
-def _docker_limit_calls(tmp_path, stubs, *, existing=None, **limits):
+def _docker_limit_calls(
+    tmp_path, stubs, *, existing=None, extra_env=None, **limits
+):
     """Provision once or, with ``existing`` limits, again; the docker calls of the last run."""
     container_port = _free_port()
     workdir = tmp_path / "limits"
-    workdir.mkdir()
+    workdir.mkdir(parents=True)
     env = _base_env("limitstest", workdir / "storage", container_port)
     env["DOCKER_STUB_PUBLISHED_PORT"] = str(_published_port(container_port))
     env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
     env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
     env["PATH"] = stubs.direct.shell_path
+    if extra_env:
+        env.update(extra_env)
     runs = [("submit", limits)]
     if existing is not None:
         # A running container is reused as it is; limits apply at the next start.
@@ -3097,52 +3101,113 @@ def _docker_limit_calls(tmp_path, stubs, *, existing=None, **limits):
         _cleanup()
 
 
+def _docker_cpu_args(create_line: str) -> list[str]:
+    """Exact values passed as ``--cpus`` in a logged docker invocation."""
+    tokens = create_line.split()
+    return [
+        tokens[index + 1]
+        for index, token in enumerate(tokens[:-1])
+        if token == "--cpus"
+    ]
+
+
 @pytest.mark.parametrize(
-    "limits, present, absent",
+    "limits, expected_cpus, memory",
     [
-        ({}, ["--cpus 1", "--memory 20G"], []),
+        ({}, [], "--memory 20G"),
+        ({"COMPUTEMCP_CPUS_PER_NODE": ""}, [], "--memory 20G"),
         (
             {"COMPUTEMCP_CONTAINER_CPUS": "8", "COMPUTEMCP_CONTAINER_MEMORY_MIB": "65536"},
-            ["--cpus 8", "--memory 65536m"],
-            [],
+            ["8"],
+            "--memory 65536m",
         ),
         (
             {"COMPUTEMCP_CONTAINER_CPUS": "0", "COMPUTEMCP_CONTAINER_MEMORY_MIB": "0"},
             [],
-            ["--cpus", "--memory"],
+            None,
+        ),
+        ({"COMPUTEMCP_CPUS_PER_NODE": "16"}, ["16"], "--memory 20G"),
+        (
+            {"COMPUTEMCP_CONTAINER_CPUS": "8", "COMPUTEMCP_CPUS_PER_NODE": "16"},
+            ["8"],
+            "--memory 20G",
         ),
     ],
-    ids=["default", "limited", "no-limit"],
+    ids=[
+        "default",
+        "empty-allocation",
+        "limited",
+        "no-limit",
+        "allocation",
+        "container-precedence",
+    ],
 )
 def test_docker_create_uses_the_configured_limits(
-    tmp_path, stubs, limits, present, absent
+    tmp_path, stubs, limits, expected_cpus, memory
 ):
     log = _docker_limit_calls(tmp_path, stubs, **limits)
     create = next(line for line in log if line.startswith("docker create"))
-    assert all(part in create for part in present), create
-    assert not any(part in create for part in absent), create
+    assert _docker_cpu_args(create) == expected_cpus, create
+    if memory is None:
+        assert "--memory" not in create, create
+    else:
+        assert memory in create, create
+
+
+def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, stubs):
+    """A Slurm job without a rendered CPU value must not be uncapped."""
+    log = _docker_limit_calls(
+        tmp_path / "scheduler",
+        stubs,
+        extra_env={"SLURM_JOB_ID": "4242", "SLURM_CPUS_ON_NODE": "12"},
+    )
+    create = next(line for line in log if line.startswith("docker create"))
+    assert _docker_cpu_args(create) == ["12"], create
+
+    # With no allocation information at all the old conservative cap remains.
+    log = _docker_limit_calls(
+        tmp_path / "unknown",
+        stubs,
+        extra_env={"SLURM_JOB_ID": "4242"},
+    )
+    create = next(line for line in log if line.startswith("docker create"))
+    assert _docker_cpu_args(create) == ["1"], create
 
 
 @pytest.mark.parametrize(
-    "limits, update",
+    "existing, limits, update",
     [
-        ({}, None),
-        ({"COMPUTEMCP_CONTAINER_CPUS": "1"}, None),
-        ({"COMPUTEMCP_CONTAINER_CPUS": "8"}, "--cpus 8"),
+        # The old one-core default must be removed from an existing container.
+        ("1000000000 21474836480", {}, f"--cpus {os.cpu_count()}"),
+        ("0 21474836480", {}, None),
+        ("1000000000 21474836480", {"COMPUTEMCP_CONTAINER_CPUS": "1"}, None),
+        ("1000000000 21474836480", {"COMPUTEMCP_CONTAINER_CPUS": "8"}, "--cpus 8"),
+        ("1000000000 21474836480", {"COMPUTEMCP_CPUS_PER_NODE": "12"}, "--cpus 12"),
         (
+            "0 21474836480",
             {"COMPUTEMCP_CONTAINER_MEMORY_MIB": "65536"},
             "--memory 65536m --memory-swap 131072m",
         ),
         # ``docker update --cpus 0`` would change nothing.
-        ({"COMPUTEMCP_CONTAINER_CPUS": "0"}, f"--cpus {os.cpu_count()}"),
+        ("1000000000 21474836480", {"COMPUTEMCP_CONTAINER_CPUS": "0"}, f"--cpus {os.cpu_count()}"),
+        ("0 21474836480", {"COMPUTEMCP_CONTAINER_CPUS": "0"}, None),
     ],
-    ids=["not-configured", "same", "cpus", "memory", "no-limit"],
+    ids=[
+        "unconfigured-heals-old-cap",
+        "unconfigured-already-uncapped",
+        "same",
+        "cpus",
+        "allocation",
+        "memory",
+        "no-limit",
+        "no-limit-already-uncapped",
+    ],
 )
-def test_docker_existing_container_gets_changed_limits(tmp_path, stubs, limits, update):
+def test_docker_existing_container_gets_changed_limits(
+    tmp_path, stubs, existing, limits, update
+):
     """A container is kept, so a changed limit has to reach the existing one."""
-    log = _docker_limit_calls(
-        tmp_path, stubs, existing="1000000000 21474836480", **limits
-    )
+    log = _docker_limit_calls(tmp_path, stubs, existing=existing, **limits)
     assert not any(line.startswith("docker create") for line in log)
     updates = [line for line in log if line.startswith("docker update")]
     if update is None:
@@ -3215,6 +3280,37 @@ def _run_provision(env, workdir, *args):
             submit.stderr + attach.stderr,
         )
     return _raw_run_provision(env, workdir, *args)
+
+
+def test_slurm_mode_docker_uses_allocated_cpus_per_node(tmp_path, stubs):
+    """The Slurm allocation CPU count caps the Docker container on creation."""
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmcpus", container_port
+    )
+    env["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    job_pid_file = Path(env["SLURM_JOB_OUT"] + ".pid")
+
+    def teardown():
+        if job_pid_file.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(job_pid_file.read_text().strip()), 15)
+        _cleanup()
+
+    try:
+        result = _run_provision(env, workdir, "provision")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        settings = (state_dir / "srun-slurmcpus.settings").read_text()
+        assert "export COMPUTEMCP_CPUS_PER_NODE=24" in settings, settings
+        create_lines = [
+            line
+            for line in (workdir / "docker.log").read_text().splitlines()
+            if line.startswith("docker create")
+        ]
+        assert create_lines, (workdir / "docker.log").read_text()
+        assert _docker_cpu_args(create_lines[0]) == ["24"], create_lines[0]
+    finally:
+        teardown()
 
 
 def test_slurm_distinct_state_dirs_get_distinct_relay_ports(tmp_path, stubs):

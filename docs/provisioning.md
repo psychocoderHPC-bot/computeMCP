@@ -657,6 +657,13 @@ array.
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |
 | `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, empty when not set or on a Slurm target. |
 
+A Docker container is created without `--cpus` when neither `container.cpus`
+nor a Slurm allocation sets a CPU count, so it can use all host cores. An
+existing container with an older cap is reconciled at its next start; a Slurm
+job with no rendered plan CPU value falls back to its scheduler allocation
+(`SLURM_CPUS_ON_NODE` or `SLURM_JOB_CPUS_PER_NODE`), then to one core. Apptainer
+starts take no Docker CPU argument and inherit the host or Slurm cgroup.
+
 ### 3.4 Bundle-only (only with `[bundle]`)
 
 | Variable | Value |

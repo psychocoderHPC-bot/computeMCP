@@ -4293,6 +4293,58 @@ def test_build_provision_env_empty_args_and_missing_plan_values():
     assert env["COMPUTEMCP_SANDBOX"] == "false"
 
 
+def test_build_provision_env_docker_cpu_default_and_explicit():
+    """Unconfigured Docker omits the CPU cap; explicit and Slurm values remain."""
+    from compute_mcp.allocation import compute_plan, render_args
+    from compute_mcp.config import ContainerConfig
+    from compute_mcp.gateway import build_provision_env
+
+    unconfigured = _allocation_target(
+        node=None,
+        allocation=None,
+        slurm=None,
+        container=ContainerConfig(
+            runtime="docker", storage_root="/scratch/agent/computemcp"
+        ),
+    )
+    plan = compute_plan(unconfigured)
+    assert plan.cpus_per_node is None
+    sbatch, srun = render_args(unconfigured, plan)
+    env = build_provision_env(unconfigured, plan, sbatch, srun)
+    assert env["COMPUTEMCP_CPUS_PER_NODE"] == ""
+    assert env["COMPUTEMCP_CONTAINER_CPUS"] == ""
+
+    limited = _allocation_target(
+        node=None,
+        allocation=None,
+        slurm=None,
+        container=ContainerConfig(
+            runtime="docker",
+            storage_root="/scratch/agent/computemcp",
+            cpus=8,
+        ),
+    )
+    plan = compute_plan(limited)
+    sbatch, srun = render_args(limited, plan)
+    env = build_provision_env(limited, plan, sbatch, srun)
+    assert env["COMPUTEMCP_CPUS_PER_NODE"] == ""
+    assert env["COMPUTEMCP_CONTAINER_CPUS"] == "8"
+
+    slurm_target = _allocation_target(
+        container=ContainerConfig(
+            runtime="docker",
+            storage_root="/scratch/agent/computemcp",
+            cpus=8,
+        ),
+    )
+    plan = compute_plan(slurm_target)
+    assert plan.cpus_per_node is not None
+    sbatch, srun = render_args(slurm_target, plan)
+    env = build_provision_env(slurm_target, plan, sbatch, srun)
+    assert env["COMPUTEMCP_CONTAINER_CPUS"] == ""
+    assert env["COMPUTEMCP_CPUS_PER_NODE"] == str(plan.cpus_per_node)
+
+
 def test_build_provision_env_rejects_null_and_carriage_return_in_values():
     """CR must be refused alongside NUL in every provision-env value (the
     NUL-only check left a CR-in-value shell-line-smuggling hole)."""
