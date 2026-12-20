@@ -75,8 +75,10 @@ path). Questions appear in this order; conditional groups are skipped when the
 preceding answer excludes them:
 
 1. **Server**: `Listen address` (`127.0.0.1`), `Port` (`2222`),
-   `Allow interactive enrollment (handshake)?` (**Yes** for the step 6
-   handshake).
+   `Allow interactive enrollment (handshake)?` (default **Yes**, so the step 6
+   `computeMCP-handshake` workflow works out of the box; the `/v1/enroll`
+   endpoint only queues bounded requests with manual approval, and it can be
+   disabled via `[server] allow_enrollment`).
 2. **Target selection**: `Set up a target now?` (**Yes**), `Target name`
    (`myTargetHost`), `Transport` (`tunnel`).
 3. **Connection**: for `tunnel`, `SSH alias` (`myTargetHost`), `Remote user`
