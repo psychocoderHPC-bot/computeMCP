@@ -407,6 +407,32 @@ def _sanitize_audit_scheduler_evidence(value: object) -> str | None:
     return cleaned
 
 
+_LOG_EXCEPTION_DETAIL_MAX_CHARS = 256
+_BEARER_HEADER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+_CORRELATION_TOKEN_RE = re.compile(r"\bcmcp-[A-Za-z0-9._:-]+")
+
+
+def _bounded_exception_detail(
+    exc: BaseException, *, secrets: tuple[str, ...] = ()
+) -> str:
+    """Flatten and bound exception text, removing known tokens before logging."""
+    text = str(exc)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = _BEARER_HEADER_RE.sub("Bearer [redacted]", text)
+    text = _CORRELATION_TOKEN_RE.sub("[redacted-token]", text)
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return ""
+    if len(cleaned) > _LOG_EXCEPTION_DETAIL_MAX_CHARS:
+        cleaned = (
+            cleaned[: _LOG_EXCEPTION_DETAIL_MAX_CHARS - 3].rstrip() + "..."
+        )
+    return cleaned
+
+
 def _audit_resources(value: object) -> dict[str, int] | None:
     if not isinstance(value, Mapping):
         return None
@@ -3052,10 +3078,21 @@ class Gateway:
         return timeout_s, deadline
 
     def _managed_settings_factory(self, record, plan):
-        target = self.config.targets.get(record.target)
-        if target is None:
-            raise PolicyError("not_found", "target is not configured")
-        return self._build_managed_settings(target, record, plan)
+        try:
+            target = self.config.targets.get(record.target)
+            if target is None:
+                raise PolicyError("not_found", "target is not configured")
+            return self._build_managed_settings(target, record, plan)
+        except PolicyError as exc:
+            # Admission answers only with a code; keep the safe reason for the
+            # operator.
+            log.warning(
+                "target %s: managed job settings rejected for job %s: %s",
+                record.target,
+                record.job_id,
+                exc.safe_message,
+            )
+            raise
 
     def _build_managed_settings(
         self, target: TargetConfig, record, plan
@@ -4496,7 +4533,20 @@ class Gateway:
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
-        except Exception:  # noqa: BLE001 - fail closed, keep charge
+        except Exception as exc:  # noqa: BLE001 - fail closed, keep charge
+            detail = _bounded_exception_detail(
+                exc,
+                secrets=(
+                    record.correlation_token or "",
+                    record.scheduler_binding or "",
+                ),
+            )
+            log.warning(
+                "job %s: scheduler observation failed: %s%s",
+                record.job_id,
+                type(exc).__name__,
+                f": {detail}" if detail else "",
+            )
             return jobcore.SchedulerObservation(
                 status="unavailable", code="scheduler_unavailable"
             )

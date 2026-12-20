@@ -6010,3 +6010,71 @@ def test_v2_provision_rejects_explicit_state_dir_and_host_home_overlaps(
     )
     assert rejected_host.returncode == 2, rejected_host.stderr
     assert "overlap" in rejected_host.stderr, rejected_host.stderr
+
+
+def _shell_function(script: str, name: str) -> str:
+    start = script.index(f"{name}() {{\n")
+    return script[start : script.index("\n}\n", start) + 3]
+
+
+@pytest.mark.parametrize("value", ["$HOME/store", "~/store"])
+def test_home_prefix_expands_to_the_physical_home(tmp_path, value):
+    """A symlinked home expands to its physical path, accepted by deploy checks."""
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = PROVISION.read_text(encoding="utf-8")
+    code = (
+        "set -euo pipefail\n"
+        + _shell_function(script, "physical_home")
+        + _shell_function(script, "expand_home_prefix")
+        + 'expand_home_prefix "$1"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code, "probe", value],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(link)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"{real.resolve()}/store"
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("$HOME/store", "store"),
+        ("~/store", "store"),
+        (None, ".local/share/computemcp"),
+    ],
+)
+def test_container_expands_storage_root_to_the_physical_home(
+    tmp_path, configured, expected
+):
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = CONTAINER.read_text(encoding="utf-8")
+    start = script.index('STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"')
+    end = script.index('SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"', start)
+    code = (
+        "set -euo pipefail\n"
+        + _shell_function(script, "physical_home")
+        + script[start:end]
+        + 'printf "%s" "$STORAGE_ROOT"\n'
+    )
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(link)}
+    if configured is not None:
+        env["COMPUTEMCP_STORAGE_ROOT"] = configured
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{real.resolve()}/{expected}"

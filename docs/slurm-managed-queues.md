@@ -867,7 +867,11 @@ Binding and row rules for inspection:
   (`--clusters=<cluster>` or `where cluster=<cluster>`); it never threads
   through `sinfo`/`squeue` discovery, `partitions`, `discover_partitions` or
   jobs inventory, which run unscoped because `sinfo`/`squeue` have no reliable
-  cluster column. `jobs` and `diagnose` forward `--clusters=<cluster>` only
+  cluster column. Set `cluster_id` to the scheduler's exact Slurm
+  `ClusterName` (`scontrol show config`): the helper passes it as
+  `--clusters` for accounting, and the gateway compares it with the `Cluster`
+  returned in submit acknowledgements and accounting rows (`cluster_mismatch`
+  on mismatch). `jobs` and `diagnose` forward `--clusters=<cluster>` only
   for an unambiguous cluster observed on a federated durable record; mixed or
   missing record clusters stay unscoped. The helper uses `--local` for local
   accounting and `--clusters=<cluster>` when a cluster is configured or
@@ -1463,7 +1467,11 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   allowed. Operator pending-trust adoption applies the same check before any
   config pin or record write and raises `ManagedBindingError` code
   `cluster_mismatch` on mismatch. At submission the configured `cluster_id` is
-  passed as the expected cluster. A helper/transport `ok` acknowledgment
+  passed as the expected cluster, so it must equal the scheduler's exact Slurm
+  `ClusterName` (`scontrol show config`); the helper uses it as `--clusters`
+  for cluster-scoped accounting and CANCEL, and a mismatch against the
+  submitted or accounting `Cluster` fails closed. It is not used for
+  `sinfo`/`squeue` discovery. A helper/transport `ok` acknowledgment
   returning a different cluster is cancelled through a bounded cluster-scoped
   CANCEL (`--clusters=<returned cluster>`). The real helper preserves the
   parsed scheduler id and returned cluster, attempts a safe cluster-scoped

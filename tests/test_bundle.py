@@ -16,6 +16,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import posixpath
 import shutil
 import stat as stat_module
@@ -502,7 +503,7 @@ class _HomeConn:
 
     async def run(self, command, **kwargs):
         self.commands.append(command)
-        if command == 'printf %s "$HOME"':
+        if command == bundle_module.HOME_COMMAND:
             return _Result(0, self.home.encode())
         if command.startswith("test -f "):
             return _Result(1)  # marker absent -> deploy
@@ -518,6 +519,32 @@ async def test_resolve_remote_dir_expands_home():
     assert await resolve_remote_dir(conn, "~/computemcp") == "/home/remote/computemcp"
     assert await resolve_remote_dir(conn, "$HOME") == "/home/remote"
     assert await resolve_remote_dir(conn, "/abs/x") == "/abs/x"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["$HOME/computemcp", "~/computemcp"])
+async def test_resolve_remote_dir_expands_home_to_physical_path(tmp_path, value):
+    """A symlinked home resolves to its physical path for deploy-dir checks."""
+    from compute_mcp.bundle import resolve_remote_dir
+
+    physical = tmp_path / "data" / "home"
+    physical.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(physical)
+
+    class _SymlinkHomeConn:
+        async def run(self, command, **kwargs):
+            process = await asyncio.create_subprocess_shell(
+                command,
+                env={**os.environ, "HOME": str(link)},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await process.communicate()
+            return _Result(process.returncode, stdout, stderr)
+
+    resolved = await resolve_remote_dir(_SymlinkHomeConn(), value)
+    assert resolved == f"{physical.resolve()}/computemcp"
 
 
 @pytest.mark.asyncio
