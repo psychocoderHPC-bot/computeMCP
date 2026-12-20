@@ -489,10 +489,16 @@ source of `502 Bad Gateway`:
 | `container_user` | The account the gateway dials **inside** the container. Default `ubuntu`. |
 | (host user) | The OS user on the route host that actually runs the provision script. The gateway does not dial this user directly; the connection is already established through `user`. |
 
-Docker **creates** the `container_user` account inside the image (the
-entrypoint runs `useradd` if it does not exist). Apptainer **renames** the
-existing `ubuntu` account to the target `container_user` while preserving its
-`uid` / `gid` and rewriting the home to `/home/<container_user>`. Either way
+Docker **creates** the `container_user` account inside the image when it is
+absent (the entrypoint runs `useradd`, or reuses an existing account already at
+the host home owner's UID). When the image already defines `container_user`
+with a different UID/GID, the entrypoint moves that account to the host home
+owner's UID/GID when the target UID is free and updates the bind-mounted home
+and SSH file ownership. If the target UID belongs to a different image
+account, it fails closed with an actionable error; set `container_user` to an
+unused name. Apptainer **renames** the existing `ubuntu` account to the target
+`container_user` while preserving its `uid` / `gid` and rewriting the home to
+`/home/<container_user>`. Either way
 the resolved name is the same source of truth the gateway exports as
 `COMPUTEMCP_SSH_USER`, so the helper and the gateway dial disagree only when
 the operator sets `container_user` to a name the container has no account

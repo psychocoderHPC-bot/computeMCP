@@ -1416,25 +1416,51 @@ set -euo pipefail
 [[ "$CONTAINER_PORT" =~ ^[0-9]+$ ]] && (( CONTAINER_PORT >= 1024 && CONTAINER_PORT <= 65535 ))
 CONTAINER_HOME="/home/$SSH_USER"
 
+USER_EXISTS=0
+CURRENT_UID=""
+EXISTING="$(getent passwd "$AGENT_UID" | cut -d: -f1 || true)"
+if id -u "$SSH_USER" >/dev/null 2>&1; then
+    USER_EXISTS=1
+    CURRENT_UID="$(id -u "$SSH_USER")"
+    if [ "$CURRENT_UID" != "$AGENT_UID" ]; then
+        if [ -n "$EXISTING" ] && [ "$EXISTING" != "$SSH_USER" ]; then
+            echo "Container UID $AGENT_UID is already used by account '$EXISTING'; refusing to change the UID of '$SSH_USER'. Set container_user to an unused name or remove the conflicting account." >&2
+            exit 1
+        fi
+    fi
+fi
 if ! getent group "$AGENT_GID" >/dev/null; then
     GROUP_NAME="$SSH_USER"
     if getent group "$GROUP_NAME" >/dev/null; then GROUP_NAME="computemcp-$AGENT_GID"; fi
-    groupadd --gid "$AGENT_GID" "$GROUP_NAME"
-fi
-if ! id -u "$SSH_USER" >/dev/null 2>&1; then
-    EXISTING="$(getent passwd "$AGENT_UID" | cut -d: -f1 || true)"
-    if [ -n "$EXISTING" ]; then
-        usermod --login "$SSH_USER" "$EXISTING"
-    else
-        useradd --uid "$AGENT_UID" --gid "$AGENT_GID" --no-create-home \
-            --home-dir "$CONTAINER_HOME" --shell /usr/local/bin/computemcp-shell "$SSH_USER"
+    while getent group "$GROUP_NAME" >/dev/null; do
+        GROUP_NAME="${GROUP_NAME}-extra"
+    done
+    if ! groupadd --gid "$AGENT_GID" "$GROUP_NAME"; then
+        echo "Cannot create container group for GID $AGENT_GID; refusing to change ownership." >&2
+        exit 1
     fi
 fi
+if [ "$USER_EXISTS" = 1 ]; then
+    if [ "$CURRENT_UID" != "$AGENT_UID" ]; then
+        usermod --uid "$AGENT_UID" "$SSH_USER"
+    fi
+elif [ -n "$EXISTING" ]; then
+    usermod --login "$SSH_USER" "$EXISTING"
+else
+    useradd --uid "$AGENT_UID" --gid "$AGENT_GID" --no-create-home \
+        --home-dir "$CONTAINER_HOME" --shell /usr/local/bin/computemcp-shell "$SSH_USER"
+fi
 [ "$(id -u "$SSH_USER")" = "$AGENT_UID" ] || {
-    echo 'Existing container account has a different UID; refusing to change ownership.' >&2; exit 1;
+    echo "Container account '$SSH_USER' does not have UID $AGENT_UID; refusing to change ownership." >&2; exit 1;
 }
-usermod --gid "$AGENT_GID" --home "$CONTAINER_HOME" \
-    --shell /usr/local/bin/computemcp-shell --password '*' "$SSH_USER"
+if ! usermod --gid "$AGENT_GID" --home "$CONTAINER_HOME" \
+    --shell /usr/local/bin/computemcp-shell --password '*' "$SSH_USER"; then
+    echo "Cannot assign GID $AGENT_GID to container account '$SSH_USER'; refusing to change ownership." >&2
+    exit 1
+fi
+[ "$(id -g "$SSH_USER")" = "$AGENT_GID" ] || {
+    echo "Container account '$SSH_USER' does not have GID $AGENT_GID; refusing to change ownership." >&2; exit 1;
+}
 # Discover supplementary groups AND actual GPU device ownership.
 # sshd initializes agent groups from /etc/group, so membership must be explicit.
 fix_gpu_groups() {
@@ -1715,7 +1741,13 @@ docker_ensure_started() {
         fi
     fi
     local HOSTENDPOINT HOSTPORT
-    HOSTENDPOINT="$(docker_endpoint)"
+    if ! HOSTENDPOINT="$(docker_endpoint)"; then
+        "${DOCKER_CMD[@]}" logs --tail 60 "$NAME" >&2 || true
+        if [ "$STARTED_NOW" = true ]; then
+            "${DOCKER_CMD[@]}" stop "$NAME" >&2 || true
+        fi
+        return 1
+    fi
     HOSTPORT="${HOSTENDPOINT##*:}"
     if ! wait_for_banner "${HOSTENDPOINT%:*}" "$HOSTPORT"; then
         "${DOCKER_CMD[@]}" logs --tail 60 "$NAME" >&2 || true
