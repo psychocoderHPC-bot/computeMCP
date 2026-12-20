@@ -97,6 +97,7 @@ class FakeSFTP:
     def __init__(self, files=None, entries=None):
         self.files = dict(files or {})
         self.entries = entries or {}
+        self.symlinks: dict[str, str | None] = {}
         self.calls = []
         self.exited = 0
         self.closed = 0
@@ -109,6 +110,24 @@ class FakeSFTP:
 
     async def stat(self, path):
         self.calls.append(("stat", path))
+        if path in self.symlinks:
+            target = self.symlinks[path]
+            if (
+                target is None
+                or (target not in self.files and target not in self.entries)
+            ):
+                raise self.missing_error_cls(self.missing_reason)
+            path = target
+        if path in self.entries:
+            return _Attrs(0, stat_module.S_IFDIR | 0o755)
+        if path not in self.files:
+            raise self.missing_error_cls(self.missing_reason)
+        return _Attrs(len(self.files[path]))
+
+    async def lstat(self, path):
+        self.calls.append(("lstat", path))
+        if path in self.symlinks:
+            return _Attrs(0, stat_module.S_IFLNK | 0o777)
         if path in self.entries:
             return _Attrs(0, stat_module.S_IFDIR | 0o755)
         if path not in self.files:
@@ -139,6 +158,7 @@ class FakeSFTP:
 
     async def remove(self, path):
         self.calls.append(("remove", path))
+        self.symlinks.pop(path, None)
         self.files.pop(path, None)
 
     async def rmtree(self, path):
@@ -529,6 +549,10 @@ class _RecordingSftp:
         self.calls.append(("stat", path))
         raise self.stat_error(self.reason)
 
+    async def lstat(self, path):
+        self.calls.append(("lstat", path))
+        raise self.stat_error(self.reason)
+
     async def readdir(self, path):
         self.calls.append(("readdir", path))
         raise self.readdir_error(self.reason)
@@ -636,7 +660,7 @@ async def test_gateway_missing_path_file_operations_return_bounded_404_not_found
             ("stat", "/missing-file"),
             ("stat", "/missing-file"),
             ("readdir", "/missing-dir"),
-            ("stat", "/missing-file"),
+            ("lstat", "/missing-file"),
         ]
         assert sftp.opened == 0
         assert sftp.mutations == []
@@ -823,3 +847,24 @@ async def test_nonpositive_chunk_size_rejected_without_modifying_destination(
         call[0] in {"open", "remove", "rmtree", "makedirs", "rename"}
         for call in sftp.calls
     )
+
+
+
+async def test_remove_unlinks_symlinks_without_touching_target_directory():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.entries["/target"] = []
+    sftp.symlinks["/link-to-dir"] = "/target"
+    sftp.symlinks["/dangling"] = None
+
+    await harness.service.remove("A", "/link-to-dir")
+    await harness.service.remove("A", "/dangling")
+
+    assert ("remove", "/link-to-dir") in sftp.calls
+    assert ("remove", "/dangling") in sftp.calls
+    assert not any(call[0] == "rmtree" for call in sftp.calls)
+    assert "/target" in sftp.entries
+    assert sftp.symlinks == {}
+
+    await harness.service.remove("A", "/target")
+    assert ("rmtree", "/target") in sftp.calls

@@ -304,10 +304,13 @@ async def mkdir(sftp: asyncssh.SFTPClient, path: str) -> dict:
 
 async def remove(sftp: asyncssh.SFTPClient, path: str) -> dict:
     try:
-        info = await sftp.stat(path)
+        info = await sftp.lstat(path)
         if stat_module.S_ISDIR(info.permissions) if info.permissions else False:
             await sftp.rmtree(path)
         else:
+            # remove/unlink works for regular files, special files and
+            # symlinks (including dangling and symlink-to-directory links)
+            # without touching the link target.
             await sftp.remove(path)
     except (asyncssh.Error, OSError) as exc:
         raise _sftp_error(exc) from exc
