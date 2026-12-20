@@ -2965,6 +2965,11 @@ def test_rate_limiter_waiting_boundary_concurrency(tmp_path):
         assert limiter.consume(
             "pool", "A", "inspections", 1, now=100.0
         ).allowed
+    # Both principals wait at the same boundary so neither can drain the next
+    # window before the other is represented in the active or waiting set.
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=100.0
+    ).allowed
     assert not limiter.consume(
         "pool", "B", "inspections", 1, now=100.0
     ).allowed
