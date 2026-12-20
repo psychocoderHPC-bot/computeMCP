@@ -10,6 +10,12 @@ SPDX-FileCopyrightText = "René Widera"
 SPDX-License-Identifier = "ISC"
 
 [[annotations]]
+path = ["docs/logo/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "René Widera"
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
 path = [
     "CHANGELOG.md",
     "docs/architecture.md",

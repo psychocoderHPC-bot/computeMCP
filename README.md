@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo/computeMCP_logo.svg" alt="computeMCP logo" width="360">
+</p>
+
 # computeMCP gateway
 
 computeMCP is built first for agents running inside a
