@@ -377,7 +377,7 @@ min-interval-seconds = 15
 [clients.alpaka]
 label = "Alpaka development"
 token = "REPLACE_WITH_PROJECT_TOKEN"  # bootstrap placeholder; hashed on load
-# token_hash = "sha256:REPLACE_WITH_64_HEX"  # hashed token instead of token_file entry
+# token_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # hashed token instead of token_file entry
 
 [clients.alpaka.access.rosi]
 max-jobs = 2

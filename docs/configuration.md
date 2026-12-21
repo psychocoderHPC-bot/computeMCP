@@ -134,7 +134,7 @@ config-version = 2
 include = ["systems/myTargetHost.toml", "systems/secondTarget.toml"]
 
 [clients.admin]
-token_hash = "sha256:0123456789abcdef"
+token_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 admin = true              # admin routes + full target/queue/environment access; site/pool caps apply
 
 [clients.admin.access.myTargetHost]
@@ -208,7 +208,7 @@ temporary fallback.
 ## 2. Files and token resolution
 
 `tokens.toml` is read at load time and its entries are normalized to
-`client_id -> "sha256:<hash>"`. Entries are keyed by client id. Token files are
+`client_id -> "sha256:<64 lowercase hex>"`. Entries are keyed by client id. Token files are
 parsed directly and do not support `include`; see
 [`include` and merge semantics](#include-and-merge-semantics).
 
@@ -221,13 +221,14 @@ parsed directly and do not support `include`; see
 "opencode" = "sha256:5f6f7c8e9d0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c"
 ```
 
-A key starting with `sha256:` (the old hash-as-key form) is rejected. If the
-value starts with `sha256:` it is used as the hash; otherwise the plaintext is
-hashed at load time.
+A key starting with `sha256:` (the old hash-as-key form) is rejected. A
+`sha256:` value must be `sha256:` followed by 64 lowercase hex characters; it is
+used as the hash. Any other value is treated as plaintext and hashed at load
+time.
 
 Token resolution precedence for a given client id (highest first):
 
-1. the `token_hash` key in `[clients.<id>]` (must start `sha256:`);
+1. the `token_hash` key in `[clients.<id>]` (must be `sha256:` followed by 64 lowercase hex characters);
 2. the `token` key in `[clients.<id>]` (plaintext, hashed at load time);
 3. the entry for the same client id in the token file.
 
@@ -318,7 +319,7 @@ is the table name and must match the target name grammar:
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
 | `token` | optional (one of `token_hash` / `token` / tokens-file entry is mandatory per client) | string | Plaintext token. Hashed via `sha256:` at load time. Takes precedence over an external tokens-file entry for the same client id; prefer `token_hash` for long-lived deployments. | e.g. `pTc-…` (random string) | not set |
-| `token_hash` | optional (same condition) | string | Precomputed token hash. Must start with `sha256:`. Highest precedence in the token resolution chain. | `sha256:<64 hex chars>` | not set |
+| `token_hash` | optional (same condition) | string | Precomputed token hash. Must be `sha256:` followed by 64 lowercase hex characters. Highest precedence in the token resolution chain. | `sha256:` + 64 lowercase hex characters | not set |
 | `admin` | optional | bool | Explicit gateway administrator identity. Strict boolean, default `false`. Authorizes administrator routes and synthesizes full target/queue/environment and private-job access across every configured target without access-tree entries, bypassing client-level slot grants and resource-limit ceilings; site/pool-level caps still apply. `admin = true` is never implied by access entries or wildcard aliases. | `true` / `false` | `false` |
 | `label` | optional | string | Free-form human-readable label for this client (shown in list output). | e.g. `"opencode for issue 42"` | not set |
 | `access` | required | table | Required client access tree keyed by exact target name (it may be empty). Entries grant private/queue/environment rights; omitted entries hide targets/queues. | see below | required (may be empty) |

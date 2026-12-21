@@ -1338,7 +1338,7 @@ PAGINATION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
 )
 CLIENT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
-    ("token_hash", "sha256:REPLACE_WITH_64_HEX", "hashed token instead of inline token"),
+    ("token_hash", "sha256:" + "0" * 64, "hashed token instead of inline token"),
     ("label", "project label", "display label"),
     ("admin", False, "explicit operator administrator; never implied by access"),
     ("access", {}, "explicit access tree; empty grants nothing"),
