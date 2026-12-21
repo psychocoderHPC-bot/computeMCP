@@ -644,6 +644,7 @@ def test_verify_rendered_plan_checks_fixed_options_mappings_uniqueness_bounds():
         tuple(a for a in argv if a != "--nodes=1"),
         argv + ("--nodes=1",),
         argv + ("--gpus-per-node=2",),
+        argv + ("--mem-per-gpu=1G",),
         argv + ("--wrap=true",),
         argv + ("positional",),
         replace_arg("--gres=gpu:2", "--gres=gpu:a:2"),
