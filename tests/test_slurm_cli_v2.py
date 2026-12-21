@@ -1161,6 +1161,82 @@ def test_environment_selector_validation_and_unknown_override_rejection():
         )
 
 
+def test_zero_gpu_override_validation_across_cli_and_draft_request_builders():
+    from compute_mcp.slurm_draft import validate_sbatch_test_request
+
+    assert slurm_cli.build_sbatch_test_body(
+        queue="short", overrides={"gpus-per-node": 0}
+    ) == {"queue": "short", "overrides": {"gpus-per-node": 0}}
+    assert slurm_cli.build_plan_body(overrides={"gpus-per-node": 0}) == {
+        "set": {"gpus-per-node": 0}
+    }
+    parsed = validate_sbatch_test_request(
+        {"queue": "short", "overrides": {"gpus-per-node": 0}}
+    )
+    assert parsed["overrides"] == {"gpus-per-node": 0}
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises((slurm_cli.InterfaceError, PolicyError)):
+            slurm_cli.build_sbatch_test_body(queue="short", overrides=bad)
+        with pytest.raises(PolicyError) as excinfo:
+            validate_sbatch_test_request({"queue": "short", "overrides": bad})
+        assert excinfo.value.code == "invalid_request"
+
+
+async def test_zero_gpu_sbatch_test_body_parity_cli_mcp_http(
+    monkeypatch, capsys
+):
+    passed = {
+        "status": "passed",
+        "policy_valid": True,
+        "submitted": False,
+        "resources_allocated": False,
+        "authorization_guaranteed": False,
+        "tested_at": "2026-12-17T12:00:00Z",
+        "estimated_start": None,
+        "plan_digest": "sha256:example",
+        "diagnostics": [],
+    }
+    async with running_gateway() as (gateway, base):
+        gateway.set_response("POST", "/v1/targets/rosi/sbatch-test", passed)
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "target-sbatch-test", "rosi", "--queue", "short",
+                "--set", "gpus-per-node=0",
+            ],
+        )
+        cli_body = gateway.requests[-1]["body"]
+        await _call_mcp(
+            base,
+            "computeMCP_job_test",
+            {
+                "target": "rosi",
+                "queue": "short",
+                "overrides": {"gpus-per-node": 0},
+            },
+        )
+        mcp_body = gateway.requests[-1]["body"]
+        status, raw = await _raw_post(
+            base,
+            "/v1/targets/rosi/sbatch-test",
+            {"queue": "short", "overrides": {"gpus-per-node": 0}},
+            token=TOKEN,
+        )
+        assert status == 200
+        raw_body = gateway.requests[-1]["body"]
+        assert cli_body == mcp_body == raw_body == {
+            "queue": "short",
+            "overrides": {"gpus-per-node": 0},
+        }
+
+
 async def test_cli_and_mcp_reject_invalid_selectors_before_gateway(
     monkeypatch, capsys
 ):
@@ -2271,6 +2347,46 @@ async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
         assert cli_zero == mcp_zero == http_zero
         assert cli_zero["preset"] == "cpu-only"
         assert cli_zero["preset_locks"]["allocation.gpus-per-node"] == 0
+
+        # Direct CPU-only queue requests also accept zero across CLI/MCP/HTTP.
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "--json", "target-sbatch", "rosi",
+                "--queue", "q-v100", "--environment", "development",
+                "--set", "gpus-per-node=0", "--dry-run",
+            ],
+            cfg=cfg,
+            token="tok-alpaka",
+        )
+        cli_direct_zero = json.loads(capsys.readouterr().out)
+        mcp_direct_zero = await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "rosi",
+                "kind": "private",
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"gpus-per-node": 0},
+            },
+            token="tok-alpaka",
+        )
+        status, http_direct_zero = await _raw_post(
+            base,
+            "/v1/targets/rosi/preview",
+            {
+                "set": {"gpus-per-node": 0},
+                "queue": "q-v100",
+                "environment": "development",
+            },
+            token="tok-alpaka",
+        )
+        assert status == 200, http_direct_zero
+        assert cli_direct_zero == mcp_direct_zero == http_direct_zero
+        assert cli_direct_zero["resources"]["gpus"] == 0
 
         # Conflicting nonzero GPU override returns preset_locked everywhere.
         capsys.readouterr()
