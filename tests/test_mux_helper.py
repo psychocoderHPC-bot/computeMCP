@@ -19,6 +19,7 @@ import os
 import pathlib
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -973,6 +974,108 @@ async def test_raw_peer_requires_explicit_kind_and_handles_relay_and_typed():
         await relay.stop()
 
 
+async def test_raw_peer_reports_reset_instead_of_eof_when_relay_aborts():
+    async def _abort(reader, writer):
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_LINGER,
+                struct.pack("ii", 1, 0),
+            )
+        writer.close()
+
+    server = await asyncio.start_server(_abort, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    proc, peer, _version_body = await spawn_raw_helper(HELPER)
+    try:
+        await peer.send_version(version=3, min_version=3)
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        await peer.send_open(
+            13,
+            kind="relay",
+            job_id="reset-relay",
+            endpoint="127.0.0.1:%d" % port,
+        )
+        await peer.recv_until(FrameType.OPEN_OK)
+        await peer.recv_until(FrameType.CREDIT, 0)
+        await peer.send_credit(13, version=3)
+        while True:
+            frame = await peer.recv_frame()
+            if frame[3] == 13 and frame[1] in (
+                FrameType.EOF,
+                FrameType.RESET,
+            ):
+                break
+        assert frame[1] is FrameType.RESET
+        assert "relay read failed" in json.loads(frame[4])["reason"]
+    finally:
+        peer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_raw_peer_oversize_data_frame_closes_stream_for_reopen(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "oversize-data")
+    relay = await RelayServer(b"OVR:").start()
+    proc, peer, _version_body = await spawn_raw_helper(helper)
+    try:
+        await peer.send_version(
+            version=3, min_version=3, capabilities=["INSPECT"]
+        )
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        oversize = b"x" * (65536 + 1)
+
+        await peer.send_open(21, kind="INSPECT", request_id="oversize-typed")
+        await peer.recv_until(FrameType.OPEN_OK)
+        await peer.recv_until(FrameType.CREDIT, 0)
+        await peer.send_frame(FrameType.DATA, 21, oversize, version=3)
+        reset = await peer.recv_until(FrameType.RESET, 21)
+        assert "oversize DATA frame" in json.loads(reset[4])["reason"]
+        await peer.send_open(
+            21, kind="INSPECT", request_id="reopen-typed"
+        )
+        ok = await peer.recv_until(FrameType.OPEN_OK)
+        assert json.loads(ok[4])["stream_id"] == 21
+        await peer.send_frame(FrameType.RESET, 21, b"{}", version=3)
+
+        await peer.send_open(
+            23,
+            kind="relay",
+            job_id="oversize-relay",
+            endpoint=endpoint(relay),
+        )
+        await peer.recv_until(FrameType.OPEN_OK)
+        await peer.recv_until(FrameType.CREDIT, 0)
+        await peer.send_frame(FrameType.DATA, 23, oversize, version=3)
+        reset = await peer.recv_until(FrameType.RESET, 23)
+        assert "oversize DATA frame" in json.loads(reset[4])["reason"]
+        await peer.send_open(
+            23,
+            kind="relay",
+            job_id="reopen-relay",
+            endpoint=endpoint(relay),
+        )
+        ok = await peer.recv_until(FrameType.OPEN_OK)
+        assert json.loads(ok[4])["stream_id"] == 23
+        assert read_stub_calls(root) == []
+    finally:
+        peer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        await relay.stop()
+
+
 async def test_helper_bad_version_unknown_frame_and_bad_caps_fail_closed(tmp_path):
     bundle, helper, root = make_stub_bundle(tmp_path, "bad-proto")
     # Bad VERSION range fails the handshake without dispatching anything.
@@ -1022,6 +1125,71 @@ async def test_helper_bad_version_unknown_frame_and_bad_caps_fail_closed(tmp_pat
             proc.kill()
             await proc.wait()
     assert read_stub_calls(root) == []
+
+
+async def test_raw_peer_rejects_nonzero_control_header_stream_id():
+    # OPEN and CREDIT must carry stream id 0 in the header even if the body
+    # names a stream. Nonzero header ids fail the link instead of dispatching.
+    for frame_type, payload in (
+        (
+            FrameType.OPEN,
+            b'{"type":"OPEN","stream_id":5,"kind":"INSPECT","request_id":"r"}',
+        ),
+        (
+            FrameType.CREDIT,
+            b'{"type":"CREDIT","stream_id":5,"credit":1024}',
+        ),
+        (
+            FrameType.PING,
+            b'{"type":"PING"}',
+        ),
+        (
+            FrameType.PONG,
+            b'{"type":"PONG"}',
+        ),
+    ):
+        proc, peer, _body = await spawn_raw_helper(HELPER)
+        try:
+            await peer.send_version(
+                version=3, min_version=3, capabilities=sorted(TYPED_OPERATIONS)
+            )
+            await peer.send_ping()
+            await peer.recv_until(FrameType.PONG)
+            await peer.send_frame(frame_type, 5, payload, version=3)
+            returncode = await asyncio.wait_for(proc.wait(), TIMEOUT)
+            assert returncode != 0
+        finally:
+            peer.close()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    # Valid frames with header stream id 0 continue to work.
+    relay = await RelayServer(b"V3C:").start()
+    proc, peer, _body = await spawn_raw_helper(HELPER)
+    try:
+        await peer.send_version(
+            version=3, min_version=3, capabilities=sorted(TYPED_OPERATIONS)
+        )
+        await peer.send_open(5, kind="relay", job_id="job", endpoint=endpoint(relay))
+        ok = await peer.recv_until(FrameType.OPEN_OK)
+        assert json.loads(ok[4])["stream_id"] == 5
+        await peer.recv_until(FrameType.CREDIT, 0)
+        await peer.send_credit(5)
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        await peer.send_frame(FrameType.PONG, 0, b'{"type":"PONG"}', version=3)
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        await peer.send_frame(FrameType.RESET, 5, b"{}", version=3)
+    finally:
+        peer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        await relay.stop()
 
 
 async def test_typed_op_mismatch_and_oversize_request_fail_closed(tmp_path):
@@ -1323,6 +1491,9 @@ def test_request_timeout_malformed_payload_uses_transport_default():
     module = load_helper_module()
     assert module._request_timeout(b"not json") == module.TYPED_DEFAULT_TIMEOUT
     assert module._request_timeout(b"[]") == module.TYPED_DEFAULT_TIMEOUT
+    for op in ([], {}):
+        payload = json.dumps({"op": op}, separators=(",", ":")).encode()
+        assert module._request_timeout(payload) == module.TYPED_DEFAULT_TIMEOUT
 
 
 def test_bundled_mux_helper_is_python38_v3_and_in_bundle():

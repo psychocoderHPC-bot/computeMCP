@@ -259,6 +259,7 @@ case "$RUNTIME" in
     "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
+EFFECTIVE_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
 if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
     # provision.sh exports the resolved per-job home into the settings file;
     # direct v2 invocations without it must not fall back to a home beneath
@@ -272,6 +273,7 @@ if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
     else
         _V2_HOME_BASE="${STORAGE_ROOT}-homes/$DEPLOYMENT_ID"
     fi
+    EFFECTIVE_HOME_BASE="$_V2_HOME_BASE"
     case "$JOB_KIND" in
         shared) HOST_HOME="$_V2_HOME_BASE/shared" ;;
         private)
@@ -288,7 +290,7 @@ if [ "$V2_ENV" = 1 ]; then
         "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
         "$SSH_USER" "$CLEAN_IMAGE" "$IMAGE_DIGEST" "$ARCHITECTURE" \
         "$JOB_KIND" "$CLIENT_ID" "$HOST_HOME" "$IMAGE" "$BUILD_LOCATION" \
-        "$RUNTIME" "$STATE" "${COMPUTEMCP_HOME_BASE:-}" <<'PYLAYOUT'
+        "$RUNTIME" "$STATE" "$EFFECTIVE_HOME_BASE" <<'PYLAYOUT'
 import re
 import sys
 
@@ -324,12 +326,12 @@ def fail(message):
     home_base,
 ) = sys.argv[1:24]
 
-COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
-ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
-REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
-DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\Z")
+REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}\Z")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 
 
 def component(value, what):
@@ -656,7 +658,10 @@ has_vendor() {
     return 1
 }
 
-# Wait until a TCP endpoint serves an SSH banner; used by start.
+# Wait until a TCP endpoint serves an SSH banner; used by start.  One
+# wall-clock deadline bounds the whole wait, including reads: a server that
+# dribbles bytes without completing a valid banner cannot keep the read alive
+# past SSH_WAIT_SECONDS.
 wait_for_banner() {
     local HOST="$1" PORT="$2"
     python3 - "$HOST" "$PORT" "$SSH_WAIT_SECONDS" <<'PY'
@@ -666,19 +671,49 @@ import time
 
 host, port, timeout = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 deadline = time.monotonic() + timeout
-while time.monotonic() < deadline:
+
+
+def time_left():
+    return deadline - time.monotonic()
+
+
+while time_left() > 0:
     try:
-        with socket.create_connection((host, port), timeout=2) as conn:
-            with conn.makefile("rb") as stream:
-                for _ in range(20):
-                    line = stream.readline(4096)
+        with socket.create_connection(
+            (host, port), timeout=max(0.05, min(2.0, time_left()))
+        ) as conn:
+            buffer = b""
+            lines = 0
+            while time_left() > 0 and lines < 20:
+                conn.settimeout(max(0.05, min(2.0, time_left())))
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    if buffer.startswith(b"SSH-"):
+                        raise SystemExit(0)
+                    break
+                buffer += chunk
+                while lines < 20:
+                    newline = buffer.find(b"\n")
+                    if newline >= 0:
+                        line = buffer[:newline]
+                        buffer = buffer[newline + 1:]
+                    elif len(buffer) >= 4096:
+                        line = buffer[:4096]
+                        buffer = buffer[4096:]
+                    else:
+                        break
+                    lines += 1
                     if line.startswith(b"SSH-"):
                         raise SystemExit(0)
-                    if not line:
-                        break
     except OSError:
         pass
-    time.sleep(1)
+    left = time_left()
+    if left <= 0:
+        break
+    time.sleep(min(1.0, left))
 raise SystemExit("Container SSH server did not become ready on port %d" % port)
 PY
 }
@@ -686,10 +721,10 @@ PY
 install_authorized_key() {
     [ -n "${COMPUTEMCP_SSH_PUBLIC_KEY:-}" ] || {
         echo 'COMPUTEMCP_SSH_PUBLIC_KEY is required to install the SSH key.' >&2
-        exit 1
+        return 1
     }
     local KEY="$COMPUTEMCP_SSH_PUBLIC_KEY"
-    python3 - "$HOST_HOME" "$KEY" <<'PYKEY' || exit 1
+    python3 - "$HOST_HOME" "$KEY" <<'PYKEY' || return 1
 import os
 import secrets
 import stat
@@ -885,12 +920,19 @@ canonical_arch() {
 }
 
 # Canonicalize this node's architecture.  Honors COMPUTEMCP_NODE_ARCH when it
-# is a recognized token; otherwise falls back to ``uname -m``.
+# is a recognized token; an invalid override is ignored with a warning and
+# falls back to ``uname -m``.
 node_arch() {
-    local RAW="${COMPUTEMCP_NODE_ARCH:-}"
-    if [ -z "$RAW" ]; then
-        RAW="$(uname -m 2>/dev/null || true)"
+    local RAW="${COMPUTEMCP_NODE_ARCH:-}" NORMALIZED
+    if [ -n "$RAW" ]; then
+        NORMALIZED="$(canonical_arch "$RAW")"
+        if [ -n "$NORMALIZED" ]; then
+            printf '%s' "$NORMALIZED"
+            return 0
+        fi
+        echo "WARNING: ignoring invalid COMPUTEMCP_NODE_ARCH='$RAW'; using uname -m." >&2
     fi
+    RAW="$(uname -m 2>/dev/null || true)"
     canonical_arch "$RAW"
 }
 
@@ -968,16 +1010,16 @@ check_sandbox_arch() {
 # Apptainer runtime
 # ---------------------------------------------------------------------------
 apptainer_build() {
-    command -v apptainer >/dev/null
+    command -v apptainer >/dev/null || return 1
     # IMAGE was normalized above: a bare registry ref was prefixed with
     # docker:// and repeated prefixes were collapsed to one.  What remains
     # here is either a docker:// ref or an unsupported scheme/local path that
     # must be rejected rather than silently rewritten.
-    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a sandbox.' >&2; exit 1; }
-    [ "${IMAGE#docker://}" != "$IMAGE" ] || { echo 'Apptainer IMAGE must use docker://.' >&2; exit 2; }
+    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a sandbox.' >&2; return 1; }
+    [ "${IMAGE#docker://}" != "$IMAGE" ] || { echo 'Apptainer IMAGE must use docker://.' >&2; return 2; }
     if [ -e "$SANDBOX" ]; then
         echo "Sandbox exists; use configure/start, not build." >&2
-        exit 1
+        return 1
     fi
     local DEF
     DEF="$(mktemp)"
@@ -1045,15 +1087,26 @@ dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key
 chmod 600 /etc/dropbear/dropbear_ed25519_host_key
 CONTAINER_SETUP
 DEF
-    apptainer build --fakeroot --sandbox "$SANDBOX" "$DEF"
+    local BUILD_STATUS=0
+    apptainer build --fakeroot --sandbox "$SANDBOX" "$DEF" || BUILD_STATUS=$?
+    if [ "$BUILD_STATUS" -ne 0 ]; then
+        rm -f -- "$DEF"
+        trap - EXIT
+        if [ -n "$SANDBOX" ]; then
+            rm -rf -- "$SANDBOX"
+        fi
+        echo "Apptainer build failed (status $BUILD_STATUS); removed partial sandbox $SANDBOX." >&2
+        return "$BUILD_STATUS"
+    fi
     rm -f -- "$DEF"
     trap - EXIT
 }
 
 apptainer_configure() {
-    command -v apptainer >/dev/null
-    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
-    command -v python3 >/dev/null
+    command -v apptainer >/dev/null || return 1
+    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; return 1; }
+    command -v python3 >/dev/null || return 1
+    local CONFIGURE_STATUS=0
     # Edit the actual sandbox files, not Apptainer's runtime /etc/passwd mount.
     # No host account files are changed. Existing Ubuntu UID/GID are retained.
     # The pre-existing ``ubuntu`` account is renamed to the gateway's login
@@ -1063,7 +1116,7 @@ apptainer_configure() {
     # every downstream reference (home, shell, authorized_keys, startscript)
     # follows the renamed account.  The emitted account line goes to stderr so
     # the helper keeps stdout clean for the gateway's ENDPOINT parse.
-    python3 - "$SANDBOX" "$CONTAINER_PORT" "$SSH_USER" >&2 <<'CONFIGURE'
+    python3 - "$SANDBOX" "$CONTAINER_PORT" "$SSH_USER" >&2 <<'CONFIGURE' || CONFIGURE_STATUS=$?
 import os
 import re
 import shutil
@@ -1303,8 +1356,10 @@ exec env -u LD_PRELOAD -u FAKEROOTKEY FAKEROOTDONTTRYCHOWN=1 \\
 ''' % (home,), 0o755)
 print(":".join(account))
 CONFIGURE
-
-    install_authorized_key
+    if [ "$CONFIGURE_STATUS" -ne 0 ]; then
+        return "$CONFIGURE_STATUS"
+    fi
+    install_authorized_key || return $?
     echo "Configured sandbox $SSH_USER account and authorized_keys." >&2
 }
 
@@ -1846,12 +1901,20 @@ docker_create_container() {
 }
 
 docker_endpoint() {
-    local MAPPING
-    MAPPING="$("${DOCKER_CMD[@]}" container port "$NAME" "$CONTAINER_PORT/tcp")"
-    [[ "$MAPPING" =~ ^127\.0\.0\.1:([0-9]+)$ ]] || {
-        echo "Unexpected SSH mapping for $NAME: $MAPPING" >&2
-        exit 1
+    local MAPPING PORT
+    MAPPING="$("${DOCKER_CMD[@]}" container port "$NAME" "$CONTAINER_PORT/tcp")" || {
+        echo "Could not resolve SSH port for $NAME." >&2
+        return 1
     }
+    [[ "$MAPPING" =~ ^127\.0\.0\.1:([1-9][0-9]*)$ ]] || {
+        echo "Unexpected SSH mapping for $NAME: $MAPPING" >&2
+        return 1
+    }
+    PORT="${BASH_REMATCH[1]}"
+    if (( 10#$PORT > 65535 )); then
+        echo "Unexpected SSH mapping for $NAME: $MAPPING" >&2
+        return 1
+    fi
     printf '%s\n' "$MAPPING"
 }
 
@@ -1886,6 +1949,7 @@ docker_update_limits() {
 }
 
 docker_ensure_started() {
+    if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
     local EXISTED=false STARTED_NOW=false
     if docker_exists; then
         docker_check_owner
@@ -2245,13 +2309,13 @@ if not all(new_fields):
         "build manifest v2 requires COMPUTEMCP_BUILD_REVISION, "
         "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION"
     )
-if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", build_revision):
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", build_revision):
     raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
 for label, value in (
     ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
     ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
 ):
-    if not re.match(r"^sha256:[0-9a-f]{8,128}$", value):
+    if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", value):
         raise SystemExit("invalid %s" % label)
 
 
@@ -2259,7 +2323,7 @@ def source_identity():
     if root_mode == "clean":
         ref = clean_image or ""
         digest = image_digest or None
-        verified = bool(digest and re.match(r"^sha256:[0-9a-f]{64}$", digest))
+        verified = bool(digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
         return {
             "kind": "clean-sif",
             "ref": ref,
@@ -2267,7 +2331,7 @@ def source_identity():
             "verified": verified,
         }
     ref = image or ""
-    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    match = re.search(r"@sha256:([0-9a-f]{64})\Z", ref)
     if match:
         return {
             "kind": "oci-digest",
@@ -2382,6 +2446,14 @@ if not all(new_fields):
         "build manifest v2 requires COMPUTEMCP_BUILD_REVISION, "
         "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION"
     )
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", build_revision):
+    raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
+for label, value in (
+    ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
+    ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
+):
+    if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", value):
+        raise SystemExit("invalid %s" % label)
 if os.path.islink(path):
     raise SystemExit("deployment manifest is a symlink: %s" % path)
 try:
@@ -2426,7 +2498,7 @@ def source_identity():
         ref = clean_image or ""
         digest = image_digest or None
         verified = bool(
-            digest and re.match(r"^sha256:[0-9a-f]{64}$", digest)
+            digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
         )
         return {
             "kind": "clean-sif",
@@ -2435,7 +2507,7 @@ def source_identity():
             "verified": verified,
         }
     ref = image or ""
-    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    match = re.search(r"@sha256:([0-9a-f]{64})\Z", ref)
     if match:
         return {
             "kind": "oci-digest",
@@ -2587,6 +2659,11 @@ def _runtime_pid_state():
     for entry in entries:
         if not entry.endswith(".pid"):
             continue
+        # dropbear.pid is written inside the container PID namespace; its
+        # numeric PID does not identify a host process and must not be probed
+        # with kill(0) on the host.
+        if entry == "dropbear.pid":
+            continue
         path = os.path.join(runtime, entry)
         if os.path.islink(path) or not os.path.isfile(path):
             continue
@@ -2634,9 +2711,14 @@ try:
             listed = _instance_listed()
             if listed is True:
                 alive = True
-            else:
+            elif listed is False:
                 alive = False
                 runtime_dead = True
+            else:
+                # Runtime pid is gone but the instance list could not be
+                # observed (timeout or non-zero status).  Fail closed and keep
+                # the lock holder alive until stop resolves the state.
+                alive = None
         else:
             listed = _instance_listed()
             if listed is True:
@@ -2840,15 +2922,15 @@ v2_clean_verify_account() {
         fi
     fi
     BIN="$(command -v apptainer || true)"
-    [ -n "$BIN" ] || { echo 'apptainer not found.' >&2; exit 1; }
+    [ -n "$BIN" ] || { echo 'apptainer not found.' >&2; return 1; }
     if ! UID_OUT="$(run_bounded "$BIN" exec --fakeroot --containall "$BASE" /bin/sh -c 'exec id -u "$1"' sh "$SSH_USER" 2>/dev/null)"; then
         echo "Prepared clean image does not support container account '$SSH_USER'." >&2
-        exit 1
+        return 1
     fi
     UID_OUT="$(printf '%s\n' "$UID_OUT" | sed -n '$p' | tr -d '[:space:]')"
     if ! [[ "$UID_OUT" =~ ^[0-9]+$ ]] || [ "$UID_OUT" = 0 ]; then
         echo "Prepared clean image account '$SSH_USER' is not a non-root account." >&2
-        exit 1
+        return 1
     fi
 }
 
@@ -2899,7 +2981,7 @@ v2_clean_configure() {
             echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
             exit 1
         }
-        v2_clean_verify_account "$BASE"
+        v2_clean_verify_account "$BASE" || exit 1
     else
         local STAGE
         STAGE="$(mktemp -d "$ENVIRONMENT_DIR/images/.staging-$GENERATION.XXXXXX")"
@@ -2956,7 +3038,7 @@ v2_clean_start() {
         echo "Clean base digest mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
         exit 1
     fi
-    v2_clean_verify_account "$BASE"
+    v2_clean_verify_account "$BASE" || exit 1
     test -s "$HOST_HOME/.ssh/authorized_keys" || {
         echo "Missing authorized_keys; run configure first." >&2
         exit 1
@@ -3085,10 +3167,39 @@ v2_fakeroot_start() {
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }
 
+v2_validate_docker_manifest() {
+    if [ -e "$IMAGE_DIR/manifest.json" ] || [ -L "$IMAGE_DIR/manifest.json" ]; then
+        v2_verify_manifest || {
+            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+            exit 1
+        }
+    fi
+}
+
 v2_ensure_docker_manifest() {
     ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
     ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
     v2_ensure_manifest
+}
+
+published_container_port() {
+    local PORT_VALUE=""
+    if [ -s "$STATE/container.port" ]; then
+        PORT_VALUE="$(head -n 1 "$STATE/container.port" 2>/dev/null || true)"
+    fi
+    if ! { [[ "$PORT_VALUE" =~ ^[0-9]+$ ]] &&
+           (( PORT_VALUE >= 1 && PORT_VALUE <= 65535 )); }; then
+        if [ -s "$STATE/container.endpoint" ]; then
+            local ENDPOINT_VALUE
+            ENDPOINT_VALUE="$(head -n 1 "$STATE/container.endpoint" 2>/dev/null || true)"
+            PORT_VALUE="${ENDPOINT_VALUE##*:}"
+        fi
+    fi
+    if ! { [[ "$PORT_VALUE" =~ ^[0-9]+$ ]] &&
+           (( PORT_VALUE >= 1 && PORT_VALUE <= 65535 )); }; then
+        return 1
+    fi
+    printf '%s\n' "$PORT_VALUE"
 }
 
 # ---------------------------------------------------------------------------
@@ -3145,7 +3256,16 @@ case "$RUNTIME" in
                 else
                     [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
                 fi
-                printf 'ENDPOINT 127.0.0.1:%s\n' "$CONTAINER_PORT"
+                if ! ACTUAL_PORT="$(published_container_port)"; then
+                    if [[ "$CONTAINER_PORT" =~ ^[0-9]+$ ]] &&
+                       (( CONTAINER_PORT >= 1 && CONTAINER_PORT <= 65535 )); then
+                        ACTUAL_PORT="$CONTAINER_PORT"
+                    else
+                        echo "Container port was not published in $STATE/container.port (or $STATE/container.endpoint)." >&2
+                        exit 1
+                    fi
+                fi
+                printf 'ENDPOINT 127.0.0.1:%s\n' "$ACTUAL_PORT"
                 ;;
         esac
         ;;
@@ -3154,19 +3274,22 @@ case "$RUNTIME" in
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in
             build)
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
                 docker_exists && { docker_check_owner; echo "STOP: $NAME already exists; use update." >&2; exit 1; }
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 docker_build_image
                 docker_create_container
-                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 echo "Created $NAME. Run start to launch it." >&2
                 ;;
             configure)
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 if docker_exists; then docker_check_owner; fi
                 install_authorized_key
-                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 echo "Configured SSH public key in $HOST_HOME." >&2
                 ;;
             update)
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
                 docker_exists || { echo 'No container to update; use build first.' >&2; exit 1; }
                 docker_check_owner
                 docker_install_entrypoint
@@ -3180,8 +3303,15 @@ case "$RUNTIME" in
             shell)      docker_ensure_started; exec "${DOCKER_CMD[@]}" exec -it --user "$SSH_USER" --workdir "/home/$SSH_USER" "$NAME" /usr/local/bin/computemcp-shell -l ;;
             fingerprint) docker_ensure_started; exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub ;;
             endpoint)
-                docker_exists && docker_check_owner
-                printf 'ENDPOINT %s\n' "$(docker_endpoint)"
+                docker_exists || {
+                    echo "No container to query for $NAME; use build/start first." >&2
+                    exit 1
+                }
+                docker_check_owner
+                if ! ENDPOINT_VALUE="$(docker_endpoint)"; then
+                    exit 1
+                fi
+                printf 'ENDPOINT %s\n' "$ENDPOINT_VALUE"
                 ;;
         esac
         ;;

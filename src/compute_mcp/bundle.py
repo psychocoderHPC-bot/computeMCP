@@ -3742,12 +3742,39 @@ class TransportClient:
     def _mux_multiplexer(mux):
         return getattr(mux, "mux", mux)
 
+    @classmethod
+    def _mux_transport_closed(cls, mux) -> bool:
+        if mux is None:
+            return True
+        transport_ok = getattr(mux, "is_alive", None)
+        if callable(transport_ok) and not transport_ok():
+            return True
+        multiplexer = cls._mux_multiplexer(mux)
+        for candidate in (mux, multiplexer):
+            if candidate is None:
+                continue
+            closed = getattr(candidate, "closed", None)
+            if callable(closed):
+                closed = closed()
+            if closed is True:
+                return True
+        return False
+
+    @staticmethod
+    def _connection_is_closed(connection) -> bool:
+        if connection is None:
+            return False
+        is_closed = getattr(connection, "is_closed", None)
+        if callable(is_closed) and is_closed():
+            return True
+        closed = getattr(connection, "closed", None)
+        if callable(closed):
+            closed = closed()
+        return closed is True
+
     def _mux_state(self, target):
         mux = self._resolve_mux(target)
-        if mux is None:
-            return None, None, "route_not_connected"
-        transport = getattr(mux, "is_alive", None)
-        if callable(transport) and not transport():
+        if mux is None or self._mux_transport_closed(mux):
             return None, None, "route_not_connected"
         multiplexer = self._mux_multiplexer(mux)
         negotiated = getattr(multiplexer, "negotiated_version", None)
@@ -3816,8 +3843,7 @@ class TransportClient:
             )
         mux = self._resolve_mux(target)
         if mux is not None:
-            transport_ok = getattr(mux, "is_alive", None)
-            if callable(transport_ok) and not transport_ok():
+            if self._mux_transport_closed(mux):
                 return CapabilitySet(
                     **base,
                     operations=frozenset(),
@@ -4492,6 +4518,21 @@ class TransportClient:
                     expected_request_id=request_id,
                     max_bytes=self._max_response_bytes,
                 )
+            if isinstance(response, Mapping):
+                try:
+                    encoded_response = json.dumps(
+                        dict(response),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                except (TypeError, ValueError):
+                    return _reject("malformed_response", status="inconclusive")
+                return _parse_remote_response(
+                    encoded_response,
+                    expected_request_id=request_id,
+                    max_bytes=self._max_response_bytes,
+                )
             return _parse_remote_mapping(
                 response, expected_request_id=request_id
             )
@@ -4508,8 +4549,7 @@ class TransportClient:
         timeout: float | None,
         bucket: str,
     ) -> RemoteResult:
-        transport_ok = getattr(mux, "is_alive", None)
-        if callable(transport_ok) and not transport_ok():
+        if self._mux_transport_closed(mux):
             return _reject("route_not_connected", status="unavailable")
         multiplexer = self._mux_multiplexer(mux)
         negotiated = getattr(multiplexer, "negotiated_version", None)
@@ -4648,6 +4688,8 @@ class TransportClient:
     ) -> RemoteResult:
         connection = self._resolve_connection(target)
         if connection is None and self._helper_runner is None:
+            return _reject("route_not_connected", status="unavailable")
+        if self._connection_is_closed(connection):
             return _reject("route_not_connected", status="unavailable")
         deploy_dir = self._resolve_deploy_dir(target)
         if not deploy_dir or not str(deploy_dir).startswith("/") or any(

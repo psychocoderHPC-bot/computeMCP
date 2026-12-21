@@ -1120,6 +1120,21 @@ def test_canonical_plan_accepts_supported_sbatch_option_and_verifies():
     verify_rendered_plan(plan, plan.rendered)
 
 
+def test_canonical_preview_rejects_mem_per_gpu_with_mapped_memory_per_node():
+    raw = _canonical_example_a_raw()
+    cfg = parse_config(raw)
+    target = cfg.targets["rosi"]
+    bad_sbatch = replace(
+        target.slurm.sbatch,
+        options={**target.slurm.sbatch.options, "mem-per-gpu": "4G"},
+    )
+    bad_target = replace(
+        target, slurm=replace(target.slurm, sbatch=bad_sbatch)
+    )
+    with pytest.raises(ConfigError, match="mem-per-gpu.*conflicts|conflicts.*memory-per-node"):
+        compute_plan(bad_target)
+
+
 def test_canonical_preview_and_verify_reject_unsupported_sbatch_option():
     raw = _canonical_example_a_raw()
     cfg = parse_config(raw)
