@@ -306,9 +306,11 @@ class DraftRevision:
     status: Literal["complete", "incomplete", "expired", "revoked"]
     tested_shapes: tuple[str, ...] = ()
     unresolved: tuple[str, ...] = ()
+    nodes: int | None = None
+    resources: Mapping[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "draft_id": self.draft_id,
             "revision": self.revision,
             "expires_at": self.expires_at,
@@ -324,6 +326,11 @@ class DraftRevision:
             "tested_shapes": list(self.tested_shapes),
             "unresolved": list(self.unresolved),
         }
+        if self.nodes is not None:
+            payload["nodes"] = self.nodes
+        if self.resources is not None:
+            payload["resources"] = dict(self.resources)
+        return payload
 
 
 def _normalize_estimated_start(value: object) -> int | None:
@@ -357,6 +364,8 @@ class SchedulerTestResult:
     submitted: Literal[False] = False
     resources_allocated: Literal[False] = False
     authorization_guaranteed: Literal[False] = False
+    nodes: int | None = None
+    resources: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if self.status not in (
@@ -391,7 +400,7 @@ class SchedulerTestResult:
             )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "status": self.status,
             "policy_valid": bool(self.policy_valid),
             "submitted": False,
@@ -403,6 +412,11 @@ class SchedulerTestResult:
             "plan_digest": self.plan_digest,
             "diagnostics": [dict(entry) for entry in self.diagnostics],
         }
+        if self.nodes is not None:
+            payload["nodes"] = self.nodes
+        if self.resources is not None:
+            payload["resources"] = dict(self.resources)
+        return payload
 
 
 class InstallerError(Exception):
@@ -523,9 +537,16 @@ def _coerce_now(now: object) -> float:
         return time.time()
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise _invalid("now must be a finite epoch timestamp")
-    value = float(now)
+    try:
+        value = float(now)
+    except OverflowError as exc:
+        raise _invalid("now must be a finite epoch timestamp") from exc
     if not math.isfinite(value):
         raise _invalid("now must be a finite epoch timestamp")
+    try:
+        time.gmtime(value)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise _invalid("now is outside the supported timestamp range") from exc
     return value
 
 
@@ -714,6 +735,25 @@ def _preset_alias_names(snapshot: PolicySnapshot) -> set[str]:
     return names
 
 
+def _raw_preset_target(raw_presets: Mapping, alias: str) -> object:
+    """Resolve the root target of a raw preset definition through ``inherits``."""
+    seen: set[str] = set()
+    current = alias
+    while current not in seen and len(seen) < 16:
+        seen.add(current)
+        raw_def = raw_presets.get(current)
+        if not isinstance(raw_def, Mapping):
+            return None
+        target = raw_def.get("target")
+        if isinstance(target, str) and target:
+            return target
+        inherits = raw_def.get("inherits")
+        if not isinstance(inherits, str) or not inherits:
+            return None
+        current = inherits
+    return None
+
+
 def _client_preset_alias_authorized(
     snapshot: PolicySnapshot, principal: str, alias: str
 ) -> bool:
@@ -747,15 +787,38 @@ def _client_preset_alias_authorized(
     config = getattr(snapshot, "config", None)
     resolved_target: object = None
     config_defs = getattr(config, "preset_definitions", None)
-    if isinstance(config_defs, Mapping) and alias in config_defs:
-        resolved_target = getattr(config_defs[alias], "target", None)
+    has_config_definition = (
+        isinstance(config_defs, Mapping) and alias in config_defs
+    )
+    if has_config_definition:
+        definition = config_defs[alias]
+        direct_target = getattr(definition, "target", None)
+        if direct_target is None and isinstance(definition, Mapping):
+            direct_target = definition.get("target")
+        if isinstance(direct_target, str) and direct_target:
+            resolved_target = direct_target
+        else:
+            from .presets import resolve_preset_definitions
+
+            try:
+                resolved_defs = resolve_preset_definitions(config_defs)
+            except Exception:  # noqa: BLE001 - fail closed on broken definitions
+                return False
+            resolved = (
+                resolved_defs.get(alias)
+                if isinstance(resolved_defs, Mapping)
+                else None
+            )
+            resolved_target = getattr(resolved, "target", None)
     raw = getattr(config, "raw", None)
-    if resolved_target is None and isinstance(raw, Mapping):
+    if (
+        not has_config_definition
+        and not isinstance(resolved_target, str)
+        and isinstance(raw, Mapping)
+    ):
         raw_presets = raw.get("presets")
         if isinstance(raw_presets, Mapping):
-            raw_def = raw_presets.get(alias)
-            if isinstance(raw_def, Mapping):
-                resolved_target = raw_def.get("target")
+            resolved_target = _raw_preset_target(raw_presets, alias)
     if not isinstance(resolved_target, str) or not resolved_target:
         return False
     max_jobs: object = None
@@ -891,7 +954,16 @@ def _normalize_overrides(overrides: object) -> dict[str, object]:
             raise _invalid("unsupported override field")
         value = overrides[key]
         if key in ("nodes", "gpus-per-node", "cpus-per-node"):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _invalid(f"override {key!r} must be an integer")
+            if key == "gpus-per-node":
+                # Zero is structurally valid for CPU-only hardware/presets;
+                # the planner/gateway decides whether the plan is CPU-only.
+                if value < 0:
+                    raise _invalid(
+                        "override 'gpus-per-node' must be a non-negative integer"
+                    )
+            elif value <= 0:
                 raise _invalid(f"override {key!r} must be a positive integer")
             normalized[key] = value
         elif key == "mem-per-node":
@@ -1377,6 +1449,7 @@ def _source_revision_for(
         "connect_command_timeout": target_config.connect_command_timeout,
         "connect_command_mode": target_config.connect_command_mode,
         "auto_connect": bool(target_config.auto_connect),
+        "route_control": target_config.route_control,
         "connect_backoff_initial": target_config.connect_backoff_initial,
         "connect_backoff_max": target_config.connect_backoff_max,
         "root_mode": target_config.root_mode,
@@ -1480,7 +1553,7 @@ def _require_current_source_revision(
 
 
 def _toml_quote(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _toml_key(key: str) -> str:
@@ -1547,10 +1620,9 @@ def _clean_stage_options(
 ) -> dict[str, object]:
     if not isinstance(options, Mapping):
         return {}
-    from .allocation import manual_resource_owners
+    from .allocation import manual_resource_family_keys
 
-    owners = manual_resource_owners(options)
-    owned = set(owners.values())
+    owned = manual_resource_family_keys(options)
     cleaned: dict[str, object] = {}
     for key, value in options.items():
         name = str(key)
@@ -2227,6 +2299,24 @@ def _shape_label(plan: EffectivePlan) -> str:
     )
 
 
+def _resolved_resources(plan: EffectivePlan | None) -> dict[str, int] | None:
+    """Sanitized resource vector of a resolved effective plan."""
+    if plan is None:
+        return None
+    resources = getattr(plan, "resources", None)
+    if resources is None:
+        return None
+    values: dict[str, int] = {}
+    for attr in ("nodes", "gpus", "cpus", "memory_mib"):
+        raw = getattr(resources, attr, None)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            return None
+        values[attr] = raw
+    if values["nodes"] <= 0:
+        return None
+    return values
+
+
 def _is_gpu_representation_rejection(evidence: Mapping[str, object] | None) -> bool:
     if not isinstance(evidence, Mapping):
         return False
@@ -2894,7 +2984,7 @@ def _v2_candidate_render_context(
         algos = list(source_target_config.host_key_algorithms)
         cred_full["host_key_algorithms"] = algos
         cred_public["host_key_algorithms"] = algos
-    if source_target_config.host_key_check != "on":
+    if source_target_config.host_key_check != "off":
         cred_full["host_key_check"] = source_target_config.host_key_check
         cred_public["host_key_check"] = source_target_config.host_key_check
     if (
@@ -2989,6 +3079,46 @@ def _v2_candidate_render_context(
             )
         if source_target_config.interactive_auth:
             items.append(("interactive_auth", True))
+        if source_target_config.route_control != "client":
+            items.append(("route_control", source_target_config.route_control))
+        if source_target_config.agent:
+            items.append(
+                (
+                    "agent",
+                    [
+                        {"agent": agent_name, "model": model}
+                        for agent_name, model in source_target_config.agent
+                    ],
+                )
+            )
+        if source_target_config.close_command_timeout != 120.0:
+            items.append(
+                (
+                    "close_command_timeout",
+                    source_target_config.close_command_timeout,
+                )
+            )
+        if source_target_config.connect_command_timeout != 120.0:
+            items.append(
+                (
+                    "connect_command_timeout",
+                    source_target_config.connect_command_timeout,
+                )
+            )
+        if source_target_config.connect_backoff_initial != 1.0:
+            items.append(
+                (
+                    "connect_backoff_initial",
+                    source_target_config.connect_backoff_initial,
+                )
+            )
+        if source_target_config.connect_backoff_max != 60.0:
+            items.append(
+                (
+                    "connect_backoff_max",
+                    source_target_config.connect_backoff_max,
+                )
+            )
         if source_target_config.node_info:
             items.append(("node_info", list(source_target_config.node_info)))
         if cluster_id is not None:
@@ -3645,6 +3775,7 @@ def _map_remote_result(
     plan_digest: str,
     now: float,
     expected_parser_version: str | None = None,
+    resources: Mapping[str, object] | None = None,
 ) -> SchedulerTestResult:
     if expected_parser_version is not None:
         parser_version = _json_attr(result, "parser_version", None)
@@ -3654,6 +3785,7 @@ def _map_remote_result(
                 plan_digest=plan_digest,
                 now=now,
                 code="unsupported_capability",
+                resources=resources,
             )
     status_raw = _json_attr(result, "status", None)
     status = status_raw if isinstance(status_raw, str) else "inconclusive"
@@ -3680,7 +3812,18 @@ def _map_remote_result(
         diagnostics=diagnostics,
         estimated_start=estimated_start,
         estimate_status=estimate_status,
+        nodes=_resource_nodes(resources),
+        resources=resources,
     )
+
+
+def _resource_nodes(resources: Mapping[str, object] | None) -> int | None:
+    if not isinstance(resources, Mapping):
+        return None
+    nodes = resources.get("nodes")
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 0:
+        return None
+    return nodes
 
 
 def _test_result_evidence(result: SchedulerTestResult) -> dict[str, object]:
@@ -3708,6 +3851,7 @@ def _test_result_from_code(
     plan_digest: str,
     now: float,
     code: str,
+    resources: Mapping[str, object] | None = None,
 ) -> SchedulerTestResult:
     return SchedulerTestResult(
         status=status,
@@ -3715,6 +3859,8 @@ def _test_result_from_code(
         tested_at=_iso(now),
         plan_digest=plan_digest,
         diagnostics=(MappingProxyType({"code": code}),),
+        nodes=_resource_nodes(resources),
+        resources=resources,
     )
 
 
@@ -4794,6 +4940,20 @@ class SlurmDraftService:
             tested_shapes=tested,
             full_operator=full_operator and not redact,
         )
+        raw_resources = rev.get("resolved_resources")
+        resolved_resources: Mapping[str, object] | None = None
+        if isinstance(raw_resources, Mapping):
+            nodes = raw_resources.get("nodes")
+            if (
+                not isinstance(nodes, bool)
+                and isinstance(nodes, int)
+                and nodes > 0
+            ):
+                resolved_resources = {
+                    str(key): value
+                    for key, value in raw_resources.items()
+                    if isinstance(value, int) and not isinstance(value, bool)
+                }
         return DraftRevision(
             draft_id=str(record["draft_id"]),
             revision=int(rev["revision"]),
@@ -4809,6 +4969,8 @@ class SlurmDraftService:
             status=status,  # type: ignore[arg-type]
             tested_shapes=tested,
             unresolved=artifacts.unresolved,
+            nodes=_resource_nodes(resolved_resources),
+            resources=resolved_resources,
         )
 
     # -- request builders / transport -------------------------------------
@@ -5472,6 +5634,7 @@ class SlurmDraftService:
                 "digest_payload": context["digest_payload"],
                 "render": context,
                 "spec": context["spec"],
+                "resolved_resources": _resolved_resources(preview_plan),
                 "status": status_base,
                 "blocking_unresolved": blocking,
                 "operator_unresolved": operator_resolved,
@@ -5958,6 +6121,7 @@ class SlurmDraftService:
             mode="test",
             **plan_kwargs,
         )
+        plan_resources = _resolved_resources(plan)
         rendered = plan.rendered
         transport = self._transport_for()
         if transport is None:
@@ -5972,6 +6136,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="operator_action_required",
+                resources=plan_resources,
             )
         allowed, expected_parser = await _capability_allows_test_async(
             transport,
@@ -5998,6 +6163,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="unsupported_capability",
+                resources=plan_resources,
             )
 
         defaults = self._draft_defaults(snapshot)
@@ -6106,6 +6272,7 @@ class SlurmDraftService:
             plan_digest=plan.plan_digest,
             now=when,
             expected_parser_version=expected_parser,
+            resources=plan_resources,
         )
         if mapped.status == "passed":
             try:
@@ -6127,6 +6294,7 @@ class SlurmDraftService:
                         plan_digest=plan.plan_digest,
                         now=when,
                         code="round_trip_mismatch",
+                        resources=plan_resources,
                     )
             except PolicyError:
                 mapped = _test_result_from_code(
@@ -6134,6 +6302,7 @@ class SlurmDraftService:
                     plan_digest=plan.plan_digest,
                     now=when,
                     code="round_trip_failed",
+                    resources=plan_resources,
                 )
         evidence = _test_result_evidence(mapped)
         with self._store.locked():
@@ -6208,6 +6377,7 @@ class SlurmDraftService:
             ),
             mode="test",
         )
+        plan_resources = _resolved_resources(plan)
         target_policy = _target_policy_for(snapshot, target)
         profile = target_policy.queues.get(plan.queue)
         if profile is None:
@@ -6230,6 +6400,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="operator_action_required",
+                resources=plan_resources,
             )
         allowed, expected_parser = await _capability_allows_test_async(
             transport,
@@ -6242,6 +6413,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="unsupported_capability",
+                resources=plan_resources,
             )
         defaults = self._draft_defaults(snapshot)
         attempt_limit, min_interval = _effective_test_limits(
@@ -6331,6 +6503,7 @@ class SlurmDraftService:
             plan_digest=plan.plan_digest,
             now=when,
             expected_parser_version=expected_parser,
+            resources=plan_resources,
         )
 
     def render_installer_artifacts(
