@@ -908,17 +908,23 @@ computeMCP_file_upload(target="myTargetHost", local_path="/tmp/build.tar.gz", re
 computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat", local_path="/tmp/results.dat")
 ```
 
-**Whole directory trees - also streamed per file:**
+**Whole directory trees - streamed as one tar or per file:**
 
 ```
+computeMCP_file_upload_tar(target="myTargetHost", local_path="/work/src", remote_path="/work/src")
 computeMCP_file_upload_tree(target="myTargetHost", local_path="/work/src", remote_path="/work/src")
 computeMCP_file_download(target="myTargetHost", remote_path="/work/build", local_path="/tmp/build", recursive=True)
 ```
 
-`computeMCP_file_upload_tree` mirrors a directory tree. It is incremental: re-run
-with `skip_existing=True` to send only files still missing remotely, and use
-`include=["*.cpp", "*.h"]` / `exclude=["build/*", "*.o"]` to filter.
-`computeMCP_file_download(..., recursive=True)` mirrors a remote tree to disk.
+`computeMCP_file_upload_tar` streams a plain tar of the local folder in one
+request and extracts it through one remote exec channel (`parents=True`
+creates the destination first). It creates no temporary archive file and
+rejects symlinks, devices, FIFOs, sockets and unsafe modes before upload; use
+it for a fast one-shot copy of a stable source tree. `computeMCP_file_upload_tree`
+mirrors a directory tree incrementally: re-run with `skip_existing=True` to
+send only files still missing remotely, and use `include=["*.cpp", "*.h"]` /
+`exclude=["build/*", "*.o"]` to filter. `computeMCP_file_download(..., recursive=True)`
+mirrors a remote tree to disk.
 
 - For `computeMCP_file_upload`/`computeMCP_file_download`, `local_path` is **in this
   container**, `remote_path` is **in the remote container**. Prefer these for
@@ -1002,6 +1008,7 @@ target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 | `computeMCP_file_read_base64(target, path, job_id?)` | Read binary file |
 | `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Write text/base64 |
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream upload (file or dir) |
+| `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | One-request streaming tar folder upload/extract |
 | `computeMCP_file_upload_tree(target, local_path, remote_path, skip_existing?, include?, exclude?, job_id?)` | Recursive incremental upload |
 | `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream download (file or dir) |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Change permissions |
@@ -1112,7 +1119,7 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   closed; only an operator can resolve trust or route-cluster state
   (`Gateway.adopt_pending_job_host_key` for an existing pending-trust job; no
   HTTP/CLI/MCP tool).
-- Use `computeMCP_file_upload`/`computeMCP_file_download` for large or binary files.
+- Use `computeMCP_file_upload`/`computeMCP_file_upload_tar`/`computeMCP_file_download` for large or binary files and folder trees.
 - Check egress before installing. If the target has internet, install there
   directly. Only when it does not, download the dependencies in this container,
   upload them with `computeMCP_file_upload*`, and install with

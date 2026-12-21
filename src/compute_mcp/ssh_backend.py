@@ -33,6 +33,7 @@ import asyncssh
 from . import mux as mux_module
 from .config import TargetConfig, container_login_user
 from .ssh_auth import AgentError, authentication_keys
+from .tar_stream import close_process
 
 log = logging.getLogger("compute_mcp.ssh")
 
@@ -2234,6 +2235,48 @@ class SSHBackend:
                     )
                 ) from exc
             raise SSHError(f"{self._conn_slot(conn)}remote command failed: {exc}") from exc
+
+    @contextlib.asynccontextmanager
+    async def process_session(
+        self,
+        conn: asyncssh.SSHClientConnection,
+        command: str,
+    ):
+        """Open one streaming exec channel and always clean it up.
+
+        ``create_process`` opens exactly one session channel on the existing
+        connection.  The yielded process is closed/killed on exit, including
+        cancellation, so a truncated upload never leaves a remote tar running.
+        """
+        try:
+            process = await conn.create_process(
+                command,
+                encoding=None,
+                request_pty=False,
+                stdin=asyncssh.PIPE,
+                stdout=asyncssh.PIPE,
+                stderr=asyncssh.PIPE,
+            )
+        except asyncssh.Error as exc:
+            if is_channel_open_error(exc):
+                await self.discard_connection(conn)
+                raise SSHError(
+                    _channel_open_message(
+                        f"{self._conn_slot(conn)}failed to open SSH session channel",
+                        exc,
+                    )
+                ) from exc
+            raise SSHError(
+                f"{self._conn_slot(conn)}remote command failed: {exc}"
+            ) from exc
+        except OSError as exc:
+            raise SSHError(
+                f"{self._conn_slot(conn)}remote command failed: {exc}"
+            ) from exc
+        try:
+            yield process
+        finally:
+            await close_process(process)
 
     async def run_helper(
         self,
