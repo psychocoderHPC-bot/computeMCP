@@ -10,10 +10,12 @@ semantic versioning.
 
 - Documentation for Apptainer fakeroot containers: non-root build commands
   such as parallel `nvcc` or `make -j` can fail with a libfakeroot SysV
-  semaphore error (`semop(1): encountered an error: Invalid argument`). The
+  semaphore error (`semop(1): encountered an error: Invalid argument`),
+  especially when a background build outlives its fakeroot parent shell. The
   skill, troubleshooting guide and root-mode documentation explain how to
   clear `LD_PRELOAD` and `FAKEROOT*` for the build command while keeping
-  fakeroot for package and ownership operations.
+  fakeroot for package and ownership operations, and how operators can
+  configure Apptainer rootless mode with `/etc/subuid` and `/etc/subgid`.
 
 ### Changed
 

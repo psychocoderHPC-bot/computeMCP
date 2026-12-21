@@ -837,6 +837,12 @@ Apptainer fakeroot containers export `LD_PRELOAD=libfakeroot-sysv.so` and
 fail with `semop(1): encountered an error: Invalid argument` from
 libfakeroot.
 
+The `faked` daemon can exit when its fakeroot parent shell exits, and
+fakeroot has known signal/daemon failure modes. A build started with `nohup`,
+`&`, or `disown` from a short-lived fakeroot command shell can lose its daemon
+and emit the same `semop` error. Keep the fakeroot parent alive by running
+builds in a persistent session, or clear the preload for the build command.
+
 Clear the preload for non-root build commands, for example:
 
 ```bash
@@ -847,6 +853,12 @@ cmake --build build -j
 Keep the fakeroot preload for `apt-get`, `dpkg`, `chown`, and other operations
 that depend on fake-root ownership. Do not pass `LD_PRELOAD` through a job
 `env` field. The policy rejects it.
+
+Operators can avoid the host fakeroot command entirely by configuring
+Apptainer rootless mode with `/etc/subuid` and `/etc/subgid` mappings for the
+account. Apptainer then maps the user directly and does not inject
+`libfakeroot`. Check the Apptainer startup message: `Using fakeroot command
+combined with root-mapped namespace` means rootless mappings are missing.
 
 ### Non-TTY stdin can block stdin-reading CLIs
 
