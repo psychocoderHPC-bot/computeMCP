@@ -4570,7 +4570,15 @@ class SlurmDraftService:
         normalized = _normalize_overrides(raw_overrides)
         if not isinstance(raw_overrides, Mapping) or dict(raw_overrides) != normalized:
             raise PolicyError("invalid_request", "draft overrides are not normalized")
-        _parse_walltime(spec.get("walltime"))
+        walltime_value = spec.get("walltime")
+        formatted_walltime, walltime_minutes = _parse_walltime(walltime_value)
+        if formatted_walltime != walltime_value:
+            raise PolicyError("invalid_request", "draft walltime is not normalized")
+        if "walltime_minutes" not in spec:
+            raise PolicyError("invalid_request", "draft walltime is inconsistent")
+        stored_minutes = spec.get("walltime_minutes")
+        if isinstance(stored_minutes, bool) or stored_minutes != walltime_minutes:
+            raise PolicyError("invalid_request", "draft walltime is inconsistent")
 
     def _verify_revision_integrity(
         self, record: Mapping[str, Any], rev: Mapping[str, Any]
@@ -4579,6 +4587,9 @@ class SlurmDraftService:
         digest = rev.get("digest")
         if not isinstance(render, Mapping) or not isinstance(digest, str):
             raise PolicyError("stale_draft", "draft revision is corrupted")
+        spec = render.get("spec")
+        if not isinstance(spec, Mapping):
+            raise PolicyError("stale_draft", "draft revision has been modified")
         if int(render.get("config_version", 0) or 0) != 2:
             raise PolicyError(
                 "stale_draft", "draft revision requires config-version = 2"
@@ -4600,8 +4611,8 @@ class SlurmDraftService:
             or render.get("queue_alias") != payload.get("queue_alias")
             or render.get("source_revision") != payload.get("source_revision")
             or str(render.get("policy_revision")) != str(payload.get("policy_revision"))
-            or render.get("spec", {}).get("overrides") != payload.get("overrides")
-            or render.get("spec", {}).get("walltime") != payload.get("walltime")
+            or spec.get("overrides") != payload.get("overrides")
+            or spec.get("walltime") != payload.get("walltime")
         ):
             raise PolicyError("stale_draft", "draft revision has been modified")
         if "config_version" in payload and render.get("config_version") != payload.get("config_version"):
@@ -6996,6 +7007,11 @@ def _stage_validate_candidate(
             raise InstallerError(
                 "validation_failed",
                 "candidate configuration does not pass the configuration loader",
+            ) from exc
+        except OSError as exc:
+            raise InstallerError(
+                "validation_failed",
+                "candidate configuration could not be read during validation",
             ) from exc
         if getattr(config, "config_version", 1) != CONFIG_VERSION_V2:
             raise InstallerError(

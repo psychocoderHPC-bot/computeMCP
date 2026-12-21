@@ -682,3 +682,102 @@ async def test_draft_preview_and_validate_reject_invalid_stored_overrides(
             now=env.clock.now(),
         )
     assert got.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize("bad_spec", [[], "invalid-spec", 7])
+async def test_draft_integrity_rejects_non_mapping_stored_spec(tmp_path, bad_spec):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-bad-spec",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    rev["render"]["spec"] = copy.deepcopy(bad_spec)
+    store.save(record)
+    with pytest.raises(PolicyError) as corrupted:
+        env.service.get(
+            "alpaka",
+            draft.draft_id,
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert corrupted.value.code == "stale_draft"
+
+
+def test_installer_preview_maps_loader_oserror_to_installer_error(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "loader-oserror"
+    root.mkdir()
+    config = inst.write_config(root)
+    revision = inst.current_revision(config)
+    before = config.read_bytes()
+    real_load = draft_module.load_config
+
+    def failing_load(path, *args, **kwargs):
+        if Path(path) != config:
+            raise PermissionError("injected unreadable include or token file")
+        return real_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module, "load_config", failing_load)
+    with pytest.raises(InstallerError) as failed:
+        installer_preview(
+            config,
+            inst.FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    assert failed.value.code == "validation_failed"
+    assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("walltime", "10"),
+        ("walltime_minutes", 11),
+    ],
+)
+async def test_draft_preview_rejects_noncanonical_or_inconsistent_walltime(
+    tmp_path, key, value
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-bad-walltime",
+        walltime="00:10:00",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    render = rev["render"]
+    render["spec"][key] = value
+    rev["spec"][key] = value
+    if key == "walltime":
+        rev["digest_payload"]["walltime"] = value
+        digest = draft_module._digest_value(rev["digest_payload"])
+        rev["digest"] = digest
+        render["digest"] = digest
+    store.save(record)
+    with pytest.raises(PolicyError) as invalid:
+        await env.service.validate_offline(
+            draft,
+            principal="alpaka",
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert invalid.value.code == "invalid_request"
