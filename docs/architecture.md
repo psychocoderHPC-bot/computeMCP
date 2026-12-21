@@ -676,9 +676,10 @@ Setup renders canonical quoted `"<MiB>M"` pool/partition/queue/test memory,
 positive client `resource_limits` memory as integer MiB, and zero
 pool-partition/client memory as `"0"`, rejects trailing
 slashes and non-canonical deployment paths while the loader normalizes one
-trailing slash, accepts only absolute or exact `$HOME`/`~` bundle deploy
-prefixes under the same canonical policy (rejecting `.`/`..`, `//`, root `/`
-and state overlap), quotes literal dotted identifiers, updates root `include` keys with a
+trailing slash, accepts exact `$HOME`/`~` prefixes for direct/non-Slurm
+`storage-root`/`home_base` (canonical Slurm requires concrete absolute paths)
+and absolute or `$HOME`/`~` bundle deploy prefixes under the same canonical
+policy (rejecting `.`/`..`, `//`, root `/` and state overlap), quotes literal dotted identifiers, updates root `include` keys with a
 TOML-aware rewrite preserving comments/quoting and multiline forms, and rolls
 back existing files when bootstrap fails (including `--force` and malformed
 token files). Client-append writers restore the original config on any

@@ -783,22 +783,39 @@ def _validate_absolute_path(value: str) -> str | None:
 
 
 def _validate_remote_path(value: str) -> str | None:
-    """Accept only an absolute safe path for deployment roots.
+    """Accept an absolute path or a leading ``$HOME``/``~`` reference.
 
-    ``container.storage-root`` and ``home_base`` must be absolute canonical
-    paths; ``$HOME``/``~`` expansion is limited to the bundle deploy directory
-    (see :func:`_validate_bundle_deploy_path`).  The filesystem root is
-    rejected as a storage root because the loader cannot derive a disjoint
-    default ``home_base`` from it.
+    Direct/non-Slurm targets resolve a leading ``$HOME``/``~`` on the target
+    host.  The loader still rejects symbolic roots for canonical Slurm targets,
+    where deployment paths must be concrete before scheduling.  The filesystem
+    root is rejected as a storage root because the loader cannot derive a
+    disjoint default ``home_base`` from it.
     """
-    message = _validate_absolute_path(value)
-    if message:
-        return message
-    if value == "/":
-        return (
-            "storage root must not be the filesystem root '/'; "
-            "choose a dedicated directory"
-        )
+    if not isinstance(value, str) or not value:
+        return "enter an absolute path or a $HOME/... reference"
+    if value.startswith("/"):
+        message = _validate_absolute_path(value)
+        if message:
+            return message
+        if value == "/":
+            return (
+                "storage root must not be the filesystem root '/'; "
+                "choose a dedicated directory"
+            )
+        return None
+    if not (
+        value == "$HOME"
+        or value.startswith("$HOME/")
+        or value == "~"
+        or value.startswith("~/")
+    ):
+        return "enter an absolute path or a $HOME/... reference"
+    if value.endswith("/"):
+        return "path must not end with a trailing slash"
+    try:
+        _validate_canonical_host_home(value, "path")
+    except ConfigError as exc:
+        return str(exc)
     return None
 
 
@@ -3396,20 +3413,6 @@ def render_target_block(
         )
     if answers.minimal:
         return render_minimal_target_block(answers)
-    if answers.home_base:
-        _validate_safe_absolute_path_text(
-            answers.home_base, what=f"target {answers.name!r} home_base"
-        )
-    if answers.container_storage_root:
-        _validate_safe_absolute_path_text(
-            answers.container_storage_root,
-            what=f"target {answers.name!r} container.storage-root",
-        )
-        if answers.container_storage_root == "/":
-            raise ConfigError(
-                f"target {answers.name!r} container.storage-root must not be "
-                "the filesystem root '/'"
-            )
     policy_fields = [
         name
         for name, present in (
@@ -3428,6 +3431,49 @@ def render_target_block(
         if present
     ]
     policy_active = bool(policy_fields)
+    slurm_configured = bool(
+        answers.use_slurm
+        or answers.node_cpus is not None
+        or answers.node_gpus is not None
+        or answers.node_memory
+        or answers.allocation_single
+        or answers.allocation_multi
+        or answers.allocation_max_nodes is not None
+        or answers.sbatch_partition
+        or answers.sbatch_time
+        or answers.sbatch_account
+        or answers.srun_cpu_bind
+        or policy_active
+    )
+    canonical_slurm = slurm_configured and bool(answers.queue_profiles)
+    if answers.home_base:
+        if canonical_slurm:
+            _validate_safe_absolute_path_text(
+                answers.home_base, what=f"target {answers.name!r} home_base"
+            )
+        else:
+            message = _validate_remote_path(answers.home_base)
+            if message:
+                raise ConfigError(
+                    f"target {answers.name!r} home_base: {message}"
+                )
+    if answers.container_storage_root:
+        if canonical_slurm:
+            _validate_safe_absolute_path_text(
+                answers.container_storage_root,
+                what=f"target {answers.name!r} container.storage-root",
+            )
+            if answers.container_storage_root == "/":
+                raise ConfigError(
+                    f"target {answers.name!r} container.storage-root must not be "
+                    "the filesystem root '/'"
+                )
+        else:
+            message = _validate_remote_path(answers.container_storage_root)
+            if message:
+                raise ConfigError(
+                    f"target {answers.name!r} container.storage-root: {message}"
+                )
     bare_native = not answers.container_runtime and not answers.bundle
     if answers.native_access and (answers.container_runtime or answers.bundle):
         raise ConfigError(
@@ -3607,20 +3653,6 @@ def render_target_block(
                 value = "ubuntu:24.04"
             container_entries.append((key, value, hint))
         lines += _commented_defaults(container_entries, skip=tuple(container_active))
-    slurm_configured = bool(
-        answers.use_slurm
-        or answers.node_cpus is not None
-        or answers.node_gpus is not None
-        or answers.node_memory
-        or answers.allocation_single
-        or answers.allocation_multi
-        or answers.allocation_max_nodes is not None
-        or answers.sbatch_partition
-        or answers.sbatch_time
-        or answers.sbatch_account
-        or answers.srun_cpu_bind
-        or policy_active
-    )
     if slurm_configured and not answers.queue_profiles:
         # Comments-only v2 Slurm defaults: the active target stays non-Slurm
         # (loadable) until the operator uncomments a coherent queue block.

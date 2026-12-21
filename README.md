@@ -94,14 +94,16 @@ preceding answer excludes them:
    this target on gateway start?`.
 5. **Container**: `Configure the development container?` (**Yes**). Accept
    defaults or edit: `Container runtime` (`apptainer`), `Storage root`
-   (`/scratch/USER/computemcp`; canonical absolute path, `$HOME`/`~` are
-   rejected), `Base image` (`docker://ubuntu:24.04` for Apptainer,
-   `ubuntu:24.04` for Docker), `GPU vendors` (blank for CPU-only).
+   (`/scratch/USER/computemcp`; canonical absolute path; direct/non-Slurm
+   targets also accept a `$HOME`/`~` prefix, while canonical Slurm targets
+   require concrete absolute paths), `Base image` (`docker://ubuntu:24.04`
+   for Apptainer, `ubuntu:24.04` for Docker), `GPU vendors` (blank for
+   CPU-only).
 6. **Bundle**: `Should the gateway build and start this container?` (**Yes**
    when tunnel transport and a public identity are available). The bundle
    deploy directory prompt is skipped when the storage root is set; otherwise
-   it asks `Bundle deploy directory` (`$HOME/computemcp/bundle`, the one path
-   field that accepts `$HOME`/`~`). It then asks `Pre-provision shell lines
+   it asks `Bundle deploy directory` (`$HOME/computemcp/bundle`; accepts
+   absolute or `$HOME`/`~` prefixes). It then asks `Pre-provision shell lines
    (one line; separate multiple commands with commas)`: put all commands on
    one answer line separated by commas and press Enter only after the full
    list. Do not press Enter between commands. Example:
@@ -235,8 +237,10 @@ commands or a JSON array string; a line with `;` stays one shell line.
 
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
 `systems/myTargetHost.toml` (entry-only `config-version = 2`; include fragments
-never carry it), then exits. It validates canonical deployment paths (rejecting
-a trailing slash that the loader normalizes), renders memory as canonical
+never carry it), then exits. It validates deployment paths with the canonical
+policy (rejecting a trailing slash that the loader normalizes; direct/non-Slurm
+targets accept `$HOME`/`~` prefixes while canonical Slurm requires concrete
+absolute roots), renders memory as canonical
 quoted `"<MiB>M"` whole-MiB strings and zero pool-partition/client
 `resource_limits` memory as `"0"`, quotes literal dotted identifiers, and rolls
 back pre-existing config/token/operator/target files to their prior content and
@@ -1170,9 +1174,12 @@ partition.
   `host_home`, deploy, environment, image and writable paths and reject state
   containing the storage root; setup/add-target default `home_base` to
   `/scratch/USER/computemcp-homes`.
-  Canonical `storage-root`/`home_base` reject non-canonical paths including
-  `$HOME`/`~` (the loader normalizes one trailing slash, setup rejects it),
-  `bundle.deploy-dir` accepts an absolute or exact `$HOME`/`~` prefix under the
+  Direct/non-Slurm `storage-root`/`home_base` accept absolute paths or exact
+  `$HOME`/`~` prefixes under the canonical policy (the remote shell helpers
+  expand them to the physical target home), while canonical Slurm
+  `storage-root`/`home_base` reject `$HOME`/`~`; the loader normalizes one
+  trailing slash and setup rejects it. `bundle.deploy-dir` accepts an absolute
+  or exact `$HOME`/`~` prefix under the
   same canonical policy (rejecting `.`/`..`/`//`, root `/` and state overlap),
   is validated at config load/bundle layout and protected from homes (bundle
   resolution rechecks the deploy layout fail-closed; the direct provision shell

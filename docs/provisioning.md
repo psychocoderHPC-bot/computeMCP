@@ -566,7 +566,7 @@ or manual). Keys:
 | Key | Type | Notes |
 | --- | --- | --- |
 | `runtime` | `"apptainer"` or `"docker"` | Required when the block is present. |
-| `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (not inside this root); a root `/` storage root cannot derive a default home (the policy fallback rejects it without an explicit `home_base`), and runtime helpers reject a state directory containing the storage root. |
+| `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. Canonical Slurm targets require an absolute safe path (no `$HOME`/`~`); direct/non-Slurm targets also accept exact `$HOME`/`~` prefixes expanded on the target host. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (not inside this root); a root `/` (or bare `$HOME`/`~`) storage root cannot derive a default home (the policy fallback rejects it without an explicit `home_base`), and runtime helpers reject a state directory containing the storage root. |
 | `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker. |
 | `gpus` | string array | Subset of `nvidia`, `amd`, `intel`. Missing device nodes are reported and skipped. |
 | `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. On all v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) it must not equal or overlap (either direction) the storage root, environment/image/writable, state or bundle deploy paths. |
@@ -1087,9 +1087,11 @@ D/writable/<generation>/shared/sandbox/                shared job root
   and `default-time <= limits.time`); no active admin, native or preset grant
   is emitted unless explicitly supplied.
   The setup wizard validates `container.storage-root`, `home_base` and
-  absolute `deploy-dir` answers with the loader's canonical path policy and
-  rejects a trailing slash (the loader normalizes one), repeated slashes,
-  `.`/`..` components and control characters before writing; the setup and
+  `deploy-dir` answers with the loader's canonical path policy and rejects a
+  trailing slash (the loader normalizes one), repeated slashes, `.`/`..`
+  components and control characters before writing; direct/non-Slurm targets
+  accept canonical `$HOME`/`~` prefixes for `storage-root` and `home_base`
+  while canonical Slurm targets require concrete absolute paths. The setup and
   add-target default `home_base` is `/scratch/USER/computemcp-homes`; the
   loader applies the full canonical `$HOME`/`~` deploy-dir policy (including
   root `/` and state overlap) at load; `--bootstrap`

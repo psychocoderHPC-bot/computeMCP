@@ -987,6 +987,64 @@ def test_direct_mode_builds_once_starts_once_and_reuses(tmp_path, stubs):
         teardown()
 
 
+def test_direct_mode_honors_home_base_prefix_for_container_home(tmp_path, stubs):
+    """Direct submit must export the selected home, not the storage fallback.
+
+    ``COMPUTEMCP_HOME_BASE="$HOME/..."`` is resolved by ``select_home`` after
+    the top-level export; the direct branch must re-export the resolved
+    COMPUTEMCP_HOST_HOME so container.sh mounts the configured home.
+    """
+    container_port = _free_port()
+    workdir = tmp_path / "directhome"
+    workdir.mkdir()
+    storage = workdir / "storage"
+    real_home = tmp_path / "data" / "home"
+    real_home.mkdir(parents=True)
+    home_link = tmp_path / "home"
+    home_link.symlink_to(real_home)
+
+    env = _base_env("directhome", storage, container_port)
+    published_port = _published_port(container_port)
+    env["HOME"] = str(home_link)
+    env["COMPUTEMCP_HOME_BASE"] = "$HOME/direct-homes"
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+    env["DOCKER_STUB_PUBLISHED_PORT"] = str(published_port)
+    env["SLURM_STUB_LOG"] = str(workdir / "slurm.log")
+    env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
+    env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
+    env["PATH"] = stubs.direct.shell_path
+
+    result = _run_provision(env, workdir, "provision")
+
+    def teardown():
+        _cleanup()
+
+    try:
+        assert result.returncode == 0, (
+            f"provision exited {result.returncode}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+        assert (
+            result.stdout.splitlines()[-1].strip()
+            == f"ENDPOINT 127.0.0.1:{published_port}"
+        ), result.stdout
+        expected_home = f"{real_home.resolve()}/direct-homes/shared"
+        docker_log = workdir / "docker.log"
+        create_lines = [
+            line
+            for line in docker_log.read_text(encoding="utf-8").splitlines()
+            if line.startswith("docker create")
+        ]
+        assert create_lines, docker_log.read_text(encoding="utf-8")
+        assert (
+            f"--mount type=bind,src={expected_home},dst=/home/" in create_lines[-1]
+        ), create_lines[-1]
+        assert f"{storage}/directhome/home" not in create_lines[-1], create_lines[-1]
+        assert f"Container home will use {expected_home}" in result.stderr, result.stderr
+    finally:
+        teardown()
+
+
 def test_default_container_name_includes_uid(tmp_path, stubs):
     """Without an override the runtime name embeds the remote uid.
 
@@ -7882,6 +7940,141 @@ def test_container_expands_storage_root_to_the_physical_home(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{real.resolve()}/{expected}"
+
+
+@pytest.mark.parametrize(
+    ("configured_base", "configured_host"),
+    [
+        ("$HOME/homes", "$HOME/host-home"),
+        ("~/homes", "~/host-home"),
+    ],
+)
+def test_provision_expands_home_base_and_host_home_to_the_physical_home(
+    tmp_path, configured_base, configured_host
+):
+    """Direct v2 paths with $HOME/~ expand to one physical target-host root."""
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = PROVISION.read_text(encoding="utf-8")
+    start = script.index('STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"')
+    end = script.index('SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"', start)
+    code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        + _shell_function(script, "physical_home")
+        + _shell_function(script, "expand_home_prefix")
+        + script[start:end]
+        + 'printf "%s\\n%s\\n" "$COMPUTEMCP_HOME_BASE" "$COMPUTEMCP_HOST_HOME"\n'
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(link),
+        "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "storage"),
+        "COMPUTEMCP_HOME_BASE": configured_base,
+        "COMPUTEMCP_HOST_HOME": configured_host,
+    }
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"{real.resolve()}/homes",
+        f"{real.resolve()}/host-home",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("configured_base", "configured_host"),
+    [
+        ("$HOME/homes", "$HOME/host-home"),
+        ("~/homes", "~/host-home"),
+    ],
+)
+def test_container_expands_home_base_and_host_home_to_the_physical_home(
+    tmp_path, configured_base, configured_host
+):
+    """The container helper expands the same $HOME/~ paths independently."""
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = CONTAINER.read_text(encoding="utf-8")
+    start = script.index('if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then')
+    end = script.index("# A per-job caller", start)
+    code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        'STORAGE_ROOT="/storage"\n'
+        + _shell_function(script, "physical_home")
+        + script[start:end]
+        + 'printf "%s\\n%s\\n" "$COMPUTEMCP_HOME_BASE" "$HOST_HOME"\n'
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(link),
+        "COMPUTEMCP_HOME_BASE": configured_base,
+        "COMPUTEMCP_HOST_HOME": configured_host,
+    }
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"{real.resolve()}/homes",
+        f"{real.resolve()}/host-home",
+    ]
+
+
+def test_provision_and_container_reject_home_prefix_when_home_is_unset(tmp_path):
+    """A $HOME/~ home_base or host_home fails clearly when HOME is stripped."""
+    provision = PROVISION.read_text(encoding="utf-8")
+    start = provision.index('STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"')
+    end = provision.index('SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"', start)
+    provision_code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        + _shell_function(provision, "physical_home")
+        + _shell_function(provision, "expand_home_prefix")
+        + provision[start:end]
+    )
+    container = CONTAINER.read_text(encoding="utf-8")
+    start = container.index('if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then')
+    end = container.index("# A per-job caller", start)
+    container_code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        'STORAGE_ROOT="/storage"\n'
+        + _shell_function(container, "physical_home")
+        + container[start:end]
+    )
+    for code in (provision_code, container_code):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "storage"),
+            "COMPUTEMCP_HOME_BASE": "$HOME/homes",
+            "COMPUTEMCP_HOST_HOME": "$HOME/host-home",
+        }
+        result = subprocess.run(
+            ["bash", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert result.returncode == 2, result.stderr
+        assert "starts with $HOME" in result.stderr, result.stderr
+        assert "HOME is unset" in result.stderr, result.stderr
+        assert "unbound variable" not in result.stderr, result.stderr
 
 
 def _run_install_authorized_key(host_home, public_key="ssh-ed25519 AAAA test"):

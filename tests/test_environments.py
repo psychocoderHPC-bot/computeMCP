@@ -234,7 +234,7 @@ def test_environments_get_separate_home_bases():
         },
     }
     targets = parse_config(raw).targets
-    assert targets["host"].home_base == "/srv-homes/"
+    assert targets["host"].home_base == "/srv-homes"
     assert targets["host.a"].home_base == "/srv-homes/host.a"
 
 
