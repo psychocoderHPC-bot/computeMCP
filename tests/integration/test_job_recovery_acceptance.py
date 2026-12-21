@@ -153,7 +153,7 @@ async def test_crash_consistent_late_conflicting_ack_reopens_terminal_record(
             monkeypatch.setattr(store, "save_record", crash_save)
             with pytest.raises(RuntimeError, match="simulated crash"):
                 store.record_ack(
-                    job_id, "9999", "othercluster", now=time.time()
+                    job_id, "9999", "testcluster", now=time.time()
                 )
             monkeypatch.setattr(store, "save_record", original_save)
             assert store.load_record(job_id).state == jobs.TERMINAL
