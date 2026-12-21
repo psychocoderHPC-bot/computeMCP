@@ -966,8 +966,15 @@ def _v2_scoped_aliases(
     environment: str | None,
     *,
     base: Sequence[str] | None = None,
+    raise_on_empty: bool = True,
 ) -> tuple[str, ...]:
-    """Restrict ``base`` (default: visible queues) to those granting env."""
+    """Restrict ``base`` (default: visible queues) to those granting env.
+
+    Job-scoped accounting/diagnose pass ``raise_on_empty=False`` so a
+    schema-4 preset owner or authorized administrator can still be
+    authorized from the stored record when no direct queue grant covers the
+    requested environment.  All other callers keep failing closed.
+    """
     aliases = (
         tuple(base)
         if base is not None
@@ -985,7 +992,7 @@ def _v2_scoped_aliases(
             target_policy, client_policy, target, alias
         )
     )
-    if not scoped:
+    if not scoped and raise_on_empty:
         raise _not_found()
     return scoped
 
@@ -1214,6 +1221,25 @@ def _v2_partition_scope(
 def _record_environment(record: JobRecord) -> str | None:
     value = getattr(record, "environment", None)
     return value if isinstance(value, str) and value else None
+
+
+def _record_inspect_fingerprint(
+    record: JobRecord, expected_partition: str
+) -> tuple[object, ...]:
+    """Cache identity for mutable record fields used by job projections."""
+    return (
+        record.job_id,
+        str(record.slurm_job_id),
+        expected_partition,
+        record.state,
+        getattr(record, "scheduler_state", None),
+        getattr(record, "terminal_reason", None),
+        getattr(record, "terminal_at", None),
+        getattr(record, "created_at", None),
+        getattr(record, "submitted_at", None),
+        record.queue,
+        _record_environment(record),
+    )
 
 
 def _v2_record_visible(
@@ -3978,6 +4004,7 @@ class SlurmInspectionService:
                 client_policy,
                 env_filter,
                 base=visible,
+                raise_on_empty=False,
             )
         store = self._resolve_store()
         if store is None:
@@ -4120,10 +4147,8 @@ class SlurmInspectionService:
             if v2
             else None
         )
-        cache_extra: tuple[object, ...] = (
-            record.job_id,
-            scheduler_id,
-            expected_partition,
+        cache_extra: tuple[object, ...] = _record_inspect_fingerprint(
+            record, expected_partition
         )
         if v2:
             cache_extra += (env_filter, sorted(scoped_aliases))
@@ -4211,6 +4236,7 @@ class SlurmInspectionService:
                 client_policy,
                 environment_filter,
                 base=visible,
+                raise_on_empty=False,
             )
         if not _record_authorized_for_job_inspect(
             snapshot,
@@ -4356,10 +4382,8 @@ class SlurmInspectionService:
                 None,
                 scoped_aliases,
             )
-        cache_extra: tuple[object, ...] = (
-            record.job_id,
-            scheduler_id,
-            expected_partition,
+        cache_extra: tuple[object, ...] = _record_inspect_fingerprint(
+            record, expected_partition
         )
         if v2:
             cache_extra += (
