@@ -1,0 +1,462 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Shared helpers for the live GitHub Actions computeMCP stack tests."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import tarfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+REQUIRED_ENV = (
+    "COMPUTEMCP_LIVE_CI",
+    "COMPUTEMCP_LIVE_RUNTIME",
+    "COMPUTEMCP_LIVE_GATEWAY",
+    "COMPUTEMCP_LIVE_GATEWAY_LOG",
+    "COMPUTEMCP_LIVE_SLURM_CONF",
+    "COMPUTEMCP_LIVE_STORAGE",
+    "COMPUTEMCP_LIVE_TOKEN_LIVE",
+    "COMPUTEMCP_LIVE_TOKEN_LIVE2",
+    "COMPUTEMCP_LIVE_TOKEN_QUOTA",
+    "COMPUTEMCP_LIVE_TOKEN_CONC1",
+    "COMPUTEMCP_LIVE_TOKEN_CONC2",
+    "COMPUTEMCP_LIVE_TOKEN_VIEWER",
+)
+
+
+@dataclass(frozen=True)
+class LiveStack:
+    runtime: str
+    base_url: str
+    gateway_log: Path
+    slurm_conf: str
+    storage: Path
+    tokens: dict[str, str]
+
+    @classmethod
+    def from_env(cls) -> "LiveStack":
+        missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
+        if missing:
+            raise RuntimeError(
+                "COMPUTEMCP_LIVE_CI=1 but provisioned environment is missing: "
+                + ", ".join(missing)
+            )
+        tokens = {
+            name: os.environ[f"COMPUTEMCP_LIVE_TOKEN_{name.upper()}"]
+            for name in ("live", "live2", "quota", "conc1", "conc2", "viewer")
+        }
+        return cls(
+            runtime=os.environ["COMPUTEMCP_LIVE_RUNTIME"],
+            base_url=os.environ["COMPUTEMCP_LIVE_GATEWAY"].rstrip("/"),
+            gateway_log=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_LOG"]),
+            slurm_conf=os.environ["COMPUTEMCP_LIVE_SLURM_CONF"],
+            storage=Path(os.environ["COMPUTEMCP_LIVE_STORAGE"]),
+            tokens=tokens,
+        )
+
+    def token(self, client: str) -> str:
+        return self.tokens[client]
+
+    @property
+    def all_tokens(self) -> list[str]:
+        return list(self.tokens.values())
+
+
+@dataclass
+class Response:
+    status: int
+    text: str
+    data: Any
+
+    def json(self) -> Any:
+        return self.data
+
+
+class LiveHttp:
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._session: aiohttp.ClientSession | None = None
+
+    async def start(self) -> None:
+        self._session = aiohttp.ClientSession()
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    def _timeout(self, timeout: float | None) -> aiohttp.ClientTimeout:
+        if timeout is None:
+            return aiohttp.ClientTimeout(total=120.0, sock_connect=15.0)
+        return aiohttp.ClientTimeout(total=timeout, sock_connect=15.0)
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        json_body: Any = None,
+        params: dict[str, Any] | None = None,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> Response:
+        assert self._session is not None
+        request_headers = dict(headers or {})
+        if token is not None:
+            request_headers["Authorization"] = f"Bearer {token}"
+        url = f"{self.base_url}{path}"
+        async with self._session.request(
+            method,
+            url,
+            headers=request_headers,
+            json=json_body,
+            params=params,
+            data=data,
+            timeout=self._timeout(timeout),
+        ) as response:
+            raw = await response.read()
+            text = raw.decode("utf-8", errors="replace")
+            try:
+                decoded = json.loads(text) if text else None
+            except json.JSONDecodeError:
+                decoded = None
+            return Response(status=response.status, text=text, data=decoded)
+
+    async def request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, bytes, str]:
+        assert self._session is not None
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        url = f"{self.base_url}{path}"
+        async with self._session.request(
+            method,
+            url,
+            headers=headers,
+            params=params,
+            timeout=self._timeout(timeout),
+        ) as response:
+            raw = await response.read()
+            text = raw.decode("utf-8", errors="replace")
+            return response.status, raw, text
+
+
+def auth_header(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def require_ok(response: Response, what: str = "") -> Any:
+    if not 200 <= response.status < 300:
+        raise AssertionError(
+            f"{what or 'request'} failed: HTTP {response.status}: {response.text[:1000]}"
+        )
+    return response.data
+
+
+async def ensure_route(ctx: LiveStack, http: LiveHttp, client: str = "live") -> dict[str, Any]:
+    token = ctx.token(client)
+    response = await http.request(
+        "POST", "/v1/targets/live/open", token=token, json_body={}, timeout=180.0
+    )
+    data = require_ok(response, "target open")
+    if isinstance(data, dict) and data.get("state") == "connected":
+        return data
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        status = require_ok(
+            await http.request("GET", "/v1/targets/live", token=token),
+            "target status",
+        )
+        if isinstance(status, dict) and status.get("state") == "connected":
+            return status
+        await asyncio.sleep(0.5)
+    raise AssertionError(f"route did not become connected: {data}")
+
+
+def submit_private_body(
+    request_id: str,
+    *,
+    overrides: dict[str, Any] | None = None,
+    walltime: str = "00:05:00",
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "queue": "cpu",
+        "environment": "ubuntu",
+        "request_id": request_id,
+        "walltime": walltime,
+    }
+    if overrides is not None:
+        body["overrides"] = overrides
+    return body
+
+
+async def wait_job_ready(
+    http: LiveHttp,
+    token: str,
+    job_id: str,
+    *,
+    timeout: float = 420.0,
+) -> dict[str, Any]:
+    response = await http.request(
+        "GET",
+        f"/v1/jobs/{job_id}",
+        token=token,
+        params={"wait": "true", "timeout": str(timeout)},
+        timeout=timeout + 30.0,
+    )
+    job = require_ok(response, "job wait")
+    if not isinstance(job, dict):
+        raise AssertionError(f"unexpected job wait payload: {job!r}")
+    return job
+
+
+async def job_status(http: LiveHttp, token: str, job_id: str) -> dict[str, Any]:
+    return require_ok(
+        await http.request("GET", f"/v1/jobs/{job_id}", token=token),
+        "job status",
+    )
+
+
+async def exec_in_job(
+    http: LiveHttp,
+    token: str,
+    job_id: str,
+    command: str,
+    *,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    stdin: str | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "target": "live",
+        "command": command,
+        "job_id": job_id,
+        "timeout": timeout,
+    }
+    if cwd is not None:
+        body["cwd"] = cwd
+    if env is not None:
+        body["env"] = env
+    if stdin is not None:
+        body["stdin"] = stdin
+    return require_ok(
+        await http.request("POST", "/v1/exec", token=token, json_body=body, timeout=timeout + 20),
+        "exec",
+    )
+
+
+def file_params(job_id: str, **extra: Any) -> dict[str, Any]:
+    params: dict[str, Any] = {"target": "live", "job_id": job_id}
+    params.update(extra)
+    return params
+
+
+async def file_write(
+    http: LiveHttp, token: str, job_id: str, path: str, content: str
+) -> dict[str, Any]:
+    return require_ok(
+        await http.request(
+            "PUT",
+            "/v1/files/write",
+            token=token,
+            params=file_params(job_id),
+            json_body={"path": path, "content": content},
+        ),
+        "file write",
+    )
+
+
+async def file_read(http: LiveHttp, token: str, job_id: str, path: str) -> dict[str, Any]:
+    return require_ok(
+        await http.request(
+            "GET",
+            "/v1/files/read",
+            token=token,
+            params=file_params(job_id, path=path),
+        ),
+        "file read",
+    )
+
+
+async def file_read_base64(
+    http: LiveHttp, token: str, job_id: str, path: str
+) -> bytes:
+    data = require_ok(
+        await http.request(
+            "GET",
+            "/v1/files/read",
+            token=token,
+            params=file_params(job_id, path=path, encoding="base64"),
+        ),
+        "file read base64",
+    )
+    return base64.b64decode(data["content"])
+
+
+async def file_download(http: LiveHttp, token: str, job_id: str, path: str) -> bytes:
+    status, raw, text = await http.request_raw(
+        "GET",
+        "/v1/files/read",
+        token=token,
+        params=file_params(job_id, path=path, encoding="stream"),
+    )
+    if status != 200:
+        raise AssertionError(f"file download failed: HTTP {status}: {text[:1000]}")
+    return raw
+
+
+async def file_upload(
+    http: LiveHttp,
+    token: str,
+    job_id: str,
+    path: str,
+    payload: bytes,
+    *,
+    append: bool = False,
+    parents: bool = True,
+) -> dict[str, Any]:
+    params = file_params(job_id, path=path)
+    if append:
+        params["append"] = "true"
+    if parents:
+        params["parents"] = "true"
+    return require_ok(
+        await http.request(
+            "PUT",
+            "/v1/files/upload",
+            token=token,
+            params=params,
+            data=payload,
+            headers={"Content-Length": str(len(payload))},
+        ),
+        "file upload",
+    )
+
+
+def make_tar(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, content in members.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+async def upload_tar(
+    http: LiveHttp,
+    token: str,
+    job_id: str,
+    remote_path: str,
+    archive: bytes,
+) -> dict[str, Any]:
+    return require_ok(
+        await http.request(
+            "PUT",
+            "/v1/files/upload-tar",
+            token=token,
+            params=file_params(job_id, path=remote_path, parents="true"),
+            data=archive,
+            headers={
+                "Content-Type": "application/x-tar",
+                "Content-Length": str(len(archive)),
+            },
+        ),
+        "file upload-tar",
+    )
+
+
+async def run_pty(
+    http: LiveHttp, token: str, job_id: str, command_line: str, marker: str
+) -> dict[str, Any]:
+    created = require_ok(
+        await http.request(
+            "POST",
+            "/v1/sessions",
+            token=token,
+            json_body={
+                "target": "live",
+                "job_id": job_id,
+                "columns": 120,
+                "rows": 40,
+                "cwd": "/home/ubuntu",
+            },
+        ),
+        "session create",
+    )
+    session_id = created["session_id"]
+    try:
+        require_ok(
+            await http.request(
+                "POST",
+                f"/v1/sessions/{session_id}/write",
+                token=token,
+                json_body={"data": command_line, "job_id": job_id},
+            ),
+            "session write",
+        )
+        collected = ""
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            chunk = require_ok(
+                await http.request(
+                    "POST",
+                    f"/v1/sessions/{session_id}/read",
+                    token=token,
+                    json_body={"max_bytes": 65536, "wait": 0.5, "job_id": job_id},
+                ),
+                "session read",
+            )
+            collected += str(chunk.get("data", ""))
+            if marker in collected:
+                break
+        resized = await http.request(
+            "POST",
+            f"/v1/sessions/{session_id}/resize",
+            token=token,
+            json_body={"columns": 100, "rows": 30},
+        )
+        require_ok(resized, "session resize")
+    finally:
+        closed = require_ok(
+            await http.request(
+                "DELETE",
+                f"/v1/sessions/{session_id}",
+                token=token,
+                params={"job_id": job_id},
+            ),
+            "session close",
+        )
+        assert closed.get("closed") is True
+    assert marker in collected, f"PTY output did not contain {marker!r}: {collected!r}"
+    return {"session_id": session_id, "output": collected}
+
+
+async def slurm_inspect(
+    http: LiveHttp, token: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    response = await http.request(
+        "POST", "/v1/targets/live/slurm", token=token, json_body=body, timeout=60.0
+    )
+    return require_ok(response, f"slurm inspect {body.get('operation')}")

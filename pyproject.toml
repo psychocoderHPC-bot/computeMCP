@@ -52,3 +52,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "live: live GitHub Actions stack tests (require COMPUTEMCP_LIVE_CI=1 and a provisioned stack)",
+]

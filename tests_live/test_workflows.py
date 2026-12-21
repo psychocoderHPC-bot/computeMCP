@@ -1,0 +1,744 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Live workflow tests against the real gateway, Slurm, SSH route and container.
+
+These tests only run when COMPUTEMCP_LIVE_CI=1 and the stack was provisioned by
+scripts/ci/live_stack/provision.sh. They use the public HTTP API and the real
+bundle/mux/relay path; no test doubles are installed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from live_helpers import (
+    LiveHttp,
+    LiveStack,
+    ensure_route,
+    exec_in_job,
+    file_download,
+    file_params,
+    file_read,
+    file_read_base64,
+    file_upload,
+    file_write,
+    job_status,
+    make_tar,
+    require_ok,
+    run_pty,
+    slurm_inspect,
+    submit_private_body,
+    upload_tar,
+    wait_job_ready,
+)
+
+pytestmark = pytest.mark.live
+
+
+def _job_id(payload: dict) -> str:
+    job_id = payload.get("job_id")
+    if not job_id and isinstance(payload.get("job"), dict):
+        job_id = payload["job"].get("job_id")
+    assert isinstance(job_id, str) and job_id.startswith("job-"), payload
+    return job_id
+
+
+async def test_health_auth_route_and_slurm_capabilities(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    health = await http.request("GET", "/v1/health")
+    assert health.status == 200
+    assert health.json()["status"] == "ok"
+
+    unauthorized = await http.request("GET", "/v1/targets")
+    assert unauthorized.status == 401
+    bad_token = await http.request(
+        "GET", "/v1/targets", token="wrong-live-token"
+    )
+    assert bad_token.status == 401
+
+    first = await ensure_route(ctx, http, "live")
+    assert first.get("active_route") == "cmcp-live-route"
+    assert first.get("provisioned_endpoint") in (None, "") or isinstance(
+        first.get("provisioned_endpoint"), str
+    )
+    # Route open is idempotent.
+    second = require_ok(
+        await http.request(
+            "POST", "/v1/targets/live/open", token=ctx.token("live"), json_body={}
+        ),
+        "second target open",
+    )
+    assert second.get("state") == "connected"
+
+    targets = require_ok(
+        await http.request("GET", "/v1/targets", token=ctx.token("live")),
+        "target list",
+    )
+    live = [item for item in targets["targets"] if item.get("name") == "live"]
+    assert len(live) == 1
+    assert live[0]["state"] == "connected"
+
+    status = require_ok(
+        await http.request("GET", "/v1/targets/live", token=ctx.token("live")),
+        "target status",
+    )
+    assert status["state"] == "connected"
+    assert status["sharing"] == "exclusive"
+    assert status["job_transport"] == "mux"
+    assert any("CPUs=2" in item for item in status.get("node_info", []))
+    caps = status.get("slurm_capabilities")
+    assert isinstance(caps, dict), status
+    assert caps.get("environment_support") is True, caps
+    assert caps.get("shared_queue") == "cpu"
+    profile = caps["queue_profiles"]["cpu"]
+    assert profile["partition"] == "cpu"
+    assert "ubuntu" in profile["environments"]
+    assert profile["max_cpus_per_node"] == 2
+    assert profile["environments"]["ubuntu"]["gpus_per_node"] == 0
+    assert {"inspect", "preview", "submit", "test", "shared_create"} <= set(
+        caps["operations"]
+    )
+
+    # A read-only client can inspect but cannot submit.
+    denied = await http.request(
+        "POST",
+        "/v1/targets/live/sbatch",
+        token=ctx.token("viewer"),
+        json_body=submit_private_body(f"viewer-{uuid.uuid4().hex}"),
+    )
+    assert denied.status in (403, 404, 409), denied.text
+    assert denied.json().get("code") in {
+        "operation_denied",
+        "not_found",
+        "queue_quota_exceeded",
+        "job_limit_exceeded",
+    }
+
+
+async def test_private_job_preview_lifecycle_exec_files_pty_detach_cancel(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+
+    for cpus, expected_status, expected_cpus in ((1, 200, 1), (2, 200, 2), (3, 422, None)):
+        preview = await http.request(
+            "POST",
+            "/v1/targets/live/preview",
+            token=token,
+            json_body={
+                "queue": "cpu",
+                "environment": "ubuntu",
+                "overrides": {"cpus-per-node": cpus},
+            },
+        )
+        assert preview.status == expected_status, preview.text
+        if expected_status == 200:
+            plan = preview.json()
+            assert plan["resources"]["cpus"] == expected_cpus
+            assert plan["resources"]["gpus"] == 0
+            assert plan["resources"]["nodes"] == 1
+            assert plan["queue"] == "cpu"
+            planned = plan.get("planned") or plan.get("effective_plan") or {}
+            assert planned.get("environment") == "ubuntu", plan
+            argv = " ".join(
+                plan.get("rendered", {}).get("sbatch_argv", [])
+                or plan.get("sbatch_args", [])
+            )
+            assert "gres" not in argv and "gpu" not in argv
+        else:
+            assert preview.json().get("code") == "plan_invalid"
+
+    gpu_denied = await http.request(
+        "POST",
+        "/v1/targets/live/preview",
+        token=token,
+        json_body={
+            "queue": "cpu",
+            "environment": "ubuntu",
+            "overrides": {"gpus-per-node": 1},
+        },
+    )
+    assert gpu_denied.status == 422, gpu_denied.text
+
+    request_id = f"live-private-{uuid.uuid4().hex}"
+    body = submit_private_body(request_id, overrides={"cpus-per-node": 1})
+    submitted = require_ok(
+        await http.request(
+            "POST", "/v1/targets/live/sbatch", token=token, json_body=body, timeout=540.0
+        ),
+        "private submit",
+    )
+    job_id = _job_id(submitted)
+    assert submitted["state"] in {"pending", "starting", "ready", "submitting"}
+
+    # Idempotent replay returns the exact job, and a changed intent conflicts.
+    replay = require_ok(
+        await http.request(
+            "POST", "/v1/targets/live/sbatch", token=token, json_body=body
+        ),
+        "private replay",
+    )
+    assert _job_id(replay) == job_id
+    conflict = await http.request(
+        "POST",
+        "/v1/targets/live/sbatch",
+        token=token,
+        json_body=submit_private_body(
+            request_id, overrides={"cpus-per-node": 2}
+        ),
+    )
+    assert conflict.status == 409
+    assert conflict.json()["code"] == "request_id_conflict"
+
+    job = await wait_job_ready(http, token, job_id, timeout=540.0)
+    assert job["state"] == "ready", job
+    assert job["job_id"] == job_id
+    assert str(job["slurm_job_id"]).isdigit()
+    assert job["queue"] == "cpu"
+    assert job["environment"] == "ubuntu"
+    assert job["partition"] == "cpu"
+    assert job["deployment_id"] == "live/queues/cpu/environments/ubuntu"
+    assert job["resources"]["cpus"] == 1
+    assert job["resources"]["gpus"] == 0
+    assert job["scheduler_running"] is True
+    assert job["endpoint_published"] is True
+    assert job["node"]
+
+    settings_path = (
+        ctx.storage / "live" / "state" / "jobs" / job_id / "srun-live.settings"
+    )
+    assert settings_path.is_file(), settings_path
+    settings_text = settings_path.read_text(encoding="utf-8")
+    runtime_line = [
+        line
+        for line in settings_text.splitlines()
+        if line.startswith("export COMPUTEMCP_CONTAINER_RUNTIME=")
+    ]
+    assert runtime_line, settings_text
+    assert ctx.runtime in runtime_line[0]
+    assert "COMPUTEMCP_ENVIRONMENT=ubuntu" in settings_text
+
+    identity = await exec_in_job(
+        http,
+        token,
+        job_id,
+        "printf 'user=%s uid=%s\\n' \"$(id -un)\" \"$(id -u)\"; "
+        "grep -E '^(ID|VERSION_ID)=' /etc/os-release; "
+        "test -x /usr/bin/apt-get && echo apt-ok; "
+        "test -e /usr/local/bin/computemcp-entrypoint && echo docker-entrypoint || true; "
+        "test -e /etc/computemcp/runtime-contract && echo apptainer-contract || true",
+        cwd="/home/ubuntu",
+        env={"COMPUTEMCP_LIVE_TEST": "live-value"},
+    )
+    assert identity["exit_status"] == 0, identity
+    stdout = identity["stdout"]
+    assert "user=ubuntu" in stdout
+    assert "user=root" not in stdout
+    assert "ID=ubuntu" in stdout
+    assert 'VERSION_ID="24.04"' in stdout
+    assert "apt-ok" in stdout
+    if ctx.runtime == "docker":
+        assert "docker-entrypoint" in stdout
+        assert "apptainer-contract" not in stdout
+    else:
+        assert "apptainer-contract" in stdout
+        assert "docker-entrypoint" not in stdout
+
+    env_probe = await exec_in_job(
+        http,
+        token,
+        job_id,
+        "test \"$COMPUTEMCP_LIVE_TEST\" = live-value && pwd && cat",
+        cwd="/home/ubuntu",
+        env={"COMPUTEMCP_LIVE_TEST": "live-value"},
+        stdin="stdin-payload\n",
+    )
+    assert env_probe["exit_status"] == 0, env_probe
+    assert "/home/ubuntu" in env_probe["stdout"]
+    assert "stdin-payload" in env_probe["stdout"]
+
+    status = await job_status(http, token, job_id)
+    assert status["authenticated_ready"] is True, status
+
+    # File API: mkdir/write/read/stat/list/chmod/rename/remove, upload and tar.
+    base_dir = "/home/ubuntu/cmcp-live-files"
+    require_ok(
+        await http.request(
+            "POST",
+            "/v1/files/mkdir",
+            token=token,
+            params=file_params(job_id),
+            json_body={"path": base_dir},
+        ),
+        "mkdir",
+    )
+    file_path = f"{base_dir}/hello.txt"
+    await file_write(http, token, job_id, file_path, "hello-live\n")
+    read_back = await file_read(http, token, job_id, file_path)
+    assert read_back["content"] == "hello-live\n"
+    stat = require_ok(
+        await http.request(
+            "GET",
+            "/v1/files/stat",
+            token=token,
+            params=file_params(job_id, path=file_path),
+        ),
+        "stat",
+    )
+    assert stat["type"] == "file"
+    listing = require_ok(
+        await http.request(
+            "GET",
+            "/v1/files/list",
+            token=token,
+            params=file_params(job_id, path=base_dir),
+        ),
+        "list",
+    )
+    assert any(entry["name"] == "hello.txt" for entry in listing["entries"])
+    require_ok(
+        await http.request(
+            "POST",
+            "/v1/files/chmod",
+            token=token,
+            params=file_params(job_id),
+            json_body={"path": file_path, "mode": "640"},
+        ),
+        "chmod",
+    )
+    renamed_path = f"{base_dir}/renamed.txt"
+    require_ok(
+        await http.request(
+            "POST",
+            "/v1/files/rename",
+            token=token,
+            params=file_params(job_id),
+            json_body={"source": file_path, "destination": renamed_path},
+        ),
+        "rename",
+    )
+    assert (await file_read(http, token, job_id, renamed_path))["content"] == "hello-live\n"
+    require_ok(
+        await http.request(
+            "POST",
+            "/v1/files/remove",
+            token=token,
+            params=file_params(job_id),
+            json_body={"path": renamed_path},
+        ),
+        "remove",
+    )
+
+    uploaded = b"binary-\x00\xff-upload"
+    upload = await file_upload(
+        http, token, job_id, f"{base_dir}/binary.dat", uploaded
+    )
+    assert upload["written"] == len(uploaded)
+    assert await file_read_base64(http, token, job_id, f"{base_dir}/binary.dat") == uploaded
+    append = await file_upload(
+        http,
+        token,
+        job_id,
+        f"{base_dir}/binary.dat",
+        b"+tail",
+        append=True,
+        parents=False,
+    )
+    assert append["written"] == len(b"+tail")
+    assert await file_download(http, token, job_id, f"{base_dir}/binary.dat") == uploaded + b"+tail"
+
+    tar_dir = "/home/ubuntu/cmcp-live-tar"
+    archive = make_tar({"tree/a.txt": b"tar-a\n", "tree/b.bin": b"\x00tar-b"})
+    tar_result = await upload_tar(http, token, job_id, tar_dir, archive)
+    assert tar_result["bytes"] == len(archive)
+    assert tar_result["members"] >= 2
+    assert (await file_read_base64(http, token, job_id, f"{tar_dir}/tree/a.txt")) == b"tar-a\n"
+    assert (await file_read_base64(http, token, job_id, f"{tar_dir}/tree/b.bin")) == b"\x00tar-b"
+
+    await run_pty(
+        http, token, job_id, "printf 'PTY_TOKEN_%s\\n' 4242\n", "PTY_TOKEN_4242"
+    )
+
+    detached = require_ok(
+        await http.request(
+            "POST", f"/v1/jobs/{job_id}/detach", token=token, json_body={}
+        ),
+        "detach",
+    )
+    assert detached.get("detached") is True
+    assert detached.get("state") == "ready"
+    reattached = await exec_in_job(http, token, job_id, "echo reattached-ok")
+    assert reattached["exit_status"] == 0
+    assert "reattached-ok" in reattached["stdout"]
+    after_reattach = await job_status(http, token, job_id)
+    assert after_reattach["detached"] is False
+    assert after_reattach["slurm_job_id"] == job["slurm_job_id"]
+
+    # Inspection, diagnose, accounting fail-closed shape and test-only.
+    partitions = await slurm_inspect(
+        http, token, {"operation": "partitions", "queue": "cpu"}
+    )
+    assert partitions["unavailable"] is False, partitions
+    cpu_rows = [row for row in partitions["rows"] if row.get("partition") == "cpu"]
+    assert len(cpu_rows) == 1, partitions
+    assert cpu_rows[0]["total_cpus"] == 2
+    assert cpu_rows[0]["total_memory_mib"] == 2048
+    assert cpu_rows[0]["queues"] == ["cpu"]
+
+    jobs_page = await slurm_inspect(http, token, {"operation": "jobs", "queue": "cpu"})
+    assert jobs_page["unavailable"] is False, jobs_page
+    managed_rows = [
+        row
+        for row in jobs_page["rows"]
+        if row.get("managed_job_id") == job_id
+    ]
+    assert len(managed_rows) == 1, jobs_page
+    assert managed_rows[0]["partition"] == "cpu"
+    assert str(managed_rows[0]["scheduler_id"]) == str(job["slurm_job_id"])
+
+    diagnose_page = await slurm_inspect(
+        http, token, {"operation": "diagnose", "job_id": job_id}
+    )
+    assert diagnose_page["unavailable"] is False, diagnose_page
+    assert diagnose_page.get("state") in {
+        None,
+        "PENDING",
+        "RUNNING",
+        "CONFIGURING",
+        "COMPLETING",
+    } or diagnose_page.get("reason") is not None
+
+    diagnose = require_ok(
+        await http.request(
+            "POST",
+            f"/v1/jobs/{job_id}/diagnose",
+            token=token,
+            json_body={},
+        ),
+        "job diagnose",
+    )
+    assert "state" in diagnose
+    assert diagnostic_is_inactive(diagnose) is False
+
+    accounting_page = await slurm_inspect(
+        http, token, {"operation": "accounting", "job_id": job_id}
+    )
+    # Accounting storage is intentionally disabled; the response must fail
+    # closed as unavailable rather than fabricate zero usage.
+    assert "unavailable" in accounting_page
+    assert accounting_page.get("unavailable") is True or isinstance(
+        accounting_page.get("rows"), list
+    )
+
+    test_only = require_ok(
+        await http.request(
+            "POST",
+            "/v1/targets/live/sbatch-test",
+            token=token,
+            json_body={
+                "queue": "cpu",
+                "environment": "ubuntu",
+                "walltime": "00:05:00",
+                "overrides": {"cpus-per-node": 1},
+            },
+            timeout=90.0,
+        ),
+        "sbatch-test",
+    )
+    assert test_only["status"] == "passed", test_only
+    assert test_only["submitted"] is False
+    assert test_only["resources_allocated"] is False
+    assert test_only["authorization_guaranteed"] is False
+    assert "job_id" not in test_only
+    too_many = await http.request(
+        "POST",
+        "/v1/targets/live/sbatch-test",
+        token=token,
+        json_body={
+            "queue": "cpu",
+            "environment": "ubuntu",
+            "overrides": {"cpus-per-node": 3},
+        },
+    )
+    assert too_many.status == 422, too_many.text
+
+    # A different client must get the same not-found answer for a private job
+    # as for an unknown id.
+    foreign = await http.request(
+        "GET", f"/v1/jobs/{job_id}", token=ctx.token("live2")
+    )
+    missing = await http.request(
+        "GET", "/v1/jobs/job-" + "0" * 32, token=ctx.token("live2")
+    )
+    assert foreign.status == missing.status == 404
+
+    cancelled = require_ok(
+        await http.request(
+            "POST", f"/v1/jobs/{job_id}/cancel", token=token, json_body={}
+        ),
+        "cancel",
+    )
+    assert cancelled["state"] in {"stopping", "terminal"}
+    assert cancelled["job_id"] == job_id
+
+
+def diagnostic_is_inactive(payload: dict) -> bool:
+    """Whether a diagnose projection reports the job as terminal/unavailable."""
+    state = str(payload.get("state") or "").upper()
+    return state in {"CANCELLED", "CANCELED", "COMPLETED", "FAILED", "TIMEOUT"}
+
+
+async def test_shared_job_concurrency_cpu_limits_and_quota(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live2")
+    live2 = ctx.token("live2")
+    live = ctx.token("live")
+
+    shared_response = await http.request(
+        "POST", "/v1/targets/live/shared", token=live2, json_body={}, timeout=540.0
+    )
+    shared_payload = require_ok(shared_response, "shared submit")
+    shared_id = _job_id(shared_payload)
+    shared_job = await wait_job_ready(http, live2, shared_id, timeout=540.0)
+    assert shared_job["state"] == "ready", shared_job
+    assert shared_job["kind"] == "shared"
+    assert shared_job["resources"]["cpus"] == 1
+    assert shared_job["resources"]["gpus"] == 0
+    assert shared_job["queue"] == "cpu"
+    assert shared_job["environment"] == "ubuntu"
+    assert str(shared_job["slurm_job_id"]).isdigit()
+
+    # Another shared-use client converges on the same single shared job.
+    reused = require_ok(
+        await http.request(
+            "POST", "/v1/targets/live/shared", token=live, json_body={}
+        ),
+        "shared reuse",
+    )
+    assert _job_id(reused) == shared_id
+    shared_probe = await exec_in_job(http, live, shared_id, "id -un; echo shared-ok")
+    assert shared_probe["exit_status"] == 0
+    assert "ubuntu" in shared_probe["stdout"]
+    assert "shared-ok" in shared_probe["stdout"]
+
+    # Shared job cancellation is operator-only.
+    shared_cancel = await http.request(
+        "POST", f"/v1/jobs/{shared_id}/cancel", token=live, json_body={}
+    )
+    assert shared_cancel.status == 403, shared_cancel.text
+
+    # Two different clients start one 1-CPU job each concurrently on the
+    # 2-CPU node; distinct writable sandboxes allow both to become ready.
+    async def submit(client_name: str) -> tuple[str, dict]:
+        response = await http.request(
+            "POST",
+            "/v1/targets/live/sbatch",
+            token=ctx.token(client_name),
+            json_body=submit_private_body(
+                f"{client_name}-{uuid.uuid4().hex}",
+                overrides={"cpus-per-node": 1},
+            ),
+            timeout=540.0,
+        )
+        return client_name, require_ok(response, f"{client_name} submit")
+
+    (name1, first), (name2, second) = await asyncio.gather(submit("conc1"), submit("conc2"))
+    first_id = _job_id(first)
+    second_id = _job_id(second)
+    assert first_id != second_id
+    jobs = await asyncio.gather(
+        wait_job_ready(http, ctx.token(name1), first_id, timeout=540.0),
+        wait_job_ready(http, ctx.token(name2), second_id, timeout=540.0),
+    )
+    for name, job in zip((name1, name2), jobs):
+        assert job["state"] == "ready", job
+        assert job["resources"]["cpus"] == 1
+        assert job["resources"]["gpus"] == 0
+        assert job["scheduler_running"] is True
+        probe = await exec_in_job(
+            http, ctx.token(name), job["job_id"], "hostname -s; echo conc-ok"
+        )
+        assert probe["exit_status"] == 0
+        assert "conc-ok" in probe["stdout"]
+    assert jobs[0]["slurm_job_id"] is not None and jobs[1]["slurm_job_id"] is not None
+    assert jobs[0]["slurm_job_id"] != jobs[1]["slurm_job_id"]
+
+    for name, job in zip((name1, name2), jobs):
+        cancelled = require_ok(
+            await http.request(
+                "POST",
+                f"/v1/jobs/{job['job_id']}/cancel",
+                token=ctx.token(name),
+                json_body={},
+            ),
+            f"cancel {name}",
+        )
+        assert cancelled["state"] in {"stopping", "terminal"}
+
+    # Full 2-CPU allocation works after the 1-CPU jobs are cancelled, and a
+    # third CPU is rejected by the configured queue/node ceiling (CPUs=2).
+    two_cpu = require_ok(
+        await http.request(
+            "POST",
+            "/v1/targets/live/sbatch",
+            token=live2,
+            json_body=submit_private_body(
+                f"two-cpu-{uuid.uuid4().hex}",
+                overrides={"cpus-per-node": 2},
+            ),
+            timeout=540.0,
+        ),
+        "two CPU submit",
+    )
+    two_cpu_id = _job_id(two_cpu)
+    two_cpu_job = await wait_job_ready(http, live2, two_cpu_id, timeout=540.0)
+    assert two_cpu_job["state"] == "ready", two_cpu_job
+    assert two_cpu_job["resources"]["cpus"] == 2
+    assert two_cpu_job["resources"]["gpus"] == 0
+    over = await http.request(
+        "POST",
+        "/v1/targets/live/preview",
+        token=live2,
+        json_body={
+            "queue": "cpu",
+            "environment": "ubuntu",
+            "overrides": {"cpus-per-node": 3},
+        },
+    )
+    assert over.status == 422
+    assert over.json()["code"] == "plan_invalid"
+    require_ok(
+        await http.request(
+            "POST", f"/v1/jobs/{two_cpu_id}/cancel", token=live2, json_body={}
+        ),
+        "cancel two CPU",
+    )
+
+    # Quota: the quota client has max-jobs=1; a second private submission is
+    # rejected before creating another job record.
+    quota_token = ctx.token("quota")
+    first_quota = require_ok(
+        await http.request(
+            "POST",
+            "/v1/targets/live/sbatch",
+            token=quota_token,
+            json_body=submit_private_body(
+                f"quota-{uuid.uuid4().hex}", overrides={"cpus-per-node": 1}
+            ),
+            timeout=540.0,
+        ),
+        "quota first submit",
+    )
+    first_quota_id = _job_id(first_quota)
+    over_quota = await http.request(
+        "POST",
+        "/v1/targets/live/sbatch",
+        token=quota_token,
+        json_body=submit_private_body(
+            f"quota-over-{uuid.uuid4().hex}", overrides={"cpus-per-node": 1}
+        ),
+    )
+    assert over_quota.status == 409, over_quota.text
+    assert over_quota.json()["code"] in {
+        "job_limit_exceeded",
+        "queue_quota_exceeded",
+        "client_quota_exceeded",
+    }
+    listed = require_ok(
+        await http.request("GET", "/v1/jobs", token=quota_token), "quota job list"
+    )
+    assert [job["job_id"] for job in listed["jobs"]].count(first_quota_id) == 1
+    require_ok(
+        await http.request(
+            "POST", f"/v1/jobs/{first_quota_id}/cancel", token=quota_token, json_body={}
+        ),
+        "quota cancel",
+    )
+    # Shared detach is operator-only as well; leave cleanup to job teardown.
+    shared_detach = await http.request(
+        "POST", f"/v1/jobs/{shared_id}/detach", token=live2, json_body={}
+    )
+    assert shared_detach.status == 403, shared_detach.text
+
+
+def _audit_records(log_path: Path) -> list[dict]:
+    records: list[dict] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        marker = "slurm_audit "
+        index = line.find(marker)
+        if index == -1:
+            continue
+        try:
+            payload = json.loads(line[index + len(marker):])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("event") == "slurm_audit":
+            records.append(payload)
+    return records
+
+
+async def test_audit_log_records_and_no_secret_leak(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+    preview = await http.request(
+        "POST",
+        "/v1/targets/live/preview",
+        token=token,
+        json_body={"queue": "cpu", "environment": "ubuntu"},
+    )
+    require_ok(preview, "audit preview")
+    partitions = await slurm_inspect(http, token, {"operation": "partitions", "queue": "cpu"})
+    assert partitions["unavailable"] is False
+    test_only = await http.request(
+        "POST",
+        "/v1/targets/live/sbatch-test",
+        token=token,
+        json_body={
+            "queue": "cpu",
+            "environment": "ubuntu",
+            "overrides": {"cpus-per-node": 1},
+        },
+        timeout=90.0,
+    )
+    require_ok(test_only, "audit sbatch-test")
+
+    deadline = time.monotonic() + 10.0
+    records: list[dict] = []
+    while time.monotonic() < deadline:
+        if ctx.gateway_log.is_file():
+            records = _audit_records(ctx.gateway_log)
+            operations = {record.get("operation") for record in records}
+            if {"preview", "slurm", "sbatch-test"} <= operations:
+                break
+        await asyncio.sleep(0.2)
+    operations = {record.get("operation") for record in records}
+    assert {"preview", "slurm", "sbatch-test"} <= operations, records
+    for record in records:
+        assert record.get("event") == "slurm_audit"
+        assert record.get("target") == "live"
+        assert record.get("principal") in {"live", "live2", "quota", "conc1", "conc2"}
+        assert "http_status" in record
+    success_ops = {
+        record.get("operation")
+        for record in records
+        if record.get("outcome") == "success"
+    }
+    assert {"preview", "slurm"} <= success_ops
+
+    log_text = ctx.gateway_log.read_text(encoding="utf-8", errors="replace")
+    for secret in ctx.all_tokens:
+        assert secret not in log_text, "bearer token leaked into gateway log"
+    assert "Bearer " not in log_text

@@ -29,6 +29,18 @@ semantic versioning.
 
 ### Added
 
+- GitHub-hosted live-stack CI on `ubuntu-24.04` (`.github/workflows/live-stack.yml`,
+  `scripts/ci/live_stack/`, `tests_live/`): the matrix for Docker and Apptainer
+  provisions a localhost SSH route, real single-node CPU-only Slurm
+  (`CPUs=2`, no GRES/GPU), Munge, real Docker/Apptainer runtimes and a real
+  gateway using config v2 with the shipped bundle, mux and relay. Live tests
+  cover target open, private/shared job preview/start/wait/status/inspect/
+  test-only/diagnose, exec, file upload/download/tar, PTY sessions,
+  detach/reattach, cancel, concurrency and CPU/quota limits, audit logs and the
+  MCP tool surface; logs and pytest artifacts upload with `if: always()` and
+  cleanup always tears down daemons, containers and `/tmp/cmcp-live-*` state.
+  Apptainer 1.6.1 installation is checksum-verified and fails visibly when the
+  host is unsupported. Documentation: [docs/live-stack-testing.md](docs/live-stack-testing.md).
 - Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
   Dropbear login/setuid/account switching in the root-mapped user namespace
   without subuid mappings; the configured login shell, SFTP subsystem wrapper

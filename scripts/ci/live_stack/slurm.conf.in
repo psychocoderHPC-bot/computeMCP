@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
+# Single-node CPU-only Slurm configuration template for the live CI stack.
+# Rendered by scripts/ci/live_stack/provision.sh under /tmp/cmcp-live-slurm/.
+
+ClusterName=@CLUSTER_NAME@
+SlurmctldHost=@NODE_NAME@
+SlurmUser=@SLURM_USER@
+SlurmdUser=root
+
+SlurmctldPort=@SLURMCTLD_PORT@
+SlurmdPort=@SLURMD_PORT@
+SlurmctldPidFile=@SLURM_DIR@/slurmctld/slurmctld.pid
+SlurmdPidFile=@SLURM_DIR@/slurmd/slurmd.pid
+SlurmctldLogFile=@LOG_DIR@/slurmctld.log
+SlurmdLogFile=@LOG_DIR@/slurmd.log
+StateSaveLocation=@SLURM_DIR@/state-slurmctld
+SlurmdSpoolDir=@SLURM_DIR@/spool-slurmd
+
+AuthType=auth/munge
+MpiDefault=none
+ProctrackType=proctrack/linuxproc
+TaskPlugin=task/none
+ReturnToService=2
+SchedulerType=sched/backfill
+SelectType=select/cons_tres
+SelectTypeParameters=CR_Core
+SwitchType=switch/none
+SlurmdParameters=config_overrides
+
+# No external accounting database: tests never rely on sacct terminal rows.
+AccountingStorageType=accounting_storage/none
+JobAcctGatherType=jobacct_gather/none
+JobCompType=jobcomp/none
+PriorityType=priority/basic
+
+NodeName=@NODE_NAME@ NodeAddr=127.0.0.1 Boards=1 SocketsPerBoard=1 CoresPerSocket=@NODE_CPUS@ ThreadsPerCore=1 CPUs=@NODE_CPUS@ RealMemory=@NODE_MEMORY_MIB@ State=UNKNOWN
+PartitionName=@PARTITION@ Nodes=@NODE_NAME@ Default=YES MaxTime=INFINITE State=UP

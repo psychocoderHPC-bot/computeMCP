@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Fixtures for the live-stack CI tests.
+
+Collection skips the whole suite unless COMPUTEMCP_LIVE_CI=1. When live CI is
+enabled, a missing provisioned stack is a hard failure (never a silent skip).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+_DIR = Path(__file__).resolve().parent
+if str(_DIR) not in sys.path:
+    sys.path.insert(0, str(_DIR))
+
+from live_helpers import LiveHttp, LiveStack  # noqa: E402
+
+LIVE_CI = os.environ.get("COMPUTEMCP_LIVE_CI") == "1"
+
+
+def pytest_collection_modifyitems(config, items):
+    if LIVE_CI:
+        return
+    skip = pytest.mark.skip(
+        reason="live stack tests require COMPUTEMCP_LIVE_CI=1 and a provisioned stack"
+    )
+    for item in items:
+        item.add_marker(skip)
+
+
+@pytest.fixture(scope="session")
+def ctx() -> LiveStack:
+    if not LIVE_CI:
+        pytest.skip("live stack tests require COMPUTEMCP_LIVE_CI=1")
+    try:
+        return LiveStack.from_env()
+    except RuntimeError as exc:
+        pytest.fail(str(exc), pytrace=False)
+
+
+@pytest.fixture
+async def http() -> LiveHttp:
+    client = LiveHttp(os.environ["COMPUTEMCP_LIVE_GATEWAY"])
+    await client.start()
+    try:
+        yield client
+    finally:
+        await client.close()

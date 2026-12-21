@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+
+name: Live stack CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-stack-${{ github.event.pull_request.number || github.ref }}-${{ matrix.runtime }}
+  cancel-in-progress: true
+
+jobs:
+  live-stack:
+    name: Live stack (${{ matrix.runtime }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, apptainer]
+    env:
+      COMPUTEMCP_LIVE_RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install project
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
+      - name: Provision live stack
+        run: |
+          bash scripts/ci/live_stack/provision.sh "${{ matrix.runtime }}"
+      - name: Run live workflow and MCP tests
+        run: |
+          bash scripts/ci/live_stack/run.sh "${{ matrix.runtime }}"
+      - name: Make logs readable
+        if: always()
+        run: |
+          sudo find /tmp/cmcp-live-logs -type d -exec chmod a+rx {} + 2>/dev/null || true
+          sudo find /tmp/cmcp-live-logs -type f -exec chmod a+r {} + 2>/dev/null || true
+      - name: Upload live stack logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-stack-logs-${{ matrix.runtime }}
+          path: /tmp/cmcp-live-logs
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Cleanup live stack
+        if: always()
+        run: |
+          bash scripts/ci/live_stack/cleanup.sh

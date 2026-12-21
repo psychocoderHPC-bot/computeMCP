@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
+# Run the live workflow and MCP surface tests against the provisioned stack and
+# collect diagnostics into /tmp/cmcp-live-logs for artifact upload.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/ci/live_stack/common.sh
+source "${SCRIPT_DIR}/common.sh"
+
+RUNTIME="${1:-${COMPUTEMCP_LIVE_RUNTIME:-}}"
+case "$RUNTIME" in
+    docker|apptainer) ;;
+    *) die "usage: run.sh <docker|apptainer> (got '${RUNTIME:-}')" ;;
+esac
+
+[ -f "$LIVE_ENV_FILE" ] || die "live stack is not provisioned (missing ${LIVE_ENV_FILE})"
+set -a
+# shellcheck disable=SC1090
+source "$LIVE_ENV_FILE"
+set +a
+[ "${COMPUTEMCP_LIVE_RUNTIME:-}" = "$RUNTIME" ] \
+    || die "provisioned runtime '${COMPUTEMCP_LIVE_RUNTIME:-}' does not match requested '${RUNTIME}'"
+
+collect_diagnostics() {
+    local route_user="${COMPUTEMCP_LIVE_ROUTE_USER:-runner}"
+    local log_dir="$LIVE_LOGS"
+    mkdir -p "${log_dir}/state" "${log_dir}/containers" "${log_dir}/pytest-artifacts" || true
+
+    curl -fsS --max-time 5 "${COMPUTEMCP_LIVE_GATEWAY}/v1/health" \
+        > "${log_dir}/gateway-health.json" 2>&1 || true
+
+    if [ -d "$LIVE_STATE" ]; then
+        cp -a "$LIVE_STATE/." "${log_dir}/state/gateway-state" 2>/dev/null || true
+    fi
+    if [ -d "${COMPUTEMCP_LIVE_STORAGE}/live/state" ]; then
+        mkdir -p "${log_dir}/state/target-state"
+        cp -a "${COMPUTEMCP_LIVE_STORAGE}/live/state/." \
+            "${log_dir}/state/target-state" 2>/dev/null || true
+    fi
+    if [ -f "$SLURM_CONF" ]; then
+        cp -f "$SLURM_CONF" "${log_dir}/state/slurm.conf" 2>/dev/null || true
+        {
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" sinfo -a || true
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" squeue -a || true
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" scontrol show node || true
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" scontrol show jobs || true
+        } > "${log_dir}/state/slurm-state.txt" 2>&1 || true
+    fi
+
+    if [ "$RUNTIME" = "docker" ]; then
+        {
+            echo "=== docker version ==="
+            sudo docker version || true
+            echo "=== docker images ==="
+            sudo docker images || true
+            echo "=== docker ps -a ==="
+            sudo docker ps -a || true
+        } > "${log_dir}/containers/docker-overview.txt" 2>&1 || true
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.-' '_')"
+            sudo docker inspect "$name" > "${log_dir}/containers/${safe_name}.inspect.json" 2>&1 || true
+            sudo docker logs "$name" > "${log_dir}/containers/${safe_name}.log" 2>&1 || true
+        done < <(sudo docker ps -a --format '{{.Names}}' 2>/dev/null || true)
+    else
+        {
+            echo "=== apptainer version ==="
+            as_route_user "$route_user" apptainer --version || true
+            echo "=== apptainer instances ==="
+            as_route_user "$route_user" apptainer instance list || true
+        } > "${log_dir}/containers/apptainer-overview.txt" 2>&1 || true
+        find "${COMPUTEMCP_LIVE_STORAGE:-/nonexistent}" -maxdepth 6 -name '*.log' \
+            -exec sh -c 'for f do cp -f "$f" "$1/containers/$(basename "$(dirname "$f")")-$(basename "$f")" 2>/dev/null || true; done' _ "$log_dir" {} + \
+            2>/dev/null || true
+    fi
+
+    mkdir -p "${log_dir}/pytest-artifacts"
+    find "${log_dir}/pytest-artifacts" -maxdepth 2 -type f -exec chmod a+r {} + 2>/dev/null || true
+    find "$log_dir" -type f -exec chmod a+r {} + 2>/dev/null || true
+    sudo find "$log_dir" -type d -exec chmod a+rx {} + 2>/dev/null || true
+    sudo find "$log_dir" -type f -exec chmod a+r {} + 2>/dev/null || true
+}
+
+log "verifying provisioned stack (${RUNTIME})"
+require_cmd curl
+curl -fsS --max-time 5 "${COMPUTEMCP_LIVE_GATEWAY}/v1/health" >/dev/null \
+    || die "gateway health check failed"
+
+slurm_line="$(as_route_user "${COMPUTEMCP_LIVE_ROUTE_USER:-runner}" \
+    env SLURM_CONF="$SLURM_CONF" sinfo -h -N -o '%T %c %m' 2>/dev/null | head -n 1 || true)"
+case "$slurm_line" in
+    idle*" 2 "*|alloc*" 2 "*) ;;
+    *) die "unexpected Slurm node state: '${slurm_line}'" ;;
+esac
+
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python || true)}"
+if [ -z "$PYTHON_BIN" ]; then
+    PYTHON_BIN="$(command -v python3)"
+fi
+[ -n "$PYTHON_BIN" ] || die "no python interpreter found"
+
+export COMPUTEMCP_LIVE_CI=1
+export COMPUTEMCP_LIVE_RUNTIME="$RUNTIME"
+mkdir -p "${LIVE_LOGS}/pytest-artifacts"
+export COMPUTEMCP_LIVE_PYTEST_ARTIFACTS="${LIVE_LOGS}/pytest-artifacts"
+
+set +e
+"$PYTHON_BIN" -m pytest -q tests_live -m live \
+    --junitxml="${LIVE_LOGS}/pytest.xml" \
+    -o junit_family=xunit2 \
+    --basetemp="${LIVE_LOGS}/pytest-artifacts/tmp" \
+    --durations=25 2>&1 | tee "${LIVE_LOGS}/pytest.log"
+rc="${PIPESTATUS[0]}"
+set -e
+
+log "pytest exit code: ${rc}"
+collect_diagnostics || true
+exit "$rc"
