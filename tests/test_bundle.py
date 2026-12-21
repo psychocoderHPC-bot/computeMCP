@@ -249,6 +249,103 @@ def test_resolve_deploy_dir_prefers_explicit_then_storage_root(tmp_path):
     assert resolve_deploy_dir(derived) == "/scratch/agent/computemcp/bundle"
 
 
+def test_resolve_deploy_dir_rejects_symbolic_host_home_state_overlap(tmp_path):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path)
+    bad = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="$HOME/rosi/state/agent",
+        ),
+    )
+    with pytest.raises(
+        BundleError, match="host_home.*overlaps the state path"
+    ):
+        resolve_deploy_dir(bad)
+
+    bad_storage = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="~/u",
+        ),
+    )
+    with pytest.raises(BundleError, match="host_home.*overlaps"):
+        resolve_deploy_dir(bad_storage)
+
+
+def test_environment_deployment_layout_rejects_configured_home_base_overlap(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    from compute_mcp.bundle import (
+        DeploymentLayoutError,
+        environment_deployment_layout,
+    )
+
+    target = replace(_bundle_target(tmp_path), home_base="/scratch/agent")
+    with pytest.raises(
+        DeploymentLayoutError, match="configured home_base.*overlaps"
+    ):
+        environment_deployment_layout(
+            target, "q1", "dev", principal="alpaka"
+        )
+
+    explicit_deploy = replace(
+        _bundle_target(
+            tmp_path, deploy_dir="/scratch/agent-homes/deploy"
+        ),
+        home_base="/scratch/agent-homes",
+    )
+    with pytest.raises(
+        DeploymentLayoutError,
+        match="configured home_base.*overlaps the deploy path",
+    ):
+        environment_deployment_layout(
+            explicit_deploy, "q1", "dev", principal="alpaka"
+        )
+
+    compatible = replace(
+        _bundle_target(tmp_path), home_base="/scratch/agent-homes"
+    )
+    layout = environment_deployment_layout(
+        compatible, "q1", "dev", principal="alpaka"
+    )
+    assert layout.home_base == (
+        "/scratch/agent-homes/rosi/queues/q1/environments/dev"
+    )
+
+
+def test_resolve_deploy_dir_rejects_home_base_ancestor_of_deploy(tmp_path):
+    from dataclasses import replace
+
+    target = _bundle_target(
+        tmp_path, deploy_dir="/scratch/agent/computemcp/bundle"
+    )
+    bad = replace(target, home_base="/scratch/agent")
+    with pytest.raises(BundleError, match="home_base.*overlaps"):
+        resolve_deploy_dir(bad)
+
+    explicit_deploy = _bundle_target(
+        tmp_path, deploy_dir="/scratch/agent-homes/deploy"
+    )
+    bad_explicit = replace(
+        explicit_deploy, home_base="/scratch/agent-homes"
+    )
+    with pytest.raises(
+        BundleError, match="home_base.*overlaps the deploy path"
+    ):
+        resolve_deploy_dir(bad_explicit)
+
+    good = replace(target, home_base="/scratch/agent-homes")
+    assert resolve_deploy_dir(good) == "/scratch/agent/computemcp/bundle"
+
+
 def test_resolve_deploy_dir_rejects_deploy_and_host_home_overlap(tmp_path):
     from dataclasses import replace
 
@@ -779,6 +876,84 @@ async def test_ensure_deployed_expands_home_for_sftp(tmp_path):
     assert resolved == "/home/remote/computemcp/bundle"
     digest = load_bundle("computemcp-container").digest
     assert f"/home/remote/computemcp/bundle/{marker_name(digest)}" in store
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_resolved_home_deploy_into_state_before_remote_ops(
+    tmp_path,
+):
+    """Unknown remote HOME must not turn $HOME into the absolute state tree."""
+    state_path = "/scratch/agent/computemcp/rosi/state"
+    target = _bundle_target(tmp_path, deploy_dir="$HOME/agent/state")
+    conn = _HomeConn(state_path)
+    store: dict[str, bytes] = {}
+
+    def exploding_factory(_conn):
+        raise AssertionError("resolved state overlap must reject before SFTP")
+
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+
+    assert conn.commands == [bundle_module.HOME_COMMAND]
+    assert not any(command.startswith("test -f ") for command in conn.commands)
+    assert not any(command.startswith("mkdir -p ") for command in conn.commands)
+    assert store == {}
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_symbolic_host_home_overlap_before_remote_ops(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path)
+    target = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="$HOME/rosi/state/agent",
+        ),
+    )
+    conn = _HomeConn("/scratch/u")
+
+    def exploding_factory(_conn):
+        raise AssertionError("host_home overlap must reject before SFTP")
+
+    with pytest.raises(
+        BundleError, match="host_home.*overlaps the state path"
+    ):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_unresolved_symbolic_state_overlap_early(
+    tmp_path,
+):
+    target = _bundle_target(tmp_path, deploy_dir="$HOME/rosi/state/bundle")
+    conn = _HomeConn("/scratch/agent/computemcp")
+
+    def exploding_factory(_conn):
+        raise AssertionError("symbolic state overlap must reject before SFTP")
+
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_accepts_clearly_disjoint_absolute_paths(tmp_path):
+    target = _bundle_target(tmp_path, deploy_dir="/scratch/remote/bundle")
+    store: dict[str, bytes] = {}
+    conn = _HomeConn("/home/remote")
+    resolved = await ensure_deployed(
+        conn, target, sftp_factory=_sftp_factory(store)
+    )
+    assert resolved == "/scratch/remote/bundle"
+    digest = load_bundle("computemcp-container").digest
+    assert f"/scratch/remote/bundle/{marker_name(digest)}" in store
+    assert any(command.startswith("mkdir -p ") for command in conn.commands)
 
 
 class _CloseTrackingSFTP:

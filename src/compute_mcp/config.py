@@ -4573,6 +4573,63 @@ def _layout_paths_overlap(first: str, second: str) -> bool:
     )
 
 
+def _symbolic_layout_parts_may_overlap(
+    symbolic_parts: tuple[str, ...],
+    absolute_parts: tuple[str, ...],
+) -> bool:
+    """Whether one unknown-HOME expansion could overlap an absolute path.
+
+    A symbolic path resolves to ``<remote-home>/<symbolic_parts>`` and the
+    remote home is only known after connecting.  Exact overlap therefore fails
+    closed at runtime; at config time, reject mixed comparisons where the
+    symbolic suffix matches a contiguous segment of the absolute path (the
+    resolved path could equal or contain the absolute tree) or where a trailing
+    suffix of the absolute path starts the symbolic suffix (the resolved path
+    could extend into the absolute tree).
+    """
+    if not symbolic_parts:
+        return True
+    sym_len = len(symbolic_parts)
+    abs_len = len(absolute_parts)
+    for start in range(0, abs_len - sym_len + 1):
+        if absolute_parts[start : start + sym_len] == symbolic_parts:
+            return True
+    for start in range(0, abs_len):
+        suffix = absolute_parts[start:]
+        if suffix and len(suffix) <= sym_len and symbolic_parts[: len(suffix)] == suffix:
+            return True
+    return False
+
+
+def _layout_paths_overlap_fail_closed(first: str, second: str) -> bool:
+    """Overlap check that fails closed on unresolved mixed symbolic paths.
+
+    Two absolute or two symbolic paths can be compared lexically because they
+    share the same (possibly unknown) expansion root.  When exactly one side
+    starts with ``$HOME``/``~``, lexically disjoint paths are not proof of
+    separation: the remote home may place the symbolic path inside an absolute
+    protected path (or vice versa).  Treat potential segment overlap as
+    overlap, and let the deployment path revalidate the resolved absolute path
+    before any remote marker, mkdir or SFTP operation.
+    """
+    if _layout_paths_overlap(first, second):
+        return True
+    a = _normalize_layout_compare_path(first)
+    b = _normalize_layout_compare_path(second)
+    a_symbolic = a == "$HOME" or a.startswith("$HOME/")
+    b_symbolic = b == "$HOME" or b.startswith("$HOME/")
+    if a_symbolic == b_symbolic:
+        return False
+    symbolic, absolute = (a, b) if a_symbolic else (b, a)
+    if absolute == "/":
+        return True
+    if symbolic == "$HOME":
+        return True
+    symbolic_parts = tuple(symbolic[len("$HOME/") :].split("/"))
+    absolute_parts = tuple(absolute.split("/")[1:])
+    return _symbolic_layout_parts_may_overlap(symbolic_parts, absolute_parts)
+
+
 def _derived_default_home_base(storage_root: str, *, target: str) -> str:
     """Return the safe fallback home base used when ``home_base`` is unset.
 
@@ -4640,7 +4697,7 @@ def _validate_canonical_layout_separation(
                 raise ConfigError(
                     f"target {name!r}: bundle deploy-dir must not be the filesystem root"
                 )
-            if state_root is not None and _layout_paths_overlap(
+            if state_root is not None and _layout_paths_overlap_fail_closed(
                 state_root, deploy_dir
             ):
                 raise ConfigError(
@@ -4661,7 +4718,7 @@ def _validate_canonical_layout_separation(
             raise ConfigError(f"target {name!r}: {exc}") from exc
     if host_home is not None:
         for label, protected_path in base_protected:
-            if _layout_paths_overlap(host_home, protected_path):
+            if _layout_paths_overlap_fail_closed(host_home, protected_path):
                 raise ConfigError(
                     f"target {name!r}: container.host_home {host_home!r} overlaps "
                     f"the {label} path {protected_path!r}; keep job state, the "
@@ -4679,12 +4736,10 @@ def _validate_canonical_layout_separation(
     from .slurm_policy import QueueProfile
 
     base_prefix = "" if home_base == "/" else home_base
-    checked_environment = False
     for queue_name, queue in sorted(queues.items()):
         if not isinstance(queue, QueueProfile):
             continue
         for environment_name in sorted(queue.environments):
-            checked_environment = True
             env_home = (
                 f"{base_prefix}/{name}/queues/{queue_name}/environments/"
                 f"{environment_name}"
@@ -4702,8 +4757,28 @@ def _validate_canonical_layout_separation(
                 ("environment", environment_dir),
                 ("storage-root", storage_root),
             ]
+            deploy_paths = [
+                path for label, path in base_protected if label == "deploy"
+            ]
+            for deploy_path in deploy_paths:
+                if _layout_paths_overlap_fail_closed(
+                    environment_dir, deploy_path
+                ):
+                    raise ConfigError(
+                        f"target {name!r}: deploy path {deploy_path!r} overlaps "
+                        f"the environment path {environment_dir!r}; keep the "
+                        "deploy directory and environment trees separate"
+                    )
+            if host_home is not None and _layout_paths_overlap_fail_closed(
+                host_home, environment_dir
+            ):
+                raise ConfigError(
+                    f"target {name!r}: container.host_home {host_home!r} overlaps "
+                    f"the environment path {environment_dir!r}; keep mounted "
+                    "homes and the environment tree separate"
+                )
             for label, protected_path in protected:
-                if _layout_paths_overlap(env_home, protected_path):
+                if _layout_paths_overlap_fail_closed(env_home, protected_path):
                     raise ConfigError(
                         f"target {name!r}: queue {queue_name!r} environment "
                         f"{environment_name!r} resolved home_base {env_home!r} "
@@ -4711,17 +4786,16 @@ def _validate_canonical_layout_separation(
                         "state, the environment and the deploy directory "
                         "outside mounted homes"
                     )
-    if not checked_environment:
-        # Non-Slurm v2 container/bundle targets (and Slurm targets without
-        # runnable queue-local environments) still protect the resolved base
-        # home from the state, deploy and storage trees.
-        for label, protected_path in base_protected:
-            if _layout_paths_overlap(home_base, protected_path):
-                raise ConfigError(
-                    f"target {name!r}: resolved home_base {home_base!r} overlaps "
-                    f"the {label} path {protected_path!r}; keep job state, the "
-                    "storage root and the deploy directory outside mounted homes"
-                )
+    # Protect the configured/derived base home itself even when runnable
+    # queue environments exist; otherwise a base ancestor of storage/deploy
+    # passes config load but fails bundle runtime validation.
+    for label, protected_path in base_protected:
+        if _layout_paths_overlap_fail_closed(home_base, protected_path):
+            raise ConfigError(
+                f"target {name!r}: resolved home_base {home_base!r} overlaps "
+                f"the {label} path {protected_path!r}; keep job state, the "
+                "storage root and the deploy directory outside mounted homes"
+            )
 
 
 _STRICT_V2_TARGET_KEYS = frozenset(set(_STRICT_TARGET_KEYS) | {"queues"})

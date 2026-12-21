@@ -1197,7 +1197,7 @@ TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("storage-root", "/scratch/USER/computemcp", "remote root for sandbox and state; v2 homes default to <root>-homes"),
     ("image", "docker://ubuntu:24.04", "base image reference"),
     ("gpus", [], "GPU vendors; empty is CPU-only"),
-    ("host-home", "$HOME/computemcp/<target>/home", "host home trusted by the container"),
+    ("host-home", "$HOME/computemcp-homes/<target>/home", "host home trusted by the container"),
     ("sandbox", False, "informational sandbox flag"),
     ("build-location", "login", "login or compute; compute needs Slurm"),
     ("cpus", 1, "Docker CPU limit; 0 means no limit"),
@@ -3148,7 +3148,7 @@ def render_target_block(
             if key in ("cpus", "memory") and answers.container_runtime != "docker":
                 continue
             if key == "host-home":
-                value = f"$HOME/computemcp/{answers.name}/home"
+                value = f"$HOME/computemcp-homes/{answers.name}/home"
             elif key == "image" and answers.container_runtime == "docker":
                 value = "ubuntu:24.04"
             container_entries.append((key, value, hint))

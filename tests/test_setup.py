@@ -855,7 +855,7 @@ def test_commented_default_values_are_valid():
     assert '# container_user = "ubuntu"' in block
     assert '# build-location = "login"' in block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in block
-    assert '# host-home = "$HOME/computemcp/rosi/home"' in block
+    assert '# host-home = "$HOME/computemcp-homes/rosi/home"' in block
     assert '# home_base = "/scratch/USER/computemcp-homes"' in block
     assert '# storage-root = "/scratch/USER/computemcp"' in block
     # Runtime-appropriate image per target: docker:// for Apptainer (which
@@ -882,8 +882,8 @@ def test_commented_default_values_are_valid():
     assert '# image = "ubuntu:24.04"' in docker_block
     # host-home substitutes the target name and is non-empty; it also shows
     # for the docker target above.
-    assert f'# host-home = "$HOME/computemcp/hal/home"' in docker_block
-    assert f'# host-home = "$HOME/computemcp/hal/home"' in apptainer_block
+    assert f'# host-home = "$HOME/computemcp-homes/hal/home"' in docker_block
+    assert f'# host-home = "$HOME/computemcp-homes/hal/home"' in apptainer_block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in docker_block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in apptainer_block
     assert '# container_user = "ubuntu"' in docker_block

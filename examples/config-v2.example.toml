@@ -127,7 +127,7 @@ storage-root = "/scratch/operator/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
 build-location = "login"
-# host-home = "$HOME/computemcp/rosi/home"  # host home trusted by the container
+# host-home = "$HOME/computemcp-homes/rosi/home"  # host home trusted by the container
 # sandbox = false  # informational sandbox flag
 
 [targets.rosi.allocation]
