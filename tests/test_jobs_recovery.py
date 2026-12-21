@@ -2209,6 +2209,71 @@ async def test_active_conflict_tracks_both_ids_and_retains_charge_until_both_ter
 
 
 @pytest.mark.asyncio
+async def test_conflicting_ack_during_stopping_preserves_cancel_and_never_ready(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "stopping-conflict")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="stopping-conflict-1",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert admitted.status == "reserved"
+    job_id = admitted.record.job_id
+    decision = store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    assert decision.status == jobs.ADMISSION_RESERVED
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    stopped = await manager.stop(job_id)
+    assert stopped.state == jobs.STOPPING
+    assert stopped.scheduler_state == "CANCELLING"
+
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=104.0)
+    assert conflict.state == jobs.STOPPING
+    assert conflict.scheduler_state == "CANCELLING"
+    assert conflict.charged is True
+    assert conflict.uncertainty_code == "scheduler_id_conflict"
+    assert conflict.slurm_job_id == "4242"
+    assert conflict.conflicting_slurm_job_ids == ("9999",)
+    submission = store.load_submission(job_id)
+    assert submission["dispatch_state"] == "conflict"
+    assert submission["conflicting_slurm_job_id"] == "9999"
+
+    # Stale RUNNING observations plus a durable ready payload must never
+    # revive a stopping job to PENDING/READY.
+    scheduler.states["4242"] = "RUNNING"
+    scheduler.states["9999"] = "RUNNING"
+    store.save_ready(
+        job_id,
+        {
+            "node": "node-1",
+            "container_endpoint": "10.0.0.1:2222",
+            "relay_endpoint": None,
+            "generation": 0,
+            "published_at": 105.0,
+        },
+    )
+    await manager.reconcile_job(job_id)
+    reconciled = store.load_record(job_id)
+    assert reconciled.state == jobs.STOPPING
+    assert reconciled.state not in (jobs.PENDING, jobs.READY)
+    assert reconciled.charged is True
+    assert reconciled.uncertainty_code == "scheduler_id_conflict"
+    assert quota.counted("A", "rosi") == 1
+
+
+@pytest.mark.asyncio
 async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
     tmp_path,
 ):

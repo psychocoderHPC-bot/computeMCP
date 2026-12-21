@@ -403,10 +403,29 @@ async def test_container_dial_with_client_key_skips_the_ssh_agent(monkeypatch, t
     assert seen["agent_forwarding"] is False
 
 
+@pytest.mark.parametrize("agent_path", [None, "none"])
+async def test_container_dial_with_public_selector_uses_only_private_key(
+    monkeypatch, tmp_path, agent_path
+):
+    """Legacy/disabled-agent mode must not pass a public selector as a private key."""
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "agent.sock"))
+    seen = await _capture_container_dial(
+        monkeypatch,
+        _container_target(
+            client_key="/keys/container",
+            client_public_key="/keys/container.pub",
+            agent_path=agent_path,
+        ),
+    )
+    assert seen["client_keys"] == ["/keys/container"]
+
+
 async def test_container_dial_without_key_or_agent_opt_in_uses_no_agent(monkeypatch, tmp_path):
     """Without client_key and agent_path the container gets no agent key, as before."""
     monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "agent.sock"))
     seen = await _capture_container_dial(monkeypatch, _container_target())
+    # None disables AsyncSSH default-key and ambient-agent loading, while
+    # agent_path=None keeps the ambient agent out of the untrusted container hop.
     assert seen["client_keys"] is None
     assert seen["agent_path"] is None
     assert seen["agent_forwarding"] is False

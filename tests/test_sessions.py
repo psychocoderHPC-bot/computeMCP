@@ -152,6 +152,45 @@ async def _cleanup(harness):
         await harness.manager.close(session_id, owner=None)
 
 
+async def test_set_config_lowering_and_raising_max_per_client():
+    harness = Harness()
+    harness.manager.set_config(SessionConfig(max_per_client=2))
+    first = await harness.create()
+    second = await harness.create()
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+
+    harness.manager.set_config(SessionConfig(max_per_client=1))
+    assert first.id in harness.manager._sessions
+    assert second.id in harness.manager._sessions
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+
+    harness.manager.set_config(SessionConfig(max_per_client=3))
+    third = await harness.create()
+    assert harness.manager.count_for_client("c") == 3
+    assert third.id in harness.manager._sessions
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+    await _cleanup(harness)
+
+
+async def test_set_config_applies_idle_timeout_to_reaper():
+    harness = Harness()
+    session = await harness.create()
+    session.last_activity = 100.0
+
+    harness.manager.set_config(SessionConfig(idle_timeout=1000.0))
+    assert await harness.manager._reap_idle_once(now=1100.0) == 0
+    assert session.id in harness.manager._sessions
+
+    harness.manager.set_config(SessionConfig(idle_timeout=10.0))
+    assert await harness.manager._reap_idle_once(now=1100.0) == 1
+    assert harness.manager._sessions == {}
+    assert session.closed is True
+    assert session.process.terminated == 1
+
+
 async def test_job_id_is_forwarded_and_recorded():
     harness = Harness()
     session = await harness.create(job_id="A")
@@ -336,6 +375,52 @@ async def test_session_operations_recheck_authorization_before_use():
     assert session.id in harness.manager._sessions
     assert not session.closed
     assert session.process.stdin.written == []
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)
+
+
+async def test_resize_rejects_naturally_exited_session():
+    harness = Harness()
+    session = await harness.create()
+    # EOF on stdout ends the reader and marks the session closed while it
+    # remains registered in _sessions.
+    session.process.stdout._event.set()
+    session.process._closed.set()
+    for _ in range(100):
+        if session.closed:
+            break
+        await asyncio.sleep(0.01)
+    assert session.closed
+    assert session.id in harness.manager._sessions
+
+    with pytest.raises(SessionError):
+        await harness.manager.resize(session.id, "c", 100, 30)
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)
+
+
+async def test_resize_rejects_explicitly_closed_session():
+    harness = Harness()
+    session = await harness.create()
+    await harness.manager.close(session.id, owner="c")
+    assert session.closed
+
+    with pytest.raises(SessionNotFound):
+        await harness.manager.resize(session.id, "c", 100, 30)
+    assert session.process.channel.sizes == []
+
+
+async def test_resize_rejects_session_closed_during_recheck():
+    harness = Harness()
+    session = await harness.create()
+
+    async def recheck():
+        session.closed = True
+
+    with pytest.raises(SessionError):
+        await harness.manager.resize(
+            session.id, "c", 100, 30, recheck=recheck
+        )
     assert session.process.channel.sizes == []
     await _cleanup(harness)
 
@@ -586,6 +671,104 @@ async def test_bulk_close_continues_after_one_session_close_fails(
     assert bad.alive is True
     assert good.alive is False
     assert harness.manager._sessions == {}
+
+
+async def test_read_max_bytes_does_not_split_utf8_codepoint():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend("é".encode())
+
+    first = await harness.manager.read(session.id, "c", 1)
+
+    assert first["data"] == "é"
+    assert first["buffered_bytes"] == 0
+    assert "\ufffd" not in first["data"]
+    await _cleanup(harness)
+
+
+async def test_read_preserves_incomplete_utf8_bytes_for_next_read():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3")
+
+    first = await harness.manager.read(session.id, "c", 2)
+
+    assert first["data"] == "a"
+    assert first["buffered_bytes"] == 1
+    session.output_buffer.extend(b"\xa9")
+    second = await harness.manager.read(session.id, "c", 2)
+    assert second["data"] == "é"
+    assert second["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
+async def test_read_shrinks_cut_before_incomplete_trailing_sequence():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3\xa9b")
+
+    first = await harness.manager.read(session.id, "c", 2)
+    assert first["data"] == "a"
+    assert first["buffered_bytes"] == 3
+
+    second = await harness.manager.read(session.id, "c", 2)
+    assert second["data"] == "é"
+    assert second["buffered_bytes"] == 1
+
+    third = await harness.manager.read(session.id, "c", 2)
+    assert third["data"] == "b"
+    assert third["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
+async def test_unbounded_read_preserves_incomplete_trailing_utf8_bytes():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3")
+
+    first = await harness.manager.read(session.id, "c", 0)
+
+    assert first["data"] == "a"
+    assert first["buffered_bytes"] == 1
+    session.output_buffer.extend(b"\xa9")
+    second = await harness.manager.read(session.id, "c", 0)
+    assert second["data"] == "é"
+    assert second["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
+async def test_waiting_read_ignores_incomplete_utf8_prefix_until_progress():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"\xc3")
+
+    async def complete_sequence():
+        await asyncio.sleep(0.05)
+        session.output_buffer.extend(b"\xa9")
+
+    feeder = asyncio.create_task(complete_sequence())
+    try:
+        result = await harness.manager.read(session.id, "c", 0, wait=1.0)
+    finally:
+        await feeder
+
+    assert result["data"] == "é"
+    assert result["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
+async def test_closed_session_read_replaces_truncated_utf8_tail():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3")
+    session.closed = True
+
+    result = await harness.manager.read(session.id, "c", 0)
+
+    assert result["data"] == "a\ufffd"
+    assert result["buffered_bytes"] == 0
+    assert result["closed"] is True
+    await _cleanup(harness)
 
 
 class _EofStdout:

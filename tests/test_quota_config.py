@@ -310,9 +310,11 @@ def _v2_target_answers(*, promote_cpu_new: bool = False):
         bundle=True,
         bundle_provision_env=("module load apptainer",),
         use_slurm=True,
-        node_cpus=48,
-        node_gpus=4,
-        node_memory="300000M",
+        # Base node carries the target's maximum capacity; queue-local node
+        # replacements must not exceed it (gpu-h100 is the largest queue).
+        node_cpus=128,
+        node_gpus=8,
+        node_memory="1024000M",
         allocation_single="gpu-proportional",
         allocation_multi="full",
         allocation_max_nodes=2,

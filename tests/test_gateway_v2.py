@@ -6140,6 +6140,237 @@ def test_managed_submit_constraints_rejects_malformed_plan_fields():
         assert Gateway._managed_submit_constraints(plan) is None
 
 
+# ---------------------------------------------------------------------------
+# managed locked-preset alias admission fail-closed regressions
+# ---------------------------------------------------------------------------
+
+_PRESET_DEFINITIONS = {
+    "rosi-short": {
+        "target": "rosi",
+        "queue": "q-v100",
+        "environment": "development",
+        "slurm": {"sbatch": {"time": "00:30:00"}},
+        "allocation": {"nodes": 1, "gpus-per-node": 1},
+    },
+    "rosi-open-short": {
+        "target": "rosi",
+        "slurm": {"sbatch": {"time": "00:15:00"}},
+        "allocation": {"nodes": 1, "gpus-per-node": 1},
+    },
+}
+
+
+async def _open_locked_alias_gateway(tmp_path):
+    from compute_mcp import presets
+
+    env = await open_gateway(tmp_path)
+    snapshot = env.gw._policy_snapshot()
+    definitions = presets.parse_preset_definitions_v2(
+        copy.deepcopy(_PRESET_DEFINITIONS),
+        real_target_names=frozenset(snapshot.config.targets),
+    )
+    grants = {
+        ("restricted", alias): presets.PresetGrant(
+            "restricted",
+            alias,
+            1,
+            f"clients.restricted.presets.{alias}",
+        )
+        for alias in ("rosi-short", "rosi-open-short")
+    }
+    policy = presets.resolve_preset_policy(snapshot, definitions, grants)
+    object.__setattr__(snapshot, "presets", policy)
+    env.gw.policy_snapshot = snapshot
+    return env, policy
+
+
+async def test_managed_alias_selector_unknown_or_mismatched_rejected(tmp_path):
+    env, policy = await _open_locked_alias_gateway(tmp_path)
+    try:
+        snapshot = env.gw._policy_snapshot()
+        restricted = env.gw.auth.authenticate_bearer("Bearer tok-restricted")
+        valid = env.gw._resolve_alias_selector(
+            snapshot,
+            restricted,
+            "rosi-short",
+            kind="private",
+            mode="submit",
+            operation="submit",
+        )
+        assert valid.preset_alias == "rosi-short"
+        assert valid.binding is not None and valid.resolved_preset is not None
+
+        # A resolution that claims an alias but lacks the frozen locked preset
+        # must never fall through to a physical-target plan.
+        unbounded = SimpleNamespace(
+            selector="rosi-short",
+            physical_target="rosi",
+            preset_alias="rosi-short",
+            resolved_preset=None,
+            binding=None,
+            grant=valid.grant,
+            fixed_pair=True,
+        )
+        with pytest.raises(PolicyError) as missing:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="rosi-short",
+                    kind="private",
+                    request_id="alias-missing-binding",
+                ),
+                "submit",
+                unbounded,
+            )
+        assert missing.value.code in ("not_found", "plan_invalid")
+
+        # Resolution for alias A cannot admit raw target or alias B.
+        with pytest.raises(PolicyError) as raw_fallback:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="rosi",
+                    kind="private",
+                    request_id="alias-raw-fallback",
+                ),
+                "submit",
+                valid,
+            )
+        assert raw_fallback.value.code == "not_found"
+        open_preset = policy.definitions["rosi-open-short"]
+        from compute_mcp import presets
+
+        mismatched = SimpleNamespace(
+            selector="rosi-open-short",
+            physical_target="rosi",
+            preset_alias="rosi-open-short",
+            resolved_preset=open_preset,
+            binding=presets.make_preset_binding(open_preset),
+            grant=None,
+            fixed_pair=False,
+        )
+        with pytest.raises(PolicyError) as alias_mismatch:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="rosi-short",
+                    kind="private",
+                    request_id="alias-mismatch",
+                ),
+                "submit",
+                mismatched,
+            )
+        assert alias_mismatch.value.code == "not_found"
+
+        # Unknown preset resolution also fails closed instead of treating the
+        # selector as a raw target.
+        unknown = SimpleNamespace(
+            selector="missing-alias",
+            physical_target="rosi",
+            preset_alias="missing-alias",
+            resolved_preset=None,
+            binding=None,
+            grant=None,
+            fixed_pair=False,
+        )
+        with pytest.raises(PolicyError) as unknown_error:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="missing-alias",
+                    kind="private",
+                    request_id="alias-unknown",
+                ),
+                "submit",
+                unknown,
+            )
+        assert unknown_error.value.code == "not_found"
+
+        # Plan input construction also rejects a selector/resolution mismatch.
+        with pytest.raises(PolicyError) as input_mismatch:
+            env.gw._managed_plan_input(
+                "rosi",
+                restricted,
+                kind="private",
+                request_id="alias-input-mismatch",
+                snapshot=snapshot,
+                resolution=valid,
+            )
+        assert input_mismatch.value.code == "not_found"
+
+        # HTTP unknown alias stays a non-enumerating 404 and never dispatches.
+        client = await http_client(env.gw, env.gw.create_app())
+        try:
+            resp = await client.post(
+                "/v1/targets/missing-alias/sbatch",
+                headers=auth("tok-restricted"),
+                json={"request_id": "alias-http-unknown"},
+            )
+            assert resp.status == 404
+            assert (await resp.json())["code"] == "not_found"
+        finally:
+            await client.close()
+        assert env.transport.submits == []
+    finally:
+        await env.gw.stop()
+
+
+async def test_managed_locked_alias_admission_preserved(tmp_path):
+    env, policy = await _open_locked_alias_gateway(tmp_path)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # Conflicting locked value still rejects before dispatch.
+        conflict = await client.post(
+            "/v1/targets/rosi-short/sbatch",
+            headers=auth("tok-restricted"),
+            json={
+                "request_id": "alias-conflict",
+                "walltime": "00:10:00",
+            },
+        )
+        assert conflict.status == 422
+        assert (await conflict.json())["code"] == "preset_locked"
+        assert env.transport.submits == []
+
+        # Valid locked alias admission resolves to its physical deployment and
+        # carries the frozen preset binding on the admitted record.
+        submitted = await client.post(
+            "/v1/targets/rosi-short/sbatch",
+            headers=auth("tok-restricted"),
+            json={"request_id": "alias-valid"},
+        )
+        assert submitted.status == 200, await submitted.text()
+        job = await submitted.json()
+        binding = policy.definitions["rosi-short"]
+        from compute_mcp import presets
+
+        expected_binding = presets.make_preset_binding(binding)
+        assert job["target"] == "rosi"
+        assert job["selector"] == "rosi-short"
+        assert job["preset"] == "rosi-short"
+        assert job["queue"] == "q-v100"
+        assert job["environment"] == "development"
+        assert job["walltime_minutes"] == 30
+        assert len(env.transport.submits) == 1
+        assert env.transport.submits[0][0].target == "rosi"
+        record = env.gw.job_store.load_record(job["job_id"])
+        assert record.schema_version == 4
+        assert record.preset_alias == "rosi-short"
+        assert record.selector == "rosi-short"
+        assert record.requested_selectors["target"] == {
+            "named": "rosi-short"
+        }
+        assert record.preset_binding_digest == expected_binding.binding_digest
+        assert record.preset_lock_digest == expected_binding.lock_digest
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 async def test_managed_submit_type_error_after_invocation_is_ambiguous_not_retried(
     tmp_path,
 ):

@@ -484,7 +484,7 @@ def test_mode_override_allowed_for_single_node():
         ("cpus-per-node", "cpus-per-gpu", "6"),
         ("memory-per-node", "mem", "64G"),
         ("memory-per-node", "mem-per-cpu", "100M"),
-        ("memory-per-node", "mem-per-gpu", "100M"),
+        ("memory-per-node", "mem-per-gpu", "4G"),
         ("exclusive", "exclusive", True),
     ],
 )
@@ -499,6 +499,21 @@ def test_conflicts_between_mapping_and_manual_options(calculated, manual_key, re
     )
     with pytest.raises(ConfigError, match="conflicts with the enabled mapping"):
         validate_conflicts(target)
+
+
+def test_preview_rejects_mapped_memory_per_node_with_manual_mem_per_gpu():
+    target = make_target(
+        node=ROSI_NODE,
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options={"mem-per-gpu": "4G"},
+                mapping={"memory-per-node": "mem"},
+            ),
+            srun=SlurmStageConfig(),
+        ),
+    )
+    with pytest.raises(ConfigError, match="conflicts with the enabled mapping"):
+        compute_plan(target)
 
 
 @pytest.mark.parametrize("key", ("ntasks-per-node", "ntasks"))

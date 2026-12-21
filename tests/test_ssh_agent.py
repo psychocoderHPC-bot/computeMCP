@@ -208,6 +208,46 @@ async def test_opted_in_agent_supplies_only_the_container_key(agent, tmp_path):
     assert offered and set(offered) == {key.public_data}
 
 
+@pytest.mark.parametrize("agent_path", [None, "none"])
+async def test_legacy_and_disabled_agent_ignore_public_selector(
+    agent, tmp_path, agent_path
+):
+    """client_key + client_public_key dials with only the private key."""
+    _, add, _ = agent
+    add("unrelated")
+    key, private = _key_file(tmp_path, "container")
+    async with offer_recording_server(key) as (port, pin, offered):
+        target = _container(
+            port,
+            pin,
+            client_key=private,
+            client_public_key=private + ".pub",
+            agent_path=agent_path,
+        )
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+
+
+async def test_active_agent_with_public_selector_offers_only_matching_identity(agent):
+    """identities_only still restricts an active agent to the public selector."""
+    _, add, _ = agent
+    key, public = add("container")
+    add("unrelated")
+    async with offer_recording_server(key) as (port, pin, offered):
+        target = _container(
+            port,
+            pin,
+            client_public_key=str(public),
+            agent_path="SSH_AUTH_SOCK",
+        )
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+
+
 async def test_container_dial_without_key_follows_agent_opt_in(agent, monkeypatch):
     """No client_key: the agent is used only with agent_path, and never forwarded."""
     _, add, _ = agent
@@ -232,6 +272,76 @@ async def test_container_dial_without_key_follows_agent_opt_in(agent, monkeypatc
     for options in seen:
         assert options["agent_path"] is None
         assert options["agent_forwarding"] is False
+
+
+@pytest.mark.parametrize("agent_path", [None, "SSH_AUTH_SOCK"])
+async def test_target_tilde_client_key_is_expanded(agent, tmp_path, monkeypatch, agent_path):
+    """Legacy and agent paths both expand ~/ in client_key before AsyncSSH."""
+    _, _, command = agent
+    key, private = _key_file(tmp_path, "container")
+    command(private)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    async with login_server(key) as (port, host_key):
+        target = _container(
+            port,
+            host_key.get_fingerprint(),
+            client_key="~/container",
+            agent_path=agent_path,
+        )
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+
+
+async def test_container_dial_without_key_ignores_default_identity_files(
+    tmp_path, monkeypatch
+):
+    """Legacy container dials keep client_keys=None and never offer ~/.ssh keys."""
+    key, private = _key_file(tmp_path, "container")
+    ssh_dir = tmp_path / "home" / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    shutil.copyfile(private, ssh_dir / "id_ed25519")
+    shutil.copyfile(private + ".pub", ssh_dir / "id_ed25519.pub")
+    (ssh_dir / "id_ed25519").chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    async with offer_recording_server(key) as (port, pin, offered):
+        with pytest.raises(SSHError, match="Permission denied"):
+            await SSHBackend()._dial(_container(port, pin), LOCALHOST, port)
+    assert offered == []
+
+
+async def test_legacy_route_target_without_identity_files_uses_ambient_agent(
+    agent, monkeypatch
+):
+    """A legacy target with no identity files keeps AsyncSSH ambient auth."""
+    from compute_mcp.tunnel import TunnelManager
+
+    _, add, _ = agent
+    key, _ = add("ambient")
+    async with login_server(key) as (port, host_key):
+        async def fake_ssh_g(alias, ssh):
+            return "\n".join(
+                [
+                    f"hostname {LOCALHOST}",
+                    "user tester",
+                    f"port {port}",
+                ]
+            )
+
+        monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+        target = TargetConfig(
+            name="test",
+            user="tester",
+            route_host_key_sha256=host_key.get_fingerprint(),
+            transport=TransportConfig(kind="tunnel", ssh_targets=("login",)),
+        )
+        manager = TunnelManager(SSHConfig())
+        conn = await manager.open_route_connection(
+            target, "login", connection_timeout=TIMEOUT
+        )
+        async with conn:
+            assert not conn.is_closed()
 
 
 def _add_encrypted_identity(agent_path, tmp_path, passphrase):
@@ -391,6 +501,17 @@ async def test_disabled_agent_does_not_offer_loaded_keys(agent):
             )
 
 
+@pytest.mark.parametrize("agent_path", [None, "none"])
+async def test_legacy_and_disabled_agent_auth_keys_drop_public_selector(
+    tmp_path, agent_path
+):
+    key, private = _key_file(tmp_path, "container")
+    async with authentication_keys(
+        [private, private + ".pub"], agent_path=agent_path
+    ) as keys:
+        assert keys == [private]
+
+
 async def test_explicit_socket_works_without_environment(agent, monkeypatch):
     path, add, _ = agent
     key, _ = add("key")
@@ -530,7 +651,9 @@ async def test_omitted_agent_path_preserves_native_auth_options(tmp_path, monkey
 
     monkeypatch.setattr(asyncssh, "connect", capture)
     options = await connect_ssh(LOCALHOST, port=TEST_PORT, name="test", client_keys=paths)
-    assert options["client_keys"] == paths
+    # An empty legacy key list keeps native default/ambient identity loading;
+    # None would disable AsyncSSH public-key authentication entirely.
+    assert options["client_keys"] == (paths or [])
     assert "agent_path" not in options
     assert "agent_forwarding" not in options
 

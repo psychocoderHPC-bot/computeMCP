@@ -116,7 +116,7 @@ _OPTION_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"time", "t"}),
     frozenset({"gres", "gpus", "gpus-per-node", "gpus-per-task"}),
     frozenset({"cpus-per-task", "cpus-per-node", "cpus-per-gpu"}),
-    frozenset({"mem", "mem-per-cpu"}),
+    frozenset({"mem", "mem-per-cpu", "mem-per-gpu"}),
 )
 
 # Required schema version.  ``config-version = 2`` must be declared in the

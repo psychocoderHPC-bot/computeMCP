@@ -422,11 +422,20 @@ def _split_jump(token: str) -> tuple[str | None, str, int | None]:
     return (user or None), host, port
 
 
-async def _ssh_g(alias: str, ssh: SSHConfig) -> str:
+async def _ssh_g(
+    alias: str,
+    ssh: SSHConfig,
+    user: str | None = None,
+    port: int | None = None,
+) -> str:
     """Run the local ``ssh`` client in config-query mode for ``alias``."""
     argv = ["ssh"]
     if ssh.config:
         argv += ["-F", ssh.config]
+    if user:
+        argv += ["-l", user]
+    if port is not None:
+        argv += ["-p", str(port)]
     argv += ["-G", alias]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -458,8 +467,30 @@ async def _ssh_g(alias: str, ssh: SSHConfig) -> str:
     return stdout.decode(errors="replace")
 
 
+def _accepts_ssh_g_options(func, options: dict[str, object]) -> bool:
+    """Whether an ``_ssh_g`` implementation accepts the given context flags."""
+    try:
+        parameters = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return True
+    names = {
+        parameter.name
+        for parameter in parameters
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return all(name in names for name in options)
+
+
 async def _resolve_route(
-    alias: str, ssh: SSHConfig, _seen: set[str] | None = None
+    alias: str,
+    ssh: SSHConfig,
+    _seen: set[str] | None = None,
+    *,
+    _user_override: str | None = None,
+    _port_override: int | None = None,
 ) -> dict:
     """Resolve an OpenSSH alias into connection parameters via ``ssh -G``.
 
@@ -475,7 +506,15 @@ async def _resolve_route(
         raise TunnelError(f"ProxyJump cycle detected at alias {alias!r}")
     seen.add(alias)
 
-    output = await _ssh_g(alias, ssh)
+    ssh_g_options: dict[str, object] = {}
+    if _user_override:
+        ssh_g_options["user"] = _user_override
+    if _port_override is not None:
+        ssh_g_options["port"] = _port_override
+    if ssh_g_options and _accepts_ssh_g_options(_ssh_g, ssh_g_options):
+        output = await _ssh_g(alias, ssh, **ssh_g_options)
+    else:
+        output = await _ssh_g(alias, ssh)
 
     hostname: str | None = None
     user: str | None = None
@@ -515,11 +554,19 @@ async def _resolve_route(
         elif key == "identitiesonly":
             identities_only = value == "yes"
 
+    if _user_override:
+        user = _user_override
+    if _port_override is not None:
+        port = _port_override
+
     if proxycommand:
         raise TunnelError(
             f"alias {alias!r} uses ProxyCommand, which is not supported; "
             "use ProxyJump instead"
         )
+
+    resolved_hostname = hostname or alias
+    resolved_port = port if port is not None else 22
 
     # OpenSSH always emits a ``user`` line in ``ssh -G`` output, falling back
     # to the local account name when the alias sets no ``User``.  Keep that
@@ -528,7 +575,7 @@ async def _resolve_route(
     # it happens to equal the local account name.  An explicit config file is
     # authoritative; for default configs a resolved user differing from the
     # local account is already explicit without reading the config files.
-    if user is not None:
+    if user is not None and _user_override is None:
         if ssh.config is not None:
             explicit_user = _ssh_config_sets_user(alias, ssh)
         else:
@@ -544,20 +591,20 @@ async def _resolve_route(
         if not token:
             continue
         jump_user, jump_host, jump_port = _split_jump(token)
-        jump_info = await _resolve_route(jump_host, ssh, seen)
-        if jump_user or jump_port is not None:
-            jump_info = dict(jump_info)
-            if jump_user:
-                jump_info["user"] = jump_user
-            if jump_port is not None:
-                jump_info["port"] = jump_port
+        jump_info = await _resolve_route(
+            jump_host,
+            ssh,
+            seen,
+            _user_override=jump_user,
+            _port_override=jump_port,
+        )
         jumps.append(jump_info)
 
     return {
         "alias": alias,
-        "hostname": hostname or alias,
+        "hostname": resolved_hostname,
         "user": user,
-        "port": port if port is not None else 22,
+        "port": resolved_port,
         "identityfiles": tuple(identityfiles),
         "pubkey": pubkey,
         "jumps": tuple(jumps),
@@ -661,18 +708,24 @@ async def _dial_hop(
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
     if not info.get("pubkey", True):
-        # PubkeyAuthentication no: no key file and no agent key.  Without keys
-        # and agent_path the legacy path passes client_keys=None to asyncssh,
-        # which then neither loads key files nor contacts an agent.
+        # PubkeyAuthentication no: no key file and no agent key.  Select the
+        # explicit "none" agent so connect_ssh yields client_keys=None and
+        # also keeps ambient agent/default identities out of public-key auth.
         client_keys = []
-        agent_path = None
+        effective_agent_path = "none"
+    else:
+        effective_agent_path = (
+            (info.get("agent_path") or agent_path)
+            if agent_path is not None
+            else None
+        )
     return await dial_route(
         name=name,
         host=host,
         port=port,
         username=username,
         client_keys=client_keys,
-        agent_path=(info.get("agent_path") or agent_path) if agent_path is not None else None,
+        agent_path=effective_agent_path,
         identities_only=info.get("identities_only", False),
         passphrase=passphrase,
         prompter=prompter,
