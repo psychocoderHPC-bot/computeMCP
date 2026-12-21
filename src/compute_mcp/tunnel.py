@@ -662,8 +662,10 @@ class RouteTunnel:
     # them as the direct-tcpip channel's ``local_peername`` (the listener port
     # itself is not stored on the channel), which attributes each channel to
     # the listener that accepted it instead of only to the shared remote
-    # endpoint.
-    _owned_origins: set = field(default_factory=set, init=False, repr=False)
+    # endpoint.  Since client ports are ephemeral and reused, an observed
+    # channel is bound by object identity so a sibling tunnel's later channel
+    # with the same peer cannot be mistaken for this one.
+    _owned_origins: dict = field(default_factory=dict, init=False, repr=False)
     _pending_origins: set = field(default_factory=set, init=False, repr=False)
     _tracks_origins: bool = field(default=False, init=False, repr=False)
 
@@ -672,7 +674,6 @@ class RouteTunnel:
         if self._draining:
             return False
         origin = (orig_host, orig_port)
-        self._owned_origins.add(origin)
         self._pending_origins.add(origin)
         return True
 
@@ -700,26 +701,37 @@ class RouteTunnel:
             peer is not _MISSING and peer is not None for peer in local_peers
         )
         if not has_peer_info:
+            # Without local peer information origins can never be matched;
+            # drop them so the destination fallback handles the channels and
+            # a pending origin cannot keep drain busy until its deadline.
+            self._pending_origins.clear()
+            self._owned_origins.clear()
             return None
+        present_ids = {id(channel) for channel in channels}
         owned: list = []
-        live: set = set()
         for channel, peer in zip(channels, local_peers):
             if peer is _MISSING or peer is None:
                 continue
             try:
-                live.add(peer)
+                hash(peer)
             except TypeError:
                 continue
-            if peer in self._owned_origins:
-                owned.append(channel)
+            channel_id = id(channel)
+            bound_id = self._owned_origins.get(peer)
+            if bound_id is not None:
+                if bound_id == channel_id:
+                    owned.append(channel)
+                continue
+            if peer in self._pending_origins:
                 self._pending_origins.discard(peer)
-        # Keep origins whose channel has not appeared yet or is still live;
-        # drop completed origins so a reused ephemeral port is not mistaken
-        # for a sibling tunnel's connection later.
+                self._owned_origins[peer] = channel_id
+                owned.append(channel)
+        # Keep bindings for channels still present; once the bound channel is
+        # gone its origin is free for a sibling tunnel to reuse.
         self._owned_origins = {
-            peer
-            for peer in self._owned_origins
-            if peer in self._pending_origins or peer in live
+            peer: channel_id
+            for peer, channel_id in self._owned_origins.items()
+            if channel_id in present_ids
         }
         return owned
 
@@ -728,7 +740,7 @@ class RouteTunnel:
         channels = _forwarded_tcp_channels(self.connection)
         if not channels:
             return []
-        if self._tracks_origins:
+        if self._tracks_origins or self._pending_origins or self._owned_origins:
             owned = self._owned_forwarded_channels(channels)
             if owned is not None:
                 return owned
@@ -809,7 +821,18 @@ class RouteTunnel:
         drained = False
         while True:
             channels = self._forwarded_channels()
+            pending = bool(self._pending_origins)
             if not channels:
+                if pending:
+                    # A connection was accepted but its direct-tcpip channel is
+                    # still opening; wait until it appears and is drained.
+                    drained = True
+                    remaining = max(0.0, deadline - loop.time())
+                    if remaining <= 0:
+                        await self._wait_forward_listener(0.0)
+                        return
+                    await asyncio.sleep(min(0.01, remaining))
+                    continue
                 if drained:
                     remaining = max(0.0, deadline - loop.time())
                     await self._wait_forward_listener(remaining)
@@ -858,6 +881,7 @@ class RouteTunnel:
         quiet_since: float | None = None
         while True:
             channels = self._forwarded_channels()
+            pending = bool(self._pending_origins)
             now = loop.time()
             if channels:
                 quiet_since = None
@@ -876,6 +900,13 @@ class RouteTunnel:
                         remaining,
                     )
                 await asyncio.sleep(0)
+                continue
+            if pending:
+                quiet_since = None
+                remaining = max(0.0, deadline - now)
+                if remaining <= 0:
+                    return
+                await asyncio.sleep(min(0.01, remaining))
                 continue
             if quiet_since is None:
                 quiet_since = now
@@ -1066,7 +1097,9 @@ class JobRouteTunnel:
                         try:
                             await self._retire_forward(rem)
                         except BaseException:
-                            self._release_local_port(rem.local_port)
+                            # _retire_forward already released the port in its
+                            # finally block; keep cleaning up remaining entries.
+                            pass
                 raise
             if not self.is_alive():
                 raise TunnelError(
