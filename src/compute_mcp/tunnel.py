@@ -944,9 +944,10 @@ class RouteTunnel:
         self._pending_origin_times[origin] = time.monotonic()
         return True
 
-    def _prune_pending_origins(self) -> None:
+    def _prune_pending_origins(self, now: float | None = None) -> None:
         """Drop accepted origins whose channel never appeared in time."""
-        now = time.monotonic()
+        if now is None:
+            now = time.monotonic()
         stale = [
             origin
             for origin, accepted in self._pending_origin_times.items()
@@ -955,6 +956,9 @@ class RouteTunnel:
         for origin in stale:
             self._pending_origins.discard(origin)
             self._pending_origin_times.pop(origin, None)
+        for origin in list(self._pending_origins):
+            if origin not in self._pending_origin_times:
+                self._pending_origins.discard(origin)
 
     @property
     def is_direct(self) -> bool:
@@ -972,6 +976,7 @@ class RouteTunnel:
         (test stand-ins or a stripped asyncssh build), so the caller can use
         the destination fallback instead of reporting no channels.
         """
+        self._prune_pending_origins()
         local_peers = [
             _channel_extra_info(channel, "local_peername")
             for channel in channels
@@ -989,6 +994,7 @@ class RouteTunnel:
             return None
         present_ids = {id(channel) for channel in channels}
         owned: list = []
+        now = time.monotonic()
         for channel, peer in zip(channels, local_peers):
             if peer is _MISSING or peer is None:
                 continue
@@ -1002,7 +1008,12 @@ class RouteTunnel:
                 if bound_id == channel_id:
                     owned.append(channel)
                 continue
-            if peer in self._pending_origins:
+            accepted = self._pending_origin_times.get(peer)
+            if (
+                peer in self._pending_origins
+                and accepted is not None
+                and now - accepted < _PENDING_ORIGIN_GRACE
+            ):
                 self._pending_origins.discard(peer)
                 self._pending_origin_times.pop(peer, None)
                 self._owned_origins[peer] = channel_id
@@ -1018,6 +1029,7 @@ class RouteTunnel:
 
     def _forwarded_channels(self) -> list:
         """The forwarded channels of this tunnel, not those of other holders."""
+        self._prune_pending_origins()
         channels = _forwarded_tcp_channels(self.connection)
         if not channels:
             return []
@@ -1116,8 +1128,6 @@ class RouteTunnel:
         drained = False
         while True:
             channels = self._forwarded_channels()
-            if not channels:
-                self._prune_pending_origins()
             pending = bool(self._pending_origins)
             if not channels:
                 if pending:
@@ -1186,8 +1196,6 @@ class RouteTunnel:
         quiet_since: float | None = None
         while True:
             channels = self._forwarded_channels()
-            if not channels:
-                self._prune_pending_origins()
             pending = bool(self._pending_origins)
             now = loop.time()
             if channels:

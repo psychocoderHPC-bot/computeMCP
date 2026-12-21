@@ -2457,6 +2457,49 @@ async def test_reused_origin_port_is_not_claimed_after_channel_closes(
     assert bucket == {id(second): second}
 
 
+async def test_expired_pending_origin_cannot_claim_sibling_channel(monkeypatch):
+    from compute_mcp.tunnel import RouteTunnel
+
+    target = make_target("hal", ["hal"])
+    bucket = {}
+    origin = ("127.0.0.1", 45004)
+    channel = _PeerChannel(bucket, origin, ("cn7", 2222))
+    bucket[id(channel)] = channel
+    monkeypatch.setattr(
+        "compute_mcp.tunnel._forwarded_tcp_channels",
+        lambda connection: list(bucket.values()),
+    )
+    tunnel_a = RouteTunnel(
+        target=target,
+        route="hal",
+        local_port=31644,
+        connection=_ChanConn(),
+        channel_endpoint=("cn7", 2222),
+    )
+    tunnel_b = RouteTunnel(
+        target=target,
+        route="hal",
+        local_port=31645,
+        connection=_ChanConn(),
+        channel_endpoint=("cn7", 2222),
+    )
+    tunnel_a._tracks_origins = True
+    tunnel_b._tracks_origins = True
+    assert tunnel_a._accept_forward(*origin) is True
+    assert tunnel_b._accept_forward(*origin) is True
+    tunnel_a._pending_origin_times[origin] -= 10.0
+
+    # The sibling channel exists on the first check; expiry must still run
+    # before origin matching so tunnel A cannot claim or close it.
+    assert tunnel_a._forwarded_channels() == []
+    assert tunnel_a._pending_origins == set()
+    await tunnel_a.drain_forwarded_channels(timeout=1.0)
+
+    assert channel.closed is False and channel.aborted is False
+    assert channel.waited is False
+    assert bucket == {id(channel): channel}
+
+
 async def test_drain_bounds_total_time_including_listener_wait(monkeypatch):
     from compute_mcp.tunnel import RouteTunnel
 
