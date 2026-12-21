@@ -11,15 +11,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: live-stack-${{ github.event.pull_request.number || github.ref }}-${{ matrix.runtime }}
-  cancel-in-progress: true
-
 jobs:
   live-stack:
     name: Live stack (${{ matrix.runtime }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    concurrency:
+      group: live-stack-${{ github.event.pull_request.number || github.ref }}-${{ matrix.runtime }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
