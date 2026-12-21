@@ -1672,3 +1672,119 @@ def test_site_path_rejects_symlinks_and_unsafe_ancestors(tmp_path, monkeypatch):
         ssh_backend.helper_environment(
             tools_dir=str(link_site), extra={"COMPUTEMCP_SLURM_PATH": str(real_site)}
         )
+
+
+def test_tools_dir_uses_safe_path_entry_validation(tmp_path):
+    import compute_mcp.ssh_backend as ssh_backend
+
+    good = tmp_path / "tools"
+    good.mkdir()
+    assert ssh_backend.helper_environment(tools_dir=str(good))[
+        "COMPUTEMCP_SLURM_TOOLS_DIR"
+    ] == str(good)
+    for bad in (
+        "/opt/tools with space",
+        "/opt/tools\t",
+        "/opt/tools\n",
+        "/opt/tools\r",
+        "/opt/tools\x00",
+        "/opt/tools/",
+        "/opt/../tools",
+        "/opt//tools",
+        "/",
+        "/opt/a:b",
+        "relative/tools",
+    ):
+        with pytest.raises(ssh_backend.HelperUnavailable):
+            ssh_backend.helper_environment(tools_dir=bad)
+        with pytest.raises(ssh_backend.HelperUnavailable):
+            ssh_backend.build_helper_command(
+                ("python3", "/bundle/helper.py"),
+                {
+                    "PATH": f"{bad}:/usr/local/bin:/usr/bin:/bin",
+                    "LANG": "C",
+                    "LC_ALL": "C",
+                    "COMPUTEMCP_SLURM_TOOLS_DIR": bad,
+                },
+            )
+
+
+def test_build_helper_command_enforces_fixed_env_contract():
+    import compute_mcp.ssh_backend as ssh_backend
+
+    valid = ssh_backend.helper_environment()
+    command = ssh_backend.build_helper_command(
+        ("python3", "/bundle/helper.py"), valid
+    )
+    assert command.startswith("/usr/bin/env -i ")
+    for bad_env in (
+        {},
+        {"LANG": "C", "LC_ALL": "C"},
+        {"PATH": "/etc", "LANG": "C", "LC_ALL": "C"},
+        {
+            "PATH": ssh_backend.HELPER_SYSTEM_PATH,
+            "LANG": "C",
+        },
+        {
+            "PATH": ssh_backend.HELPER_SYSTEM_PATH,
+            "LC_ALL": "C",
+        },
+        {
+            "PATH": ssh_backend.HELPER_SYSTEM_PATH,
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C",
+        },
+        {
+            "PATH": ssh_backend.HELPER_SYSTEM_PATH,
+            "LANG": "C",
+            "LC_ALL": "C.UTF-8",
+        },
+        {
+            "PATH": "/usr/bin:/usr/local/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+        },
+    ):
+        with pytest.raises(ssh_backend.HelperUnavailable):
+            ssh_backend.build_helper_command(
+                ("python3", "/bundle/helper.py"), bad_env
+            )
+    direct = ssh_backend.build_helper_command(
+        ("python3", "/bundle/helper.py"),
+        {
+            "PATH": ssh_backend.HELPER_SYSTEM_PATH,
+            "LANG": "C",
+            "LC_ALL": "C",
+        },
+    )
+    assert "PATH=/usr/local/bin:/usr/bin:/bin" in direct
+
+
+async def test_route_mux_transport_close_clears_started_and_blocks_start():
+    class _OpenConn:
+        def is_closed(self) -> bool:
+            return False
+
+    transport = RouteMuxTransport(_OpenConn(), ("python3", "/bundle/mux.py"))
+    transport._started = True
+    await transport.close()
+    assert transport.started is False
+    assert transport.is_alive() is False
+    with pytest.raises(MuxTransportError):
+        await transport.start()
+
+
+def test_validate_slurm_conf_rejects_control_characters():
+    import compute_mcp.ssh_backend as ssh_backend
+
+    assert ssh_backend._validate_slurm_conf("/etc/slurm/slurm.conf") == (
+        "/etc/slurm/slurm.conf"
+    )
+    for bad in (
+        "/etc/slurm/slurm.conf\x00",
+        "/etc/slurm/slurm.conf\n",
+        "/etc/slurm/slurm.conf\r",
+        "/etc/slurm\n/slurm.conf",
+    ):
+        with pytest.raises(ssh_backend.HelperUnavailable):
+            ssh_backend._validate_slurm_conf(bad)

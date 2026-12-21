@@ -315,7 +315,7 @@ HELPER_ENV_ALLOWED = frozenset(
 )
 HELPER_DEFAULT_MAX_OUTPUT = 256 * 1024
 HELPER_KILL_GRACE = 2.0
-_HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+_HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
 
 
 def _validate_visible_trusted_directory(value: str, label: str) -> None:
@@ -438,11 +438,13 @@ def _validate_helper_tools_dir(value) -> str:
     if (
         not isinstance(value, str)
         or not value
+        or len(value) > 1024
         or not value.startswith("/")
-        or ":" in value
+        or not _HELPER_SAFE_PATH_RE.match(value)
         or "\x00" in value
         or "\n" in value
         or "\r" in value
+        or any(seg in ("", ".", "..") for seg in value.split("/")[1:])
     ):
         raise HelperUnavailable(
             "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
@@ -492,6 +494,9 @@ def _validate_slurm_conf(value) -> str:
         or not value
         or len(value) > 1024
         or not value.startswith("/")
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
         or not _HELPER_SAFE_PATH_RE.match(value)
         or value.endswith("/")
         or "//" in value
@@ -639,27 +644,42 @@ def build_helper_command(
         if "\x00" in token or "\n" in token or "\r" in token:
             raise HelperUnavailable("helper argv contains a control character")
     env_values = dict(env) if env is not None else helper_environment()
+    validated_tools = None
+    site_dirs: list[str] = []
     for key, value in env_values.items():
-        value = str(value)
         if key not in HELPER_ENV_ALLOWED:
             raise HelperUnavailable(
                 f"helper environment key {key!r} is not allowed"
             )
+        value = str(value)
         if "\x00" in value or "\n" in value or "\r" in value:
             raise HelperUnavailable(
                 f"helper environment key {key!r} has an invalid value"
             )
-        if key == "PATH":
+        if key in ("LANG", "LC_ALL"):
+            if value != "C":
+                raise HelperUnavailable(f"helper {key} must be C")
+        elif key == "PATH":
             value = _validate_helper_search_path(value)
-        elif key in ("LANG", "LC_ALL") and value != "C":
-            raise HelperUnavailable(f"helper {key} must be C")
         elif key == "COMPUTEMCP_SLURM_TOOLS_DIR":
-            value = _validate_helper_tools_dir(value)
+            validated_tools = _validate_helper_tools_dir(value)
+            value = validated_tools
         elif key == "COMPUTEMCP_SLURM_PATH":
-            value = ":".join(_validate_helper_site_path(value))
+            site_dirs = _validate_helper_site_path(value)
+            value = ":".join(site_dirs)
         elif key == "COMPUTEMCP_SLURM_CONF":
             value = _validate_slurm_conf(value)
         env_values[key] = value
+    for required in ("PATH", "LANG", "LC_ALL"):
+        if required not in env_values:
+            raise HelperUnavailable(
+                f"helper environment is missing fixed {required}"
+            )
+    fixed_path = _compose_helper_search_path(validated_tools, site_dirs)
+    if env_values["PATH"] != fixed_path:
+        raise HelperUnavailable(
+            "helper PATH is fixed by the transport contract"
+        )
     pieces = ["/usr/bin/env", "-i"]
     pieces.extend(f"{key}={env_values[key]}" for key in sorted(env_values))
     pieces.extend(argv)
@@ -890,12 +910,12 @@ class RouteMuxTransport:
     async def start(self) -> int:
         """Open the single helper channel and complete the mux handshake."""
         async with self._start_lock:
+            if self._closed:
+                raise MuxTransportError("mux transport is closed")
             if self._started:
                 if self.mux is None:
                     return 1
                 return self.mux.negotiated_version or 1
-            if self._closed:
-                raise MuxTransportError("mux transport is closed")
             if self.connection.is_closed():
                 raise MuxTransportError("route connection is closed")
             await _wait_for_no_session_channels(self.connection)
@@ -1026,6 +1046,7 @@ class RouteMuxTransport:
                 await task
         self.mux = None
         self.process = None
+        self._started = False
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid
         return (
