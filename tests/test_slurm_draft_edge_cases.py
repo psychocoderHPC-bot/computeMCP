@@ -173,11 +173,21 @@ async def test_inspector_cursor_cap_marker_fails_draft_closed(tmp_path):
 async def test_root_home_base_collision_is_detected(tmp_path):
     raw = copy.deepcopy(d.raw_without_hooks())
     foreign = copy.deepcopy(raw["targets"]["rosi"])
-    foreign["home_base"] = "/"
     raw["targets"]["foreign-root"] = foreign
     env = d.make_v2_env(tmp_path / "root-collision", raw=raw)
-    draft = await env.service.create(
+    # Model a pre-existing/runtime snapshot target whose root home_base would
+    # now be rejected at config load; draft collision handling must still
+    # detect it defensively without naming the foreign target.
+    targets = dict(env.snapshot.config.targets)
+    targets["foreign-root"] = dataclasses.replace(
+        targets["foreign-root"], home_base="/"
+    )
+    snapshot = dataclasses.replace(
         env.snapshot,
+        config=dataclasses.replace(env.snapshot.config, targets=targets),
+    )
+    draft = await env.service.create(
+        snapshot,
         "alpaka",
         "rosi",
         "q-v100",

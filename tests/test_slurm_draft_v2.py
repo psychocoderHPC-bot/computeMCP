@@ -2918,6 +2918,7 @@ async def test_path_collision_omits_foreign_target_name_and_detects_nesting(
 ):
     raw = copy.deepcopy(raw_without_hooks())
     foreign = copy.deepcopy(raw["targets"]["rosi"])
+    foreign["home_base"] = f"{HOME_BASE}-foreign"
     foreign["container"]["storage-root"] = f"{HOME_BASE}/rosi-v100/state"
     raw["targets"]["secret-target"] = foreign
     env = make_v2_env(tmp_path, raw=raw)
