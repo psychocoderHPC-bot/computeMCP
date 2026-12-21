@@ -5934,6 +5934,14 @@ _ROOT_INCLUDE_KEY_RE = re.compile(
 )
 
 
+def _quote_run_end(text: str, cursor: int, quote: str, limit: int | None = None) -> int:
+    """Return the end index of a run of ``quote`` characters at ``cursor``."""
+    bound = len(text) if limit is None else limit
+    while cursor < bound and text[cursor] == quote:
+        cursor += 1
+    return cursor
+
+
 def _find_root_include_line(lines: list[str]) -> int | None:
     """Locate a root-level ``include`` key before the first table header.
 
@@ -5943,60 +5951,68 @@ def _find_root_include_line(lines: list[str]) -> int | None:
     """
     multiline: str | None = None
     for index, line in enumerate(lines):
-        if multiline is not None:
-            if multiline == "basic":
-                cursor = 0
-                while cursor < len(line):
-                    if line[cursor] == "\\":
-                        cursor += 2
-                        continue
-                    if line.startswith('"""', cursor):
-                        multiline = None
-                        break
-                    cursor += 1
-            elif "'''" in line:
-                multiline = None
-            continue
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("["):
-            return None
-        if _ROOT_INCLUDE_KEY_RE.match(line):
-            return index
+        if multiline is None:
+            stripped = line.lstrip()
+            if stripped and not stripped.startswith("#"):
+                if stripped.startswith("["):
+                    return None
+                if _ROOT_INCLUDE_KEY_RE.match(line):
+                    return index
         cursor = 0
+        basic = literal = False
         while cursor < len(line):
             char = line[cursor]
+            if multiline == "basic":
+                if char == "\\":
+                    cursor += 2
+                    continue
+                if char == '"':
+                    run_end = _quote_run_end(line, cursor, '"')
+                    if run_end - cursor >= 3:
+                        multiline = None
+                    cursor = run_end
+                    continue
+                cursor += 1
+                continue
+            if multiline == "literal":
+                if char == "'":
+                    run_end = _quote_run_end(line, cursor, "'")
+                    if run_end - cursor >= 3:
+                        multiline = None
+                    cursor = run_end
+                    continue
+                cursor += 1
+                continue
+            if basic:
+                if char == "\\":
+                    cursor += 2
+                    continue
+                if char == '"':
+                    basic = False
+                cursor += 1
+                continue
+            if literal:
+                if char == "'":
+                    literal = False
+                cursor += 1
+                continue
             if char == "#":
                 break
-            if line.startswith('"""', cursor):
-                end = line.find('"""', cursor + 3)
-                if end == -1:
-                    multiline = "basic"
-                    break
-                cursor = end + 3
-                continue
-            if line.startswith("'''", cursor):
-                end = line.find("'''", cursor + 3)
-                if end == -1:
-                    multiline = "literal"
-                    break
-                cursor = end + 3
-                continue
             if char == '"':
+                if line.startswith('"""', cursor):
+                    multiline = "basic"
+                    cursor += 3
+                    continue
+                basic = True
                 cursor += 1
-                while cursor < len(line):
-                    if line[cursor] == "\\":
-                        cursor += 2
-                        continue
-                    if line[cursor] == '"':
-                        cursor += 1
-                        break
-                    cursor += 1
                 continue
             if char == "'":
-                end = line.find("'", cursor + 1)
-                cursor = len(line) if end == -1 else end + 1
+                if line.startswith("'''", cursor):
+                    multiline = "literal"
+                    cursor += 3
+                    continue
+                literal = True
+                cursor += 1
                 continue
             cursor += 1
     return None
@@ -6019,25 +6035,20 @@ def _find_include_array_close(
                 if char == "\\":
                     cursor += 2
                     continue
-                if line.startswith('"""', cursor):
-                    # Up to two quotes before the closing delimiter belong to
-                    # the string content; consume the whole trailing run so
-                    # a quote from ``"""a""""`` cannot open a new string.
-                    run = cursor + 3
-                    while run < len(line) and line[run] == '"':
-                        run += 1
-                    basic3 = False
-                    cursor = run
+                if char == '"':
+                    run_end = _quote_run_end(line, cursor, '"')
+                    if run_end - cursor >= 3:
+                        basic3 = False
+                    cursor = run_end
                     continue
                 cursor += 1
                 continue
             if literal3:
-                if line.startswith("'''", cursor):
-                    run = cursor + 3
-                    while run < len(line) and line[run] == "'":
-                        run += 1
-                    literal3 = False
-                    cursor = run
+                if char == "'":
+                    run_end = _quote_run_end(line, cursor, "'")
+                    if run_end - cursor >= 3:
+                        literal3 = False
+                    cursor = run_end
                     continue
                 cursor += 1
                 continue
@@ -6110,25 +6121,23 @@ def _ensure_include_trailing_comma(text: str, path: Path) -> str:
                 cursor += 2
                 last_index, last_char = cursor - 1, text[cursor - 1]
                 continue
-            if text.startswith('"""', cursor):
-                run = cursor + 3
-                while run < end and text[run] == '"':
-                    run += 1
-                basic3 = False
-                last_index, last_char = run - 1, '"'
-                cursor = run
+            if char == '"':
+                run_end = _quote_run_end(text, cursor, '"', end)
+                if run_end - cursor >= 3:
+                    basic3 = False
+                last_index, last_char = run_end - 1, '"'
+                cursor = run_end
                 continue
             last_index, last_char = cursor, char
             cursor += 1
             continue
         if literal3:
-            if text.startswith("'''", cursor):
-                run = cursor + 3
-                while run < end and text[run] == "'":
-                    run += 1
-                literal3 = False
-                last_index, last_char = run - 1, "'"
-                cursor = run
+            if char == "'":
+                run_end = _quote_run_end(text, cursor, "'", end)
+                if run_end - cursor >= 3:
+                    literal3 = False
+                last_index, last_char = run_end - 1, "'"
+                cursor = run_end
                 continue
             last_index, last_char = cursor, char
             cursor += 1
