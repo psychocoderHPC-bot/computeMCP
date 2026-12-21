@@ -1034,8 +1034,13 @@ def _helper_bundle(tmp_path: Path):
               SETTINGS="$STATE/srun-$SYSTEM.settings"
               {{
                 printf '# computeMCP per-job settings for job %s (slurm none)\\n' "$JOB_ID"
+                printf 'export COMPUTEMCP_SYSTEM=%q\\n' "$SYSTEM"
+                printf 'export COMPUTEMCP_STORAGE_ROOT=%q\\n' "${{COMPUTEMCP_STORAGE_ROOT:?}}"
                 printf 'export COMPUTEMCP_JOB_ID=%q\\n' "$JOB_ID"
                 printf 'export COMPUTEMCP_STATE_DIR=%q\\n' "$STATE"
+                printf 'export COMPUTEMCP_JOB_KIND=%q\\n' "${{COMPUTEMCP_JOB_KIND:?}}"
+                printf 'export COMPUTEMCP_ROOT_MODE=%q\\n' "${{COMPUTEMCP_ROOT_MODE:?}}"
+                printf 'export COMPUTEMCP_CONTAINER_RUNTIME=%q\\n' "${{COMPUTEMCP_CONTAINER_RUNTIME:?}}"
                 printf 'export COMPUTEMCP_PROVISION_ENV=%q\\n' "${{COMPUTEMCP_PROVISION_ENV:-}}"
                 printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\\n' "${{COMPUTEMCP_COMPUTE_PROVISION_ENV:-}}"
               }} > "$SETTINGS.tmp"
@@ -1145,6 +1150,7 @@ def _submit_request(
         "--parsable",
     ]
     request_settings = dict(settings)
+    request_settings.setdefault("COMPUTEMCP_MAX_NODES", "1")
     request_settings["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
         arg
         for arg in argv
