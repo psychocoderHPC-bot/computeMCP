@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import errno
 import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +23,7 @@ from compute_mcp.slurm_draft import (
     InstallerError,
     PolicyError,
     _atomic_write_json_file,
+    installer_apply,
     installer_preview,
     validate_sbatch_test_request,
 )
@@ -491,6 +494,306 @@ async def test_failed_index_write_leaves_no_unrecovered_orphan(
     assert draft_a.draft_id in listed_ids
     assert len(listed_ids) == len(draft_files) == 2
     assert len(store._load_index("alpaka")) == 2
+
+
+def test_installer_fragment_rejects_include_and_unsupported_top_level(tmp_path):
+    root = tmp_path / "fragment-include"
+    root.mkdir()
+    config = inst.write_config(root)
+    revision = inst.current_revision(config)
+    before = config.read_bytes()
+    evil = root / "evil.toml"
+    evil.write_text(
+        '[clients.injected]\ntoken = "injected-token"\naccess = {}\n\n'
+        '[presets.injected]\ntarget = "rosi"\n\n'
+        '[targets.extra]\ntransport = "tunnel"\n'
+        'ssh_targets = ["rosi"]\nuser = "agent"\n'
+        'client_key = "/home/operator/.ssh/computemcp"\n',
+        encoding="utf-8",
+    )
+    include_fragment = f'include = ["{evil}"]\n' + inst.FRAGMENT
+    for call in ("preview", "apply"):
+        with pytest.raises(InstallerError) as included:
+            if call == "preview":
+                installer_preview(
+                    config,
+                    include_fragment,
+                    target_name="rosi-long",
+                    expected_revision=revision,
+                )
+            else:
+                installer_apply(
+                    config,
+                    include_fragment,
+                    target_name="rosi-long",
+                    expected_revision=revision,
+                    confirm_digest=draft_module._sha256_text(include_fragment),
+                )
+        assert included.value.code == "invalid_fragment"
+    assert config.read_bytes() == before
+    assert not (root / "systems").exists()
+
+    bad_top_level = (
+        '[pagination]\ndefault = 5\nmax = 10\n'
+        'cursor-max-offset = 10\n'
+    ) + inst.FRAGMENT
+    with pytest.raises(InstallerError) as unsupported:
+        installer_preview(
+            config,
+            bad_top_level,
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    assert unsupported.value.code == "invalid_fragment"
+    assert config.read_bytes() == before
+
+
+def test_installer_preview_stages_outside_readonly_config_dir_and_maps_oserror(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "readonly-preview"
+    root.mkdir(mode=0o700)
+    config = inst.write_config(root)
+    revision = inst.current_revision(config)
+    before = config.read_bytes()
+    root.chmod(0o500)
+    try:
+        preview = installer_preview(
+            config,
+            inst.FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    finally:
+        root.chmod(0o700)
+    assert preview.status == "ready"
+    assert preview.validated is True
+    assert config.read_bytes() == before
+    assert not (root / "systems").exists()
+    assert inst.leftovers(root) == []
+
+    def failing_mkdtemp(*_args, **_kwargs):
+        raise PermissionError("injected staging permission failure")
+
+    monkeypatch.setattr(draft_module.tempfile, "mkdtemp", failing_mkdtemp)
+    with pytest.raises(InstallerError) as staged:
+        installer_preview(
+            config,
+            inst.FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    assert staged.value.code == "validation_failed"
+    assert config.read_bytes() == before
+
+
+def test_installer_apply_post_replace_fsync_failure_restores_root_and_removes_fragment(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "fsync-root"
+    root.mkdir()
+    config = inst.write_config(root)
+    revision = inst.current_revision(config)
+    before = config.read_bytes()
+    real_fsync_dir = draft_module._fsync_dir
+    root_calls = {"count": 0}
+
+    def failing_fsync_dir(path):
+        if Path(path) == root:
+            root_calls["count"] += 1
+            if root_calls["count"] == 2:
+                raise OSError(errno.EIO, "injected post-replace fsync failure")
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(draft_module, "_fsync_dir", failing_fsync_dir)
+    with pytest.raises(InstallerError) as failed:
+        installer_apply(
+            config,
+            inst.FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+            confirm_digest=draft_module._sha256_text(inst.FRAGMENT),
+        )
+    assert failed.value.code == "apply_failed"
+    assert any("restored" in note for note in failed.value.recovery_notes)
+    assert any(
+        "staged fragment removed" in note for note in failed.value.recovery_notes
+    )
+    assert config.read_bytes() == before
+    assert not (root / "systems" / "rosi-long.toml").exists()
+    assert inst.leftovers(root) == []
+
+    monkeypatch.setattr(draft_module, "_fsync_dir", real_fsync_dir)
+    retry = installer_apply(
+        config,
+        inst.FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=draft_module._sha256_text(inst.FRAGMENT),
+    )
+    assert retry.status == "installed"
+    assert "rosi-long" in inst.load_config(config).targets
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"sbatch": {"mem": ["8G"]}},
+        {"nodes": ["2"]},
+        {"mem-per-node": ["8G"]},
+    ],
+)
+async def test_draft_preview_and_validate_reject_invalid_stored_overrides(
+    tmp_path, overrides
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-invalid-overrides",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    render = rev["render"]
+    render["spec"]["overrides"] = copy.deepcopy(overrides)
+    rev["spec"]["overrides"] = copy.deepcopy(overrides)
+    payload = rev["digest_payload"]
+    payload["overrides"] = copy.deepcopy(overrides)
+    digest = draft_module._digest_value(payload)
+    rev["digest"] = digest
+    render["digest"] = digest
+    store.save(record)
+
+    with pytest.raises(PolicyError) as validation:
+        await env.service.validate_offline(
+            draft,
+            principal="alpaka",
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert validation.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as preview:
+        env.service.render_installer_artifacts(
+            draft,
+            redact=False,
+            principal="alpaka",
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert preview.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as got:
+        env.service.get(
+            "alpaka",
+            draft.draft_id,
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert got.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize("bad_spec", [[], "invalid-spec", 7])
+async def test_draft_integrity_rejects_non_mapping_stored_spec(tmp_path, bad_spec):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-bad-spec",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    rev["render"]["spec"] = copy.deepcopy(bad_spec)
+    store.save(record)
+    with pytest.raises(PolicyError) as corrupted:
+        env.service.get(
+            "alpaka",
+            draft.draft_id,
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert corrupted.value.code == "stale_draft"
+
+
+def test_installer_preview_maps_loader_oserror_to_installer_error(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "loader-oserror"
+    root.mkdir()
+    config = inst.write_config(root)
+    revision = inst.current_revision(config)
+    before = config.read_bytes()
+    real_load = draft_module.load_config
+
+    def failing_load(path, *args, **kwargs):
+        if Path(path) != config:
+            raise PermissionError("injected unreadable include or token file")
+        return real_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module, "load_config", failing_load)
+    with pytest.raises(InstallerError) as failed:
+        installer_preview(
+            config,
+            inst.FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    assert failed.value.code == "validation_failed"
+    assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("walltime", "10"),
+        ("walltime_minutes", 11),
+    ],
+)
+async def test_draft_preview_rejects_noncanonical_or_inconsistent_walltime(
+    tmp_path, key, value
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-bad-walltime",
+        walltime="00:10:00",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    render = rev["render"]
+    render["spec"][key] = value
+    rev["spec"][key] = value
+    if key == "walltime":
+        rev["digest_payload"]["walltime"] = value
+        digest = draft_module._digest_value(rev["digest_payload"])
+        rev["digest"] = digest
+        render["digest"] = digest
+    store.save(record)
+    with pytest.raises(PolicyError) as invalid:
+        await env.service.validate_offline(
+            draft,
+            principal="alpaka",
+            snapshot=env.snapshot,
+            now=env.clock.now(),
+        )
+    assert invalid.value.code == "invalid_request"
 
 
 @pytest.mark.parametrize(

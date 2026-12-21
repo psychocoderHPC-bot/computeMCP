@@ -203,6 +203,7 @@ _GPU_REPRESENTATION_REJECTION_HINTS = (
 _MAX_DIAGNOSTIC_LINES = 8
 _MAX_DIFF_BYTES = 65536
 _DEFAULT_INCLUDE_DIR = "systems"
+_FRAGMENT_ALLOWED_TOP_LEVEL = frozenset({"targets", "resource_pools"})
 # Scheduler estimates are POSIX epoch seconds in the signed 32-bit time_t
 # range (0 = 1970-01-01T00:00:00Z, max = 2038-01-19T03:14:07Z).  Larger values
 # are rejected rather than clamped so malformed helper output fails closed.
@@ -4823,6 +4824,33 @@ class SlurmDraftService:
             raise _draft_not_found()
         return record, rev
 
+    @staticmethod
+    def _validate_render_request_spec(render: Mapping[str, Any]) -> None:
+        """Validate the stored request spec (overrides/walltime) fail closed.
+
+        Stored revisions are validated on every preview/validation/export path
+        so malformed or non-scalar override payloads cannot survive a
+        round-trip through persisted draft state.
+        """
+        spec = render.get("spec")
+        if not isinstance(spec, Mapping):
+            raise PolicyError("stale_draft", "draft revision has been modified")
+        if set(spec) - {"overrides", "walltime", "walltime_minutes"}:
+            raise PolicyError("invalid_request", "draft request spec is invalid")
+        raw_overrides = spec.get("overrides")
+        normalized = _normalize_overrides(raw_overrides)
+        if not isinstance(raw_overrides, Mapping) or dict(raw_overrides) != normalized:
+            raise PolicyError("invalid_request", "draft overrides are not normalized")
+        walltime_value = spec.get("walltime")
+        formatted_walltime, walltime_minutes = _parse_walltime(walltime_value)
+        if formatted_walltime != walltime_value:
+            raise PolicyError("invalid_request", "draft walltime is not normalized")
+        if "walltime_minutes" not in spec:
+            raise PolicyError("invalid_request", "draft walltime is inconsistent")
+        stored_minutes = spec.get("walltime_minutes")
+        if isinstance(stored_minutes, bool) or stored_minutes != walltime_minutes:
+            raise PolicyError("invalid_request", "draft walltime is inconsistent")
+
     def _verify_revision_integrity(
         self, record: Mapping[str, Any], rev: Mapping[str, Any]
     ) -> None:
@@ -4830,6 +4858,9 @@ class SlurmDraftService:
         digest = rev.get("digest")
         if not isinstance(render, Mapping) or not isinstance(digest, str):
             raise PolicyError("stale_draft", "draft revision is corrupted")
+        spec = render.get("spec")
+        if not isinstance(spec, Mapping):
+            raise PolicyError("stale_draft", "draft revision has been modified")
         if int(render.get("config_version", 0) or 0) != 2:
             raise PolicyError(
                 "stale_draft", "draft revision requires config-version = 2"
@@ -4851,8 +4882,8 @@ class SlurmDraftService:
             or render.get("queue_alias") != payload.get("queue_alias")
             or render.get("source_revision") != payload.get("source_revision")
             or str(render.get("policy_revision")) != str(payload.get("policy_revision"))
-            or render.get("spec", {}).get("overrides") != payload.get("overrides")
-            or render.get("spec", {}).get("walltime") != payload.get("walltime")
+            or spec.get("overrides") != payload.get("overrides")
+            or spec.get("walltime") != payload.get("walltime")
         ):
             raise PolicyError("stale_draft", "draft revision has been modified")
         if "config_version" in payload and render.get("config_version") != payload.get("config_version"):
@@ -4874,6 +4905,7 @@ class SlurmDraftService:
             raise PolicyError("stale_draft", "draft revision binding mismatch")
         if "source_queue" in payload and render.get("source_queue") != record.get("source_queue"):
             raise PolicyError("stale_draft", "draft revision binding mismatch")
+        self._validate_render_request_spec(render)
 
     def _validate_revision_object(
         self,
@@ -6684,6 +6716,10 @@ class SlurmDraftService:
         when = self._now(now)
         with self._store.locked():
             record, rev = self._load_owned(principal, draft_id, when=when)
+            self._verify_revision_integrity(record, rev)
+            for item in (record.get("revisions") or {}).values():
+                if isinstance(item, dict) and item is not rev:
+                    self._verify_revision_integrity(record, item)
             record["revoked"] = True
             record["revoked_reason"] = (
                 _safe_token(reason, default="revoked") if reason else "revoked"
@@ -6721,6 +6757,7 @@ class SlurmDraftService:
                 rev = (record.get("revisions") or {}).get(str(latest))
                 if not isinstance(rev, dict):
                     continue
+                self._verify_revision_integrity(record, rev)
                 out.append(
                     self._view_revision(
                         record, rev, when=when, snapshot=snapshot, redact=True
@@ -6741,6 +6778,7 @@ def _atomic_write_text_impl(
     *,
     mode: int,
     owner: tuple[int, int] | None,
+    on_replace: Callable[[], None] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     desired_owner = owner
@@ -6754,33 +6792,49 @@ def _atomic_write_text_impl(
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
     data = text.encode("utf-8")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    replaced = False
     try:
-        if desired_owner is not None:
-            try:
-                os.fchown(fd, desired_owner[0], desired_owner[1])
-            except OSError:
-                st = os.fstat(fd)
-                if (st.st_uid, st.st_gid) != desired_owner:
-                    raise
-            os.fchmod(fd, mode)
-        _write_all(fd, data)
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
+        try:
+            if desired_owner is not None:
+                try:
+                    os.fchown(fd, desired_owner[0], desired_owner[1])
+                except OSError:
+                    st = os.fstat(fd)
+                    if (st.st_uid, st.st_gid) != desired_owner:
+                        raise
+                os.fchmod(fd, mode)
+            _write_all(fd, data)
+            os.fsync(fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        else:
+            os.close(fd)
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    else:
-        os.close(fd)
-    with contextlib.suppress(OSError):
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        replaced = True
+        if on_replace is not None:
+            on_replace()
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
     _fsync_dir(path.parent)
 
 
-def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    mode: int = 0o600,
+    on_replace: Callable[[], None] | None = None,
+) -> None:
     """Atomically replace ``path``, preserving an existing file's owner."""
-    _atomic_write_text_impl(path, text, mode=mode, owner=None)
+    _atomic_write_text_impl(
+        path, text, mode=mode, owner=None, on_replace=on_replace
+    )
 
 
 def _atomic_write_text_owned(
@@ -6789,8 +6843,11 @@ def _atomic_write_text_owned(
     *,
     mode: int,
     owner: tuple[int, int],
+    on_replace: Callable[[], None] | None = None,
 ) -> None:
-    _atomic_write_text_impl(path, text, mode=mode, owner=owner)
+    _atomic_write_text_impl(
+        path, text, mode=mode, owner=owner, on_replace=on_replace
+    )
 
 
 def _validate_install_paths(
@@ -6800,13 +6857,13 @@ def _validate_install_paths(
 ) -> tuple[Path, str, Path]:
     if not isinstance(config_path, Path):
         config_path = Path(config_path)
-    if not config_path.exists():
-        raise InstallerError("config_not_found", "configuration file not found")
     try:
         if config_path.is_symlink():
             raise InstallerError(
                 "symlink_rejected", "configuration path must not be a symlink"
             )
+        if not config_path.exists():
+            raise InstallerError("config_not_found", "configuration file not found")
         if not config_path.is_file():
             raise InstallerError("invalid_config", "configuration path is not a regular file")
         config_stat = config_path.stat()
@@ -6822,6 +6879,7 @@ def _validate_install_paths(
                 "configuration file must be owned by the current user",
             )
         config_owner_uid = config_stat.st_uid
+        config_owner_gid = config_stat.st_gid
     except OSError as exc:
         raise InstallerError("invalid_config", "configuration file is unreadable") from exc
     try:
@@ -6911,7 +6969,10 @@ def _validate_install_paths(
                         "unsafe_permissions",
                         "destination file must not be group- or world-writable",
                     )
-                if dest_stat.st_uid != config_owner_uid:
+                if (dest_stat.st_uid, dest_stat.st_gid) != (
+                    config_owner_uid,
+                    config_owner_gid,
+                ):
                     raise InstallerError(
                         "unsafe_permissions",
                         "destination file must be owned by the configuration owner",
@@ -7137,39 +7198,131 @@ def _resolve_include_entry(config_path: Path, entry: str) -> Path:
     return path.resolve(strict=False)
 
 
+def _absolute_include_text(
+    text: str,
+    *,
+    base_dir: Path,
+    fragment_path: Path,
+) -> str:
+    """Return a validation-only root config with absolute include paths.
+
+    The candidate root lives in the system temp directory so preview never
+    writes into the configuration directory.  Existing relative includes are
+    rebased to absolute paths against ``base_dir`` so include resolution is
+    unchanged, and the staged fragment is appended by absolute path.
+    """
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise InstallerError(
+            "invalid_config", "configuration file is not valid TOML"
+        ) from exc
+    current = raw.get("include", [])
+    if not isinstance(current, list) or not all(isinstance(e, str) for e in current):
+        raise InstallerError(
+            "invalid_config", "configured include value is not a list of strings"
+        )
+    entries = [
+        entry
+        if Path(entry).is_absolute()
+        else str((base_dir / entry).resolve())
+        for entry in current
+    ]
+    entries.append(str(fragment_path.resolve()))
+    prepared = text
+    if current:
+        try:
+            from .config import _ensure_include_trailing_comma
+        except ImportError:
+            _ensure_include_trailing_comma = None  # type: ignore[assignment]
+        if _ensure_include_trailing_comma is not None:
+            try:
+                prepared = _ensure_include_trailing_comma(
+                    text, Path("<configuration>")
+                )
+            except ConfigError as exc:
+                raise InstallerError(
+                    "invalid_config",
+                    "configuration include array is malformed",
+                ) from exc
+    try:
+        import tomlkit
+
+        document = tomlkit.parse(prepared)
+        if "include" in raw:
+            document["include"] = entries
+        else:
+            document["include"] = [entries[-1]]
+        updated = document.as_string()
+        if not updated.endswith("\n"):
+            updated += "\n"
+    except InstallerError:
+        raise
+    except Exception as exc:
+        raise InstallerError(
+            "validation_failed",
+            "candidate configuration could not be staged for validation",
+        ) from exc
+    expected = dict(raw)
+    expected["include"] = entries
+    try:
+        reparsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise InstallerError(
+            "validation_failed",
+            "candidate configuration could not be staged for validation",
+        ) from exc
+    if reparsed != expected:
+        raise InstallerError(
+            "validation_failed",
+            "candidate configuration could not be staged for validation",
+        )
+    return updated
+
+
 def _stage_validate_candidate(
     config_path: Path,
     fragment: str,
     target_name: str,
+    *,
+    token_file: str | Path | None = None,
 ) -> str:
     config_path = Path(config_path)
-    stage_dir = Path(
-        tempfile.mkdtemp(prefix=".computemcp-install-", dir=str(config_path.parent))
-    )
-    temp_root: Path | None = None
+    stage_dir: Path | None = None
     try:
-        os.chmod(stage_dir, 0o700)
-        staged_fragment = stage_dir / "fragment.toml"
-        _atomic_write_text(staged_fragment, fragment, mode=0o600)
-        original_text = config_path.read_text(encoding="utf-8")
-        temp_root_fd, temp_root_name = tempfile.mkstemp(
-            prefix=".computemcp-root-",
-            suffix=".toml",
-            dir=str(config_path.parent),
-        )
-        os.close(temp_root_fd)
-        temp_root = Path(temp_root_name)
-        os.chmod(temp_root, 0o600)
-        updated_root = _insert_include_text(
-            original_text, str(staged_fragment.resolve())
-        )
-        temp_root.write_text(updated_root, encoding="utf-8")
         try:
-            config = load_config(temp_root)
+            stage_dir = Path(
+                tempfile.mkdtemp(prefix="computemcp-install-stage-")
+            )
+            os.chmod(stage_dir, 0o700)
+            staged_fragment = stage_dir / "fragment.toml"
+            _atomic_write_text(staged_fragment, fragment, mode=0o600)
+            original_text = config_path.read_text(encoding="utf-8")
+            temp_root = stage_dir / "root.toml"
+            updated_root = _absolute_include_text(
+                original_text,
+                base_dir=config_path.parent,
+                fragment_path=staged_fragment,
+            )
+            _atomic_write_text(temp_root, updated_root, mode=0o600)
+        except InstallerError:
+            raise
+        except OSError as exc:
+            raise InstallerError(
+                "validation_failed",
+                "candidate configuration could not be staged for validation",
+            ) from exc
+        try:
+            config = load_config(temp_root, token_file=token_file)
         except (ConfigError, tomllib.TOMLDecodeError) as exc:
             raise InstallerError(
                 "validation_failed",
                 "candidate configuration does not pass the configuration loader",
+            ) from exc
+        except OSError as exc:
+            raise InstallerError(
+                "validation_failed",
+                "candidate configuration could not be read during validation",
             ) from exc
         if getattr(config, "config_version", 1) != CONFIG_VERSION_V2:
             raise InstallerError(
@@ -7187,10 +7340,8 @@ def _stage_validate_candidate(
             )
         return str(snapshot.revision)
     finally:
-        if temp_root is not None:
-            with contextlib.suppress(OSError):
-                temp_root.unlink()
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _fragment_source_binding(
@@ -7289,6 +7440,20 @@ def _prepare_install_state(
             "invalid_fragment",
             "preset definitions belong in the root/entry configuration, not a target include fragment",
         )
+    if "include" in parsed_fragment:
+        raise InstallerError(
+            "invalid_fragment",
+            "include is not permitted in a target fragment",
+        )
+    unsupported_top_level = sorted(
+        str(key)
+        for key in set(parsed_fragment) - _FRAGMENT_ALLOWED_TOP_LEVEL
+    )
+    if unsupported_top_level:
+        raise InstallerError(
+            "invalid_fragment",
+            "fragment contains unsupported top-level keys",
+        )
     fragment_targets = parsed_fragment.get("targets")
     if not isinstance(fragment_targets, Mapping) or target_name not in fragment_targets:
         raise InstallerError(
@@ -7352,12 +7517,21 @@ def _prepare_install_state(
                 "invalid_include_path", "destination is not a regular file"
             )
         try:
-            mode = destination.stat().st_mode
+            dest_stat = destination.stat()
+            config_stat = config_path.stat()
         except OSError as exc:
             raise InstallerError(
                 "invalid_include_path", "destination is unreadable"
             ) from exc
-        if mode & 0o022:
+        if (dest_stat.st_uid, dest_stat.st_gid) != (
+            config_stat.st_uid,
+            config_stat.st_gid,
+        ):
+            raise InstallerError(
+                "unsafe_permissions",
+                "destination file must be owned by the configuration owner",
+            )
+        if dest_stat.st_mode & 0o022:
             raise InstallerError(
                 "unsafe_permissions",
                 "destination file must not be group- or world-writable",
@@ -7419,7 +7593,10 @@ def _prepare_install_state(
             "stale_revision", "configuration policy revision changed"
         )
     candidate_revision = _stage_validate_candidate(
-        config_path, fragment, target_name
+        config_path,
+        fragment,
+        target_name,
+        token_file=getattr(current_config, "token_file", None),
     )
     current_text = config_path.read_text(encoding="utf-8")
     updated_text = (
@@ -7615,8 +7792,12 @@ def installer_apply(
                 ),
             )
         updated_text = str(state["updated_text"])
-        created_fragment = False
+        destination_existed_before = bool(state["destination_exists"])
         root_replaced = False
+
+        def _mark_root_replaced() -> None:
+            nonlocal root_replaced
+            root_replaced = True
         backup_path = config_path_p.with_name(
             f".{config_path_p.name}.computemcp-backup-{uuid.uuid4().hex[:8]}"
         )
@@ -7639,7 +7820,6 @@ def installer_apply(
                         "unsafe_permissions",
                         "staged fragment owner does not match configuration owner",
                     )
-                created_fragment = True
             elif destination.read_text(encoding="utf-8") != fragment:
                 raise InstallerError(
                     "conflict",
@@ -7650,8 +7830,12 @@ def installer_apply(
                     raise InstallerError(
                         "conflict", "configuration changed concurrently"
                     )
-                _atomic_write_text(config_path_p, updated_text, mode=original_mode)
-                root_replaced = True
+                _atomic_write_text(
+                    config_path_p,
+                    updated_text,
+                    mode=original_mode,
+                    on_replace=_mark_root_replaced,
+                )
                 if config_path_p.read_text(encoding="utf-8") != updated_text:
                     raise InstallerError(
                         "conflict", "configuration changed concurrently"
@@ -7705,64 +7889,105 @@ def installer_apply(
         except BaseException as exc:
             notes = list(recovery_notes)
             rollback_ok = True
-            if root_replaced:
-                try:
-                    current_now = config_path_p.read_text(encoding="utf-8")
-                except OSError:
-                    current_now = None
-                if current_now == updated_text:
+            try:
+                current_now = config_path_p.read_text(encoding="utf-8")
+            except OSError:
+                current_now = None
+            if state["include_present"]:
+                if current_now == original_text:
+                    notes.append("configuration was not modified")
+                elif current_now is not None and current_now != original_text:
+                    rollback_ok = False
+                    notes.append(
+                        "configuration changed concurrently; existing edit was not overwritten"
+                    )
+                elif current_now is None and root_replaced:
+                    rollback_ok = False
+                    notes.append(
+                        "configuration unreadable during rollback; backup copy retained for manual recovery"
+                    )
+            else:
+                if current_now == original_text:
+                    notes.append("configuration was not modified")
+                elif root_replaced and current_now == updated_text:
                     try:
                         _atomic_write_text(
                             config_path_p, original_text, mode=original_mode
                         )
                         notes.append("configuration restored from backup")
                     except OSError:
+                        try:
+                            restored_now = config_path_p.read_text(encoding="utf-8")
+                        except OSError:
+                            restored_now = None
+                        if restored_now == original_text:
+                            notes.append("configuration restored from backup")
+                        else:
+                            rollback_ok = False
+                            notes.append(
+                                "configuration rollback failed; backup copy retained for manual recovery"
+                            )
+                elif current_now is None:
+                    if root_replaced:
                         rollback_ok = False
                         notes.append(
-                            "configuration rollback failed; backup copy retained for manual recovery"
+                            "configuration unreadable during rollback; backup copy retained for manual recovery"
                         )
-                else:
+                elif root_replaced:
                     rollback_ok = False
                     notes.append(
                         "configuration changed concurrently; existing edit was not overwritten"
                     )
-            elif config_path_p.exists():
-                try:
-                    if config_path_p.read_text(encoding="utf-8") == original_text:
-                        notes.append("configuration was not modified")
-                except OSError:
-                    pass
-            if created_fragment and destination.exists():
+                else:
+                    notes.append(
+                        "configuration changed concurrently; existing edit was not overwritten"
+                    )
+            if not destination_existed_before and destination.exists():
                 if not rollback_ok:
                     notes.append(
                         "staged fragment retained because rollback failed; manual cleanup required"
                     )
                 else:
-                    references_fragment = True
                     try:
-                        includes = _root_include_entries(config_path_p)
-                        dest_resolved = destination.resolve(strict=False)
-                        references_fragment = any(
-                            _resolve_include_entry(config_path_p, item)
-                            == dest_resolved
-                            for item in includes
-                        )
-                    except (InstallerError, OSError):
-                        references_fragment = True
-                    if references_fragment:
+                        destination_text = destination.read_text(encoding="utf-8")
+                    except OSError:
+                        destination_text = None
+                    if destination_text is None:
                         rollback_ok = False
                         notes.append(
-                            "staged fragment retained because the configuration still references it; manual cleanup required"
+                            "staged fragment cleanup failed; manual cleanup required"
+                        )
+                    elif destination_text != fragment:
+                        rollback_ok = False
+                        notes.append(
+                            "staged fragment changed concurrently; manual cleanup required"
                         )
                     else:
+                        references_fragment = True
                         try:
-                            destination.unlink()
-                            notes.append("staged fragment removed")
-                        except OSError:
+                            includes = _root_include_entries(config_path_p)
+                            dest_resolved = destination.resolve(strict=False)
+                            references_fragment = any(
+                                _resolve_include_entry(config_path_p, item)
+                                == dest_resolved
+                                for item in includes
+                            )
+                        except (InstallerError, OSError):
+                            references_fragment = True
+                        if references_fragment:
                             rollback_ok = False
                             notes.append(
-                                "staged fragment cleanup failed; manual cleanup required"
+                                "staged fragment retained because the configuration still references it; manual cleanup required"
                             )
+                        else:
+                            try:
+                                destination.unlink()
+                                notes.append("staged fragment removed")
+                            except OSError:
+                                rollback_ok = False
+                                notes.append(
+                                    "staged fragment cleanup failed; manual cleanup required"
+                                )
             if rollback_ok:
                 with contextlib.suppress(OSError):
                     backup_path.unlink()

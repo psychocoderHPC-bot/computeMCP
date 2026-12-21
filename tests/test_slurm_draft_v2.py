@@ -1368,10 +1368,10 @@ async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tm
     rollback_revision = str(load_config(rollback_config).policy_snapshot.revision)
     real_atomic = draft_module._atomic_write_text
 
-    def failing_atomic(path, text, *, mode=0o600):
+    def failing_atomic(path, text, *, mode=0o600, on_replace=None):
         if Path(path) == rollback_config:
             raise OSError("injected write failure")
-        return real_atomic(path, text, mode=mode)
+        return real_atomic(path, text, mode=mode, on_replace=on_replace)
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(draft_module, "_atomic_write_text", failing_atomic)
@@ -3443,6 +3443,52 @@ async def test_test_only_rate_limiter_uses_exact_request_snapshot(tmp_path):
             now=queue_env.clock.now() + 2,
         )
     assert queue_limited.value.code == "rate_limited"
+
+
+async def test_list_drafts_rejects_tampered_revision(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-tamper-list",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    rev["render"]["fragment_public"] += "\n# tampered fragment\n"
+    store.save(record)
+    with pytest.raises(PolicyError) as tampered:
+        env.service.list_drafts("alpaka", now=env.clock.now())
+    assert tampered.value.code == "stale_draft"
+
+
+async def test_revoke_rejects_tampered_revision_without_persisting(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-tamper-revoke",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    rev["render"]["fragment_public"] += "\n# tampered fragment\n"
+    store.save(record)
+    with pytest.raises(PolicyError) as tampered:
+        env.service.revoke("alpaka", draft.draft_id, now=env.clock.now())
+    assert tampered.value.code == "stale_draft"
+    reloaded = store.load(draft.draft_id)
+    assert reloaded.get("revoked") is False
 
 
 async def test_confirm_association_rejects_stale_policy_and_source_revision(

@@ -432,10 +432,10 @@ def test_d05_installer_recovers_interrupted_stage_and_rolls_back(tmp_path):
 
     real_atomic = draft_module._atomic_write_text
 
-    def failing_atomic(path, text, *, mode=0o600):
+    def failing_atomic(path, text, *, mode=0o600, on_replace=None):
         if Path(path) == config_b:
             raise OSError(errno.EIO, "injected write failure")
-        return real_atomic(path, text, mode=mode)
+        return real_atomic(path, text, mode=mode, on_replace=on_replace)
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(draft_module, "_atomic_write_text", failing_atomic)
@@ -939,3 +939,221 @@ def test_installer_preserves_ownership_and_rejects_foreign_owner(tmp_path, monke
     assert foreign.value.code == "unsafe_permissions"
     assert "owned" in foreign.value.safe_message
     assert foreign_config.read_bytes() == before
+
+
+def test_installer_existing_destination_rejects_gid_owner_mismatch(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "gid-owner"
+    root.mkdir()
+    config_path = write_config(root)
+    revision = current_revision(config_path)
+    digest = _sha256_text(FRAGMENT)
+    applied = installer_apply(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=digest,
+    )
+    assert applied.status == "installed"
+    destination = root / "systems" / "rosi-long.toml"
+    before_config = config_path.read_bytes()
+    before_destination = destination.read_bytes()
+    real_stat = Path.stat
+
+    def altered_stat(self, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self == destination:
+            values = list(st)
+            values[5] = st.st_gid + 1
+            return os.stat_result(values)
+        return st
+
+    monkeypatch.setattr(Path, "stat", altered_stat)
+    with pytest.raises(InstallerError) as preview_mismatch:
+        installer_preview(
+            config_path,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=applied.config_revision_after,
+        )
+    assert preview_mismatch.value.code == "unsafe_permissions"
+    assert "owned" in preview_mismatch.value.safe_message
+    with pytest.raises(InstallerError) as apply_mismatch:
+        installer_apply(
+            config_path,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=applied.config_revision_after,
+            confirm_digest=digest,
+        )
+    assert apply_mismatch.value.code == "unsafe_permissions"
+    assert config_path.read_bytes() == before_config
+    assert destination.read_bytes() == before_destination
+
+
+def test_atomic_write_text_cleans_temp_on_replace_failure(tmp_path, monkeypatch):
+    import compute_mcp.slurm_draft as draft_module
+
+    target = tmp_path / "config.toml"
+    target.write_text("old\n", encoding="utf-8")
+    target.chmod(0o600)
+    real_replace = draft_module.os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst) == target:
+            raise OSError(errno.EIO, "injected replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module.os, "replace", failing_replace)
+    with pytest.raises(OSError):
+        draft_module._atomic_write_text(target, "new\n")
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert list(tmp_path.glob(".config.toml.tmp-*")) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml"]
+
+
+def test_atomic_write_text_cleans_temp_on_close_failure(tmp_path, monkeypatch):
+    import compute_mcp.slurm_draft as draft_module
+
+    target = tmp_path / "config.toml"
+    target.write_text("old\n", encoding="utf-8")
+    target.chmod(0o600)
+    real_close = os.close
+    failed = {"done": False}
+
+    def failing_close(fd):
+        if not failed["done"]:
+            failed["done"] = True
+            real_close(fd)
+            raise OSError(errno.EIO, "injected close failure")
+        return real_close(fd)
+
+    monkeypatch.setattr(draft_module.os, "close", failing_close)
+    with pytest.raises(OSError):
+        draft_module._atomic_write_text(target, "new\n")
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert list(tmp_path.glob(".config.toml.tmp-*")) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml"]
+
+
+def test_installer_apply_fsync_failure_during_restore_removes_fragment(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "fsync-restore"
+    root.mkdir()
+    config = write_config(root)
+    revision = current_revision(config)
+    digest = _sha256_text(FRAGMENT)
+    before = config.read_bytes()
+    real_fsync_dir = draft_module._fsync_dir
+    root_calls = {"count": 0}
+
+    def failing_fsync_dir(path):
+        if Path(path) == root:
+            root_calls["count"] += 1
+            if root_calls["count"] >= 2:
+                raise OSError(errno.EIO, "injected persistent fsync failure")
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(draft_module, "_fsync_dir", failing_fsync_dir)
+    with pytest.raises(InstallerError) as failed:
+        installer_apply(
+            config,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+            confirm_digest=digest,
+        )
+    assert failed.value.code == "apply_failed"
+    assert any("restored" in note for note in failed.value.recovery_notes)
+    assert any(
+        "staged fragment removed" in note for note in failed.value.recovery_notes
+    )
+    assert config.read_bytes() == before
+    assert not (root / "systems" / "rosi-long.toml").exists()
+    assert list(root.glob(".config.toml.computemcp-backup-*")) == []
+    assert list(root.glob(".*.tmp-*")) == []
+
+    monkeypatch.setattr(draft_module, "_fsync_dir", real_fsync_dir)
+    retry = installer_apply(
+        config,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=digest,
+    )
+    assert retry.status == "installed"
+    assert "rosi-long" in load_config(config).targets
+
+
+def test_installer_apply_replace_failure_preserves_concurrent_root_edit(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "concurrent-replace"
+    root.mkdir()
+    config = write_config(root)
+    revision = current_revision(config)
+    digest = _sha256_text(FRAGMENT)
+    real_replace = draft_module.os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst) == config:
+            # A concurrent writer applies the expected updated content before
+            # this operation replaces the root; the replace then fails.
+            concurrent = Path(src).read_text(encoding="utf-8")
+            config.write_text(concurrent, encoding="utf-8")
+            raise OSError(errno.EIO, "injected replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module.os, "replace", failing_replace)
+    with pytest.raises(InstallerError) as failed:
+        installer_apply(
+            config,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+            confirm_digest=digest,
+        )
+    assert failed.value.code == "apply_failed"
+    root_text = config.read_text(encoding="utf-8")
+    assert "systems/rosi-long.toml" in root_text
+    assert "rosi-long" in load_config(config).targets
+    notes = failed.value.recovery_notes
+    assert not any("restored from backup" in note for note in notes)
+    assert any("configuration changed concurrently" in note for note in notes)
+
+
+def test_installer_rejects_dangling_symlink_config(tmp_path):
+    root = tmp_path / "dangling"
+    root.mkdir()
+    config = root / "config.toml"
+    config.symlink_to(root / "missing.toml")
+    with pytest.raises(InstallerError) as dangling:
+        installer_preview(config, FRAGMENT, target_name="rosi-long")
+    assert dangling.value.code == "symlink_rejected"
+
+
+def test_installer_maps_config_exists_permission_error(tmp_path, monkeypatch):
+    root = tmp_path / "unreadable-parent"
+    root.mkdir()
+    config = write_config(root)
+    real_exists = Path.exists
+
+    def failing_exists(self, *args, **kwargs):
+        if self == config:
+            raise PermissionError("injected unreadable parent")
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", failing_exists)
+    with pytest.raises(InstallerError) as unreadable:
+        installer_preview(config, FRAGMENT, target_name="rosi-long")
+    assert unreadable.value.code == "invalid_config"
+    assert "unreadable" in unreadable.value.safe_message
