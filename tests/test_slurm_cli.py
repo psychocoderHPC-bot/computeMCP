@@ -515,6 +515,18 @@ def test_e02_all_documented_commands_parse_with_help(capsys):
 # ---------------------------------------------------------------------------
 
 
+def test_render_test_result_renders_exit_status_diagnostic():
+    text = slurm_cli.render_test_result(
+        {
+            "status": "rejected",
+            "diagnostics": [{"exit_status": "1"}, {"code": "unsupported_gres"}],
+        }
+    )
+    assert "diagnostic: exit_status: 1" in text
+    assert "diagnostic: unsupported_gres" in text
+    assert "diagnostic: -" not in text
+
+
 async def test_shim_sinfo_squeue_sacct_use_gateway_bodies_and_local_formatting(
     capsys,
 ):

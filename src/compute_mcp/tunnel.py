@@ -747,6 +747,9 @@ def allocate_loopback_port(ssh: SSHConfig, reserved: set[int]) -> int:
 # counting session and forwarding channels against the same budget, so the old
 # forward is fenced and every accepted channel is closed and awaited first.
 _FORWARD_DRAIN_TIMEOUT = 5.0
+# A cancelled retirement gets a short grace to close channels before aborting
+# them, so cancellation does not leave a MaxSessions slot occupied.
+_CANCEL_DRAIN_TIMEOUT = 0.1
 # The readiness probe opens one transient direct-tcpip channel.  It must be
 # gone before the caller opens a session channel on the same connection.
 _PROBE_DRAIN_TIMEOUT = 2.0
@@ -1126,6 +1129,9 @@ class JobRouteTunnel:
     _release_port: Callable[[int], None] | None = field(
         default=None, repr=False
     )
+    _port_owners: dict[int, RouteTunnel] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def is_direct(self) -> bool:
@@ -1143,14 +1149,45 @@ class JobRouteTunnel:
     def is_current(self, generation: int) -> bool:
         return self.generation == generation and self.is_alive()
 
-    async def _retire_forward(self, forward: RouteTunnel) -> None:
-        """Fence and drain one job forward without touching other jobs."""
-        await forward.fence_forward()
-        await forward.drain_forwarded_channels()
+    def _release_forward_port(self, forward: RouteTunnel) -> None:
+        """Release a port only while this forward still owns the reservation."""
+        port = forward.local_port
+        if port in self._port_owners and self._port_owners[port] is not forward:
+            return
+        self._port_owners.pop(port, None)
         releaser = self._release_port
         if releaser is not None:
             with contextlib.suppress(Exception):
-                releaser(forward.local_port)
+                releaser(port)
+
+    async def _retire_forward(
+        self, key: tuple[str, int], forward: RouteTunnel
+    ) -> None:
+        """Fence, drain and retire one job forward without touching others.
+
+        The port reservation is released only after retirement completes, and
+        only when this forward still owns it.  A cancelled drain is finished
+        with a short forced cleanup before the cancellation is re-raised; if
+        that cleanup cannot complete, the forward stays tracked with its port
+        reserved so a later retry cannot steal a reused port.
+        """
+        await forward.fence_forward()
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await forward.drain_forwarded_channels()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            try:
+                await forward.drain_forwarded_channels(
+                    timeout=_CANCEL_DRAIN_TIMEOUT
+                )
+            except BaseException:
+                raise exc
+        self._release_forward_port(forward)
+        if self._forwards.get(key) is forward:
+            self._forwards.pop(key, None)
+        if cancelled is not None:
+            raise cancelled
 
     async def forward_job(
         self,
@@ -1180,6 +1217,7 @@ class JobRouteTunnel:
             if (
                 existing is not None
                 and existing.channel_endpoint == dest
+                and not existing._draining
                 and existing.is_alive()
             ):
                 return "127.0.0.1", existing.local_port
@@ -1189,8 +1227,7 @@ class JobRouteTunnel:
                 if old_key[0] == job_id
             ]
             for old_key, old in stale:
-                self._forwards.pop(old_key, None)
-                await self._retire_forward(old)
+                await self._retire_forward(old_key, old)
             if not self.is_alive():
                 raise TunnelError(
                     f"target {self.target.name!r}: route connection is not alive"
@@ -1210,6 +1247,8 @@ class JobRouteTunnel:
                 provisioned_endpoint=dest,
                 channel_endpoint=dest,
             )
+            self._port_owners[local_port] = forward
+            installed = False
             try:
                 kwargs = {}
                 if _supports_accept_handler(self.connection.forward_local_port):
@@ -1221,14 +1260,15 @@ class JobRouteTunnel:
                     int(port),
                     **kwargs,
                 )
+                installed = True
             except (OSError, asyncssh.Error) as exc:
-                if self._release_port is not None:
-                    with contextlib.suppress(Exception):
-                        self._release_port(local_port)
                 raise ForwardError(
                     f"route {self.route!r} could not forward job {job_id!r} "
                     f"to {host}:{port}: {exc}"
                 ) from exc
+            finally:
+                if not installed:
+                    self._release_forward_port(forward)
             # The job's container SSH dial is the readiness check for this
             # forward.  A separate probe would open a transient direct-tcpip
             # channel and, on a login node with a low channel cap, could race
@@ -1250,10 +1290,8 @@ class JobRouteTunnel:
                 if key[0] == job_id
                 and (generation is None or key[1] == int(generation))
             ]
-            for key, _forward in stale:
-                self._forwards.pop(key, None)
-            for _key, forward in stale:
-                await self._retire_forward(forward)
+            for key, forward in stale:
+                await self._retire_forward(key, forward)
 
     async def close_transport(self) -> None:
         """Close the job transport but keep the authenticated route open."""
@@ -1261,10 +1299,9 @@ class JobRouteTunnel:
             await self.mux.close()
             return
         async with self._forward_lock:
-            forwards = list(self._forwards.values())
-            self._forwards.clear()
-            for forward in forwards:
-                await self._retire_forward(forward)
+            forwards = list(self._forwards.items())
+            for key, forward in forwards:
+                await self._retire_forward(key, forward)
 
     async def stop(self, *, close_connection: bool = True) -> None:
         """Close the job transport; optionally close the shared outer route."""
@@ -1445,10 +1482,19 @@ class TunnelManager:
                 )
                 opened.append(tunnel_conn)
                 conn = tunnel_conn
-        except (SSHError, TunnelError, asyncssh.KeyImportError) as exc:
+        except (
+            SSHError,
+            TunnelError,
+            asyncssh.KeyImportError,
+            asyncssh.KeyEncryptionError,
+        ) as exc:
             for opened_conn in reversed(opened):
                 await _close_connection(opened_conn)
             raise TunnelError(f"route {route!r} connection failed: {exc}") from exc
+        except BaseException:
+            for opened_conn in reversed(opened):
+                await _close_connection(opened_conn)
+            raise
 
         assert conn is not None  # _iter_hops always yields at least the route
         return conn
@@ -1493,19 +1539,20 @@ class TunnelManager:
             )
         direct_jobs = target.job_transport == "direct"
         owns_connection = connection is None
-        if connection is None:
-            if prompter is None and factor is not None:
-                prompter = make_factor_prompter(factor)
-            connection = await self.open_route_connection(
-                target,
-                route,
-                connection_timeout,
-                factor=factor,
-                prompter=prompter,
-            )
-            if prompter is not None:
-                prompter.clear()
+        mux_transport: RouteMuxTransport | None = None
         try:
+            if connection is None:
+                if prompter is None and factor is not None:
+                    prompter = make_factor_prompter(factor)
+                connection = await self.open_route_connection(
+                    target,
+                    route,
+                    connection_timeout,
+                    factor=factor,
+                    prompter=prompter,
+                )
+                if prompter is not None:
+                    prompter.clear()
             provisioned: tuple[str, int] | None = None
             deploy_dir: str | None = None
             deployed_manifest: object | None = None
@@ -1513,7 +1560,6 @@ class TunnelManager:
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
                 )
-            mux_transport: RouteMuxTransport | None = None
             if direct_jobs:
                 if target.bundle is not None:
                     deploy_dir = await self._deploy_bundle(
@@ -1559,9 +1605,15 @@ class TunnelManager:
                             connection, deploy_dir
                         )
                     )
-        except Exception:
-            if owns_connection:
-                await _close_connection(connection)
+        except BaseException:
+            try:
+                if mux_transport is not None:
+                    with contextlib.suppress(Exception):
+                        await mux_transport.close()
+            finally:
+                if owns_connection and connection is not None:
+                    with contextlib.suppress(Exception):
+                        await _close_connection(connection)
             raise
         if direct_jobs:
             log.info(
@@ -1711,10 +1763,19 @@ class TunnelManager:
                 )
                 opened.append(tunnel_conn)
                 conn = tunnel_conn
-        except (SSHError, TunnelError, asyncssh.KeyImportError) as exc:
+        except (
+            SSHError,
+            TunnelError,
+            asyncssh.KeyImportError,
+            asyncssh.KeyEncryptionError,
+        ) as exc:
             for opened_conn in reversed(opened):
                 await _close_connection(opened_conn)
             raise TunnelError(f"route {route!r} connection failed: {exc}") from exc
+        except BaseException:
+            for opened_conn in reversed(opened):
+                await _close_connection(opened_conn)
+            raise
 
         assert conn is not None  # _iter_hops always yields at least the route
 
@@ -1738,9 +1799,10 @@ class TunnelManager:
                 dest_port,
                 provisioned,
             )
-        except TunnelError:
-            # This method owns the freshly dialed connection: an error before
-            # the caller receives a RouteTunnel closes every opened hop.
+        except BaseException:
+            # This method owns the freshly dialed connection: an error or
+            # cancellation before the caller receives a RouteTunnel closes
+            # every opened hop.
             for opened_conn in reversed(opened):
                 await _close_connection(opened_conn)
             raise
@@ -1906,27 +1968,34 @@ class TunnelManager:
             provisioned_endpoint=provisioned,
         )
         try:
-            kwargs = {}
-            if _supports_accept_handler(connection.forward_local_port):
-                kwargs["accept_handler"] = tunnel._accept_forward
-            listener = await connection.forward_local_port(
-                "127.0.0.1", local_port, dest_host, dest_port, **kwargs
-            )
-        except (OSError, asyncssh.Error) as exc:
-            raise ForwardError(
-                f"route {route!r} could not establish forwarding to "
-                f"{dest_host}:{dest_port}: {exc}"
-            ) from exc
-        tunnel.forward_listener = listener
-        if not await probe("127.0.0.1", local_port):
-            await tunnel.fence_forward()
-            await tunnel.drain_forwarded_channels()
-            raise ForwardError(
-                f"route {route!r} did not establish forwarding to "
-                f"{dest_host}:{dest_port}"
-            )
-        await tunnel.wait_forward_idle()
-        return tunnel
+            try:
+                kwargs = {}
+                if _supports_accept_handler(connection.forward_local_port):
+                    kwargs["accept_handler"] = tunnel._accept_forward
+                listener = await connection.forward_local_port(
+                    "127.0.0.1", local_port, dest_host, dest_port, **kwargs
+                )
+            except (OSError, asyncssh.Error) as exc:
+                raise ForwardError(
+                    f"route {route!r} could not establish forwarding to "
+                    f"{dest_host}:{dest_port}: {exc}"
+                ) from exc
+            tunnel.forward_listener = listener
+            if not await probe("127.0.0.1", local_port):
+                raise ForwardError(
+                    f"route {route!r} did not establish forwarding to "
+                    f"{dest_host}:{dest_port}"
+                )
+            await tunnel.wait_forward_idle()
+            return tunnel
+        except BaseException:
+            # A failed or cancelled setup must not leave its listener open.
+            # The caller owns ``connection`` and closes it separately.
+            if tunnel.forward_listener is not None:
+                await tunnel.fence_forward()
+                with contextlib.suppress(Exception):
+                    await tunnel.drain_forwarded_channels()
+            raise
 
     async def _run_route_command(
         self,
@@ -2057,7 +2126,11 @@ class TunnelManager:
         container-runtime variable cannot be resolved.
         """
         argv = target.close_command
-        if not argv and target.bundle is not None and connection is not None:
+        if not argv and target.bundle is not None:
+            if connection is None:
+                raise TunnelError(
+                    f"target {target.name}: close_command has no live route connection"
+                )
             resolved = await bundle_module.resolve_remote_dir(
                 connection, bundle_module.resolve_deploy_dir(target)
             )
