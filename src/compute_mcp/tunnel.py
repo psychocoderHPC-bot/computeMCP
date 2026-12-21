@@ -933,6 +933,9 @@ class RouteTunnel:
     _pending_origin_times: dict = field(
         default_factory=dict, init=False, repr=False
     )
+    _pending_origin_timers: dict = field(
+        default_factory=dict, init=False, repr=False
+    )
     _tracks_origins: bool = field(default=False, init=False, repr=False)
 
     def _accept_forward(self, orig_host, orig_port) -> bool:
@@ -942,7 +945,39 @@ class RouteTunnel:
         origin = (orig_host, orig_port)
         self._pending_origins.add(origin)
         self._pending_origin_times[origin] = time.monotonic()
+        self._schedule_pending_origin(origin)
         return True
+
+    def _schedule_pending_origin(self, origin, delay: float = 0.0) -> None:
+        """Reconcile an accepted origin with its channel once it appears."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        previous = self._pending_origin_timers.pop(origin, None)
+        if previous is not None:
+            previous.cancel()
+        self._pending_origin_timers[origin] = loop.call_later(
+            delay, self._reconcile_pending_origin, origin
+        )
+
+    def _reconcile_pending_origin(self, origin) -> None:
+        """Bind or expire a pending origin without waiting for a drain call."""
+        self._pending_origin_timers.pop(origin, None)
+        if origin not in self._pending_origins:
+            return
+        self._forwarded_channels()
+        if origin not in self._pending_origins or origin in self._owned_origins:
+            return
+        accepted = self._pending_origin_times.get(origin)
+        if accepted is None:
+            self._pending_origins.discard(origin)
+            return
+        remaining = accepted + _PENDING_ORIGIN_GRACE - time.monotonic()
+        if remaining <= 0:
+            self._prune_pending_origins()
+            return
+        self._schedule_pending_origin(origin, min(0.01, remaining))
 
     def _prune_pending_origins(self, now: float | None = None) -> None:
         """Drop accepted origins whose channel never appeared in time."""
