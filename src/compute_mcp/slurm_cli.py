@@ -334,7 +334,11 @@ def validate_association(association: object) -> dict[str, object] | None:
 
 
 def _validate_previous(previous: object) -> object:
-    if previous is None or isinstance(previous, str):
+    if previous is None:
+        return None
+    if isinstance(previous, str):
+        if not previous:
+            raise _invalid("previous draft_id must be a non-empty string")
         return previous
     if not isinstance(previous, Mapping):
         raise _invalid("previous must be a draft id or reference object")
@@ -544,28 +548,45 @@ def build_sbatch_test_body(
     environment: str | None = None,
     walltime: object = None,
     overrides: object = None,
+    supplied: object = None,
 ) -> dict[str, object]:
     """Validate the closed ``sbatch-test`` selector with the S4b validator.
 
     Exactly one of the draft revision selector or configured queue selector is
     accepted.  Mixed payloads, unknown fields and invalid values raise
     ``PolicyError("invalid_request")`` from ``validate_sbatch_test_request``
-    before any gateway request is made.
+    before any gateway request is made.  ``supplied`` carries explicit caller
+    field names so an explicitly supplied null selector stays present and is
+    validated the same way as the raw HTTP body instead of being dropped.
     """
+    supplied_names = frozenset(supplied) if supplied is not None else frozenset()
+
     raw: dict[str, object] = {}
     if draft_id is not None:
         raw["draft_id"] = draft_id
+    elif "draft_id" in supplied_names:
+        raw["draft_id"] = None
     if revision is not None:
         raw["revision"] = revision
+    elif "revision" in supplied_names:
+        raw["revision"] = None
     if queue is not None:
         raw["queue"] = queue
+    elif "queue" in supplied_names:
+        raw["queue"] = None
     environment_v = validate_environment_name(environment)
     if environment_v is not None:
         raw["environment"] = environment_v
+    elif "environment" in supplied_names:
+        raw["environment"] = None
     if walltime is not None:
         raw["walltime"] = walltime
+    elif "walltime" in supplied_names:
+        raw["walltime"] = None
     if overrides is not None:
         raw["overrides"] = overrides
+    elif "overrides" in supplied_names:
+        raw["overrides"] = None
     from .slurm_draft import validate_sbatch_test_request
 
     parsed = validate_sbatch_test_request(raw)
@@ -601,9 +622,9 @@ def parse_gateway_error_payload(status: int, text: str) -> dict[str, object]:
         raw_code = candidate.get("code")
         raw_message = candidate.get("message")
         if isinstance(raw_code, str) and raw_code:
-            code = raw_code
+            code = raw_code[:500]
         if isinstance(raw_message, str) and raw_message:
-            message = raw_message
+            message = raw_message[:500]
         raw_retry = candidate.get("retry_after")
         if (
             not isinstance(raw_retry, bool)
@@ -756,9 +777,12 @@ def render_diagnosis(body: Mapping[str, object]) -> str:
         ("stale", "stale"),
         ("suggestion", "suggestion"),
     )
-    return "\n".join(
+    lines = [
         f"{label}: {_sanitize_cell(body.get(key))}" for label, key in labels
-    )
+    ]
+    if body.get("code") is not None:
+        lines.append(f"code: {_sanitize_cell(body.get('code'))}")
+    return "\n".join(lines)
 
 
 def render_test_result(body: Mapping[str, object]) -> str:

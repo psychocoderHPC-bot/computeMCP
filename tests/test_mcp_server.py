@@ -334,6 +334,20 @@ async def test_job_wait_rejects_nonfinite_and_unbounded_timeout():
     assert client.calls == []
 
 
+async def test_session_read_rejects_nonfinite_negative_and_unbounded_wait():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"session_id": "s1", "data": ""})
+    server = build_server(client)
+    for bad in (float("inf"), float("nan"), 1e9, 86401, -1):
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "computeMCP_session_read",
+                {"session_id": "s1", "wait": bad},
+            )
+    assert client.calls == []
+
+
 async def test_job_stop_uses_cancel_endpoint():
     from compute_mcp.mcp_server import build_server
 
@@ -372,6 +386,78 @@ async def test_session_create_and_file_tools_forward_job_id():
         {"target": "hal", "path": "/tmp", "job_id": "J7"},
     )
     assert client.calls[-1][3]["job_id"] == "J7"
+
+
+async def test_explicit_empty_job_id_and_target_rejected_before_client_call():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"ok": True})
+    server = build_server(client)
+    cases = [
+        ("computeMCP_exec", {"target": "hal", "command": "true", "job_id": ""}),
+        ("computeMCP_exec", {"target": "", "command": "true"}),
+        ("computeMCP_job_list", {"target": ""}),
+        ("computeMCP_session_create", {"target": "hal", "job_id": ""}),
+        ("computeMCP_session_create", {"target": ""}),
+        ("computeMCP_session_write", {"session_id": "s1", "data": "x", "job_id": ""}),
+        ("computeMCP_session_read", {"session_id": "s1", "job_id": ""}),
+        (
+            "computeMCP_session_resize",
+            {"session_id": "s1", "columns": 80, "rows": 24, "job_id": ""},
+        ),
+        ("computeMCP_session_close", {"session_id": "s1", "job_id": ""}),
+        ("computeMCP_sessions", {"target": "", "job_id": ""}),
+        ("computeMCP_sessions", {"target": "hal", "job_id": ""}),
+        ("computeMCP_file_read", {"target": "hal", "path": "/x", "job_id": ""}),
+        ("computeMCP_file_read", {"target": "", "path": "/x"}),
+        (
+            "computeMCP_file_read_base64",
+            {"target": "hal", "path": "/x", "job_id": ""},
+        ),
+        (
+            "computeMCP_file_write",
+            {"target": "hal", "path": "/x", "content": "x", "job_id": ""},
+        ),
+        ("computeMCP_file_list", {"target": "hal", "path": "/x", "job_id": ""}),
+        ("computeMCP_file_list", {"target": "", "path": "/x"}),
+        ("computeMCP_file_stat", {"target": "hal", "path": "/x", "job_id": ""}),
+        ("computeMCP_file_mkdir", {"target": "hal", "path": "/x", "job_id": ""}),
+        ("computeMCP_file_remove", {"target": "hal", "path": "/x", "job_id": ""}),
+        ("computeMCP_file_remove", {"target": "", "path": "/x"}),
+        (
+            "computeMCP_file_rename",
+            {"target": "hal", "source": "/x", "destination": "/y", "job_id": ""},
+        ),
+        (
+            "computeMCP_file_chmod",
+            {"target": "hal", "path": "/x", "mode": "644", "job_id": ""},
+        ),
+        (
+            "computeMCP_file_upload",
+            {"target": "hal", "local_path": "/missing", "remote_path": "/x", "job_id": ""},
+        ),
+        (
+            "computeMCP_file_upload",
+            {"target": "", "local_path": "/missing", "remote_path": "/x"},
+        ),
+        (
+            "computeMCP_file_upload_tree",
+            {"target": "hal", "local_path": "/missing", "remote_path": "/x", "job_id": ""},
+        ),
+        (
+            "computeMCP_file_download",
+            {"target": "hal", "remote_path": "/x", "local_path": "/tmp/out", "job_id": ""},
+        ),
+        (
+            "computeMCP_file_download",
+            {"target": "", "remote_path": "/x", "local_path": "/tmp/out"},
+        ),
+    ]
+    for tool, args in cases:
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(tool, args)
+        assert "invalid_request" in str(excinfo.value), (tool, args)
+    assert client.calls == []
 
 
 async def test_gateway_job_request_normalizes_404_only():
@@ -753,15 +839,36 @@ async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
             "overrides": {"gpus-per-node": 1},
         },
     )
+    await server.call_tool(
+        "computeMCP_job_test",
+        {
+            "target": "rosi",
+            "queue": "short",
+            "environment": None,
+            "walltime": None,
+            "overrides": None,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/sbatch-test",
+        {"queue": "short"},
+    )
     assert all(path != "/v1/targets/rosi/sbatch" for _, path, _, _, _ in client.calls)
 
     before = len(client.calls)
+    draft = "draft-" + "a" * 24
     for args in (
         {},
-        {"draft_id": "draft-" + "a" * 24},
-        {"draft_id": "draft-" + "a" * 24, "revision": 1, "queue": "short"},
+        {"draft_id": draft},
+        {"draft_id": draft, "revision": 1, "queue": "short"},
+        {"draft_id": draft, "revision": 1, "queue": None},
+        {"draft_id": draft, "revision": 1, "environment": None},
+        {"draft_id": draft, "revision": 1, "walltime": None},
+        {"draft_id": draft, "revision": 1, "overrides": None},
+        {"queue": None},
         {"queue": "short", "overrides": {"wrap": "true"}},
-        {"draft_id": "draft-" + "a" * 24, "revision": True},
+        {"draft_id": draft, "revision": True},
     ):
         with pytest.raises(Exception):
             await server.call_tool("computeMCP_job_test", {"target": "rosi", **args})

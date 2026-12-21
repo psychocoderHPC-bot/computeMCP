@@ -1462,6 +1462,24 @@ def test_render_inspection_page_diagnose_includes_stale_column():
     ]
 
 
+def test_render_diagnosis_includes_code_only_when_present():
+    from compute_mcp.slurm_cli import render_diagnosis
+
+    body = {
+        "job_id": "J1",
+        "state": "PENDING",
+        "reason": "Resources",
+        "estimated_start": None,
+        "observed_at": "2026-12-17T12:00:00Z",
+        "unavailable": True,
+        "stale": False,
+        "suggestion": "wait",
+    }
+    assert "code:" not in render_diagnosis(body)
+    with_code = render_diagnosis({**body, "code": "route_not_connected"})
+    assert "code: route_not_connected" in with_code.splitlines()
+
+
 def test_render_inspection_page_reports_incomplete_and_cursor_markers():
     from compute_mcp.slurm_cli import render_inspection_page
 

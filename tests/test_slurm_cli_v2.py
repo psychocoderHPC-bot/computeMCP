@@ -1701,6 +1701,14 @@ def test_parse_gateway_error_payload_handles_non_object_bodies():
     }
 
 
+def test_parse_gateway_error_payload_bounds_structured_code_and_message():
+    payload = slurm_cli.parse_gateway_error_payload(
+        422,
+        json.dumps({"code": "c" * 900, "message": "m" * 900}),
+    )
+    assert payload == {"code": "c" * 500, "message": "m" * 500}
+
+
 def test_validate_overrides_and_build_plan_body_presence_contract():
     for overrides in (
         {"nodes": None},
@@ -1775,6 +1783,41 @@ def test_validate_overrides_and_build_plan_body_presence_contract():
     # The removed preset selector is not accepted by the plan builder.
     with pytest.raises(TypeError):
         slurm_cli.build_plan_body(preset="legacy-a")
+
+
+def test_build_draft_body_rejects_empty_previous_draft_id():
+    for previous in ("", {"draft_id": ""}):
+        with pytest.raises(slurm_cli.InterfaceError) as excinfo:
+            slurm_cli.build_draft_body(
+                "gpu-long", "rosi-draft", previous=previous
+            )
+        assert excinfo.value.code == "invalid_request"
+    assert slurm_cli.build_draft_body(
+        "gpu-long", "rosi-draft", previous="draft-" + "a" * 24
+    )["previous"] == "draft-" + "a" * 24
+
+
+def test_build_sbatch_test_body_preserves_explicit_null_selector_keys():
+    draft = "draft-" + "a" * 24
+    for raw in (
+        {"draft_id": draft, "revision": 1, "queue": None},
+        {"draft_id": draft, "revision": 1, "environment": None},
+        {"draft_id": draft, "revision": 1, "walltime": None},
+        {"draft_id": draft, "revision": 1, "overrides": None},
+        {"queue": None},
+    ):
+        with pytest.raises((slurm_cli.InterfaceError, PolicyError)):
+            slurm_cli.build_sbatch_test_body(
+                **raw, supplied=set(raw)
+            )
+    # A valid queue payload with explicit null extras is still accepted.
+    assert slurm_cli.build_sbatch_test_body(
+        queue="short",
+        environment=None,
+        walltime=None,
+        overrides=None,
+        supplied={"queue", "environment", "walltime", "overrides"},
+    ) == {"queue": "short"}
 
 
 def test_target_selector_validation_accepts_alias_names_rejects_junk():
