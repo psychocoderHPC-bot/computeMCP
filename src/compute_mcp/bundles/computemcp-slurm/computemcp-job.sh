@@ -258,28 +258,61 @@ if [ -z "$ACTUAL_CONTAINER_PORT" ]; then
     exit 1
 fi
 
-# Publish the node only after the container serves an SSH banner.
+# Publish the node only after the container serves an SSH banner.  One
+# wall-clock deadline bounds the whole wait, including reads: a server that
+# dribbles bytes without completing a valid banner cannot keep the read alive
+# past SSH_WAIT_SECONDS.
 python3 - "$ACTUAL_CONTAINER_PORT" "$SSH_WAIT_SECONDS" <<'PY'
 import socket
 import time
 import sys
 
+port = int(sys.argv[1])
 deadline = time.monotonic() + int(sys.argv[2])
-while time.monotonic() < deadline:
+
+
+def time_left():
+    return deadline - time.monotonic()
+
+
+while time_left() > 0:
     try:
-        with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2) as sock:
-            sock.settimeout(2)
-            with sock.makefile("rb") as stream:
-                for _ in range(20):
-                    line = stream.readline(4096)
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=max(0.05, min(2.0, time_left()))
+        ) as sock:
+            buffer = b""
+            lines = 0
+            while time_left() > 0 and lines < 20:
+                sock.settimeout(max(0.05, min(2.0, time_left())))
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    if buffer.startswith(b"SSH-"):
+                        raise SystemExit(0)
+                    break
+                buffer += chunk
+                while lines < 20:
+                    newline = buffer.find(b"\n")
+                    if newline >= 0:
+                        line = buffer[:newline]
+                        buffer = buffer[newline + 1:]
+                    elif len(buffer) >= 4096:
+                        line = buffer[:4096]
+                        buffer = buffer[4096:]
+                    else:
+                        break
+                    lines += 1
                     if line.startswith(b"SSH-"):
                         raise SystemExit(0)
-                    if not line:
-                        break
     except OSError:
         pass
-    time.sleep(1)
-raise SystemExit(f"Container SSH server did not become ready on port {sys.argv[1]}")
+    left = time_left()
+    if left <= 0:
+        break
+    time.sleep(min(1.0, left))
+raise SystemExit(f"Container SSH server did not become ready on port {port}")
 PY
 
 NODE="$(hostname -s)"

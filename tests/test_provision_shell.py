@@ -247,6 +247,7 @@ DRIBBLE_BANNER_SERVER = '''#!/usr/bin/env python3
 """TCP server that dribbles bytes forever without sending an SSH banner."""
 import socket
 import sys
+import threading
 import time
 
 port = int(sys.argv[1])
@@ -268,7 +269,7 @@ with socket.socket() as listener:
     listener.listen(16)
     while True:
         conn, _ = listener.accept()
-        serve(conn)
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
 '''
 
 CONNECT_BRIDGE = '''#!/usr/bin/env python3
@@ -5908,6 +5909,69 @@ def test_job_sh_stops_container_when_start_fails_after_launch(tmp_path):
     )
     assert result.returncode != 0, result.stdout
     assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+
+
+def test_job_sh_banner_wait_enforces_wall_clock_deadline(tmp_path):
+    """The batch job's second banner probe must honor one wall-clock deadline."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    port = _free_port()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "esac\n",
+    )
+    dribbler = tmp_path / "dribble_banner.py"
+    dribbler.write_text(DRIBBLE_BANNER_SERVER, encoding="utf-8")
+    server = subprocess.Popen(
+        [sys.executable, str(dribbler), str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_port(port, timeout=10)
+        state = tmp_path / "state"
+        state.mkdir()
+        settings = tmp_path / "job.settings"
+        settings.write_text(
+            "\n".join(
+                (
+                    f"export COMPUTEMCP_STATE_DIR={state}",
+                    f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                    f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                    "export COMPUTEMCP_SSH_WAIT_SECONDS=2",
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        result = subprocess.run(
+            ["/bin/bash", str(JOB), str(settings)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={"SLURM_JOB_ID": "993", "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(server.pid, 15)
+        with contextlib.suppress(Exception):
+            server.wait(timeout=5)
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "Container SSH server did not become ready" in result.stderr, result.stderr
+    assert elapsed < 10, f"job.sh banner wait ignored its deadline: {elapsed:.1f}s"
+    assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    assert not (state / "ready").exists()
 
 
 def test_container_start_stops_docker_after_banner_failure(tmp_path, stubs):
