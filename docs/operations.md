@@ -1887,7 +1887,7 @@ POST   /v1/reload                          # admin: re-read config + tokens
 GET    /v1/clients ; GET /v1/clients/{name} # admin: token/ACL/sessions
 GET    /v1/clients/{name}/sessions          # admin
 DELETE /v1/clients/{name}/sessions          # admin: close its sessions
-GET    /v1/files/stat|list|read ; PUT /v1/files/write|upload
+GET    /v1/files/stat|list|read ; PUT /v1/files/write|upload|upload-tar
 POST   /v1/files/mkdir|remove|rename|chmod
 POST   /v1/enroll                          # unauthenticated: queue a request
 GET    /v1/enroll/{request}                 # poll (X-Enroll-Secret header)
@@ -1898,7 +1898,20 @@ POST   /v1/enroll-requests/{request}/deny    # admin
 
 `GET /v1/files/read?encoding=stream` streams raw bytes; `PUT
 /v1/files/upload` streams the request body into SFTP without buffering; both
-support large files. `read` and `download` reject non-regular files before
+support large files. `PUT /v1/files/upload-tar?target=T&path=DIR` accepts a
+plain tar request body and streams it into one exec channel on the target or
+job connection, running fixed `tar --no-same-owner --no-same-permissions
+--no-overwrite-dir -xf - --directory=DIR` (with `mkdir -p -- DIR` when
+`parents=true`, the default). The gateway validates member paths/types/modes
+incrementally, rejects malformed or truncated archives with bounded `400
+invalid_request`, enforces `max_body_bytes` with `413 request_too_large`,
+returns `{"path", "bytes", "members", "complete"}`, and never opens SFTP or
+buffers the whole body. A declared `Content-Length` over the limit is rejected
+before opening a channel. Extraction is not atomic: malformed, truncated,
+cancelled, client-disconnected or mid-stream oversized uploads may leave
+already-validated earlier safe members extracted in the destination. The MCP
+`computeMCP_file_upload_tar` tool streams the tar directly from a local folder.
+`read` and `download` reject non-regular files before
 opening them; SFTP attributes with missing or zero permissions classify as
 `unknown` and fail closed as not regular files. Uploads replace the
 destination through a sibling temporary file. On SFTPv3 servers without POSIX

@@ -34,6 +34,11 @@ import asyncssh
 from aiohttp import web
 
 from .ssh_backend import SSHError
+from .tar_stream import (
+    build_extract_command,
+    close_process,
+    stream_tar_to_process,
+)
 
 log = logging.getLogger("compute_mcp.files")
 
@@ -455,6 +460,31 @@ async def _default_sftp_session(conn: asyncssh.SSHClientConnection):
 SftpSessionFactory = Callable[
     [asyncssh.SSHClientConnection], Any
 ]
+ExecSessionFactory = Callable[
+    [asyncssh.SSHClientConnection, str], Any
+]
+
+
+@contextlib.asynccontextmanager
+async def _default_exec_session(
+    conn: asyncssh.SSHClientConnection, command: str
+):
+    """Open one exec channel for a streaming command and always clean up."""
+    try:
+        process = await conn.create_process(
+            command,
+            encoding=None,
+            request_pty=False,
+            stdin=asyncssh.PIPE,
+            stdout=asyncssh.PIPE,
+            stderr=asyncssh.PIPE,
+        )
+    except (asyncssh.Error, OSError) as exc:
+        raise SSHError(f"failed to open SSH session channel: {exc}") from exc
+    try:
+        yield process
+    finally:
+        await close_process(process)
 
 
 class _JobState:
@@ -496,6 +526,7 @@ class FileService:
         *,
         max_sessions: int = DEFAULT_MAX_SFTP_SESSIONS,
         sftp_session: SftpSessionFactory | None = None,
+        exec_session: ExecSessionFactory | None = None,
     ) -> None:
         if max_sessions < 1:
             raise ValueError("max_sessions must be positive")
@@ -503,6 +534,7 @@ class FileService:
         self.authorize_job = authorize_job
         self.max_sessions = max_sessions
         self._sftp_session = sftp_session or _default_sftp_session
+        self._exec_session = exec_session or _default_exec_session
         self._states: dict[str, _JobState] = {}
 
     # -- lifecycle ---------------------------------------------------------
@@ -582,7 +614,7 @@ class FileService:
         return conn
 
     @contextlib.asynccontextmanager
-    async def _sftp(self, job_id: str | None):
+    async def _channel(self, job_id: str | None, opener):
         job_id = self._require_job_id(job_id)
         # Authorization strictly precedes resolution and any network I/O.
         await self._authorize(job_id)
@@ -606,12 +638,15 @@ class FileService:
                     # held across a transfer, so a slow read on this job does
                     # not block another job (each job has its own lock/sem).
                     async with state.lock:
-                        sftp = await stack.enter_async_context(
-                            self._sftp_session(conn)
-                        )
-                    yield sftp
+                        channel = await stack.enter_async_context(opener(conn))
+                    yield channel
         finally:
             self._release(job_id, state)
+
+    @contextlib.asynccontextmanager
+    async def _sftp(self, job_id: str | None):
+        async with self._channel(job_id, self._sftp_session) as sftp:
+            yield sftp
 
     # -- operations --------------------------------------------------------
     async def stat(self, job_id: str | None, path: str) -> dict:
@@ -680,6 +715,32 @@ class FileService:
                 append=append,
                 parents=parents,
                 chunk_size=chunk_size,
+                max_bytes=max_bytes,
+                content_length=content_length,
+            )
+
+    async def upload_tar(
+        self,
+        job_id: str | None,
+        path: str,
+        source: Any,
+        *,
+        parents: bool = True,
+        max_bytes: int | None = None,
+        content_length: int | None = None,
+    ) -> Any:
+        """Stream a validated tar into *path* over one job exec channel.
+
+        This operation shares the job's authorization, connection and channel
+        budget with SFTP operations but never opens an SFTP subsystem channel.
+        """
+        command = build_extract_command(path, parents=parents)
+        async with self._channel(
+            job_id, lambda conn: self._exec_session(conn, command)
+        ) as process:
+            return await stream_tar_to_process(
+                process,
+                source,
                 max_bytes=max_bytes,
                 content_length=content_length,
             )

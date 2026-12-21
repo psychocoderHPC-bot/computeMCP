@@ -1862,8 +1862,8 @@ the CLI.
 
 Malformed JSON or non-object request bodies, missing path/target parameters
 and non-integer query/body integers map to `invalid_request` (400) across exec,
-session create/write/read/resize and file stat/list/read/write/upload/mkdir/
-remove/rename/chmod routes. Malformed or non-object bodies on job release are
+session create/write/read/resize and file stat/list/read/write/upload/upload-tar/
+mkdir/remove/rename/chmod routes. Malformed or non-object bodies on job release are
 mapped to 400 after the caller is authorized as an explicit administrator
 (`admin = true` grants full target/queue/environment access across configured targets).
 A release of a live in-flight submission returns 409 conflict. A shared dry-run

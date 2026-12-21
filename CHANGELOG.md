@@ -29,6 +29,24 @@ semantic versioning.
 
 ### Added
 
+- Streaming folder upload via `computeMCP_file_upload_tar` and
+  `PUT /v1/files/upload-tar`: the MCP client streams a plain tar of a local
+  directory in one request without a temporary archive file, and the gateway
+  validates it incrementally before writing it to one existing target/job
+  SSH exec channel running fixed `tar` extraction flags (and quoted `mkdir
+  -p` for `parents=true`). Symlinks, devices, FIFOs, sockets, unsafe modes,
+  absolute or `..` member paths and unsafe or empty/zero-record PAX headers
+  are rejected; no SFTP channel or per-file request is opened. Extraction is non-atomic: malformed,
+  truncated, cancelled, client-disconnected or mid-stream oversized uploads
+  may leave earlier validated safe members extracted; a declared
+  `Content-Length` over the limit is rejected before opening a channel.
+  Legacy shared uploads use the connection channel budget/retry without
+  discarding active shared connections, and long names via PAX or GNU longname
+  metadata are accepted within coherent metadata limits while metadata-only
+  PAX headers with ignored keys remain valid. Existing file endpoints and
+  tools, including `computeMCP_file_upload_tree`, keep their signatures and
+  behavior, and `max_body_bytes`, structured errors, job scoping and audit
+  context apply unchanged.
 - Config v2 is the only supported schema and is required for every
   configuration: the entry file must declare `config-version = 2` (and included
   fragments must never carry it). Versionless configs and config version 1 are

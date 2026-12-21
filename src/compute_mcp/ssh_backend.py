@@ -33,6 +33,7 @@ import asyncssh
 from . import mux as mux_module
 from .config import TargetConfig, container_login_user
 from .ssh_auth import AgentError, authentication_keys
+from .tar_stream import close_process
 
 log = logging.getLogger("compute_mcp.ssh")
 
@@ -2234,6 +2235,90 @@ class SSHBackend:
                     )
                 ) from exc
             raise SSHError(f"{self._conn_slot(conn)}remote command failed: {exc}") from exc
+
+    @contextlib.asynccontextmanager
+    async def process_session(
+        self,
+        conn: asyncssh.SSHClientConnection,
+        command: str,
+        *,
+        max_sessions: int | None = None,
+    ):
+        """Open one bounded streaming exec channel and always clean it up.
+
+        The channel open shares the connection's SFTP/channel budget and open
+        lock.  Transient channel-open refusals retry with backoff and never
+        discard or tear down an active shared connection.  The yielded process
+        is closed/killed on exit, including cancellation, so a truncated
+        upload never leaves a remote tar running.
+        """
+        limit = MAX_SFTP_SESSIONS if max_sessions is None else max_sessions
+        if limit < 1:
+            raise ValueError("max_sessions must be positive")
+        async with self._sftp_sem(conn, limit):
+            try:
+                process = None
+                for attempt in range(1, SFTP_OPEN_MAX_ATTEMPTS + 1):
+                    async with self._sftp_open_lock(conn):
+                        try:
+                            process = await conn.create_process(
+                                command,
+                                encoding=None,
+                                request_pty=False,
+                                stdin=asyncssh.PIPE,
+                                stdout=asyncssh.PIPE,
+                                stderr=asyncssh.PIPE,
+                            )
+                            break
+                        except (asyncssh.Error, OSError) as exc:
+                            transient = (
+                                is_channel_open_error(exc)
+                                and getattr(exc, "code", None)
+                                != _SFTP_OPEN_PROHIBITED
+                            )
+                            if (
+                                attempt >= SFTP_OPEN_MAX_ATTEMPTS
+                                or not transient
+                            ):
+                                if transient:
+                                    msg = _channel_open_message(
+                                        f"{self._conn_slot(conn)}failed to "
+                                        "open SSH session channel",
+                                        exc,
+                                    )
+                                else:
+                                    msg = (
+                                        f"{self._conn_slot(conn)}remote command "
+                                        f"failed: {exc}"
+                                    )
+                                raise SSHError(msg) from exc
+                            log.warning(
+                                "ssh session channel open attempt %d/%d "
+                                "failed on %s: %s",
+                                attempt,
+                                SFTP_OPEN_MAX_ATTEMPTS,
+                                conn,
+                                exc,
+                            )
+                    # The open lock is released here: backoff must not block
+                    # other channel opens on the same connection.
+                    await asyncio.sleep(
+                        SFTP_OPEN_BACKOFF_BASE * 2 ** (attempt - 1)
+                    )
+                if process is None:  # pragma: no cover - loop invariant
+                    raise SSHError("session channel open failed")
+                try:
+                    yield process
+                finally:
+                    await close_process(process)
+            finally:
+                if (
+                    self._target_for_conn(conn) is None
+                    and self._job_key_for_conn(conn) is None
+                ):
+                    # Dedicated/one-shot connections are closed by the caller;
+                    # drop their bound channel state when the operation ends.
+                    self._release_sftp_state(conn)
 
     async def run_helper(
         self,

@@ -43,6 +43,7 @@ from .slurm_cli import (
     validate_target_selector,
 )
 from .slurm_policy import PolicyError
+from .tar_stream import TarFolderStream, TarStreamError, validate_local_root
 
 DEFAULT_TIMEOUT = 60.0
 EXEC_TIMEOUT_PADDING = 30.0
@@ -84,6 +85,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "computeMCP_file_remove",
     "computeMCP_file_rename",
     "computeMCP_file_upload",
+    "computeMCP_file_upload_tar",
     "computeMCP_file_upload_tree",
     "computeMCP_file_download",
     "computeMCP_file_chmod",
@@ -428,6 +430,65 @@ class GatewayClient:
             raise RuntimeError(f"gateway upload failed: {exc}") from exc
         return _json.loads(text) if text else {}
 
+    async def upload_tar(
+        self,
+        target: str,
+        local_path: str,
+        remote_path: str,
+        *,
+        parents: bool = True,
+        job_id: str | None = None,
+    ) -> Any:
+        """Stream a local folder as plain tar to the upload-tar endpoint.
+
+        The tar stream is produced directly from the folder without creating a
+        temporary archive file.
+        """
+        stream = TarFolderStream(local_path)
+        params = {"target": target, "path": remote_path}
+        if job_id is not None:
+            params["job_id"] = job_id
+        params["parents"] = "true" if parents else "false"
+
+        async def body():
+            iterator = stream.__aiter__()
+            try:
+                async for chunk in iterator:
+                    yield chunk
+            finally:
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+
+        payload = body()
+        session = await self.session()
+        try:
+            try:
+                async with session.put(
+                    f"{self.base_url}/v1/files/upload-tar",
+                    params=params,
+                    data=payload,
+                    headers={"Content-Length": str(stream.size)},
+                ) as response:
+                    text = await response.text()
+                    if response.status >= 400:
+                        raise RuntimeError(
+                            f"gateway upload failed with {response.status}: "
+                            f"{text[:500]}"
+                        )
+            except aiohttp.ClientError as exc:
+                raise RuntimeError(f"gateway upload failed: {exc}") from exc
+        finally:
+            for close in (payload.aclose, stream.aclose):
+                try:
+                    await close()
+                except Exception:
+                    pass
+        return _json.loads(text) if text else {}
+
     async def download(
         self,
         target: str,
@@ -723,6 +784,7 @@ _TOOL_SEMANTICS: dict[str, tuple[bool, bool]] = {
     "computeMCP_file_remove": (False, True),
     "computeMCP_file_rename": (False, True),
     "computeMCP_file_upload": (False, True),
+    "computeMCP_file_upload_tar": (False, True),
     "computeMCP_file_upload_tree": (False, True),
     "computeMCP_file_download": (False, False),
     "computeMCP_file_chmod": (False, True),
@@ -1712,6 +1774,39 @@ def build_server(client: GatewayClient) -> MCPServer:
                     target_v, remote_path, handle, length, append=append,
                     parents=parents, job_id=job_v,
                 )
+        except RuntimeError as exc:
+            raise _gateway_tool_error_from_exception(exc) from None
+
+    @mcp.tool()
+    async def computeMCP_file_upload_tar(
+        target: str,
+        local_path: str,
+        remote_path: str,
+        parents: bool = True,
+        job_id: str | None = None,
+    ) -> dict:
+        """Stream a local directory tree as plain tar into a remote container.
+
+        `local_path` is a directory in this container; its contents are sent as
+        one streaming tar body and extracted under `remote_path` in the remote
+        container through a single exec channel. Nothing is written to a
+        temporary archive file and file bytes never enter the tool response.
+        Symlinks, devices, FIFOs, sockets and unsafe modes are rejected before
+        upload.
+        """
+        target_v = _validated_target(target)
+        job_v = _optional_job_id(job_id)
+        try:
+            validate_local_root(local_path)
+            return await client.upload_tar(
+                target_v,
+                local_path,
+                remote_path,
+                parents=parents,
+                job_id=job_v,
+            )
+        except TarStreamError as exc:
+            raise GatewayToolError("invalid_request", str(exc)) from None
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
 

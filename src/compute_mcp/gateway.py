@@ -100,6 +100,13 @@ from .files import stat as files_stat
 from .files import upload as files_upload
 from .files import write as files_write
 from .mux import MuxError
+from .tar_stream import (
+    TarRemoteError,
+    TarStreamError,
+    TarUploadTooLarge,
+    build_extract_command,
+    stream_tar_to_process,
+)
 from .sessions import (
     SessionError,
     SessionForbidden,
@@ -1657,6 +1664,9 @@ class Gateway:
             self._file_resolve_job,
             self._file_authorize_job,
             sftp_session=self.backend.sftp_client,
+            exec_session=lambda conn, command: self.backend.process_session(
+                conn, command
+            ),
         )
         self.runtimes: dict[str, TargetRuntime] = {
             name: TargetRuntime(name=name, applied_target=target)
@@ -13202,6 +13212,76 @@ class Gateway:
             }
         )
 
+    async def h_file_upload_tar(self, request: web.Request) -> web.Response:
+        """Stream a plain tar body into one remote tar extraction channel.
+
+        The body is validated incrementally and written directly to the exec
+        channel's stdin with backpressure; no temporary archive file, SFTP
+        channel or whole-body buffer is used.  The streamed body is bounded by
+        ``server.max_body_bytes``.
+        """
+        client = self._auth(request)
+        path = _query_required_string(request, "path")
+        raw_parents = request.query.get("parents", "true")
+        parents = str(raw_parents).lower() in ("1", "true", "yes")
+        content_length = request.content_length
+        job_id = self._file_job_id(client, request)
+        max_bytes = self.config.server.max_body_bytes
+        if content_length is not None and content_length > max_bytes:
+            raise PolicyError(
+                "request_too_large", "request body exceeds the permitted size"
+            )
+        try:
+            command = build_extract_command(path, parents=parents)
+            if job_id is not None:
+                result = await self._run_file_op(
+                    client,
+                    job_id,
+                    lambda j: self.files.upload_tar(
+                        j,
+                        path,
+                        request.content,
+                        parents=parents,
+                        max_bytes=max_bytes,
+                        content_length=content_length,
+                    ),
+                )
+            else:
+                target_name = _query_required_string(request, "target")
+                target, conn = await self._connection_provider(target_name)
+                owned = target.connect_mode == "dedicated"
+                try:
+                    with self._using(target_name):
+                        async with self.backend.process_session(
+                            conn, command
+                        ) as process:
+                            result = await stream_tar_to_process(
+                                process,
+                                request.content,
+                                max_bytes=max_bytes,
+                                content_length=content_length,
+                            )
+                finally:
+                    if owned:
+                        await self.backend.close_connection(conn)
+        except (TarUploadTooLarge, UploadTooLarge):
+            raise PolicyError(
+                "request_too_large", "request body exceeds the permitted size"
+            ) from None
+        except TarRemoteError as exc:
+            raise SSHError(str(exc)) from None
+        except TarStreamError as exc:
+            raise PolicyError("invalid_request", str(exc)) from None
+        return web.json_response(
+            {
+                "path": path,
+                "bytes": result.bytes,
+                "members": result.members,
+                "complete": content_length is None
+                or result.bytes == content_length,
+            }
+        )
+
     async def h_file_mkdir(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
@@ -13355,6 +13435,7 @@ class Gateway:
         router.add_get("/v1/files/read", self.h_file_read)
         router.add_put("/v1/files/write", self.h_file_write)
         router.add_put("/v1/files/upload", self.h_file_upload)
+        router.add_put("/v1/files/upload-tar", self.h_file_upload_tar)
         router.add_post("/v1/files/mkdir", self.h_file_mkdir)
         router.add_post("/v1/files/remove", self.h_file_remove)
         router.add_post("/v1/files/rename", self.h_file_rename)
