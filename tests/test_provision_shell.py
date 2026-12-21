@@ -194,7 +194,7 @@ def _embedded_python_blocks(script: Path) -> list[tuple[str, str]]:
     """
     text = script.read_text(encoding="utf-8")
     blocks: list[tuple[str, str]] = []
-    for match in re.finditer(r"<<'([A-Za-z_][A-Za-z0-9_]*)'\n", text):
+    for match in re.finditer(r"<<'([A-Za-z_][A-Za-z0-9_]*)'[^\n]*\n", text):
         tag = match.group(1)
         line_start = text.rfind("\n", 0, match.start()) + 1
         header = text[line_start:match.start()]
@@ -7303,3 +7303,89 @@ def test_container_expands_storage_root_to_the_physical_home(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{real.resolve()}/{expected}"
+
+
+def _run_install_authorized_key(host_home, public_key="ssh-ed25519 AAAA test"):
+    script = CONTAINER.read_text(encoding="utf-8")
+    code = (
+        "set -euo pipefail\n"
+        + _shell_function(script, "install_authorized_key")
+        + "\ninstall_authorized_key\n"
+    )
+    return subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOST_HOME": str(host_home),
+            "COMPUTEMCP_SSH_PUBLIC_KEY": public_key,
+        },
+    )
+
+
+def test_install_authorized_key_rejects_symlinked_ssh_directory(tmp_path):
+    host_home = tmp_path / "home"
+    host_home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "authorized_keys"
+    sentinel = b"ssh-ed25519 OUTSIDE operator@host\n"
+    target.write_bytes(sentinel)
+    target.chmod(0o640)
+    (host_home / ".ssh").symlink_to(outside, target_is_directory=True)
+
+    result = _run_install_authorized_key(host_home)
+
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "cannot install authorized_keys" in result.stderr, result.stderr
+    assert (host_home / ".ssh").is_symlink()
+    assert target.read_bytes() == sentinel
+    assert (target.stat().st_mode & 0o777) == 0o640
+    assert sorted(path.name for path in outside.iterdir()) == ["authorized_keys"]
+
+
+def test_install_authorized_key_rejects_symlinked_authorized_keys(tmp_path):
+    host_home = tmp_path / "home"
+    ssh_dir = host_home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    outside = tmp_path / "operator-authorized_keys"
+    sentinel = b"ssh-ed25519 OUTSIDE operator@host\n"
+    outside.write_bytes(sentinel)
+    outside.chmod(0o640)
+    (ssh_dir / "authorized_keys").symlink_to(outside)
+
+    result = _run_install_authorized_key(host_home)
+
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "symlink" in result.stderr, result.stderr
+    assert (ssh_dir / "authorized_keys").is_symlink()
+    assert outside.read_bytes() == sentinel
+    assert (outside.stat().st_mode & 0o777) == 0o640
+    assert sorted(path.name for path in ssh_dir.iterdir()) == ["authorized_keys"]
+
+
+def test_install_authorized_key_replaces_regular_file_and_backs_up(tmp_path):
+    host_home = tmp_path / "home"
+    ssh_dir = host_home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    auth = ssh_dir / "authorized_keys"
+    old = b"ssh-ed25519 OLD operator@host\n"
+    auth.write_bytes(old)
+    auth.chmod(0o644)
+
+    result = _run_install_authorized_key(host_home)
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not auth.is_symlink()
+    assert auth.read_text(encoding="utf-8") == "ssh-ed25519 AAAA test\n"
+    assert (auth.stat().st_mode & 0o777) == 0o600
+    assert (ssh_dir.stat().st_mode & 0o777) == 0o700
+    backups = sorted(ssh_dir.glob("authorized_keys.backup.*"))
+    assert len(backups) == 1, backups
+    assert backups[0].read_bytes() == old
+    assert (backups[0].stat().st_mode & 0o777) == 0o600
+    assert sorted(path.name for path in ssh_dir.iterdir()) == sorted(
+        ["authorized_keys", backups[0].name]
+    )
