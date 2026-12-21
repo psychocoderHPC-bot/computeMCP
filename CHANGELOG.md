@@ -521,7 +521,10 @@ semantic versioning.
   generated files round-trip through TOML parsers as literal names. Bare
   identifiers stay unquoted. Wizard paths reject trailing slashes and
   non-canonical deployment roots while the loader normalizes one trailing
-  slash; `storage-root` and `home_base` reject `$HOME`/`~`; `bundle.deploy-dir`
+  slash; direct/non-Slurm `storage-root` and `home_base` accept absolute paths
+  or exact `$HOME`/`~` prefixes (expanded by the remote shell helpers), while
+  canonical Slurm targets require concrete absolute paths and reject
+  `$HOME`/`~`; `bundle.deploy-dir`
   accepts only absolute paths or exact `$HOME`/`~` prefixes under the same
   canonical policy, normalizing one trailing slash and rejecting `.`/`..`,
   `//`, root `/` and overlap with the target state path. Memory values

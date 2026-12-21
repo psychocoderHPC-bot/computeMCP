@@ -82,14 +82,16 @@ Rules:
   container. A stub target without that explicit bundle deploy-dir stays
   rejected at load; live inspection requires the deployed helper, so a
   bundle-less stub target advertises no preview/submit and cannot execute
-  helper inspection. Canonical
+  helper inspection. Canonical Slurm
   `container.storage-root` and `home_base` must be absolute safe paths validated
   at config load: paths longer than 1024 characters, relative paths,
   `$HOME`/`~`, control or disallowed characters, `.`/`..` components and
   repeated slashes fail, and the loader normalizes one trailing slash away.
-  The setup wizard applies the same canonical policy and rejects any trailing
-  slash before writing; setup and add-target default `home_base` to
-  `/scratch/USER/computemcp-homes`. When `home_base` is unset, all v2
+  Direct/non-Slurm v2 targets accept exact `$HOME`/`~` prefixes for
+  `storage-root` and `home_base` under the same canonical policy; the remote
+  shell helpers resolve them to the physical target home. The setup wizard
+  applies the canonical policy and rejects any trailing slash before writing;
+  setup and add-target default `home_base` to `/scratch/USER/computemcp-homes`. When `home_base` is unset, all v2
   container/bundle targets (Slurm or non-Slurm, including dotted environments)
   derive the disjoint sibling
   `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
@@ -1974,9 +1976,10 @@ Authoring checklist:
    `[container]` only with an explicit bundle `deploy-dir` for helper
    deployment. A bundle-less stub still loads route metadata but cannot run
    live helper inspection.
-   `storage-root` and `home_base` must be absolute safe paths (the loader
-   normalizes one trailing slash away, while the setup wizard rejects any
-   trailing slash); unset `home_base` derives the disjoint sibling
+   Canonical Slurm `storage-root` and `home_base` must be absolute safe paths;
+   direct/non-Slurm targets also accept exact `$HOME`/`~` prefixes expanded on
+   the target host (the loader normalizes one trailing slash away, while the
+   setup wizard rejects any trailing slash); unset `home_base` derives the disjoint sibling
    `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
    (`<storage-root>-homes/<deployment_id>` in direct shell fallback), a storage
    root `/` requires an explicit home base (the policy fallback rejects it

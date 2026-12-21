@@ -4574,15 +4574,22 @@ def _derived_default_home_base(storage_root: str, *, target: str) -> str:
     image and writable trees.  Derive a sibling root instead so defaults stay
     disjoint from storage, environment, state, image and writable paths.
     """
-    if storage_root == "/":
+    normalized_root = _normalize_layout_compare_path(storage_root)
+    if normalized_root == "/":
         raise ConfigError(
             f"target {target!r}: cannot derive a default home_base from "
             "container.storage-root '/'; set home_base explicitly outside "
             "the storage root"
         )
-    derived = storage_root + "-homes"
+    if normalized_root == "$HOME":
+        raise ConfigError(
+            f"target {target!r}: cannot derive a default home_base from "
+            "container.storage-root '$HOME'; set home_base explicitly or use "
+            "a subdirectory below $HOME"
+        )
+    derived = normalized_root + "-homes"
     try:
-        return _validate_canonical_deployment_path(
+        return _validate_canonical_host_home(
             derived, f"targets.{target}.home_base"
         )
     except ConfigError as exc:
@@ -4916,7 +4923,7 @@ def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> None:
     if container is not None:
         storage_root = container.storage_root
         if storage_root is not None:
-            storage_root = _validate_canonical_deployment_path(
+            storage_root = _validate_canonical_host_home(
                 storage_root,
                 f"targets.{name}.container storage-root",
             )
@@ -4935,7 +4942,7 @@ def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> None:
             )
     home_base = target.home_base
     if home_base is not None:
-        home_base = _validate_canonical_deployment_path(
+        home_base = _validate_canonical_host_home(
             home_base, f"targets.{name}.home_base"
         )
     _validate_canonical_layout_separation(

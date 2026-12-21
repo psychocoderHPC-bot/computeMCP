@@ -6501,3 +6501,138 @@ def test_container_expands_storage_root_to_the_physical_home(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{real.resolve()}/{expected}"
+
+
+@pytest.mark.parametrize(
+    ("configured_base", "configured_host"),
+    [
+        ("$HOME/homes", "$HOME/host-home"),
+        ("~/homes", "~/host-home"),
+    ],
+)
+def test_provision_expands_home_base_and_host_home_to_the_physical_home(
+    tmp_path, configured_base, configured_host
+):
+    """Direct v2 paths with $HOME/~ expand to one physical target-host root."""
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = PROVISION.read_text(encoding="utf-8")
+    start = script.index('STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"')
+    end = script.index('SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"', start)
+    code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        + _shell_function(script, "physical_home")
+        + _shell_function(script, "expand_home_prefix")
+        + script[start:end]
+        + 'printf "%s\\n%s\\n" "$COMPUTEMCP_HOME_BASE" "$COMPUTEMCP_HOST_HOME"\n'
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(link),
+        "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "storage"),
+        "COMPUTEMCP_HOME_BASE": configured_base,
+        "COMPUTEMCP_HOST_HOME": configured_host,
+    }
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"{real.resolve()}/homes",
+        f"{real.resolve()}/host-home",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("configured_base", "configured_host"),
+    [
+        ("$HOME/homes", "$HOME/host-home"),
+        ("~/homes", "~/host-home"),
+    ],
+)
+def test_container_expands_home_base_and_host_home_to_the_physical_home(
+    tmp_path, configured_base, configured_host
+):
+    """The container helper expands the same $HOME/~ paths independently."""
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = CONTAINER.read_text(encoding="utf-8")
+    start = script.index('if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then')
+    end = script.index("# A per-job caller", start)
+    code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        'STORAGE_ROOT="/storage"\n'
+        + _shell_function(script, "physical_home")
+        + script[start:end]
+        + 'printf "%s\\n%s\\n" "$COMPUTEMCP_HOME_BASE" "$HOST_HOME"\n'
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(link),
+        "COMPUTEMCP_HOME_BASE": configured_base,
+        "COMPUTEMCP_HOST_HOME": configured_host,
+    }
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"{real.resolve()}/homes",
+        f"{real.resolve()}/host-home",
+    ]
+
+
+def test_provision_and_container_reject_home_prefix_when_home_is_unset(tmp_path):
+    """A $HOME/~ home_base or host_home fails clearly when HOME is stripped."""
+    provision = PROVISION.read_text(encoding="utf-8")
+    start = provision.index('STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"')
+    end = provision.index('SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"', start)
+    provision_code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        + _shell_function(provision, "physical_home")
+        + _shell_function(provision, "expand_home_prefix")
+        + provision[start:end]
+    )
+    container = CONTAINER.read_text(encoding="utf-8")
+    start = container.index('if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then')
+    end = container.index("# A per-job caller", start)
+    container_code = (
+        "set -euo pipefail\n"
+        "SYSTEM=test\n"
+        'STORAGE_ROOT="/storage"\n'
+        + _shell_function(container, "physical_home")
+        + container[start:end]
+    )
+    for code in (provision_code, container_code):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "storage"),
+            "COMPUTEMCP_HOME_BASE": "$HOME/homes",
+            "COMPUTEMCP_HOST_HOME": "$HOME/host-home",
+        }
+        result = subprocess.run(
+            ["bash", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert result.returncode == 2, result.stderr
+        assert "starts with $HOME" in result.stderr, result.stderr
+        assert "HOME is unset" in result.stderr, result.stderr
+        assert "unbound variable" not in result.stderr, result.stderr

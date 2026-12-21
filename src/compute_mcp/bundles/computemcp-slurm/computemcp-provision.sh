@@ -180,6 +180,12 @@ if [ -z "$STORAGE_ROOT" ]; then
         exit 2
     fi
 fi
+if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then
+    COMPUTEMCP_HOME_BASE="$(expand_home_prefix "$COMPUTEMCP_HOME_BASE")"
+fi
+if [ -n "${COMPUTEMCP_HOST_HOME:-}" ]; then
+    COMPUTEMCP_HOST_HOME="$(expand_home_prefix "$COMPUTEMCP_HOST_HOME")"
+fi
 SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"
 STATE_ROOT="${COMPUTEMCP_STATE_DIR:-$SYSTEM_DIR/state}"
 # The state directory may already point at a per-job directory (an explicit

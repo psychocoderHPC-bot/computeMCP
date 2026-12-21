@@ -1500,7 +1500,7 @@ def test_render_target_block_multi_alias():
 
 # -- host-key + remote-path refinements --------------------------------------
 
-def test_validate_remote_path_requires_absolute_safe_path():
+def test_validate_remote_path_accepts_home_prefix_and_safe_absolute():
     from compute_mcp.setup import (
         _validate_bundle_deploy_path,
         _validate_remote_path,
@@ -1508,9 +1508,17 @@ def test_validate_remote_path_requires_absolute_safe_path():
 
     assert _validate_remote_path("/scratch/x") is None
     assert _validate_remote_path("/") is None
+    assert _validate_remote_path("$HOME") is None
+    assert _validate_remote_path("$HOME/computemcp") is None
+    assert _validate_remote_path("~") is None
+    assert _validate_remote_path("~/computemcp") is None
     for bad in (
-        "$HOME/computemcp",
-        "~/computemcp",
+        "$HOME/../computemcp",
+        "~/../computemcp",
+        "$HOME/computemcp/",
+        "~/computemcp/",
+        "$HOMEfoo/computemcp",
+        "~other/computemcp",
         "relative/path",
         "/scratch/../x",
         "/scratch//x",
@@ -1520,7 +1528,6 @@ def test_validate_remote_path_requires_absolute_safe_path():
         "/scratch/x\n",
     ):
         assert _validate_remote_path(bad) is not None, bad
-    # $HOME/~ expansion stays limited to the bundle deploy directory.
     assert _validate_bundle_deploy_path("$HOME") is None
     assert _validate_bundle_deploy_path("$HOME/computemcp/bundle") is None
     assert _validate_bundle_deploy_path("~") is None
@@ -1531,6 +1538,40 @@ def test_validate_remote_path_requires_absolute_safe_path():
     assert _validate_bundle_deploy_path("~other/bundle") is not None
     assert _validate_bundle_deploy_path("$HOME/\nbundle") is not None
     assert _validate_bundle_deploy_path("$HOME/../bundle") is None
+
+
+def test_render_target_block_allows_home_root_for_direct_docker(tmp_path):
+    answers = TargetAnswers(
+        name="hal",
+        ssh_targets=("hal",),
+        user="agent",
+        client_key="/k",
+        container_runtime="docker",
+        container_storage_root="$HOME/computemcp",
+        home_base="$HOME/computemcp-homes",
+        bundle=True,
+        bundle_deploy_dir="$HOME/computemcp/bundle",
+    )
+    block = render_target_block(answers, config_version=2)
+    parsed = tomllib.loads(block)
+    assert parsed["targets"]["hal"]["container"]["storage-root"] == "$HOME/computemcp"
+    assert parsed["targets"]["hal"]["home_base"] == "$HOME/computemcp-homes"
+    cfg, _target_path = _write_and_load(tmp_path, answers)
+    target = cfg.targets["hal"]
+    assert target.container.storage_root == "$HOME/computemcp"
+    assert target.home_base == "$HOME/computemcp-homes"
+    assert target.bundle.deploy_dir == "$HOME/computemcp/bundle"
+
+
+def test_render_target_block_rejects_home_root_for_canonical_slurm():
+    answers = _full_target()
+    answers.container_storage_root = "$HOME/computemcp"
+    with pytest.raises(ConfigError, match="must be an absolute safe path"):
+        render_target_block(answers, config_version=2)
+    answers = _full_target()
+    answers.home_base = "~/computemcp-homes"
+    with pytest.raises(ConfigError, match="must be an absolute safe path"):
+        render_target_block(answers, config_version=2)
 
 
 def test_collect_target_blank_fingerprint_disables_verification():

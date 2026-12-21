@@ -153,7 +153,9 @@ rejected), and reject any overlap with the target state path at config load,
 bundle resolution and in the runtime deployment-layout helper; it is also a
 protected path for homes (shell helpers enforce the default path only).
 Non-Slurm v2 targets keep the existing container and native-access
-rules.
+rules, including canonical `$HOME`/`~` prefixes for `storage-root`,
+`home_base` and `bundle.deploy-dir` that the shell helpers expand on the
+target host.
 
 `computeMCP-gatewayctl --add-target --minimal` and
 `computeMCP-gatewayctl target-add --minimal` collect the inspection-only

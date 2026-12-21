@@ -84,9 +84,37 @@ if [ -z "$STORAGE_ROOT" ]; then
         exit 2
     fi
 fi
+if [ -n "${COMPUTEMCP_HOME_BASE:-}" ]; then
+    if [[ "$COMPUTEMCP_HOME_BASE" =~ ^\$HOME(/|$) ]]; then
+        [ -n "${HOME:-}" ] || {
+            echo 'COMPUTEMCP_HOME_BASE starts with $HOME but HOME is unset on this node.' >&2
+            exit 2
+        }
+        COMPUTEMCP_HOME_BASE="$(physical_home)${COMPUTEMCP_HOME_BASE#\$HOME}"
+    elif [[ "$COMPUTEMCP_HOME_BASE" =~ ^~(/|$) ]]; then
+        [ -n "${HOME:-}" ] || {
+            echo 'COMPUTEMCP_HOME_BASE starts with ~ but HOME is unset on this node.' >&2
+            exit 2
+        }
+        COMPUTEMCP_HOME_BASE="$(physical_home)${COMPUTEMCP_HOME_BASE#\~}"
+    fi
+fi
 SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"
 SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-$SYSTEM_DIR/sandbox}"
 HOST_HOME="${COMPUTEMCP_HOST_HOME:-$SYSTEM_DIR/home}"
+if [[ "$HOST_HOME" =~ ^\$HOME(/|$) ]]; then
+    [ -n "${HOME:-}" ] || {
+        echo 'COMPUTEMCP_HOST_HOME starts with $HOME but HOME is unset on this node.' >&2
+        exit 2
+    }
+    HOST_HOME="$(physical_home)${HOST_HOME#\$HOME}"
+elif [[ "$HOST_HOME" =~ ^~(/|$) ]]; then
+    [ -n "${HOME:-}" ] || {
+        echo 'COMPUTEMCP_HOST_HOME starts with ~ but HOME is unset on this node.' >&2
+        exit 2
+    }
+    HOST_HOME="$(physical_home)${HOST_HOME#\~}"
+fi
 # A per-job caller (the Slurm batch job) passes its own state directory so the
 # container's endpoint/port/runtime files never collide with a co-located job.
 # Direct/legacy callers keep the target-level state directory.

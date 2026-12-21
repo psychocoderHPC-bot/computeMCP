@@ -1079,6 +1079,8 @@ def _container_env_fields(target: TargetConfig) -> dict[str, str]:
         "COMPUTEMCP_CONTAINER_CPUS": "",
         "COMPUTEMCP_CONTAINER_MEMORY_MIB": "",
     }
+    if target.home_base:
+        fields["COMPUTEMCP_HOME_BASE"] = target.home_base
     if container is not None and target.slurm is None:
         if container.cpus is not None:
             fields["COMPUTEMCP_CONTAINER_CPUS"] = str(container.cpus)

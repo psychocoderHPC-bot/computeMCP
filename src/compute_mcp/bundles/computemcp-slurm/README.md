@@ -636,7 +636,7 @@ values.
 | `[targets.X.container]` key | Behavior |
 | --- | --- |
 | `runtime` | Selects the Apptainer or Docker code path |
-| `storage-root` | Base for the system state and sandbox directories; all v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (a root `/` storage root requires an explicit home base; the policy fallback rejects it without one) |
+| `storage-root` | Base for the system state and sandbox directories; canonical Slurm targets require an absolute safe path, while direct/non-Slurm targets also accept exact `$HOME`/`~` prefixes expanded on the target host. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (a root `/` or bare `$HOME`/`~` storage root requires an explicit home base; the policy fallback rejects it without one) |
 | `image` | Base image; `docker://` for Apptainer, plain reference for Docker |
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
 | `host-home` | Directory whose `.ssh/authorized_keys` the container trusts; all v2 container/bundle targets (including non-Slurm/direct and dotted environments) reject overlap with storage/environment/image/writable/state/deploy paths |
