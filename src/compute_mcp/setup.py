@@ -341,6 +341,9 @@ class TargetAnswers:
     ssh_targets: tuple[str, ...] = ()
     direct_host: str | None = None
     direct_port: int = 2222
+    # Host sshd port for a native tunnel target, rendered as remote_port so the
+    # loader's container default 2222 is never used for host access.
+    native_tunnel_port: int = 22
     user: str = ""
     client_key: str = ""
     client_public_key: str = ""
@@ -348,7 +351,7 @@ class TargetAnswers:
     container_user: str | None = None
     host_key_sha256: str | None = None
     route_host_key_sha256: str | None = None
-    host_key_check: str = "on"
+    host_key_check: str = "off"
     host_key_algorithms: tuple[str, ...] = ()
     known_hosts: str | None = None
     proxy_jump: str | None = None
@@ -531,6 +534,10 @@ class Wizard:
             _coerce_answer_source(answers) if answers is not None else None
         )
         self._answer_index = 0
+        # True when the most recent ask() accepted its default instead of a
+        # non-blank operator answer.  Lets callers distinguish an explicit
+        # value equal to the default from pressing Enter.
+        self.last_answer_used_default = False
 
     @property
     def remaining_answers(self) -> int | None:
@@ -587,6 +594,7 @@ class Wizard:
                 raise WizardAbort("input closed; aborting setup") from exc
             except KeyboardInterrupt as exc:
                 raise WizardAbort("setup aborted") from exc
+            self.last_answer_used_default = not raw
             value = raw or (default or "")
             if not value:
                 if required:
@@ -625,6 +633,7 @@ class Wizard:
             )
         raw = self._answers[self._answer_index]
         self._answer_index += 1
+        self.last_answer_used_default = not raw.strip()
         value = raw.strip() or (str(default) if default is not None else "")
         where = f"answers[{number}] for {question!r}"
         if not value:
@@ -764,9 +773,19 @@ def _validate_remote_path(value: str) -> str | None:
 
     ``container.storage-root`` and ``home_base`` must be absolute canonical
     paths; ``$HOME``/``~`` expansion is limited to the bundle deploy directory
-    (see :func:`_validate_bundle_deploy_path`).
+    (see :func:`_validate_bundle_deploy_path`).  The filesystem root is
+    rejected as a storage root because the loader cannot derive a disjoint
+    default ``home_base`` from it.
     """
-    return _validate_absolute_path(value)
+    message = _validate_absolute_path(value)
+    if message:
+        return message
+    if value == "/":
+        return (
+            "storage root must not be the filesystem root '/'; "
+            "choose a dedicated directory"
+        )
+    return None
 
 
 def _validate_bundle_deploy_path(value: str) -> str | None:
@@ -837,6 +856,13 @@ def _validate_container_user(value: str) -> str | None:
             "endpoint account must match '^[a-z_][a-z0-9_-]*$' and must not be root"
         )
     return None
+
+
+def _validate_endpoint_user(value: str) -> str | None:
+    """Validate a direct endpoint login account, allowing the unset sentinel."""
+    if value.strip() in ("-", "none", "unset"):
+        return None
+    return _validate_container_user(value.strip())
 
 
 def _validate_account(value: str) -> str | None:
@@ -1129,7 +1155,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
         "optional pin for the login/route host key",
     ),
     ("host_key_algorithms", ["ssh-ed25519"], "accepted endpoint host-key algorithms"),
-    ("host_key_check", "on", "on requires a pin; accept-new trusts first key; off disables"),
+    ("host_key_check", "off", "off disables verification; on requires a pin; accept-new trusts first key"),
     ("known_hosts", "", "known_hosts path; empty uses the local default"),
     ("connect_mode", "shared", "shared multiplexes; dedicated opens one connection per session"),
     ("job_transport", "direct", "direct reuses the route; mux uses one helper channel"),
@@ -1171,7 +1197,7 @@ TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("storage-root", "/scratch/USER/computemcp", "remote root for sandbox and state; v2 homes default to <root>-homes"),
     ("image", "docker://ubuntu:24.04", "base image reference"),
     ("gpus", [], "GPU vendors; empty is CPU-only"),
-    ("host-home", "$HOME/computemcp/<target>/home", "host home trusted by the container"),
+    ("host-home", "$HOME/computemcp-homes/<target>/home", "host home trusted by the container"),
     ("sandbox", False, "informational sandbox flag"),
     ("build-location", "login", "login or compute; compute needs Slurm"),
     ("cpus", 1, "Docker CPU limit; 0 means no limit"),
@@ -2826,6 +2852,9 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
         lines.append(
             f"route_host_key_sha256 = {_toml_str(answers.route_host_key_sha256)}"
         )
+    # The config default is "off"; an inspection-only minimal target keeps the
+    # explicit fail-closed "on" policy for a future container endpoint.
+    lines.append('host_key_check = "on"')
     if answers.interactive_auth:
         lines.append("interactive_auth = true")
     if answers.auto_connect:
@@ -2841,6 +2870,7 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
         "user",
         "client_key",
         "route_host_key_sha256",
+        "host_key_check",
         "interactive_auth",
         "auto_connect",
         "transport",
@@ -2921,6 +2951,11 @@ def render_target_block(
             answers.container_storage_root,
             what=f"target {answers.name!r} container.storage-root",
         )
+        if answers.container_storage_root == "/":
+            raise ConfigError(
+                f"target {answers.name!r} container.storage-root must not be "
+                "the filesystem root '/'"
+            )
     policy_fields = [
         name
         for name, present in (
@@ -2939,19 +2974,22 @@ def render_target_block(
         if present
     ]
     policy_active = bool(policy_fields)
-    lines: list[str] = ["", f"[{_toml_key_path(('targets', answers.name))}]"]
-    if answers.transport == "direct":
-        lines.append('transport = "direct"')
-        lines.append(f"remote_host = {_toml_str(answers.direct_host or '127.0.0.1')}")
-        lines.append(f"remote_port = {answers.direct_port}")
-    elif answers.ssh_targets:
-        lines.append(f"ssh_targets = {_toml_array(answers.ssh_targets)}")
     bare_native = not answers.container_runtime and not answers.bundle
     if answers.native_access and (answers.container_runtime or answers.bundle):
         raise ConfigError(
             "native_access = true requires no container or bundle"
         )
     native_access = answers.native_access or bare_native
+    lines: list[str] = ["", f"[{_toml_key_path(('targets', answers.name))}]"]
+    if answers.transport == "direct":
+        lines.append('transport = "direct"')
+        lines.append(f"remote_host = {_toml_str(answers.direct_host or '127.0.0.1')}")
+        lines.append(f"remote_port = {answers.direct_port}")
+    else:
+        if answers.ssh_targets:
+            lines.append(f"ssh_targets = {_toml_array(answers.ssh_targets)}")
+        if native_access:
+            lines.append(f"remote_port = {answers.native_tunnel_port}")
     if native_access:
         lines.append("native_access = true")
     if answers.user:
@@ -2975,7 +3013,7 @@ def render_target_block(
         lines.append(
             f"route_host_key_sha256 = {_toml_str(answers.route_host_key_sha256)}"
         )
-    if answers.host_key_check != "on":
+    if answers.host_key_check != "off":
         lines.append(f'host_key_check = {_toml_str(answers.host_key_check)}')
     if answers.host_key_algorithms:
         lines.append(
@@ -3028,7 +3066,7 @@ def render_target_block(
             ("agent_path", bool(answers.agent_path)),
             ("host_key_sha256", bool(answers.host_key_sha256)),
             ("route_host_key_sha256", bool(answers.route_host_key_sha256)),
-            ("host_key_check", answers.host_key_check != "on"),
+            ("host_key_check", answers.host_key_check != "off"),
             ("host_key_algorithms", bool(answers.host_key_algorithms)),
             ("known_hosts", bool(answers.known_hosts)),
             ("proxy_jump", bool(answers.proxy_jump)),
@@ -3042,7 +3080,11 @@ def render_target_block(
             ("native_access", native_access),
             ("transport", answers.transport == "direct"),
             ("remote_host", answers.transport == "direct"),
-            ("remote_port", answers.transport == "direct"),
+            (
+                "remote_port",
+                answers.transport == "direct"
+                or (native_access and answers.transport == "tunnel"),
+            ),
         )
         if present
     }
@@ -3106,7 +3148,7 @@ def render_target_block(
             if key in ("cpus", "memory") and answers.container_runtime != "docker":
                 continue
             if key == "host-home":
-                value = f"$HOME/computemcp/{answers.name}/home"
+                value = f"$HOME/computemcp-homes/{answers.name}/home"
             elif key == "image" and answers.container_runtime == "docker":
                 value = "ubuntu:24.04"
             container_entries.append((key, value, hint))
@@ -4025,6 +4067,7 @@ def collect_target(
 
     answers = TargetAnswers(name=name, transport=transport)
     session_user = os.environ.get("USER") or ""
+    direct_port_used_default = False
     if transport == "tunnel":
         alias = wizard.ask(
             "SSH alias",
@@ -4067,22 +4110,33 @@ def collect_target(
         host = wizard.ask("Remote host", description="IP or hostname")
         port = wizard.ask_int(
             "Remote port",
-            description="container sshd port",
+            description="endpoint sshd port (container sshd 2222; host sshd "
+            "22 for native access)",
             default=2222,
             minimum=1,
             maximum=65535,
         )
         answers.ssh_targets = ()
         answers.direct_host = host
+        direct_port_used_default = wizard.last_answer_used_default
         answers.direct_port = port or 2222
-        remote_user = wizard.ask(
-            "Remote user",
-            description="container login user; press Enter for the current "
-            f"user ({session_user or 'unset'}), or - to leave it unset",
-            default=session_user,
-            required=False,
+        default_endpoint_user = (
+            session_user
+            if session_user and _validate_container_user(session_user) is None
+            else None
         )
-        answers.user = _normalize_user(remote_user)
+        endpoint_user = wizard.ask(
+            "Endpoint login user",
+            description="container login user (container_user), or the native "
+            "host account when no container is configured; press Enter for "
+            f"the current user ({default_endpoint_user or 'unset'}), or - to "
+            "leave it unset",
+            default=default_endpoint_user,
+            required=False,
+            validator=_validate_endpoint_user,
+        )
+        normalized_endpoint_user = _normalize_user(endpoint_user)
+        answers.container_user = normalized_endpoint_user or None
         # Direct targets dial the endpoint sshd directly, so they need an
         # active endpoint key like tunnel targets; render the wizard default
         # instead of leaving authentication unconfigured.
@@ -4109,6 +4163,7 @@ def collect_target(
             '["ssh-ed25519"].'
         )
     else:
+        answers.host_key_check = "on"
         answers.host_key_sha256 = host_key
         algorithms = wizard.ask(
             "Host-key algorithms",
@@ -4197,7 +4252,7 @@ def collect_target(
             "  No container configured: rendering native_access = true for "
             "unsandboxed host access."
         )
-        host_user = answers.user or session_user
+        host_user = answers.container_user or answers.user or session_user
         if host_user and _validate_container_user(host_user) is None:
             answers.container_user = host_user
         else:
@@ -4214,6 +4269,13 @@ def collect_target(
                 default=default_host_user,
                 validator=_validate_container_user,
             )
+        if answers.transport == "direct":
+            # Only the accepted port default tracks the container sshd 2222.
+            # An explicit 2222 is an operator-chosen host sshd port and stays.
+            if direct_port_used_default and answers.direct_port == 2222:
+                answers.direct_port = 22
+        else:
+            answers.native_tunnel_port = 22
         if not (
             answers.client_key
             or answers.client_public_key

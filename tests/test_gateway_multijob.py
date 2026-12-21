@@ -3065,3 +3065,48 @@ async def test_managed_observe_failure_logs_bounded_redacted_warning(
     finally:
         await env.gw.stop()
         await env.harness.close()
+
+
+async def test_observe_incomplete_managed_binding_fails_closed_before_transport(
+    tmp_path,
+):
+    from compute_mcp.slurm_policy import ResourceVector
+
+    env = await open_managed_gateway(tmp_path)
+    try:
+        gw = env.gw
+        gw._ensure_jobs()
+        incomplete = jobs.JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="incomplete-observe-binding",
+            owner_client_id="A",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            state=jobs.PENDING,
+            slurm_job_id="55555",
+            charged=True,
+            queue="short",
+            partition="gpu-debug",
+            resources=ResourceVector(
+                nodes=1, gpus=1, cpus=24, memory_mib=64000
+            ),
+            walltime_minutes=10,
+            plan_digest="sha256:" + "f" * 64,
+            policy_revision="sha256:" + "e" * 64,
+            correlation_token="cmcp-incomplete-observe",
+            scheduler_binding="cmcp-incomplete-observe",
+        )
+        assert gw._managed_record_complete(incomplete) is False
+        before = len(env.helper.requests)
+        observation = await gw._managed_observe_dispatch(incomplete)
+        assert observation.status == "inconclusive"
+        assert observation.code == "incomplete_binding"
+        assert observation.state is None
+        assert jobs.scheduler_observation_state(observation) is None
+        assert len(env.helper.requests) == before
+        assert incomplete.state == jobs.PENDING
+        assert incomplete.charged is True
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
