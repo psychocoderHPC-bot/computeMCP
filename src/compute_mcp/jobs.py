@@ -3731,6 +3731,21 @@ class JobStore:
         if removed:
             _fsync_dir(self.job_dir(job_id))
 
+    def reset_reopened_terminal_readiness(self, record: JobRecord) -> None:
+        """Discard readiness/auth state from a terminal record being reopened."""
+        record.node = None
+        record.container_endpoint = None
+        record.relay_endpoint = None
+        record.relay_host = None
+        record.relay_port = None
+        record.relay_pid = None
+        record.ready_at = None
+        record.auth_verified = False
+        record.auth_verified_at = None
+        record.scheduler_running_at = None
+        record.generation += 1
+        self.clear_ready(record.job_id)
+
     def save_relay(self, job_id: str, payload: Mapping[str, Any]) -> None:
         self._write_json(job_id, "relay.json", payload)
 
@@ -5476,6 +5491,7 @@ class JobStore:
                     record.scheduler_state = None
                     record.scheduler_status = None
                     record.scheduler_code = None
+                    self.reset_reopened_terminal_readiness(record)
                     record.updated_at = when
                     record.revision += 1
                     existing_terminal = self.load_terminal(record.job_id)
@@ -5629,6 +5645,7 @@ class JobStore:
                 record.scheduler_state = None
                 record.scheduler_status = None
                 record.scheduler_code = None
+                self.reset_reopened_terminal_readiness(record)
                 record.updated_at = when
                 record.revision += 1
                 existing_terminal = self.load_terminal(record.job_id)
@@ -8434,10 +8451,24 @@ class JobManager:
                     accepted_candidates.extend(raw_ids)
             scheduler = self.store.load_scheduler(current.job_id)
             scheduler_cluster: str | None = None
+            scheduler_evidence_ids: set[str] = set()
             if isinstance(scheduler, Mapping):
                 raw_cluster = scheduler.get("cluster")
                 if isinstance(raw_cluster, str) and raw_cluster.strip():
                     scheduler_cluster = raw_cluster.strip()
+                scheduler_evidence_ids.update(
+                    _ordered_scheduler_ids(
+                        (
+                            scheduler.get("slurm_job_id"),
+                            scheduler.get("previous_slurm_job_id"),
+                            scheduler.get("conflicting_slurm_job_id"),
+                        )
+                    )
+                )
+                raw_ids = scheduler.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    scheduler_evidence_ids.update(_ordered_scheduler_ids(raw_ids))
+                    accepted_candidates.extend(raw_ids)
                 if scheduler.get("late_ack") is True or scheduler.get(
                     "conflicting_ack"
                 ):
@@ -8448,9 +8479,6 @@ class JobManager:
                 accepted_candidates.append(
                     scheduler.get("conflicting_slurm_job_id")
                 )
-                raw_ids = scheduler.get("conflicting_slurm_job_ids")
-                if isinstance(raw_ids, (list, tuple)):
-                    accepted_candidates.extend(raw_ids)
             terminal = self.store.load_terminal(current.job_id)
             if isinstance(terminal, Mapping) and terminal.get("superseded") is True:
                 accepted_candidates.append(
@@ -8484,6 +8512,7 @@ class JobManager:
             current.slurm_job_id = new_primary
             if (
                 scheduler_cluster is not None
+                and new_primary in scheduler_evidence_ids
                 and scheduler_cluster != current.cluster
             ):
                 current.cluster = scheduler_cluster
@@ -8500,18 +8529,7 @@ class JobManager:
             current.scheduler_state = None
             current.scheduler_status = None
             current.scheduler_code = None
-            current.node = None
-            current.container_endpoint = None
-            current.relay_endpoint = None
-            current.relay_host = None
-            current.relay_port = None
-            current.relay_pid = None
-            current.ready_at = None
-            current.auth_verified = False
-            current.auth_verified_at = None
-            current.scheduler_running_at = None
-            current.generation += 1
-            self.store.clear_ready(current.job_id)
+            self.store.reset_reopened_terminal_readiness(current)
             current.uncertainty_code = (
                 "accepted_after_terminal"
                 if current_id is None
