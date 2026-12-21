@@ -2261,6 +2261,7 @@ class _GateChannel:
 
     def abort(self):
         self.aborted = True
+        self.bucket.pop(id(self), None)
 
     async def wait_closed(self):
         self.waited += 1
@@ -2269,15 +2270,30 @@ class _GateChannel:
         self.bucket.pop(id(self), None)
 
 
-async def test_close_job_forward_cancellation_releases_port_and_stays_drainable(
+class _ForwardingChanConn(_ChanConn):
+    def __init__(self):
+        super().__init__()
+        self.listeners = []
+
+    async def forward_local_port(
+        self, host, port, dest_host, dest_port, **kwargs
+    ):
+        listener = _FakeListener()
+        self.listeners.append(listener)
+        return listener
+
+
+async def test_close_job_forward_cancellation_reuses_port_without_stealing(
     monkeypatch,
 ):
+    """Cancelled retirement drains and frees its port; a reused port stays owned."""
     from compute_mcp.tunnel import RouteTunnel
 
     port = _free_port_block(1)
+    ssh = SSHConfig(internal_port_min=port, internal_port_max=port)
     reserved = {port}
     target = make_target("t", ("route",))
-    conn = _ChanConn()
+    conn = _ForwardingChanConn()
     bucket = {}
     channel = _GateChannel(bucket)
     bucket[id(channel)] = channel
@@ -2298,26 +2314,108 @@ async def test_close_job_forward_cancellation_releases_port_and_stays_drainable(
         route="route",
         connection=conn,
         mux=None,
+        _allocate_port=lambda: allocate_loopback_port(ssh, reserved),
         _release_port=reserved.discard,
     )
-    tunnel._forwards[("job", 0)] = forward
+    tunnel._forwards[("old-job", 0)] = forward
+    tunnel._port_owners[port] = forward
 
-    task = asyncio.create_task(tunnel.close_job_forward("job"))
+    task = asyncio.create_task(tunnel.close_job_forward("old-job"))
     await channel.started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    # Cancellation fenced the listener and released the port, but left the
-    # forward tracked so a later close can still drain its channels.
+    # Cancellation completes a forced drain, frees the listener and port, and
+    # removes the old forward instead of deferring the channels to a retry.
+    assert channel.closed and channel.aborted
+    assert bucket == {}
+    assert listener.closed and listener.waited
     assert port not in reserved
-    assert listener.closed is True
-    assert ("job", 0) in tunnel._forwards
+    assert tunnel._forwards == {}
+    assert tunnel._port_owners == {}
     assert not conn.closed
 
-    channel.release.set()
-    await tunnel.close_job_forward("job")
-    assert bucket == {}
-    assert listener.waited is True
-    assert tunnel._forwards == {}
+    # A new job can now reuse the port. Retiring the old job again must not
+    # discard the new reservation.
+    _, new_port = await tunnel.forward_job("new-job", "host", 22)
+    assert new_port == port
+    assert reserved == {port}
+    assert ("new-job", 0) in tunnel._forwards
+    await tunnel.close_job_forward("old-job")
+    assert reserved == {port}
+    assert ("new-job", 0) in tunnel._forwards
+
+    await tunnel.close_job_forward("new-job")
     assert reserved == set()
+    assert tunnel._forwards == {}
+
+
+async def test_close_job_forward_cancellation_retry_preserves_new_owner(
+    monkeypatch,
+):
+    """Unfinished cancelled retirement keeps its port; retry never steals a new owner."""
+    from compute_mcp.tunnel import RouteTunnel
+
+    port = _free_port_block(1)
+    reserved = {port}
+    target = make_target("t", ("route",))
+    conn = _ChanConn()
+    listener = _FakeListener()
+    started = asyncio.Event()
+    calls = 0
+
+    async def flaky_drain(timeout=5.0):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await asyncio.Event().wait()
+        if calls == 2:
+            raise RuntimeError("forced cleanup failed")
+
+    forward = RouteTunnel(
+        target=target,
+        route="route",
+        local_port=port,
+        connection=conn,
+        forward_listener=listener,
+    )
+    forward.drain_forwarded_channels = flaky_drain
+    tunnel = JobRouteTunnel(
+        target=target,
+        route="route",
+        connection=conn,
+        mux=None,
+        _release_port=reserved.discard,
+    )
+    tunnel._forwards[("job", 0)] = forward
+    tunnel._port_owners[port] = forward
+
+    task = asyncio.create_task(tunnel.close_job_forward("job"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Forced cleanup did not finish: the forward remains tracked and the port
+    # stays reserved so no other job can be assigned the same port yet.
+    assert listener.closed
+    assert port in reserved
+    assert ("job", 0) in tunnel._forwards
+    assert tunnel._port_owners[port] is forward
+
+    # Simulate a new reservation taking over the port before the old retry
+    # finishes; retrying the old retirement must not discard it.
+    new_forward = RouteTunnel(
+        target=target,
+        route="route",
+        local_port=port,
+        connection=conn,
+    )
+    tunnel._port_owners[port] = new_forward
+    await tunnel.close_job_forward("job")
+    assert calls == 3
+    assert port in reserved
+    assert ("job", 0) not in tunnel._forwards
+    assert tunnel._port_owners[port] is new_forward

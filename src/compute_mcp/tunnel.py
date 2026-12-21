@@ -493,6 +493,9 @@ def allocate_loopback_port(ssh: SSHConfig, reserved: set[int]) -> int:
 # counting session and forwarding channels against the same budget, so the old
 # forward is fenced and every accepted channel is closed and awaited first.
 _FORWARD_DRAIN_TIMEOUT = 5.0
+# A cancelled retirement gets a short grace to close channels before aborting
+# them, so cancellation does not leave a MaxSessions slot occupied.
+_CANCEL_DRAIN_TIMEOUT = 0.1
 # The readiness probe opens one transient direct-tcpip channel.  It must be
 # gone before the caller opens a session channel on the same connection.
 _PROBE_DRAIN_TIMEOUT = 2.0
@@ -872,6 +875,9 @@ class JobRouteTunnel:
     _release_port: Callable[[int], None] | None = field(
         default=None, repr=False
     )
+    _port_owners: dict[int, RouteTunnel] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def is_direct(self) -> bool:
@@ -889,16 +895,45 @@ class JobRouteTunnel:
     def is_current(self, generation: int) -> bool:
         return self.generation == generation and self.is_alive()
 
-    async def _retire_forward(self, forward: RouteTunnel) -> None:
-        """Fence and drain one job forward without touching other jobs."""
+    def _release_forward_port(self, forward: RouteTunnel) -> None:
+        """Release a port only while this forward still owns the reservation."""
+        port = forward.local_port
+        if port in self._port_owners and self._port_owners[port] is not forward:
+            return
+        self._port_owners.pop(port, None)
         releaser = self._release_port
+        if releaser is not None:
+            with contextlib.suppress(Exception):
+                releaser(port)
+
+    async def _retire_forward(
+        self, key: tuple[str, int], forward: RouteTunnel
+    ) -> None:
+        """Fence, drain and retire one job forward without touching others.
+
+        The port reservation is released only after retirement completes, and
+        only when this forward still owns it.  A cancelled drain is finished
+        with a short forced cleanup before the cancellation is re-raised; if
+        that cleanup cannot complete, the forward stays tracked with its port
+        reserved so a later retry cannot steal a reused port.
+        """
+        await forward.fence_forward()
+        cancelled: asyncio.CancelledError | None = None
         try:
-            await forward.fence_forward()
             await forward.drain_forwarded_channels()
-        finally:
-            if releaser is not None:
-                with contextlib.suppress(Exception):
-                    releaser(forward.local_port)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            try:
+                await forward.drain_forwarded_channels(
+                    timeout=_CANCEL_DRAIN_TIMEOUT
+                )
+            except BaseException:
+                raise exc
+        self._release_forward_port(forward)
+        if self._forwards.get(key) is forward:
+            self._forwards.pop(key, None)
+        if cancelled is not None:
+            raise cancelled
 
     async def forward_job(
         self,
@@ -938,8 +973,7 @@ class JobRouteTunnel:
                 if old_key[0] == job_id
             ]
             for old_key, old in stale:
-                await self._retire_forward(old)
-                self._forwards.pop(old_key, None)
+                await self._retire_forward(old_key, old)
             if not self.is_alive():
                 raise TunnelError(
                     f"target {self.target.name!r}: route connection is not alive"
@@ -959,6 +993,7 @@ class JobRouteTunnel:
                 provisioned_endpoint=dest,
                 channel_endpoint=dest,
             )
+            self._port_owners[local_port] = forward
             installed = False
             try:
                 kwargs = {}
@@ -978,9 +1013,8 @@ class JobRouteTunnel:
                     f"to {host}:{port}: {exc}"
                 ) from exc
             finally:
-                if not installed and self._release_port is not None:
-                    with contextlib.suppress(Exception):
-                        self._release_port(local_port)
+                if not installed:
+                    self._release_forward_port(forward)
             # The job's container SSH dial is the readiness check for this
             # forward.  A separate probe would open a transient direct-tcpip
             # channel and, on a login node with a low channel cap, could race
@@ -1003,8 +1037,7 @@ class JobRouteTunnel:
                 and (generation is None or key[1] == int(generation))
             ]
             for key, forward in stale:
-                await self._retire_forward(forward)
-                self._forwards.pop(key, None)
+                await self._retire_forward(key, forward)
 
     async def close_transport(self) -> None:
         """Close the job transport but keep the authenticated route open."""
@@ -1014,8 +1047,7 @@ class JobRouteTunnel:
         async with self._forward_lock:
             forwards = list(self._forwards.items())
             for key, forward in forwards:
-                await self._retire_forward(forward)
-                self._forwards.pop(key, None)
+                await self._retire_forward(key, forward)
 
     async def stop(self, *, close_connection: bool = True) -> None:
         """Close the job transport; optionally close the shared outer route."""
