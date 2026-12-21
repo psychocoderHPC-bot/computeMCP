@@ -104,7 +104,7 @@ def test_parse_memory_mib_exact_fractional_and_overflow():
     for value in (
         MAX_POLICY_MEMORY_MIB + 1,
         f"{MAX_POLICY_MEMORY_MIB + 1}M",
-        "9" * 200 + "M",
+        "9" * 5000 + "M",
     ):
         with pytest.raises(ConfigError):
             parse_memory_mib(value)
@@ -541,6 +541,20 @@ def test_unicode_digit_manual_nodes_is_config_error(bad_nodes):
         )
     )
     with pytest.raises(ConfigError, match="positive ASCII integer"):
+        validate_conflicts(target)
+
+
+def test_long_ascii_digit_manual_nodes_is_config_error():
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options={"nodes": "9" * 5000},
+                mapping={"cpus-per-node": "cpus-per-task"},
+            ),
+            srun=SlurmStageConfig(),
+        )
+    )
+    with pytest.raises(ConfigError, match="out of range"):
         validate_conflicts(target)
 
 

@@ -221,6 +221,8 @@ def _manual_nodes_count(options: Mapping[str, Any]) -> int | None:
                         f"slurm {key} must be a positive ASCII integer "
                         f"(got {raw!r})"
                     )
+                if len(text) > 128:
+                    raise ConfigError(f"slurm {key} is out of range")
                 value = int(text)
                 if value > 0:
                     return value
