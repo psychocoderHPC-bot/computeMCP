@@ -859,6 +859,19 @@ class Multiplexer:
                 done, _ = await asyncio.wait(
                     {get_task, close_task}, return_when=asyncio.FIRST_COMPLETED
                 )
+            except BaseException:
+                # Cancellation may arrive after ``get_task`` already dequeued a
+                # stream.  Cancel both helpers, then put back anything that was
+                # consumed so the next ``accept`` still observes it.
+                for task in (get_task, close_task):
+                    if not task.done():
+                        task.cancel()
+                results = await asyncio.gather(
+                    get_task, close_task, return_exceptions=True
+                )
+                if not isinstance(results[0], BaseException):
+                    self._incoming.put_nowait(results[0])
+                raise
             finally:
                 for task in (get_task, close_task):
                     if not task.done():

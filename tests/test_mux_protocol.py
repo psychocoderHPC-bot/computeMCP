@@ -392,6 +392,31 @@ async def test_credit_exhaustion_then_refill():
         await close_all(mux_a, mux_b)
 
 
+async def test_accept_cancel_preserves_consumed_stream():
+    mux_a, mux_b = await make_pair()
+    try:
+        stream = await mux_a.open_stream("job-accept-cancel")
+        peer_stream = await asyncio.wait_for(mux_b.accept(), HANDSHAKE_TIMEOUT)
+        assert peer_stream is not None
+
+        # Start accept, let it await the internal get task, queue a stream but
+        # cancel before accept can return it: the stream must not be dropped.
+        accept_task = asyncio.ensure_future(mux_b.accept())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        mux_b._incoming.put_nowait(peer_stream)
+        accept_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await accept_task
+
+        recovered = await asyncio.wait_for(mux_b.accept(), HANDSHAKE_TIMEOUT)
+        assert recovered is peer_stream
+        await stream.close()
+        await peer_stream.close()
+    finally:
+        await close_all(mux_a, mux_b)
+
+
 async def test_half_close_preserves_the_reverse_direction():
     mux_a, mux_b = await make_pair()
 
