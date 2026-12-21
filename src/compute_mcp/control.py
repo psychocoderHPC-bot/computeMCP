@@ -255,6 +255,18 @@ def _resolve_token(config_path: str, token_file: str | None,
     )
 
 
+def _validated_timeout(value: float) -> float:
+    """Reject client timeouts that would disable or break the HTTP timeout."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise SystemExit("--timeout must be a finite positive number of seconds")
+    return float(value)
+
+
 def _resolve_timeout(
     args: argparse.Namespace,
     config: GatewayConfig,
@@ -268,9 +280,9 @@ def _resolve_timeout(
     """
     action_timeout = getattr(args, "action_timeout", None)
     if action_timeout is not None:
-        return action_timeout
+        return _validated_timeout(action_timeout)
     if getattr(args, "timeout", None) is not None:
-        return args.timeout
+        return _validated_timeout(args.timeout)
     provisions = []
     for selector in target_names:
         physical = selector
@@ -282,7 +294,9 @@ def _resolve_timeout(
         ):
             provisions.append(config.targets[physical].provision_timeout)
     if provisions:
-        return max(provisions) + PROVISION_HANDSHAKE_MARGIN
+        return _validated_timeout(
+            max(provisions) + PROVISION_HANDSHAKE_MARGIN
+        )
     return DEFAULT_TIMEOUT
 
 
@@ -1368,8 +1382,10 @@ class Control:
         json_body: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
+        effective_timeout = _validated_timeout(
+            self.timeout if timeout is None else timeout
+        )
         assert self._session is not None
-        effective_timeout = self.timeout if timeout is None else timeout
         async with self._session.request(
             method, f"{self.base}{path}",
             json=json_body,
@@ -1413,8 +1429,10 @@ class Control:
         retry_after).  The base ``request``/``job_request`` behavior and error
         text stay unchanged.
         """
+        effective_timeout = _validated_timeout(
+            self.timeout if timeout is None else timeout
+        )
         assert self._session is not None
-        effective_timeout = self.timeout if timeout is None else timeout
         async with self._session.request(
             method, f"{self.base}{path}",
             json=json_body,
@@ -1478,14 +1496,16 @@ def _config_preset_aliases(config: GatewayConfig) -> set[str]:
 
 
 def _alias_definition(config: GatewayConfig, alias: str):
-    definitions = getattr(config, "preset_definitions", None)
-    if isinstance(definitions, Mapping):
-        return definitions.get(alias)
     snapshot = getattr(config, "policy_snapshot", None)
     presets = getattr(snapshot, "presets", None)
     resolved = getattr(presets, "definitions", None)
     if isinstance(resolved, Mapping):
-        return resolved.get(alias)
+        definition = resolved.get(alias)
+        if definition is not None:
+            return definition
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        return definitions.get(alias)
     return None
 
 
@@ -1620,9 +1640,10 @@ async def _run(args: argparse.Namespace) -> int:
     base = _resolve_gateway(config, args.gateway)
     token = _resolve_token(args.config, args.token_file, args.client, args.token)
 
-    default_timeout = (
-        args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
-    )
+    cmd = args.command
+    default_timeout = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
+    if cmd != "job-wait":
+        default_timeout = _validated_timeout(default_timeout)
     try:
         factor = (
             prompt_factor()
@@ -1634,7 +1655,6 @@ async def _run(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from None
     rc = 0
     async with Control(base, token, default_timeout) as control:
-        cmd = args.command
         if cmd == "targets":
             body = await control.request("GET", "/v1/targets")
             _emit(args, body, lambda b: "\n".join(t["name"] for t in b["targets"]))
@@ -2094,6 +2114,15 @@ async def _client_action(
 ) -> None:
     name = args.name
     if getattr(args, "target", None):
+        if action == "kill":
+            _fail_structured(
+                InterfaceError(
+                    "invalid_request",
+                    "client-kill closes every live session of a client and "
+                    "does not accept a target selector",
+                ).to_dict(),
+                code=2,
+            )
         _reject_alias_surface(
             config, args.target,
             command=f"client-{action}",
