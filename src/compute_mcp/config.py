@@ -5442,9 +5442,14 @@ def _load_clients_v2(
             raise ConfigError(
                 f"[clients.{client_id}] needs token_hash, token, or an entry in the tokens file"
             )
-        if not isinstance(token_hash, str) or not token_hash.startswith("sha256:"):
+        from .auth import _CANONICAL_TOKEN_HASH_RE
+
+        if not isinstance(token_hash, str) or not _CANONICAL_TOKEN_HASH_RE.fullmatch(
+            token_hash
+        ):
             raise ConfigError(
-                f"[clients.{client_id}] token_hash must look like 'sha256:...'"
+                f"[clients.{client_id}] token_hash must be 'sha256:' followed by "
+                "64 lowercase hex characters"
             )
         if "access" not in value:
             raise ConfigError(

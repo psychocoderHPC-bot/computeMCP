@@ -393,6 +393,42 @@ def test_p05_replace_clients_invalid_input_keeps_old_credentials_active():
     assert client.allowed_queues("rosi") == frozenset({"short", "long"})
 
 
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:" + "\u00e9" * 64,
+        "sha256:" + "A" * 64,
+        "sha256:abc",
+        "sha256:" + "0" * 64 + "garbage",
+        "sha256:" + "g" * 64,
+        "plain-token",
+        "",
+    ],
+)
+def test_replace_clients_rejects_noncanonical_token_hash_and_keeps_old(bad_hash):
+    auth = make_auth()
+    with pytest.raises(ConfigError):
+        auth.replace_clients(
+            {
+                "bad": ClientConfig(
+                    client_id="bad",
+                    token_sha256=bad_hash,  # type: ignore[arg-type]
+                    targets=("hal",),
+                ),
+                "alpaka": ClientConfig(
+                    client_id="alpaka",
+                    token_sha256=hash_token("alpaka-new"),
+                    targets=("hal",),
+                ),
+            }
+        )
+    # The rejected swap did not disturb the active table.
+    client = auth.authenticate_bearer("Bearer alpaka-token")
+    assert client.client_id == "alpaka"
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer("Bearer alpaka-new")
+
+
 def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
     from compute_mcp.slurm_policy import QueueAccess, TargetAccess
 

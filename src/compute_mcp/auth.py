@@ -263,6 +263,15 @@ class Authenticator:
         if not clients:
             raise ConfigError("authenticator requires at least one client")
         new_clients = dict(clients)
+        for client_id, client in new_clients.items():
+            configured = client.token_sha256
+            if not (
+                isinstance(configured, str)
+                and _CANONICAL_TOKEN_HASH_RE.fullmatch(configured)
+            ):
+                raise ConfigError(
+                    f"client {client_id!r} has an invalid configured token hash"
+                )
         new_hashes = {cid: c.token_sha256 for cid, c in new_clients.items()}
         # Build both maps first, then publish them with single assignments.
         self._clients = new_clients
