@@ -2946,6 +2946,117 @@ def test_submit_rejects_invalid_managed_binding_before_prepare(
     assert scheduler.provision_entries() == []
 
 
+def test_v2_settings_reject_state_dir_and_host_home_overlaps(scheduler):
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location("v2_layout_ops", str(HELPER))
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    base = request["settings"]
+    storage = base["COMPUTEMCP_STORAGE_ROOT"]
+    environment_dir = base["COMPUTEMCP_ENVIRONMENT_DIR"]
+    image_dir = base["COMPUTEMCP_IMAGE_DIR"]
+    generation = Path(image_dir).name
+    writable_root = str(Path(environment_dir) / "writable" / generation)
+    deploy_dir = str(Path(storage) / "bundle")
+    default_state = str(Path(storage) / "rosi" / "state")
+
+    def rejected(settings):
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._validate_v2_settings(settings)
+        assert excinfo.value.code == "invalid_settings"
+
+    # The default valid layout and disjoint optional paths stay accepted.
+    module._validate_v2_settings(dict(base))
+    for host_home in (
+        "/scratch/host-home",
+        "/scratch/host-home/",
+        "$HOME/computemcp/home",
+        "~/computemcp/home",
+    ):
+        valid = dict(base)
+        valid["COMPUTEMCP_HOST_HOME"] = host_home
+        module._validate_v2_settings(valid)
+    valid = dict(base)
+    valid["COMPUTEMCP_STATE_DIR"] = "/scratch/operator/custom-state/job-1"
+    module._validate_v2_settings(valid)
+    valid_host = dict(base)
+    valid_host["COMPUTEMCP_HOST_HOME"] = "/scratch/host-home"
+    module._validate_v2_settings(valid_host)
+
+    # Explicit state directories may live under storage-root but must not
+    # overlap environment/image/writable/deploy/home trees or contain storage.
+    bad_states = (
+        storage,
+        str(Path(storage).parent),
+        deploy_dir,
+        environment_dir,
+        image_dir,
+        writable_root,
+        base["COMPUTEMCP_HOME_BASE"] + "/state",
+    )
+    for bad_state in bad_states:
+        forged = dict(base)
+        forged["COMPUTEMCP_STATE_DIR"] = bad_state
+        rejected(forged)
+    custom_state = "/scratch/operator/custom-state/job-1"
+    custom_base = dict(base)
+    custom_base["COMPUTEMCP_STATE_DIR"] = custom_state
+    module._validate_v2_settings(custom_base)
+    forged_host = dict(custom_base)
+    forged_host["COMPUTEMCP_HOST_HOME"] = custom_state + "/home"
+    rejected(forged_host)
+
+    # Host-home spellings are canonicalized and validated like bundle.py.
+    for bad_host in (
+        "relative/home",
+        "/scratch/../home",
+        "/scratch/./home",
+        "/scratch//home",
+        "/scratch/home//",
+        "/scratch/$HOME",
+        "/scratch/home\n",
+    ):
+        forged = dict(base)
+        forged["COMPUTEMCP_HOST_HOME"] = bad_host
+        rejected(forged)
+    for bad_host in (
+        storage,
+        environment_dir,
+        image_dir,
+        writable_root,
+        deploy_dir,
+        default_state + "/agent",
+    ):
+        forged = dict(base)
+        forged["COMPUTEMCP_HOST_HOME"] = bad_host
+        rejected(forged)
+
+
+def test_submit_rejects_host_home_overlap_before_prepare(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["settings"]["COMPUTEMCP_HOST_HOME"] = request["settings"][
+        "COMPUTEMCP_ENVIRONMENT_DIR"
+    ]
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "invalid_settings", result
+    assert scheduler.invocations() == []
+    assert scheduler.provision_entries() == []
+
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["settings"]["COMPUTEMCP_HOST_HOME"] = (
+        request["settings"]["COMPUTEMCP_STORAGE_ROOT"] + "-host-home"
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+
+
 def test_attach_and_detach_use_frozen_settings_without_rebuilding(scheduler):
     scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
     request = submit_request()
