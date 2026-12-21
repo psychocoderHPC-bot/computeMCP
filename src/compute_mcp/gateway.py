@@ -3710,6 +3710,25 @@ class Gateway:
             "use_site_qos": use_site_qos,
         }
 
+    @staticmethod
+    def _bind_transport_call(
+        func: Any,
+        args: tuple[Any, ...],
+        candidate_kwargs: tuple[Mapping[str, Any], ...],
+    ) -> dict[str, Any] | None:
+        """Select the first keyword candidate that binds without invoking it."""
+        try:
+            signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            return None
+        for kwargs in candidate_kwargs:
+            try:
+                signature.bind(*args, **kwargs)
+            except TypeError:
+                continue
+            return dict(kwargs)
+        return None
+
     async def _dispatch_managed_submit_plan(
         self, record: "jobcore.JobRecord", plan
     ) -> str:
@@ -3765,39 +3784,39 @@ class Gateway:
         try:
             submit_plan = getattr(transport, "submit_plan", None)
             if callable(submit_plan):
-                try:
-                    outcome = submit_plan(
-                        target_cfg,
-                        plan,
-                        managed_job_id=record.job_id,
-                        request_id=request_id,
-                        rendered=rendered,
-                        settings=record.settings,
-                        settings_path=record.settings_path,
-                        timeout_s=timeout_s,
-                        cluster=expected_cluster,
-                        timeout=float(timeout_s) + 10.0,
-                    )
-                except TypeError:
-                    try:
-                        outcome = submit_plan(
-                            target_cfg,
-                            plan,
-                            managed_job_id=record.job_id,
-                            request_id=request_id,
-                            rendered=rendered,
-                            settings=record.settings,
-                            settings_path=record.settings_path,
-                            timeout_s=timeout_s,
-                            timeout=float(timeout_s) + 10.0,
-                        )
-                    except TypeError:
-                        outcome = submit_plan(
-                            target_cfg,
-                            plan,
-                            managed_job_id=record.job_id,
-                            request_id=request_id,
-                        )
+                common = {
+                    "managed_job_id": record.job_id,
+                    "request_id": request_id,
+                }
+                call_kwargs = self._bind_transport_call(
+                    submit_plan,
+                    (target_cfg, plan),
+                    (
+                        {
+                            **common,
+                            "rendered": rendered,
+                            "settings": record.settings,
+                            "settings_path": record.settings_path,
+                            "timeout_s": timeout_s,
+                            "cluster": expected_cluster,
+                            "timeout": float(timeout_s) + 10.0,
+                        },
+                        {
+                            **common,
+                            "rendered": rendered,
+                            "settings": record.settings,
+                            "settings_path": record.settings_path,
+                            "timeout_s": timeout_s,
+                            "timeout": float(timeout_s) + 10.0,
+                        },
+                        common,
+                    ),
+                )
+                if call_kwargs is None:
+                    raise jobcore.SchedulerRejected("unsupported")
+                outcome = submit_plan(
+                    target_cfg, plan, **call_kwargs
+                )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -3875,7 +3894,7 @@ class Gateway:
                 outcome
             )
             if sid is not None and returned_cluster is not None:
-                cancel_proven = self._submit_outcome_cancel_proven(outcome)
+                cancel_proven = self._submit_outcome_cancel_proven(outcome, sid)
                 if not cancel_proven:
                     cancel_proven = await self._cancel_mismatched_submission(
                         target_cfg,
@@ -3977,8 +3996,11 @@ class Gateway:
         Generic ``status=ok`` / ``code=cancel_requested`` / a helper CANCEL
         row with ``cancel_requested=True`` only means scancel was accepted; it
         is not terminal proof and never releases the charge.  An explicit
-        ``cancel_unproven is False`` together with proof fields is required.
+        ``cancel_unproven is False`` together with proof fields bound to the
+        accepted scheduler id is required.
         """
+        if not isinstance(scheduler_id, str) or not scheduler_id.strip():
+            return False
         for warning in getattr(outcome, "warnings", ()) or ():
             lowered_warning = str(warning).lower()
             if "cancel" in lowered_warning and any(
@@ -4009,9 +4031,9 @@ class Gateway:
             if record_sid is None:
                 record_sid = record.get("slurm_job_id")
             if (
-                scheduler_id is not None
-                and record_sid is not None
-                and str(record_sid).strip() != str(scheduler_id).strip()
+                record_sid is None
+                or isinstance(record_sid, bool)
+                or str(record_sid).strip() != scheduler_id.strip()
             ):
                 continue
             status = record.get("cancel_status")
@@ -4301,26 +4323,33 @@ class Gateway:
         """Require an available helper explicitly advertising *key* as True."""
         return helper.get("available") is True and helper.get(key) is True
 
+    @classmethod
+    def _managed_binding_helper_supported(
+        cls, helper: Mapping[str, Any]
+    ) -> bool:
+        """Whether a helper snapshot advertises the binding scheme and parsers."""
+        return cls._helper_supports(helper, "job_name_binding_v1") and bool(
+            cls._binding_parser_versions(helper)
+        )
+
     async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
         """Whether the deployed helper advertises the job-name binding scheme."""
         helper = await self._transport_capability_dict(target_cfg)
-        return self._helper_supports(helper, "job_name_binding_v1")
+        return self._managed_binding_helper_supported(helper)
 
     @staticmethod
-    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str] | None:
+    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str]:
+        """Advertised binding parser versions; malformed/missing yields empty."""
         parser_versions = helper.get("parser_versions")
         if not isinstance(parser_versions, Mapping) or not parser_versions:
-            return None
-        squeue = parser_versions.get("squeue_binding")
-        sacct = parser_versions.get("sacct_binding")
-        if (
-            not isinstance(squeue, str)
-            or not squeue
-            or not isinstance(sacct, str)
-            or not sacct
-        ):
             return frozenset()
-        return frozenset({squeue, sacct})
+        versions: list[str] = []
+        for key in ("squeue_binding", "sacct_binding"):
+            value = parser_versions.get(key)
+            if not isinstance(value, str) or not value.strip():
+                return frozenset()
+            versions.append(value)
+        return frozenset(versions)
 
     def _managed_expectation(
         self,
@@ -4479,8 +4508,10 @@ class Gateway:
             expectation = self._managed_expectation(record, target_cfg)
         except jobcore.ManagedBindingError:
             return None
-        if not await self._managed_binding_capability(target_cfg):
+        helper = await self._transport_capability_dict(target_cfg)
+        if not self._managed_binding_helper_supported(helper):
             return None
+        expected_parsers = self._binding_parser_versions(helper)
         transport = self._slurm_transport()
         request_id = "observe-binding-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
@@ -4534,14 +4565,11 @@ class Gateway:
             return None
         if str(getattr(outcome, "status", "")) != "ok":
             return None
-        helper = await self._transport_capability_dict(target_cfg)
-        expected_parsers = self._binding_parser_versions(helper)
-        if expected_parsers is not None:
-            parser_version = str(
-                getattr(outcome, "parser_version", "") or ""
-            )
-            if parser_version not in expected_parsers:
-                return None
+        parser_version = str(
+            getattr(outcome, "parser_version", "") or ""
+        )
+        if parser_version not in expected_parsers:
+            return None
         if not record.slurm_job_id:
             # Recovery binds a previously unknown scheduler id; accounting
             # bounds still apply to a terminal sacct row.
@@ -4575,10 +4603,16 @@ class Gateway:
             return jobcore.SchedulerObservation(
                 status="inconclusive", code="invalid_scheduler_id"
             )
-        if not await self._managed_binding_capability(target_cfg):
+        helper = await self._transport_capability_dict(target_cfg)
+        if not self._managed_binding_helper_supported(helper):
             return jobcore.SchedulerObservation(
                 status="unavailable", code="unsupported_capability"
             )
+        if not self._managed_record_complete(record):
+            return jobcore.SchedulerObservation(
+                state=None, status="inconclusive", code="incomplete_binding"
+            )
+        expected_parsers = self._binding_parser_versions(helper)
         transport = self._slurm_transport()
         request_id = "observe-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
@@ -4657,18 +4691,15 @@ class Gateway:
                 status=status or "unavailable",
                 code=code or status or "unavailable",
             )
-        helper = await self._transport_capability_dict(target_cfg)
-        expected_parsers = self._binding_parser_versions(helper)
-        if expected_parsers is not None:
-            parser_version = str(
-                getattr(outcome, "parser_version", "") or ""
+        parser_version = str(
+            getattr(outcome, "parser_version", "") or ""
+        )
+        if parser_version not in expected_parsers:
+            return jobcore.SchedulerObservation(
+                state=None,
+                status="unavailable",
+                code="unsupported_capability",
             )
-            if parser_version not in expected_parsers:
-                return jobcore.SchedulerObservation(
-                    state=None,
-                    status="unavailable",
-                    code="unsupported_capability",
-                )
         records = getattr(outcome, "records", ()) or ()
         evidence, failure_code = self._verify_managed_observe_rows(
             record, expectation, records
@@ -10432,7 +10463,7 @@ class Gateway:
             )
         parser_versions = raw.get("parser_versions")
         raw["parser_versions"] = (
-            {str(k): str(v) for k, v in parser_versions.items()}
+            dict(parser_versions)
             if isinstance(parser_versions, Mapping)
             else {}
         )
