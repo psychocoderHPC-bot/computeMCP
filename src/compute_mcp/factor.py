@@ -64,7 +64,10 @@ def prompt_factor(prompt: str = "2FA token: ") -> str:
 
     The token is never accepted on the command line or read from a pipe.  A
     process without a controlling terminal is rejected instead of falling back
-    to echoed input.  Echo is disabled and verified before any token is read.
+    to echoed input.  ``sys.stdin`` is never inspected, so a missing or closed
+    stdin cannot leak ``AttributeError``, ``ValueError`` or ``OSError`` past
+    ``FactorPromptError``.  Echo is disabled and verified before any token is
+    read.
     """
     fd = _open_controlling_terminal()
     try:

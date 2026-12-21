@@ -8,6 +8,7 @@ from __future__ import annotations
 import builtins
 import errno
 import getpass
+import io
 import sys
 import termios
 from types import SimpleNamespace
@@ -164,3 +165,56 @@ def test_prompt_factor_rejects_unverified_no_echo_without_token_echo(monkeypatch
     assert state["fallback_calls"] == []
     assert token not in str(excinfo.value)
     assert state["closed"] == [52]
+
+
+def _closed_stream():
+    stream = io.StringIO()
+    stream.close()
+    return stream
+
+
+def _install_fake_tty(monkeypatch, token):
+    attrs = [0, 0, 0, termios.ECHO | termios.ECHONL | termios.ICANON, 0, 0, []]
+    state = {"attrs": _clone_attrs(attrs), "buffer": (token + "\n").encode()}
+
+    def fake_tcsetattr(fd, when, new_attrs):
+        state["attrs"] = _clone_attrs(new_attrs)
+
+    def fake_read(fd, size):
+        data = state["buffer"][:size]
+        state["buffer"] = state["buffer"][size:]
+        return data
+
+    monkeypatch.setattr(factor_mod.os, "open", lambda path, flags: 61)
+    monkeypatch.setattr(factor_mod.os, "isatty", lambda fd: fd == 61)
+    monkeypatch.setattr(factor_mod.os, "read", fake_read)
+    monkeypatch.setattr(factor_mod.os, "write", lambda fd, data: len(data))
+    monkeypatch.setattr(factor_mod.os, "close", lambda fd: None)
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: _clone_attrs(state["attrs"]))
+    monkeypatch.setattr(termios, "tcsetattr", fake_tcsetattr)
+
+
+@pytest.mark.parametrize("make_stdin", [lambda: None, _closed_stream])
+def test_prompt_factor_ignores_missing_or_closed_stdin_on_tty_path(
+    monkeypatch, make_stdin
+):
+    token = "SECRET-STDIN-INDEPENDENT"
+    monkeypatch.setattr(sys, "stdin", make_stdin())
+    _install_fake_tty(monkeypatch, token)
+
+    assert factor_mod.prompt_factor() == token
+
+
+@pytest.mark.parametrize("make_stdin", [lambda: None, _closed_stream])
+def test_prompt_factor_translates_stdin_failures_without_tty_to_factor_error(
+    monkeypatch, make_stdin
+):
+    monkeypatch.setattr(sys, "stdin", make_stdin())
+
+    def fake_open(path, flags):
+        raise OSError(errno.ENXIO, "no tty")
+
+    monkeypatch.setattr(factor_mod.os, "open", fake_open)
+
+    with pytest.raises(factor_mod.FactorPromptError):
+        factor_mod.prompt_factor()
