@@ -1032,11 +1032,14 @@ class Multiplexer:
                     else self._max_control_payload
                 )
                 if length > limit:
-                    self.stats.protocol_errors += 1
-                    await self._stream_protocol_error(
-                        stream_id,
-                        f"oversize {frame_type.name} payload {length} > {limit}",
+                    message = (
+                        f"oversize {frame_type.name} payload {length} > {limit}"
                     )
+                    if frame_type is FrameType.DATA:
+                        self.stats.protocol_errors += 1
+                        await self._stream_protocol_error(stream_id, message)
+                    else:
+                        await self._fail_connection(message)
                     continue
                 await self._dispatch(frame)
         except asyncio.CancelledError:
@@ -1059,6 +1062,21 @@ class Multiplexer:
             await self._fail_connection(
                 f"frame version {frame.version} != negotiated "
                 f"{self._outgoing_version()}"
+            )
+            return
+        if (
+            frame.type in (
+                FrameType.OPEN,
+                FrameType.OPEN_OK,
+                FrameType.OPEN_ERR,
+                FrameType.CREDIT,
+                FrameType.PING,
+                FrameType.PONG,
+            )
+            and frame.stream_id != CONTROL_STREAM_ID
+        ):
+            await self._fail_connection(
+                f"{frame.type.name} on a non-control stream"
             )
             return
         try:

@@ -1139,6 +1139,14 @@ async def test_raw_peer_rejects_nonzero_control_header_stream_id():
             FrameType.CREDIT,
             b'{"type":"CREDIT","stream_id":5,"credit":1024}',
         ),
+        (
+            FrameType.PING,
+            b'{"type":"PING"}',
+        ),
+        (
+            FrameType.PONG,
+            b'{"type":"PONG"}',
+        ),
     ):
         proc, peer, _body = await spawn_raw_helper(HELPER)
         try:
@@ -1168,6 +1176,9 @@ async def test_raw_peer_rejects_nonzero_control_header_stream_id():
         assert json.loads(ok[4])["stream_id"] == 5
         await peer.recv_until(FrameType.CREDIT, 0)
         await peer.send_credit(5)
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        await peer.send_frame(FrameType.PONG, 0, b'{"type":"PONG"}', version=3)
         await peer.send_ping()
         await peer.recv_until(FrameType.PONG)
         await peer.send_frame(FrameType.RESET, 5, b"{}", version=3)

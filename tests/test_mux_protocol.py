@@ -310,6 +310,35 @@ async def test_unknown_stream_id_is_reset_and_connection_survives():
         await close_all(mux)
 
 
+@pytest.mark.parametrize(
+    ("frame_type", "payload"),
+    (
+        (
+            FrameType.OPEN,
+            b'{"type":"OPEN","stream_id":7,"kind":"relay","job_id":"job"}',
+        ),
+        (
+            FrameType.CREDIT,
+            b'{"type":"CREDIT","stream_id":7,"credit":1024}',
+        ),
+        (FrameType.PING, b'{"type":"PING"}'),
+        (FrameType.PONG, b'{"type":"PONG"}'),
+    ),
+)
+async def test_control_frame_nonzero_header_fails_connection(
+    frame_type, payload
+):
+    mux, peer = await make_raw_pair()
+    try:
+        await peer.send_frame(frame_type, 7, payload)
+        reset = await peer.recv_until(FrameType.RESET, 0)
+        assert b"non-control stream" in reset.payload
+        await asyncio.wait_for(mux.wait_closed(), HANDSHAKE_TIMEOUT)
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
 async def test_bad_frame_version_is_fatal_after_emitting_reset():
     mux, peer = await make_raw_pair()
     try:
