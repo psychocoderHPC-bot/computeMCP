@@ -39,7 +39,7 @@ from typing import Any, Mapping
 
 import asyncssh
 
-from .config import TargetConfig
+from .config import TargetConfig, strict_int
 from .ssh_backend import (
     HELPER_DEFAULT_MAX_OUTPUT,
     HelperTimeout,
@@ -4507,36 +4507,34 @@ class SlurmOpsTransport(TransportClient):
             raise _RequestRejected("invalid_constraints")
         if not isinstance(partition, str) or not partition:
             raise _RequestRejected("invalid_partition")
-        def _strict_int(value: object) -> int:
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise _RequestRejected("invalid_constraints")
-            return value
-
         resources = getattr(plan, "resources", None)
-        nodes = _strict_int(getattr(resources, "nodes", None))
-        if nodes <= 0:
+        nodes = strict_int(getattr(resources, "nodes", None))
+        if nodes is None or nodes <= 0:
             raise _RequestRejected("invalid_constraints")
 
         def _per_node(attr: str, shape_attr: str) -> int:
             total = getattr(resources, attr, None)
             if total is None:
                 # node_shape is already a per-node resource vector.
-                per_node = _strict_int(getattr(node, shape_attr, None))
-                if per_node < 0:
+                per_node = strict_int(getattr(node, shape_attr, None))
+                if per_node is None or per_node < 0:
                     raise _RequestRejected("invalid_constraints")
                 return per_node
-            value = _strict_int(total)
-            if value < 0:
+            value = strict_int(total)
+            if value is None or value < 0:
                 raise _RequestRejected("invalid_constraints")
             if attr != "nodes" and value % nodes != 0:
                 raise _RequestRejected("invalid_constraints")
             return value if attr == "nodes" else value // nodes
 
+        time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
+        if time_minutes is None:
+            raise _RequestRejected("invalid_constraints")
         return TestConstraints(
             account=account,
             partition=partition,
             qos=qos,
-            time_minutes=_strict_int(getattr(plan, "walltime_minutes", None)),
+            time_minutes=time_minutes,
             nodes=nodes,
             gpus_per_node=_per_node("gpus", "gpus"),
             cpus_per_node=_per_node("cpus", "cpus"),

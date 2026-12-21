@@ -66,6 +66,7 @@ from .config import (
     load_config,
     pin_host_key,
     pin_queue_environment_host_key as _pin_queue_environment_host_key,
+    strict_int,
     validate_target_name,
 )
 from .enrollment import (
@@ -3662,8 +3663,8 @@ class Gateway:
         node_shape = getattr(plan, "node_shape", None)
         if association is None or resources is None:
             return None
-        nodes = int(getattr(resources, "nodes", 0) or 0)
-        if nodes <= 0:
+        nodes = strict_int(getattr(resources, "nodes", None))
+        if nodes is None or nodes <= 0:
             return None
 
         def _per_node(attr: str, shape_attr: str) -> int | None:
@@ -3671,14 +3672,12 @@ class Gateway:
             if total is None:
                 # node_shape is already a per-node resource vector.
                 per_node = getattr(node_shape, shape_attr, None)
-                if per_node is None:
-                    return None
-                value = int(per_node)
-                if value < 0:
+                value = strict_int(per_node)
+                if value is None or value < 0:
                     return None
                 return value
-            value = int(total)
-            if value < 0 or value % nodes != 0:
+            value = strict_int(total)
+            if value is None or value < 0 or value % nodes != 0:
                 return None
             return value // nodes
 
@@ -3702,11 +3701,14 @@ class Gateway:
             return None
         account = None if use_site_account else getattr(association, "account", None)
         qos = None if use_site_qos else getattr(association, "qos", None)
+        time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
+        if time_minutes is None:
+            return None
         return {
             "account": account,
             "partition": partition,
             "qos": qos,
-            "time_minutes": int(getattr(plan, "walltime_minutes", 0)),
+            "time_minutes": time_minutes,
             "nodes": nodes,
             "gpus_per_node": gpus_per_node,
             "cpus_per_node": cpus_per_node,

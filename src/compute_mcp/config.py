@@ -2246,6 +2246,13 @@ def _field_bool(
     return _require_bool(table[key], f"{where}.{key}")
 
 
+def strict_int(value: object) -> int | None:
+    """Return *value* when it is an exact integer (never bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _require_int(
     value: object,
     where: str,
@@ -2253,18 +2260,19 @@ def _require_int(
     minimum: int | None = None,
     maximum: int | None = None,
 ) -> int:
-    if type(value) is not int:
+    parsed = strict_int(value)
+    if parsed is None:
         raise ConfigError(f"{where} must be an integer")
     if minimum is not None and maximum is not None:
-        if not minimum <= value <= maximum:
+        if not minimum <= parsed <= maximum:
             raise ConfigError(
                 f"{where} must be an integer in {minimum}..{maximum}"
             )
-    elif minimum is not None and value < minimum:
+    elif minimum is not None and parsed < minimum:
         raise ConfigError(f"{where} must be >= {minimum}")
-    elif maximum is not None and value > maximum:
+    elif maximum is not None and parsed > maximum:
         raise ConfigError(f"{where} must be <= {maximum}")
-    return value
+    return parsed
 
 
 def _field_int(
