@@ -1015,6 +1015,52 @@ Worked example: `pip download tabulate` here, upload the wheel, then on the
 target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 `PYTHONPATH=pylibs python3 -c 'import tabulate; print(tabulate.__version__)'`.
 
+### Fakeroot sandboxes: normal `sudo` workflow
+
+Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
+Dropbear login/setuid/account switching in the root-mapped user namespace
+without subuid mappings.  The configured login shell, SFTP subsystem wrapper
+and headless commands strip Apptainer/fakeroot-injected `LD_PRELOAD`,
+`FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale sudo-fakeroot marker variables and run in
+the root-mapped namespace without a global libfakeroot preload, so background
+builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`, `FAKEROOTKEY`
+or `faked` daemon.  They preserve `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+`LD_LIBRARY_PATH`.
+
+Use normal `sudo` for root operations; a non-setuid `/usr/local/bin/sudo` shim
+starts a short-lived `/usr/bin/fakeroot` environment for that command only:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends PACKAGE
+sudo dpkg -i PACKAGE.deb
+sudo gpg --dearmor -o /etc/apt/keyrings/KEY.gpg
+printf '%s\n' 'line' | sudo tee /etc/apt/sources.list.d/example.list
+sudo chown -R root:root /opt/example
+```
+
+The shim accepts `-E`, `-H`, `-n`, `--`, `-u root` and `-u 0`, preserves
+stdin/stdout and the exact exit code, strips stale fakeroot variables and
+avoids nested fakeroot.  It rejects non-root `-u` and interactive `-i`/`-s`:
+use the existing container session or a non-interactive `sudo <command>`
+instead of `sudo -i`/`sudo -s`.  It uses no password authentication and no
+setuid bit; fake root exists only inside the container namespace.
+
+Normal login and headless background processes are clean because they never
+inherit a global fakeroot preload.  Do not background long-lived work inside a
+`sudo`/fakeroot command: descendants started there inherit `FAKEROOTKEY`,
+loaded `libfakeroot` and the active marker, while the short-lived `faked`
+daemon exits with the outer sudo command.  A later nested `sudo` in such a
+background descendant can then be misclassified as a live fakeroot and hit a
+dead-daemon semop error.  Run privileged work in the foreground, keep the outer
+sudo command alive until its background children finish, or start background
+builds from the normal login/headless environment.
+
+Sandboxes with the old global-wrapper runtime contract fail closed; v2
+templates and writable copies must be rebuilt by removing the stale generation
+(a bundle update changes the build helper revision), while non-v2 legacy
+writable sandboxes are upgraded in place by `configure`.
+
 ## 5. Tool reference
 
 | Tool | Purpose |

@@ -1215,8 +1215,30 @@ partition.
   prepare/configure acquiring the writable-sandbox lock before generation,
   build, configure and home writes; direct starts spawn a detached lock holder
   that retains the writable-sandbox lock until the instance ends or stop
-  releases it, failing closed when the runtime is not observable); `clean`
-  requires an operator-prepared SIF and `sha256` digest, uses
+  releases it, failing closed when the runtime is not observable). Dropbear
+  starts under a minimal `/usr/bin/fakeroot` wrapper for login/setuid/account
+  switching in the root-mapped user namespace without subuid mappings; the
+  configured login shell, SFTP subsystem wrapper and headless commands strip
+  Apptainer/fakeroot-injected `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  sudo-fakeroot marker variables and run without a global libfakeroot preload
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`. A non-setuid `/usr/local/bin/sudo` shim installed by
+  `configure` runs normal `sudo apt-get`, `sudo dpkg`, `sudo gpg`,
+  `sudo tee /etc/...` and `sudo chown` commands under a short-lived
+  `/usr/bin/fakeroot` environment; it accepts `-E`, `-H`, `-n`, `--` and
+  `-u root`/`-u 0`, rejects non-root `-u` and interactive `-i`/`-s`, preserves
+  stdin/stdout and exit status, strips stale fakeroot variables and avoids
+  nested fakeroot. Normal login/headless background processes are clean; do not
+  background long-lived work inside a `sudo`/fakeroot command because its
+  descendants inherit `FAKEROOTKEY`/loaded `libfakeroot`/active marker and a
+  nested `sudo` after the outer fakeroot exits may hit a dead `faked` daemon.
+  Keep the outer sudo command alive until background children finish or start
+  background builds from the normal login/headless environment. Sandboxes
+  carry a runtime contract marker; v2 stale
+  templates/writable copies fail closed and must be rebuilt by removing the
+  stale generation, while non-v2 sandboxes are upgraded by `configure`. A
+  bundle update changes the build helper revision and deployment generation.
+  `clean` requires an operator-prepared SIF and `sha256` digest, uses
   `--fakeroot --containall --writable-tmpfs`, and never downgrades or builds a
   writable sandbox. Fakeroot Dropbear host identity is generated during the
   build and moved out of writable layers to

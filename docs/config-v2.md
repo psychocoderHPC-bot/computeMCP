@@ -1108,7 +1108,34 @@ explicit local/recipe mode rejects conflicting request overrides.
   cannot read or mutate the `0700`/`0600` identity directory. Sites unable to
   guarantee protected storage and the read-only bind must disable fakeroot
   container provisioning; never restore a shared key in a writable layer. The
-  The identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
+  identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
+  Dropbear starts under a minimal `/usr/bin/fakeroot` wrapper for
+  login/setuid/account switching in the root-mapped user namespace without
+  subuid mappings; the configured login shell, SFTP subsystem wrapper and
+  headless commands strip `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  sudo-fakeroot marker variables and run without a global libfakeroot preload
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`.
+  `configure` installs a non-setuid `/usr/local/bin/sudo` shim for normal
+  package and ownership commands (`sudo apt-get`, `sudo dpkg`, `sudo gpg`,
+  `sudo tee /etc/...`, `sudo chown ...`), which run under a short-lived
+  `/usr/bin/fakeroot` environment.  The shim accepts `-E`, `-H`, `-n`, `--`
+  and `-u root`/`-u 0`, rejects non-root `-u` and interactive `-i`/`-s`,
+  preserves stdin/stdout and the exit code, strips stale fakeroot variables
+  and avoids nested fakeroot; it has no password authentication or setuid bit
+  and grants fake root only inside the container namespace.  Use
+  `sudo <command>` in the existing session instead of interactive `sudo -i`/`-s`.
+  Normal login/headless background processes are clean; do not background
+  long-lived work inside a `sudo`/fakeroot command, because descendants inherit
+  `FAKEROOTKEY`, loaded `libfakeroot` and the active marker while `faked` exits
+  with the outer sudo command, so a later nested `sudo` can hit a dead daemon.
+  Keep the outer sudo command alive until background children finish or start
+  background builds from the normal login/headless environment.
+  Sandboxes carry a runtime contract marker; v2 templates and writable copies
+  with an old runtime contract fail closed and must be rejected by
+  removing/rebuilding the generation (a bundle update changes the build helper
+  revision and thus the deployment generation).  Non-v2 legacy sandboxes are
+  upgraded in place by `configure`.
 - **`clean`** requires an operator-approved prepared SIF (`clean-image`) and its
   expected SHA-256 (`image-digest`, `sha256:<64 hex>`). The gateway verifies the
   regular non-symlink source and digest, materializes an immutable 0444

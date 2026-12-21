@@ -867,6 +867,83 @@ def test_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
     assert normal.returncode == 0, normal.stderr
 
 
+def test_stale_writable_runtime_contract_is_not_reused(tmp_path):
+    """Old writable sandboxes with old wrappers are rejected, not reused."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="contract-a"
+    )
+    prepared = _prepare(env, tmp_path, "contract-a")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    template = Path(layout.sandbox_template)
+    marker = writable / "etc/computemcp/runtime-contract"
+    template_marker = template / "etc/computemcp/runtime-contract"
+    assert marker.read_text(encoding="utf-8") == "2\n"
+    assert template_marker.read_text(encoding="utf-8") == "2\n"
+    marker.write_text("1\n", encoding="utf-8")
+
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode != 0, (started.returncode, started.stderr)
+    assert "runtime contract" in started.stderr, started.stderr
+    assert "remove the stale v2 deployment generation" in started.stderr, (
+        started.stderr
+    )
+
+    second_env, _second_settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="contract-b"
+    )
+    second_prepare = _prepare(second_env, tmp_path, "contract-b")
+    assert second_prepare.returncode != 0, (
+        second_prepare.returncode,
+        second_prepare.stderr,
+    )
+    assert "runtime contract" in second_prepare.stderr, second_prepare.stderr
+    assert "remove the stale v2 deployment generation" in second_prepare.stderr, (
+        second_prepare.stderr
+    )
+    assert marker.read_text(encoding="utf-8") == "1\n"
+
+
+def test_old_generation_manifest_rejected_before_reuse(tmp_path):
+    """A generation built by an older helper cannot be reused by new settings."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="oldgen-a"
+    )
+    prepared = _prepare(env, tmp_path, "oldgen-a")
+    assert prepared.returncode == 0, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    manifest = Path(layout.manifest_path)
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["build_helper_revision"] = "sha256:" + "0" * 64
+    manifest.chmod(0o644)
+    manifest.write_text(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    manifest.chmod(0o444)
+    second_env, _second_settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="oldgen-b"
+    )
+    second_prepare = _prepare(second_env, tmp_path, "oldgen-b")
+    assert second_prepare.returncode != 0, (
+        second_prepare.returncode,
+        second_prepare.stderr,
+    )
+    assert "manifest mismatch" in second_prepare.stderr, second_prepare.stderr
+
+
 def test_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
     """A direct v2 apptainer start keeps <writable>.lock until the container ends."""
     path, config, target = _load(tmp_path)

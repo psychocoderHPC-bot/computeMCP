@@ -1645,9 +1645,28 @@ The additive request fields are available on private managed
   allowed for staged shared libraries. Docker headless runs stage the remaining
   variables and apply them only after dropping to the container user.
   Apptainer fakeroot headless runs execute as UID 0 inside the fakeroot user
-  namespace and apply the environment directly to that process; writes under
-  the container root persist in the writable sandbox, so use clean root mode
-  when disposable container writes are required.
+  namespace and apply the environment directly to that process, stripping any
+  Apptainer-injected `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  sudo-fakeroot marker variables while preserving `PATH`,
+  `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`; writes under the
+  container root persist in the writable sandbox, so use clean root mode when
+  disposable container writes are required.  Dropbear starts under a minimal
+  `/usr/bin/fakeroot` wrapper for login/setuid/account switching in the
+  root-mapped user namespace without subuid mappings; the configured login
+  shell and SFTP subsystem wrapper strip fakeroot variables and run clean.
+  Normal fakeroot sandboxes install a non-setuid `/usr/local/bin/sudo` shim for
+  `sudo apt-get`, `sudo dpkg`, `sudo gpg`, `sudo tee /etc/...` and `sudo chown`
+  under a short-lived `/usr/bin/fakeroot` environment without a global
+  libfakeroot preload; `sudo -i`/`sudo -s` are rejected, so use the existing
+  session or `sudo <command>`.  Normal login/headless background processes are clean, but
+  do not background long-lived work inside a `sudo`/fakeroot command: its
+  descendants inherit the short-lived fakeroot environment and marker, and a
+  nested `sudo` after the outer fakeroot exits may hit a dead `faked` daemon;
+  keep the outer sudo command alive until background children finish or start
+  background builds from the normal login/headless environment.  Old
+  runtime-contract v2 generations with the previous global wrappers fail
+  closed and must be rebuilt by removing the stale generation; non-v2 legacy
+  sandboxes are upgraded by `configure`.
 - `cwd`: optional absolute directory without `..`, `.` or control characters.
   It must be inside the container home or `/computemcp/workspace`.
 - `workspace`: optional `{scope: "private"|"shared", mode: "ro"|"rw"}`. The

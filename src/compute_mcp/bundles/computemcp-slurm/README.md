@@ -522,6 +522,14 @@ opaque error:
   used as the test.  When none of these work the helper names the site policy:
   enable unprivileged user namespaces or install the setuid package
   (`apptainer-suid`).
+* **Plain root-mapped user namespace.**  For fakeroot sandboxes the helper
+  probes `apptainer exec --fakeroot <sandbox> /bin/sh -c ...` with
+  `LD_PRELOAD`/`FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`)/`FAKED_MODE` and the sudo marker cleared and
+  requires `id -u` to be `0`.  This fails closed before start/run when the
+  image is absent or the site has only a fakeroot preload over a non-root
+  namespace; only the dedicated `COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE`
+  test/operator override is honored (the generic
+  `COMPUTEMCP_APPTAINER_PROBE` does not bypass this check).
 * **A writable sandbox account.**  Some base images ship no `ubuntu` account.
   `%post` creates one when the shadow tools are present, and `configure` creates
   a non-root account with a free UID/GID when the image still has none.
@@ -742,7 +750,38 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 
 * **fakeroot** keeps one persistent writable Apptainer sandbox per target.
   Running fakeroot jobs on one node see packages installed by another, and
-  changes survive job termination.
+  changes survive job termination.  Dropbear starts under a minimal
+  `/usr/bin/fakeroot` wrapper for login/setuid/account switching in
+  Apptainer's root-mapped user namespace without subuid mappings;
+  `configure` replaces `/usr/lib/sftp-server` and `/usr/libexec/sftp-server`
+  with clean wrappers around `/usr/lib/openssh/sftp-server`.  The configured
+  login shell, SFTP subsystem wrapper and headless commands strip
+  `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale sudo-fakeroot marker
+  variables and run without a global libfakeroot preload while preserving
+  `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`.  `configure` installs a non-setuid `/usr/local/bin/sudo`
+  shim into the sandbox.  Normal commands such as `sudo apt-get ...`,
+  `sudo dpkg ...`, `sudo gpg ...`, `sudo tee /etc/...` and `sudo chown ...`
+  run under a short-lived `/usr/bin/fakeroot` environment.  The shim accepts
+  `-E`, `-H`, `-n`, `--` and `-u root`/`-u 0`, rejects non-root `-u` and
+  interactive `-i`/`-s`, preserves stdin/stdout and the exact exit code, strips
+  stale fakeroot variables and avoids nested fakeroot.  It has no password
+  authentication or setuid bit; fake root exists only inside the container
+  namespace.  Interactive `sudo -i`/`sudo -s` is unsupported; use the existing
+  container session or run `sudo <command>`.  Normal login/headless background
+  processes are clean, but do not background long-lived work inside a
+  `sudo`/fakeroot command: its descendants inherit `FAKEROOTKEY`, loaded
+  `libfakeroot` and the active marker while the short-lived `faked` daemon
+  exits with the outer sudo command, so a later nested `sudo` in such a
+  background descendant may be misclassified as live and hit a dead-daemon
+  semop error.  Keep the outer sudo command alive until background children
+  finish or start background builds from the normal login/headless environment.
+  Sandboxes carry a runtime contract marker; v2 templates or writable copies
+  with a stale or missing runtime contract (including the previous global
+  fakeroot wrapper layout) are rejected and must be rebuilt by removing the
+  stale generation; a bundle update changes the build helper revision and thus
+  the deployment generation, so old fakeroot generations are not reused.
+  Non-v2 legacy sandboxes are upgraded in place by `configure`.
 * **clean** starts an operator-prepared immutable SIF named by
   `COMPUTEMCP_CLEAN_IMAGE`.  The helper records its SHA-256 in
   `state/jobs/<job_id>/image.digest` and prints the digest; the base is never

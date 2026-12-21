@@ -53,6 +53,7 @@
     "computemcp-provision.sh",
     "computemcp-relay.py",
     "computemcp-slurm-ops.py",
+    "computemcp-sudo.sh",
     "bundle-manifest.json",
     "README.md"
   ],

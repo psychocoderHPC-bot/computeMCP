@@ -1960,10 +1960,12 @@ def test_apptainer_headless_run_closes_inherited_lock_descriptors(tmp_path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fd_log = tmp_path / "fds.txt"
+    argv_log = tmp_path / "argv.txt"
     apptainer = fake_bin / "apptainer"
     apptainer.write_text(
         "#!/usr/bin/env bash\n"
         "ls /proc/self/fd > \"$FD_LOG\"\n"
+        "printf '%s\\n' \"$*\" > \"$ARGV_LOG\"\n"
         "exit 0\n",
         encoding="utf-8",
     )
@@ -1989,6 +1991,7 @@ validate_workspace_mount() {{ :; }}
 setup_gpu_args() {{ GPU_ARGS=(); }}
 build_run_env_args() {{ RUN_ENV_ARGS=("HOME=/home/ubuntu"); }}
 check_sandbox_arch() {{ :; }}
+check_sandbox_runtime_contract() {{ :; }}
 {function}
 apptainer_run
 """
@@ -1997,6 +2000,7 @@ apptainer_run
     env = {
         "PATH": f"{fake_bin}:/usr/bin:/bin",
         "FD_LOG": str(fd_log),
+        "ARGV_LOG": str(argv_log),
     }
     result = subprocess.run(
         ["bash", str(runner)], env=env, capture_output=True, text=True
@@ -2005,6 +2009,18 @@ apptainer_run
     fds = fd_log.read_text(encoding="utf-8").splitlines()
     assert "7" not in [line.strip() for line in fds if line.strip().isdigit()]
     assert "8" not in [line.strip() for line in fds if line.strip().isdigit()]
+    argv = argv_log.read_text(encoding="utf-8")
+    assert "/usr/bin/fakeroot" not in argv, argv
+    assert "env -u LD_PRELOAD" in argv, argv
+    assert "-u FAKEROOTKEY" in argv, argv
+    assert "-u FAKED_MODE" in argv, argv
+    assert "-u FAKEROOT_FD_BASE" in argv, argv
+    assert "-u FAKEROOTFUID" in argv, argv
+    assert "-u FAKEROOTFGID" in argv, argv
+    assert "-u FAKEROOTSUID" in argv, argv
+    assert "-u FAKEROOTSGID" in argv, argv
+    assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in argv, argv
+    assert "/bin/true" in argv, argv
 
 
 def test_workspace_bind_destination_prepared_for_docker_and_clean_images():

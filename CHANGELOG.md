@@ -29,6 +29,25 @@ semantic versioning.
 
 ### Added
 
+- Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
+  Dropbear login/setuid/account switching in the root-mapped user namespace
+  without subuid mappings; the configured login shell, SFTP subsystem wrapper
+  and headless commands strip `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  sudo-fakeroot marker variables and run without a global libfakeroot preload
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`. `configure` installs a
+  non-setuid `/usr/local/bin/sudo` shim for normal `sudo apt-get`, `sudo dpkg`,
+  `sudo gpg`, `sudo tee /etc/...` and `sudo chown` workflows under a short-lived
+  `/usr/bin/fakeroot` environment; it accepts `-E`, `-H`, `-n`, `--` and
+  `-u root`/`-u 0`, rejects non-root `-u` and interactive `-i`/`-s`, preserves
+  stdin/stdout and the exit code, strips stale fakeroot variables and avoids
+  nested fakeroot unless live fakeroot state is present. Sandboxes carry a
+  runtime contract marker so old global-wrapper v2 templates/writable copies
+  fail closed and must be rebuilt by removing the stale generation; non-v2
+  sandboxes are upgraded in place by `configure`. A bundle change updates the
+  build helper revision and deployment generation. The prerequisite probe
+  verifies the plain root-mapped user namespace and fails closed when
+  unsupported.
 - Streaming folder upload via `computeMCP_file_upload_tar` and
   `PUT /v1/files/upload-tar`: the MCP client streams a plain tar of a local
   directory in one request without a temporary archive file, and the gateway
