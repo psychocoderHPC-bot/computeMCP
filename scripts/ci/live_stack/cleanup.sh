@@ -36,9 +36,13 @@ if [ -f "$SLURM_CONF" ]; then
 fi
 stop_pidfile_sudo "${LIVE_SLURM}/slurmctld/slurmctld.pid"
 stop_pidfile_sudo "${LIVE_SLURM}/slurmd/slurmd.pid"
+stop_pidfile_sudo "${LIVE_SLURM}/slurmdbd/slurmdbd.pid"
+stop_pidfile_sudo "${MARIADB_PID}"
 stop_pidfile_sudo "${LIVE_SLURM}/munge/munged.pid"
 sudo pkill -f "slurmctld -f ${SLURM_CONF}" 2>/dev/null || true
 sudo pkill -f "slurmd -f ${SLURM_CONF}" 2>/dev/null || true
+sudo pkill -f "/usr/sbin/slurmdbd" 2>/dev/null || true
+sudo pkill -f "mariadbd.*--datadir=${MARIADB_DIR}" 2>/dev/null || true
 sudo pkill -f "munged.*${LIVE_SLURM}/munge/munge.key" 2>/dev/null || true
 
 log "stopping route sshd"
@@ -80,6 +84,10 @@ sudo rm -rf \
     "$LIVE_HOMES" \
     "$LIVE_HOST_HOME" \
     "$LIVE_BUNDLE" \
+    "$LIVE_DIRECT_STORAGE" \
+    "$LIVE_DIRECT_HOMES" \
+    "$LIVE_DIRECT_BUNDLE" \
+    "$LIVE_DIRECT_BIN" \
     "$LIVE_GATEWAY" \
     "$LIVE_DEBS"
 sudo rm -f /run/munge/munge.socket.2 2>/dev/null || true

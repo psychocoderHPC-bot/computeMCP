@@ -79,21 +79,28 @@ def render_config(args: argparse.Namespace) -> str:
     add(f"user = {toml_str(args.route_user)}")
     add('container_user = "ubuntu"')
     add(f"client_key = {toml_str(args.container_key)}")
-    # Bundle-generated container host keys are not known before the first
-    # image build; localhost-only CI explicitly pins the route key and opts out
-    # of container host-key verification.
-    add('host_key_check = "off"')
+    container_pin = (
+        args.container_host_key_pin
+        if args.host_key_mode == "secured" and args.container_host_key_pin
+        else None
+    )
+    if container_pin:
+        add('host_key_check = "on"')
+    else:
+        # host_key_check = "off" is a legitimate common operator mode for
+        # localhost-only disposable container images. The secured matrix pins
+        # the protected per-generation container host identity for the managed
+        # queue environment and TOFU-pins the direct target below.
+        add('host_key_check = "off"')
     add('job_transport = "mux"')
     add('sharing = "exclusive"')
     add("auto_connect = false")
     add(f"home_base = {toml_str(args.home_base)}")
     add('root_mode = "fakeroot"')
-    # Deliberately omit cluster_id: this standalone Slurm uses
-    # AccountingStorageType=accounting_storage/none and has no slurmdbd; a
-    # route cluster_id would make managed lifecycle queries pass --clusters to
-    # squeue, which opens accounting storage and fails on a non-federated site.
-    # slurm.conf keeps ClusterName=cmcp-live; lifecycle uses unscoped local
-    # squeue and tolerates accounting being unavailable.
+    # Real single-node Slurm accounting runs against local MariaDB + slurmdbd
+    # with ClusterName=cmcp-live; the cluster id scopes accounting/own
+    # associations and --clusters lifecycle queries now succeed.
+    add('cluster_id = "cmcp-live"')
     add('node_info = ["GitHub-hosted Ubuntu 24.04 live CI", "single-node CPU-only Slurm", "CPUs=2"]')
     add("")
     add("[targets.live.bundle]")
@@ -164,6 +171,8 @@ def render_config(args: argparse.Namespace) -> str:
         # Docker, but setting it on a queue environment is rejected by config
         # v2 validation for runtime != apptainer).
         add('root_mode = "fakeroot"')
+    if container_pin:
+        add(f"host_key_sha256 = {toml_str(container_pin)}")
     add("gpus = []")
     add("")
     add("[targets.live.queues.cpu.test]")
@@ -192,6 +201,41 @@ def render_config(args: argparse.Namespace) -> str:
     add("[targets.live.slurm.srun.mapping]")
     add('nodes = "nodes"')
     add('cpus-per-node = "cpus-per-task"')
+    add("")
+
+    # Non-Slurm direct container target on the same localhost route. The
+    # provision-env PATH points at a symlink farm without Slurm binaries so
+    # the bundle helper takes its direct (no-scheduler) mode even though the
+    # runner host also hosts the live single-node Slurm cluster.
+    add("[targets.direct]")
+    add('ssh_targets = ["cmcp-live-route"]')
+    add(f"route_host_key_sha256 = {toml_str(args.route_pin)}")
+    add(f"user = {toml_str(args.route_user)}")
+    add('container_user = "ubuntu"')
+    add(f"client_key = {toml_str(args.container_key)}")
+    add(
+        'host_key_check = "accept-new"'
+        if args.host_key_mode == "secured"
+        else 'host_key_check = "off"'
+    )
+    add('sharing = "exclusive"')
+    add("auto_connect = false")
+    add(f"home_base = {toml_str(args.direct_home_base)}")
+    add('root_mode = "fakeroot"')
+    add('node_info = ["GitHub-hosted Ubuntu 24.04 non-Slurm direct target", "persistent shared home on localhost route"]')
+    add("")
+    add("[targets.direct.bundle]")
+    add('source = "computemcp-container"')
+    add(f"deploy-dir = {toml_str(args.direct_bundle_dir)}")
+    add("auto-deploy = true")
+    add(f'provision-env = ["export PATH={args.direct_bin}:/usr/local/bin"]')
+    add("")
+    add("[targets.direct.container]")
+    add(f"runtime = {toml_str(runtime)}")
+    add(f"storage-root = {toml_str(args.direct_storage_root)}")
+    add(f"image = {toml_str(image)}")
+    add("gpus = []")
+    add('build-location = "login"')
     add("")
 
     client_blocks = {
@@ -253,6 +297,7 @@ def render_config(args: argparse.Namespace) -> str:
             "queue": {
                 "environments": ["ubuntu"],
                 "max-jobs": 1,
+                "shared-use": True,
             },
         },
     }
@@ -280,6 +325,10 @@ def render_config(args: argparse.Namespace) -> str:
         if queue.get("shared-use"):
             add("shared-use = true")
         add("")
+        if client_id in ("live", "live2"):
+            add(f"[clients.{client_id}.access.direct]")
+            add("max-jobs = 1")
+            add("")
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -287,6 +336,10 @@ def render_config(args: argparse.Namespace) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, choices=("docker", "apptainer"))
+    parser.add_argument(
+        "--host-key-mode", required=True, choices=("off", "secured"), default="off"
+    )
+    parser.add_argument("--container-host-key-pin", default="")
     parser.add_argument("--config-file", required=True, type=Path)
     parser.add_argument("--tokens-file", required=True, type=Path)
     parser.add_argument("--env-file", required=True, type=Path)
@@ -302,7 +355,15 @@ def main() -> int:
     parser.add_argument("--host-home", required=True)
     parser.add_argument("--bundle-dir", required=True)
     parser.add_argument("--slurm-conf", required=True)
+    parser.add_argument("--direct-storage-root", required=True)
+    parser.add_argument("--direct-home-base", required=True)
+    parser.add_argument("--direct-bundle-dir", required=True)
+    parser.add_argument("--direct-bin", required=True)
     args = parser.parse_args()
+    if args.host_key_mode == "secured" and not args.container_host_key_pin:
+        raise SystemExit(
+            "secured host-key mode requires --container-host-key-pin"
+        )
 
     config_text = render_config(args)
     args.config_file.parent.mkdir(parents=True, exist_ok=True)
@@ -327,6 +388,12 @@ def main() -> int:
     env_values = {
         "COMPUTEMCP_LIVE_CI": "1",
         "COMPUTEMCP_LIVE_RUNTIME": args.runtime,
+        "COMPUTEMCP_LIVE_HOST_KEY_MODE": args.host_key_mode,
+        "COMPUTEMCP_LIVE_CONFIG_FILE": str(args.config_file),
+        "COMPUTEMCP_LIVE_DIRECT_STORAGE": args.direct_storage_root,
+        "COMPUTEMCP_LIVE_DIRECT_HOMES": args.direct_home_base,
+        "COMPUTEMCP_LIVE_DIRECT_BUNDLE": args.direct_bundle_dir,
+        "COMPUTEMCP_LIVE_DIRECT_BIN": args.direct_bin,
         "COMPUTEMCP_LIVE_ROOT": args.root,
         "COMPUTEMCP_LIVE_LOGS": args.logs,
         "COMPUTEMCP_LIVE_GATEWAY": f"http://127.0.0.1:{args.gateway_port}",

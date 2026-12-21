@@ -21,10 +21,17 @@ import aiohttp
 REQUIRED_ENV = (
     "COMPUTEMCP_LIVE_CI",
     "COMPUTEMCP_LIVE_RUNTIME",
+    "COMPUTEMCP_LIVE_HOST_KEY_MODE",
+    "COMPUTEMCP_LIVE_CONFIG_FILE",
     "COMPUTEMCP_LIVE_GATEWAY",
     "COMPUTEMCP_LIVE_GATEWAY_LOG",
     "COMPUTEMCP_LIVE_SLURM_CONF",
     "COMPUTEMCP_LIVE_STORAGE",
+    "COMPUTEMCP_LIVE_HOMES",
+    "COMPUTEMCP_LIVE_DIRECT_STORAGE",
+    "COMPUTEMCP_LIVE_DIRECT_HOMES",
+    "COMPUTEMCP_LIVE_DIRECT_BUNDLE",
+    "COMPUTEMCP_LIVE_DIRECT_BIN",
     "COMPUTEMCP_LIVE_TOKEN_LIVE",
     "COMPUTEMCP_LIVE_TOKEN_LIVE2",
     "COMPUTEMCP_LIVE_TOKEN_QUOTA",
@@ -38,10 +45,17 @@ REQUIRED_ENV = (
 @dataclass(frozen=True)
 class LiveStack:
     runtime: str
+    host_key_mode: str
+    config_file: Path
     base_url: str
     gateway_log: Path
     slurm_conf: str
     storage: Path
+    homes: Path
+    direct_storage: Path
+    direct_homes: Path
+    direct_bundle: Path
+    direct_bin: Path
     tokens: dict[str, str]
 
     @classmethod
@@ -66,10 +80,17 @@ class LiveStack:
         }
         return cls(
             runtime=os.environ["COMPUTEMCP_LIVE_RUNTIME"],
+            host_key_mode=os.environ["COMPUTEMCP_LIVE_HOST_KEY_MODE"],
+            config_file=Path(os.environ["COMPUTEMCP_LIVE_CONFIG_FILE"]),
             base_url=os.environ["COMPUTEMCP_LIVE_GATEWAY"].rstrip("/"),
             gateway_log=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_LOG"]),
             slurm_conf=os.environ["COMPUTEMCP_LIVE_SLURM_CONF"],
             storage=Path(os.environ["COMPUTEMCP_LIVE_STORAGE"]),
+            homes=Path(os.environ["COMPUTEMCP_LIVE_HOMES"]),
+            direct_storage=Path(os.environ["COMPUTEMCP_LIVE_DIRECT_STORAGE"]),
+            direct_homes=Path(os.environ["COMPUTEMCP_LIVE_DIRECT_HOMES"]),
+            direct_bundle=Path(os.environ["COMPUTEMCP_LIVE_DIRECT_BUNDLE"]),
+            direct_bin=Path(os.environ["COMPUTEMCP_LIVE_DIRECT_BIN"]),
             tokens=tokens,
         )
 
@@ -190,24 +211,30 @@ def require_ok(response: Response, what: str = "") -> Any:
     return response.data
 
 
-async def ensure_route(ctx: LiveStack, http: LiveHttp, client: str = "live") -> dict[str, Any]:
+async def open_target(
+    ctx: LiveStack, http: LiveHttp, client: str, target: str
+) -> dict[str, Any]:
     token = ctx.token(client)
     response = await http.request(
-        "POST", "/v1/targets/live/open", token=token, json_body={}, timeout=180.0
+        "POST", f"/v1/targets/{target}/open", token=token, json_body={}, timeout=300.0
     )
-    data = require_ok(response, "target open")
+    data = require_ok(response, f"{target} open")
     if isinstance(data, dict) and data.get("state") == "connected":
         return data
-    deadline = time.monotonic() + 60.0
+    deadline = time.monotonic() + 90.0
     while time.monotonic() < deadline:
         status = require_ok(
-            await http.request("GET", "/v1/targets/live", token=token),
-            "target status",
+            await http.request("GET", f"/v1/targets/{target}", token=token),
+            f"{target} status",
         )
         if isinstance(status, dict) and status.get("state") == "connected":
             return status
         await asyncio.sleep(0.5)
-    raise AssertionError(f"route did not become connected: {data}")
+    raise AssertionError(f"target {target} did not become connected: {data}")
+
+
+async def ensure_route(ctx: LiveStack, http: LiveHttp, client: str = "live") -> dict[str, Any]:
+    return await open_target(ctx, http, client, "live")
 
 
 def submit_private_body(
@@ -254,6 +281,39 @@ async def job_status(http: LiveHttp, token: str, job_id: str) -> dict[str, Any]:
     )
 
 
+async def exec_in_target(
+    http: LiveHttp,
+    token: str,
+    target: str,
+    command: str,
+    *,
+    job_id: str | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    stdin: str | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "target": target,
+        "command": command,
+        "timeout": timeout,
+    }
+    if job_id is not None:
+        body["job_id"] = job_id
+    if cwd is not None:
+        body["cwd"] = cwd
+    if env is not None:
+        body["env"] = env
+    if stdin is not None:
+        body["stdin"] = stdin
+    return require_ok(
+        await http.request(
+            "POST", "/v1/exec", token=token, json_body=body, timeout=timeout + 20
+        ),
+        "exec",
+    )
+
+
 async def exec_in_job(
     http: LiveHttp,
     token: str,
@@ -265,21 +325,16 @@ async def exec_in_job(
     stdin: str | None = None,
     timeout: float = 60.0,
 ) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "target": "live",
-        "command": command,
-        "job_id": job_id,
-        "timeout": timeout,
-    }
-    if cwd is not None:
-        body["cwd"] = cwd
-    if env is not None:
-        body["env"] = env
-    if stdin is not None:
-        body["stdin"] = stdin
-    return require_ok(
-        await http.request("POST", "/v1/exec", token=token, json_body=body, timeout=timeout + 20),
-        "exec",
+    return await exec_in_target(
+        http,
+        token,
+        "live",
+        command,
+        job_id=job_id,
+        cwd=cwd,
+        env=env,
+        stdin=stdin,
+        timeout=timeout,
     )
 
 
@@ -487,66 +542,115 @@ async def cancel_job(http: LiveHttp, token: str, job_id: str) -> dict[str, Any]:
     return require_ok(response, f"cancel {job_id}")
 
 
-async def wait_for_slurm_idle(
-    http: LiveHttp, token: str, *, timeout: float = 150.0
-) -> None:
-    """Wait until no managed Slurm job row remains and the CPU node is idle."""
+async def wait_job_terminal(
+    http: LiveHttp,
+    token: str,
+    job_id: str,
+    *,
+    timeout: float = 240.0,
+) -> dict[str, Any]:
+    """Wait for the API's authoritative terminal job state."""
+    response = await http.request(
+        "GET",
+        f"/v1/jobs/{job_id}",
+        token=token,
+        params={"wait": "true", "timeout": str(timeout)},
+        timeout=timeout + 30.0,
+    )
+    job = require_ok(response, f"job terminal wait {job_id}")
+    if not isinstance(job, dict):
+        raise AssertionError(f"unexpected job wait payload: {job!r}")
+    if job.get("state") != "terminal":
+        raise AssertionError(
+            f"job {job_id} did not reach terminal state within {timeout:.0f}s: {job!r}"
+        )
+    return job
+
+
+async def wait_accounting_terminal(
+    http: LiveHttp,
+    token: str,
+    job_id: str,
+    *,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Wait for a bound terminal sacct row for the given managed job."""
     deadline = time.monotonic() + timeout
     last: Any = None
     while True:
-        jobs_page = await slurm_inspect(
-            http, token, {"operation": "jobs", "queue": "cpu"}
+        page = await slurm_inspect(
+            http, token, {"operation": "accounting", "job_id": job_id}
         )
-        partitions = await slurm_inspect(
-            http, token, {"operation": "partitions", "queue": "cpu"}
-        )
-        job_rows = jobs_page.get("rows") or []
-        cpu_rows = [
+        rows = page.get("rows") or []
+        rows = [
             row
-            for row in (partitions.get("rows") or [])
-            if row.get("partition") == "cpu"
+            for row in rows
+            if isinstance(row, dict) and row.get("managed_job_id") == job_id
         ]
-        cpu = cpu_rows[0] if cpu_rows else {}
-        last = {
-            "jobs_unavailable": jobs_page.get("unavailable"),
-            "partitions_unavailable": partitions.get("unavailable"),
-            "job_rows": job_rows,
-            "cpu": cpu,
-        }
-        idle = bool(
-            cpu
-            and cpu.get("allocated_nodes", 0) == 0
-            and cpu.get("mixed_nodes", 0) == 0
-            and cpu.get("idle_nodes", 0) >= 1
-        )
-        if (
-            jobs_page.get("unavailable") is False
-            and partitions.get("unavailable") is False
-            and not job_rows
-            and idle
-        ):
-            return
+        last = page
+        if page.get("unavailable") is False and rows:
+            row = rows[0]
+            state = str(row.get("state") or "").upper()
+            if state in {
+                "COMPLETED",
+                "CANCELLED",
+                "CANCELED",
+                "FAILED",
+                "TIMEOUT",
+                "NODE_FAIL",
+                "PREEMPTED",
+                "OUT_OF_MEMORY",
+                "BOOT_FAIL",
+                "DEADLINE",
+            }:
+                return row
         if time.monotonic() >= deadline:
             raise AssertionError(
-                f"Slurm node did not return to idle within {timeout:.0f}s: {last!r}"
+                f"terminal accounting row did not appear for {job_id} within "
+                f"{timeout:.0f}s: {last!r}"
             )
         await asyncio.sleep(1.0)
 
 
+async def job_logs(
+    http: LiveHttp, token: str, job_id: str, *, stream: str = "both"
+) -> dict[str, Any]:
+    return require_ok(
+        await http.request(
+            "GET",
+            f"/v1/jobs/{job_id}/logs",
+            token=token,
+            params={"stream": stream},
+        ),
+        "job logs",
+    )
+
+
 async def cancel_all_active_jobs(
-    http: LiveHttp, token: str, *, timeout: float = 150.0
+    http: LiveHttp, token: str, *, timeout: float = 240.0
 ) -> None:
     listed = require_ok(
         await http.request("GET", "/v1/jobs", token=token), "admin job list"
     )
+    pending: list[str] = []
     for job in listed.get("jobs") or []:
+        job_id = str(job["job_id"])
         state = str(job.get("state") or "")
-        if state in {"terminal", "stopping"}:
+        if state == "terminal":
             continue
-        await http.request(
+        if state == "stopping":
+            pending.append(job_id)
+            continue
+        response = await http.request(
             "POST",
-            f"/v1/jobs/{job['job_id']}/cancel",
+            f"/v1/jobs/{job_id}/cancel",
             token=token,
             json_body={},
         )
-    await wait_for_slurm_idle(http, token, timeout=timeout)
+        if not 200 <= response.status < 300:
+            current = await job_status(http, token, job_id)
+            if current.get("state") != "terminal":
+                require_ok(response, f"cancel {job_id}")
+        pending.append(job_id)
+    for job_id in pending:
+        await wait_job_terminal(http, token, job_id, timeout=timeout)

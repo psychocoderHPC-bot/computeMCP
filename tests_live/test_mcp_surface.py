@@ -23,7 +23,7 @@ from live_helpers import (
     LiveStack,
     cancel_job,
     ensure_route,
-    wait_for_slurm_idle,
+    wait_job_terminal,
 )
 
 pytestmark = pytest.mark.live
@@ -116,6 +116,7 @@ async def test_mcp_tool_surface_and_real_workflow(
 
         targets = await _call(server, "computeMCP_targets")
         assert any(item.get("name") == "live" for item in targets["targets"])
+        assert any(item.get("name") == "direct" for item in targets["targets"])
         status = await _call(server, "computeMCP_status", {"target": "live"})
         assert status["sharing"] == "exclusive"
         caps = status["slurm_capabilities"]
@@ -406,7 +407,7 @@ async def test_mcp_tool_surface_and_real_workflow(
         try:
             if shared_id is not None:
                 await cancel_job(http, ctx.token("operator"), shared_id)
-                await wait_for_slurm_idle(http, ctx.token("operator"))
+                await wait_job_terminal(http, ctx.token("live2"), shared_id)
         finally:
             await client.close()
 

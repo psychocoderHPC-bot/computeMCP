@@ -30,9 +30,11 @@ SelectTypeParameters=CR_Core
 SwitchType=switch/none
 SlurmdParameters=config_overrides
 
-# No external accounting database: tests never rely on sacct terminal rows.
-AccountingStorageType=accounting_storage/none
-JobAcctGatherType=jobacct_gather/none
+# Real single-node accounting: MariaDB + slurmdbd on the runner.
+AccountingStorageType=accounting_storage/slurmdbd
+AccountingStorageHost=localhost
+AccountingStoragePort=@SLURMDBD_PORT@
+JobAcctGatherType=jobacct_gather/linux
 JobCompType=jobcomp/none
 PriorityType=priority/basic
 

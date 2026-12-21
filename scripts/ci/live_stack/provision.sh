@@ -16,12 +16,17 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
 RUNTIME="${1:-${COMPUTEMCP_LIVE_RUNTIME:-}}"
+HOST_KEY_MODE="${2:-${COMPUTEMCP_LIVE_HOST_KEY_MODE:-off}}"
 case "$RUNTIME" in
     docker|apptainer) ;;
-    *) die "usage: provision.sh <docker|apptainer> (got '${RUNTIME:-}')" ;;
+    *) die "usage: provision.sh <docker|apptainer> <off|secured> (got '${RUNTIME:-}')" ;;
+esac
+case "$HOST_KEY_MODE" in
+    off|secured) ;;
+    *) die "usage: provision.sh <docker|apptainer> <off|secured> (got host-key mode '${HOST_KEY_MODE}')" ;;
 esac
 
-log "provisioning live stack with runtime=${RUNTIME}"
+log "provisioning live stack with runtime=${RUNTIME} host-key-mode=${HOST_KEY_MODE}"
 
 [ "$(id -u)" -ne 0 ] || die "provision.sh must run as the non-root CI user (it uses sudo)"
 sudo -n true || die "passwordless sudo is required"
@@ -50,11 +55,14 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     openssh-server \
     openssh-client \
     procps \
+    dropbear-bin \
     munge \
     slurm-wlm \
+    slurmdbd \
+    mariadb-server \
     python3
 
-for svc in slurmctld slurmd slurmrestd munge; do
+for svc in slurmctld slurmd slurmdbd slurmrestd munge mariadb; do
     sudo systemctl stop "$svc" >/dev/null 2>&1 || true
     sudo systemctl disable "$svc" >/dev/null 2>&1 || true
 done
@@ -68,8 +76,13 @@ require_cmd munge
 [ -x /usr/sbin/munged ] || die "/usr/sbin/munged is missing"
 [ -x /usr/sbin/slurmctld ] || die "/usr/sbin/slurmctld is missing"
 [ -x /usr/sbin/slurmd ] || die "/usr/sbin/slurmd is missing"
+[ -x /usr/sbin/slurmdbd ] || die "/usr/sbin/slurmdbd is missing"
+[ -x /usr/sbin/mariadbd ] || die "/usr/sbin/mariadbd is missing"
+require_cmd mariadb
+require_cmd mariadb-install-db
+require_cmd dropbearkey
 
-for account in munge slurm; do
+for account in munge slurm mysql; do
     if ! getent passwd "$account" >/dev/null 2>&1; then
         die "package installation did not create the required '${account}' account"
     fi
@@ -125,7 +138,14 @@ sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
     "$LIVE_HOST_HOME" \
     "$LIVE_BUNDLE" \
     "$LIVE_GATEWAY" \
-    "$LIVE_STATE"
+    "$LIVE_STATE" \
+    "$LIVE_DIRECT_STORAGE" \
+    "$LIVE_DIRECT_HOMES" \
+    "$LIVE_DIRECT_HOMES/shared" \
+    "$LIVE_DIRECT_BUNDLE" \
+    "$LIVE_STORAGE/live" \
+    "$LIVE_STORAGE/live/state"
+sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0755 "$LIVE_DIRECT_BIN"
 # Queue-local environment workspaces live under <home_base>/<target>/workspaces
 # and select_workspace rejects a missing target home root before any container
 # prepare can create it. Pre-create the target root/workspace parents owned by
@@ -140,12 +160,19 @@ sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
 for dir in \
     "$LIVE_SSH/client" \
     "$LIVE_STORAGE" \
+    "$LIVE_STORAGE/live" \
+    "$LIVE_STORAGE/live/state" \
     "$LIVE_HOMES/live" \
     "$LIVE_HOMES/live/workspaces/shared" \
     "$LIVE_HOMES/live/workspaces/agents" \
     "$LIVE_HOMES/live/queues/cpu/environments/ubuntu" \
     "$LIVE_HOST_HOME" \
     "$LIVE_BUNDLE" \
+    "$LIVE_DIRECT_STORAGE" \
+    "$LIVE_DIRECT_HOMES" \
+    "$LIVE_DIRECT_HOMES/shared" \
+    "$LIVE_DIRECT_BUNDLE" \
+    "$LIVE_DIRECT_BIN" \
     "$LIVE_GATEWAY"; do
     sudo -u "$ROUTE_USER" test -d "$dir" \
         || die "required directory missing: $dir"
@@ -153,7 +180,21 @@ for dir in \
         || die "route user ${ROUTE_USER} cannot write ${dir}"
 done
 log "home/workspace/storage parent directories ready for ${ROUTE_USER}"
+for tool in /usr/bin/*; do
+    [ -e "$tool" ] || continue
+    [ -d "$tool" ] && continue
+    name="$(basename -- "$tool")"
+    case "$name" in
+        sbatch|srun|squeue|scancel|sinfo|scontrol|sacct|sacctmgr|salloc|sstat|sbcast|slurm*)
+            continue
+            ;;
+    esac
+    as_route_user "$ROUTE_USER" ln -sfn "$tool" "$LIVE_DIRECT_BIN/$name"
+done
+log "prepared direct-target tool PATH without Slurm commands: ${LIVE_DIRECT_BIN}"
 sudo install -d -o munge -g munge -m 0700 "$LIVE_SLURM/munge"
+sudo install -d -o slurm -g slurm -m 0700 "$LIVE_SLURM/slurmdbd"
+sudo install -d -o mysql -g mysql -m 0700 "$MARIADB_DIR"
 sudo install -d -o slurm -g slurm -m 0700 "$LIVE_SLURM/slurmctld"
 sudo install -d -o root -g root -m 0755 "$LIVE_SLURM/slurmd"
 sudo install -d -o slurm -g slurm -m 0700 "$LIVE_SLURM/state-slurmctld"
@@ -200,6 +241,11 @@ SLURMCTLD_PORT="$(free_tcp_port)"
 SLURMD_PORT="$(free_tcp_port)"
 while [ "$SLURMD_PORT" = "$SLURMCTLD_PORT" ] || [ "$SLURMD_PORT" = "$ROUTE_PORT" ] || [ "$SLURMD_PORT" = "$GATEWAY_PORT" ]; do
     SLURMD_PORT="$(free_tcp_port)"
+done
+SLURMDBD_PORT="$(free_tcp_port)"
+MARIADB_PORT="$(free_tcp_port)"
+while [ "$MARIADB_PORT" = "$SLURMDBD_PORT" ] || [ "$MARIADB_PORT" = "$ROUTE_PORT" ] || [ "$MARIADB_PORT" = "$GATEWAY_PORT" ] || [ "$MARIADB_PORT" = "$SLURMCTLD_PORT" ] || [ "$MARIADB_PORT" = "$SLURMD_PORT" ]; do
+    MARIADB_PORT="$(free_tcp_port)"
 done
 
 log "rendering route sshd config and client ssh config"
@@ -287,11 +333,126 @@ sed \
     -e "s|@LOG_DIR@|${LIVE_LOGS}|g" \
     -e "s|@NODE_CPUS@|2|g" \
     -e "s|@NODE_MEMORY_MIB@|2048|g" \
+    -e "s|@SLURMDBD_PORT@|${SLURMDBD_PORT}|g" \
     -e "s|@PARTITION@|cpu|g" \
     "${SCRIPT_DIR}/slurm.conf.in" > "${LIVE_ROOT}/slurm.conf.rendered"
 sudo install -o root -g root -m 0644 \
     "${LIVE_ROOT}/slurm.conf.rendered" "$SLURM_CONF"
 rm -f "${LIVE_ROOT}/slurm.conf.rendered"
+
+log "starting local MariaDB for Slurm accounting"
+sudo rm -rf "$MARIADB_DIR"
+sudo install -d -o mysql -g mysql -m 0700 "$MARIADB_DIR"
+sudo touch "${LIVE_LOGS}/mariadb.log" "${LIVE_LOGS}/mariadb.stdout.log"
+sudo chown mysql:mysql "${LIVE_LOGS}/mariadb.log" "${LIVE_LOGS}/mariadb.stdout.log"
+sudo chmod 0644 "${LIVE_LOGS}/mariadb.log" "${LIVE_LOGS}/mariadb.stdout.log"
+sudo mariadb-install-db \
+    --user=mysql \
+    --datadir="$MARIADB_DIR" \
+    --auth-root-authentication-method=normal \
+    --skip-test-db >/dev/null
+sudo -u mysql bash -c "nohup /usr/sbin/mariadbd --no-defaults \
+    --user=mysql \
+    --datadir='${MARIADB_DIR}' \
+    --socket='${MARIADB_SOCKET}' \
+    --pid-file='${MARIADB_PID}' \
+    --log-error='${LIVE_LOGS}/mariadb.log' \
+    --bind-address=127.0.0.1 \
+    --port='${MARIADB_PORT}' \
+    --skip-name-resolve \
+    >'${LIVE_LOGS}/mariadb.stdout.log' 2>&1 &"
+wait_for_socket "$MARIADB_SOCKET" 30 || {
+    sudo tail -n 80 "${LIVE_LOGS}/mariadb.log" "${LIVE_LOGS}/mariadb.stdout.log" || true
+    die "MariaDB socket did not appear"
+}
+mariadb_ready=0
+for _ in $(seq 1 60); do
+    if sudo mariadb --no-defaults --protocol=socket --socket="$MARIADB_SOCKET" \
+        -u root -e 'SELECT 1' >/dev/null 2>&1; then
+        mariadb_ready=1
+        break
+    fi
+    sleep 0.5
+done
+if [ "$mariadb_ready" -ne 1 ]; then
+    sudo tail -n 80 "${LIVE_LOGS}/mariadb.log" || true
+    die "MariaDB did not accept local root connections"
+fi
+SLURM_DB_PASSWORD="$(openssl rand -hex 24)"
+sudo mariadb --no-defaults --protocol=socket --socket="$MARIADB_SOCKET" \
+    -u root >/dev/null <<SQL
+CREATE DATABASE IF NOT EXISTS slurm_acct_db;
+CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED BY '${SLURM_DB_PASSWORD}';
+CREATE USER IF NOT EXISTS 'slurm'@'127.0.0.1' IDENTIFIED BY '${SLURM_DB_PASSWORD}';
+GRANT ALL PRIVILEGES ON slurm_acct_db.* TO 'slurm'@'localhost';
+GRANT ALL PRIVILEGES ON slurm_acct_db.* TO 'slurm'@'127.0.0.1';
+FLUSH PRIVILEGES;
+SQL
+log "MariaDB ready on 127.0.0.1:${MARIADB_PORT}"
+
+log "starting slurmdbd"
+# Slurm 23.11 resolves slurmdbd.conf from the SLURM_CONF directory (the
+# SLURMDBD_CONF env override is not honored by Ubuntu's build), so common.sh
+# places it next to slurm.conf.
+SLURMDBD_PID="${LIVE_SLURM}/slurmdbd/slurmdbd.pid"
+sudo touch "${LIVE_LOGS}/slurmdbd.log"
+sudo chown slurm:slurm "${LIVE_LOGS}/slurmdbd.log"
+sudo chmod 0644 "${LIVE_LOGS}/slurmdbd.log"
+(
+    umask 077
+    cat > "${LIVE_ROOT}/slurmdbd.conf.rendered" <<EOF
+AuthType=auth/munge
+DbdHost=localhost
+DbdPort=${SLURMDBD_PORT}
+SlurmUser=${SLURM_USER}
+LogFile=${LIVE_LOGS}/slurmdbd.log
+PidFile=${SLURMDBD_PID}
+StorageType=accounting_storage/mysql
+StorageHost=127.0.0.1
+StoragePort=${MARIADB_PORT}
+StoragePass=${SLURM_DB_PASSWORD}
+StorageUser=slurm
+StorageLoc=slurm_acct_db
+DebugLevel=info
+EOF
+)
+unset SLURM_DB_PASSWORD
+sudo install -o slurm -g slurm -m 0600 \
+    "${LIVE_ROOT}/slurmdbd.conf.rendered" "$SLURMDBD_CONF"
+rm -f "${LIVE_ROOT}/slurmdbd.conf.rendered"
+if ! sudo -u slurm env SLURMDBD_CONF="$SLURMDBD_CONF" SLURM_CONF="$SLURM_CONF" \
+    /usr/sbin/slurmdbd; then
+    sudo tail -n 80 "${LIVE_LOGS}/slurmdbd.log" 2>&1 || true
+    die "slurmdbd failed to launch"
+fi
+wait_for_daemon "slurmdbd" "$SLURMDBD_PID" "/usr/sbin/slurmdbd" \
+    "${LIVE_LOGS}/slurmdbd.log" 30 \
+    || die "slurmdbd did not start (see ${LIVE_LOGS}/slurmdbd.log)"
+
+log "registering Slurm cluster and runner association in accounting"
+sacctmgr_ready=0
+for _ in $(seq 1 60); do
+    if sudo env SLURM_CONF="$SLURM_CONF" sacctmgr -n list cluster \
+        >/dev/null 2>&1; then
+        sacctmgr_ready=1
+        break
+    fi
+    sleep 0.5
+done
+if [ "$sacctmgr_ready" -ne 1 ]; then
+    sudo tail -n 80 "${LIVE_LOGS}/slurmdbd.log" || true
+    die "sacctmgr could not reach slurmdbd"
+fi
+sudo env SLURM_CONF="$SLURM_CONF" sacctmgr -i add cluster cmcp-live \
+    || { sudo env SLURM_CONF="$SLURM_CONF" sacctmgr -n list cluster || true; die "could not register cluster cmcp-live"; }
+sudo env SLURM_CONF="$SLURM_CONF" sacctmgr -i add account live \
+    Description="Live CI" Organization="LiveCI" \
+    || die "could not create accounting account live"
+sudo env SLURM_CONF="$SLURM_CONF" sacctmgr -i add user "$ROUTE_USER" \
+    DefaultAccount=live Account=live \
+    || die "could not create accounting association for ${ROUTE_USER}"
+sudo env SLURM_CONF="$SLURM_CONF" sacctmgr -n list cluster > "${LIVE_LOGS}/sacctmgr-cluster.txt"
+log "Slurm accounting cluster cmcp-live registered"
 
 sudo touch "${LIVE_LOGS}/slurmctld.log" "${LIVE_LOGS}/slurmd.log"
 sudo chown slurm:slurm "${LIVE_LOGS}/slurmctld.log"
@@ -366,7 +527,29 @@ if ! grep -qx "$ROUTE_USER" "${LIVE_LOGS}/slurm-probe.out"; then
     cat "${LIVE_LOGS}/slurm-probe.out" "${LIVE_LOGS}/slurm-probe.sbatch.log" || true
     die "Slurm probe job did not execute as ${ROUTE_USER}"
 fi
-log "Slurm probe job completed"
+PROBE_JOB_ID="$(head -n 1 "${LIVE_LOGS}/slurm-probe.sbatch.log" | cut -d';' -f1 | tr -d '[:space:]')"
+[[ "$PROBE_JOB_ID" =~ ^[0-9]+$ ]] || die "cannot parse probe Slurm job id: $(cat "${LIVE_LOGS}/slurm-probe.sbatch.log")"
+sacct_verified=0
+for _ in $(seq 1 60); do
+    probe_sacct="$(as_route_user "$ROUTE_USER" env SLURM_CONF="$SLURM_CONF" \
+        sacct -X -n -P -j "$PROBE_JOB_ID" -u "$ROUTE_USER" \
+        --format=JobID,State,Cluster,User,JobName 2>/dev/null || true)"
+    if printf '%s\n' "$probe_sacct" | awk -F'|' \
+        -v id="$PROBE_JOB_ID" -v user="$ROUTE_USER" \
+        '$1 == id && $2 ~ /^COMPLETED/ && $3 == "cmcp-live" && $4 == user { found = 1 } END { exit !found }'; then
+        printf '%s\n' "$probe_sacct" > "${LIVE_LOGS}/accounting-probe.txt"
+        sacct_verified=1
+        break
+    fi
+    sleep 0.5
+done
+if [ "$sacct_verified" -ne 1 ]; then
+    as_route_user "$ROUTE_USER" env SLURM_CONF="$SLURM_CONF" \
+        sacct -X -n -P -j "$PROBE_JOB_ID" || true
+    sudo tail -n 80 "${LIVE_LOGS}/slurmdbd.log" || true
+    die "sacct did not return the completed probe job ${PROBE_JOB_ID}"
+fi
+log "Slurm probe job completed and sacct accounting verified (job ${PROBE_JOB_ID})"
 
 log "verifying real container runtime (${RUNTIME})"
 if [ "$RUNTIME" = "docker" ]; then
@@ -405,24 +588,64 @@ log "container runtime probe passed"
     as_route_user "$ROUTE_USER" env SLURM_CONF="$SLURM_CONF" sinfo -a 2>&1 || true
 } > "${LIVE_LOGS}/versions.txt" 2>&1 || true
 
+render_gateway_config() {
+    local container_pin="$1"
+    python3 "${SCRIPT_DIR}/render_config.py" \
+        --runtime "$RUNTIME" \
+        --host-key-mode "$HOST_KEY_MODE" \
+        --container-host-key-pin "$container_pin" \
+        --config-file "${LIVE_GATEWAY}/config.toml" \
+        --tokens-file "${LIVE_GATEWAY}/tokens.toml" \
+        --env-file "$LIVE_ENV_FILE" \
+        --route-user "$ROUTE_USER" \
+        --route-pin "$ROUTE_PIN" \
+        --ssh-config "${LIVE_SSH}/client/ssh_config" \
+        --container-key "${LIVE_SSH}/client/container_client_ed25519" \
+        --gateway-port "$GATEWAY_PORT" \
+        --root "$LIVE_ROOT" \
+        --logs "$LIVE_LOGS" \
+        --storage-root "$LIVE_STORAGE" \
+        --home-base "$LIVE_HOMES" \
+        --host-home "$LIVE_HOST_HOME" \
+        --bundle-dir "$LIVE_BUNDLE" \
+        --slurm-conf "$SLURM_CONF" \
+        --direct-storage-root "$LIVE_DIRECT_STORAGE" \
+        --direct-home-base "$LIVE_DIRECT_HOMES" \
+        --direct-bundle-dir "$LIVE_DIRECT_BUNDLE" \
+        --direct-bin "$LIVE_DIRECT_BIN"
+}
+
 log "rendering runtime-only gateway configuration"
-python3 "${SCRIPT_DIR}/render_config.py" \
-    --runtime "$RUNTIME" \
+if [ "$HOST_KEY_MODE" = "secured" ]; then
+    # The prebuild helper resolves the environment through config v2, so render
+    # a placeholder valid pin first and replace it with the real fingerprint.
+    render_gateway_config "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+else
+    render_gateway_config ""
+fi
+
+log "prebuilding ${RUNTIME} runtime environment and container host identity"
+PYTHON_BIN="$(command -v python3)"
+[ -n "$PYTHON_BIN" ] || die "python3 is not available"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
+PREBUILD_PIN="$(as_route_user "$ROUTE_USER" env \
+    PYTHONPATH="${REPO_ROOT}/src" \
+    "$PYTHON_BIN" "${SCRIPT_DIR}/prebuild_runtime.py" \
     --config-file "${LIVE_GATEWAY}/config.toml" \
-    --tokens-file "${LIVE_GATEWAY}/tokens.toml" \
-    --env-file "$LIVE_ENV_FILE" \
-    --route-user "$ROUTE_USER" \
-    --route-pin "$ROUTE_PIN" \
-    --ssh-config "${LIVE_SSH}/client/ssh_config" \
-    --container-key "${LIVE_SSH}/client/container_client_ed25519" \
-    --gateway-port "$GATEWAY_PORT" \
-    --root "$LIVE_ROOT" \
-    --logs "$LIVE_LOGS" \
-    --storage-root "$LIVE_STORAGE" \
-    --home-base "$LIVE_HOMES" \
-    --host-home "$LIVE_HOST_HOME" \
-    --bundle-dir "$LIVE_BUNDLE" \
-    --slurm-conf "$SLURM_CONF"
+    --bundle-source "${REPO_ROOT}/src/compute_mcp/bundles/computemcp-slurm" \
+    --public-key-file "${LIVE_SSH}/client/container_client_ed25519.pub" \
+    --log-file "${LIVE_LOGS}/prebuild-runtime.log")" || {
+    tail -n 80 "${LIVE_LOGS}/prebuild-runtime.log" 2>/dev/null || true
+    die "runtime prebuild failed (see ${LIVE_LOGS}/prebuild-runtime.log)"
+}
+case "$PREBUILD_PIN" in
+    SHA256:*) ;;
+    *) die "prebuild produced an invalid host key fingerprint: ${PREBUILD_PIN}" ;;
+esac
+log "prebuilt container host key fingerprint: ${PREBUILD_PIN}"
+if [ "$HOST_KEY_MODE" = "secured" ]; then
+    render_gateway_config "$PREBUILD_PIN"
+fi
 
 set -a
 # shellcheck disable=SC1090

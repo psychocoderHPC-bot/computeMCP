@@ -8,6 +8,14 @@ semantic versioning.
 
 ### Changed
 
+- Protected config v2 container host identity now also covers managed Docker
+  jobs: the per-generation `<image-dir>/identity` directory stores a protected
+  `ssh_host_ed25519_key` (`0700` directory, `0600` key, `0644` public key),
+  created under a lock at prebuild/first start, and Docker containers bind the
+  directory read-only at `/run/computemcp-identity` while the entrypoint stages
+  a root-owned `0600` copy for sshd. This lets a queue-local environment pin
+  one stable host key across jobs for both Docker and Apptainer, while the
+  protected source remains outside writable layers.
 - The Docker runtime entrypoint now adjusts an existing image account
   (`container_user`) to the host home owner's UID/GID when the target UID is
   free, instead of refusing to start; a UID collision with another image
@@ -30,21 +38,33 @@ semantic versioning.
 ### Added
 
 - GitHub-hosted live-stack CI on `ubuntu-24.04` (`.github/workflows/live-stack.yml`,
-  `scripts/ci/live_stack/`, `tests_live/`): the matrix for Docker and Apptainer
-  provisions a localhost SSH route, real single-node CPU-only Slurm
-  (`CPUs=2`, no GRES/GPU), Munge, real Docker/Apptainer runtimes and a real
-  gateway using config v2 with the shipped bundle, mux and relay. Live tests
-  cover target open, private/shared job preview/start/wait/status/inspect/
-  test-only/diagnose, exec, file upload/download/tar, PTY sessions,
-  detach/reattach, cancel, concurrency and CPU/quota limits, audit logs and the
-  MCP tool surface; logs and pytest artifacts upload with `if: always()` and
-  cleanup always tears down daemons, containers and `/tmp/cmcp-live-*` state.
-  Apptainer 1.6.1 installation is checksum-verified and fails visibly when the
-  host is unsupported. Live identity assertions distinguish Apptainer
-  root-mapped fakeroot (root/UID 0) from Docker non-root `ubuntu`, and an
-  explicit admin `operator` client cancels shared jobs and cleans up Slurm
-  allocations between capacity-sensitive tests. Documentation:
-  [docs/live-stack-testing.md](docs/live-stack-testing.md).
+  `scripts/ci/live_stack/`, `tests_live/`): the matrix over Docker/Apptainer
+  and host-key `off`/`secured` modes provisions a localhost SSH route, real
+  single-node CPU-only Slurm (`CPUs=2`, no GRES/GPU), Munge, real MariaDB +
+  `slurmdbd` accounting (cluster `cmcp-live`, account `live`, verified with a
+  probe job in `sacct`), real Docker/Apptainer runtimes, a non-Slurm direct
+  target sharing the localhost route with isolated storage/shared home/bundle,
+  and a real gateway using config v2 with the shipped bundle, mux and relay.
+  Protected per-generation container host identities are prebuilt and pinned
+  in secured mode for both runtimes (Apptainer Dropbear key; Docker ed25519
+  OpenSSH key bound read-only and staged root-owned), while off mode exercises
+  the legitimate `host_key_check = "off"` operator path; the direct target uses
+  `accept-new` first-contact pinning written back to config in secured mode.
+  Live tests cover target open, private/shared job preview/start/wait/status/
+  inspect/test-only/diagnose, exec, file upload/download/tar, PTY sessions,
+  detach/reattach, cancellation with terminal job state and real `sacct` rows,
+  concurrency and CPU/quota limits, direct-target route/persistence/host-key
+  behavior, a headless shared-workspace write/read workflow, an Apptainer
+  fakeroot `hello` apt install through the sudo shim, audit logs and the MCP
+  tool surface; logs, accounting summaries and pytest artifacts upload with
+  `if: always()` and cleanup always tears down MariaDB/`slurmdbd`/Slurm/Munge/
+  daemons, containers and `/tmp/cmcp-live-*` state. Apptainer 1.6.1
+  installation is checksum-verified and fails visibly when the host is
+  unsupported. Live identity assertions distinguish Apptainer root-mapped
+  fakeroot (root/UID 0) from Docker non-root `ubuntu`, and an explicit admin
+  `operator` client cancels shared jobs and cleans up between capacity-sensitive
+  tests by waiting for terminal job state instead of polling the node idle.
+  Documentation: [docs/live-stack-testing.md](docs/live-stack-testing.md).
 - Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
   Dropbear login/setuid/account switching in the root-mapped user namespace
   without subuid mappings; the configured login shell, SFTP subsystem wrapper
@@ -472,6 +492,18 @@ semantic versioning.
   `native_access = true` opt-in for non-Slurm targets only.
 
 ### Fixed
+
+- MCP job tools (`computeMCP_job_status`, `computeMCP_job_wait`,
+  `computeMCP_job_stop`) now translate the CLI-oriented
+  `RuntimeError("job not found")` from `GatewayClient.job_request` into a
+  structured `GatewayToolError("not_found", ...)` (and preserve other
+  structured gateway error codes) instead of surfacing an opaque tool error;
+  `GatewayClient.job_request` CLI behavior is unchanged.
+- PTY session close against Dropbear-backed Apptainer containers now sends an
+  SSH channel `signal HUP` before graceful channel close/abort fallback, with
+  a bounded 1.5 s HUP window, so the interactive shell exits and the server
+  publishes CHANNEL_CLOSE without closing the shared SSH connection or
+  weakening the existing close confirmation.
 
 - Missing remote files and directories on `/v1/files/*` now return HTTP 404
   with bounded structured JSON `not_found` (`"message": "remote path not

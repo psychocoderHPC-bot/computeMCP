@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import time
+import tomllib
 import uuid
 from pathlib import Path
 
@@ -26,21 +28,25 @@ from live_helpers import (
     cancel_job,
     ensure_route,
     exec_in_job,
+    exec_in_target,
     file_download,
     file_params,
     file_read,
     file_read_base64,
     file_upload,
     file_write,
+    job_logs,
     job_status,
     make_tar,
+    open_target,
     require_ok,
     run_pty,
     slurm_inspect,
     submit_private_body,
     upload_tar,
-    wait_for_slurm_idle,
+    wait_accounting_terminal,
     wait_job_ready,
+    wait_job_terminal,
 )
 
 pytestmark = pytest.mark.live
@@ -445,12 +451,15 @@ async def test_private_job_preview_lifecycle_exec_files_pty_detach_cancel(
     accounting_page = await slurm_inspect(
         http, token, {"operation": "accounting", "job_id": job_id}
     )
-    # Accounting storage is intentionally disabled; the response must fail
-    # closed as unavailable rather than fabricate zero usage.
+    # Real MariaDB + slurmdbd accounting is configured.  While the job is
+    # running the active row may not have appeared yet, but any returned row
+    # must bind to this exact managed job/scheduler id; terminal accounting is
+    # verified after cancellation below.
     assert "unavailable" in accounting_page
-    assert accounting_page.get("unavailable") is True or isinstance(
-        accounting_page.get("rows"), list
-    )
+    if accounting_page.get("unavailable") is False:
+        for row in accounting_page.get("rows") or []:
+            assert row.get("managed_job_id") == job_id, accounting_page
+            assert str(row.get("scheduler_id")) == str(job["slurm_job_id"])
 
     test_only = require_ok(
         await http.request(
@@ -502,12 +511,265 @@ async def test_private_job_preview_lifecycle_exec_files_pty_detach_cancel(
     )
     assert cancelled["state"] in {"stopping", "terminal"}
     assert cancelled["job_id"] == job_id
+    terminal = await wait_job_terminal(http, token, job_id)
+    assert terminal["state"] == "terminal"
+    accounting = await wait_accounting_terminal(http, token, job_id)
+    assert accounting["scheduler_id"] == str(job["slurm_job_id"])
+    assert accounting["state"].upper().startswith("CANCELLED")
 
 
 def diagnostic_is_inactive(payload: dict) -> bool:
     """Whether a diagnose projection reports the job as terminal/unavailable."""
     state = str(payload.get("state") or "").upper()
     return state in {"CANCELLED", "CANCELED", "COMPLETED", "FAILED", "TIMEOUT"}
+
+
+async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    token = ctx.token("live")
+    marker = f"direct-status-{uuid.uuid4().hex}"
+    stopped = False
+    try:
+        await open_target(ctx, http, "live", "direct")
+        status = require_ok(
+            await http.request("GET", "/v1/targets/direct", token=token),
+            "direct target status",
+        )
+        assert status["state"] == "connected"
+        assert status.get("active_route") == "cmcp-live-route"
+        assert status.get("sharing") == "exclusive"
+        assert any("non-Slurm direct target" in item for item in status.get("node_info", []))
+
+        identity = await exec_in_target(
+            http,
+            token,
+            "direct",
+            "printf 'user=%s uid=%s\\n' \"$(id -un)\" \"$(id -u)\"; "
+            "if command -v sbatch >/dev/null 2>&1; then echo direct-has-slurm; "
+            "else echo direct-no-slurm; fi; echo direct-echo-ok",
+            cwd="/home/ubuntu",
+        )
+        assert identity["exit_status"] == 0, identity
+        assert "direct-echo-ok" in identity["stdout"]
+        assert "direct-no-slurm" in identity["stdout"]
+        if ctx.runtime == "apptainer":
+            assert "user=root uid=0" in identity["stdout"]
+        else:
+            assert "user=ubuntu" in identity["stdout"]
+            assert "user=root" not in identity["stdout"]
+
+        written = await exec_in_target(
+            http,
+            token,
+            "direct",
+            "printf '%s\\n' \"$DIRECT_STATUS\" > /home/ubuntu/direct-status.txt",
+            cwd="/home/ubuntu",
+            env={"DIRECT_STATUS": marker},
+        )
+        assert written["exit_status"] == 0, written
+        host_status = ctx.direct_homes / "shared" / "direct-status.txt"
+        assert host_status.read_text(encoding="utf-8") == marker + "\n"
+
+        config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
+        live_cfg = config["targets"]["live"]
+        direct_cfg = config["targets"]["direct"]
+        assert live_cfg.get("route_host_key_sha256", "").startswith("SHA256:")
+        assert direct_cfg.get("route_host_key_sha256", "").startswith("SHA256:")
+        if ctx.host_key_mode == "secured":
+            assert live_cfg.get("host_key_check") == "on"
+            env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
+            assert env_cfg.get("host_key_sha256", "").startswith("SHA256:")
+            assert direct_cfg.get("host_key_check") == "accept-new"
+            assert direct_cfg.get("host_key_sha256", "").startswith("SHA256:")
+        else:
+            assert live_cfg.get("host_key_check") == "off"
+            env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
+            assert "host_key_sha256" not in env_cfg
+            assert direct_cfg.get("host_key_check") == "off"
+            assert "host_key_sha256" not in direct_cfg
+
+        require_ok(
+            await http.request(
+                "POST", "/v1/targets/direct/stop", token=token, json_body={}
+            ),
+            "direct stop",
+        )
+        stopped = True
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            current = require_ok(
+                await http.request("GET", "/v1/targets/direct", token=token),
+                "direct target status after stop",
+            )
+            if current.get("state") != "connected":
+                break
+            await asyncio.sleep(0.2)
+
+        await open_target(ctx, http, "live", "direct")
+        stopped = False
+        persisted = await exec_in_target(
+            http,
+            token,
+            "direct",
+            "cat /home/ubuntu/direct-status.txt",
+            cwd="/home/ubuntu",
+        )
+        assert persisted["exit_status"] == 0, persisted
+        assert persisted["stdout"].strip() == marker
+    finally:
+        if not stopped:
+            with contextlib.suppress(Exception):
+                await http.request(
+                    "POST", "/v1/targets/direct/stop", token=token, json_body={}
+                )
+
+
+async def test_headless_shared_workspace_write_read_workflow(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+    operator = ctx.token("operator")
+    await cancel_all_active_jobs(http, operator)
+
+    run_id = uuid.uuid4().hex
+    status_name = f"headless-status-{run_id}.txt"
+    marker = f"headless-status-{run_id}"
+    host_workspace = ctx.homes / "live" / "workspaces" / "shared"
+
+    async def submit_headless(
+        request_id: str, command: list[str], env: dict[str, str], mode: str
+    ) -> str:
+        response = await http.request(
+            "POST",
+            "/v1/targets/live/sbatch",
+            token=token,
+            json_body={
+                "queue": "cpu",
+                "environment": "ubuntu",
+                "request_id": request_id,
+                "walltime": "00:05:00",
+                "run_mode": "headless",
+                "command": command,
+                "cwd": "/computemcp/workspace",
+                "env": env,
+                "workspace": {"scope": "shared", "mode": mode},
+            },
+            timeout=540.0,
+        )
+        return _job_id(require_ok(response, "headless submit"))
+
+    writer_id = await submit_headless(
+        f"headless-write-{run_id}",
+        [
+            "/bin/sh",
+            "-c",
+            'printf \'%s\\n\' "$STATUS_TOKEN" > "$STATUS_FILE" && echo wrote-status',
+        ],
+        {"STATUS_TOKEN": marker, "STATUS_FILE": status_name},
+        "rw",
+    )
+    writer = await wait_job_terminal(http, token, writer_id)
+    assert writer["run_mode"] == "headless"
+    assert writer["workspace"] == {
+        "scope": "shared",
+        "mode": "rw",
+        "mount_path": "/computemcp/workspace",
+    }
+    writer_logs = await job_logs(http, token, writer_id)
+    assert writer_logs["available"] is True, writer_logs
+    assert "wrote-status" in writer_logs["stdout"], writer_logs
+    writer_result = writer_logs.get("result") or {}
+    assert writer_result.get("exit_code") == 0, writer_result
+    assert (host_workspace / status_name).read_text(encoding="utf-8") == marker + "\n"
+    writer_acct = await wait_accounting_terminal(http, token, writer_id)
+    assert writer_acct["scheduler_id"] == str(writer["slurm_job_id"])
+    assert writer_acct["state"].upper().startswith("COMPLETED")
+
+    reader_id = await submit_headless(
+        f"headless-read-{run_id}",
+        [
+            "/bin/sh",
+            "-c",
+            'test "$(cat "$STATUS_FILE")" = "$STATUS_TOKEN" && echo verified-status',
+        ],
+        {"STATUS_TOKEN": marker, "STATUS_FILE": status_name},
+        "ro",
+    )
+    reader = await wait_job_terminal(http, token, reader_id)
+    assert reader["run_mode"] == "headless"
+    assert reader["workspace"] == {
+        "scope": "shared",
+        "mode": "ro",
+        "mount_path": "/computemcp/workspace",
+    }
+    reader_logs = await job_logs(http, token, reader_id)
+    assert reader_logs["available"] is True, reader_logs
+    assert "verified-status" in reader_logs["stdout"], reader_logs
+    reader_result = reader_logs.get("result") or {}
+    assert reader_result.get("exit_code") == 0, reader_result
+    reader_acct = await wait_accounting_terminal(http, token, reader_id)
+    assert reader_acct["scheduler_id"] == str(reader["slurm_job_id"])
+    assert reader_acct["state"].upper().startswith("COMPLETED")
+
+
+async def test_apptainer_fakeroot_sudo_shim_installs_hello(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    if ctx.runtime != "apptainer":
+        pytest.skip("Apptainer fakeroot root/sudo-shim apt test")
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+    await cancel_all_active_jobs(http, ctx.token("operator"))
+    submitted = require_ok(
+        await http.request(
+            "POST",
+            "/v1/targets/live/sbatch",
+            token=token,
+            json_body=submit_private_body(
+                f"apt-hello-{uuid.uuid4().hex}",
+                overrides={"cpus-per-node": 1},
+            ),
+            timeout=540.0,
+        ),
+        "apt hello submit",
+    )
+    job_id = _job_id(submitted)
+    try:
+        job = await wait_job_ready(http, token, job_id, timeout=540.0)
+        assert job["state"] == "ready", job
+        command = (
+            "export DEBIAN_FRONTEND=noninteractive; "
+            "timeout 150 sudo apt-get update -qq && "
+            "timeout 180 sudo apt-get install -y --no-install-recommends hello && "
+            "test -x /usr/bin/hello && /usr/bin/hello"
+        )
+        result = await exec_in_job(
+            http,
+            token,
+            job_id,
+            command,
+            cwd="/home/ubuntu",
+            timeout=360.0,
+        )
+        assert result["exit_status"] == 0, result
+        combined = result["stdout"] + "\n" + result["stderr"]
+        assert "Hello, world!" in combined, combined[-2000:]
+        verify = await exec_in_job(
+            http,
+            token,
+            job_id,
+            "command -v hello && test -x /usr/bin/hello && /usr/bin/hello",
+            timeout=30.0,
+        )
+        assert verify["exit_status"] == 0, verify
+        assert "Hello, world!" in verify["stdout"], verify
+    finally:
+        with contextlib.suppress(Exception):
+            await cancel_job(http, token, job_id)
+        with contextlib.suppress(Exception):
+            await wait_job_terminal(http, token, job_id, timeout=180.0)
 
 
 async def test_shared_job_concurrency_cpu_limits_and_quota(
@@ -572,7 +834,7 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
     # the 2-CPU node before starting the concurrent private jobs.
     cancelled_shared = await cancel_job(http, operator, shared_id)
     assert cancelled_shared["state"] in {"stopping", "terminal"}
-    await wait_for_slurm_idle(http, operator)
+    await wait_job_terminal(http, operator, shared_id)
 
     # Two different clients start one 1-CPU job each concurrently on the
     # 2-CPU node; distinct writable sandboxes allow both to become ready.
@@ -620,7 +882,11 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
     for name, job in zip((name1, name2), jobs):
         cancelled = await cancel_job(http, ctx.token(name), job["job_id"])
         assert cancelled["state"] in {"stopping", "terminal"}
-    await wait_for_slurm_idle(http, operator)
+    for name, job in zip((name1, name2), jobs):
+        terminal = await wait_job_terminal(
+            http, ctx.token(name), job["job_id"]
+        )
+        assert terminal["slurm_job_id"] == job["slurm_job_id"]
 
     # Full 2-CPU allocation works after the 1-CPU jobs are released, and a
     # third CPU is rejected by the configured queue/node ceiling (CPUs=2).
@@ -656,7 +922,7 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
     assert over.json()["code"] == "plan_invalid"
     cancelled_two = await cancel_job(http, operator, two_cpu_id)
     assert cancelled_two["state"] in {"stopping", "terminal"}
-    await wait_for_slurm_idle(http, operator)
+    await wait_job_terminal(http, live2, two_cpu_id)
 
     # Quota: the quota client has max-jobs=1; a second private submission is
     # rejected before creating another job record.

@@ -987,7 +987,8 @@ traversal-free components. Paths are host paths on the cluster filesystem:
 D/images/<generation>/sandbox/                         protected build template
 D/images/<generation>/base.sif                         verified clean artifact
 D/images/<generation>/manifest.json                    immutable provenance (format v2)
-D/images/<generation>/identity/dropbear_ed25519_host_key  protected host identity (0700 dir, 0600 key)
+D/images/<generation>/identity/dropbear_ed25519_host_key  protected Apptainer host identity (0700 dir, 0600 key)
+D/images/<generation>/identity/ssh_host_ed25519_key       protected Docker host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
 ```
@@ -1109,7 +1110,16 @@ explicit local/recipe mode rejects conflicting request overrides.
   guarantee protected storage and the read-only bind must disable fakeroot
   container provisioning; never restore a shared key in a writable layer. The
   identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
-  Dropbear starts under a minimal `/usr/bin/fakeroot` wrapper for
+  For Docker, the same generated environment's protected identity directory
+  holds an ed25519 OpenSSH host identity
+  `<image-dir>/identity/ssh_host_ed25519_key` (directory `0700`, key `0600`,
+  public key `0644`; created under a lock and validated as a regular
+  operator-owned file). Docker job containers bind that directory read-only at
+  `/run/computemcp-identity`; the entrypoint stages a root-owned `0600` copy
+  for sshd inside the container. This gives Docker and Apptainer the same
+  stable queue-local environment host pin across jobs while the mounted source
+  identity stays outside writable container state. Dropbear starts under a
+  minimal `/usr/bin/fakeroot` wrapper for
   login/setuid/account switching in the root-mapped user namespace without
   subuid mappings; the configured login shell, SFTP subsystem wrapper and
   headless commands strip `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale

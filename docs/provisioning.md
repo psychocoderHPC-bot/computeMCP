@@ -843,7 +843,8 @@ let `D = S/<target>/queues/<queue>/environments/<environment>`:
 D/images/<generation>/sandbox/                         protected build template
 D/images/<generation>/base.sif                         verified clean artifact
 D/images/<generation>/manifest.json                    immutable provenance (format v2)
-D/images/<generation>/identity/dropbear_ed25519_host_key  protected host identity (0700 dir, 0600 key)
+D/images/<generation>/identity/dropbear_ed25519_host_key  protected Apptainer host identity (0700 dir, 0600 key)
+D/images/<generation>/identity/ssh_host_ed25519_key       protected Docker host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
 ```

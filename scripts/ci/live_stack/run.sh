@@ -13,9 +13,14 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
 RUNTIME="${1:-${COMPUTEMCP_LIVE_RUNTIME:-}}"
+HOST_KEY_MODE="${2:-${COMPUTEMCP_LIVE_HOST_KEY_MODE:-}}"
 case "$RUNTIME" in
     docker|apptainer) ;;
-    *) die "usage: run.sh <docker|apptainer> (got '${RUNTIME:-}')" ;;
+    *) die "usage: run.sh <docker|apptainer> <off|secured> (got '${RUNTIME:-}')" ;;
+esac
+case "$HOST_KEY_MODE" in
+    off|secured) ;;
+    *) die "usage: run.sh <docker|apptainer> <off|secured> (got host-key mode '${HOST_KEY_MODE:-}')" ;;
 esac
 
 [ -f "$LIVE_ENV_FILE" ] || die "live stack is not provisioned (missing ${LIVE_ENV_FILE})"
@@ -25,6 +30,8 @@ source "$LIVE_ENV_FILE"
 set +a
 [ "${COMPUTEMCP_LIVE_RUNTIME:-}" = "$RUNTIME" ] \
     || die "provisioned runtime '${COMPUTEMCP_LIVE_RUNTIME:-}' does not match requested '${RUNTIME}'"
+[ "${COMPUTEMCP_LIVE_HOST_KEY_MODE:-}" = "$HOST_KEY_MODE" ] \
+    || die "provisioned host-key mode '${COMPUTEMCP_LIVE_HOST_KEY_MODE:-}' does not match requested '${HOST_KEY_MODE}'"
 
 copy_matching_job_logs() {
     local label="$1"
@@ -64,6 +71,11 @@ collect_diagnostics() {
         cp -a "${COMPUTEMCP_LIVE_STORAGE}/live/state/." \
             "${log_dir}/state/target-state" 2>/dev/null || true
     fi
+    if [ -d "${COMPUTEMCP_LIVE_DIRECT_STORAGE}/direct/state" ]; then
+        mkdir -p "${log_dir}/state/direct-target-state"
+        cp -a "${COMPUTEMCP_LIVE_DIRECT_STORAGE}/direct/state/." \
+            "${log_dir}/state/direct-target-state" 2>/dev/null || true
+    fi
     # Capture Slurm job stdout/stderr wherever they landed (bundle cwd,
     # target state/storage, gateway state, route home) before cleanup removes
     # them; preserve relative paths to keep per-job files distinguishable.
@@ -89,6 +101,19 @@ collect_diagnostics() {
                     scontrol show job "$jobid" || true
             done
         } > "${log_dir}/state/slurm-state.txt" 2>&1 || true
+        {
+            echo "=== sacctmgr list cluster ==="
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" \
+                sacctmgr -n list cluster || true
+            echo "=== sacctmgr list association ==="
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" \
+                sacctmgr -n list association format=Cluster,Account,User,DefaultAccount,DefaultQOS || true
+            echo "=== sacct ==="
+            as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" \
+                sacct -a -X -P -n \
+                --starttime="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%S)" \
+                --format=JobID,JobName,State,User,Partition,Elapsed,ExitCode,Cluster || true
+        } > "${log_dir}/state/slurm-accounting.txt" 2>&1 || true
     fi
 
     if [ "$RUNTIME" = "docker" ]; then
@@ -125,7 +150,7 @@ collect_diagnostics() {
     sudo find "$log_dir" -type f -exec chmod a+r {} + 2>/dev/null || true
 }
 
-log "verifying provisioned stack (${RUNTIME})"
+log "verifying provisioned stack (${RUNTIME}, host-key-mode ${HOST_KEY_MODE})"
 require_cmd curl
 curl -fsS --max-time 5 "${COMPUTEMCP_LIVE_GATEWAY}/v1/health" >/dev/null \
     || die "gateway health check failed"
@@ -145,6 +170,7 @@ fi
 
 export COMPUTEMCP_LIVE_CI=1
 export COMPUTEMCP_LIVE_RUNTIME="$RUNTIME"
+export COMPUTEMCP_LIVE_HOST_KEY_MODE="$HOST_KEY_MODE"
 mkdir -p "${LIVE_LOGS}/pytest-artifacts"
 export COMPUTEMCP_LIVE_PYTEST_ARTIFACTS="${LIVE_LOGS}/pytest-artifacts"
 

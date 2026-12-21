@@ -357,6 +357,56 @@ async def test_job_stop_uses_cancel_endpoint():
     assert client.calls[-1][:2] == ("POST", "/v1/jobs/J7/cancel")
 
 
+class _HiddenJobClient:
+    async def request(self, *args, **kwargs):
+        raise AssertionError("job tools must use job_request for hidden-job mapping")
+
+    async def job_request(self, *args, **kwargs):
+        from compute_mcp.mcp_server import JOB_NOT_FOUND_TEXT
+
+        raise RuntimeError(JOB_NOT_FOUND_TEXT)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    (
+        ("computeMCP_job_status", {"job_id": "job-" + "0" * 32}),
+        ("computeMCP_job_wait", {"job_id": "job-" + "0" * 32, "timeout": 1}),
+        ("computeMCP_job_stop", {"job_id": "job-" + "0" * 32}),
+    ),
+)
+async def test_job_tools_surface_structured_not_found(tool, arguments):
+    from compute_mcp.mcp_server import JOB_NOT_FOUND_TEXT, build_server
+
+    server = build_server(_HiddenJobClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(tool, arguments)
+    text = str(excinfo.value)
+    assert "not_found" in text, text
+    assert JOB_NOT_FOUND_TEXT in text, text
+
+
+async def test_job_tools_preserve_structured_gateway_error_codes():
+    from compute_mcp.mcp_server import build_server
+
+    class ForbiddenClient:
+        async def request(self, *args, **kwargs):
+            raise AssertionError("job tools must use job_request")
+
+        async def job_request(self, *args, **kwargs):
+            raise RuntimeError(
+                'gateway POST /v1/jobs/job-x/cancel failed with 403: '
+                '{"code":"operation_denied","message":"forbidden"}'
+            )
+
+    server = build_server(ForbiddenClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool("computeMCP_job_stop", {"job_id": "job-x"})
+    text = str(excinfo.value)
+    assert "operation_denied" in text, text
+    assert "forbidden" in text, text
+
+
 async def test_exec_forwards_job_id():
     from compute_mcp.mcp_server import build_server
 

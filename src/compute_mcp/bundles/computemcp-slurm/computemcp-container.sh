@@ -2439,12 +2439,19 @@ printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$SSH_USER" > /etc/sudoers.d/computemcp
 chmod 440 /etc/sudoers.d/computemcp
 visudo -c
 mkdir -p /run/sshd
-ssh-keygen -A
+HOST_KEY=/etc/ssh/ssh_host_ed25519_key
+if [ -n "${COMPUTEMCP_DOCKER_HOST_KEY:-}" ] && [ -s "$COMPUTEMCP_DOCKER_HOST_KEY" ]; then
+    # Stage a root-owned 0600 copy for sshd; the mounted host identity stays
+    # read-only and is owned by the outer target account.
+    install -m 600 -o root -g root "$COMPUTEMCP_DOCKER_HOST_KEY" "$HOST_KEY"
+else
+    ssh-keygen -A
+fi
 
 cat > /etc/ssh/sshd_config_computemcp <<SSHD
 Port $CONTAINER_PORT
 ListenAddress 0.0.0.0
-HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey $HOST_KEY
 PidFile /run/sshd-computemcp.pid
 AllowUsers $SSH_USER
 PermitRootLogin no
@@ -2558,6 +2565,97 @@ docker_cpu_limit() {
     printf '%s\n' "$VALUE"
 }
 
+docker_host_identity_dir() {
+    [ "$V2_ENV" = 1 ] || return 1
+    printf '%s/identity' "$IMAGE_DIR"
+}
+
+docker_ensure_host_key() {
+    [ "$V2_ENV" = 1 ] || return 0
+    local IDENTITY_DIR KEY_FILE PUBLIC_FILE
+    IDENTITY_DIR="$(docker_host_identity_dir)" || return 1
+    ensure_safe_dir "$IMAGE_DIR" 700 || return 2
+    ensure_safe_dir "$IDENTITY_DIR" 700 || return 2
+    KEY_FILE="$IDENTITY_DIR/ssh_host_ed25519_key"
+    PUBLIC_FILE="$KEY_FILE.pub"
+    python3 - "$IDENTITY_DIR" "$KEY_FILE" "$PUBLIC_FILE" <<'PYDOCKERKEY'
+import fcntl
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+identity_dir, key_path, pub_path = sys.argv[1:4]
+lock_path = os.path.join(identity_dir, ".ssh_host_key.lock")
+
+
+def fail(message):
+    sys.stderr.write("docker host identity: %s\n" % message)
+    raise SystemExit(1)
+
+
+def check(path, mode, label):
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        fail("%s is missing: %s" % (label, exc))
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        fail("%s is not a regular file: %s" % (label, path))
+    if info.st_uid != os.getuid():
+        fail("%s is not owned by the current account: %s" % (label, path))
+    if stat.S_IMODE(info.st_mode) != mode:
+        fail("%s has unsafe permissions (expected %s): %s" % (label, oct(mode), path))
+
+
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    if not os.path.lexists(key_path):
+        stage = tempfile.mkdtemp(prefix=".docker-host-key-", dir=os.path.dirname(identity_dir))
+        try:
+            os.chmod(stage, 0o700)
+            staged_key = os.path.join(stage, "ssh_host_ed25519_key")
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+                 "computemcp-docker-host", "-f", staged_key],
+                check=True,
+            )
+            staged_pub = staged_key + ".pub"
+            os.chmod(staged_key, 0o600)
+            os.chmod(staged_pub, 0o644)
+            check(staged_key, 0o600, "generated Docker host key")
+            check(staged_pub, 0o644, "generated Docker host public key")
+            os.replace(staged_key, key_path)
+            os.replace(staged_pub, pub_path)
+        finally:
+            for name in os.listdir(stage):
+                os.unlink(os.path.join(stage, name))
+            os.rmdir(stage)
+    elif not os.path.lexists(pub_path):
+        result = subprocess.run(
+            ["ssh-keygen", "-y", "-f", key_path],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".docker-host-pub-", dir=identity_dir)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+                handle.write(result.stdout)
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, pub_path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+    check(key_path, 0o600, "protected Docker host key")
+    check(pub_path, 0o644, "protected Docker host public key")
+    os.chmod(pub_path, 0o644)
+finally:
+    os.close(fd)
+PYDOCKERKEY
+}
+
 docker_create_container() {
     "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
         echo 'Missing derived Docker image; run build first.' >&2
@@ -2576,6 +2674,11 @@ docker_create_container() {
         --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
+    if [ "$V2_ENV" = 1 ]; then
+        docker_ensure_host_key || return 1
+        ARGS+=(--mount "type=bind,src=$IMAGE_DIR/identity,dst=/run/computemcp-identity,readonly")
+        ARGS+=(--env "COMPUTEMCP_DOCKER_HOST_KEY=/run/computemcp-identity/ssh_host_ed25519_key")
+    fi
     if [ "${#WORKSPACE_DOCKER_MOUNT[@]}" -gt 0 ]; then
         ARGS+=("${WORKSPACE_DOCKER_MOUNT[@]}")
     fi
@@ -4097,7 +4200,13 @@ case "$RUNTIME" in
             run)        docker_run ;;
             stop)       docker_exists && { docker_check_owner; "${DOCKER_CMD[@]}" stop "$NAME" >&2; }; rm -f "$STATE/container.endpoint" "$STATE/container.port" ;;
             shell)      docker_ensure_started; exec "${DOCKER_CMD[@]}" exec -it --user "$SSH_USER" --workdir "/home/$SSH_USER" "$NAME" /usr/local/bin/computemcp-shell -l ;;
-            fingerprint) docker_ensure_started; exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub ;;
+            fingerprint)
+                docker_ensure_started
+                if [ "$V2_ENV" = 1 ]; then
+                    exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /run/computemcp-identity/ssh_host_ed25519_key.pub
+                fi
+                exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+                ;;
             endpoint)
                 docker_exists || {
                     echo "No container to query for $NAME; use build/start first." >&2
