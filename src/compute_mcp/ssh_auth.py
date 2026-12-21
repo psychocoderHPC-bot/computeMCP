@@ -71,7 +71,8 @@ async def authentication_keys(
 ):
     """Use legacy key arguments unless an agent is explicitly selected."""
     if agent_path is None:
-        local = _local_identity_files(identity_files)
+        paths = [os.path.expanduser(path) for path in identity_files]
+        local = _local_identity_files(paths)
         if local:
             yield local
         elif ambient_agent:

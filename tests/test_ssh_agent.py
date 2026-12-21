@@ -274,6 +274,25 @@ async def test_container_dial_without_key_follows_agent_opt_in(agent, monkeypatc
         assert options["agent_forwarding"] is False
 
 
+@pytest.mark.parametrize("agent_path", [None, "SSH_AUTH_SOCK"])
+async def test_target_tilde_client_key_is_expanded(agent, tmp_path, monkeypatch, agent_path):
+    """Legacy and agent paths both expand ~/ in client_key before AsyncSSH."""
+    _, _, command = agent
+    key, private = _key_file(tmp_path, "container")
+    command(private)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    async with login_server(key) as (port, host_key):
+        target = _container(
+            port,
+            host_key.get_fingerprint(),
+            client_key="~/container",
+            agent_path=agent_path,
+        )
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+
+
 async def test_container_dial_without_key_ignores_default_identity_files(
     tmp_path, monkeypatch
 ):
