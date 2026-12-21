@@ -45,6 +45,7 @@ sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    openssl \
     openssh-server \
     openssh-client \
     munge \
@@ -72,6 +73,33 @@ for account in munge slurm; do
     fi
 done
 SLURM_USER="slurm"
+
+# OpenSSH rejects a locked account ("account is locked") when UsePAM is off,
+# even for pubkey-only authentication. The GitHub runner account ships with a
+# locked shadow password field. Set a random, immediately discarded password
+# hash so sshd accepts the account while PasswordAuthentication and
+# KbdInteractiveAuthentication stay disabled. This is an ephemeral runner; no
+# password restore is needed (cleanup never touches the account's shadow).
+log "unlocking route user ${ROUTE_USER} for pubkey-only sshd authentication"
+require_cmd openssl
+ROUTE_PASSWORD="$(openssl rand -hex 32)"
+ROUTE_HASH="$(printf '%s\n' "$ROUTE_PASSWORD" | openssl passwd -6 -stdin)"
+unset ROUTE_PASSWORD
+[ -n "$ROUTE_HASH" ] || die "failed to generate a random route password hash"
+if command -v chpasswd >/dev/null 2>&1; then
+    printf '%s:%s\n' "$ROUTE_USER" "$ROUTE_HASH" | sudo chpasswd -e
+else
+    sudo usermod -p "$ROUTE_HASH" "$ROUTE_USER"
+fi
+unset ROUTE_HASH
+ROUTE_SHADOW_FIELD="$(sudo getent shadow "$ROUTE_USER" | cut -d: -f2)"
+case "$ROUTE_SHADOW_FIELD" in
+    ""|'!'*|'*'*)
+        die "route user ${ROUTE_USER} still has a locked password field; sshd would reject key authentication"
+        ;;
+esac
+unset ROUTE_SHADOW_FIELD
+log "route user ${ROUTE_USER} unlocked for pubkey-only sshd (password auth disabled)"
 
 if [ "$RUNTIME" = "docker" ]; then
     require_cmd docker

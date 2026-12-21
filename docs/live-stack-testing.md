@@ -38,6 +38,10 @@ are never logged or committed.
 - `/tmp/cmcp-live-ssh`: generated ed25519 route host key (pinned in config as
   `route_host_key_sha256`), route client key, container client key, localhost-only
   route `sshd` config and a dedicated `ssh_config` alias `cmcp-live-route`;
+  provisioning gives the ephemeral route account a random discarded password
+  hash so OpenSSH with `UsePAM no` does not reject the locked GitHub runner
+  account, while `PasswordAuthentication` and `KbdInteractiveAuthentication`
+  remain disabled and cleanup needs no account restore;
 - `/tmp/cmcp-live-slurm`: rendered `slurm.conf`, munge key/pid and Slurm state;
 - `/tmp/cmcp-live-storage`, `/tmp/cmcp-live-homes`, `/tmp/cmcp-live-host-home`,
   `/tmp/cmcp-live-bundle`: disjoint canonical config v2 target paths owned by

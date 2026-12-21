@@ -21,6 +21,8 @@ ROUTE_USER="${COMPUTEMCP_LIVE_ROUTE_USER:-runner}"
 if ! getent passwd "$ROUTE_USER" >/dev/null 2>&1; then
     ROUTE_USER="$(id -un)"
 fi
+# provision.sh sets a random discarded password hash on the ephemeral route
+# account so sshd allows pubkey auth with UsePAM off; no restore is needed here.
 
 log "stopping computeMCP gateway"
 stop_pidfile "${LIVE_GATEWAY}/gateway.pid"
