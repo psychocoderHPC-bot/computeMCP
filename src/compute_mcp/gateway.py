@@ -1707,9 +1707,19 @@ class Gateway:
         kind = self.transport_override
         new_targets: dict[str, TargetConfig] = {}
         for name, target in config.targets.items():
-            transport = dataclasses.replace(target.transport, kind=kind)
-            if kind == "tunnel" and not transport.ssh_targets:
-                transport = dataclasses.replace(transport, ssh_targets=(name,))
+            transport = target.transport
+            if kind == "tunnel":
+                ssh_targets = transport.ssh_targets or (name,)
+                proxy_jump = transport.proxy_jump
+            else:
+                ssh_targets = transport.ssh_targets
+                proxy_jump = None
+            transport = dataclasses.replace(
+                transport,
+                kind=kind,
+                ssh_targets=ssh_targets,
+                proxy_jump=proxy_jump,
+            )
             new_targets[name] = dataclasses.replace(target, transport=transport)
         return dataclasses.replace(config, targets=new_targets)
 
@@ -8337,18 +8347,17 @@ class Gateway:
                     )
                 except (ConfigError, ValueError, OSError) as exc:
                     if pin_file is not None:
-                        current = (
-                            pin_file.read_bytes()
-                            if pin_file.exists()
-                            else None
-                        )
                         with contextlib.suppress(Exception):
+                            # The pin writer failed before committing (or while
+                            # validating) and holds no post-write snapshot.
+                            # Passing None makes restore preserve concurrent
+                            # edits instead of reverting to stale bytes.
                             self._restore_queue_environment_pin_file(
                                 pin_file,
                                 pin_keys,
                                 normalized,
                                 original_pin_bytes,
-                                current,
+                                None,
                                 config_path=(
                                     Path(self.config.config_path)
                                     if self.config.config_path
@@ -8400,6 +8409,11 @@ class Gateway:
                                 normalized,
                                 original_pin_bytes,
                                 post_pin_bytes,
+                                config_path=(
+                                    Path(self.config.config_path)
+                                    if self.config.config_path
+                                    else None
+                                ),
                             )
                     await self._restore_host_key_rollback_config(
                         name, previous_config

@@ -922,3 +922,17 @@ def test_f38_default_client_preset_grants_is_empty_and_immutable():
     assert isinstance(client.preset_grants, MappingProxyType)
     with pytest.raises(TypeError):
         client.preset_grants["short"] = object()  # type: ignore[index]
+
+
+def test_hash_token_rejects_surrogates():
+    with pytest.raises(AuthError):
+        hash_token("\udcff")
+
+
+def test_invalid_utf8_bearer_rejected_as_auth_error():
+    auth = make_auth()
+    # aiohttp decodes raw request headers with surrogateescape, producing lone
+    # surrogates for invalid UTF-8 bytes.
+    raw = b"Bearer \xff\xfe".decode("utf-8", "surrogateescape")
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer(raw)

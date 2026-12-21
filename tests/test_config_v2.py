@@ -31,6 +31,7 @@ from compute_mcp.config import (
     load_config,
     parse_config,
     parse_config_v2,
+    parse_duration_minutes_exact,
     pin_queue_environment_host_key,
 )
 from compute_mcp.slurm_policy import (
@@ -68,6 +69,38 @@ V2_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "config-v2.examp
 
 def _example_toml() -> str:
     return V2_EXAMPLE.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1-12", 2160),
+        ("1-12:30", 2190),
+        ("2-00", 2880),
+        ("0-01", 60),
+        ("1-12:00:00", 2160),
+    ],
+)
+def test_parse_duration_accepts_day_hour_forms(value, expected):
+    assert parse_duration_minutes_exact(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1-12.5",
+        "1-12:30.5",
+        "1-24",
+        "1-12:60",
+        "1-12:30:60",
+        "0-00",
+        "-1-12",
+        "1--12",
+    ],
+)
+def test_parse_duration_rejects_fractional_and_invalid_day_hour_forms(value):
+    with pytest.raises(ConfigError):
+        parse_duration_minutes_exact(value)
 
 
 def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:
@@ -3707,3 +3740,20 @@ def test_v2_append_client_dotted_paths_round_trip_and_preserve_prefix(tmp_path):
     assert newci.slurm_policy.resource_limits["pool.a"]["max-active-jobs"] == 1
     assert newci.preset_grants["pre.a"].max_jobs == 1
     assert set(updated.clients["ci"].preset_grants) == set()
+
+
+def test_v2_loaded_stage_mappings_and_gpus_are_immutable_snapshots():
+    cfg = parse_config_v2(_v2_raw())
+    target = cfg.targets["site"]
+    assert target.slurm is not None
+    stage = target.slurm.sbatch
+    assert stage.options["ntasks-per-node"] == 1
+    assert stage.mapping["nodes"] == "nodes"
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"
+    assert target.container is not None
+    assert target.container.gpus == ("nvidia",)
+    with pytest.raises(AttributeError):
+        target.container.gpus = ("amd",)
