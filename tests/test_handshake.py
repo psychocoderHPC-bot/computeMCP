@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -370,6 +371,94 @@ async def test_poll_retries_timeout_and_prints_dots_to_stderr(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "." in captured.err
+
+
+async def test_poll_clips_sleep_to_remaining_deadline(monkeypatch, capsys):
+    import compute_mcp.handshake as handshake_mod
+
+    timeouts = []
+
+    class PendingResponse:
+        status = 200
+
+        async def text(self):
+            return json.dumps({"status": "pending"})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            timeouts.append(kwargs["timeout"].total)
+            return PendingResponse()
+
+    monkeypatch.setattr(
+        handshake_mod.aiohttp,
+        "ClientSession",
+        lambda *args, **kwargs: FakeSession(),
+    )
+    started = time.monotonic()
+    with pytest.raises(HandshakeError, match="timed out"):
+        await handshake_mod._poll(
+            "http://gw", "req-1", "secret", timeout=0.15, interval=60.0
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert timeouts
+    assert all(total <= 0.15 for total in timeouts)
+    assert "." in capsys.readouterr().err
+
+
+async def test_poll_clips_request_timeout_to_remaining_deadline(monkeypatch):
+    import compute_mcp.handshake as handshake_mod
+
+    timeouts = []
+
+    class TimeoutResponse:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            timeouts.append(self.timeout.total)
+            await asyncio.sleep(self.timeout.total)
+            raise asyncio.TimeoutError()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            return TimeoutResponse(kwargs["timeout"])
+
+    monkeypatch.setattr(
+        handshake_mod.aiohttp,
+        "ClientSession",
+        lambda *args, **kwargs: FakeSession(),
+    )
+    started = time.monotonic()
+    with pytest.raises(HandshakeError, match="timed out"):
+        await handshake_mod._poll(
+            "http://gw", "req-1", "secret", timeout=0.2, interval=0.05
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert timeouts
+    assert all(total <= 0.2 for total in timeouts)
 
 
 async def test_handshake_end_to_end(tmp_path):

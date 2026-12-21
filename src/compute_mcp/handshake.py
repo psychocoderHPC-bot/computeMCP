@@ -117,15 +117,19 @@ async def _request_enrollment(
 async def _poll(
     base: str, request_id: str, secret: str, timeout: float, interval: float
 ) -> dict:
-    deadline = asyncio.get_event_loop().time() + timeout
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     headers = {"X-Enroll-Secret": secret}
     while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise HandshakeError("timed out waiting for approval")
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(
                     f"{base}/v1/enroll/{request_id}",
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=30),
+                    timeout=aiohttp.ClientTimeout(total=min(30.0, remaining)),
                 ) as response:
                     body = await response.text()
                     if response.status == 404:
@@ -141,10 +145,11 @@ async def _poll(
         status = data.get("status")
         if status != "pending":
             return data
-        if asyncio.get_event_loop().time() >= deadline:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
             raise HandshakeError("timed out waiting for approval")
         print(".", end="", flush=True, file=sys.stderr)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(min(interval, remaining))
 
 
 def _render_env_file(url: str, token: str) -> str:
