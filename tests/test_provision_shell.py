@@ -2323,6 +2323,9 @@ def test_apptainer_configure_creates_runtime_bind_destination(tmp_path):
     runtime_dir = sandbox / "computemcp-runtime"
     assert runtime_dir.is_dir(), runtime_dir
     assert not runtime_dir.is_symlink(), runtime_dir
+    workspace_dir = sandbox / "computemcp" / "workspace"
+    assert workspace_dir.is_dir(), workspace_dir
+    assert not workspace_dir.is_symlink(), workspace_dir
 
 
 def test_apptainer_configure_rejects_invalid_ssh_user(tmp_path):

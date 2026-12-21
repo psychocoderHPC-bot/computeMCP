@@ -1742,10 +1742,21 @@ access itself and prints the same shorthand and explicit-default approval
 commands.
 Enrollment requests cannot ask for `admin`, and approval never sets it.
 
+Headless private jobs and target-scoped workspaces add no TOML schema keys.
+They use existing private queue/environment grants and, for a shared workspace,
+the target's existing shared-use grant. The private request fields `run_mode`,
+`command`, `env`, `cwd` and `workspace` are additive on private managed preview
+and submit; the workspace path is computed by the target and mounted at
+`/computemcp/workspace` as described in
+[slurm-managed-queues.md](slurm-managed-queues.md#532-headless-private-jobs-and-target-scoped-workspace).
+Schema-5 job records store those fields while legacy schema-3 and schema-4
+records remain readable. Headless execution requires the bundle manifest
+capabilities `headless_jobs_v1` and `target_workspace_v1`.
+
 ### 7.2 MCP tools
 
-The 31 tool names are unchanged. Additive `environment: str | None = None` is
-accepted on six tools:
+The tool set now has 32 tools, including `computeMCP_job_logs`. Additive
+`environment: str | None = None` is accepted on six tools:
 
 - `computeMCP_job_start(target, ..., environment?)` (private and shared)
 - `computeMCP_job_preview(target, ..., environment?)`

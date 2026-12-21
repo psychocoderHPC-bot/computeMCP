@@ -186,10 +186,11 @@ Job states: `submitting`, `pending`, `starting`, `ready`, `stopping`,
 Tools:
 
 ```
-computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?)
-computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?, environment?)
+computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?)
+computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?)
 computeMCP_job_list(target?)                  # own private jobs + each shared job
 computeMCP_job_status(job_id)                 # state, slurm_job_id, root_mode, home, base_digest, node
+computeMCP_job_logs(job_id, stream="both")    # bounded Slurm stdout/stderr and result.json
 computeMCP_job_wait(job_id, timeout=30.0)     # wait for ready or terminal
 computeMCP_job_stop(job_id)                   # cancel, safe to repeat
 computeMCP_job_diagnose(job_id, environment?) # owned job state/reason/estimate, never cancels
@@ -297,6 +298,36 @@ computeMCP_job_start(target, kind="private", queue="long", walltime="01:00:00",
   rejected locally by `computeMCP_job_start(kind="shared")` and by the HTTP
   `/shared` route). Do not try to create shared work implicitly through exec,
   connect or refresh.
+
+Headless private jobs and workspaces:
+
+- Private preview/start accept `run_mode="headless"` with a `command` string or
+  argv list, optional `env`, optional absolute `cwd` and optional
+  `workspace={"scope": "private"|"shared", "mode": "ro"|"rw"}`. Interactive
+  jobs reject command/env/cwd. Shared jobs reject all five fields.
+- `command` is the explicit binary and arguments inside the image, home or
+  `/computemcp/workspace`; there is no command registry and no TOML change.
+- The workspace path is chosen by the target: private jobs use
+  `<home_base>/<target>/workspaces/agents/<client>`, shared workspaces use
+  `<home_base>/<target>/workspaces/shared` (or the equivalent under
+  `<storage-root>-homes/<target>`), mounted at `/computemcp/workspace`. The
+  same path is used on CPU and GPU queues of one target, so simulation output
+  can be analysed by another queue without copying. A shared workspace
+  requires the existing `shared-use` grant. Reject and never bypass a `cwd`
+  with `..` or a path outside home/workspace.
+- Interactive private jobs with `workspace` mount it at the fixed container
+  path; shared jobs always mount the shared target workspace read-write. A
+  helper without `headless_jobs_v1` and `target_workspace_v1` fails closed
+  before submission or dispatch.
+- A headless job has no SSH endpoint: `job_wait` waits for scheduler terminal
+  state, exec/PTY/files/detach return `headless_no_endpoint`, and the result is
+  in `result.json` under the job state directory. Use
+  `computeMCP_job_logs(job_id, stream="both"|"stdout"|"stderr")` to read the
+  bounded, sanitized Slurm stdout/stderr and result summary when a job fails
+  to start or exits nonzero; `available: false` with a safe `code` means the
+  logs are not created yet or unavailable, never guess. Capability reporting
+  must include `headless_jobs_v1` and `target_workspace_v1`; a missing
+  capability fails closed.
 
 Offline target discovery and draft:
 
@@ -991,8 +1022,9 @@ target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 | `computeMCP_targets()` | List available systems + `sharing`/`node_info`/`agent` (do this first) |
 | `computeMCP_status(target)` | State/route/clients/`sharing`/`node_info`/`agent`/errors for one system |
 | `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command |
-| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime and config v2 queue-local environment; response adds readiness booleans and, for multi-node, `multi_node_scope` |
-| `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets and v2 `queue_limits` additively; never reserves, opens or submits |
+| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime, config v2 queue-local environment and private headless/workspace fields; response adds readiness booleans and, for multi-node, `multi_node_scope` |
+| `computeMCP_job_logs(job_id, stream="both")` | Bounded, sanitized Slurm stdout/stderr and result summary for a headless job; safe unavailable code when logs are not created yet |
+| `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets and v2 `queue_limits` additively; never reserves, opens or submits |
 | `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`); v2 environment narrows scope |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?, environment?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete; v2 pending trust omits pins/hooks/secrets |
 | `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); never submits or returns a job id |

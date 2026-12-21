@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import contextvars
 import dataclasses
@@ -142,6 +143,7 @@ from .slurm_policy import (
     load_policy_snapshot,
     managed_settings_path as slurm_managed_settings_path,
     plan_summary as slurm_plan_summary,
+    workspace_dir_for_principal,
     policy_enables_managed_submit,
     queue_visible,
     resolve_effective_plan,
@@ -205,6 +207,11 @@ _POLICY_BODY_KEYS = (
     "default-preset",
     "default_preset",
     "bindings",
+    "run_mode",
+    "command",
+    "env",
+    "cwd",
+    "workspace",
 )
 
 _SLURM_REMOTE_AUDIT: contextvars.ContextVar[dict[str, Any] | None] = (
@@ -282,6 +289,7 @@ POLICY_STATUS_CODES = {
     "managed_binding_missing": 409,
     "managed_binding_mismatch": 409,
     "conflict": 409,
+    "headless_no_endpoint": 409,
     "stale_policy": 409,
     "stale_draft": 409,
     "draft_expired": 409,
@@ -500,6 +508,8 @@ def _audit_request(
         "environment",
         "deployment_id",
         "plan_digest",
+        "run_mode",
+        "workspace",
         "policy_revision",
         "job_id",
         "retry_after",
@@ -933,6 +943,7 @@ def _bounded_json_response(
     max_bytes: int = NEW_RESPONSE_MAX_BYTES,
     status: int = 200,
     correlation_id: str | None = None,
+    ensure_ascii: bool = True,
 ) -> web.Response:
     try:
         encoded = json.dumps(
@@ -940,6 +951,7 @@ def _bounded_json_response(
             separators=(",", ":"),
             allow_nan=False,
             default=str,
+            ensure_ascii=ensure_ascii,
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise PolicyError(
@@ -1578,6 +1590,23 @@ def _public_job(
             stored_selector if isinstance(stored_selector, str) and stored_selector else preset_alias
         )
         data["preset"] = preset_alias
+    run_mode = getattr(record, "run_mode", None)
+    if run_mode == "headless":
+        data["run_mode"] = "headless"
+    if getattr(record, "workspace_scope", None) is not None:
+        data["workspace"] = {
+            "scope": getattr(record, "workspace_scope", None),
+            "mode": getattr(record, "workspace_mode", None),
+            "mount_path": "/computemcp/workspace",
+        }
+    elif getattr(record, "kind", None) == "shared":
+        settings = getattr(record, "settings", None)
+        if isinstance(settings, Mapping) and settings.get("COMPUTEMCP_WORKSPACE_DIR"):
+            data["workspace"] = {
+                "scope": "shared",
+                "mode": "rw",
+                "mount_path": "/computemcp/workspace",
+            }
     if include_owner:
         data["owner"] = record.owner_client_id
     return data
@@ -2490,6 +2519,12 @@ class Gateway:
         resolution=None,
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
     ) -> PlanInput:
         snapshot = snapshot or self._policy_snapshot()
         if resolution is None and self._selector_is_alias(snapshot, name):
@@ -2564,6 +2599,12 @@ class Gateway:
             root_mode=plan_root,
             home=plan_home,
             request_id=request_id,
+            run_mode=run_mode,
+            run_command=command,
+            run_env=None if env is None else dict(env),
+            run_cwd=cwd,
+            workspace_scope=workspace_scope,
+            workspace_mode=workspace_mode,
             **extra,
         )
 
@@ -2585,6 +2626,12 @@ class Gateway:
         resolution=None,
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
     ):
         snapshot = snapshot or self._policy_snapshot()
         operation = "submit" if mode in ("submit", "shared_create") else "preview"
@@ -2612,6 +2659,12 @@ class Gateway:
             resolution=resolution,
             supplied_fields=supplied_fields,
             raw_supplied=raw_supplied,
+            run_mode=run_mode,
+            command=command,
+            env=env,
+            cwd=cwd,
+            workspace_scope=workspace_scope,
+            workspace_mode=workspace_mode,
         )
         plan, effective_request = self._resolve_plan_for_selector(
             snapshot,
@@ -2641,6 +2694,12 @@ class Gateway:
         resolution=None,
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
     ):
         plan, _request, _effective, _snapshot, _resolution = (
             self._managed_plan_resolved(
@@ -2659,6 +2718,12 @@ class Gateway:
                 resolution=resolution,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                run_mode=run_mode,
+                command=command,
+                env=env,
+                cwd=cwd,
+                workspace_scope=workspace_scope,
+                workspace_mode=workspace_mode,
             )
         )
         return plan
@@ -2739,8 +2804,16 @@ class Gateway:
             return True
         if getattr(record, "selector", None) is not None:
             return True
+        if any(
+            getattr(record, name, None) is not None
+            for name in (
+                "preset_binding_digest",
+                "preset_lock_digest",
+            )
+        ) or bool(getattr(record, "preset_parent_chain", ())):
+            return True
         try:
-            return int(getattr(record, "schema_version", 0)) >= 4
+            return int(getattr(record, "schema_version", 0)) == 4
         except Exception:  # noqa: BLE001 - malformed schema fails closed
             return True
 
@@ -2862,7 +2935,13 @@ class Gateway:
             return True
         return self._private_job_visible(client, record)
 
-    def _shared_record_matches_plan(self, record: "jobcore.JobRecord", plan) -> bool:
+    def _shared_record_matches_plan(
+        self,
+        record: "jobcore.JobRecord",
+        plan,
+        *,
+        workspace_capable: bool | None = True,
+    ) -> bool:
         if not self._record_is_managed(record):
             return False
         if record.queue != plan.queue:
@@ -2924,6 +3003,30 @@ class Gateway:
         # compared here (the fingerprint is shareable-profile data).
         settings = getattr(record, "settings", None)
         if not isinstance(settings, Mapping):
+            return False
+        target = self.config.targets.get(record.target)
+        if target is None:
+            return False
+        stored_workspace = settings.get("COMPUTEMCP_WORKSPACE_DIR")
+        if stored_workspace:
+            if workspace_capable is not True:
+                return False
+            try:
+                expected_workspace = workspace_dir_for_principal(
+                    target, record.owner_client_id, "shared"
+                )
+            except Exception:  # noqa: BLE001 - fail closed on invalid workspace
+                return False
+            if (
+                stored_workspace != expected_workspace
+                or settings.get("COMPUTEMCP_WORKSPACE_MODE") != "rw"
+                or settings.get("COMPUTEMCP_WORKSPACE_SCOPE") != "shared"
+            ):
+                return False
+        elif workspace_capable is not False:
+            # New shared jobs mount the shared workspace; a legacy record
+            # without that mount is only reusable when the helper is verified
+            # to lack the workspace capability (unknown fails closed).
             return False
         stored_sbatch = settings.get("COMPUTEMCP_SBATCH_ARGS")
         stored_srun = settings.get("COMPUTEMCP_SRUN_ARGS")
@@ -3058,7 +3161,7 @@ class Gateway:
                     if record.kind == "private"
                     and record.owner_client_id == principal
                     and record.target == plan.target
-                    and getattr(record, "schema_version", 0) == 4
+                    and getattr(record, "schema_version", 0) in (4, 5)
                     and getattr(record, "preset_alias", None)
                     == preset_alias
                 )
@@ -3549,6 +3652,57 @@ class Gateway:
                 kind=record.kind,
             )
         )
+        workspace_dir = getattr(plan, "workspace_dir", None)
+        workspace_mode = getattr(plan, "workspace_mode", None)
+        if workspace_dir is None and record.kind == "shared":
+            try:
+                workspace_dir = workspace_dir_for_principal(
+                    target, record.owner_client_id, "shared"
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                raise PolicyError(
+                    "plan_invalid", "shared target workspace is invalid"
+                ) from exc
+            workspace_mode = "rw"
+        if workspace_dir:
+            workspace_scope = getattr(plan, "workspace_scope", None)
+            if workspace_scope is None:
+                workspace_scope = "shared" if record.kind == "shared" else "private"
+            settings["COMPUTEMCP_WORKSPACE_DIR"] = str(workspace_dir)
+            settings["COMPUTEMCP_WORKSPACE_MODE"] = str(workspace_mode or "rw")
+            settings["COMPUTEMCP_WORKSPACE_SCOPE"] = str(workspace_scope)
+        run_mode = getattr(plan, "run_mode", None) or getattr(
+            record, "run_mode", None
+        )
+        if run_mode == "headless":
+            command = tuple(
+                getattr(plan, "run_command", ())
+                or getattr(record, "run_command", ())
+                or ()
+            )
+            raw_env = (
+                getattr(plan, "run_env", ())
+                or getattr(record, "run_env", ())
+                or ()
+            )
+            if isinstance(raw_env, Mapping):
+                env_map = {str(k): str(v) for k, v in raw_env.items()}
+            else:
+                env_map = {str(k): str(v) for k, v in raw_env}
+            payload = {
+                "version": 1,
+                "argv": list(command),
+                "env": env_map,
+                "cwd": getattr(plan, "run_cwd", None)
+                or getattr(record, "run_cwd", None),
+            }
+            encoded = json.dumps(
+                payload, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            settings["COMPUTEMCP_RUN_MODE"] = "headless"
+            settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+                encoded
+            ).decode("ascii")
         for key, value in settings.items():
             if "\x00" in key or "\x00" in value or "\r" in value:
                 raise PolicyError(
@@ -3708,6 +3862,18 @@ class Gateway:
                 )
             except Exception:  # noqa: BLE001 - revoked/rebound fails closed
                 return None
+        raw_run_env = getattr(record, "run_env", ()) or ()
+        if isinstance(raw_run_env, Mapping):
+            run_env_input = {str(key): str(value) for key, value in raw_run_env.items()}
+        elif isinstance(raw_run_env, (tuple, list)) and all(
+            isinstance(item, (tuple, list)) and len(item) == 2
+            for item in raw_run_env
+        ):
+            run_env_input = {
+                str(item[0]): str(item[1]) for item in raw_run_env
+            }
+        else:
+            run_env_input = {}
         for overrides in override_variants:
             request = PlanInput(
                 principal=record.owner_client_id,
@@ -3720,6 +3886,20 @@ class Gateway:
                 root_mode=record.root_mode,
                 home=record.home,
                 request_id=record.request_id,
+                run_mode=getattr(record, "run_mode", None),
+                run_command=(
+                    tuple(getattr(record, "run_command", ()) or ())
+                    if getattr(record, "run_mode", None) == "headless"
+                    else None
+                ),
+                run_env=(
+                    run_env_input
+                    if getattr(record, "run_mode", None) == "headless"
+                    else None
+                ),
+                run_cwd=getattr(record, "run_cwd", None),
+                workspace_scope=getattr(record, "workspace_scope", None),
+                workspace_mode=getattr(record, "workspace_mode", None),
             )
             try:
                 candidate, _effective_request = self._resolve_plan_for_selector(
@@ -3743,6 +3923,20 @@ class Gateway:
                 != getattr(record, "deployment_id", None)
                 or getattr(candidate, "recipe_build_revision", None)
                 != getattr(record, "recipe_build_revision", None)
+                or getattr(candidate, "run_mode", None)
+                != getattr(record, "run_mode", None)
+                or tuple(getattr(candidate, "run_command", ()) or ())
+                != tuple(getattr(record, "run_command", ()) or ())
+                or tuple(getattr(candidate, "run_env", ()) or ())
+                != tuple(getattr(record, "run_env", ()) or ())
+                or getattr(candidate, "run_cwd", None)
+                != getattr(record, "run_cwd", None)
+                or getattr(candidate, "workspace_scope", None)
+                != getattr(record, "workspace_scope", None)
+                or getattr(candidate, "workspace_mode", None)
+                != getattr(record, "workspace_mode", None)
+                or getattr(candidate, "workspace_dir", None)
+                != getattr(record, "workspace_dir", None)
             ):
                 continue
             if is_preset_record and (
@@ -4002,6 +4196,12 @@ class Gateway:
             raise jobcore.SchedulerRejected("operator_action_required") from exc
         try:
             await self._require_stdout_stderr_capability(record.target)
+            if (
+                getattr(record, "run_mode", None) == "headless"
+                or getattr(record, "workspace_scope", None) is not None
+                or "COMPUTEMCP_WORKSPACE_DIR" in (record.settings or {})
+            ):
+                await self._require_headless_workspace_capability(record.target)
         except PolicyError as exc:
             raise jobcore.SchedulerRejected("operator_action_required") from exc
         # Re-check after every awaitable capability read and keep the path to
@@ -4397,6 +4597,8 @@ class Gateway:
     async def _managed_attach_dispatch(
         self, record: "jobcore.JobRecord"
     ) -> Mapping[str, Any] | None:
+        if getattr(record, "run_mode", None) == "headless":
+            return None
         if not self._managed_record_complete(record):
             log.debug(
                 "job %s: refusing managed attach without a complete binding",
@@ -4514,6 +4716,8 @@ class Gateway:
     async def _managed_detach_dispatch(
         self, record: "jobcore.JobRecord"
     ) -> bool:
+        if getattr(record, "run_mode", None) == "headless":
+            return True
         if not self._managed_record_complete(record):
             return False
         target_cfg = self.config.targets.get(record.target)
@@ -5677,6 +5881,11 @@ class Gateway:
         transport the same route connection carries one direct-tcpip forward per
         active job and the backend dials its local loopback endpoint.
         """
+        if getattr(record, "run_mode", None) == "headless":
+            raise PolicyError(
+                "headless_no_endpoint",
+                f"job {record.job_id!r} is headless and has no container endpoint",
+            )
         if record.state != jobcore.READY:
             # Only a job with a published, verified endpoint has a container to
             # dial; a queued or stopping job must not fall through to a stale
@@ -5905,6 +6114,11 @@ class Gateway:
     async def _job_connection_provider(self, name: str, job_id: str):
         """SessionManager job provider: (job dial target, job connection)."""
         record = self._job_record(name, job_id)
+        if getattr(record, "run_mode", None) == "headless":
+            raise PolicyError(
+                "headless_no_endpoint",
+                f"job {record.job_id!r} is headless and has no container endpoint",
+            )
         target = await self._job_dial_target(record)
         return target, await self._job_connection(record)
 
@@ -7358,6 +7572,13 @@ class Gateway:
         environment: str | None = None,
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
+        workspace_capable: bool | None = True,
     ) -> dict:
         if kind not in ("private", "shared"):
             raise PolicyError("invalid_request", "kind must be 'private' or 'shared'")
@@ -7392,6 +7613,12 @@ class Gateway:
                 resolution=resolution,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                run_mode=run_mode,
+                command=command,
+                env=env,
+                cwd=cwd,
+                workspace_scope=workspace_scope,
+                workspace_mode=workspace_mode,
             )
         )
         if kind == "shared" and not self._shared_use_allowed_for_principal(
@@ -7475,7 +7702,9 @@ class Gateway:
             plan.principal, physical_name
         ):
             active = active_shared[-1]
-            matches = self._shared_record_matches_plan(active, plan)
+            matches = self._shared_record_matches_plan(
+                active, plan, workspace_capable=workspace_capable
+            )
             shared_reuse = active.job_id if matches else False
             conflict = not matches
         if state_unavailable:
@@ -7571,6 +7800,20 @@ class Gateway:
         }
         if "queue_limits" in summary:
             result["queue_limits"] = summary["queue_limits"]
+        if getattr(plan, "run_mode", None) == "headless":
+            result["run_mode"] = "headless"
+        if getattr(plan, "workspace_scope", None) is not None:
+            result["workspace"] = {
+                "scope": plan.workspace_scope,
+                "mode": plan.workspace_mode,
+                "mount_path": "/computemcp/workspace",
+            }
+        elif getattr(plan, "kind", None) == "shared" and workspace_capable is True:
+            result["workspace"] = {
+                "scope": "shared",
+                "mode": "rw",
+                "mount_path": "/computemcp/workspace",
+            }
         result.update(
             {
                 "environment": plan.environment,
@@ -7600,6 +7843,13 @@ class Gateway:
         kind: str = "private",
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
+        workspace_capable: bool | None = True,
     ) -> dict:
         """Pure allocation preview: no connection, no allocation, no state change.
 
@@ -7625,6 +7875,13 @@ class Gateway:
                 kind=kind,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                run_mode=run_mode,
+                command=command,
+                env=env,
+                cwd=cwd,
+                workspace_scope=workspace_scope,
+                workspace_mode=workspace_mode,
+                workspace_capable=workspace_capable,
             )
         target = self._target(name)
         runtime = self.runtimes[name]
@@ -7641,11 +7898,23 @@ class Gateway:
                 kind=kind,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                run_mode=run_mode,
+                command=command,
+                env=env,
+                cwd=cwd,
+                workspace_scope=workspace_scope,
+                workspace_mode=workspace_mode,
+                workspace_capable=workspace_capable,
             )
         for key, value in (
             ("queue", queue),
             ("environment", environment),
             ("walltime", walltime),
+            ("run_mode", run_mode),
+            ("command", command),
+            ("env", env),
+            ("cwd", cwd),
+            ("workspace", workspace_scope),
         ):
             if value is not None:
                 raise PolicyError(
@@ -10006,6 +10275,7 @@ class Gateway:
 
             renew_task = asyncio.create_task(_renew_shared_lock())
             try:
+                workspace_capable = await self._workspace_capability_for_target(name)
                 existing = None
                 mismatched = None
                 for candidate in reversed(self._active_shared_records(name)):
@@ -10013,7 +10283,9 @@ class Gateway:
                     if current.state == jobcore.TERMINAL:
                         continue
                     if self._shared_record_matches_plan(
-                        current, preview_plan
+                        current,
+                        preview_plan,
+                        workspace_capable=workspace_capable,
                     ):
                         existing = current
                         break
@@ -10049,6 +10321,7 @@ class Gateway:
                 await self._require_environment_support(name, plan)
                 await self._require_build_manifest_support(name, plan)
                 await self._require_stdout_stderr_capability(name)
+                await self._require_headless_workspace_capability(name)
                 key = self._managed_plan_key(
                     target=name,
                     principal=client.client_id,
@@ -10162,6 +10435,12 @@ class Gateway:
         environment: str | None = None,
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
     ) -> dict:
         snapshot = self._policy_snapshot()
         resolution = None
@@ -10207,6 +10486,12 @@ class Gateway:
             resolution=resolution,
             supplied_fields=supplied_fields,
             raw_supplied=raw_supplied,
+            run_mode=run_mode,
+            command=command,
+            env=env,
+            cwd=cwd,
+            workspace_scope=workspace_scope,
+            workspace_mode=workspace_mode,
         )
         plan, effective_request = self._resolve_plan_for_selector(
             snapshot,
@@ -10219,6 +10504,11 @@ class Gateway:
         await self._require_environment_support(physical_name, plan)
         await self._require_build_manifest_support(physical_name, plan)
         await self._require_stdout_stderr_capability(physical_name)
+        if (
+            getattr(plan, "run_mode", None) == "headless"
+            or getattr(plan, "workspace_scope", None) is not None
+        ):
+            await self._require_headless_workspace_capability(physical_name)
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
@@ -10295,6 +10585,12 @@ class Gateway:
         set_overrides: Mapping[str, Any] | None = None,
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
+        run_mode: str | None = None,
+        command: object = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_scope: str | None = None,
+        workspace_mode: str | None = None,
     ) -> dict:
         """Reserve a quota slot, submit one private job, return it as pending.
 
@@ -10317,6 +10613,12 @@ class Gateway:
                 environment=environment,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                run_mode=run_mode,
+                command=command,
+                env=env,
+                cwd=cwd,
+                workspace_scope=workspace_scope,
+                workspace_mode=workspace_mode,
             )
         target = self._target(name)
         if not self._is_multijob(target):
@@ -10337,6 +10639,12 @@ class Gateway:
             environment=environment,
             supplied_fields=supplied_fields,
             raw_supplied=raw_supplied,
+            run_mode=run_mode,
+            command=command,
+            env=env,
+            cwd=cwd,
+            workspace_scope=workspace_scope,
+            workspace_mode=workspace_mode,
         )
 
     def list_jobs(
@@ -10417,18 +10725,206 @@ class Gateway:
         record = manager.store.load_record(job_id)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_seconds
-        while record.state not in (jobcore.READY, jobcore.TERMINAL):
+
+        def _wait_done(rec: "jobcore.JobRecord") -> bool:
+            if rec.state == jobcore.TERMINAL:
+                return True
+            return (
+                getattr(rec, "run_mode", None) != "headless"
+                and rec.state == jobcore.READY
+            )
+
+        while not _wait_done(record):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             record = await self.refresh_job_if_stale(job_id)
-            if record.state in (jobcore.READY, jobcore.TERMINAL):
+            if _wait_done(record):
                 break
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             await asyncio.sleep(min(self.job_poll_interval, remaining))
         return record
+
+    async def job_logs(
+        self, client: Client, job_id: str, *, stream: str = "both"
+    ) -> dict[str, Any]:
+        """Return a bounded, sanitized tail of a headless job's Slurm logs.
+
+        The helper reads only the fixed per-job state directory and returns at
+        most 32 KiB per stream plus a small result summary.  Missing logs are
+        reported as unavailable instead of protocol errors so an agent can
+        distinguish a pending job from a failed one.
+        """
+        if stream not in ("both", "stdout", "stderr"):
+            raise PolicyError(
+                "invalid_request", "stream must be 'both', 'stdout' or 'stderr'"
+            )
+        record = self._authorized_job(client, job_id)
+        if getattr(record, "run_mode", None) != "headless":
+            raise PolicyError(
+                "invalid_request", "job logs are available for headless jobs only"
+            )
+        result: dict[str, Any] = {
+            "job_id": record.job_id,
+            "target": record.target,
+            "run_mode": "headless",
+            "state": record.state,
+            "scheduler_state": record.scheduler_state,
+            "terminal_reason": record.terminal_reason,
+            "slurm_job_id": record.slurm_job_id,
+            "available": False,
+            "code": "",
+            "stdout": "",
+            "stderr": "",
+            "stdout_present": False,
+            "stderr_present": False,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "result": None,
+        }
+        if stream == "stdout":
+            result.pop("stderr")
+            result.pop("stderr_present")
+            result.pop("stderr_truncated")
+        elif stream == "stderr":
+            result.pop("stdout")
+            result.pop("stdout_present")
+            result.pop("stdout_truncated")
+        if not isinstance(record.slurm_job_id, str) or not record.slurm_job_id:
+            result["code"] = "job_not_started"
+            return result
+        if not self._record_is_managed(record) or not self._managed_record_complete(record):
+            result["code"] = "incomplete_binding"
+            return result
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            result["code"] = "target_mismatch"
+            return result
+        try:
+            helper = await self._transport_capability_dict(target_cfg)
+        except Exception:
+            result["code"] = "logs_unavailable"
+            return result
+        if not (
+            self._helper_supports(helper, "headless_jobs_v1")
+            and self._helper_supports(helper, "target_workspace_v1")
+        ):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support headless job logs",
+            )
+        transport = self._slurm_transport()
+        lifecycle = getattr(transport, "lifecycle", None)
+        if not callable(lifecycle):
+            result["code"] = "logs_unavailable"
+            return result
+        from .bundle import LifecycleRequest
+
+        request_id = "logs-" + uuid.uuid4().hex
+        try:
+            outcome = lifecycle(
+                target_cfg,
+                LifecycleRequest(
+                    request_id=request_id,
+                    op="OBSERVE",
+                    plan_digest=record.plan_digest,
+                    managed_job_id=record.job_id,
+                    scheduler_id=record.slurm_job_id,
+                    partition=record.partition,
+                    cluster=record.cluster,
+                    site_user=(
+                        target_cfg.user
+                        if isinstance(target_cfg.user, str)
+                        else None
+                    ),
+                    settings_path=record.settings_path,
+                    include_logs=True,
+                ),
+                timeout=30.0,
+            )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception as exc:  # noqa: BLE001 - fail closed, no raw output
+            log.warning(
+                "job %s: log read failed: %s",
+                record.job_id,
+                type(exc).__name__,
+            )
+            result["code"] = "logs_unavailable"
+            return result
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status != "ok":
+            result["code"] = code or status or "logs_unavailable"
+            return result
+        records = getattr(outcome, "records", ()) or ()
+        if len(records) != 1 or not isinstance(records[0], Mapping):
+            result["code"] = "malformed_logs_response"
+            return result
+        raw = records[0]
+
+        def _text(name: str) -> str:
+            value = raw.get(name, "")
+            if not isinstance(value, str) or len(value) > 65536:
+                return ""
+            return value
+
+        stdout_text = _text("stdout")
+        stderr_text = _text("stderr")
+        raw_result = raw.get("result")
+        clean_result = None
+        if isinstance(raw_result, Mapping):
+            clean_result = {}
+            for key in (
+                "version",
+                "job_id",
+                "slurm_job_id",
+                "exit_code",
+                "state",
+                "finished_at",
+            ):
+                value = raw_result.get(key)
+                if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                    if isinstance(value, str) and len(value) > 256:
+                        continue
+                    clean_result[key] = value
+            if not clean_result:
+                clean_result = None
+        stdout_present = raw.get("stdout_present") is True
+        stderr_present = raw.get("stderr_present") is True
+        if stream == "stdout":
+            selected_available = stdout_present
+        elif stream == "stderr":
+            selected_available = stderr_present
+        else:
+            selected_available = bool(
+                stdout_present or stderr_present or clean_result is not None
+            )
+        result.update(
+            {
+                "available": selected_available,
+                "stdout": stdout_text,
+                "stderr": stderr_text,
+                "stdout_present": stdout_present,
+                "stderr_present": stderr_present,
+                "stdout_truncated": raw.get("stdout_truncated") is True,
+                "stderr_truncated": raw.get("stderr_truncated") is True,
+                "result": clean_result,
+            }
+        )
+        if stream == "stdout":
+            result.pop("stderr", None)
+            result.pop("stderr_present", None)
+            result.pop("stderr_truncated", None)
+        elif stream == "stderr":
+            result.pop("stdout", None)
+            result.pop("stdout_present", None)
+            result.pop("stdout_truncated", None)
+        if not result["available"]:
+            result["code"] = "logs_not_created"
+        return result
 
     async def _cleanup_job_resources(
         self, job_id: str, reason: str, *, detach: bool = True
@@ -10447,7 +10943,11 @@ class Gateway:
             if self.job_store is not None:
                 with contextlib.suppress(Exception):
                     record = self.job_store.try_load_record(job_id)
-            if record is not None and self._record_is_managed(record):
+            if (
+                record is not None
+                and self._record_is_managed(record)
+                and getattr(record, "run_mode", None) != "headless"
+            ):
                 with contextlib.suppress(Exception):
                     await self._managed_detach_dispatch(record)
         with contextlib.suppress(Exception):
@@ -10489,6 +10989,11 @@ class Gateway:
         record = self._authorized_job(client, job_id, admin_control=True)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
+        if getattr(record, "run_mode", None) == "headless":
+            raise PolicyError(
+                "headless_no_endpoint",
+                f"job {job_id!r} is headless and has no relay to detach",
+            )
         if record.state != jobcore.READY:
             raise web.HTTPConflict(
                 text=f"job {job_id!r} is not ready (state {record.state})"
@@ -10654,6 +11159,8 @@ class Gateway:
             "stdout_stderr_separated": False,
             "test_only_estimate": False,
             "build_manifest_v2": False,
+            "headless_jobs_v1": False,
+            "target_workspace_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -10711,6 +11218,12 @@ class Gateway:
                 is True,
                 "build_manifest_v2": getattr(caps, "build_manifest_v2", False)
                 is True,
+                "headless_jobs_v1": getattr(caps, "headless_jobs_v1", False)
+                is True,
+                "target_workspace_v1": getattr(
+                    caps, "target_workspace_v1", False
+                )
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -10740,6 +11253,11 @@ class Gateway:
             raw["environment_support"] = bool(
                 getattr(caps, "environment_support", False)
             )
+        for capability_key in ("headless_jobs_v1", "target_workspace_v1"):
+            if capability_key not in raw:
+                raw[capability_key] = (
+                    getattr(caps, capability_key, False) is True
+                )
         parser_versions = raw.get("parser_versions")
         raw["parser_versions"] = (
             dict(parser_versions)
@@ -10800,6 +11318,25 @@ class Gateway:
                 "update the installed helper before managed results",
             )
 
+    async def _require_headless_workspace_capability(self, name: str) -> None:
+        """Require a helper that understands headless jobs and workspaces."""
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
+        helper = await self._transport_capability_dict(target)
+        if not (
+            self._helper_supports(helper, "headless_jobs_v1")
+            and self._helper_supports(helper, "target_workspace_v1")
+        ):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support headless jobs or target "
+                "workspaces; update the installed helper first",
+            )
+
     @staticmethod
     def _settings_require_build_manifest_v2(
         settings: Mapping[str, Any] | None,
@@ -10851,6 +11388,8 @@ class Gateway:
             "available": bool(helper.get("available")),
             "reason": helper.get("reason"),
             "environment_support": bool(helper.get("environment_support")),
+            "headless_jobs_v1": bool(helper.get("headless_jobs_v1")),
+            "target_workspace_v1": bool(helper.get("target_workspace_v1")),
         }
         return payload
 
@@ -10983,6 +11522,96 @@ class Gateway:
             raise web.HTTPBadRequest(text="'clean_home' must be a string")
         return value
 
+    @staticmethod
+    def _parse_run_body(body: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate the additive headless/workspace wire fields.
+
+        Policy still performs canonical validation and authorization; this
+        layer only rejects wrong JSON shapes and unknown workspace keys early.
+        """
+        result: dict[str, Any] = {
+            "run_mode": None,
+            "command": None,
+            "env": None,
+            "cwd": None,
+            "workspace_scope": None,
+            "workspace_mode": None,
+        }
+        if "run_mode" in body:
+            value = body.get("run_mode")
+            if value is not None and (
+                not isinstance(value, str)
+                or value not in ("interactive", "headless")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "run_mode must be 'interactive' or 'headless'",
+                )
+            result["run_mode"] = value
+        if "command" in body:
+            value = body.get("command")
+            if value is not None and not isinstance(value, (str, list)):
+                raise PolicyError(
+                    "invalid_request",
+                    "command must be a string or argv list",
+                )
+            if isinstance(value, list) and any(
+                not isinstance(item, str) for item in value
+            ):
+                raise PolicyError(
+                    "invalid_request", "command argv must contain strings"
+                )
+            result["command"] = value
+        if "env" in body:
+            value = body.get("env")
+            if value is not None and not isinstance(value, Mapping):
+                raise PolicyError(
+                    "invalid_request", "env must be an object of strings"
+                )
+            if isinstance(value, Mapping) and any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in value.items()
+            ):
+                raise PolicyError(
+                    "invalid_request", "env must map strings to strings"
+                )
+            result["env"] = dict(value) if isinstance(value, Mapping) else None
+        if "cwd" in body:
+            value = body.get("cwd")
+            if value is not None and not isinstance(value, str):
+                raise PolicyError("invalid_request", "cwd must be a string")
+            result["cwd"] = value
+        if "workspace" in body:
+            value = body.get("workspace")
+            if value is None:
+                pass
+            elif not isinstance(value, Mapping):
+                raise PolicyError(
+                    "invalid_request", "workspace must be an object"
+                )
+            else:
+                unknown = set(value) - {"scope", "mode"}
+                if unknown:
+                    raise PolicyError(
+                        "invalid_request",
+                        "workspace accepts only scope and mode",
+                    )
+                scope = value.get("scope")
+                mode = value.get("mode")
+                if (
+                    not isinstance(scope, str)
+                    or not isinstance(mode, str)
+                    or scope not in ("private", "shared")
+                    or mode not in ("ro", "rw")
+                ):
+                    raise PolicyError(
+                        "invalid_request",
+                        "workspace requires scope private/shared and mode ro/rw",
+                    )
+                result["workspace_scope"] = scope
+                result["workspace_mode"] = mode
+        return result
+
     async def h_connect(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
@@ -11050,6 +11679,22 @@ class Gateway:
             await self.refresh_target(name, overrides=overrides, client=client)
         )
 
+    async def _workspace_capability_for_target(
+        self, name: str
+    ) -> bool | None:
+        target = self.config.targets.get(name)
+        if target is None:
+            return None
+        try:
+            helper = await self._transport_capability_dict(target)
+        except Exception:  # noqa: BLE001 - unknown capability fails closed
+            return None
+        if helper.get("available") is not True:
+            return None
+        return self._helper_supports(
+            helper, "headless_jobs_v1"
+        ) and self._helper_supports(helper, "target_workspace_v1")
+
     async def h_preview(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
@@ -11086,6 +11731,11 @@ class Gateway:
                     "root_mode",
                     "clean_home",
                     "kind",
+                    "run_mode",
+                    "command",
+                    "env",
+                    "cwd",
+                    "workspace",
                 },
             )
             overrides = self._parse_managed_overrides(body)
@@ -11116,6 +11766,18 @@ class Gateway:
                 raise PolicyError(
                     "invalid_request", "kind must be 'private' or 'shared'"
                 )
+            if kind == "shared" and any(
+                key in body
+                for key in ("run_mode", "command", "env", "cwd", "workspace")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "run/workspace fields are not permitted for shared jobs",
+                )
+            run_fields = self._parse_run_body(body)
+            workspace_capable: bool | None = True
+            if kind == "shared":
+                workspace_capable = await self._workspace_capability_for_target(name)
             result = self.preview_target(
                 name,
                 overrides=overrides or None,
@@ -11128,7 +11790,21 @@ class Gateway:
                 kind=kind,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                workspace_capable=workspace_capable,
+                **run_fields,
             )
+            audit_run_mode = result.get("run_mode")
+            if audit_run_mode not in ("interactive", "headless"):
+                audit_run_mode = run_fields.get("run_mode")
+            if audit_run_mode not in ("interactive", "headless"):
+                audit_run_mode = None
+            audit_workspace = None
+            raw_ws = result.get("workspace")
+            if isinstance(raw_ws, Mapping):
+                ws_scope = raw_ws.get("scope")
+                ws_mode = raw_ws.get("mode")
+                if ws_scope in ("private", "shared") and ws_mode in ("ro", "rw"):
+                    audit_workspace = {"scope": ws_scope, "mode": ws_mode}
             self._audit_success(
                 request,
                 queue=result.get("queue"),
@@ -11137,6 +11813,8 @@ class Gateway:
                 plan_digest=result.get("plan_digest"),
                 policy_revision=result.get("policy_revision"),
                 resources=result.get("resources"),
+                run_mode=audit_run_mode,
+                workspace=audit_workspace,
             )
             return _bounded_json_response(
                 result, correlation_id=request.get("correlation_id")
@@ -11246,6 +11924,13 @@ class Gateway:
                 environment=environment,
             )
             job = result.get("job") if isinstance(result.get("job"), Mapping) else {}
+            audit_workspace = None
+            raw_ws = (job or {}).get("workspace")
+            if isinstance(raw_ws, Mapping):
+                ws_scope = raw_ws.get("scope")
+                ws_mode = raw_ws.get("mode")
+                if ws_scope in ("private", "shared") and ws_mode in ("ro", "rw"):
+                    audit_workspace = {"scope": ws_scope, "mode": ws_mode}
             self._audit_success(
                 request,
                 queue=(job or {}).get("queue"),
@@ -11254,6 +11939,7 @@ class Gateway:
                 policy_revision=(job or {}).get("policy_revision"),
                 resources=(job or {}).get("resources"),
                 job_id=result.get("job_id"),
+                workspace=audit_workspace,
             )
             return _bounded_json_response(
                 result, correlation_id=request.get("correlation_id")
@@ -11318,6 +12004,11 @@ class Gateway:
                     "root_mode",
                     "clean_home",
                     "request_id",
+                    "run_mode",
+                    "command",
+                    "env",
+                    "cwd",
+                    "workspace",
                 },
             )
             overrides = self._parse_managed_overrides(body)
@@ -11350,6 +12041,7 @@ class Gateway:
                 raise PolicyError(
                     "invalid_request", "'request_id' must be a non-empty string"
                 )
+            run_fields = self._parse_run_body(body)
             result = await self.target_sbatch(
                 name,
                 client,
@@ -11363,7 +12055,22 @@ class Gateway:
                 environment=environment,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                **run_fields,
             )
+            audit_run_mode = result.get("run_mode")
+            if audit_run_mode not in ("interactive", "headless"):
+                audit_run_mode = run_fields.get("run_mode")
+            if audit_run_mode not in ("interactive", "headless"):
+                audit_run_mode = None
+            audit_workspace = None
+            raw_ws = result.get("workspace")
+            if isinstance(raw_ws, Mapping):
+                ws_scope = raw_ws.get("scope")
+                ws_mode = raw_ws.get("mode")
+                if ws_scope in ("private", "shared") and ws_mode in ("ro", "rw"):
+                    audit_workspace = {"scope": ws_scope, "mode": ws_mode}
+            elif result.get("kind") == "shared":
+                audit_workspace = {"scope": "shared", "mode": "rw"}
             self._audit_success(
                 request,
                 queue=result.get("queue"),
@@ -11373,6 +12080,8 @@ class Gateway:
                 policy_revision=result.get("policy_revision"),
                 resources=result.get("resources"),
                 job_id=result.get("job_id"),
+                run_mode=audit_run_mode,
+                workspace=audit_workspace,
             )
             return _bounded_json_response(
                 result, correlation_id=request.get("correlation_id")
@@ -11990,6 +12699,32 @@ class Gateway:
         target = request.query.get("target")
         await self.refresh_jobs_if_stale(client, target)
         return web.json_response({"jobs": self.list_jobs(client, target)})
+
+    async def h_job_logs(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        job_id = request.match_info["job_id"]
+        self._begin_audit(request, client, None, "job_logs")
+        stream = request.query.get("stream", "both")
+        try:
+            record = self._authorized_job(client, job_id)
+            request["audit_context"]["target"] = record.target
+            request["audit_context"]["job_id"] = record.job_id
+            result = await self.job_logs(client, record.job_id, stream=stream)
+        except PolicyError as exc:
+            if exc.code == "not_found":
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT) from None
+            raise
+        self._audit_success(
+            request,
+            outcome="unavailable" if not result.get("available") else "success",
+            code=str(result.get("code") or ""),
+            job_id=record.job_id,
+        )
+        return _bounded_json_response(
+            result,
+            correlation_id=request.get("correlation_id"),
+            ensure_ascii=False,
+        )
 
     async def h_get_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -13412,6 +14147,7 @@ class Gateway:
         router.add_post("/v1/jobs/{job_id}/detach", self.h_detach_job)
         router.add_post("/v1/jobs/{job_id}/release", self.h_release_job)
         router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
+        router.add_get("/v1/jobs/{job_id}/logs", self.h_job_logs)
         router.add_post("/v1/exec", self.h_exec)
         router.add_post("/v1/sessions", self.h_session_create)
         router.add_get("/v1/sessions", self.h_session_list)

@@ -306,6 +306,11 @@ case "$JOB_KIND" in
 esac
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 CLEAN_HOME="${COMPUTEMCP_CLEAN_HOME:-}"
+WORKSPACE_DIR="${COMPUTEMCP_WORKSPACE_DIR:-}"
+WORKSPACE_MODE="${COMPUTEMCP_WORKSPACE_MODE:-}"
+WORKSPACE_SCOPE="${COMPUTEMCP_WORKSPACE_SCOPE:-}"
+RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
+RUN_PAYLOAD="${COMPUTEMCP_RUN_PAYLOAD:-}"
 
 # --- Queue-local environment deployment identity (config v2) ----------------
 # A complete v2 identity is present when any core key is set; partial,
@@ -682,6 +687,191 @@ select_home() {
     export COMPUTEMCP_HOST_HOME="$HOST_HOME"
 }
 
+select_workspace() {
+    if [ -z "$WORKSPACE_DIR" ]; then
+        [ -z "$WORKSPACE_MODE" ] || {
+            echo "COMPUTEMCP_WORKSPACE_MODE requires COMPUTEMCP_WORKSPACE_DIR" >&2
+            exit 2
+        }
+        return 0
+    fi
+    if [ "$V2_ENV" != 1 ]; then
+        echo "COMPUTEMCP_WORKSPACE_DIR requires a config v2 environment" >&2
+        exit 2
+    fi
+    case "$WORKSPACE_MODE" in
+        ro|rw) ;;
+        *)
+            echo "Invalid COMPUTEMCP_WORKSPACE_MODE: $WORKSPACE_MODE" >&2
+            exit 2
+            ;;
+    esac
+    local HOME_ENV_BASE="${COMPUTEMCP_HOME_BASE:-}"
+    [ -n "$HOME_ENV_BASE" ] || {
+        echo "COMPUTEMCP_HOME_BASE is required for a workspace mount" >&2
+        exit 2
+    }
+    if [ -z "$WORKSPACE_SCOPE" ]; then
+        if [ "$JOB_KIND" = shared ]; then
+            WORKSPACE_SCOPE=shared
+        else
+            WORKSPACE_SCOPE=private
+        fi
+    fi
+    case "$WORKSPACE_SCOPE" in
+        private|shared) ;;
+        *)
+            echo "Invalid COMPUTEMCP_WORKSPACE_SCOPE: $WORKSPACE_SCOPE" >&2
+            exit 2
+            ;;
+    esac
+    local RESOLVED
+    RESOLVED="$(python3 - "$WORKSPACE_DIR" "$WORKSPACE_MODE" "$WORKSPACE_SCOPE" "$JOB_KIND" \
+        "$CLIENT_ID" "$QUEUE" "$ENVIRONMENT" "$HOME_ENV_BASE" \
+        "$STORAGE_ROOT" "$ENVIRONMENT_DIR" "$STATE_ROOT" \
+        "${COMPUTEMCP_HOST_HOME:-}" "$SYSTEM" "${COMPUTEMCP_BUNDLE_DIR:-}" <<'PYWS'
+import os
+import re
+import sys
+
+(
+    workspace_dir,
+    workspace_mode,
+    workspace_scope,
+    kind,
+    client,
+    queue,
+    environment,
+    home_base,
+    storage_root,
+    environment_dir,
+    state_root,
+    host_home,
+    system,
+    bundle_dir,
+) = sys.argv[1:15]
+
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+def fail(message):
+    sys.stderr.write("invalid workspace layout: %s\n" % message)
+    raise SystemExit(2)
+
+
+def safe(value, what):
+    if (
+        not value
+        or len(value) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.startswith("/")
+        or not PATH_RE.match(value)
+    ):
+        fail("invalid %s" % what)
+    if value != "/" and (
+        value.endswith("/")
+        or "//" in value
+        or any(part in ("", ".", "..") for part in value.split("/")[1:])
+    ):
+        fail("invalid %s" % what)
+    return value
+
+
+def contains(base, path):
+    if base == "/":
+        return path.startswith("/")
+    return path == base or path.startswith(base + "/")
+
+
+def overlaps(a, b):
+    return contains(a, b) or contains(b, a)
+
+
+safe(workspace_dir, "workspace dir")
+safe(home_base, "home base")
+safe(storage_root, "storage root")
+safe(environment_dir, "environment dir")
+safe(state_root, "state root")
+if workspace_mode not in ("ro", "rw"):
+    fail("invalid workspace mode")
+if kind not in ("private", "shared"):
+    fail("invalid job kind")
+if workspace_scope not in ("private", "shared"):
+    fail("invalid workspace scope")
+if kind == "shared" and workspace_scope != "shared":
+    fail("shared jobs require the shared workspace scope")
+if kind == "private":
+    if not client or client in (".", "..") or not COMPONENT.match(client):
+        fail("invalid client id")
+if not COMPONENT.match(queue) or not COMPONENT.match(environment):
+    fail("invalid queue or environment")
+suffix = "/queues/%s/environments/%s" % (queue, environment)
+if not home_base.endswith(suffix):
+    fail("home base does not match the deployment identity")
+target_root = home_base[: -len(suffix)]
+expected_root = target_root + "/workspaces"
+if workspace_scope == "shared":
+    expected = expected_root + "/shared"
+else:
+    expected = expected_root + "/agents/" + client
+if workspace_dir != expected:
+    fail("workspace dir does not match the target workspace layout")
+for forbidden in (
+    storage_root,
+    environment_dir,
+    state_root,
+    storage_root + "/bundle",
+    storage_root + "/" + system + "/state",
+    bundle_dir,
+):
+    if not forbidden:
+        continue
+    safe(forbidden, "protected path")
+    if overlaps(workspace_dir, forbidden) or overlaps(expected_root, forbidden):
+        fail("workspace overlaps a protected path")
+if host_home:
+    safe(host_home, "host home")
+    if overlaps(workspace_dir, host_home):
+        fail("workspace overlaps the host home")
+
+# Create the leaf with no-symlink checks below the already-validated target
+# root; never delete or recursively change existing content.
+current = target_root
+try:
+    st = os.lstat(current)
+except FileNotFoundError:
+    fail("target home root is missing")
+if os.path.islink(current) or not os.path.isdir(current):
+    fail("target home root is not a directory")
+if workspace_scope == "shared":
+    rel = ["workspaces", "shared"]
+else:
+    rel = ["workspaces", "agents", client]
+for part in rel:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        fail("refusing symlink in workspace path: " + current)
+    try:
+        os.mkdir(current, 0o700)
+    except FileExistsError:
+        if os.path.islink(current) or not os.path.isdir(current):
+            fail("workspace path component is not a directory: " + current)
+    try:
+        os.chmod(current, 0o700)
+    except OSError:
+        fail("cannot set workspace permissions: " + current)
+if current != workspace_dir:
+    fail("workspace path mismatch")
+print(workspace_dir)
+PYWS
+)" || exit 2
+    WORKSPACE_DIR="$RESOLVED"
+    export COMPUTEMCP_WORKSPACE_DIR="$WORKSPACE_DIR"
+    export COMPUTEMCP_WORKSPACE_MODE="$WORKSPACE_MODE"
+    export COMPUTEMCP_WORKSPACE_SCOPE="$WORKSPACE_SCOPE"
+}
+
 # Re-export the resolved layout so computemcp-container.sh uses the same paths
 # on the login node and the compute node.
 export COMPUTEMCP_SYSTEM="$SYSTEM"
@@ -702,6 +892,10 @@ export COMPUTEMCP_JOB_KIND="$JOB_KIND"
 export COMPUTEMCP_CLIENT_ID="$CLIENT_ID"
 export COMPUTEMCP_CLEAN_HOME="$CLEAN_HOME"
 export COMPUTEMCP_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
+[ -z "$WORKSPACE_DIR" ] || export COMPUTEMCP_WORKSPACE_DIR="$WORKSPACE_DIR"
+[ -z "$WORKSPACE_MODE" ] || export COMPUTEMCP_WORKSPACE_MODE="$WORKSPACE_MODE"
+[ -z "$RUN_MODE" ] || export COMPUTEMCP_RUN_MODE="$RUN_MODE"
+[ -z "$RUN_PAYLOAD" ] || export COMPUTEMCP_RUN_PAYLOAD="$RUN_PAYLOAD"
 if [ "$V2_ENV" = 1 ]; then
     export COMPUTEMCP_QUEUE="$QUEUE"
     export COMPUTEMCP_ENVIRONMENT="$ENVIRONMENT"
@@ -1579,6 +1773,20 @@ fi
 
 ensure_container() {
     runtime_tool
+    if [ "$RUN_MODE" = headless ]; then
+        if [ "$ROOT_MODE" = clean ]; then
+            [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+            COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" prepare-run
+            return 0
+        fi
+        [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+        if [ "$COMPUTE_BUILD" = 1 ] && container_missing; then
+            echo "Runtime artifact missing; it will be prepared on the compute node (build-location = compute)." >&2
+            return 0
+        fi
+        COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" prepare-run
+        return 0
+    fi
     resolve_ssh_key
     if [ "$ROOT_MODE" = clean ]; then
         [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
@@ -1654,6 +1862,13 @@ write_settings() {
         printf 'export COMPUTEMCP_SRUN_ARGS=%q\n' "${COMPUTEMCP_SRUN_ARGS:-}"
         printf 'export COMPUTEMCP_PROVISION_ENV=%q\n' "${COMPUTEMCP_PROVISION_ENV:-}"
         printf 'export COMPUTEMCP_HOME_BASE=%q\n' "${COMPUTEMCP_HOME_BASE:-}"
+        if [ -n "$WORKSPACE_DIR" ]; then
+            printf 'export COMPUTEMCP_WORKSPACE_DIR=%q\n' "$WORKSPACE_DIR"
+            printf 'export COMPUTEMCP_WORKSPACE_MODE=%q\n' "$WORKSPACE_MODE"
+            printf 'export COMPUTEMCP_WORKSPACE_SCOPE=%q\n' "$WORKSPACE_SCOPE"
+        fi
+        [ -z "$RUN_MODE" ] || printf 'export COMPUTEMCP_RUN_MODE=%q\n' "$RUN_MODE"
+        [ -z "$RUN_PAYLOAD" ] || printf 'export COMPUTEMCP_RUN_PAYLOAD=%q\n' "$RUN_PAYLOAD"
         if [ "$V2_ENV" = 1 ]; then
             printf 'export COMPUTEMCP_QUEUE=%q\n' "$QUEUE"
             printf 'export COMPUTEMCP_ENVIRONMENT=%q\n' "$ENVIRONMENT"
@@ -1682,6 +1897,7 @@ write_settings() {
 prepare_allocation() {
     apply_provision_env
     select_home
+    select_workspace
     export COMPUTEMCP_HOST_HOME="$HOST_HOME"
     ensure_container
     printf '%s\n' slurm > "$STATE/mode"
@@ -1702,6 +1918,7 @@ prepare_allocation() {
 submit_allocation() {
     apply_provision_env
     select_home
+    select_workspace
     export COMPUTEMCP_HOST_HOME="$HOST_HOME"
     ensure_container
     printf '%s\n' slurm > "$STATE/mode"

@@ -195,7 +195,18 @@ BASE_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_WAIT_SECONDS",
     }
 )
-MANAGED_SETTINGS_ALLOWED_KEYS = BASE_SETTINGS_KEYS | ENVIRONMENT_SETTINGS_KEYS
+FEATURE_SETTINGS_KEYS = frozenset(
+    {
+        "COMPUTEMCP_WORKSPACE_DIR",
+        "COMPUTEMCP_WORKSPACE_MODE",
+        "COMPUTEMCP_WORKSPACE_SCOPE",
+        "COMPUTEMCP_RUN_MODE",
+        "COMPUTEMCP_RUN_PAYLOAD",
+    }
+)
+MANAGED_SETTINGS_ALLOWED_KEYS = (
+    BASE_SETTINGS_KEYS | ENVIRONMENT_SETTINGS_KEYS | FEATURE_SETTINGS_KEYS
+)
 _V2_IDENTITY_KEYS = (
     "COMPUTEMCP_QUEUE",
     "COMPUTEMCP_ENVIRONMENT",
@@ -1046,6 +1057,9 @@ def sanitize_environment_settings(
         "COMPUTEMCP_SANDBOX_DIR",
         "COMPUTEMCP_HOME_BASE",
         "COMPUTEMCP_CLEAN_IMAGE",
+        "COMPUTEMCP_WORKSPACE_DIR",
+        "COMPUTEMCP_WORKSPACE_SCOPE",
+        "COMPUTEMCP_RUN_PAYLOAD",
     )
     for key in protected:
         if key in result:
@@ -1456,6 +1470,8 @@ class BundleManifest:
     stdout_stderr_separated: bool = False
     test_only_estimate: bool = False
     build_manifest_v2: bool = False
+    headless_jobs_v1: bool = False
+    target_workspace_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1668,6 +1684,20 @@ def _parse_manifest_mapping(
     )
     test_only_estimate = _required_current_bool("test_only_estimate")
     build_manifest_v2 = _required_current_bool("build_manifest_v2")
+    def _optional_deployed_bool(key: str) -> bool:
+        if names is not None:
+            return _required_current_bool(key)
+        if key not in raw:
+            return False
+        value = raw.get(key)
+        if type(value) is not bool:
+            raise BundleError(
+                f"bundle {source!r} manifest capability {key!r} must be a boolean"
+            )
+        return value
+
+    headless_jobs_v1 = _optional_deployed_bool("headless_jobs_v1")
+    target_workspace_v1 = _optional_deployed_bool("target_workspace_v1")
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1707,6 +1737,8 @@ def _parse_manifest_mapping(
         "stdout_stderr_separated",
         "test_only_estimate",
         "build_manifest_v2",
+        "headless_jobs_v1",
+        "target_workspace_v1",
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1733,6 +1765,8 @@ def _parse_manifest_mapping(
         stdout_stderr_separated=stdout_stderr_separated,
         test_only_estimate=test_only_estimate,
         build_manifest_v2=build_manifest_v2,
+        headless_jobs_v1=headless_jobs_v1,
+        target_workspace_v1=target_workspace_v1,
         parser_versions=parser_versions,
     )
 
@@ -2602,6 +2636,9 @@ class LifecycleRequest:
     # Additive OBSERVE binding-recovery lookback (seconds); omitted when the
     # operator keeps the historical one-day default.
     accounting_lookback_seconds: int | None = None
+    # Additive headless log read request on OBSERVE (bounded tail of Slurm
+    # stdout/stderr and result.json from the protected job state directory).
+    include_logs: bool = False
 
 
 @dataclass(frozen=True)
@@ -2651,6 +2688,8 @@ class CapabilitySet:
     stdout_stderr_separated: bool = False
     test_only_estimate: bool = False
     build_manifest_v2: bool = False
+    headless_jobs_v1: bool = False
+    target_workspace_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -2686,6 +2725,8 @@ class CapabilitySet:
             "stdout_stderr_separated": self.stdout_stderr_separated,
             "test_only_estimate": self.test_only_estimate,
             "build_manifest_v2": self.build_manifest_v2,
+            "headless_jobs_v1": self.headless_jobs_v1,
+            "target_workspace_v1": self.target_workspace_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -3158,15 +3199,28 @@ def _build_lifecycle_payload(
     accounting_lookback_seconds = _validate_accounting_lookback(
         request.accounting_lookback_seconds
     )
+    include_logs = request.include_logs
+    if type(include_logs) is not bool:
+        raise _RequestRejected("invalid_request")
     timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
         if (
             request.sbatch_argv is not None
             or request.sbatch_script is not None
             or request.settings is not None
-            or request.settings_path is not None
             or timeout_s is not None
         ):
+            raise _RequestRejected("unknown_field")
+        if include_logs:
+            if op != "OBSERVE":
+                raise _RequestRejected("unknown_field")
+            if (
+                request.settings_path is None
+                or scheduler_id is None
+                or managed_job_id is None
+            ):
+                raise _RequestRejected("missing_required_filter")
+        elif request.settings_path is not None:
             raise _RequestRejected("unknown_field")
         if op != "OBSERVE" and accounting_lookback_seconds is not None:
             raise _RequestRejected("unknown_field")
@@ -3178,7 +3232,7 @@ def _build_lifecycle_payload(
                 raise _RequestRejected("missing_required_filter")
         elif scheduler_id is None:
             raise _RequestRejected("missing_required_filter")
-        return {
+        payload = {
             "protocol_version": HELPER_PROTOCOL_VERSION,
             "request_id": request.request_id,
             "op": op,
@@ -3191,6 +3245,13 @@ def _build_lifecycle_payload(
             "site_user": site_user_extra,
             "accounting_lookback_seconds": accounting_lookback_seconds,
         }
+        if include_logs:
+            settings_path = _validate_managed_path_bundle(
+                request.settings_path, "invalid_settings_path"
+            )
+            payload["include_logs"] = True
+            payload["settings_path"] = settings_path
+        return payload
     if request.sbatch_argv is not None or request.sbatch_script is not None:
         if op != "SUBMIT":
             raise _RequestRejected("unknown_field")
@@ -3807,6 +3868,8 @@ class TransportClient:
             stdout_stderr_separated=manifest.stdout_stderr_separated,
             test_only_estimate=manifest.test_only_estimate,
             build_manifest_v2=manifest.build_manifest_v2,
+            headless_jobs_v1=manifest.headless_jobs_v1,
+            target_workspace_v1=manifest.target_workspace_v1,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -4166,6 +4229,8 @@ class TransportClient:
                 stdout_stderr_separated=view.stdout_stderr_separated,
                 test_only_estimate=view.test_only_estimate,
                 build_manifest_v2=view.build_manifest_v2,
+                headless_jobs_v1=view.headless_jobs_v1,
+                target_workspace_v1=view.target_workspace_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view
@@ -4282,6 +4347,7 @@ class TransportClient:
                 "cluster",
                 "site_user",
                 "accounting_lookback_seconds",
+                "include_logs",
             }
             unknown_fields = sorted(
                 str(key)
@@ -4310,6 +4376,7 @@ class TransportClient:
                 accounting_lookback_seconds=request.get(
                     "accounting_lookback_seconds"
                 ),
+                include_logs=request.get("include_logs", False),
             )
         if not isinstance(request, LifecycleRequest):
             raise TypeError("lifecycle() requires a LifecycleRequest")

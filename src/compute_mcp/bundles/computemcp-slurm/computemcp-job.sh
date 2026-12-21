@@ -45,6 +45,78 @@ STATE="${COMPUTEMCP_STATE_DIR:?COMPUTEMCP_STATE_DIR is required}"
 CONTAINER_PORT="${COMPUTEMCP_CONTAINER_PORT:-0}"
 SSH_WAIT_SECONDS="${COMPUTEMCP_SSH_WAIT_SECONDS:-120}"
 
+if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
+    mkdir -p "$STATE"
+    HEADLESS_RESULT_WRITTEN=0
+    write_headless_result() {
+        local HEADLESS_RESULT_RC="$1"
+        python3 - "$STATE" "$HEADLESS_RESULT_RC" "$SLURM_JOB_ID" "${COMPUTEMCP_JOB_ID:-}" <<'PYRESULT'
+import json
+import os
+import sys
+import time
+
+state, rc_text, slurm_id, job_id = sys.argv[1:5]
+try:
+    rc = int(rc_text)
+except ValueError:
+    rc = 1
+result = {
+    "version": 1,
+    "job_id": job_id,
+    "slurm_job_id": slurm_id,
+    "exit_code": rc,
+    "state": "completed" if rc == 0 else "failed",
+    "finished_at": time.time(),
+}
+path = os.path.join(state, "result.json")
+tmp = "%s.tmp.%d" % (path, os.getpid())
+fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+try:
+    os.write(fd, json.dumps(result, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n")
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.replace(tmp, path)
+PYRESULT
+        HEADLESS_RESULT_WRITTEN=1
+    }
+    headless_exit_result() {
+        local RC=$?
+        trap - EXIT
+        if [ "${HEADLESS_RESULT_WRITTEN:-0}" != 1 ]; then
+            write_headless_result "$RC" || true
+        fi
+        exit "$RC"
+    }
+    trap headless_exit_result EXIT
+    HEADLESS_CHILD_PID=""
+    HEADLESS_SIGNAL_RC=""
+    HEADLESS_STARTED=0
+    headless_signal() {
+        local SIGNAL_NUM="$1"
+        trap '' TERM INT
+        HEADLESS_SIGNAL_RC=$((128 + SIGNAL_NUM))
+        if [ -n "$HEADLESS_CHILD_PID" ]; then
+            kill -TERM "$HEADLESS_CHILD_PID" 2>/dev/null || true
+            local WAIT_COUNT=0
+            while kill -0 "$HEADLESS_CHILD_PID" 2>/dev/null && [ "$WAIT_COUNT" -lt 50 ]; do
+                sleep 0.1
+                WAIT_COUNT=$((WAIT_COUNT + 1))
+            done
+            if kill -0 "$HEADLESS_CHILD_PID" 2>/dev/null; then
+                kill -KILL "$HEADLESS_CHILD_PID" 2>/dev/null || true
+            fi
+            wait "$HEADLESS_CHILD_PID" 2>/dev/null || true
+            HEADLESS_CHILD_PID=""
+        fi
+        write_headless_result "$HEADLESS_SIGNAL_RC"
+        exit "$HEADLESS_SIGNAL_RC"
+    }
+    trap 'headless_signal 15' TERM
+    trap 'headless_signal 2' INT
+fi
+
 # Resolve the bundle directory.  Slurm may copy this batch script into its spool
 # directory (e.g. JURECA /var/spool/parastation/jobs), so ``BASH_SOURCE`` points
 # at the spool copy where the sibling helpers do not exist.  The provisioning
@@ -137,7 +209,7 @@ unset _STALE_FILE
 # the same client/environment (or shared copy) is refused before any build or
 # container write; different clients have distinct lock paths and run safely in
 # parallel.  Clean deployments use disposable tmpfs writes and need no lock.
-if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; }; then
     WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
     WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
@@ -193,17 +265,39 @@ fi
 # name need not carry the Slurm id (and must not collide across co-located jobs).
 READY="$STATE/ready"
 STARTED=0
+HEADLESS_STARTED=0
 cleanup() {
     rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
         "$STATE/container.endpoint" 2>/dev/null || true
+    if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
+        kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
+        wait "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
+        HEADLESS_HEARTBEAT_PID=""
+    fi
     if [ "$STARTED" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop || true
+    elif [ "${HEADLESS_STARTED:-0}" = 1 ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
+        rm -f "$STATE/headless.cid" 2>/dev/null || true
     fi
     rm -f "$STATE/container.port" "$STATE/container.endpoint" \
         "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
 }
-trap cleanup EXIT
-trap 'exit 0' TERM INT
+cleanup_and_result() {
+    local RC=$?
+    trap - EXIT
+    cleanup || true
+    if [ "${HEADLESS_RESULT_WRITTEN:-0}" != 1 ]; then
+        write_headless_result "$RC" || true
+    fi
+    exit "$RC"
+}
+if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
+    trap cleanup_and_result EXIT
+else
+    trap cleanup EXIT
+    trap 'exit 0' TERM INT
+fi
 rm -f "$READY" 2>/dev/null || true
 
 # True when this node already has the runtime artifact a compute-node build
@@ -243,7 +337,7 @@ print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COM
 # settings file already exported COMPUTEMCP_SSH_PUBLIC_KEY (or the provision
 # helper's resolve_ssh_key fallback ran on the login node), so configure installs
 # the key.  The sandbox path falls back the same way as the other scripts.
-if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
+if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
     if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
         if ! docker_container_exists; then
             echo "Docker container missing; building and creating it on the compute node (build-location = compute)." >&2
@@ -265,6 +359,140 @@ if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_M
             bash "$CONTAINER_SCRIPT" configure
         fi
     fi
+fi
+
+# Headless one-shot execution: no sshd, no relay, no ready marker.  The
+# protected run payload was validated by the trusted helper; decode it into
+# NUL-delimited files in the per-job state directory and execute the command
+# through the runtime's one-shot path.  The container process inherits only
+# the explicit runtime environment built by computemcp-container.sh.
+if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
+    if [ "${COMPUTEMCP_JOB_KIND:-}" != private ]; then
+        echo "Headless jobs must be private." >&2
+        exit 2
+    fi
+    RUN_PAYLOAD="${COMPUTEMCP_RUN_PAYLOAD:-}"
+    if [ -z "$RUN_PAYLOAD" ]; then
+        echo "COMPUTEMCP_RUN_PAYLOAD is required for a headless job." >&2
+        exit 2
+    fi
+    mkdir -p "$STATE"
+    python3 - "$RUN_PAYLOAD" "$STATE" <<'PYRUN'
+import base64
+import json
+import os
+import sys
+
+payload_b64, state = sys.argv[1:3]
+try:
+    raw = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+    if len(raw) > 49152 or b"\x00" in raw:
+        raise ValueError("payload too large")
+    payload = json.loads(raw.decode("utf-8"))
+except Exception as exc:
+    raise SystemExit("invalid headless run payload: %s" % exc)
+if not isinstance(payload, dict) or set(payload) != {"version", "argv", "env", "cwd"}:
+    raise SystemExit("invalid headless run payload shape")
+if payload.get("version") != 1:
+    raise SystemExit("invalid headless run payload version")
+argv = payload.get("argv")
+env = payload.get("env")
+cwd = payload.get("cwd")
+if (
+    not isinstance(argv, list)
+    or not argv
+    or any(not isinstance(item, str) or not item or "\x00" in item or "\r" in item for item in argv)
+):
+    raise SystemExit("invalid headless argv")
+if not argv[0]:
+    raise SystemExit("invalid headless executable")
+if not isinstance(env, dict) or any(
+    not isinstance(key, str) or not isinstance(value, str)
+    for key, value in env.items()
+):
+    raise SystemExit("invalid headless env")
+if cwd is not None and not isinstance(cwd, str):
+    raise SystemExit("invalid headless cwd")
+
+
+def atomic_write(name, data):
+    path = os.path.join(state, name)
+    if os.path.islink(path):
+        raise SystemExit("refusing symlink: " + path)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+atomic_write("run.argv", b"".join(item.encode("utf-8") + b"\x00" for item in argv))
+atomic_write(
+    "run.env",
+    b"".join(
+        (key + "=" + value).encode("utf-8") + b"\x00"
+        for key, value in sorted(env.items())
+    ),
+)
+atomic_write("run.cwd", ((cwd or "") + "\n").encode("utf-8"))
+PYRUN
+    set +e
+    COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" prepare-run &
+    HEADLESS_CHILD_PID=$!
+    wait "$HEADLESS_CHILD_PID"
+    HEADLESS_RC=$?
+    HEADLESS_CHILD_PID=""
+    if [ -z "$HEADLESS_SIGNAL_RC" ] && [ "$HEADLESS_RC" -eq 0 ]; then
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+            if ! printf '%010d\n' "$(date +%s)" > "$STATE/headless-heartbeat"; then
+                echo "Failed to initialize headless heartbeat." >&2
+                HEADLESS_RC=1
+            else
+                (
+                    exec 5>&- 6>&- 7>&- 8>&-
+                    exec python3 - "$STATE/headless-heartbeat" <<'PYHEARTBEAT'
+import os
+import sys
+import time
+
+fd = os.open(sys.argv[1], os.O_WRONLY)
+try:
+    while True:
+        data = ("%010d\n" % int(time.time())).encode("ascii")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, data)
+        time.sleep(2)
+finally:
+    os.close(fd)
+PYHEARTBEAT
+                ) &
+                HEADLESS_HEARTBEAT_PID=$!
+            fi
+        fi
+        if [ "$HEADLESS_RC" -eq 0 ]; then
+            HEADLESS_STARTED=1
+            COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" run &
+            HEADLESS_CHILD_PID=$!
+            wait "$HEADLESS_CHILD_PID"
+            HEADLESS_RC=$?
+            HEADLESS_CHILD_PID=""
+            HEADLESS_STARTED=0
+        fi
+        if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
+            kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
+            wait "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
+            HEADLESS_HEARTBEAT_PID=""
+        fi
+    fi
+    if [ -n "$HEADLESS_SIGNAL_RC" ]; then
+        HEADLESS_RC="$HEADLESS_SIGNAL_RC"
+    fi
+    set -e
+    write_headless_result "$HEADLESS_RC"
+    exit "$HEADLESS_RC"
 fi
 
 # Start the container DIRECTLY on this batch node.  It must NOT run inside an

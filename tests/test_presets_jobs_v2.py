@@ -402,7 +402,7 @@ def test_schema4_roundtrip_restart_old_reader_and_malformed_rejected(
     with pytest.raises(jobs.JobError):
         JobRecord.from_dict(bad_parameters)
     future = copy.deepcopy(payload)
-    future["schema_version"] = 5
+    future["schema_version"] = 6
     with pytest.raises(jobs.JobError):
         JobRecord.from_dict(future)
     with pytest.raises(jobs.JobError):

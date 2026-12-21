@@ -5,7 +5,7 @@
 #
 # computeMCP container runtime dispatcher.
 #
-# Actions: build | configure | update | start | stop | shell | fingerprint | endpoint
+# Actions: build | configure | prepare-run | update | start | stop | shell | fingerprint | endpoint | run
 #
 # The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker).
 # Every path, name and resource comes from the COMPUTEMCP_* environment that
@@ -40,9 +40,9 @@ export PATH
 ACTION="${1:-start}"
 
 case "$ACTION" in
-    build|configure|update|start|stop|shell|fingerprint|endpoint) ;;
+    build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run) ;;
     *)
-        echo "Usage: bash $0 [build|configure|update|start|stop|shell|fingerprint|endpoint]" >&2
+        echo "Usage: bash $0 [build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run]" >&2
         exit 2
         ;;
 esac
@@ -242,6 +242,9 @@ BUILD_SETUP_DIGEST="${COMPUTEMCP_BUILD_SETUP_DIGEST:-}"
 BUILD_HELPER_REVISION="${COMPUTEMCP_BUILD_HELPER_REVISION:-}"
 JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
+WORKSPACE_DIR="${COMPUTEMCP_WORKSPACE_DIR:-}"
+WORKSPACE_MODE="${COMPUTEMCP_WORKSPACE_MODE:-rw}"
+RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
 # Configured limits of a Docker container: empty is not configured, 0 no limit.
@@ -624,7 +627,7 @@ if [ "$RUNTIME" = apptainer ]; then
     command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
     unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH
     case "$ACTION" in
-        build|configure|update|start) check_apptainer_prerequisites ;;
+        build|configure|update|start|run) check_apptainer_prerequisites ;;
     esac
 fi
 # ``0`` means "pick a free ephemeral port on this node"; a fixed value must be
@@ -719,6 +722,9 @@ PY
 }
 
 install_authorized_key() {
+    if [ "${COMPUTEMCP_SKIP_SSH_KEY:-0}" = 1 ]; then
+        return 0
+    fi
     [ -n "${COMPUTEMCP_SSH_PUBLIC_KEY:-}" ] || {
         echo 'COMPUTEMCP_SSH_PUBLIC_KEY is required to install the SSH key.' >&2
         return 1
@@ -1327,7 +1333,7 @@ if shadow.exists():
 
 for relative in ("root", "home/" + user, "usr/local/bin", "usr/libexec",
                  ".singularity.d/libs", "run", "computemcp-runtime",
-                 "computemcp-identity"):
+                 "computemcp-identity", "computemcp/workspace"):
     target(relative).mkdir(parents=True, exist_ok=True)
 
 write(shell.lstrip("/"), '''#!/bin/sh
@@ -1485,6 +1491,376 @@ clean_configure() {
     echo "Configured clean base $CLEAN_IMAGE; digest recorded." >&2
 }
 
+validate_workspace_mount() {
+    [ -n "${WORKSPACE_DIR:-}" ] || return 0
+    case "${WORKSPACE_MODE:-}" in
+        ro|rw) ;;
+        *)
+            echo "Invalid COMPUTEMCP_WORKSPACE_MODE: ${WORKSPACE_MODE:-}" >&2
+            exit 2
+            ;;
+    esac
+    python3 - "$WORKSPACE_DIR" "$STATE" "$HOST_HOME" "${STORAGE_ROOT:-}" \
+        "${WRITABLE_SANDBOX:-}" "${ENVIRONMENT_DIR:-}" "${IMAGE_DIR:-}" \
+        "${COMPUTEMCP_BUNDLE_DIR:-}" <<'PYWS'
+import os
+import re
+import stat
+import sys
+
+workspace, state, host_home, storage, writable, envdir, imagedir, bundledir = sys.argv[1:9]
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+
+
+def fail(message):
+    sys.stderr.write("invalid workspace mount: %s\n" % message)
+    raise SystemExit(2)
+
+
+if (
+    not workspace
+    or len(workspace) > 1024
+    or not workspace.startswith("/")
+    or not PATH_RE.match(workspace)
+    or workspace == "/"
+    or workspace.endswith("/")
+    or "//" in workspace
+    or any(part in ("", ".", "..") for part in workspace.split("/")[1:])
+):
+    fail("unsafe path")
+parts = workspace.split("/")[1:]
+workspaces_index = None
+if len(parts) >= 2 and parts[-2] == "workspaces" and parts[-1] == "shared":
+    workspaces_index = len(parts) - 2
+elif (
+    len(parts) >= 3
+    and parts[-3] == "workspaces"
+    and parts[-2] == "agents"
+):
+    workspaces_index = len(parts) - 3
+if workspaces_index is not None:
+    current = ""
+    for index, part in enumerate(parts):
+        current += "/" + part
+        if index < workspaces_index:
+            continue
+        try:
+            st = os.lstat(current)
+        except OSError:
+            fail("path is missing")
+        if stat.S_ISLNK(st.st_mode):
+            fail("symlink component")
+else:
+    try:
+        st = os.lstat(workspace)
+    except OSError:
+        fail("path is missing")
+    if stat.S_ISLNK(st.st_mode):
+        fail("symlink component")
+if not os.path.isdir(workspace):
+    fail("not a directory")
+uid = os.getuid()
+st = os.lstat(workspace)
+if st.st_uid != uid:
+    fail("unexpected owner")
+if stat.S_IMODE(st.st_mode) & 0o022:
+    fail("workspace is group/world writable")
+try:
+    workspace_real = os.path.realpath(workspace)
+except OSError:
+    fail("path is not canonical")
+
+
+def contains(base, path):
+    if not base:
+        return False
+    if base == "/":
+        return path.startswith("/")
+    return path == base or path.startswith(base + "/")
+
+
+workspace_paths = {workspace, workspace_real}
+for other in (state, host_home, storage, writable, envdir, imagedir, bundledir):
+    if not other:
+        continue
+    try:
+        other_real = os.path.realpath(other)
+    except OSError:
+        other_real = other
+    for left in workspace_paths:
+        for right in {other, other_real}:
+            if contains(right, left) or contains(left, right):
+                fail("overlaps a protected path")
+PYWS
+}
+
+workspace_start_mounts() {
+    WORKSPACE_START_BIND=()
+    WORKSPACE_DOCKER_MOUNT=()
+    [ -n "${WORKSPACE_DIR:-}" ] || return 0
+    validate_workspace_mount
+    if [ "${WORKSPACE_MODE:-}" = ro ]; then
+        WORKSPACE_START_BIND=(--bind "$WORKSPACE_DIR:/computemcp/workspace:ro")
+        WORKSPACE_DOCKER_MOUNT=(--mount "type=bind,src=$WORKSPACE_DIR,dst=/computemcp/workspace,readonly")
+    else
+        WORKSPACE_START_BIND=(--bind "$WORKSPACE_DIR:/computemcp/workspace")
+        WORKSPACE_DOCKER_MOUNT=(--mount "type=bind,src=$WORKSPACE_DIR,dst=/computemcp/workspace")
+    fi
+}
+
+load_run_spec() {
+    RUN_ARGV=()
+    RUN_ENV=()
+    RUN_CWD=""
+    local ARGV_FILE="$STATE/run.argv" ENV_FILE="$STATE/run.env" CWD_FILE="$STATE/run.cwd"
+    for f in "$ARGV_FILE" "$ENV_FILE" "$CWD_FILE"; do
+        [ -f "$f" ] && [ ! -L "$f" ] || {
+            echo "Missing headless run spec file: $f" >&2
+            exit 1
+        }
+    done
+    mapfile -d '' -t RUN_ARGV < "$ARGV_FILE"
+    [ "${#RUN_ARGV[@]}" -gt 0 ] || {
+        echo "Headless run argv is empty." >&2
+        exit 1
+    }
+    mapfile -d '' -t RUN_ENV < "$ENV_FILE" || true
+    RUN_CWD="$(head -n 1 "$CWD_FILE" 2>/dev/null || true)"
+    [ -n "$RUN_CWD" ] || RUN_CWD="/home/$SSH_USER"
+    python3 - "$RUN_CWD" "$SSH_USER" "${WORKSPACE_DIR:-}" <<'PYCWD'
+import sys
+cwd, user, workspace = sys.argv[1:4]
+if (
+    not cwd.startswith("/")
+    or cwd.endswith("/")
+    or "//" in cwd
+    or ".." in cwd.split("/")
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cwd)
+):
+    raise SystemExit("invalid run cwd")
+allowed = ["/home/" + user]
+if workspace:
+    allowed.append("/computemcp/workspace")
+if not any(cwd == p or cwd.startswith(p + "/") for p in allowed):
+    raise SystemExit("run cwd is outside the allowed mounts")
+PYCWD
+}
+
+build_run_env_args() {
+    RUN_ENV_ARGS=()
+    RUN_ENV_ARGS+=("HOME=/home/$SSH_USER" "USER=$SSH_USER" "LOGNAME=$SSH_USER")
+    RUN_ENV_ARGS+=("LANG=C.UTF-8" "LC_ALL=C.UTF-8")
+    RUN_ENV_ARGS+=("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
+        RUN_ENV_ARGS+=("CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES")
+    fi
+    local ITEM
+    for ITEM in ${RUN_ENV[@]+"${RUN_ENV[@]}"}; do
+        RUN_ENV_ARGS+=("$ITEM")
+    done
+}
+
+apptainer_run() {
+    command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
+    [ "${RUN_MODE:-}" = headless ] || { echo 'run requires COMPUTEMCP_RUN_MODE=headless' >&2; exit 2; }
+    load_run_spec
+    validate_workspace_mount
+    setup_gpu_args
+    local WS_BIND=()
+    if [ -n "$WORKSPACE_DIR" ]; then
+        if [ "$WORKSPACE_MODE" = ro ]; then
+            WS_BIND=(--bind "$WORKSPACE_DIR:/computemcp/workspace:ro")
+        else
+            WS_BIND=(--bind "$WORKSPACE_DIR:/computemcp/workspace")
+        fi
+    fi
+    local RESOLV_BIND=()
+    if [ -r /etc/resolv.conf ]; then
+        RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
+    fi
+    local ENV_ARGS=()
+    build_run_env_args
+    local ITEM
+    for ITEM in "${RUN_ENV_ARGS[@]}"; do
+        ENV_ARGS+=(--env "$ITEM")
+    done
+    local BASE
+    if [ "$V2_ENV" = 1 ]; then
+        if [ "$ROOT_MODE" = clean ]; then
+            BASE="$IMAGE_DIR/base.sif"
+            [ -f "$BASE" ] && [ ! -L "$BASE" ] || { echo 'Missing clean image.' >&2; exit 1; }
+            v2_verify_manifest || exit 1
+            check_requested_arch
+            local EXPECTED_CLEAN ACTUAL_CLEAN
+            EXPECTED_CLEAN="${IMAGE_DIGEST#sha256:}"
+            ACTUAL_CLEAN="$(file_sha256_hex "$BASE")"
+            if [ "$ACTUAL_CLEAN" != "$EXPECTED_CLEAN" ]; then
+                echo "Clean base digest mismatch for $BASE: expected $EXPECTED_CLEAN, got $ACTUAL_CLEAN." >&2
+                exit 1
+            fi
+            v2_clean_verify_account "$BASE" || exit 1
+            local RUNTIME_DIR="$STATE/runtime"
+            mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
+            cd /
+            exec 5>&- 6>&- 7>&- 8>&-
+            exec apptainer exec --fakeroot --containall --cleanenv \
+                --no-mount "home,cwd,hostfs,bind-paths" --writable-tmpfs \
+                --pwd "$RUN_CWD" \
+                --bind "$HOST_HOME:/root" \
+                --bind "$HOST_HOME:/home/$SSH_USER" \
+                --bind "$RUNTIME_DIR/run:/run" \
+                --bind "$RUNTIME_DIR/tmp:/tmp" \
+                ${WS_BIND[@]+"${WS_BIND[@]}"} \
+                ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+                ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
+                "${ENV_ARGS[@]}" "$BASE" "${RUN_ARGV[@]}"
+        else
+            [ -d "$SANDBOX" ] && [ ! -L "$SANDBOX" ] || { echo 'Missing sandbox template.' >&2; exit 1; }
+            [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || { echo 'Missing writable sandbox.' >&2; exit 1; }
+            [ -e "$IMAGE_DIR/manifest.json" ] || { echo 'Deployment manifest missing.' >&2; exit 1; }
+            v2_verify_manifest || exit 1
+            check_sandbox_arch "$WRITABLE_SANDBOX"
+            verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
+            cd /
+            exec 5>&- 6>&- 7>&- 8>&-
+            exec apptainer exec --fakeroot --writable --containall --cleanenv \
+                --no-mount "home,cwd,hostfs,bind-paths" \
+                --pwd "$RUN_CWD" \
+                --bind "$HOST_HOME:/root" \
+                --bind "$HOST_HOME:/home/$SSH_USER" \
+                ${WS_BIND[@]+"${WS_BIND[@]}"} \
+                ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+                ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
+                "${ENV_ARGS[@]}" "$WRITABLE_SANDBOX" "${RUN_ARGV[@]}"
+        fi
+    else
+        [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
+        check_sandbox_arch "$SANDBOX"
+        cd /
+        exec 5>&- 6>&- 7>&- 8>&-
+        exec apptainer exec --fakeroot --writable --containall --cleanenv \
+            --no-mount "home,cwd,hostfs,bind-paths" \
+            --pwd "$RUN_CWD" \
+            --bind "$HOST_HOME:/root" \
+            --bind "$HOST_HOME:/home/$SSH_USER" \
+            ${WS_BIND[@]+"${WS_BIND[@]}"} \
+            ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+            ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
+            "${ENV_ARGS[@]}" "$SANDBOX" "${RUN_ARGV[@]}"
+    fi
+}
+
+docker_run() {
+    load_run_spec
+    validate_workspace_mount
+    if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+    "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
+        echo 'Missing derived Docker image; run build first.' >&2
+        exit 1
+    }
+    local AGENT_UID AGENT_GID CPUS
+    CPUS="$(docker_cpu_limit)" || exit 2
+    AGENT_UID="$(stat -c %u "$HOST_HOME")"
+    AGENT_GID="$(stat -c %g "$HOST_HOME")"
+    "${DOCKER_CMD[@]}" rm -f "$NAME" >/dev/null 2>&1 || true
+    rm -f "$STATE/headless.cid"
+    local ENTRYPOINT_FILE="$STATE/headless-entrypoint"
+    local WRAPPER_FILE="$STATE/headless-wrapper"
+    docker_entrypoint_content > "$ENTRYPOINT_FILE"
+    docker_headless_wrapper_content > "$WRAPPER_FILE"
+    chmod 755 "$ENTRYPOINT_FILE" "$WRAPPER_FILE"
+    local ARGS=(run --rm --name "$NAME" --cidfile "$STATE/headless.cid")
+    ARGS+=(--label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM")
+    ARGS+=(--workdir "$RUN_CWD")
+    ARGS+=(--mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER")
+    ARGS+=(--mount "type=bind,src=$ENTRYPOINT_FILE,dst=/usr/local/bin/computemcp-entrypoint,readonly")
+    ARGS+=(--mount "type=bind,src=$WRAPPER_FILE,dst=/usr/local/bin/computemcp-headless-exec,readonly")
+    local JOB_LOCK_MOUNTED=0
+    if [ -f "$STATE/job-run.lock" ] && [ ! -L "$STATE/job-run.lock" ]; then
+        ARGS+=(--mount "type=bind,src=$STATE/job-run.lock,dst=/run/computemcp-job.lock,readonly")
+        JOB_LOCK_MOUNTED=1
+    fi
+    local HEARTBEAT_MOUNTED=0
+    if [ -f "$STATE/headless-heartbeat" ] && [ ! -L "$STATE/headless-heartbeat" ]; then
+        ARGS+=(--mount "type=bind,src=$STATE/headless-heartbeat,dst=/run/computemcp-heartbeat,readonly")
+        HEARTBEAT_MOUNTED=1
+    fi
+    if [ -n "$WORKSPACE_DIR" ]; then
+        if [ "$WORKSPACE_MODE" = ro ]; then
+            ARGS+=(--mount "type=bind,src=$WORKSPACE_DIR,dst=/computemcp/workspace,readonly")
+        else
+            ARGS+=(--mount "type=bind,src=$WORKSPACE_DIR,dst=/computemcp/workspace")
+        fi
+    fi
+    build_run_env_args
+    local ENV_FILE="$STATE/headless-env"
+    : > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    local ITEM
+    for ITEM in "${RUN_ENV_ARGS[@]}"; do
+        printf '%s\0' "$ITEM" >> "$ENV_FILE"
+    done
+    ARGS+=(--mount "type=bind,src=$ENV_FILE,dst=/run/computemcp-run.env,readonly")
+    ARGS+=(--env "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    if [ -n "$CONTAINER_MEMORY_MIB" ]; then
+        [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
+    elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
+        ARGS+=(--memory "${COMPUTEMCP_MEMORY_PER_NODE_MIB}m")
+    fi
+    if [ -n "$CPUS" ] && [ "$CPUS" != 0 ]; then
+        ARGS+=(--cpus "$CPUS")
+    fi
+    local DEVICE GID
+    local -A DEVICE_GROUPS=()
+    if has_vendor nvidia; then
+        ARGS+=(--gpus all)
+        for DEVICE in /dev/nvidia*; do
+            [ -c "$DEVICE" ] || continue
+            DEVICE_GROUPS["$(stat -c %g "$DEVICE")"]=1
+        done
+    fi
+    if has_vendor amd; then
+        if [ -c /dev/kfd ]; then
+            ARGS+=(--device /dev/kfd --security-opt seccomp=unconfined)
+            DEVICE_GROUPS["$(stat -c %g /dev/kfd)"]=1
+        else
+            echo 'AMD selected but /dev/kfd is absent on this host; skipping it.' >&2
+        fi
+    fi
+    if has_vendor amd || has_vendor intel; then
+        if [ -d /dev/dri ]; then
+            ARGS+=(--device /dev/dri:/dev/dri)
+            for DEVICE in /dev/dri/*; do
+                [ -c "$DEVICE" ] || continue
+                DEVICE_GROUPS["$(stat -c %g "$DEVICE")"]=1
+            done
+        else
+            echo 'AMD/Intel selected but /dev/dri is absent on this host; skipping it.' >&2
+        fi
+    fi
+    if [ "${#DEVICE_GROUPS[@]}" -gt 0 ]; then
+        for GID in "${!DEVICE_GROUPS[@]}"; do
+            [ "$GID" = 0 ] || ARGS+=(--group-add "$GID")
+        done
+    fi
+    local ENTRY_PORT="$CONTAINER_PORT"
+    if ! [[ "$ENTRY_PORT" =~ ^[0-9]+$ ]] || (( ENTRY_PORT < 1024 || ENTRY_PORT > 65535 )); then
+        ENTRY_PORT=2222
+    fi
+    ARGS+=(--env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID")
+    ARGS+=(--env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$ENTRY_PORT")
+    ARGS+=(--env "COMPUTEMCP_RUN_HEADLESS=1" --env "COMPUTEMCP_RUN_CWD=$RUN_CWD")
+    ARGS+=(--env "COMPUTEMCP_RUN_ENV_FILE=/run/computemcp-run.env")
+    if [ "$JOB_LOCK_MOUNTED" = 1 ]; then
+        ARGS+=(--env "COMPUTEMCP_JOB_LOCK=/run/computemcp-job.lock")
+    fi
+    if [ "$HEARTBEAT_MOUNTED" = 1 ]; then
+        ARGS+=(--env "COMPUTEMCP_JOB_HEARTBEAT=/run/computemcp-heartbeat")
+    fi
+    ARGS+=("$DOCKER_IMAGE")
+    exec "${DOCKER_CMD[@]}" "${ARGS[@]}" "${RUN_ARGV[@]}"
+}
+
 apptainer_start() {
     command -v apptainer >/dev/null
     if [ "$V2_ENV" = 1 ]; then
@@ -1535,6 +1911,7 @@ apptainer_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    workspace_start_mounts
     # Start from a directory that exists on this node: an inherited batch CWD
     # may be a path that is absent on the compute node, which makes Apptainer
     # warn and fall back to '/'.  The bind set and instance-start arguments are
@@ -1546,6 +1923,7 @@ apptainer_start() {
         --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
+        ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
@@ -1584,6 +1962,7 @@ clean_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    workspace_start_mounts
     # An immutable base is never modified: the instance gets ephemeral writable
     # overlays for /run and /tmp plus the per-job runtime directory.  The
     # prepared base's startscript reads /computemcp-runtime/container.port.
@@ -1597,6 +1976,7 @@ clean_start() {
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         --bind "$RUNTIME_DIR/tmp:/tmp" \
+        ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$CLEAN_IMAGE" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
@@ -1639,6 +2019,127 @@ apptainer_fingerprint() {
 # Docker runtime
 # ---------------------------------------------------------------------------
 DOCKER_CMD=(docker)
+
+docker_headless_wrapper_content() {
+    cat <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$(id -u)" = 0 ]; then
+    if [ "${1:-}" = "--drop-user" ]; then
+        DROP_USER="${2:-}"
+        [ -n "$DROP_USER" ] || { echo 'Missing drop user.' >&2; exit 1; }
+        shift 2
+        ENV_FILE="${1:-}"
+        RUN_CWD_WRAPPER="${2:-}"
+        shift 2 || exit 1
+        if command -v runuser >/dev/null 2>&1; then
+            exec runuser -u "$DROP_USER" -- "$0" "$ENV_FILE" "$RUN_CWD_WRAPPER" "$@"
+        fi
+        if command -v setpriv >/dev/null 2>&1; then
+            EXEC_UID="$(id -u "$DROP_USER")"
+            EXEC_GID="$(id -g "$DROP_USER")"
+            exec setpriv --reuid "$EXEC_UID" --regid "$EXEC_GID" --init-groups -- "$0" "$ENV_FILE" "$RUN_CWD_WRAPPER" "$@"
+        fi
+        echo 'No privilege-drop tool available.' >&2
+        exit 1
+    fi
+    echo 'Refusing headless exec wrapper as root.' >&2
+    exit 1
+fi
+ENV_FILE="${1:-}"
+RUN_CWD_WRAPPER="${2:-}"
+shift 2 || exit 1
+if [ "$ENV_FILE" != "/run/computemcp-run.env" ]; then
+    echo 'Invalid headless environment file path.' >&2
+    exit 1
+fi
+if [ ! -f "$ENV_FILE" ] || [ -L "$ENV_FILE" ]; then
+    echo 'Missing headless environment file.' >&2
+    exit 1
+fi
+if [ -z "$RUN_CWD_WRAPPER" ]; then
+    echo 'Missing headless working directory.' >&2
+    exit 1
+fi
+cd "$RUN_CWD_WRAPPER"
+declare -a ENV_PAIRS=()
+while IFS= read -r -d '' ENTRY; do
+    [ -n "$ENTRY" ] || continue
+    ENV_PAIRS+=("$ENTRY")
+done < "$ENV_FILE"
+
+HEARTBEAT_FILE="/run/computemcp-heartbeat"
+JOB_LOCK_FILE="/run/computemcp-job.lock"
+if [ ! -f "$HEARTBEAT_FILE" ] && [ ! -f "$JOB_LOCK_FILE" ]; then
+    exec env -i "${ENV_PAIRS[@]}" "$@"
+fi
+
+env -i "${ENV_PAIRS[@]}" "$@" &
+CHILD=$!
+stop_child() {
+    kill -TERM "$CHILD" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$CHILD" 2>/dev/null || true
+    wait "$CHILD" 2>/dev/null || true
+}
+trap 'stop_child; exit 143' TERM INT
+LAST_HEARTBEAT=""
+STALE_POLLS=0
+INVALID_POLLS=0
+while kill -0 "$CHILD" 2>/dev/null; do
+    DEAD=0
+    if [ -f "$HEARTBEAT_FILE" ]; then
+        RAW="$(cat "$HEARTBEAT_FILE" 2>/dev/null || true)"
+        RAW="${RAW//$'\r'/}"
+        RAW="${RAW//$'\n'/}"
+        RAW="${RAW// /}"
+        VALID=0
+        if [[ "$RAW" =~ ^[0-9]{10,}$ ]]; then
+            LAST_HEARTBEAT="$RAW"
+            INVALID_POLLS=0
+            VALID=1
+        fi
+        if [ "$VALID" = 0 ]; then
+            INVALID_POLLS=$((INVALID_POLLS + 1))
+            if [ -z "$LAST_HEARTBEAT" ] && [ "$INVALID_POLLS" -ge 5 ]; then
+                DEAD=1
+            fi
+            if [ -z "$LAST_HEARTBEAT" ] && [ -f "$JOB_LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+                if flock -n "$JOB_LOCK_FILE" true 2>/dev/null; then
+                    DEAD=1
+                fi
+            fi
+        fi
+        if [ -n "$LAST_HEARTBEAT" ]; then
+            NOW_EPOCH="$(date +%s 2>/dev/null || true)"
+            if [[ "$NOW_EPOCH" =~ ^[0-9]+$ ]]; then
+                AGE=$((NOW_EPOCH - LAST_HEARTBEAT))
+                if [ "$AGE" -gt 10 ] || [ "$AGE" -lt -60 ]; then
+                    STALE_POLLS=$((STALE_POLLS + 1))
+                else
+                    STALE_POLLS=0
+                fi
+                if [ "$STALE_POLLS" -ge 3 ]; then
+                    DEAD=1
+                fi
+            fi
+        fi
+    elif [ -f "$JOB_LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+        if flock -n "$JOB_LOCK_FILE" true 2>/dev/null; then
+            DEAD=1
+        fi
+    fi
+    if [ "$DEAD" = 1 ]; then
+        echo "Orchestrator job is gone; stopping headless container." >&2
+        stop_child
+        exit 143
+    fi
+    sleep 1
+done
+wait "$CHILD"
+exit $?
+WRAPPER
+}
 
 docker_entrypoint_content() {
     cat <<'ENTRYPOINT'
@@ -1723,6 +2224,29 @@ fix_gpu_groups() {
     fi
 }
 fix_gpu_groups
+if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" = 1 ]; then
+    cd "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}"
+    run_as_user() {
+        local -a CMD=()
+        if [ -n "${COMPUTEMCP_RUN_ENV_FILE:-}" ]; then
+            CMD=(/usr/local/bin/computemcp-headless-exec "$COMPUTEMCP_RUN_ENV_FILE" "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}" "$@")
+        else
+            CMD=("$@")
+        fi
+        if command -v runuser >/dev/null 2>&1; then
+            runuser -u "$SSH_USER" -- "${CMD[@]}"
+            return $?
+        fi
+        if command -v setpriv >/dev/null 2>&1; then
+            setpriv --reuid "$AGENT_UID" --regid "$AGENT_GID" --init-groups -- "${CMD[@]}"
+            return $?
+        fi
+        echo 'No privilege-drop tool available for headless Docker command.' >&2
+        return 1
+    }
+    run_as_user "$@"
+    exit $?
+fi
 if [ "${1:-}" = --fix-groups ]; then exit 0; fi
 
 test -s "$CONTAINER_HOME/.ssh/authorized_keys"
@@ -1794,7 +2318,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \\
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
         openssh-server sudo ca-certificates git curl build-essential cmake ninja-build python3 \\
     && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \\
-    && mkdir -p /run/sshd
+    && mkdir -p /run/sshd /computemcp/workspace
 COPY computemcp-entrypoint /usr/local/bin/computemcp-entrypoint
 RUN chmod 755 /usr/local/bin/computemcp-entrypoint \\
     && printf '%s\n' '#!/bin/sh' \\
@@ -1859,6 +2383,7 @@ docker_create_container() {
         echo 'Missing derived Docker image; run build first.' >&2
         exit 1
     }
+    workspace_start_mounts
     install_authorized_key
     local ARGS AGENT_UID AGENT_GID CPUS
     CPUS="$(docker_cpu_limit)" || exit 2
@@ -1871,6 +2396,9 @@ docker_create_container() {
         --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
+    if [ "${#WORKSPACE_DOCKER_MOUNT[@]}" -gt 0 ]; then
+        ARGS+=("${WORKSPACE_DOCKER_MOUNT[@]}")
+    fi
     if [ -n "$CONTAINER_MEMORY_MIB" ]; then
         [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
     elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
@@ -1964,14 +2492,37 @@ docker_update_limits() {
         echo "Could not change the limits of $NAME; it keeps its old ones." >&2
 }
 
+docker_workspace_mount_current() {
+    local MOUNTS
+    MOUNTS="$("${DOCKER_CMD[@]}" container inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}}={{.RW}};{{end}}' "$NAME" 2>/dev/null)" || return 1
+    if [ -z "${WORKSPACE_DIR:-}" ]; then
+        case "$MOUNTS" in
+            *"/computemcp/workspace="*) return 1 ;;
+            *) return 0 ;;
+        esac
+    fi
+    local EXPECTED_RW="false"
+    [ "${WORKSPACE_MODE:-rw}" = rw ] && EXPECTED_RW="true"
+    case "$MOUNTS" in
+        *"/computemcp/workspace=$WORKSPACE_DIR=$EXPECTED_RW;"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 docker_ensure_started() {
     if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
     local EXISTED=false STARTED_NOW=false
     if docker_exists; then
         docker_check_owner
-        docker_update_limits
-        EXISTED=true
-    else
+        if ! docker_workspace_mount_current; then
+            echo "Existing container $NAME has a different workspace mount; recreating it." >&2
+            "${DOCKER_CMD[@]}" rm -f "$NAME" >&2 || return 1
+        else
+            docker_update_limits
+            EXISTED=true
+        fi
+    fi
+    if [ "$EXISTED" = false ]; then
         docker_create_container
     fi
     if [ "$("${DOCKER_CMD[@]}" container inspect --format '{{.State.Running}}' "$NAME")" != true ]; then
@@ -2951,6 +3502,13 @@ v2_clean_verify_account() {
         echo "Prepared clean image account '$SSH_USER' is not a non-root account." >&2
         return 1
     fi
+    if [ -n "${WORKSPACE_DIR:-}" ]; then
+        if ! run_bounded "$BIN" exec --fakeroot --containall "$BASE" \
+            /bin/sh -c 'test -d /computemcp/workspace' >/dev/null 2>&1; then
+            echo "Prepared clean image lacks /computemcp/workspace required for workspace mounts." >&2
+            return 1
+        fi
+    fi
 }
 
 v2_clean_configure() {
@@ -3080,6 +3638,7 @@ v2_clean_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    workspace_start_mounts
     cd /
     APPTAINERENV_COMPUTEMCP_CONTAINER_PORT="$CONTAINER_PORT" \
     APPTAINERENV_COMPUTEMCP_RUNTIME_DIR=/computemcp-runtime \
@@ -3090,6 +3649,7 @@ v2_clean_start() {
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         --bind "$RUNTIME_DIR/tmp:/tmp" \
+        ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$BASE" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
@@ -3157,6 +3717,7 @@ v2_fakeroot_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    workspace_start_mounts
     # Keep the parent's writable-sandbox descriptor (6) open until the detached
     # holder inherits it; close it only in the apptainer child so the instance
     # does not inherit the lock itself.  Also strip the caller's job lock (7)
@@ -3169,6 +3730,7 @@ v2_fakeroot_start() {
         --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
+        ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
@@ -3266,7 +3828,29 @@ case "$RUNTIME" in
                     apptainer_configure
                 fi
                 ;;
+            prepare-run)
+                export COMPUTEMCP_SKIP_SSH_KEY=1
+                if [ "$ROOT_MODE" = clean ]; then
+                    if [ "$V2_ENV" = 1 ]; then
+                        v2_clean_configure
+                    else
+                        clean_configure
+                    fi
+                elif [ "$V2_ENV" = 1 ]; then
+                    if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
+                        v2_fakeroot_prepare build
+                    else
+                        v2_fakeroot_prepare configure
+                    fi
+                else
+                    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
+                    verify_protected_host_key "$(host_identity_dir)" || exit 1
+                    verify_no_writable_host_key "$SANDBOX" || exit 1
+                    apptainer_configure
+                fi
+                ;;
             start)      apptainer_start ;;
+            run)        apptainer_run ;;
             stop)       apptainer_stop ;;
             shell)      apptainer_shell ;;
             fingerprint) apptainer_fingerprint ;;
@@ -3301,6 +3885,14 @@ case "$RUNTIME" in
                 docker_create_container
                 echo "Created $NAME. Run start to launch it." >&2
                 ;;
+            prepare-run)
+                export COMPUTEMCP_SKIP_SSH_KEY=1
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
+                if ! "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+                    docker_build_image
+                fi
+                ;;
             configure)
                 if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
                 if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
@@ -3319,6 +3911,7 @@ case "$RUNTIME" in
                 fi
                 ;;
             start)      docker_ensure_started ;;
+            run)        docker_run ;;
             stop)       docker_exists && { docker_check_owner; "${DOCKER_CMD[@]}" stop "$NAME" >&2; }; rm -f "$STATE/container.endpoint" "$STATE/container.port" ;;
             shell)      docker_ensure_started; exec "${DOCKER_CMD[@]}" exec -it --user "$SSH_USER" --workdir "/home/$SSH_USER" "$NAME" /usr/local/bin/computemcp-shell -l ;;
             fingerprint) docker_ensure_started; exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub ;;

@@ -60,6 +60,8 @@
   "stdout_stderr_separated": true,
   "test_only_estimate": true,
   "build_manifest_v2": true,
+  "headless_jobs_v1": true,
+  "target_workspace_v1": true,
   "parser_versions": {
     "sinfo": "sinfo-delimited-v2",
     "squeue": "squeue-delimited-v4",

@@ -68,6 +68,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "computeMCP_job_diagnose",
     "computeMCP_job_list",
     "computeMCP_job_status",
+    "computeMCP_job_logs",
     "computeMCP_job_wait",
     "computeMCP_job_stop",
     "computeMCP_session_create",
@@ -767,6 +768,7 @@ _TOOL_SEMANTICS: dict[str, tuple[bool, bool]] = {
     "computeMCP_job_diagnose": (True, False),
     "computeMCP_job_list": (True, False),
     "computeMCP_job_status": (True, False),
+    "computeMCP_job_logs": (True, False),
     "computeMCP_job_wait": (True, False),
     "computeMCP_job_stop": (False, True),
     "computeMCP_session_create": (False, False),
@@ -976,6 +978,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         queue: str | None = None,
         environment: str | None = None,
         walltime: str | None = None,
+        run_mode: str | None = None,
+        command: str | list[str] | None = None,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        workspace: dict[str, str] | None = None,
     ) -> dict:
         """Start or submit a job on a target.
 
@@ -1015,8 +1022,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         only the base job fields and lets the gateway apply target defaults.
         `root_mode` is `fakeroot` or `clean`. `clean_home` selects a home
         subdirectory for a private job. `request_id` is an idempotency key.
-        Queues and environments hidden from this client return the same
-        not-found error as names that do not exist.
+        `run_mode="headless"` submits a private one-shot job that runs
+        `command` (a shell string or argv list) with optional `env` and `cwd`
+        inside the configured container, without sshd, relay or a ready
+        endpoint; `computeMCP_job_wait` returns when it reaches terminal.
+        `workspace` mounts the target-scoped workspace at
+        `/computemcp/workspace` for private interactive and headless jobs:
+        `{"scope":"private"|"shared","mode":"ro"|"rw"}`. Shared scope requires
+        `shared-use`. Queues and environments hidden from this client return
+        the same not-found error as names that do not exist.
 
         The result reports route state separately from job state: for a shared
         start the response carries `route` (`open`/`absent`), `route_state`,
@@ -1054,9 +1068,29 @@ def build_server(client: GatewayClient) -> MCPServer:
                         field, value, supplied, reject_present_null=False
                     )
                 )
+            for field, value in (
+                ("run_mode", run_mode),
+                ("command", command),
+                ("env", env),
+                ("cwd", cwd),
+                ("workspace", workspace),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied
+                    )
+                )
             # An explicit JSON null is equivalent to omission here; the
             # closed /shared schema never carries clean_home or request_id.
-            supplied = supplied - {"clean_home", "request_id"}
+            supplied = supplied - {
+                "clean_home",
+                "request_id",
+                "run_mode",
+                "command",
+                "env",
+                "cwd",
+                "workspace",
+            }
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,
@@ -1066,6 +1100,11 @@ def build_server(client: GatewayClient) -> MCPServer:
                 environment=environment,
                 walltime=walltime,
                 request_id=request_id if kind == "private" else None,
+                run_mode=run_mode if kind == "private" else None,
+                command=command if kind == "private" else None,
+                env=env if kind == "private" else None,
+                cwd=cwd if kind == "private" else None,
+                workspace=workspace if kind == "private" else None,
                 supplied=supplied,
                 preserve_overrides=True,
             )
@@ -1117,6 +1156,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         overrides: dict[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
+        run_mode: str | None = None,
+        command: str | list[str] | None = None,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        workspace: dict[str, str] | None = None,
     ) -> dict:
         """Preview a managed allocation without reserving or submitting it.
 
@@ -1129,7 +1173,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         `queue`/`environment`/`walltime` select a managed config v2 target;
         omitting them previews the target defaults without selector fields.
         `kind` must be
-        `private` or `shared`. A preview never opens a route, allocates
+        `private` or `shared`. Optional `run_mode`, `command`, `env`, `cwd`
+        and `workspace` preview the headless/workspace request validation and
+        sanitized mount metadata. A preview never opens a route, allocates
         capacity, creates a job or changes configuration. Queue-local
         environments are resolved by the gateway policy; hidden names are
         indistinguishable from absent ones.
@@ -1170,6 +1216,25 @@ def build_server(client: GatewayClient) -> MCPServer:
                     reject_present_null=False,
                 )
             )
+            for field, value in (
+                ("run_mode", run_mode),
+                ("command", command),
+                ("env", env),
+                ("cwd", cwd),
+                ("workspace", workspace),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied
+                    )
+                )
+            supplied = supplied - {
+                "run_mode",
+                "command",
+                "env",
+                "cwd",
+                "workspace",
+            }
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,
@@ -1179,6 +1244,11 @@ def build_server(client: GatewayClient) -> MCPServer:
                 environment=environment,
                 walltime=walltime,
                 kind=kind,
+                run_mode=run_mode if kind == "private" else None,
+                command=command if kind == "private" else None,
+                env=env if kind == "private" else None,
+                cwd=cwd if kind == "private" else None,
+                workspace=workspace if kind == "private" else None,
                 supplied=supplied,
                 preserve_overrides=True,
             )
@@ -1427,6 +1497,30 @@ def build_server(client: GatewayClient) -> MCPServer:
             lambda: _quote_path_segment(job_id, "job_id")
         )
         return await client.job_request("GET", f"/v1/jobs/{segment}")
+
+    @mcp.tool()
+    async def computeMCP_job_logs(job_id: str, stream: str = "both") -> dict:
+        """Return bounded Slurm stdout/stderr and result metadata for a headless job.
+
+        `stream` is `both`, `stdout` or `stderr`. The gateway reads only the
+        protected per-job state directory over the existing login route and
+        returns at most 32 KiB per selected stream, plus the exit-code
+        `result.json` summary when present. Missing logs or a pending job are
+        reported with `available: false` and a safe `code`; a foreign or
+        unknown job id returns the same `job not found` error. This tool never
+        attaches to a container or exposes unbounded scheduler output.
+        """
+        if stream not in ("both", "stdout", "stderr"):
+            raise ValueError("stream must be 'both', 'stdout' or 'stderr'")
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
+        return await _request_structured(
+            client,
+            "GET",
+            f"/v1/jobs/{segment}/logs",
+            params={"stream": stream},
+        )
 
     @mcp.tool()
     async def computeMCP_job_wait(job_id: str, timeout: float = 30.0) -> dict:
@@ -1903,6 +1997,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_target_draft",
             "computeMCP_job_test",
             "computeMCP_job_diagnose",
+            "computeMCP_job_logs",
         ),
     )
     _install_presence_tracking(

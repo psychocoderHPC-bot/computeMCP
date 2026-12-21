@@ -299,6 +299,20 @@ D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
 ```
 
+Target-scoped workspaces live outside `D` at
+`R/workspaces/agents/<client>` or `R/workspaces/shared`, where `R` is the
+target root (`<home_base>/<target>` or `<storage-root>-homes/<target>`). They
+are mounted at `/computemcp/workspace` and use the same path across queues of
+one target. The shipped manifest advertises `headless_jobs_v1` and
+`target_workspace_v1`; the helper validates `COMPUTEMCP_WORKSPACE_*` and the
+base64 `COMPUTEMCP_RUN_PAYLOAD`, the provisioner creates the safe leaf
+directory at mode 0700, and `computemcp-job.sh` calls
+`computemcp-container.sh run` when `COMPUTEMCP_RUN_MODE=headless` and writes
+`result.json` before exiting with the command status. Headless submissions
+render `--output`/`--error` into `slurm-%j.out`/`slurm-%j.err` under the
+protected job state directory; `OBSERVE` with `include_logs=true` returns
+bounded sanitized tails plus the `result.json` summary for `job_logs`.
+
 Homes live outside `D`.  When the target `home_base` is unset, the environment
 home base is the disjoint sibling
 `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`

@@ -862,6 +862,8 @@ class QETransport:
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
+            "headless_jobs_v1": True,
+            "target_workspace_v1": True,
             "parser_versions": {
                 "sinfo": "sinfo-delimited-v2",
                 "squeue": "squeue-delimited-v4",

@@ -4877,6 +4877,24 @@ def _validate_canonical_layout_separation(
     from .slurm_policy import QueueProfile
 
     base_prefix = "" if home_base == "/" else home_base
+    workspace_root = f"{base_prefix}/{name}/workspaces"
+    for label, protected_path in base_protected:
+        if _layout_paths_overlap_fail_closed(
+            workspace_root, protected_path
+        ):
+            raise ConfigError(
+                f"target {name!r}: workspace root {workspace_root!r} overlaps "
+                f"the {label} path {protected_path!r}; keep job state, storage, "
+                "the deploy directory and queue trees outside the workspace root"
+            )
+    if host_home is not None and _layout_paths_overlap_fail_closed(
+        workspace_root, host_home
+    ):
+        raise ConfigError(
+            f"target {name!r}: workspace root {workspace_root!r} overlaps "
+            f"the host-home path {host_home!r}; keep mounted homes outside the "
+            "workspace root"
+        )
     for queue_name, queue in sorted(queues.items()):
         if not isinstance(queue, QueueProfile):
             continue

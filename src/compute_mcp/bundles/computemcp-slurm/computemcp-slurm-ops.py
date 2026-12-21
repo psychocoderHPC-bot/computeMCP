@@ -218,6 +218,11 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_BUILD_REVISION",
         "COMPUTEMCP_BUILD_SETUP_DIGEST",
         "COMPUTEMCP_BUILD_HELPER_REVISION",
+        "COMPUTEMCP_WORKSPACE_DIR",
+        "COMPUTEMCP_WORKSPACE_MODE",
+        "COMPUTEMCP_WORKSPACE_SCOPE",
+        "COMPUTEMCP_RUN_MODE",
+        "COMPUTEMCP_RUN_PAYLOAD",
     }
 )
 MANAGED_SETTINGS_REQUIRED = frozenset(
@@ -310,7 +315,7 @@ MEMORY_SBATCH_OPTIONS = frozenset({"mem", "mem-per-cpu", "mem-per-gpu"})
 # otherwise emit duplicate --option= lines, which parse_sbatch_options rejects
 # fail-closed).
 REPEATABLE_SBATCH_OPTIONS = frozenset()
-SUBMIT_BINDING_OPTIONS = frozenset({"job-name", "parsable"})
+SUBMIT_BINDING_OPTIONS = frozenset({"job-name", "parsable", "output", "error"})
 FORBIDDEN_SRUN_OPTIONS = FORBIDDEN_SBATCH_OPTIONS | frozenset(
     {
         "begin",
@@ -4205,6 +4210,336 @@ def _verify_environment_manifest(settings, *, require_exists):
     return None
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_RUN_ENV_FORBIDDEN_KEYS = frozenset(
+    {
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "BASHOPTS",
+        "SHELLOPTS",
+        "IFS",
+        "CDPATH",
+        "GLOBIGNORE",
+        "PS4",
+        "PROMPT_COMMAND",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+    }
+)
+_LOG_TAIL_BYTES = 32768
+_RUN_PAYLOAD_B64_MAX = 16384
+_LOG_RESULT_BYTES = 4096
+_SETTINGS_BASENAME_RE = re.compile(r"^srun-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.settings$")
+
+
+def _validate_workspace_and_run_settings(settings):
+    """Validate additive workspace/headless keys in managed settings."""
+    workspace_dir = settings.get("COMPUTEMCP_WORKSPACE_DIR", "")
+    workspace_mode = settings.get("COMPUTEMCP_WORKSPACE_MODE", "")
+    workspace_scope = settings.get("COMPUTEMCP_WORKSPACE_SCOPE", "")
+    if workspace_dir:
+        workspace_dir = _validate_managed_path(
+            workspace_dir, "invalid_settings"
+        )
+        if workspace_mode not in ("ro", "rw"):
+            raise RequestRejected("invalid_settings")
+        kind = settings.get("COMPUTEMCP_JOB_KIND")
+        home_base = _validate_managed_path(
+            settings.get("COMPUTEMCP_HOME_BASE", ""), "invalid_settings"
+        )
+        if not workspace_scope:
+            workspace_scope = "shared" if kind == "shared" else "private"
+        if workspace_scope not in ("private", "shared"):
+            raise RequestRejected("invalid_settings")
+        if kind == "shared" and workspace_scope != "shared":
+            raise RequestRejected("invalid_settings")
+        queue = settings.get("COMPUTEMCP_QUEUE", "")
+        environment = settings.get("COMPUTEMCP_ENVIRONMENT", "")
+        suffix = "/queues/%s/environments/%s" % (queue, environment)
+        if not home_base.endswith(suffix):
+            raise RequestRejected("invalid_settings")
+        target_root = home_base[: -len(suffix)]
+        expected_root = target_root + "/workspaces"
+        if workspace_scope == "shared":
+            expected = expected_root + "/shared"
+        else:
+            if kind != "private":
+                raise RequestRejected("invalid_settings")
+            client_id = settings.get("COMPUTEMCP_CLIENT_ID", "")
+            expected = expected_root + "/agents/" + client_id
+        if workspace_dir != expected:
+            raise RequestRejected("invalid_settings")
+        forbidden = [
+            settings.get("COMPUTEMCP_STORAGE_ROOT", ""),
+            settings.get("COMPUTEMCP_STATE_DIR", ""),
+            settings.get("COMPUTEMCP_ENVIRONMENT_DIR", ""),
+            settings.get("COMPUTEMCP_IMAGE_DIR", ""),
+            settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR", ""),
+            settings.get("COMPUTEMCP_HOST_HOME", ""),
+            settings.get("COMPUTEMCP_BUNDLE_DIR", ""),
+        ]
+        storage_root = settings.get("COMPUTEMCP_STORAGE_ROOT", "")
+        if storage_root:
+            forbidden.extend(
+                [
+                    storage_root + "/bundle",
+                    storage_root + "/" + settings.get("COMPUTEMCP_SYSTEM", "")
+                    + "/state",
+                ]
+            )
+        for item in forbidden:
+            if not item:
+                continue
+            if (
+                workspace_dir == item
+                or workspace_dir.startswith(item + "/")
+                or item.startswith(workspace_dir + "/")
+            ):
+                raise RequestRejected("invalid_settings")
+    elif workspace_mode or workspace_scope:
+        raise RequestRejected("invalid_settings")
+
+    run_mode = settings.get("COMPUTEMCP_RUN_MODE", "")
+    run_payload = settings.get("COMPUTEMCP_RUN_PAYLOAD", "")
+    if run_mode:
+        if run_mode != "headless":
+            raise RequestRejected("invalid_settings")
+        if settings.get("COMPUTEMCP_JOB_KIND") != "private":
+            raise RequestRejected("invalid_settings")
+        if not run_payload:
+            raise RequestRejected("invalid_settings")
+        if len(run_payload) > _RUN_PAYLOAD_B64_MAX:
+            raise RequestRejected("request_too_large")
+        try:
+            raw = base64.b64decode(run_payload.encode("ascii"), validate=True)
+        except Exception:
+            raise RequestRejected("invalid_settings") from None
+        if len(raw) > 49152 or b"\x00" in raw:
+            raise RequestRejected("invalid_settings")
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise RequestRejected("invalid_settings") from None
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"version", "argv", "env", "cwd"}
+            or payload.get("version") != 1
+        ):
+            raise RequestRejected("invalid_settings")
+        argv = payload.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or any(
+                not isinstance(item, str)
+                or not item
+                or "\x00" in item
+                or "\r" in item
+                for item in argv
+            )
+        ):
+            raise RequestRejected("invalid_settings")
+        if not argv[0]:
+            raise RequestRejected("invalid_settings")
+        env = payload.get("env")
+        if not isinstance(env, dict) or len(env) > 64:
+            raise RequestRejected("invalid_settings")
+        for key, value in env.items():
+            if (
+                not isinstance(key, str)
+                or not _ENV_KEY_RE.match(key)
+                or key.startswith("COMPUTEMCP_")
+                or key in _RUN_ENV_FORBIDDEN_KEYS
+                or not isinstance(value, str)
+                or "\x00" in value
+                or "\r" in value
+            ):
+                raise RequestRejected("invalid_settings")
+        cwd = payload.get("cwd")
+        if cwd is not None:
+            if (
+                not isinstance(cwd, str)
+                or not cwd.startswith("/")
+                or ".." in cwd.split("/")
+                or any(
+                    ord(ch) < 0x20 or ord(ch) == 0x7F
+                    for ch in cwd
+                )
+            ):
+                raise RequestRejected("invalid_settings")
+            ssh_user = settings.get("COMPUTEMCP_SSH_USER", "")
+            if not ssh_user or not _CONTAINER_USER_RE.match(ssh_user):
+                raise RequestRejected("invalid_settings")
+            allowed_cwd = ["/home/" + ssh_user]
+            if workspace_dir:
+                allowed_cwd.append("/computemcp/workspace")
+            if not any(
+                cwd == prefix or cwd.startswith(prefix + "/")
+                for prefix in allowed_cwd
+            ):
+                raise RequestRejected("invalid_settings")
+    elif run_payload:
+        raise RequestRejected("invalid_settings")
+
+
+def _sanitize_log_bytes(data):
+    """Decode bounded job log bytes and strip controls/ANSI escapes."""
+    if data is None:
+        return ""
+    text = data.decode("utf-8", "replace")
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ("\n", "\t"):
+            out.append(ch)
+        elif code < 0x20 or code == 0x7F or unicodedata.category(ch) in ("Cc", "Cf"):
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _read_bounded_log_file(path, max_bytes, code="logs_unavailable"):
+    """Return (bytes_or_None, truncated) for a regular owner file, no symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        raise RequestRejected(code)
+    if (
+        os.path.islink(path)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+    ):
+        raise RequestRejected("invalid_log_file")
+    size = st.st_size
+    truncated = size > max_bytes
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            if truncated:
+                handle.seek(size - max_bytes)
+            data = handle.read(max_bytes + 1)
+    except OSError:
+        raise RequestRejected(code)
+    if len(data) > max_bytes:
+        data = data[-max_bytes:]
+        truncated = True
+    return data, truncated
+
+
+def _validate_log_state_dir(settings_path, managed_job_id):
+    path = _validate_managed_path(settings_path, "invalid_settings_path")
+    parts = path.split("/")
+    if (
+        len(parts) < 5
+        or parts[-2] != managed_job_id
+        or parts[-3] != "jobs"
+        or parts[-4] != "state"
+        or not _SETTINGS_BASENAME_RE.match(parts[-1])
+    ):
+        raise RequestRejected("invalid_settings_path")
+    state_dir = os.path.dirname(path)
+    jobs_dir = os.path.dirname(state_dir)
+    state_root = os.path.dirname(jobs_dir)
+    for directory in (state_root, jobs_dir, state_dir):
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            raise RequestRejected("logs_unavailable")
+        except OSError:
+            raise RequestRejected("logs_unavailable")
+        if (
+            os.path.islink(directory)
+            or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != os.getuid()
+            or (st.st_mode & 0o022)
+        ):
+            raise RequestRejected("invalid_settings_path")
+    try:
+        real_dir = os.path.realpath(state_dir)
+    except OSError:
+        raise RequestRejected("logs_unavailable")
+    if not real_dir.endswith("/state/jobs/" + managed_job_id):
+        raise RequestRejected("invalid_settings_path")
+    return state_dir
+
+
+def _read_log_result(state_dir):
+    raw, _truncated = _read_bounded_log_file(
+        os.path.join(state_dir, "result.json"), _LOG_RESULT_BYTES
+    )
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    result = {}
+    for key in ("version", "job_id", "slurm_job_id", "exit_code", "state", "finished_at"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if key in ("version", "exit_code"):
+            if isinstance(value, int) and not isinstance(value, bool):
+                result[key] = value
+        elif key == "finished_at":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                result[key] = value
+        elif isinstance(value, str) and len(value) <= 256:
+            result[key] = value
+    return result or None
+
+
+def _handle_logs_read(obj, fields):
+    managed_job_id = fields["managed_job_id"]
+    scheduler_id = fields["scheduler_id"]
+    settings_path = obj.get("settings_path")
+    if (
+        not isinstance(managed_job_id, str)
+        or not managed_job_id
+        or not isinstance(scheduler_id, str)
+        or not scheduler_id
+        or not isinstance(settings_path, str)
+        or not settings_path
+    ):
+        raise RequestRejected("missing_required_filter")
+    state_dir = _validate_log_state_dir(settings_path, managed_job_id)
+    stdout_raw, stdout_truncated = _read_bounded_log_file(
+        os.path.join(state_dir, "slurm-%s.out" % scheduler_id),
+        _LOG_TAIL_BYTES,
+    )
+    stderr_raw, stderr_truncated = _read_bounded_log_file(
+        os.path.join(state_dir, "slurm-%s.err" % scheduler_id),
+        _LOG_TAIL_BYTES,
+    )
+    record = {
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+        "stdout": _sanitize_log_bytes(stdout_raw),
+        "stderr": _sanitize_log_bytes(stderr_raw),
+        "stdout_present": stdout_raw is not None,
+        "stderr_present": stderr_raw is not None,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
+        "result": _read_log_result(state_dir),
+    }
+    return make_result(
+        "ok",
+        "ok",
+        records=[record],
+        observed_at=utc_now(),
+        parser_version="computemcp-slurm-logs-v1",
+        remote_cost=1,
+    )
+
+
 def _validate_srun_args_text(value):
     """Defense-in-depth check for frozen srun stage arguments.
 
@@ -4299,6 +4634,7 @@ def _validate_managed_settings(raw, *, managed_job_id, settings_path):
             raise RequestRejected("constraint_mismatch")
     result["COMPUTEMCP_BUNDLE_DIR"] = bundle_dir
     _validate_v2_settings(result)
+    _validate_workspace_and_run_settings(result)
     if "COMPUTEMCP_SRUN_ARGS" in result:
         _validate_srun_args_text(result["COMPUTEMCP_SRUN_ARGS"])
     return result
@@ -4343,6 +4679,15 @@ def _validate_submit_settings_match(
             raise RequestRejected(code)
         return int(value)
 
+    if "COMPUTEMCP_STATE_DIR" in settings:
+        if settings.get("COMPUTEMCP_RUN_MODE") == "headless":
+            state_dir = settings.get("COMPUTEMCP_STATE_DIR")
+            expected_out = str(state_dir) + "/slurm-%j.out"
+            expected_err = str(state_dir) + "/slurm-%j.err"
+            if options.get("output") != expected_out or options.get("error") != expected_err:
+                raise RequestRejected("constraint_mismatch")
+        elif "output" in options or "error" in options:
+            raise RequestRejected("constraint_mismatch")
     nodes = _require_option_int(options, "nodes")
     if nodes < 1:
         raise RequestRejected("constraint_mismatch")
@@ -6071,11 +6416,20 @@ def _handle_observe(obj, fields):
         "cluster",
         "site_user",
         "accounting_lookback_seconds",
+        "include_logs",
+        "settings_path",
     }
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
+    include_logs = obj.get("include_logs", False)
+    if type(include_logs) is not bool:
+        raise RequestRejected("invalid_request")
     user = _current_user()
     _require_current_site_user(fields, user)
+    if include_logs:
+        return _handle_logs_read(obj, fields)
+    if "settings_path" in obj:
+        raise RequestRejected("unknown_field")
     scheduler_id = fields["scheduler_id"]
     managed_job_id = fields["managed_job_id"]
     if scheduler_id is None:
@@ -6228,7 +6582,7 @@ def handle_lifecycle(obj):
     elif op in ("ATTACH", "DETACH"):
         allowed = common | managed_extra | binding_extra | observe_extra
     elif op == "OBSERVE":
-        allowed = common | binding_extra | observe_extra
+        allowed = common | binding_extra | observe_extra | {"include_logs", "settings_path"}
     elif op == "CANCEL":
         allowed = common | binding_extra | observe_extra
     else:
@@ -6250,13 +6604,13 @@ def handle_lifecycle(obj):
         if op == "ATTACH":
             return _handle_attach(obj, fields)
         return _handle_detach(obj, fields)
-    if any(key in obj for key in (submit_extra | managed_extra)):
-        raise RequestRejected("unknown_field")
     if "request_id" not in obj:
         raise RequestRejected("missing_field")
     fields = _lifecycle_common(obj)
     if op == "OBSERVE":
         return _handle_observe(obj, fields)
+    if any(key in obj for key in (submit_extra | managed_extra)):
+        raise RequestRejected("unknown_field")
     return _handle_cancel(obj, fields)
 
 
@@ -6285,6 +6639,8 @@ def capabilities_payload():
         "stdout_stderr_separated": True,
         "test_only_estimate": True,
         "build_manifest_v2": True,
+        "headless_jobs_v1": True,
+        "target_workspace_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 

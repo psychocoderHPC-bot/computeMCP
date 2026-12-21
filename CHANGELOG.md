@@ -47,6 +47,18 @@ semantic versioning.
   tools, including `computeMCP_file_upload_tree`, keep their signatures and
   behavior, and `max_body_bytes`, structured errors, job scoping and audit
   context apply unchanged.
+- Headless private managed Slurm jobs with a target-scoped workspace. Additive
+  private preview/submit fields `run_mode`, `command`, `env`, `cwd` and
+  `workspace` are validated by policy without TOML schema changes; workspace
+  paths are fixed at `<home_base>/<target>/workspaces/agents/<client>` or
+  `/shared` and mounted at `/computemcp/workspace`, with the same path shared
+  across queues of one target. Schema-5 job records persist the fields, skip
+  endpoint publication, attach and detach, write `result.json`, and require
+  bundle capabilities `headless_jobs_v1` and `target_workspace_v1`.
+  Headless submissions capture Slurm stdout/stderr in the protected job state
+  directory (`slurm-<id>.out` and `.err`) and expose bounded, sanitized tails
+  plus the `result.json` summary through `computeMCP_job_logs` and
+  `GET /v1/jobs/{job_id}/logs`.
 - Config v2 is the only supported schema and is required for every
   configuration: the entry file must declare `config-version = 2` (and included
   fragments must never carry it). Versionless configs and config version 1 are
