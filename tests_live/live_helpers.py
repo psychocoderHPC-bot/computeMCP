@@ -211,17 +211,28 @@ def require_ok(response: Response, what: str = "") -> Any:
     return response.data
 
 
-async def open_target(
-    ctx: LiveStack, http: LiveHttp, client: str, target: str
+async def _target_connect_cycle(
+    ctx: LiveStack,
+    http: LiveHttp,
+    client: str,
+    target: str,
+    action: str,
+    *,
+    timeout: float,
+    poll_timeout: float,
 ) -> dict[str, Any]:
     token = ctx.token(client)
     response = await http.request(
-        "POST", f"/v1/targets/{target}/open", token=token, json_body={}, timeout=300.0
+        "POST",
+        f"/v1/targets/{target}/{action}",
+        token=token,
+        json_body={},
+        timeout=timeout,
     )
-    data = require_ok(response, f"{target} open")
+    data = require_ok(response, f"{target} {action}")
     if isinstance(data, dict) and data.get("state") == "connected":
         return data
-    deadline = time.monotonic() + 90.0
+    deadline = time.monotonic() + poll_timeout
     while time.monotonic() < deadline:
         status = require_ok(
             await http.request("GET", f"/v1/targets/{target}", token=token),
@@ -231,6 +242,41 @@ async def open_target(
             return status
         await asyncio.sleep(0.5)
     raise AssertionError(f"target {target} did not become connected: {data}")
+
+
+async def open_target(
+    ctx: LiveStack, http: LiveHttp, client: str, target: str
+) -> dict[str, Any]:
+    """Open/reconcile a managed Slurm target route (target-open)."""
+    return await _target_connect_cycle(
+        ctx,
+        http,
+        client,
+        target,
+        "open",
+        timeout=300.0,
+        poll_timeout=90.0,
+    )
+
+
+async def connect_target(
+    ctx: LiveStack,
+    http: LiveHttp,
+    client: str,
+    target: str,
+    *,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    """Connect a non-Slurm direct target container (target-connect)."""
+    return await _target_connect_cycle(
+        ctx,
+        http,
+        client,
+        target,
+        "connect",
+        timeout=timeout,
+        poll_timeout=min(30.0, timeout),
+    )
 
 
 async def ensure_route(ctx: LiveStack, http: LiveHttp, client: str = "live") -> dict[str, Any]:

@@ -155,11 +155,12 @@ drives the public HTTP API and asserts:
 - two concurrent one-CPU private jobs from distinct clients running
   simultaneously on the 2-CPU node, a two-CPU job, the three-CPU rejection and
   the per-client private job quota, with terminal-state cleanup between stages;
-- the non-Slurm direct target on the shared route: open/exec/stop/reopen,
-  runtime-specific identity, absence of Slurm commands, persistent shared-home
-  file handoff, and host-key mode assertions (route pin, secured managed env
-  pin, off-mode absence of container pin, secured direct `accept-new` pin
-  written back to config, or off-mode absence of direct pin);
+- the non-Slurm direct target on the shared route: `target-connect`/exec/stop/
+  reconnect via `target-connect`, runtime-specific identity, absence of Slurm
+  commands, persistent shared-home file handoff, and host-key mode assertions
+  (route pin, secured managed env pin, off-mode absence of container pin,
+  secured direct `accept-new` pin written back to config, or off-mode absence
+  of direct pin);
 - a headless private-job shared-workspace workflow: one job writes a status
   file under `/computemcp/workspace` (`scope = "shared"`, `mode = "rw"`), a
   second job reads and verifies it (`mode = "ro"`), both return bounded logs
@@ -167,7 +168,8 @@ drives the public HTTP API and asserts:
 - on Apptainer, a bounded fakeroot apt test using the supported `sudo` shim to
   install the tiny `hello` package, verify `/usr/bin/hello`, and run it;
 - structured `slurm_audit` log records (allowing global target-null
-  pre-resolution denial records) and absence of bearer tokens in logs;
+  pre-resolution denial records and target-bound records for both `live` and
+  `direct`) and absence of bearer tokens in logs;
 - private job cancellation/stop semantics.
 
 `tests_live/test_mcp_surface.py` runs the real MCP server (`build_server` with

@@ -26,6 +26,7 @@ from live_helpers import (
     LiveStack,
     cancel_all_active_jobs,
     cancel_job,
+    connect_target,
     ensure_route,
     exec_in_job,
     exec_in_target,
@@ -38,7 +39,6 @@ from live_helpers import (
     job_logs,
     job_status,
     make_tar,
-    open_target,
     require_ok,
     run_pty,
     slurm_inspect,
@@ -531,7 +531,7 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
     marker = f"direct-status-{uuid.uuid4().hex}"
     stopped = False
     try:
-        await open_target(ctx, http, "live", "direct")
+        await connect_target(ctx, http, "live", "direct")
         status = require_ok(
             await http.request("GET", "/v1/targets/direct", token=token),
             "direct target status",
@@ -606,7 +606,7 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
                 break
             await asyncio.sleep(0.2)
 
-        await open_target(ctx, http, "live", "direct")
+        await connect_target(ctx, http, "live", "direct", timeout=120.0)
         stopped = False
         persisted = await exec_in_target(
             http,
@@ -1027,9 +1027,10 @@ async def test_audit_log_records_and_no_secret_leak(
         assert record.get("event") == "slurm_audit"
         # Global pre-resolution denials (for example a cancel authorization
         # denial) legitimately carry target=null; target-bound records must
-        # still name the live target and a configured principal.
+        # still name a configured target (live or the non-Slurm direct target)
+        # and a configured principal.
         if record.get("target") is not None:
-            assert record.get("target") == "live"
+            assert record.get("target") in {"live", "direct"}
             assert record.get("principal") in ctx.tokens
             assert "http_status" in record
     success_ops = {
