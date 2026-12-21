@@ -11,6 +11,8 @@ from compute_mcp.config import parse_config
 from compute_mcp.control import (
     DEFAULT_TIMEOUT,
     PROVISION_HANDSHAKE_MARGIN,
+    _alias_definition,
+    _alias_physical_target,
     _resolve_gateway,
     _resolve_timeout,
     build_parser,
@@ -49,6 +51,31 @@ def make_config_with_target(provision_timeout=900.0):
             }
         }
     )
+
+
+def make_inherited_alias_config(provision_timeout=1200.0):
+    import copy
+
+    from test_slurm_draft_v2 import base_v2_raw
+
+    raw = copy.deepcopy(base_v2_raw())
+    raw["targets"]["rosi"]["provision_timeout"] = provision_timeout
+    raw["presets"] = {
+        "rosi-base": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+            "slurm": {"sbatch": {"time": "02:00:00"}},
+        },
+        "rosi-inherited": {
+            "inherits": "rosi-base",
+            "slurm": {"sbatch": {"time": "00:30:00"}},
+        },
+    }
+    raw["clients"]["alpaka"]["presets"] = {
+        "rosi-inherited": {"max-jobs": 1}
+    }
+    return parse_config(raw)
 
 
 def test_resolve_gateway_from_config(monkeypatch):
@@ -413,6 +440,57 @@ async def test_control_sessions_scopes_and_admin_filters(monkeypatch, capsys):
         assert "client=alpaka" in out
 
 
+async def test_control_client_kill_rejects_target_before_http(monkeypatch, capsys):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    args = build_parser().parse_args(
+        ["--config", "x.toml", "client-kill", "alpaka", "hal"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    assert "target" in payload["message"]
+    assert calls == []
+
+
+async def test_control_client_kill_without_target_closes_all_sessions(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch, ["client-kill", "alpaka"], {"closed": 2}
+    )
+    assert calls == [
+        ("GET", "/v1/clients/alpaka", None),
+        ("DELETE", "/v1/clients/alpaka/sessions", None),
+    ]
+
+
 async def test_control_target_connect_sends_factor(monkeypatch, capsys):
     calls, _ = await _run_control(
         monkeypatch,
@@ -612,35 +690,6 @@ def test_parser_2fa_rejects_value():
     assert excinfo.value.code == 2
 
 
-def test_prompt_factor_uses_hidden_getpass(monkeypatch):
-    import compute_mcp.factor as factor_mod
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(
-        factor_mod.sys, "stdin", SimpleNamespace(isatty=lambda: True)
-    )
-    seen = []
-
-    def fake_getpass(prompt=""):
-        seen.append(prompt)
-        return "SECRET"
-
-    monkeypatch.setattr(factor_mod.getpass, "getpass", fake_getpass)
-    assert factor_mod.prompt_factor() == "SECRET"
-    assert seen == ["2FA token: "]
-
-
-def test_prompt_factor_requires_a_tty(monkeypatch):
-    import compute_mcp.factor as factor_mod
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(
-        factor_mod.sys, "stdin", SimpleNamespace(isatty=lambda: False)
-    )
-    with pytest.raises(factor_mod.FactorPromptError):
-        factor_mod.prompt_factor()
-
-
 async def test_control_2fa_prompt_error_exits(monkeypatch):
     import compute_mcp.control as control_mod
     from compute_mcp.factor import FactorPromptError
@@ -701,6 +750,118 @@ def test_resolve_timeout_picks_max_over_multiple_targets():
     assert _resolve_timeout(args, cfg, ["hal", "other"]) == (
         900.0 + PROVISION_HANDSHAKE_MARGIN
     )
+
+def test_resolve_timeout_inherited_alias_uses_physical_provision_timeout():
+    cfg = make_inherited_alias_config(provision_timeout=1200.0)
+    assert cfg.preset_definitions["rosi-inherited"].target is None
+    assert (
+        cfg.policy_snapshot.presets.definitions["rosi-inherited"].target
+        == "rosi"
+    )
+    assert _alias_physical_target(cfg, "rosi-inherited") == "rosi"
+    args = _parse(["client-connect", "alpaka"])
+    assert _resolve_timeout(args, cfg, ["rosi-inherited"]) == (
+        1200.0 + PROVISION_HANDSHAKE_MARGIN
+    )
+
+
+def test_alias_definition_falls_back_to_raw_preset_definitions():
+    from types import SimpleNamespace
+
+    raw_definition = SimpleNamespace(target="hal")
+    cfg = SimpleNamespace(
+        policy_snapshot=None,
+        preset_definitions={"hal-short": raw_definition},
+    )
+    assert _alias_definition(cfg, "hal-short") is raw_definition
+    assert _alias_physical_target(cfg, "hal-short") == "hal"
+
+
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), float("-inf"), -1.0, 0.0]
+)
+def test_resolve_timeout_rejects_nonfinite_and_nonpositive(bad):
+    cfg = make_config_with_target(provision_timeout=900.0)
+    args = _parse(["target-connect", "hal"])
+    args.action_timeout = bad
+    with pytest.raises(SystemExit):
+        _resolve_timeout(args, cfg, ["hal"])
+    args = _parse([f"--timeout={bad}", "target-connect", "hal"])
+    with pytest.raises(SystemExit):
+        _resolve_timeout(args, cfg, ["hal"])
+
+
+async def test_control_rejects_invalid_timeouts_before_http(monkeypatch):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    for bad in ("nan", "inf", "-inf", "-1", "0"):
+        for argv in (
+            [f"--timeout={bad}", "status"],
+            ["target-connect", "hal", f"--timeout={bad}"],
+            [
+                "target-sbatch-test", "rosi", "--queue", "short",
+                f"--timeout={bad}",
+            ],
+        ):
+            with pytest.raises(SystemExit):
+                args = build_parser().parse_args(
+                    ["--config", "x.toml"] + argv
+                )
+                await control_mod._run(args)
+    assert calls == []
+
+
+async def test_control_request_and_slurm_request_reject_bad_timeout_before_http():
+    from compute_mcp.control import Control
+
+    calls = []
+
+    class NoHTTP:
+        def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("HTTP must not be sent")
+
+    control = Control("http://x", "tok", 10.0)
+    control._session = NoHTTP()
+    for method_name in ("request", "slurm_request"):
+        method = getattr(control, method_name)
+        for bad in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0):
+            with pytest.raises(SystemExit):
+                await method("GET", "/v1/targets", timeout=bad)
+    for bad in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0):
+        control = Control("http://x", "tok", bad)
+        control._session = NoHTTP()
+        for method_name in ("request", "slurm_request"):
+            with pytest.raises(SystemExit):
+                await getattr(control, method_name)("GET", "/v1/targets")
+    assert calls == []
+
 
 async def test_target_connect_sends_provision_timeout_to_request(monkeypatch):
     cfg = make_config_with_target(provision_timeout=900.0)
@@ -1150,6 +1311,26 @@ async def test_control_target_open_dry_run_uses_preview(monkeypatch):
     assert calls == [("POST", "/v1/targets/hal/preview", None)]
 
 
+async def test_control_target_open_dry_run_ignores_set_overrides(monkeypatch):
+    preview = {"target": "hal", "connected": False, "planned": {"plan": {}}}
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-open", "hal", "--dry-run", "--set", "nodes=2"],
+        preview,
+    )
+    assert calls == [("POST", "/v1/targets/hal/preview", None)]
+
+
+async def test_control_target_open_dry_run_ignores_malformed_set(monkeypatch):
+    preview = {"target": "hal", "connected": False, "planned": {"plan": {}}}
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-open", "hal", "--dry-run", "--set", "bogus"],
+        preview,
+    )
+    assert calls == [("POST", "/v1/targets/hal/preview", None)]
+
+
 async def test_control_preview_renders_design_fields(monkeypatch, capsys):
     preview = {
         "target": "hal",
@@ -1363,6 +1544,20 @@ async def test_control_job_wait_timeout_precedence(monkeypatch):
         await _run_control(
             monkeypatch, ["--timeout", "1e9", "job-wait", "J7"], JOB
         )
+
+
+async def test_control_job_wait_accepts_global_zero_timeout(monkeypatch):
+    calls, timeouts = await _run_control(
+        monkeypatch, ["--timeout", "0", "job-wait", "J7"], JOB
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=0", None)]
+    assert timeouts == [15.0]
+
+    calls, timeouts = await _run_control(
+        monkeypatch, ["job-wait", "J7", "--timeout", "0"], JOB
+    )
+    assert calls == [("GET", "/v1/jobs/J7?wait=true&timeout=0", None)]
+    assert timeouts == [15.0]
 
 
 def test_render_enrollments_labels_live_status():
@@ -1715,6 +1910,91 @@ def test_approve_conflicting_request_id_sources_rejected(capsys):
     assert "both positionally and via --request-id" in (
         capsys.readouterr().err
     )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["approve", "-abc", "--request-id=-def"],
+        ["approve", "-abc", "--request-id", "-def"],
+        ["approve", "", "--access-target", "rosi=max-jobs=1"],
+        ["approve", "--request-id=", "--access-target", "rosi=max-jobs=1"],
+        ["approve", "--request-id", "", "--access-target", "rosi=max-jobs=1"],
+        ["deny", ""],
+        ["deny", "--request-id="],
+    ],
+)
+async def test_control_invalid_request_id_exits_before_http(
+    monkeypatch, capsys, argv
+):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            calls.append(("init", a, k))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append(("request", a, k))
+            raise AssertionError("gateway must not be contacted")
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    with pytest.raises(SystemExit) as exc:
+        args = build_parser().parse_args(["--config", "x.toml"] + argv)
+        await control_mod._run(args)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    if "-abc" in argv:
+        assert "both positionally and via --request-id" in err
+    else:
+        assert "request_id must not be empty" in err
+    assert calls == []
+
+
+def test_parser_approve_abbreviated_resource_limit_consumes_value():
+    args = build_parser().parse_args([
+        "--config", "x.toml", "approve", "--resource-lim",
+        "rosi-site:max-active-jobs=2", "-abc_def",
+    ])
+    assert args.request_id == "-abc_def"
+    assert args.resource_limits == ["rosi-site:max-active-jobs=2"]
+
+
+@pytest.mark.parametrize(
+    "argv,request_id",
+    [
+        (["approve", "--request-i=abc"], "abc"),
+        (["approve", "--request-i", "abc"], "abc"),
+    ],
+)
+def test_parser_approve_abbreviated_request_id_tracked(argv, request_id):
+    args = build_parser().parse_args(["--config", "x.toml"] + argv)
+    assert args.request_id == request_id
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["approve", "--request-i=abc", "-def"],
+        ["approve", "--request-i", "abc", "-def"],
+    ],
+)
+def test_parser_abbreviated_request_id_rejects_extra_argument(capsys, argv):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["--config", "x.toml"] + argv)
+    assert exc.value.code == 2
+    assert "unrecognized arguments: -def" in capsys.readouterr().err
 
 
 def test_normalize_gateway_error_collapses_job_not_found():

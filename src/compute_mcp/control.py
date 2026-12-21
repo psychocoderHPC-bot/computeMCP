@@ -255,6 +255,18 @@ def _resolve_token(config_path: str, token_file: str | None,
     )
 
 
+def _validated_timeout(value: float) -> float:
+    """Reject client timeouts that would disable or break the HTTP timeout."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise SystemExit("--timeout must be a finite positive number of seconds")
+    return float(value)
+
+
 def _resolve_timeout(
     args: argparse.Namespace,
     config: GatewayConfig,
@@ -268,9 +280,9 @@ def _resolve_timeout(
     """
     action_timeout = getattr(args, "action_timeout", None)
     if action_timeout is not None:
-        return action_timeout
+        return _validated_timeout(action_timeout)
     if getattr(args, "timeout", None) is not None:
-        return args.timeout
+        return _validated_timeout(args.timeout)
     provisions = []
     for selector in target_names:
         physical = selector
@@ -282,7 +294,9 @@ def _resolve_timeout(
         ):
             provisions.append(config.targets[physical].provision_timeout)
     if provisions:
-        return max(provisions) + PROVISION_HANDSHAKE_MARGIN
+        return _validated_timeout(
+            max(provisions) + PROVISION_HANDSHAKE_MARGIN
+        )
     return DEFAULT_TIMEOUT
 
 
@@ -610,20 +624,28 @@ def _option_value_arity(parser: argparse.ArgumentParser) -> dict[str, bool]:
     return arity
 
 
-def _is_known_option(token: str, known: set[str]) -> bool:
+def _resolve_option(token: str, known: set[str]) -> str | None:
+    """Return the canonical option string for an exact or abbreviated token."""
     if token in known:
-        return True
-    if token.startswith("--"):
-        name = token.split("=", 1)[0]
-        if name in known:
-            return True
-        # argparse accepts unambiguous long-option prefixes; keep those for
-        # argparse so typos/abbreviations still produce the usual errors.
-        if len(token) > 2 and any(
-            option.startswith(token) for option in known if option.startswith("--")
-        ):
-            return True
-    return False
+        return token
+    name = token.split("=", 1)[0] if token.startswith("--") else token
+    if name in known:
+        return name
+    if not name.startswith("--") or name == "--":
+        return None
+    # argparse accepts unambiguous long-option prefixes; resolve them to the
+    # full option string so value arity and request-id tracking stay accurate.
+    matches = [
+        option for option in known
+        if option.startswith("--") and option.startswith(name)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _is_known_option(token: str, known: set[str]) -> bool:
+    return _resolve_option(token, known) is not None
 
 
 def _subparser_for(
@@ -639,17 +661,22 @@ def _subparser_for(
     return None
 
 
+_POSITIONAL_REQUEST_ID_OPTION = "--_request-id-positional"
+
+
 def _normalize_request_id_tail(
     parser: argparse.ArgumentParser, tail: list[str]
 ) -> list[str]:
-    """Rewrite a leading-dash positional request id to ``--request-id=ID``.
+    """Rewrite a leading-dash positional request id to a hidden positional option.
 
     ``argparse`` treats a positional token beginning with ``-`` as an option,
     so a URL-safe enrollment id that starts with ``-`` makes
-    ``approve <id>`` fail with ``request_id required``.  Known options and
-    option values are left untouched; other leading-dash tokens in the
-    request-id position are converted to the explicit equals form, which also
-    keeps later grant flags working.  A literal ``--`` delimiter is preserved.
+    ``approve <id>`` fail with ``request_id required``.  Known exact or
+    abbreviated options and their values are left untouched; other leading-dash
+    tokens in the request-id position are converted to an internal equals-form
+    option that feeds the positional namespace.  Keeping the rewritten token
+    distinct from ``--request-id`` lets the duplicate-source conflict check see
+    both.  A literal ``--`` delimiter is preserved.
     """
     option_arity = _option_value_arity(parser)
     known = set(option_arity)
@@ -662,7 +689,15 @@ def _normalize_request_id_tail(
         if token == "--":
             out.extend(tail[i:])
             break
-        if token == "--request-id":
+        if token.startswith("--") and "=" in token:
+            out.append(token)
+            resolved = _resolve_option(token.split("=", 1)[0], known)
+            if resolved in ("--request-id", _POSITIONAL_REQUEST_ID_OPTION):
+                seen_request_id = True
+            i += 1
+            continue
+        resolved = _resolve_option(token, known)
+        if resolved == "--request-id":
             if next_token is not None:
                 is_option_like = (
                     next_token != "-"
@@ -685,16 +720,12 @@ def _normalize_request_id_tail(
             out.append(token)
             i += 1
             continue
-        if token.startswith("--") and "=" in token:
+        if resolved is not None:
             out.append(token)
-            if token.split("=", 1)[0] == "--request-id":
+            if resolved == _POSITIONAL_REQUEST_ID_OPTION:
                 seen_request_id = True
-            i += 1
-            continue
-        if _is_known_option(token, known):
-            out.append(token)
             if (
-                option_arity.get(token)
+                option_arity.get(resolved)
                 and next_token is not None
             ):
                 next_is_option = (
@@ -716,7 +747,7 @@ def _normalize_request_id_tail(
             and not token.startswith("--")
         ):
             if not seen_request_id:
-                out.append(f"--request-id={token}")
+                out.append(f"{_POSITIONAL_REQUEST_ID_OPTION}={token}")
                 seen_request_id = True
             else:
                 out.append(token)
@@ -737,6 +768,7 @@ def _normalize_control_argv(
     if getattr(parser, "_subparsers", None) is None:
         return argv
     root_options = _option_value_arity(parser)
+    known_root = set(root_options)
     i = 0
     while i < len(argv):
         token = argv[i]
@@ -744,9 +776,10 @@ def _normalize_control_argv(
             return argv
         if token.startswith("-") and token != "-":
             name = token.split("=", 1)[0]
-            if name not in root_options:
+            resolved = _resolve_option(name, known_root)
+            if resolved is None:
                 return argv
-            if "=" not in token and root_options[name]:
+            if "=" not in token and root_options[resolved]:
                 i += 2
             else:
                 i += 1
@@ -767,7 +800,20 @@ def _validate_request_id_namespace(
     parser: argparse.ArgumentParser | None, args: argparse.Namespace
 ) -> None:
     positional = getattr(args, "request_id", None)
+    rewritten = getattr(args, "_request_id_positional", None)
     option = getattr(args, "request_id_option", None)
+    if rewritten is not None:
+        if positional is not None and positional != rewritten:
+            message = "request_id given both positionally and via --request-id"
+            if parser is not None:
+                parser.error(message)
+            raise SystemExit(message)
+        positional = rewritten
+    if positional == "" or option == "":
+        message = "request_id must not be empty"
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
     if positional is not None and option is not None and positional != option:
         message = "request_id given both positionally and via --request-id"
         if parser is not None:
@@ -778,8 +824,7 @@ def _validate_request_id_namespace(
         if parser is not None:
             parser.error(message)
         raise SystemExit(message)
-    if positional is None:
-        args.request_id = option
+    args.request_id = option if positional is None else positional
 
 
 class _TrackedTimeoutAction(argparse.Action):
@@ -895,6 +940,13 @@ def build_parser() -> argparse.ArgumentParser:
         "use --request-id=ID when the id begins with '-')",
     )
     p.add_argument(
+        _POSITIONAL_REQUEST_ID_OPTION,
+        dest="_request_id_positional",
+        default=argparse.SUPPRESS,
+        metavar="ID",
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
         "--resource-limit", dest="resource_limits", action="append", default=None,
         metavar="POOL:KEY=VALUE",
         help="config v2 client resource-pool limit, used with access flags "
@@ -956,6 +1008,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--request-id", dest="request_id_option", default=None, metavar="ID",
         help="enrollment request id (alternative to the positional form; "
         "use --request-id=ID when the id begins with '-')",
+    )
+    p.add_argument(
+        _POSITIONAL_REQUEST_ID_OPTION,
+        dest="_request_id_positional",
+        default=argparse.SUPPRESS,
+        metavar="ID",
+        help=argparse.SUPPRESS,
     )
 
     p = sub.add_parser("client", help="show one client")
@@ -1391,8 +1450,10 @@ class Control:
         json_body: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
+        effective_timeout = _validated_timeout(
+            self.timeout if timeout is None else timeout
+        )
         assert self._session is not None
-        effective_timeout = self.timeout if timeout is None else timeout
         async with self._session.request(
             method, f"{self.base}{path}",
             json=json_body,
@@ -1438,8 +1499,10 @@ class Control:
         retry_after).  The base ``request``/``job_request`` behavior and error
         text stay unchanged.
         """
+        effective_timeout = _validated_timeout(
+            self.timeout if timeout is None else timeout
+        )
         assert self._session is not None
-        effective_timeout = self.timeout if timeout is None else timeout
         async with self._session.request(
             method, f"{self.base}{path}",
             json=json_body,
@@ -1503,14 +1566,16 @@ def _config_preset_aliases(config: GatewayConfig) -> set[str]:
 
 
 def _alias_definition(config: GatewayConfig, alias: str):
-    definitions = getattr(config, "preset_definitions", None)
-    if isinstance(definitions, Mapping):
-        return definitions.get(alias)
     snapshot = getattr(config, "policy_snapshot", None)
     presets = getattr(snapshot, "presets", None)
     resolved = getattr(presets, "definitions", None)
     if isinstance(resolved, Mapping):
-        return resolved.get(alias)
+        definition = resolved.get(alias)
+        if definition is not None:
+            return definition
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        return definitions.get(alias)
     return None
 
 
@@ -1645,9 +1710,10 @@ async def _run(args: argparse.Namespace) -> int:
     base = _resolve_gateway(config, args.gateway)
     token = _resolve_token(args.config, args.token_file, args.client, args.token)
 
-    default_timeout = (
-        args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
-    )
+    cmd = args.command
+    default_timeout = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
+    if cmd != "job-wait":
+        default_timeout = _validated_timeout(default_timeout)
     try:
         factor = (
             prompt_factor()
@@ -1659,7 +1725,6 @@ async def _run(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from None
     rc = 0
     async with Control(base, token, default_timeout) as control:
-        cmd = args.command
         if cmd == "targets":
             body = await control.request("GET", "/v1/targets")
             _emit(args, body, lambda b: "\n".join(t["name"] for t in b["targets"]))
@@ -1826,12 +1891,12 @@ async def _run(args: argparse.Namespace) -> int:
                 config, target, command=cmd,
                 client_id=getattr(args, "client", None),
             )
-            overrides = _parse_overrides(getattr(args, "overrides", None))
             if getattr(args, "dry_run", False):
                 # A dry-run must never open the route; reuse the preview path.
+                # target-open ignores --set overrides in both preview and open.
                 body = await control.request(
                     "POST", f"/v1/targets/{_quote_path(target)}/preview",
-                    json_body=_target_body(None, overrides),
+                    json_body=_target_body(None, None),
                     timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
@@ -2122,6 +2187,15 @@ async def _client_action(
     target = getattr(args, "target", None)
     if target is not None:
         target = _checked_selector(target)
+        if action == "kill":
+            _fail_structured(
+                InterfaceError(
+                    "invalid_request",
+                    "client-kill closes every live session of a client and "
+                    "does not accept a target selector",
+                ).to_dict(),
+                code=2,
+            )
         _reject_alias_surface(
             config, target,
             command=f"client-{action}",
