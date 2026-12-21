@@ -130,6 +130,7 @@ if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
 import os
 import re
+import stat
 import sys
 
 lock = sys.argv[1]
@@ -155,6 +156,16 @@ for part in parts[:-1]:
     except FileExistsError:
         if os.path.islink(current) or not os.path.isdir(current):
             raise SystemExit("invalid writable sandbox path component: %s" % current)
+final = os.path.join(current, parts[-1])
+try:
+    final_stat = os.lstat(final)
+except FileNotFoundError:
+    pass
+else:
+    if stat.S_ISLNK(final_stat.st_mode):
+        raise SystemExit("refusing symlink in writable sandbox path: %s" % final)
+    if not stat.S_ISREG(final_stat.st_mode):
+        raise SystemExit("invalid writable sandbox lock path component: %s" % final)
 os.chmod(parent, 0o700)
 PYLOCK
     exec 7>"$WRITABLE_LOCK"
@@ -170,14 +181,14 @@ fi
 READY="$STATE/ready"
 STARTED=0
 cleanup() {
-    rm -f "$READY"
+    rm -f "$READY" 2>/dev/null || true
     if [ "$STARTED" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop || true
     fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
-rm -f "$READY"
+rm -f "$READY" 2>/dev/null || true
 
 # Compute-node build.  When the gateway configures ``build-location = compute``
 # (an architecture-mismatched partition, e.g. an ARM partition whose login nodes
@@ -323,6 +334,6 @@ echo "Container ready on $NODE, port $ACTUAL_CONTAINER_PORT." >&2
 
 # Keep the allocation alive; the EXIT trap stops the container on termination.
 while :; do
-    sleep 10 &
+    sleep 10 7>&- 8>&- &
     wait "$!"
 done

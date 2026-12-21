@@ -42,11 +42,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -5864,6 +5866,217 @@ def test_batch_job_keeps_sane_path_and_recovers_home_under_minimal_export(
             os.killpg(proc.pid, 15)
         with contextlib.suppress(Exception):
             proc.wait(timeout=10)
+        with contextlib.suppress(Exception):
+            proc.stdout.close()
+            proc.stderr.close()
+
+
+def test_job_sh_rejects_symlinked_writable_lock_without_truncating_target(tmp_path):
+    """The final writable lock path must not follow a symlink before exec 7>."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        "exit 0\n",
+    )
+    state = tmp_path / "state"
+    writable = tmp_path / "writable" / "sandbox"
+    writable.parent.mkdir(parents=True)
+    target = tmp_path / "lock-target"
+    target.write_text("must-survive\n", encoding="utf-8")
+    Path(str(writable) + ".lock").symlink_to(target)
+    settings = tmp_path / "symlink.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                "export COMPUTEMCP_CONTAINER_PORT=2222",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=2",
+                "export COMPUTEMCP_DEPLOYMENT_ID=symlink-dep",
+                f"export COMPUTEMCP_WRITABLE_SANDBOX_DIR={writable}",
+                "export COMPUTEMCP_ROOT_MODE=fakeroot",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={"SLURM_JOB_ID": "994", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "symlink" in result.stderr, result.stderr
+    assert target.read_text(encoding="utf-8") == "must-survive\n"
+    assert not log.exists(), "container script ran despite symlinked writable lock"
+
+
+def test_job_sh_term_releases_writable_lock_immediately(
+    tmp_path, stubs, housekeeping
+):
+    """The background sleep must not inherit the job lock descriptors."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    port = _free_port()
+    housekeeping.start_banner(port)
+    assert _wait_port(port, timeout=10)
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    lock_path = Path(str(writable) + ".lock")
+    settings = tmp_path / "lock.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+                "export COMPUTEMCP_DEPLOYMENT_ID=lock-release-dep",
+                f"export COMPUTEMCP_WRITABLE_SANDBOX_DIR={writable}",
+                "export COMPUTEMCP_ROOT_MODE=fakeroot",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["/bin/bash", str(JOB), str(settings)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"SLURM_JOB_ID": "995", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (state / "ready").is_file() and log.exists():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert (state / "ready").is_file(), (
+            proc.poll(),
+            proc.stderr.read(2000) if proc.poll() is not None else "",
+        )
+        assert lock_path.exists()
+        time.sleep(0.3)
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+        deadline = time.monotonic() + 2.5
+        released = False
+        while time.monotonic() < deadline:
+            with lock_path.open("a+") as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    released = True
+                    break
+        assert released, "background sleep kept the writable lock after TERM"
+        assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        with contextlib.suppress(Exception):
+            proc.stdout.close()
+            proc.stderr.close()
+
+
+def test_job_sh_cleanup_stops_container_when_ready_removal_fails(
+    tmp_path, stubs, housekeeping
+):
+    """A failing ready cleanup must not abort the EXIT trap before stop."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    port = _free_port()
+    housekeeping.start_banner(port)
+    assert _wait_port(port, timeout=10)
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    settings = tmp_path / "cleanup.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["/bin/bash", str(JOB), str(settings)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"SLURM_JOB_ID": "996", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (state / "ready").is_file() and log.exists():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert (state / "ready").is_file(), (
+            proc.poll(),
+            proc.stderr.read(2000) if proc.poll() is not None else "",
+        )
+        # Make rm -f "$READY" fail in the EXIT trap.
+        (state / "ready").unlink()
+        (state / "ready").mkdir()
+        time.sleep(0.2)
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+        assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
         with contextlib.suppress(Exception):
             proc.stdout.close()
             proc.stderr.close()
