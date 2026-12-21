@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import json
 import logging
 import math
@@ -206,6 +207,11 @@ def _resolve_gateway(config: GatewayConfig, override: str | None) -> str:
     host = config.server.listen
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            host = f"[{host}]"
+    except ValueError:
+        pass
     return f"http://{host}:{config.server.port}"
 
 
@@ -241,7 +247,10 @@ def _resolve_token(config_path: str, token_file: str | None,
         import tomllib
 
         with open(path, "rb") as handle:
-            table = tomllib.load(handle).get("tokens", {})
+            loaded = tomllib.load(handle)
+        table = loaded.get("tokens", loaded)
+        if not isinstance(table, dict):
+            table = {}
         for key, value in table.items():
             if not str(key).startswith("sha256:") and str(value).startswith("sha256:"):
                 continue  # hashed entries can't be reversed to a plaintext token
@@ -299,7 +308,12 @@ def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
                 f"malformed --resource-limit {entry!r}: expected POOL:KEY=VALUE"
             )
         if raw.isdigit():
-            value: object = int(raw)
+            try:
+                value: object = int(raw)
+            except ValueError:
+                raise _approval_error(
+                    f"malformed --resource-limit {entry!r}: invalid integer"
+                ) from None
         else:
             value = raw
         resource_limits.setdefault(pool, {})[key] = value

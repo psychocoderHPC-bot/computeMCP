@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
+import argparse
 import json
 import shlex
 
@@ -62,6 +63,12 @@ def test_resolve_gateway_wildcard_binds_loopback(monkeypatch):
     monkeypatch.delenv("COMPUTEMCP_GATEWAY", raising=False)
     cfg = make_config(listen="0.0.0.0")
     assert _resolve_gateway(cfg, None) == "http://127.0.0.1:2222"
+
+
+def test_resolve_gateway_brackets_ipv6_listen(monkeypatch):
+    monkeypatch.delenv("COMPUTEMCP_GATEWAY", raising=False)
+    cfg = make_config(listen="::1")
+    assert _resolve_gateway(cfg, None) == "http://[::1]:2222"
 
 
 def test_resolve_gateway_override_and_env(monkeypatch):
@@ -884,6 +891,17 @@ def test_resolve_token_falls_back_to_env_without_operator_token(tmp_path, monkey
     config.write_text("")
     monkeypatch.setenv("COMPUTEMCP_TOKEN", "env-token")
     assert _resolve_token(str(config), None, "admin", None) == "env-token"
+
+
+def test_resolve_token_accepts_raw_token_table(tmp_path, monkeypatch):
+    from compute_mcp.control import _resolve_token
+
+    config = tmp_path / "config.toml"
+    config.write_text("")
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('admin = "secret"\n')
+    monkeypatch.delenv("COMPUTEMCP_TOKEN", raising=False)
+    assert _resolve_token(str(config), str(tokens), "admin", None) == "secret"
 
 
 def test_resolve_token_logs_operator_token_source(tmp_path, monkeypatch, caplog):
@@ -2347,6 +2365,16 @@ async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatc
             },
         )
     ]
+
+
+def test_parse_resource_limits_rejects_unicode_digit_value():
+    from compute_mcp.control import _parse_resource_limits
+    from compute_mcp.slurm_cli import InterfaceError
+
+    args = argparse.Namespace(resource_limits=["pool:key=\u00b2"])
+    with pytest.raises(InterfaceError) as excinfo:
+        _parse_resource_limits(args)
+    assert excinfo.value.code == "invalid_request"
 
 
 async def test_control_approve_accepts_bare_access_target(monkeypatch):
