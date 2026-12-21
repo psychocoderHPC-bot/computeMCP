@@ -581,6 +581,54 @@ async def test_bulk_close_continues_after_one_session_close_fails(
     assert harness.manager._sessions == {}
 
 
+async def test_read_max_bytes_does_not_split_utf8_codepoint():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend("é".encode())
+
+    first = await harness.manager.read(session.id, "c", 1)
+
+    assert first["data"] == "é"
+    assert first["buffered_bytes"] == 0
+    assert "\ufffd" not in first["data"]
+    await _cleanup(harness)
+
+
+async def test_read_preserves_incomplete_utf8_bytes_for_next_read():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3")
+
+    first = await harness.manager.read(session.id, "c", 2)
+
+    assert first["data"] == "a"
+    assert first["buffered_bytes"] == 1
+    session.output_buffer.extend(b"\xa9")
+    second = await harness.manager.read(session.id, "c", 2)
+    assert second["data"] == "é"
+    assert second["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
+async def test_read_shrinks_cut_before_incomplete_trailing_sequence():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3\xa9b")
+
+    first = await harness.manager.read(session.id, "c", 2)
+    assert first["data"] == "a"
+    assert first["buffered_bytes"] == 3
+
+    second = await harness.manager.read(session.id, "c", 2)
+    assert second["data"] == "é"
+    assert second["buffered_bytes"] == 1
+
+    third = await harness.manager.read(session.id, "c", 2)
+    assert third["data"] == "b"
+    assert third["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
 class _ServerShell(asyncssh.SSHServerSession):
     """AsyncSSH server shell that ignores TERM like interactive bash."""
 

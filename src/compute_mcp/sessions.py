@@ -142,6 +142,41 @@ async def _close_remote_process(process) -> None:
         ) from exc
 
 
+def _utf8_safe_read_len(buf: bytearray, max_bytes: int) -> int:
+    """Return a byte count <= max_bytes that does not split a UTF-8 sequence.
+
+    Incomplete trailing bytes stay buffered for the next read.  When the
+    buffer starts with a codepoint longer than max_bytes and the whole
+    codepoint is available, return it intact instead of making no progress.
+    """
+    end = min(max_bytes, len(buf))
+    if end <= 0:
+        return 0
+    index = end - 1
+    while index >= max(0, end - 4) and 0x80 <= buf[index] <= 0xBF:
+        index -= 1
+    if index < 0:
+        return end
+    lead = buf[index]
+    if lead < 0x80:
+        return end
+    if 0xC2 <= lead <= 0xDF:
+        need = 2
+    elif 0xE0 <= lead <= 0xEF:
+        need = 3
+    elif 0xF0 <= lead <= 0xF4:
+        need = 4
+    else:
+        return end
+    if end - index >= need:
+        return end
+    if index > 0:
+        return index
+    if len(buf) >= need:
+        return need
+    return 0
+
+
 class SessionManager:
     def __init__(
         self,
@@ -502,8 +537,9 @@ class SessionManager:
             chunk = bytes(buf)
             buf.clear()
         else:
-            chunk = bytes(buf[:max_bytes])
-            del buf[:max_bytes]
+            length = _utf8_safe_read_len(buf, max_bytes)
+            chunk = bytes(buf[:length])
+            del buf[:length]
         return {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),
