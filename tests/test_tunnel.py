@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: ISC
 import asyncio
 import dataclasses
+import os
 import shlex
 import socket
 
@@ -283,6 +284,65 @@ async def test_proxy_jump_explicit_local_user_is_preserved(
         fallback_user="alice",
     )
     assert seen["username"] == "gateway"
+
+
+async def test_resolve_route_match_user_with_inline_comment(
+    tmp_path, monkeypatch
+):
+    """An inline comment on ``Match`` must not hide an explicit ``User``."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Match user gateway # local account\n"
+        "  User alice # explicit override\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="alice", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "alice"
+
+
+def test_default_ssh_user_ignores_environment(monkeypatch):
+    """OpenSSH uses the passwd entry, not ``USER``/``LOGNAME``."""
+    import pwd as pwd_module
+
+    from compute_mcp.tunnel import _default_ssh_user
+
+    expected = pwd_module.getpwuid(os.geteuid()).pw_name
+    monkeypatch.setenv("USER", "not-the-local-user")
+    monkeypatch.setenv("LOGNAME", "also-not-the-local-user")
+    assert _default_ssh_user() == expected
+
+
+async def test_resolve_route_gateway_user_with_altered_env_uses_fallback(
+    tmp_path, monkeypatch
+):
+    """Environment overrides must not make the implicit user look explicit."""
+    import pwd as pwd_module
+
+    from compute_mcp import tunnel as tunnel_module
+
+    local_user = pwd_module.getpwuid(os.geteuid()).pw_name
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+    monkeypatch.setenv("USER", "not-the-local-user")
+    monkeypatch.setenv("LOGNAME", "also-not-the-local-user")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user=local_user, port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] is None
 
 
 async def test_resolve_route_match_user_uses_initial_local_account(

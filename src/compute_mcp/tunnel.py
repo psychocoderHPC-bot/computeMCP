@@ -26,12 +26,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
-import getpass
 import glob
 import inspect
 import logging
 import os
 import posixpath
+import pwd
 import re
 import shlex
 import socket
@@ -169,13 +169,36 @@ def _unquote(value: str) -> str:
 def _default_ssh_user() -> str | None:
     """Return the local account OpenSSH uses when no ``User`` is configured."""
     try:
-        return getpass.getuser()
+        return pwd.getpwuid(os.geteuid()).pw_name
     except Exception:  # noqa: BLE001 - no local account name available
         return None
 
 
+def _strip_ssh_comment(line: str) -> str:
+    """Remove an unquoted ``#`` comment from an SSH config line."""
+    quote: str | None = None
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "#":
+            return line[:index]
+    return line
+
+
 def _ssh_config_tokens(text: str) -> list[str]:
     """Split an SSH config directive argument list, honoring quoting."""
+    text = _strip_ssh_comment(text)
     try:
         return shlex.split(text, comments=False, posix=True)
     except ValueError:
@@ -288,8 +311,8 @@ def _scan_ssh_config_file(
     try:
         active = True
         for raw_line in lines:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
+            line = _strip_ssh_comment(raw_line).strip()
+            if not line:
                 continue
             match = re.match(r"^([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*|\s+)(.*)$", line)
             if not match:
