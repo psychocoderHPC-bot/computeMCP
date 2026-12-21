@@ -4827,9 +4827,14 @@ class SlurmDraftService:
         def _per_node(attr: str, shape_attr: str) -> int:
             total = getattr(resources, attr, None)
             if total is None:
-                total = getattr(node, shape_attr, None)
-            if total is None:
-                raise ValueError("plan resource is missing")
+                # node_shape is already a per-node resource vector.
+                per_node = getattr(node, shape_attr, None)
+                if per_node is None:
+                    raise ValueError("plan resource is missing")
+                value = int(per_node)
+                if value < 0:
+                    raise ValueError("plan node resource is negative")
+                return value
             value = int(total)
             if value < 0 or value % nodes != 0:
                 raise ValueError("plan resource total is not divisible by nodes")

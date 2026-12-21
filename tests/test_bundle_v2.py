@@ -1332,3 +1332,75 @@ def test_shipped_slurm_gpu_apptainer_example_layout_is_start_safe(tmp_path):
     )
     _validated_settings(settings)
     assert settings["COMPUTEMCP_HOME_BASE"] == layout.home_base
+
+
+def test_constraints_from_plan_keeps_node_shape_for_partial_multi_node():
+    from types import SimpleNamespace
+
+    from compute_mcp.bundle import SlurmOpsTransport
+
+    plan = SimpleNamespace(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-long",
+        walltime_minutes=10,
+        resources=SimpleNamespace(nodes=2, gpus=2),
+        node_shape=SimpleNamespace(gpus=4, cpus=48, memory_mib=300000),
+    )
+    constraints = SlurmOpsTransport._constraints_from_plan(plan)
+    assert (
+        constraints.nodes,
+        constraints.gpus_per_node,
+        constraints.cpus_per_node,
+        constraints.mem_mib_per_node,
+    ) == (2, 1, 48, 300000)
+
+
+async def test_test_plan_rejects_malformed_plan_without_raising(monkeypatch):
+    from types import SimpleNamespace
+
+    from compute_mcp import slurm_policy
+    from compute_mcp.bundle import SlurmOpsTransport
+
+    client = SlurmOpsTransport("site")
+    candidate = SimpleNamespace(
+        sbatch_argv=("--parsable",),
+        sbatch_script=b"#!/bin/sh\n",
+        renderer_revision="renderer-1",
+        plan_digest=None,
+    )
+    plan = SimpleNamespace(plan_digest="sha256:" + "a" * 64, rendered=candidate)
+
+    def _raise_plan_invalid(*args, **kwargs):
+        raise slurm_policy.PlanInvalid("rendered plan is invalid")
+
+    monkeypatch.setattr(slurm_policy, "render_plan", _raise_plan_invalid)
+    result = await client.test_plan("site", plan, request_id="bad-render")
+    assert result.status == "rejected"
+    assert result.code == "invalid_rendered_plan"
+
+    digest = "sha256:" + "a" * 64
+    malformed = SimpleNamespace(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-long",
+        walltime_minutes=10,
+        plan_digest=digest,
+        rendered=SimpleNamespace(
+            sbatch_argv=("--test-only",),
+            sbatch_script=b"#!/bin/sh\n",
+            renderer_revision="renderer-1",
+            plan_digest=digest,
+        ),
+    )
+    result = await client.test_plan("site", malformed, request_id="bad-plan")
+    assert result.status == "rejected"
+    assert result.code == "invalid_constraints"

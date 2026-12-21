@@ -5788,3 +5788,27 @@ async def test_gateway_lifecycle_submit_payload_carries_partition_constraints(
     finally:
         await client.close()
         await env.gw.stop()
+
+
+def test_managed_submit_constraints_keeps_node_shape_for_partial_multi_node():
+    plan = SimpleNamespace(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-v100-int",
+        walltime_minutes=120,
+        resources=SimpleNamespace(nodes=2, gpus=2),
+        node_shape=SimpleNamespace(gpus=4, cpus=48, memory_mib=300000),
+    )
+    constraints = Gateway._managed_submit_constraints(plan)
+    assert constraints is not None
+    assert (
+        constraints["nodes"],
+        constraints["gpus_per_node"],
+        constraints["cpus_per_node"],
+        constraints["mem_mib_per_node"],
+    ) == (2, 1, 48, 300000)
+    assert Gateway._managed_submit_constraints(SimpleNamespace()) is None

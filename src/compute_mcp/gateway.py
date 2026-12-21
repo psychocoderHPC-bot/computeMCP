@@ -3669,9 +3669,14 @@ class Gateway:
         def _per_node(attr: str, shape_attr: str) -> int | None:
             total = getattr(resources, attr, None)
             if total is None:
-                total = getattr(node_shape, shape_attr, None)
-            if total is None:
-                return None
+                # node_shape is already a per-node resource vector.
+                per_node = getattr(node_shape, shape_attr, None)
+                if per_node is None:
+                    return None
+                value = int(per_node)
+                if value < 0:
+                    return None
+                return value
             value = int(total)
             if value < 0 or value % nodes != 0:
                 return None

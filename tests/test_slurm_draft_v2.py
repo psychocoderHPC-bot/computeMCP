@@ -1728,6 +1728,20 @@ def test_build_test_only_request_preserves_full_node_and_fallback_behavior():
         fallback_request.constraints.cpus_per_node,
         fallback_request.constraints.mem_mib_per_node,
     ) == (1, 1, 24, 64000)
+    partial_multinode = SimpleNamespace(
+        **common,
+        resources=SimpleNamespace(nodes=2),
+        node_shape=SimpleNamespace(gpus=1, cpus=24, memory_mib=64000),
+    )
+    partial_request = SlurmDraftService._build_test_only_request(
+        partial_multinode, rendered, "partial-multinode"
+    )
+    assert (
+        partial_request.constraints.nodes,
+        partial_request.constraints.gpus_per_node,
+        partial_request.constraints.cpus_per_node,
+        partial_request.constraints.mem_mib_per_node,
+    ) == (2, 1, 24, 64000)
     indivisible = SimpleNamespace(
         **common,
         resources=SimpleNamespace(

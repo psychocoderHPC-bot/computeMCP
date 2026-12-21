@@ -4515,7 +4515,11 @@ class SlurmOpsTransport(TransportClient):
         def _per_node(attr: str, shape_attr: str) -> int:
             total = getattr(resources, attr, None)
             if total is None:
-                total = getattr(node, shape_attr, None)
+                # node_shape is already a per-node resource vector.
+                per_node = _strict_int(getattr(node, shape_attr, None))
+                if per_node < 0:
+                    raise _RequestRejected("invalid_constraints")
+                return per_node
             value = _strict_int(total)
             if value < 0:
                 raise _RequestRejected("invalid_constraints")
@@ -4550,7 +4554,10 @@ class SlurmOpsTransport(TransportClient):
                     from .slurm_policy import render_plan as _render_plan
                 except Exception:  # noqa: BLE001
                     raise _RequestRejected("renderer_unavailable") from None
-                candidate = _render_plan(plan, mode="test_only")
+                try:
+                    candidate = _render_plan(plan, mode="test_only")
+                except Exception:  # noqa: BLE001
+                    raise _RequestRejected("invalid_rendered_plan") from None
                 candidate_argv = _argv_list(
                     getattr(candidate, "sbatch_argv", None)
                 )
