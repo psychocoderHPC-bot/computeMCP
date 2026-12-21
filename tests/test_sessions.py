@@ -152,6 +152,45 @@ async def _cleanup(harness):
         await harness.manager.close(session_id, owner=None)
 
 
+async def test_set_config_lowering_and_raising_max_per_client():
+    harness = Harness()
+    harness.manager.set_config(SessionConfig(max_per_client=2))
+    first = await harness.create()
+    second = await harness.create()
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+
+    harness.manager.set_config(SessionConfig(max_per_client=1))
+    assert first.id in harness.manager._sessions
+    assert second.id in harness.manager._sessions
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+
+    harness.manager.set_config(SessionConfig(max_per_client=3))
+    third = await harness.create()
+    assert harness.manager.count_for_client("c") == 3
+    assert third.id in harness.manager._sessions
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+    await _cleanup(harness)
+
+
+async def test_set_config_applies_idle_timeout_to_reaper():
+    harness = Harness()
+    session = await harness.create()
+    session.last_activity = 100.0
+
+    harness.manager.set_config(SessionConfig(idle_timeout=1000.0))
+    assert await harness.manager._reap_idle_once(now=1100.0) == 0
+    assert session.id in harness.manager._sessions
+
+    harness.manager.set_config(SessionConfig(idle_timeout=10.0))
+    assert await harness.manager._reap_idle_once(now=1100.0) == 1
+    assert harness.manager._sessions == {}
+    assert session.closed is True
+    assert session.process.terminated == 1
+
+
 async def test_job_id_is_forwarded_and_recorded():
     harness = Harness()
     session = await harness.create(job_id="A")
@@ -336,6 +375,52 @@ async def test_session_operations_recheck_authorization_before_use():
     assert session.id in harness.manager._sessions
     assert not session.closed
     assert session.process.stdin.written == []
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)
+
+
+async def test_resize_rejects_naturally_exited_session():
+    harness = Harness()
+    session = await harness.create()
+    # EOF on stdout ends the reader and marks the session closed while it
+    # remains registered in _sessions.
+    session.process.stdout._event.set()
+    session.process._closed.set()
+    for _ in range(100):
+        if session.closed:
+            break
+        await asyncio.sleep(0.01)
+    assert session.closed
+    assert session.id in harness.manager._sessions
+
+    with pytest.raises(SessionError):
+        await harness.manager.resize(session.id, "c", 100, 30)
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)
+
+
+async def test_resize_rejects_explicitly_closed_session():
+    harness = Harness()
+    session = await harness.create()
+    await harness.manager.close(session.id, owner="c")
+    assert session.closed
+
+    with pytest.raises(SessionNotFound):
+        await harness.manager.resize(session.id, "c", 100, 30)
+    assert session.process.channel.sizes == []
+
+
+async def test_resize_rejects_session_closed_during_recheck():
+    harness = Harness()
+    session = await harness.create()
+
+    async def recheck():
+        session.closed = True
+
+    with pytest.raises(SessionError):
+        await harness.manager.resize(
+            session.id, "c", 100, 30, recheck=recheck
+        )
     assert session.process.channel.sizes == []
     await _cleanup(harness)
 

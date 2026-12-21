@@ -174,6 +174,15 @@ class SessionManager:
         self._reservations: dict[str, int] = {}
         self._reservation_lock = asyncio.Lock()
 
+    def set_config(self, config: SessionConfig) -> None:
+        """Replace the live session limits without touching existing sessions.
+
+        ``SessionConfig`` is frozen, so the single reference swap is atomic:
+        creates, the idle reaper and output draining all observe either the
+        previous limits or the new limits, never a partial mixture.
+        """
+        self.config = config
+
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         if self._janitor is None:
@@ -645,11 +654,15 @@ class SessionManager:
         recheck: AccessRecheck | None = None,
     ) -> None:
         session = self._get(session_id, client_id)
+        if session.closed:
+            raise SessionError("session is closed")
         if not (1 <= columns <= 1000) or not (1 <= rows <= 1000):
             raise SessionError("invalid terminal size")
         await self._recheck_operation(session, recheck)
         if self._sessions.get(session_id) is not session:
             raise SessionNotFound(session_id)
+        if session.closed:
+            raise SessionError("session is closed")
         session.process.channel.change_terminal_size(columns, rows)
         session.last_activity = time.time()
 
@@ -756,20 +769,27 @@ class SessionManager:
         try:
             while True:
                 await asyncio.sleep(SESSION_REAP_INTERVAL)
-                now = time.time()
-                for session_id, session in list(self._sessions.items()):
-                    if now - session.last_activity > self.config.idle_timeout:
-                        try:
-                            await self.close(
-                                session_id, owner=None, reason="idle timeout"
-                            )
-                        except SessionError:
-                            pass
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning(
-                                "idle session %s close failed: %s",
-                                session_id,
-                                exc,
-                            )
+                await self._reap_idle_once()
         except asyncio.CancelledError:
             raise
+
+    async def _reap_idle_once(self, now: float | None = None) -> int:
+        if now is None:
+            now = time.time()
+        reaped = 0
+        for session_id, session in list(self._sessions.items()):
+            if now - session.last_activity > self.config.idle_timeout:
+                try:
+                    await self.close(
+                        session_id, owner=None, reason="idle timeout"
+                    )
+                    reaped += 1
+                except SessionError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "idle session %s close failed: %s",
+                        session_id,
+                        exc,
+                    )
+        return reaped
