@@ -3921,6 +3921,91 @@ def test_submit_emits_job_name_token_and_recovers_lost_id(
     assert (jobdir / "jobid").read_text().strip() == slurm_id
 
 
+def test_resubmit_failure_does_not_retain_stale_jobid_or_cluster(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A failed same-job resubmit drops the previous allocation's id/cluster."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "resubmitfail", job_id="rsf"
+    )
+    jobdir = _job_dir(storage, "resubmitfail", "rsf")
+    submit = _run_provision(env, workdir, "submit", "rsf")
+    assert submit.returncode == 0, submit.stderr
+    old_id = (jobdir / "jobid").read_text().strip()
+    assert (jobdir / "cluster").read_text().strip() == fake_slurm_env.cluster
+    assert fake_slurm_env.run(
+        "slurmctl", "set-state", old_id, "COMPLETED"
+    ).returncode == 0
+
+    fake_slurm_env.set_command_behavior(
+        "sbatch",
+        mode="raw",
+        stdout="",
+        stderr="sbatch: error: Batch job submission failed: rejected\n",
+        exit_code=1,
+    )
+    failed = _run_provision(env, workdir, "submit", "rsf")
+    assert failed.returncode != 0, failed.stdout
+    assert not (jobdir / "jobid").exists()
+    assert not (jobdir / "cluster").exists()
+
+    observed = _run_provision(env, workdir, "observe", "rsf")
+    assert observed.returncode == 0, observed.stderr
+    assert f"SLURM_JOB_ID {old_id}" not in observed.stdout, observed.stdout
+    assert "SLURM_JOB_ID" not in observed.stdout, observed.stdout
+    assert "STATE absent" in observed.stdout, observed.stdout
+
+
+def test_resubmit_crash_window_recovers_new_attempt_not_stale_jobid(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A prepared resubmit drops the old id so lost-id recovery finds the new job."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "crashnew", job_id="crn"
+    )
+    jobdir = _job_dir(storage, "crashnew", "crn")
+    submit = _run_provision(env, workdir, "submit", "crn")
+    assert submit.returncode == 0, submit.stderr
+    old_id = (jobdir / "jobid").read_text().strip()
+    old_sbatch = [
+        record for record in _fake_records(fake_slurm_env)
+        if record["command"] == "sbatch"
+    ][-1]["argv"]
+    assert fake_slurm_env.run(
+        "slurmctl", "set-state", old_id, "COMPLETED"
+    ).returncode == 0
+
+    # prepare runs before the typed helper's sbatch; it must forget the old
+    # allocation identity while retaining the deterministic job-name token.
+    prepared = _raw_run_provision(env, workdir, "prepare", "crn")
+    assert prepared.returncode == 0, prepared.stderr
+    assert not (jobdir / "jobid").exists()
+    assert not (jobdir / "cluster").exists()
+    assert (jobdir / "job_name_token").is_file()
+
+    # The new sbatch is accepted, then the helper crashes before persisting
+    # its numeric id.
+    new_sbatch = subprocess.run(
+        ["sbatch", *old_sbatch[1:]],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=workdir,
+    )
+    assert new_sbatch.returncode == 0, new_sbatch.stderr
+    new_id = new_sbatch.stdout.strip().split(";", 1)[0]
+    assert new_id.isdigit() and new_id != old_id
+    assert not (jobdir / "jobid").exists()
+
+    observed = _run_provision(env, workdir, "observe", "crn")
+    assert observed.returncode == 0, observed.stderr
+    assert f"SLURM_JOB_ID {new_id}" in observed.stdout, observed.stdout
+    assert f"SLURM_JOB_ID {old_id}" not in observed.stdout, observed.stdout
+    assert "STATE pending" in observed.stdout, observed.stdout
+    assert (jobdir / "jobid").read_text().strip() == new_id
+
+
 def test_attach_recovers_lost_id_then_reports_terminal(
     tmp_path, stubs, fake_slurm_env
 ):

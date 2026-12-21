@@ -1224,8 +1224,12 @@ job_name_token_state() {
 # Return convention: 0 -> "id|cluster" printed; 1 -> proven absent (both
 # successful views had no matching row); 2 -> query failed/ambiguous/malformed.
 recover_jobid_by_job_name() {
-    local SLURM_JOB_NAME="$1" ID="" CLUSTER_HINT=""
+    local SLURM_JOB_NAME="$1" ID="" CLUSTER_HINT="" SUPERSEDED=""
     [ -n "$SLURM_JOB_NAME" ] || return 1
+    if [ -s "$STATE/superseded_jobids" ]; then
+        SUPERSEDED="$(awk '/^[0-9]+$/ { printf "%s%s", sep, $0; sep=" " }' \
+            "$STATE/superseded_jobids")"
+    fi
     if command -v squeue >/dev/null 2>&1; then
         local SEP=$'\x1f' QFMT QARGS
         QFMT="%i${SEP}%j"
@@ -1235,12 +1239,17 @@ recover_jobid_by_job_name() {
         QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
         [ "$QRC" -eq 0 ] || return 2
         ID="$(printf '%s\n' "$QOUT" |
-            awk -F "$SEP" -v expected="$SLURM_JOB_NAME" '
+            awk -F "$SEP" -v expected="$SLURM_JOB_NAME" -v superseded="$SUPERSEDED" '
+            BEGIN {
+                n = split(superseded, list, " ")
+                for (i = 1; i <= n; i++) if (list[i] != "") sup[list[i]] = 1
+            }
             $0 == "" { next }
             NF != 2 { bad = 1; next }
             {
                 id = $1
                 name = $2
+                if (id in sup) next
                 if (name == expected) {
                     if (id !~ /^[0-9]+$/) { bad = 1; next }
                     if (id in seen_other) { bad = 1; next }
@@ -1271,7 +1280,8 @@ recover_jobid_by_job_name() {
         [ "$SRC" -eq 0 ] || return 2
         local MATCH
         MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' \
-            -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" '
+            -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" \
+            -v superseded="$SUPERSEDED" '
             function canon(value,    state) {
                 state = value
                 sub(/^[[:space:]]+/, "", state)
@@ -1281,10 +1291,15 @@ recover_jobid_by_job_name() {
                 if (state == "CANCELED") state = "CANCELLED"
                 return state
             }
+            BEGIN {
+                n = split(superseded, list, " ")
+                for (i = 1; i <= n; i++) if (list[i] != "") sup[list[i]] = 1
+            }
             $0 == "" { next }
             NF != 4 { bad = 1; next }
             {
                 id = $1
+                if (id in sup) next
                 row_state = canon($2)
                 row_cluster = $3
                 name = $4
@@ -1469,13 +1484,27 @@ job_container_port() {
 # sbatch.  A re-submit reuses the per-job state directory, so a stale ready
 # node, container port/endpoint or cancellation marker would make observe and
 # attach report (or dial) the dead allocation's endpoint.
+# Also forget the previous allocation's native id and cluster: if the new
+# sbatch fails or the helper dies before persisting its answer, ensure_jobid
+# must run job-name recovery for the new attempt instead of accepting the old
+# id as current.
 clear_stale_runtime_state() {
-    local MARKER
+    local MARKER SUPERSEDED_FILE
     stop_relay
+    # Remember the allocation this attempt supersedes so job-name recovery can
+    # never resurrect it after the new attempt fails or dies before writing id.
+    if [ -n "$JOBID" ] && [[ "$JOBID" =~ ^[0-9]+$ ]]; then
+        SUPERSEDED_FILE="$STATE/superseded_jobids"
+        if ! { [ -s "$SUPERSEDED_FILE" ] && grep -Fxq -- "$JOBID" "$SUPERSEDED_FILE"; }; then
+            printf '%s\n' "$JOBID" >> "$SUPERSEDED_FILE"
+        fi
+    fi
     rm -f -- "$STATE/ready" "$STATE/container.port" \
         "$STATE/container.endpoint" "$STATE/cancelled" \
         "$STATE/relay.pid" "$STATE/relay.ready" "$STATE/relay.port" \
-        "$STATE/tunnel-job"
+        "$STATE/tunnel-job" "$STATE/jobid" "$STATE/cluster"
+    JOBID=""
+    CLUSTER=""
     for MARKER in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
         "$STATE"/container.endpoint.tmp.*; do
         [ -e "$MARKER" ] || continue
