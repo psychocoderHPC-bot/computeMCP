@@ -296,7 +296,7 @@ def test_v2_config_load_rejects_noncanonical_token_hash_from_token_file(tmp_path
     path.write_text(tomlkit.dumps(raw), encoding="utf-8")
     tokens = tmp_path / "tokens.toml"
     tokens.write_text('[tokens]\nci = "sha256:abc"\n', encoding="utf-8")
-    with pytest.raises(ConfigError, match="token_hash"):
+    with pytest.raises(ConfigError, match="token hash for 'ci'"):
         load_config(path, token_file=str(tokens))
 
 
