@@ -5247,3 +5247,33 @@ def test_v2_queue_explicit_node_limits_match_effective_node_shape():
     assert "cpus-per-node = 48" in render_target_block(
         dataclasses.replace(answers, queue_profiles=(good_profile,))
     )
+
+
+def test_v2_queue_node_replacement_cannot_exceed_base_node():
+    import dataclasses
+
+    answers = _v2_target_answers()
+    profile = answers.queue_profiles[0]
+    valid = dataclasses.replace(
+        profile,
+        node_cpus=answers.node_cpus,
+        node_gpus=answers.node_gpus,
+        node_memory=answers.node_memory,
+    )
+    parsed = tomllib.loads(
+        render_target_block(dataclasses.replace(answers, queue_profiles=(valid,)))
+    )
+    node = parsed["targets"]["rosi"]["queues"]["gpu-v100"]["node"]
+    assert node["cpus"] == answers.node_cpus
+    assert node["gpus"] == answers.node_gpus
+    assert node["memory"] == answers.node_memory
+    for extra in (
+        {"node_cpus": (answers.node_cpus or 0) + 1},
+        {"node_gpus": (answers.node_gpus or 0) + 1},
+        {"node_memory": "300001M"},
+    ):
+        bad = dataclasses.replace(profile, **extra)
+        with pytest.raises(ConfigError):
+            render_target_block(
+                dataclasses.replace(answers, queue_profiles=(bad,))
+            )

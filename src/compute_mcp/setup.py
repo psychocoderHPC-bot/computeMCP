@@ -2296,6 +2296,35 @@ def render_v2_queue_block(
             profile.node_memory,
             where=f"queue {alias!r} node.memory",
         )
+        if base_node_cpus is not None:
+            base_cpus = _validate_positive_int(
+                base_node_cpus, f"target {target!r} node.cpus"
+            )
+            if q_cpus > base_cpus:
+                raise ConfigError(
+                    f"queue {alias!r} node.cpus must not exceed the base node "
+                    f"capacity {base_cpus}"
+                )
+        if base_node_gpus is not None:
+            base_gpus = _validate_positive_int(
+                base_node_gpus,
+                f"target {target!r} node.gpus",
+                allow_zero=True,
+            )
+            if q_gpus > base_gpus:
+                raise ConfigError(
+                    f"queue {alias!r} node.gpus must not exceed the base node "
+                    f"capacity {base_gpus}"
+                )
+        if base_node_memory not in (None, ""):
+            base_mem_mib = parse_memory_mib_exact(
+                base_node_memory, where=f"target {target!r} node.memory"
+            )
+            if q_mem_mib > base_mem_mib:
+                raise ConfigError(
+                    f"queue {alias!r} node.memory must not exceed the base node "
+                    f"capacity {base_mem_mib} MiB"
+                )
         node_cpus_limit = q_cpus
         node_gpus_limit = q_gpus
         node_memory_mib_limit = q_mem_mib
