@@ -2954,6 +2954,11 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
             "minimal target cannot configure a container or image; add the "
             "container/image in the full target TOML before running jobs"
         )
+    if answers.container_user is not None:
+        raise ConfigError(
+            "minimal target cannot set container_user; add the container "
+            "account in the full target TOML before running jobs"
+        )
     if answers.transport != "tunnel" or not answers.ssh_targets:
         raise ConfigError("minimal target requires tunnel SSH alias transport")
     if not answers.client_key:
@@ -3012,6 +3017,8 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
     if not answers.inspect_operations:
         raise ConfigError("minimal target requires active slurm.inspect operations")
     name = validate_target_name(answers.name)
+    if answers.cluster_id:
+        _literal(answers.cluster_id, "cluster id")
     if answers.host_key_sha256:
         raise ConfigError("minimal target must not pin a container host key")
     if answers.route_host_key_sha256 is not None:
@@ -3040,17 +3047,20 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
             )
         lines.append(f"route_control = {_toml_str(answers.route_control)}")
     root_active = {
-        "user",
-        "client_key",
-        "route_host_key_sha256",
-        "interactive_auth",
-        "auto_connect",
-        "transport",
-        "remote_host",
-        "remote_port",
+        key
+        for key, present in (
+            ("user", bool(answers.user)),
+            ("client_key", bool(answers.client_key)),
+            ("route_host_key_sha256", bool(answers.route_host_key_sha256)),
+            ("interactive_auth", answers.interactive_auth),
+            ("auto_connect", answers.auto_connect),
+            ("route_control", answers.route_control != "client"),
+            ("transport", answers.transport == "direct"),
+            ("remote_host", answers.transport == "direct"),
+            ("remote_port", answers.transport == "direct"),
+        )
+        if present
     }
-    if answers.route_control != "client":
-        root_active.add("route_control")
     lines += _commented_defaults(
         TARGET_ROOT_OPTIONALS, skip=tuple(sorted(root_active))
     )
@@ -3068,13 +3078,18 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
     lines.append(
         f"resource-pool = {_toml_str(_literal(answers.resource_pool, 'resource pool name'))}"
     )
+    if answers.cluster_id:
+        lines.append(
+            f"cluster_id = {_toml_str(_literal(answers.cluster_id, 'cluster id'))}"
+        )
     lines.append(
         "# Discovery-only stubs are not runnable, so default-queue and "
         "shared-queue are omitted."
     )
-    lines.append(
-        "# cluster_id = \"example-cluster\"  # optional stable cluster id for pooled targets"
-    )
+    if not answers.cluster_id:
+        lines.append(
+            "# cluster_id = \"example-cluster\"  # optional stable cluster id for pooled targets"
+        )
     lines.append("")
     lines.extend(
         render_inspect_block(

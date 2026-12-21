@@ -418,7 +418,7 @@ def test_minimal_discovery_stub_validation_rejects_bad_tokens(bad):
         )
 
 
-def test_minimal_renderer_rejects_container_and_runnable_fields():
+def _minimal_render_answers(**overrides):
     valid = dict(
         name="min",
         ssh_targets=("ex",),
@@ -437,17 +437,103 @@ def test_minimal_renderer_rejects_container_and_runnable_fields():
         inspect_max_output_bytes=262144,
         inspect_cache_seconds=30,
     )
+    return TargetAnswers(**{**valid, **overrides})
+
+
+def test_minimal_renderer_rejects_container_and_runnable_fields():
     for change in (
         {"container_runtime": "apptainer"},
         {"container_image": "docker://ubuntu:24.04"},
+        {"container_user": "developer"},
         {"node_cpus": 24},
         {"default_queue": "q"},
         {"bundle_provision_env": ("module load apptainer",)},
         {"native_access": True},
         {"queue_profiles": (QueueProfileAnswers(name="q", partition="q"),)},
+        {"cluster_id": "bad id"},
     ):
         with pytest.raises(ConfigError):
-            render_target_block(TargetAnswers(**{**valid, **change}))
+            render_target_block(_minimal_render_answers(**change))
+
+
+def test_minimal_renderer_root_commented_defaults_when_unset():
+    answers = _minimal_render_answers(
+        user="",
+        route_host_key_sha256=None,
+        interactive_auth=False,
+        auto_connect=False,
+        route_control="client",
+    )
+    text = render_target_block(answers)
+    parsed = tomllib.loads(text)["targets"]["min"]
+    for key in (
+        "user",
+        "route_host_key_sha256",
+        "interactive_auth",
+        "auto_connect",
+        "route_control",
+    ):
+        assert key not in parsed
+    assert '# user = ""' in text
+    assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in text
+    assert "# interactive_auth = false" in text
+    assert "# auto_connect = false" in text
+    assert '# route_control = "client"' in text
+    assert '# transport = "tunnel"' in text
+
+    active_text = render_target_block(
+        _minimal_render_answers(
+            user="widera",
+            route_host_key_sha256=ROUTE_PIN,
+            auto_connect=True,
+        )
+    )
+    active = tomllib.loads(active_text)["targets"]["min"]
+    assert active["user"] == "widera"
+    assert active["route_host_key_sha256"] == ROUTE_PIN
+    assert active["auto_connect"] is True
+    assert '# user = ""' not in active_text
+    assert (
+        '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"'
+        not in active_text
+    )
+    assert "# auto_connect = false" not in active_text
+
+
+def test_minimal_target_cluster_id_and_container_user_rejection():
+    with pytest.raises(ConfigError, match="container_user"):
+        render_target_block(_minimal_render_answers(container_user="developer"))
+    with pytest.raises(ConfigError, match="cluster id"):
+        render_target_block(_minimal_render_answers(cluster_id="bad id"))
+
+
+def test_minimal_target_cluster_id_round_trip(tmp_path):
+    answers = collect_minimal_target(_wizard(list(MINIMAL_ANSWERS)), set())
+    answers.cluster_id = "cluster-7"
+    text = render_target_block(answers)
+    parsed = tomllib.loads(text)["targets"]["rosi_min"]
+    assert parsed["slurm"]["cluster_id"] == "cluster-7"
+    assert "# cluster_id =" not in text
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    write_target_file(tmp_path, answers)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path(answers.name)],
+            client_access={},
+            resource_pools=[ResourcePoolAnswers(name=answers.resource_pool)],
+        )
+    )
+    cfg = load_config(config_path)
+    assert cfg.targets["rosi_min"].cluster_id == "cluster-7"
 
 
 # ---------------------------------------------------------------------------

@@ -377,6 +377,33 @@ def test_target_block_commented_defaults_present():
     assert "# host_key_algorithms = []" not in block
 
 
+def test_minimal_target_block_commented_root_defaults_when_unset():
+    block = render_target_block(
+        TargetAnswers(
+            name="min",
+            ssh_targets=("ex",),
+            client_key="/k",
+            bundle=True,
+            bundle_deploy_dir="$HOME/computemcp/bundle",
+            minimal=True,
+            use_slurm=True,
+            auto_connect=False,
+            resource_pool="pool",
+            queue_profiles=(
+                QueueProfileAnswers(name="q", partition="q", stub=True),
+            ),
+            inspect_operations=("partitions",),
+            inspect_timeout_seconds=10,
+            inspect_max_output_bytes=262144,
+            inspect_cache_seconds=30,
+        )
+    )
+    assert '# user = ""' in block
+    assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in block
+    assert "# interactive_auth = false" in block
+    assert "# auto_connect = false" in block
+
+
 def test_docker_container_commented_resource_limits():
     block = render_target_block(
         TargetAnswers(
