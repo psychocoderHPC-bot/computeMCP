@@ -13132,7 +13132,7 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = prompt_factor()
+                    factor = await asyncio.to_thread(prompt_factor)
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -13150,7 +13150,7 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = prompt_factor()
+                    factor = await asyncio.to_thread(prompt_factor)
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True

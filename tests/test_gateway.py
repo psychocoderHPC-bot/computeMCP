@@ -3706,6 +3706,57 @@ async def test_console_2fa_prompt_error_keeps_console(monkeypatch, capsys):
     assert "no tty" in out
 
 
+async def test_console_2fa_prompt_does_not_block_event_loop(monkeypatch):
+    import contextlib
+    import io
+    import threading
+
+    gw = make_gateway()
+    started = threading.Event()
+    release = threading.Event()
+    prompt_finished = threading.Event()
+
+    def blocking_prompt():
+        started.set()
+        try:
+            release.wait(timeout=5)
+            return "SECRET"
+        finally:
+            prompt_finished.set()
+
+    async def fake_connect(name, factor=None):
+        return {"state": "connected", "name": name, "factor": factor}
+
+    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", blocking_prompt)
+    monkeypatch.setattr(gw, "connect_target", fake_connect)
+    client = await make_client(gw)
+    try:
+        task = asyncio.create_task(
+            gw._console_command("connect --2fa t")
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(started.wait, 5), timeout=2
+            )
+            assert started.is_set()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                resp = await asyncio.wait_for(
+                    client.get("/v1/targets/hal", headers=auth("alpaka-token")),
+                    timeout=2,
+                )
+            assert resp.status == 200, await resp.text()
+            assert not prompt_finished.is_set()
+        finally:
+            release.set()
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert await asyncio.wait_for(task, timeout=2) is True
+        assert prompt_finished.is_set()
+    finally:
+        release.set()
+        await client.close()
+
+
 async def test_factor_never_in_status_or_logs(monkeypatch, caplog):
     gw, _ = _interactive_gateway()
     rec = {"calls": []}
