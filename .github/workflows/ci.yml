@@ -4,10 +4,10 @@
 
 name: CI
 
-# TODO(live-stack-finalize): temporarily restricted to workflow_dispatch while
-# iterating on the live-stack feature PR so only live-stack.yml runs. Restore
-# the base push/pull_request/workflow_dispatch triggers from be73f9af.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:

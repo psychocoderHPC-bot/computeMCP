@@ -64,7 +64,11 @@ semantic versioning.
   fakeroot (root/UID 0) from Docker non-root `ubuntu`, and an explicit admin
   `operator` client cancels shared jobs and cleans up between capacity-sensitive
   tests by waiting for terminal job state instead of polling the node idle.
-  Documentation: [docs/live-stack-testing.md](docs/live-stack-testing.md).
+  The full CI workflow (`.github/workflows/ci.yml`) runs on pushes to `main`,
+  pull requests and `workflow_dispatch` alongside the live-stack matrix, and
+  its `slurm-shell` job includes the new Docker host-identity and live-stack
+  helper tests. Documentation:
+  [docs/live-stack-testing.md](docs/live-stack-testing.md).
 - Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
   Dropbear login/setuid/account switching in the root-mapped user namespace
   without subuid mappings; the configured login shell, SFTP subsystem wrapper

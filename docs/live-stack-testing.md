@@ -14,11 +14,16 @@ Apptainer runtime.
 
 ## Workflow
 
+Both CI workflows are active in the final state: `.github/workflows/ci.yml`
+runs the full hermetic test matrix on pushes to `main`, pull requests and
+`workflow_dispatch` (including the Docker host-identity and live-stack helper
+tests listed in its `slurm-shell` job), while
 [`.github/workflows/live-stack.yml`](../.github/workflows/live-stack.yml) runs
-on `pull_request` and `workflow_dispatch` with a `fail-fast: false` matrix over
-`runtime: [docker, apptainer]` and `host_key: [off, secured]` (75-minute
-timeout). It has `contents: read` permissions, no repository secrets, and a
-concurrency group per pull request/ref, runtime and host-key mode. Each job:
+the real localhost-stack matrix on `pull_request` and `workflow_dispatch` with
+a `fail-fast: false` matrix over `runtime: [docker, apptainer]` and
+`host_key: [off, secured]` (75-minute timeout). It has `contents: read`
+permissions, no repository secrets, and a concurrency group per pull request/ref,
+runtime and host-key mode. Each live-stack job:
 
 1. installs the project with `pip install -e ".[test]"`;
 2. runs `scripts/ci/live_stack/provision.sh <runtime> <off|secured>`;
