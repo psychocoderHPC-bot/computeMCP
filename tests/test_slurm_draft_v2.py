@@ -30,7 +30,7 @@ import pytest
 
 from compute_mcp import jobs as jobs_module
 from compute_mcp import slurm_draft as draft_module
-from compute_mcp.config import load_config, parse_config
+from compute_mcp.config import ConfigError, load_config, parse_config
 from compute_mcp.jobs import JobStore, RateLimiter
 from compute_mcp.slurm_draft import (
     InstallerError,
@@ -1421,6 +1421,23 @@ async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tm
     assert payload["trust_status"] == "pending"
     assert script_config.read_bytes() == script_before
     assert not (script_root / "systems").exists()
+    stale_root = tmp_path / "script-stale"
+    stale_root.mkdir()
+    stale_config = stale_root / "config.toml"
+    changed_raw = copy.deepcopy(raw)
+    changed_raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 7
+    stale_config.write_text(_render_generic_toml(changed_raw), encoding="utf-8")
+    stale_config.chmod(0o600)
+    stale_run = subprocess.run(
+        ["sh", str(script), str(stale_config)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert stale_run.returncode != 0
+    stale_error = json.loads(stale_run.stderr)
+    assert stale_error["error"]["code"] == "stale_revision"
     refused = subprocess.run(
         ["sh", str(script), str(script_config), "--apply"],
         env=sub_env,
@@ -3129,6 +3146,24 @@ def test_toml_key_emitter_rejects_trailing_newline():
     assert draft_module._toml_table_component("queue") == "queue"
     assert draft_module._toml_key("gpu\n") == '"gpu\\n"'
     assert draft_module._toml_table_component("gpu\n") == '"gpu\\n"'
+
+
+def test_del_stage_option_key_rejected_and_toml_escaped():
+    key = "x\x7fy"
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["sbatch"][key] = "1"
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+    assert draft_module._clean_stage_options({key: 1, "ok": 2}) == {"ok": 2}
+    assert draft_module._toml_quote(key) == '"x\\u007fy"'
+    assert draft_module._toml_key(key) == '"x\\u007fy"'
+    assert draft_module._toml_table_component(key) == '"x\\u007fy"'
+    rendered = draft_module._render_generic_toml(
+        {"targets": {"rosi": {"slurm": {"sbatch": {key: "v", "ok": 1}}}}}
+    )
+    parsed = tomllib.loads(rendered)
+    assert parsed["targets"]["rosi"]["slurm"]["sbatch"] == {key: "v", "ok": 1}
 
 
 async def test_path_collision_omits_foreign_target_name_and_detects_nesting(

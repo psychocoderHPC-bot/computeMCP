@@ -1449,3 +1449,159 @@ async def test_test_plan_rejects_malformed_plan_without_raising(monkeypatch):
     result = await client.test_plan("site", malformed, request_id="bad-plan")
     assert result.status == "rejected"
     assert result.code == "invalid_constraints"
+
+
+def test_dispatch_direct_closed_connection_maps_route_not_connected(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    from compute_mcp.bundle import SlurmOpsTransport
+
+    class ClosedConn:
+        closed = True
+
+        def is_closed(self):
+            return True
+
+    calls = []
+
+    async def fake_runner(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("closed connection must not start a helper")
+
+    target = SimpleNamespace(name="site")
+    client = SlurmOpsTransport(
+        target,
+        connection=ClosedConn(),
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+
+    async def _run():
+        return await client._dispatch_direct(
+            target,
+            "INSPECT",
+            "closed-direct",
+            b"{}",
+            timeout=1.0,
+        )
+
+    result = asyncio.run(_run())
+    assert result.status == "unavailable"
+    assert result.code == "route_not_connected"
+    assert calls == []
+
+
+def test_dispatch_mux_closed_raw_multiplexer_maps_route_not_connected():
+    import asyncio
+    from types import SimpleNamespace
+
+    from compute_mcp.bundle import SlurmOpsTransport
+    from compute_mcp.mux import ConnectionClosed
+
+    class ClosedRawMux:
+        closed = True
+        negotiated_version = 3
+        negotiated_capabilities = frozenset({"INSPECT"})
+
+        def __init__(self):
+            self.calls = []
+
+        async def typed_request(self, *args, **kwargs):
+            self.calls.append(True)
+            raise ConnectionClosed("closed")
+
+    target = SimpleNamespace(name="site")
+    mux = ClosedRawMux()
+    client = SlurmOpsTransport(target, mux=mux)
+
+    async def _run():
+        return await client._dispatch_mux(
+            target,
+            mux,
+            "INSPECT",
+            "closed-mux",
+            b"{}",
+            timeout=1.0,
+            bucket="inspect",
+        )
+
+    result = asyncio.run(_run())
+    assert result.status == "unavailable"
+    assert result.code == "route_not_connected"
+    assert mux.calls == []
+
+
+def test_session_mapping_response_enforces_max_response_bytes():
+    import asyncio
+
+    from types import SimpleNamespace
+
+    from compute_mcp.bundle import SlurmOpsTransport
+
+    class MappingSession:
+        negotiated_protocol = 3
+        capabilities = frozenset({"INSPECT"})
+
+        def __init__(self, responses):
+            self.responses = list(responses)
+
+        async def request(self, op, payload, *, request_id, timeout=None):
+            return self.responses.pop(0)
+
+    base = {
+        "status": "ok",
+        "code": "ok",
+        "records": [{"blob": ""}],
+        "observed_at": None,
+        "parser_version": "p",
+        "remote_cost": 1,
+    }
+    padded = {
+        **base,
+        "records": [{"blob": "x" * 193}],
+    }
+    assert len(
+        json.dumps(
+            padded,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ) == 300
+
+    session = MappingSession([padded, base])
+    target = SimpleNamespace(name="site")
+    client = SlurmOpsTransport(
+        target,
+        session=session,
+        max_response_bytes=256,
+    )
+
+    async def _run():
+        oversized = await client._dispatch_session(
+            session,
+            "INSPECT",
+            "mapping-oversized",
+            {},
+            b"{}",
+            timeout=1.0,
+            bucket="inspect",
+        )
+        valid = await client._dispatch_session(
+            session,
+            "INSPECT",
+            "mapping-valid",
+            {},
+            b"{}",
+            timeout=1.0,
+            bucket="inspect",
+        )
+        return oversized, valid
+
+    oversized, valid = asyncio.run(_run())
+    assert oversized.status == "truncated"
+    assert oversized.code == "output_truncated"
+    assert valid.status == "ok"
+    assert valid.code == "ok"
+    assert valid.records == ({"blob": ""},)
