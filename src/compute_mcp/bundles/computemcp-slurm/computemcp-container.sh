@@ -1454,15 +1454,20 @@ CONFIGURE
 # wrappers ran every user process under a global libfakeroot preload; the
 # current contract removes that preload and installs the sudo shim instead.
 check_sandbox_runtime_contract() {
-    local ROOT_PATH="$1" CONTRACT_FILE VALUE=""
+    local ROOT_PATH="$1" CONTRACT_FILE VALUE="" GUIDANCE=""
     CONTRACT_FILE="$ROOT_PATH/etc/computemcp/runtime-contract"
+    if [ "${V2_ENV:-0}" = 1 ]; then
+        GUIDANCE="remove the stale v2 deployment generation and rebuild it (a bundle update changes the build helper revision); v2 configure does not upgrade stale sandbox copies"
+    else
+        GUIDANCE="run configure to upgrade this legacy sandbox or rebuild it"
+    fi
     if [ ! -f "$CONTRACT_FILE" ] || [ -L "$CONTRACT_FILE" ]; then
-        echo "Sandbox runtime contract is missing in $ROOT_PATH; run configure or rebuild the deployment generation before reusing this sandbox." >&2
+        echo "Sandbox runtime contract is missing in $ROOT_PATH; $GUIDANCE." >&2
         return 1
     fi
     VALUE="$(head -n 1 "$CONTRACT_FILE" 2>/dev/null || true)"
     if [ "$VALUE" != "$SANDBOX_RUNTIME_CONTRACT" ]; then
-        echo "Sandbox runtime contract '$VALUE' in $ROOT_PATH is stale (expected '$SANDBOX_RUNTIME_CONTRACT'); run configure or rebuild the deployment generation before reusing this sandbox." >&2
+        echo "Sandbox runtime contract '$VALUE' in $ROOT_PATH is stale (expected '$SANDBOX_RUNTIME_CONTRACT'); $GUIDANCE." >&2
         return 1
     fi
     return 0

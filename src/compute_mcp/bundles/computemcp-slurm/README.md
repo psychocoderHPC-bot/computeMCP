@@ -765,8 +765,16 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   stale fakeroot variables and avoids nested fakeroot.  It has no password
   authentication or setuid bit; fake root exists only inside the container
   namespace.  Interactive `sudo -i`/`sudo -s` is unsupported; use the existing
-  container session or run `sudo <command>`.  Sandboxes carry a runtime
-  contract marker; v2 templates or writable copies that still wrap the login
+  container session or run `sudo <command>`.  Normal login/headless background
+  processes are clean, but do not background long-lived work inside a
+  `sudo`/fakeroot command: its descendants inherit `FAKEROOTKEY`, loaded
+  `libfakeroot` and the active marker while the short-lived `faked` daemon
+  exits with the outer sudo command, so a later nested `sudo` in such a
+  background descendant may be misclassified as live and hit a dead-daemon
+  semop error.  Keep the outer sudo command alive until background children
+  finish or start background builds from the normal login/headless environment.
+  Sandboxes carry a runtime contract marker; v2 templates or writable copies
+  that still wrap the login
   shell, Dropbear or headless command in `/usr/bin/fakeroot` are rejected and
   must be rebuilt by removing the stale generation; a bundle update changes the
   build helper revision and thus the deployment generation, so old fakeroot

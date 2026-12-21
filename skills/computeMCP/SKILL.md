@@ -1044,6 +1044,16 @@ use the existing container session or a non-interactive `sudo <command>`
 instead of `sudo -i`/`sudo -s`.  It uses no password authentication and no
 setuid bit; fake root exists only inside the container namespace.
 
+Normal login and headless background processes are clean because they never
+inherit a global fakeroot preload.  Do not background long-lived work inside a
+`sudo`/fakeroot command: descendants started there inherit `FAKEROOTKEY`,
+loaded `libfakeroot` and the active marker, while the short-lived `faked`
+daemon exits with the outer sudo command.  A later nested `sudo` in such a
+background descendant can then be misclassified as a live fakeroot and hit a
+dead-daemon semop error.  Run privileged work in the foreground, keep the outer
+sudo command alive until its background children finish, or start background
+builds from the normal login/headless environment.
+
 Sandboxes with the old global-wrapper runtime contract fail closed; v2
 templates and writable copies must be rebuilt by removing the stale generation
 (a bundle update changes the build helper revision), while non-v2 legacy

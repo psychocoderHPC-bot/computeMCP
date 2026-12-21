@@ -892,6 +892,9 @@ def test_stale_writable_runtime_contract_is_not_reused(tmp_path):
     started = _start_container(settings_file, env, tmp_path)
     assert started.returncode != 0, (started.returncode, started.stderr)
     assert "runtime contract" in started.stderr, started.stderr
+    assert "remove the stale v2 deployment generation" in started.stderr, (
+        started.stderr
+    )
 
     second_env, _second_settings, _ = _env_for(
         target, plan, tmp_path, tools, job_id="contract-b"
@@ -902,6 +905,9 @@ def test_stale_writable_runtime_contract_is_not_reused(tmp_path):
         second_prepare.stderr,
     )
     assert "runtime contract" in second_prepare.stderr, second_prepare.stderr
+    assert "remove the stale v2 deployment generation" in second_prepare.stderr, (
+        second_prepare.stderr
+    )
     assert marker.read_text(encoding="utf-8") == "1\n"
 
 

@@ -2869,6 +2869,7 @@ def test_apptainer_start_rejects_old_runtime_contract_and_failed_userns_probe(
     )
     assert stale.returncode != 0, (stale.returncode, stale.stdout, stale.stderr)
     assert "runtime contract" in stale.stderr, stale.stderr
+    assert "run configure" in stale.stderr, stale.stderr
     calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
     assert "instance start" not in calls_text, calls_text
 

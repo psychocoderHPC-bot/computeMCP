@@ -1123,6 +1123,12 @@ explicit local/recipe mode rejects conflicting request overrides.
   and avoids nested fakeroot; it has no password authentication or setuid bit
   and grants fake root only inside the container namespace.  Use
   `sudo <command>` in the existing session instead of interactive `sudo -i`/`-s`.
+  Normal login/headless background processes are clean; do not background
+  long-lived work inside a `sudo`/fakeroot command, because descendants inherit
+  `FAKEROOTKEY`, loaded `libfakeroot` and the active marker while `faked` exits
+  with the outer sudo command, so a later nested `sudo` can hit a dead daemon.
+  Keep the outer sudo command alive until background children finish or start
+  background builds from the normal login/headless environment.
   Sandboxes carry a runtime contract marker; v2 templates and writable copies
   with the old global fakeroot wrappers fail closed and must be rejected by
   removing/rebuilding the generation (a bundle update changes the build helper

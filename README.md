@@ -1226,7 +1226,13 @@ partition.
   `/usr/bin/fakeroot` environment; it accepts `-E`, `-H`, `-n`, `--` and
   `-u root`/`-u 0`, rejects non-root `-u` and interactive `-i`/`-s`, preserves
   stdin/stdout and exit status, strips stale fakeroot variables and avoids
-  nested fakeroot. Sandboxes carry a runtime contract marker; v2 stale
+  nested fakeroot. Normal login/headless background processes are clean; do not
+  background long-lived work inside a `sudo`/fakeroot command because its
+  descendants inherit `FAKEROOTKEY`/loaded `libfakeroot`/active marker and a
+  nested `sudo` after the outer fakeroot exits may hit a dead `faked` daemon.
+  Keep the outer sudo command alive until background children finish or start
+  background builds from the normal login/headless environment. Sandboxes
+  carry a runtime contract marker; v2 stale
   templates/writable copies fail closed and must be rebuilt by removing the
   stale generation, while non-v2 sandboxes are upgraded by `configure`. A
   bundle update changes the build helper revision and deployment generation.
