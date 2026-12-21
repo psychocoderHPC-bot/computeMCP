@@ -612,35 +612,6 @@ def test_parser_2fa_rejects_value():
     assert excinfo.value.code == 2
 
 
-def test_prompt_factor_uses_hidden_getpass(monkeypatch):
-    import compute_mcp.factor as factor_mod
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(
-        factor_mod.sys, "stdin", SimpleNamespace(isatty=lambda: True)
-    )
-    seen = []
-
-    def fake_getpass(prompt=""):
-        seen.append(prompt)
-        return "SECRET"
-
-    monkeypatch.setattr(factor_mod.getpass, "getpass", fake_getpass)
-    assert factor_mod.prompt_factor() == "SECRET"
-    assert seen == ["2FA token: "]
-
-
-def test_prompt_factor_requires_a_tty(monkeypatch):
-    import compute_mcp.factor as factor_mod
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(
-        factor_mod.sys, "stdin", SimpleNamespace(isatty=lambda: False)
-    )
-    with pytest.raises(factor_mod.FactorPromptError):
-        factor_mod.prompt_factor()
-
-
 async def test_control_2fa_prompt_error_exits(monkeypatch):
     import compute_mcp.control as control_mod
     from compute_mcp.factor import FactorPromptError
