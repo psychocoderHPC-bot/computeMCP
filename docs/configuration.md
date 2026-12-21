@@ -252,7 +252,7 @@ Which token file is used follows this order:
 | `port` | optional | integer | TCP port the gateway HTTP server listens on. Port range 1..65535, no further range check. | `2222` | `2222` |
 | `request_timeout` | optional | number (seconds) | Loaded into the server configuration; currently no runtime consumer reads it. Retained for forward compatibility. | `30.0` | `30.0` |
 | `exec_timeout` | optional | number (seconds) | Default timeout applied to `computeMCP_exec` requests whose body does not carry an explicit `timeout`. | `900.0` | `900.0` |
-| `max_body_bytes` | optional | integer | Maximum HTTP request body size accepted by the server, including streamed `/v1/files/upload` and `/v1/files/upload-tar` transfers. An oversized upload is rejected with `413` `request_too_large` before the destination file is replaced or extraction starts. | `268435456` (256 MiB) | `268435456` |
+| `max_body_bytes` | optional | integer | Maximum HTTP request body size accepted by the server, including streamed `/v1/files/upload` and `/v1/files/upload-tar` transfers. An oversized request is rejected with `413` `request_too_large`; regular upload leaves the destination unchanged, while tar extraction is non-atomic and a mid-stream overflow may leave earlier safe members extracted. | `268435456` (256 MiB) | `268435456` |
 | `allow_enrollment` | optional | bool | Enable out-of-band client enrollment (`computeMCP-handshake`). The `--bootstrap` wizard writes `true` unless declined so the handshake works out of the box. The unauthenticated `/v1/enroll` endpoint only queues bounded requests; approval of a pending request is always an explicit operator action, and these keys only bound the unauthenticated surface. | `true` / `false` | `false` |
 | `enroll_ttl` | optional | number (seconds) | Lifetime of a pending enrollment request before it expires. | `600.0` | `600.0` |
 | `enroll_max_pending` | optional | non-negative integer | Bounds the enrollment queue: it caps concurrently PENDING requests (creation fails when PENDING count reaches the limit) and bounds retained terminal DENIED/CONSUMED/EXPIRED history to `max(0, enroll_max_pending - live)` entries, where live counts PENDING/APPROVED; expired terminal entries are dropped and the oldest terminal entries are evicted first, with live requests always preferred. | `32` | `32` |
@@ -262,11 +262,15 @@ The `--listen` and `--port` CLI flags of `computeMCP-gateway` override
 
 `max_body_bytes` applies to every HTTP request body, including streamed
 `PUT /v1/files/upload` and `PUT /v1/files/upload-tar` transfers. An upload
-over the limit returns `413` `request_too_large` and leaves the destination
-file unchanged; an oversized tar is rejected before extraction starts when
-`Content-Length` is known and aborts the remote channel if discovered while
-streaming. Structured JSON API routes additionally keep their own 64 KiB body
-cap.
+over the limit returns `413` `request_too_large`. A regular
+`PUT /v1/files/upload` over the limit leaves the destination file unchanged.
+A `PUT /v1/files/upload-tar` whose declared `Content-Length` exceeds the limit
+is rejected before opening an exec channel; a chunked or mid-stream overflow
+aborts the remote channel, but tar extraction is not atomic and earlier
+validated safe members may remain in the destination. Malformed, truncated,
+cancelled or client-disconnected tar uploads can likewise leave earlier safe
+members extracted. Structured JSON API routes additionally keep their own
+64 KiB body cap.
 
 Server values are exact TOML types: `port` must be 1..65535, `max_body_bytes`
 and `enroll_max_pending` are bounded integers, timeouts are non-negative finite

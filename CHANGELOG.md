@@ -36,8 +36,15 @@ semantic versioning.
   SSH exec channel running fixed `tar` extraction flags (and quoted `mkdir
   -p` for `parents=true`). Symlinks, devices, FIFOs, sockets, unsafe modes,
   absolute or `..` member paths and unsafe PAX headers are rejected; no SFTP
-  channel or per-file request is opened. Existing file endpoints and tools,
-  including `computeMCP_file_upload_tree`, keep their signatures and
+  channel or per-file request is opened. Extraction is non-atomic: malformed,
+  truncated, cancelled, client-disconnected or mid-stream oversized uploads
+  may leave earlier validated safe members extracted; a declared
+  `Content-Length` over the limit is rejected before opening a channel.
+  Legacy shared uploads use the connection channel budget/retry without
+  discarding active shared connections, and long names via PAX or GNU longname
+  metadata are accepted within coherent metadata limits while metadata-only
+  PAX headers with ignored keys remain valid. Existing file endpoints and
+  tools, including `computeMCP_file_upload_tree`, keep their signatures and
   behavior, and `max_body_bytes`, structured errors, job scoping and audit
   context apply unchanged.
 - Config v2 is the only supported schema and is required for every

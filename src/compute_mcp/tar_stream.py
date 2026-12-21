@@ -21,16 +21,17 @@ import contextlib
 import errno
 import os
 import stat as stat_module
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
-
-import asyncssh
 
 BLOCK_SIZE = 512
 DEFAULT_CHUNK_SIZE = 64 * 1024
 MAX_METADATA_BYTES = 64 * 1024
-MAX_PATH_BYTES = 64 * 1024
+# A PAX path record adds its length digits and key framing around the path.
+# Keep the path bound below the metadata bound so every accepted path can
+# actually be carried by one PAX header.
+MAX_PATH_BYTES = 60 * 1024
 MAX_STDERR_BYTES = 4096
 PUBLIC_DETAIL_CHARS = 256
 PROCESS_CLOSE_GRACE = 0.5
@@ -303,6 +304,7 @@ class TarFolderStream:
         self.entries = scan_local_folder(self.local_root)
         self.members = len(self.entries)
         self.size = self._compute_size()
+        self._active_iter: AsyncIterator[bytes] | None = None
 
     def _compute_size(self) -> int:
         total = 0
@@ -317,71 +319,184 @@ class TarFolderStream:
         return total + 2 * BLOCK_SIZE
 
     def __aiter__(self) -> AsyncIterator[bytes]:
-        return self._iterate()
+        self._active_iter = self._iterate()
+        return self._active_iter
 
-    async def _iterate(self) -> AsyncIterator[bytes]:
-        for entry in self.entries:
-            pax_header, pax_payload, header = _entry_layout(entry)
-            if pax_header is not None and pax_payload is not None:
-                yield pax_header
-                for offset in range(0, len(pax_payload), self.chunk_size):
-                    yield pax_payload[offset : offset + self.chunk_size]
-                padding = (-len(pax_payload)) % BLOCK_SIZE
-                if padding:
-                    yield b"\x00" * padding
-            yield header
-            if entry.kind == "file":
-                for chunk in _read_local_file(entry, self.chunk_size):
-                    yield chunk
-                padding = (-entry.size) % BLOCK_SIZE
-                if padding:
-                    yield b"\x00" * padding
-        yield _ZERO_BLOCK
-        yield _ZERO_BLOCK
+    async def aclose(self) -> None:
+        """Close the active producer immediately, releasing open descriptors."""
+        iterator = self._active_iter
+        self._active_iter = None
+        if iterator is None:
+            return
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
+    def _open_root_fd(self) -> int:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            return os.open(self.local_root, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                try:
+                    info = os.lstat(self.local_root)
+                except OSError:
+                    info = None
+                if info is not None and stat_module.S_ISLNK(info.st_mode):
+                    raise UnsafeTarError(
+                        "unsupported symlink in local folder: ."
+                    ) from exc
+            elif exc.errno == errno.ENOENT:
+                pass
+            raise TarStreamError("local folder changed while streaming") from exc
 
-def _read_local_file(entry: LocalEntry, chunk_size: int) -> Iterator[bytes]:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        fd = os.open(entry.source_path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise UnsafeTarError(
-                f"unsupported symlink in local folder: {_display(entry.path)}"
-            ) from exc
-        raise TarStreamError(
-            f"failed to read local folder entry '{_display(entry.path)}'"
-        ) from exc
-    try:
-        info = os.fstat(fd)
-        if not stat_module.S_ISREG(info.st_mode):
-            raise UnsafeTarError(
-                f"unsupported special file in local folder: {_display(entry.path)}"
+    @staticmethod
+    def _open_entry_fd(root_fd: int, entry: LocalEntry) -> int:
+        parts = entry.path.split("/")
+        opened_dirs: list[int] = []
+        dir_fd = root_fd
+        try:
+            for part in parts[:-1]:
+                flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                try:
+                    next_fd = os.open(part, flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        try:
+                            info = os.stat(
+                                part,
+                                dir_fd=dir_fd,
+                                follow_symlinks=False,
+                            )
+                        except OSError:
+                            info = None
+                        if info is not None and stat_module.S_ISLNK(
+                            info.st_mode
+                        ):
+                            raise UnsafeTarError(
+                                "unsupported symlink in local folder: "
+                                f"{_display(entry.path)}"
+                            ) from exc
+                        raise TarStreamError(
+                            "local folder changed while streaming: "
+                            f"{_display(entry.path)}"
+                        ) from exc
+                    if exc.errno == errno.ENOENT:
+                        raise TarStreamError(
+                            "local folder changed while streaming: "
+                            f"{_display(entry.path)}"
+                        ) from exc
+                    raise TarStreamError(
+                        f"failed to read local folder entry '{_display(entry.path)}'"
+                    ) from exc
+                opened_dirs.append(next_fd)
+                dir_fd = next_fd
+            file_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
             )
-        if info.st_size != entry.size:
-            raise TarStreamError(
-                f"local file changed while streaming: {_display(entry.path)}"
-            )
-        remaining = entry.size
-        while remaining > 0:
             try:
-                chunk = os.read(fd, min(chunk_size, remaining))
+                return os.open(parts[-1], file_flags, dir_fd=dir_fd)
             except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        info = os.stat(
+                            parts[-1],
+                            dir_fd=dir_fd,
+                            follow_symlinks=False,
+                        )
+                    except OSError:
+                        info = None
+                    if info is not None and stat_module.S_ISLNK(
+                        info.st_mode
+                    ):
+                        raise UnsafeTarError(
+                            "unsupported symlink in local folder: "
+                            f"{_display(entry.path)}"
+                        ) from exc
+                    if exc.errno == errno.ENOTDIR:
+                        raise TarStreamError(
+                            "local folder changed while streaming: "
+                            f"{_display(entry.path)}"
+                        ) from exc
+                if exc.errno == errno.ENOENT:
+                    raise TarStreamError(
+                        "local folder changed while streaming: "
+                        f"{_display(entry.path)}"
+                    ) from exc
                 raise TarStreamError(
                     f"failed to read local folder entry '{_display(entry.path)}'"
                 ) from exc
-            if not chunk:
-                raise TarStreamError(
-                    f"local file truncated while streaming: {_display(entry.path)}"
-                )
-            remaining -= len(chunk)
-            yield chunk
-    finally:
-        os.close(fd)
+        finally:
+            for fd in reversed(opened_dirs):
+                os.close(fd)
+
+    async def _iterate(self) -> AsyncIterator[bytes]:
+        root_fd = self._open_root_fd()
+        try:
+            for entry in self.entries:
+                pax_header, pax_payload, header = _entry_layout(entry)
+                if pax_header is not None and pax_payload is not None:
+                    yield pax_header
+                    for offset in range(0, len(pax_payload), self.chunk_size):
+                        yield pax_payload[offset : offset + self.chunk_size]
+                    padding = (-len(pax_payload)) % BLOCK_SIZE
+                    if padding:
+                        yield b"\x00" * padding
+                yield header
+                if entry.kind == "file":
+                    fd = self._open_entry_fd(root_fd, entry)
+                    try:
+                        info = os.fstat(fd)
+                        if not stat_module.S_ISREG(info.st_mode):
+                            raise UnsafeTarError(
+                                "unsupported special file in local folder: "
+                                f"{_display(entry.path)}"
+                            )
+                        if info.st_size != entry.size:
+                            raise TarStreamError(
+                                "local file changed while streaming: "
+                                f"{_display(entry.path)}"
+                            )
+                        remaining = entry.size
+                        while remaining > 0:
+                            try:
+                                chunk = os.read(
+                                    fd, min(self.chunk_size, remaining)
+                                )
+                            except OSError as exc:
+                                raise TarStreamError(
+                                    "failed to read local folder entry "
+                                    f"'{_display(entry.path)}'"
+                                ) from exc
+                            if not chunk:
+                                raise TarStreamError(
+                                    "local file truncated while streaming: "
+                                    f"{_display(entry.path)}"
+                                )
+                            remaining -= len(chunk)
+                            yield chunk
+                    finally:
+                        os.close(fd)
+                    padding = (-entry.size) % BLOCK_SIZE
+                    if padding:
+                        yield b"\x00" * padding
+            yield _ZERO_BLOCK
+            yield _ZERO_BLOCK
+        finally:
+            os.close(root_fd)
 
 
 def iter_tar_folder(local_root: str, *, chunk_size: int = DEFAULT_CHUNK_SIZE) -> AsyncIterator[bytes]:
@@ -428,7 +543,7 @@ def _header_name(block: bytes) -> str:
         raise MalformedTarError("invalid UTF-8 in tar member path") from exc
 
 
-def _parse_pax_path(data: bytes) -> str:
+def _parse_pax_path(data: bytes) -> str | None:
     index = 0
     path: str | None = None
     while index < len(data):
@@ -455,7 +570,10 @@ def _parse_pax_path(data: bytes) -> str:
             if path is not None:
                 raise MalformedTarError("duplicate PAX path metadata")
             if b"\x00" in value:
-                raise UnsafeTarError(f"unsafe tar member path: '{_display(value.decode('utf-8', 'replace'))}'")
+                raise UnsafeTarError(
+                    "unsafe tar member path: "
+                    f"'{_display(value.decode('utf-8', 'replace'))}'"
+                )
             try:
                 path = value.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -465,8 +583,6 @@ def _parse_pax_path(data: bytes) -> str:
         else:
             raise UnsafeTarError(f"unsupported PAX override in tar: {_display(key)}")
         index += length
-    if path is None:
-        raise MalformedTarError("PAX metadata without path")
     return path
 
 
@@ -490,6 +606,7 @@ class TarStreamValidator:
         self._metadata_buffer: bytearray | None = None
         self._metadata_kind: str | None = None
         self._path_override: str | None = None
+        self._metadata_pending_entry = False
         self._zero_blocks = 0
         self._ended = False
         self.members = 0
@@ -504,11 +621,14 @@ class TarStreamValidator:
         if self._path_override is not None:
             raise MalformedTarError("duplicate tar path metadata")
         if kind == "pax":
-            self._path_override = _parse_pax_path(data)
+            override = _parse_pax_path(data)
         elif kind == "longname":
-            self._path_override = _parse_gnu_longname(data)
+            override = _parse_gnu_longname(data)
         else:  # pragma: no cover - internal invariant
             raise MalformedTarError("invalid tar metadata type")
+        if override is not None:
+            self._path_override = override
+        self._metadata_pending_entry = True
 
     def _start_metadata(
         self, block: bytes, kind: str, mode: int, size: int, out: bytearray
@@ -573,6 +693,7 @@ class TarStreamValidator:
             raise MalformedTarError(
                 f"tar member size field overflow: '{_display(path)}'"
             )
+        self._metadata_pending_entry = False
         self.members += 1
         out.extend(block)
         if kind == "file":
@@ -619,7 +740,11 @@ class TarStreamValidator:
             block = bytes(self._buffer[:BLOCK_SIZE])
             del self._buffer[:BLOCK_SIZE]
             if block == _ZERO_BLOCK:
-                if self._path_override is not None or self._metadata_buffer is not None:
+                if (
+                    self._path_override is not None
+                    or self._metadata_buffer is not None
+                    or self._metadata_pending_entry
+                ):
                     raise MalformedTarError(
                         "tar metadata header is not followed by an entry"
                     )
@@ -638,7 +763,7 @@ class TarStreamValidator:
     def finish(self) -> bytes:
         if self._pending_data or self._metadata_buffer is not None:
             raise MalformedTarError("truncated tar stream: incomplete member data")
-        if self._path_override is not None:
+        if self._path_override is not None or self._metadata_pending_entry:
             raise MalformedTarError("tar metadata header is not followed by an entry")
         if self._buffer:
             raise MalformedTarError("truncated tar stream: incomplete header block")

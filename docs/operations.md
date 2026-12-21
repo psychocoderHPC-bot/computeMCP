@@ -1906,8 +1906,12 @@ job connection, running fixed `tar --no-same-owner --no-same-permissions
 incrementally, rejects malformed or truncated archives with bounded `400
 invalid_request`, enforces `max_body_bytes` with `413 request_too_large`,
 returns `{"path", "bytes", "members", "complete"}`, and never opens SFTP or
-buffers the whole body. The MCP `computeMCP_file_upload_tar` tool streams the
-tar directly from a local folder. `read` and `download` reject non-regular files before
+buffers the whole body. A declared `Content-Length` over the limit is rejected
+before opening a channel. Extraction is not atomic: malformed, truncated,
+cancelled, client-disconnected or mid-stream oversized uploads may leave
+already-validated earlier safe members extracted in the destination. The MCP
+`computeMCP_file_upload_tar` tool streams the tar directly from a local folder.
+`read` and `download` reject non-regular files before
 opening them; SFTP attributes with missing or zero permissions classify as
 `unknown` and fail closed as not regular files. Uploads replace the
 destination through a sibling temporary file. On SFTPv3 servers without POSIX

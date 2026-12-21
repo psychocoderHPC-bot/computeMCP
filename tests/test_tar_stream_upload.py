@@ -17,6 +17,7 @@ import shlex
 import sys
 import tarfile
 
+import asyncssh
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -50,8 +51,11 @@ def _target(name="hal"):
     )
 
 
-def _gateway(*, max_body_bytes=None):
-    targets = {"hal": _target("hal"), "gpu03": _target("gpu03")}
+def _gateway(*, max_body_bytes=None, dedicated=False):
+    target_hal = _target("hal")
+    if dedicated:
+        target_hal = dataclasses.replace(target_hal, connect_mode="dedicated")
+    targets = {"hal": target_hal, "gpu03": _target("gpu03")}
     server = ServerConfig()
     if max_body_bytes is not None:
         server = dataclasses.replace(server, max_body_bytes=max_body_bytes)
@@ -196,6 +200,18 @@ class _FakeConnection:
         self.exit_status_on_eof = exit_status_on_eof
         self.stderr_chunks = stderr_chunks
         self.drain_gate = drain_gate
+        self.closed = False
+        self.close_calls = 0
+
+    def is_closed(self):
+        return self.closed
+
+    def close(self):
+        self.closed = True
+        self.close_calls += 1
+
+    async def wait_closed(self):
+        return None
 
     async def create_process(self, command, **kwargs):
         process = _FakeProcess(
@@ -210,6 +226,24 @@ class _FakeConnection:
     async def start_sftp_client(self):
         self.sftp_opens += 1
         raise AssertionError("tar upload must not open an SFTP channel")
+
+
+class _ChannelRetryConnection(_FakeConnection):
+    def __init__(self, failures=(), **kwargs):
+        super().__init__(**kwargs)
+        self.failures = list(failures)
+        self.attempts = 0
+
+    async def create_process(self, command, **kwargs):
+        self.attempts += 1
+        if self.failures:
+            failure = self.failures.pop(0)
+            if isinstance(failure, BaseException):
+                raise failure
+            raise asyncssh.ChannelOpenError(
+                failure, "Session request failed"
+            )
+        return await super().create_process(command, **kwargs)
 
 
 def _install_provider(gw, conn):
@@ -335,6 +369,41 @@ def test_local_folder_rejects_symlink_and_special_files_with_relative_path(tmp_p
     assert "suid" in str(info.value)
 
 
+async def test_local_folder_rejects_intermediate_symlink_replacement(tmp_path):
+    root = tmp_path / "root"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_text("inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.txt").write_text("SECRET")
+    stream = ts.TarFolderStream(str(root))
+    (root / "sub").rename(tmp_path / "original-sub")
+    (root / "sub").symlink_to(outside, target_is_directory=True)
+    data = bytearray()
+    with pytest.raises(ts.UnsafeTarError) as info:
+        async for chunk in stream:
+            data.extend(chunk)
+    assert "sub/a.txt" in str(info.value)
+    assert b"SECRET" not in data
+
+
+async def test_local_folder_rejects_replaced_root_symlink(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.txt").write_text("SECRET")
+    stream = ts.TarFolderStream(str(root))
+    root.rename(tmp_path / "original-root")
+    root.symlink_to(outside, target_is_directory=True)
+    data = bytearray()
+    with pytest.raises(ts.UnsafeTarError, match="symlink"):
+        async for chunk in stream:
+            data.extend(chunk)
+    assert b"SECRET" not in data
+
+
 def test_local_folder_rejects_symlink_root_without_following(tmp_path):
     target = tmp_path / "real"
     target.mkdir()
@@ -364,6 +433,122 @@ def test_validator_rejects_links_and_special_members(typeflag, expected):
         validator.feed(payload)
     assert expected in str(info.value)
     assert "bad-entry" in str(info.value)
+
+
+def _metadata_tar(metadata_type, payload, *, entry_header=None):
+    metadata_header = ts._build_header(
+        b"PaxHeaders/meta", 0o644, len(payload), metadata_type, b"", 0
+    )
+    entry = (
+        entry_header
+        if entry_header is not None
+        else ts._build_header(b"ok.txt", 0o644, 0, b"0", b"", 0)
+    )
+    return (
+        metadata_header
+        + payload
+        + b"\x00" * ((-len(payload)) % ts.BLOCK_SIZE)
+        + entry
+        + b"\x00" * (2 * ts.BLOCK_SIZE)
+    )
+
+
+def test_validator_accepts_pax_ignored_metadata_and_gnu_longname():
+    pax = (
+        ts._pax_record("mtime", b"1234567890")
+        + ts._pax_record("atime", b"1234567890")
+        + ts._pax_record("uid", b"1000")
+        + ts._pax_record("uname", b"user")
+    )
+    assert ts.validate_tar_bytes(_metadata_tar(b"x", pax)) == 1
+
+    longname = b"a" * 120 + b"\x00"
+    assert ts.validate_tar_bytes(_metadata_tar(b"L", longname)) == 1
+    with pytest.raises(ts.UnsafeTarError, match="evil"):
+        ts.validate_tar_bytes(_metadata_tar(b"L", b"../evil\x00"))
+
+    # Metadata-only PAX headers cannot dangle at end-of-archive.
+    dangling = (
+        ts._build_header(
+            b"PaxHeaders/meta", 0o644, len(pax), b"x", b"", 0
+        )
+        + pax
+        + b"\x00" * ((-len(pax)) % ts.BLOCK_SIZE)
+        + b"\x00" * (2 * ts.BLOCK_SIZE)
+    )
+    with pytest.raises(ts.MalformedTarError, match="not followed"):
+        ts.validate_tar_bytes(dangling)
+
+
+def test_validator_rejects_invalid_header_path_even_with_valid_pax_override():
+    pax = ts._pax_record("path", b"safe.txt")
+    entry = ts._build_header(b"../evil", 0o644, 0, b"0", b"", 0)
+    with pytest.raises(ts.UnsafeTarError):
+        ts.validate_tar_bytes(_metadata_tar(b"x", pax, entry_header=entry))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a" * 100,
+        "p" * 155 + "/" + "n" * 100,
+        "p" * 154 + "/" + "n" * 100,
+    ],
+)
+def test_ustar_name_prefix_boundaries_fit_without_pax(path):
+    entry = ts.LocalEntry(
+        path=path, kind="file", mode=0o644, size=0, mtime=0, source_path=""
+    )
+    pax_header, pax_payload, header = ts._entry_layout(entry)
+    assert pax_header is None and pax_payload is None
+    assert ts.validate_tar_bytes(header + b"\x00" * (2 * ts.BLOCK_SIZE)) == 1
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a" * 101,
+        "p" * 155 + "/" + "n" * 101,
+    ],
+)
+def test_long_names_over_ustar_limits_use_safe_pax_fallback(path):
+    entry = ts.LocalEntry(
+        path=path, kind="file", mode=0o644, size=0, mtime=0, source_path=""
+    )
+    pax_header, pax_payload, header = ts._entry_layout(entry)
+    assert pax_header is not None and pax_payload is not None
+    full = (
+        pax_header
+        + pax_payload
+        + b"\x00" * ((-len(pax_payload)) % ts.BLOCK_SIZE)
+        + header
+        + b"\x00" * (2 * ts.BLOCK_SIZE)
+    )
+    assert ts.validate_tar_bytes(full) == 1
+
+
+def test_path_limit_fits_coherent_pax_metadata_limit():
+    path = "a" * ts.MAX_PATH_BYTES
+    assert ts.validate_member_path(path) == path
+    record = ts._pax_record("path", path.encode("utf-8"))
+    assert len(record) <= ts.MAX_METADATA_BYTES
+    entry = ts.LocalEntry(
+        path=path, kind="file", mode=0o644, size=0, mtime=0, source_path=""
+    )
+    pax_header, pax_payload, header = ts._entry_layout(entry)
+    assert pax_header is not None and pax_payload is not None
+    assert len(pax_payload) <= ts.MAX_METADATA_BYTES
+    full = (
+        pax_header
+        + pax_payload
+        + b"\x00" * ((-len(pax_payload)) % ts.BLOCK_SIZE)
+        + header
+        + b"\x00" * (2 * ts.BLOCK_SIZE)
+    )
+    assert ts.validate_tar_bytes(full) == 1
+    with pytest.raises(ts.UnsafeTarError, match="too long") as info:
+        ts.validate_member_path("a" * (ts.MAX_PATH_BYTES + 1))
+    assert len(str(info.value)) < 512
 
 
 def test_validator_rejects_pax_override_tricks_and_unsafe_modes():
@@ -658,6 +843,254 @@ async def test_gateway_upload_tar_legacy_acl_and_job_override_parity():
         await gw.stop()
 
 
+async def test_process_session_retries_channel_refusal_without_discard(
+    monkeypatch,
+):
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    monkeypatch.setattr(
+        "compute_mcp.ssh_backend.SFTP_OPEN_BACKOFF_BASE", 0.0
+    )
+    conn = _ChannelRetryConnection([asyncssh.OPEN_CONNECT_FAILED])
+    backend = SSHBackend()
+    discarded = []
+
+    async def fake_discard(connection):
+        discarded.append(connection)
+
+    monkeypatch.setattr(backend, "discard_connection", fake_discard)
+    async with backend.process_session(conn, "tar") as process:
+        assert isinstance(process, _FakeProcess)
+    assert conn.attempts == 2
+    assert discarded == []
+    assert conn.closed is False
+
+    failing = _ChannelRetryConnection(
+        [
+            asyncssh.OPEN_CONNECT_FAILED,
+            asyncssh.OPEN_CONNECT_FAILED,
+            asyncssh.OPEN_CONNECT_FAILED,
+        ]
+    )
+    with pytest.raises(SSHError) as info:
+        async with backend.process_session(failing, "tar"):
+            raise AssertionError("channel must not be yielded")
+    assert failing.attempts == 3
+    assert discarded == []
+    assert failing.closed is False
+    assert "MaxSessions" in str(info.value)
+
+
+async def test_gateway_legacy_upload_tar_retries_channel_without_discard(
+    monkeypatch,
+):
+    gw = _gateway()
+    conn = _ChannelRetryConnection([asyncssh.OPEN_CONNECT_FAILED])
+    _install_provider(gw, conn)
+    gw.backend._connections["hal"] = (conn, "127.0.0.1:9")
+    monkeypatch.setattr(
+        "compute_mcp.ssh_backend.SFTP_OPEN_BACKOFF_BASE", 0.0
+    )
+    discarded = []
+
+    async def fake_discard(connection):
+        discarded.append(connection)
+
+    monkeypatch.setattr(gw.backend, "discard_connection", fake_discard)
+    client = await _make_client(gw)
+    try:
+        resp = await client.put(
+            "/v1/files/upload-tar",
+            headers=_auth(),
+            params={"target": "hal", "path": "/dest"},
+            data=_one_header_tar("a.txt"),
+        )
+        assert resp.status == 200, await resp.text()
+        assert conn.attempts == 2
+        assert len(conn.channels) == 1
+        assert discarded == []
+        assert "hal" in gw.backend.known_targets()
+        assert conn.closed is False
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_gateway_legacy_upload_tar_shares_channel_budget(monkeypatch):
+    monkeypatch.setattr("compute_mcp.ssh_backend.MAX_SFTP_SESSIONS", 1)
+    gate = asyncio.Event()
+    gw = _gateway()
+    conn = _FakeConnection(drain_gate=gate)
+    _install_provider(gw, conn)
+    gw.backend._connections["hal"] = (conn, "127.0.0.1:9")
+    payload = _one_header_tar("a.txt", data=b"x" * 128)
+    client = await _make_client(gw)
+    try:
+        first = asyncio.create_task(
+            client.put(
+                "/v1/files/upload-tar",
+                headers=_auth(),
+                params={"target": "hal", "path": "/first"},
+                data=payload,
+            )
+        )
+        for _ in range(200):
+            if conn.channels:
+                break
+            await asyncio.sleep(0.01)
+        assert conn.channels
+        await asyncio.wait_for(
+            conn.channels[0].stdin.drain_started.wait(), timeout=2
+        )
+        second = asyncio.create_task(
+            client.put(
+                "/v1/files/upload-tar",
+                headers=_auth(),
+                params={"target": "hal", "path": "/second"},
+                data=payload,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert len(conn.channels) == 1
+        assert not second.done()
+        gate.set()
+        responses = await asyncio.wait_for(
+            asyncio.gather(first, second), timeout=2
+        )
+        assert [response.status for response in responses] == [200, 200]
+        assert len(conn.channels) == 2
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_gateway_legacy_dedicated_upload_tar_closes_connection():
+    gw = _gateway(dedicated=True)
+    conn = _FakeConnection()
+    _install_provider(gw, conn)
+    client = await _make_client(gw)
+    try:
+        resp = await client.put(
+            "/v1/files/upload-tar",
+            headers=_auth(),
+            params={"target": "hal", "path": "/dest"},
+            data=_one_header_tar("a.txt"),
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(conn.channels) == 1
+        assert conn.closed is True
+        assert conn.close_calls == 1
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_gateway_upload_tar_http_disconnect_cleans_process(tmp_path):
+    gw = _gateway()
+    conn = _FakeConnection()
+    _install_provider(gw, conn)
+    payload, _ = await _tar_bytes(_make_local_src(tmp_path))
+    client = await _make_client(gw)
+    writer = None
+    try:
+        _reader, writer = await asyncio.open_connection(
+            "127.0.0.1", client.server.port
+        )
+        headers = (
+            "PUT /v1/files/upload-tar?target=hal&path=/dest HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{client.server.port}\r\n"
+            "Authorization: Bearer alpaka-token\r\n"
+            f"Content-Length: {len(payload) + 4096}\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        writer.write(headers.encode("ascii") + payload[:600])
+        await writer.drain()
+        for _ in range(200):
+            if conn.channels and conn.channels[0].stdin.writes:
+                break
+            await asyncio.sleep(0.01)
+        assert conn.channels and conn.channels[0].stdin.writes
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        writer = None
+        for _ in range(200):
+            if conn.channels[0].killed >= 1 and conn.channels[0].closed >= 1:
+                break
+            await asyncio.sleep(0.01)
+        assert conn.channels[0].killed >= 1
+        assert conn.channels[0].closed >= 1
+    finally:
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        await client.close()
+        await gw.stop()
+
+
+async def test_mcp_upload_tar_cancellation_closes_local_fds(tmp_path, monkeypatch):
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "big.bin").write_bytes(b"x" * (200 * 1024))
+    real_os = ts.os
+    opened = set()
+
+    class TrackingOS:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def open(self, *args, **kwargs):
+            fd = real_os.open(*args, **kwargs)
+            opened.add(fd)
+            return fd
+
+        def close(self, fd):
+            opened.discard(fd)
+            return real_os.close(fd)
+
+    monkeypatch.setattr(ts, "os", TrackingOS())
+    seen = {}
+
+    class CancelContext:
+        def __init__(self, data):
+            self.data = data
+
+        async def __aenter__(self):
+            iterator = self.data.__aiter__()
+            seen["header"] = await iterator.__anext__()
+            seen["file_chunk"] = await iterator.__anext__()
+            seen["open_fds"] = set(opened)
+            raise asyncio.CancelledError()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class CancelSession:
+        def put(self, url, *, params, data, headers):
+            return CancelContext(data)
+
+    client = GatewayClient("http://unused", "tok")
+
+    async def fake_session():
+        return CancelSession()
+
+    client.session = fake_session
+    with pytest.raises(asyncio.CancelledError):
+        await client.upload_tar("hal", str(root), "/dest")
+    assert seen["open_fds"], "producer should have an open local fd"
+    assert opened == set()
+
+
+def _make_local_src(tmp_path):
+    root = tmp_path / "src"
+    (root / "sub").mkdir(parents=True)
+    (root / "a.txt").write_text("hello")
+    (root / "sub" / "b.bin").write_bytes(b"B" * 1024)
+    return root
+
+
 async def test_mcp_file_upload_tar_streams_folder_and_surfaces_errors(tmp_path):
     gw = _gateway(max_body_bytes=1024 * 1024)
     conn = _FakeConnection()
@@ -816,6 +1249,46 @@ async def test_gateway_job_scoped_upload_tar_404_parity_and_audit(
         assert audit["operation"] == "files"
         assert audit["target"] == "frontier"
         assert audit["job_id"] == h.records["S"].job_id
+        assert audit["outcome"] == "success"
+        assert audit["http_status"] == 200
+
+        # Authorized explicit private job_id succeeds and audits that job.
+        caplog.clear()
+        private = h.records["A"].job_id
+        resp = await h.client.put(
+            "/v1/files/upload-tar",
+            headers=headers,
+            params={
+                "target": "frontier",
+                "job_id": private,
+                "path": "/private-dest",
+            },
+            data=payload,
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body == {
+            "path": "/private-dest",
+            "bytes": len(payload),
+            "members": stream.members,
+            "complete": True,
+        }
+        assert len(fake_conn.channels) == 2
+        private_process = fake_conn.channels[1]
+        assert private_process.command == ts.build_extract_command(
+            "/private-dest"
+        )
+        assert bytes(private_process.stdin.data) == payload
+        audits = [
+            json.loads(record.getMessage()[len("slurm_audit ") :])
+            for record in caplog.records
+            if record.getMessage().startswith("slurm_audit ")
+        ]
+        assert audits
+        audit = audits[-1]
+        assert audit["operation"] == "files"
+        assert audit["target"] == "frontier"
+        assert audit["job_id"] == private
         assert audit["outcome"] == "success"
         assert audit["http_status"] == 200
 

@@ -920,7 +920,10 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/build", local
 request and extracts it through one remote exec channel (`parents=True`
 creates the destination first). It creates no temporary archive file and
 rejects symlinks, devices, FIFOs, sockets and unsafe modes before upload; use
-it for a fast one-shot copy of a stable source tree. `computeMCP_file_upload_tree`
+it for a fast one-shot copy of a stable source tree. Extraction is not atomic:
+malformed, truncated, cancelled, client-disconnected or mid-stream oversized
+uploads can leave earlier validated safe members in the destination, so clean
+or re-run after a failure. `computeMCP_file_upload_tree`
 mirrors a directory tree incrementally: re-run with `skip_existing=True` to
 send only files still missing remotely, and use `include=["*.cpp", "*.h"]` /
 `exclude=["build/*", "*.o"]` to filter. `computeMCP_file_download(..., recursive=True)`

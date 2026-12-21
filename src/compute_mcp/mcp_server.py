@@ -451,25 +451,42 @@ class GatewayClient:
         params["parents"] = "true" if parents else "false"
 
         async def body():
-            async for chunk in stream:
-                yield chunk
+            iterator = stream.__aiter__()
+            try:
+                async for chunk in iterator:
+                    yield chunk
+            finally:
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
+        payload = body()
         session = await self.session()
         try:
-            async with session.put(
-                f"{self.base_url}/v1/files/upload-tar",
-                params=params,
-                data=body(),
-                headers={"Content-Length": str(stream.size)},
-            ) as response:
-                text = await response.text()
-                if response.status >= 400:
-                    raise RuntimeError(
-                        f"gateway upload failed with {response.status}: "
-                        f"{text[:500]}"
-                    )
-        except aiohttp.ClientError as exc:
-            raise RuntimeError(f"gateway upload failed: {exc}") from exc
+            try:
+                async with session.put(
+                    f"{self.base_url}/v1/files/upload-tar",
+                    params=params,
+                    data=payload,
+                    headers={"Content-Length": str(stream.size)},
+                ) as response:
+                    text = await response.text()
+                    if response.status >= 400:
+                        raise RuntimeError(
+                            f"gateway upload failed with {response.status}: "
+                            f"{text[:500]}"
+                        )
+            except aiohttp.ClientError as exc:
+                raise RuntimeError(f"gateway upload failed: {exc}") from exc
+        finally:
+            for close in (payload.aclose, stream.aclose):
+                try:
+                    await close()
+                except Exception:
+                    pass
         return _json.loads(text) if text else {}
 
     async def download(
