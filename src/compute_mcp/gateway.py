@@ -1707,9 +1707,19 @@ class Gateway:
         kind = self.transport_override
         new_targets: dict[str, TargetConfig] = {}
         for name, target in config.targets.items():
-            transport = dataclasses.replace(target.transport, kind=kind)
-            if kind == "tunnel" and not transport.ssh_targets:
-                transport = dataclasses.replace(transport, ssh_targets=(name,))
+            transport = target.transport
+            if kind == "tunnel":
+                ssh_targets = transport.ssh_targets or (name,)
+                proxy_jump = transport.proxy_jump
+            else:
+                ssh_targets = transport.ssh_targets
+                proxy_jump = None
+            transport = dataclasses.replace(
+                transport,
+                kind=kind,
+                ssh_targets=ssh_targets,
+                proxy_jump=proxy_jump,
+            )
             new_targets[name] = dataclasses.replace(target, transport=transport)
         return dataclasses.replace(config, targets=new_targets)
 
