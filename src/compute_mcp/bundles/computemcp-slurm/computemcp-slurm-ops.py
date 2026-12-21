@@ -3433,7 +3433,9 @@ def _verify_submit_constraints(options, constraints, fields):
         "COMPUTEMCP_GPUS_PER_NODE": str(constraints["gpus_per_node"]),
         "COMPUTEMCP_MEMORY_PER_NODE_MIB": str(constraints["mem_mib_per_node"]),
     }
-    _validate_submit_settings_match(options, resource_settings, fields)
+    _validate_submit_settings_match(
+        options, resource_settings, fields, require_max_nodes=False
+    )
 
 
 def _validate_submit_render_args(argv, settings):
@@ -4236,7 +4238,9 @@ def _submit_tasks_per_node(options, nodes):
     return 1, nodes
 
 
-def _validate_submit_settings_match(options, settings, fields):
+def _validate_submit_settings_match(
+    options, settings, fields, *, require_max_nodes=True
+):
     def _expected_int(key, code="constraint_mismatch"):
         value = settings.get(key)
         if not isinstance(value, str) or not re.match(r"^[0-9]{1,12}$", value):
@@ -4248,8 +4252,9 @@ def _validate_submit_settings_match(options, settings, fields):
         raise RequestRejected("constraint_mismatch")
     if _expected_int("COMPUTEMCP_NODES") != nodes:
         raise RequestRejected("constraint_mismatch")
-    if "COMPUTEMCP_MAX_NODES" in settings:
-        if nodes > _expected_int("COMPUTEMCP_MAX_NODES"):
+    if require_max_nodes or "COMPUTEMCP_MAX_NODES" in settings:
+        max_nodes = _expected_int("COMPUTEMCP_MAX_NODES")
+        if nodes > max_nodes:
             raise RequestRejected("constraint_mismatch")
     tasks_per_node, total_tasks = _submit_tasks_per_node(options, nodes)
 
@@ -4379,16 +4384,32 @@ def _expected_bound_script(settings_path):
 
 def _ensure_state_dir(state_dir):
     path = _validate_managed_path(state_dir)
-    try:
-        os.makedirs(path, mode=0o700, exist_ok=True)
+    owner_uid = os.getuid()
+
+    def _check_existing():
         try:
-            os.chmod(path, 0o700)
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
         except OSError:
-            pass
+            raise RequestRejected("state_dir_invalid")
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RequestRejected("state_dir_invalid")
+        if st.st_uid != owner_uid:
+            raise RequestRejected("state_dir_invalid")
+        return True
+
+    if not _check_existing():
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        except OSError:
+            raise RequestRejected("state_dir_invalid")
+        if not _check_existing():
+            raise RequestRejected("state_dir_invalid")
+    try:
+        os.chmod(path, 0o700)
     except OSError:
-        raise RequestRejected("state_dir_invalid")
-    if os.path.islink(path) or not os.path.isdir(path):
-        raise RequestRejected("state_dir_invalid")
+        pass
     return path
 
 
@@ -4546,6 +4567,9 @@ def _parse_frozen_settings_text(text, managed_job_id):
 def _compare_frozen_settings(frozen, expected_settings):
     for key in ("COMPUTEMCP_PROVISION_ENV", "COMPUTEMCP_COMPUTE_PROVISION_ENV"):
         if frozen.get(key, "") != expected_settings.get(key, ""):
+            raise RequestRejected("settings_mismatch")
+    for key in MANAGED_SETTINGS_REQUIRED:
+        if key in expected_settings and key not in frozen:
             raise RequestRejected("settings_mismatch")
     for key, value in frozen.items():
         # HOST_HOME is resolved per job by provision.sh from HOME_BASE and the
