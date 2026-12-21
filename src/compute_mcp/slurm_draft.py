@@ -1632,7 +1632,9 @@ def _clean_stage_options(
             continue
         if name == "mapping":
             continue
-        if any(ch.isspace() or ord(ch) < 0x20 for ch in name):
+        if any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name
+        ):
             continue
         if name.startswith(("-", ",", "\\", '"', "'")):
             continue
@@ -2011,7 +2013,9 @@ cat <<'{delimiter}' >"$tmp"
 if [ "$mode" = "preview" ]; then
     "$PYTHON" -m compute_mcp.slurm_draft installer-preview \\
         "$config" --fragment "$tmp" --target {_shell_quote(target_name)} \\
-        --include-entry {_shell_quote(include_entry)} --redacted
+        --include-entry {_shell_quote(include_entry)} --redacted \\
+        --expected-revision {_shell_quote(expected_revision)} \\
+        --expected-digest {_shell_quote(fragment_digest)}
     exit $?
 fi
 if [ "${{COMPUTEMCP_INSTALL_CONFIRM:-}}" != {_shell_quote(fragment_digest)} ]; then

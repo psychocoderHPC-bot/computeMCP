@@ -1297,7 +1297,7 @@ def _validate_policy_stage_controls(
     for name in names:
         if not name or name != name.strip():
             raise ConfigError(f"{where}: invalid option name {name!r}")
-        if any(ch.isspace() or ord(ch) < 0x20 for ch in name):
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
             raise ConfigError(
                 f"{where}: option name {name!r} must not contain whitespace "
                 "or control characters"
