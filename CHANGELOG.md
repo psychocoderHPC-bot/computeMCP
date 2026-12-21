@@ -35,8 +35,8 @@ semantic versioning.
   validates it incrementally before writing it to one existing target/job
   SSH exec channel running fixed `tar` extraction flags (and quoted `mkdir
   -p` for `parents=true`). Symlinks, devices, FIFOs, sockets, unsafe modes,
-  absolute or `..` member paths and unsafe PAX headers are rejected; no SFTP
-  channel or per-file request is opened. Extraction is non-atomic: malformed,
+  absolute or `..` member paths and unsafe or empty/zero-record PAX headers
+  are rejected; no SFTP channel or per-file request is opened. Extraction is non-atomic: malformed,
   truncated, cancelled, client-disconnected or mid-stream oversized uploads
   may leave earlier validated safe members extracted; a declared
   `Content-Length` over the limit is rejected before opening a channel.

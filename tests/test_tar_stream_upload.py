@@ -14,6 +14,9 @@ import logging
 import os
 import pathlib
 import shlex
+import shutil
+import stat as stat_module
+import subprocess
 import sys
 import tarfile
 
@@ -246,6 +249,41 @@ class _ChannelRetryConnection(_FakeConnection):
         return await super().create_process(command, **kwargs)
 
 
+class _FakeSftpClient:
+    def __init__(self, conn):
+        self.conn = conn
+        self.exited = False
+        self.closed = False
+
+    def exit(self):
+        self.exited = True
+
+    async def wait_closed(self):
+        self.closed = True
+
+
+class _MixedConnection(_FakeConnection):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.sftp_clients = []
+        self.sftp_open_started = asyncio.Event()
+        self.release_sftp_open = None
+        self.process_started = asyncio.Event()
+
+    async def start_sftp_client(self):
+        self.sftp_opens += 1
+        self.sftp_open_started.set()
+        if self.release_sftp_open is not None:
+            await self.release_sftp_open.wait()
+        client = _FakeSftpClient(self)
+        self.sftp_clients.append(client)
+        return client
+
+    async def create_process(self, command, **kwargs):
+        self.process_started.set()
+        return await super().create_process(command, **kwargs)
+
+
 def _install_provider(gw, conn):
     calls = []
 
@@ -335,6 +373,34 @@ async def test_local_folder_streams_roundtrip_with_long_names_and_dirs(tmp_path)
     assert b"".join(pieces) == bytes(payload)
 
 
+@pytest.mark.skipif(
+    shutil.which("tar") is None, reason="GNU tar is not installed"
+)
+async def test_local_folder_stream_extracts_with_real_gnu_tar(tmp_path):
+    root = tmp_path / "src"
+    (root / "sub").mkdir(parents=True)
+    (root / "empty").mkdir()
+    (root / "a.txt").write_text("hello")
+    (root / "sub" / "b.bin").write_bytes(bytes(range(256)) * 4)
+    long_name = "x" * 120
+    (root / "sub" / long_name).write_text("long")
+    payload, stream = await _tar_bytes(root)
+    destination = tmp_path / "dest dir"
+    command = ts.build_extract_command(str(destination), parents=True)
+    result = subprocess.run(
+        ["/bin/sh", "-c", command],
+        input=payload,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert (destination / "a.txt").read_text() == "hello"
+    assert (destination / "empty").is_dir()
+    assert (destination / "sub" / "b.bin").read_bytes() == bytes(range(256)) * 4
+    assert (destination / "sub" / long_name).read_text() == "long"
+    assert stream.members == len(list(destination.rglob("*")))
+
+
 def test_local_folder_rejects_symlink_and_special_files_with_relative_path(tmp_path):
     root = tmp_path / "src"
     root.mkdir()
@@ -385,6 +451,96 @@ async def test_local_folder_rejects_intermediate_symlink_replacement(tmp_path):
             data.extend(chunk)
     assert "sub/a.txt" in str(info.value)
     assert b"SECRET" not in data
+
+
+async def test_scan_rejects_directory_swap_without_entering_outside(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "a.txt").write_text("inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SECRET")
+    real_os = ts.os
+    swapped = {"done": False}
+
+    class SwapOS:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def open(self, *args, **kwargs):
+            return real_os.open(*args, **kwargs)
+
+        def close(self, fd):
+            return real_os.close(fd)
+
+        def stat(self, path, *args, **kwargs):
+            info = real_os.stat(path, *args, **kwargs)
+            if (
+                not swapped["done"]
+                and path == "sub"
+                and kwargs.get("dir_fd") is not None
+                and stat_module.S_ISDIR(info.st_mode)
+            ):
+                swapped["done"] = True
+                (root / "sub").rename(tmp_path / "original-sub")
+                (root / "sub").symlink_to(
+                    outside, target_is_directory=True
+                )
+            return info
+
+    monkeypatch.setattr(ts, "os", SwapOS())
+    with pytest.raises(ts.UnsafeTarError) as info:
+        ts.scan_local_folder(str(root))
+    assert "sub" in str(info.value)
+    assert "SECRET" not in str(info.value)
+
+
+async def test_producer_cancellation_during_traversal_closes_fds(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    (root / "a_dir").mkdir(parents=True)
+    (root / "a_dir" / "a.txt").write_text("hello")
+    real_os = ts.os
+    opened = set()
+
+    class TrackingOS:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def open(self, *args, **kwargs):
+            fd = real_os.open(*args, **kwargs)
+            opened.add(fd)
+            return fd
+
+        def close(self, fd):
+            opened.discard(fd)
+            return real_os.close(fd)
+
+    monkeypatch.setattr(ts, "os", TrackingOS())
+    stream = ts.TarFolderStream(str(root))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    chunks = []
+
+    async def consume():
+        try:
+            async for chunk in stream:
+                chunks.append(chunk)
+                started.set()
+                await release.wait()
+        finally:
+            await stream.aclose()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert opened
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert opened == set()
 
 
 async def test_local_folder_rejects_replaced_root_symlink(tmp_path):
@@ -451,6 +607,26 @@ def _metadata_tar(metadata_type, payload, *, entry_header=None):
         + entry
         + b"\x00" * (2 * ts.BLOCK_SIZE)
     )
+
+
+def test_validator_rejects_empty_and_zero_record_pax_metadata():
+    for payload in (b"", b"0 \n", b"\n"):
+        with pytest.raises(ts.MalformedTarError):
+            ts.validate_tar_bytes(_metadata_tar(b"x", payload))
+        with pytest.raises(ts.MalformedTarError):
+            ts.validate_tar_bytes(
+                ts._build_header(
+                    b"PaxHeaders/meta",
+                    0o644,
+                    len(payload),
+                    b"x",
+                    b"",
+                    0,
+                )
+                + payload
+                + b"\x00" * ((-len(payload)) % ts.BLOCK_SIZE)
+                + b"\x00" * (2 * ts.BLOCK_SIZE)
+            )
 
 
 def test_validator_accepts_pax_ignored_metadata_and_gnu_longname():
@@ -962,6 +1138,98 @@ async def test_gateway_legacy_upload_tar_shares_channel_budget(monkeypatch):
     finally:
         await client.close()
         await gw.stop()
+
+
+async def test_legacy_sftp_and_tar_share_channel_budget_and_open_lock(
+    monkeypatch,
+):
+    monkeypatch.setattr("compute_mcp.ssh_backend.MAX_SFTP_SESSIONS", 1)
+    gw = _gateway()
+    conn = _MixedConnection()
+    _install_provider(gw, conn)
+    gw.backend._connections["hal"] = (conn, "127.0.0.1:9")
+    discarded = []
+
+    async def fake_discard(connection):
+        discarded.append(connection)
+
+    monkeypatch.setattr(gw.backend, "discard_connection", fake_discard)
+    payload = _one_header_tar("a.txt")
+    client = await _make_client(gw)
+    try:
+        async with gw.backend.sftp_client(conn, max_sessions=1):
+            upload = asyncio.create_task(
+                client.put(
+                    "/v1/files/upload-tar",
+                    headers=_auth(),
+                    params={"target": "hal", "path": "/dest"},
+                    data=payload,
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert conn.channels == []
+            assert not upload.done()
+        resp = await asyncio.wait_for(upload, timeout=2)
+        assert resp.status == 200, await resp.text()
+        assert len(conn.channels) == 1
+        assert conn.sftp_clients[0].exited is True
+        assert discarded == []
+        assert "hal" in gw.backend.known_targets()
+        assert conn.closed is False
+    finally:
+        await client.close()
+        await gw.stop()
+
+    # The same open lock serializes SFTP open and tar channel open when budget
+    # has room for both.
+    monkeypatch.setattr("compute_mcp.ssh_backend.MAX_SFTP_SESSIONS", 2)
+    gw2 = _gateway()
+    conn2 = _MixedConnection()
+    conn2.release_sftp_open = asyncio.Event()
+    _install_provider(gw2, conn2)
+    gw2.backend._connections["hal"] = (conn2, "127.0.0.1:9")
+    discarded2 = []
+
+    async def fake_discard2(connection):
+        discarded2.append(connection)
+
+    monkeypatch.setattr(gw2.backend, "discard_connection", fake_discard2)
+    client2 = await _make_client(gw2)
+    sftp_task = None
+    try:
+        async def use_sftp():
+            async with gw2.backend.sftp_client(conn2, max_sessions=2):
+                await asyncio.sleep(0.02)
+
+        sftp_task = asyncio.create_task(use_sftp())
+        await asyncio.wait_for(conn2.sftp_open_started.wait(), timeout=2)
+        upload2 = asyncio.create_task(
+            client2.put(
+                "/v1/files/upload-tar",
+                headers=_auth(),
+                params={"target": "hal", "path": "/dest2"},
+                data=payload,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert conn2.process_started.is_set() is False
+        assert conn2.channels == []
+        conn2.release_sftp_open.set()
+        resp2 = await asyncio.wait_for(upload2, timeout=2)
+        assert resp2.status == 200, await resp2.text()
+        await asyncio.wait_for(sftp_task, timeout=2)
+        assert conn2.process_started.is_set() is True
+        assert len(conn2.channels) == 1
+        assert discarded2 == []
+        assert "hal" in gw2.backend.known_targets()
+        assert conn2.closed is False
+    finally:
+        if sftp_task is not None and not sftp_task.done():
+            sftp_task.cancel()
+            with contextlib.suppress(Exception):
+                await sftp_task
+        await client2.close()
+        await gw2.stop()
 
 
 async def test_gateway_legacy_dedicated_upload_tar_closes_connection():

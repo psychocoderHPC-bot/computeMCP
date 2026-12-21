@@ -143,24 +143,55 @@ def validate_local_root(local_path: str) -> os.stat_result:
     return info
 
 
+def _open_root_directory_fd(
+    local_root: str, *, missing_is_not_found: bool
+) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        return os.open(local_root, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            try:
+                info = os.lstat(local_root)
+            except OSError:
+                info = None
+            if info is not None and stat_module.S_ISLNK(info.st_mode):
+                raise UnsafeTarError(
+                    "unsupported symlink in local folder: ."
+                ) from exc
+        if missing_is_not_found:
+            raise TarStreamError(
+                f"local directory not found: {_display(local_root)}"
+            ) from exc
+        raise TarStreamError("local folder changed while streaming") from exc
+
+
 def scan_local_folder(local_root: str) -> list[LocalEntry]:
     """Walk *local_root* without following links and return safe tar entries."""
     validate_local_root(local_root)
+    root_path = os.path.abspath(local_root)
+    root_fd = _open_root_directory_fd(
+        root_path, missing_is_not_found=True
+    )
     entries: list[LocalEntry] = []
 
-    def _walk(directory: str, rel_dir: str) -> None:
+    def _walk(dir_fd: int, rel_dir: str) -> None:
         try:
-            with os.scandir(directory) as iterator:
-                children = sorted(iterator, key=lambda item: item.name)
+            names = sorted(os.listdir(dir_fd))
         except OSError as exc:
             label = rel_dir or "."
             raise TarStreamError(
                 f"failed to list local folder entry '{_display(label)}'"
             ) from exc
-        for child in children:
-            rel = child.name if not rel_dir else f"{rel_dir}/{child.name}"
+        for name in names:
+            rel = name if not rel_dir else f"{rel_dir}/{name}"
             try:
-                info = child.stat(follow_symlinks=False)
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             except OSError as exc:
                 raise TarStreamError(
                     f"failed to stat local folder entry '{_display(rel)}'"
@@ -180,7 +211,7 @@ def scan_local_folder(local_root: str) -> list[LocalEntry]:
                         mode=mode,
                         size=int(info.st_size),
                         mtime=max(0, int(info.st_mtime)),
-                        source_path=os.path.join(directory, child.name),
+                        source_path=rel,
                     )
                 )
                 continue
@@ -194,16 +225,53 @@ def scan_local_folder(local_root: str) -> list[LocalEntry]:
                         mode=mode,
                         size=0,
                         mtime=max(0, int(info.st_mtime)),
-                        source_path=os.path.join(directory, child.name),
+                        source_path=rel,
                     )
                 )
-                _walk(os.path.join(directory, child.name), rel)
+                dir_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                try:
+                    child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        try:
+                            current = os.stat(
+                                name, dir_fd=dir_fd, follow_symlinks=False
+                            )
+                        except OSError:
+                            current = None
+                        if current is not None and stat_module.S_ISLNK(
+                            current.st_mode
+                        ):
+                            raise UnsafeTarError(
+                                "unsupported symlink in local folder: "
+                                f"{_display(rel)}"
+                            ) from exc
+                        raise TarStreamError(
+                            "local folder changed while scanning: "
+                            f"{_display(rel)}"
+                        ) from exc
+                    raise TarStreamError(
+                        "failed to list local folder entry "
+                        f"'{_display(rel)}'"
+                    ) from exc
+                try:
+                    _walk(child_fd, rel)
+                finally:
+                    os.close(child_fd)
                 continue
             raise UnsafeTarError(
                 f"unsupported special file in local folder: {_display(rel)}"
             )
 
-    _walk(os.path.abspath(local_root), "")
+    try:
+        _walk(root_fd, "")
+    finally:
+        os.close(root_fd)
     return entries
 
 
@@ -333,27 +401,9 @@ class TarFolderStream:
             await aclose()
 
     def _open_root_fd(self) -> int:
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
+        return _open_root_directory_fd(
+            self.local_root, missing_is_not_found=False
         )
-        try:
-            return os.open(self.local_root, flags)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                try:
-                    info = os.lstat(self.local_root)
-                except OSError:
-                    info = None
-                if info is not None and stat_module.S_ISLNK(info.st_mode):
-                    raise UnsafeTarError(
-                        "unsupported symlink in local folder: ."
-                    ) from exc
-            elif exc.errno == errno.ENOENT:
-                pass
-            raise TarStreamError("local folder changed while streaming") from exc
 
     @staticmethod
     def _open_entry_fd(root_fd: int, entry: LocalEntry) -> int:
@@ -545,6 +595,7 @@ def _header_name(block: bytes) -> str:
 
 def _parse_pax_path(data: bytes) -> str | None:
     index = 0
+    records = 0
     path: str | None = None
     while index < len(data):
         space = data.find(b" ", index, min(len(data), index + 24))
@@ -582,7 +633,10 @@ def _parse_pax_path(data: bytes) -> str | None:
             pass
         else:
             raise UnsafeTarError(f"unsupported PAX override in tar: {_display(key)}")
+        records += 1
         index += length
+    if records == 0:
+        raise MalformedTarError("empty PAX metadata header")
     return path
 
 
