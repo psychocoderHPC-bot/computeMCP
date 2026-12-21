@@ -14,7 +14,8 @@ to the compute node.
 Each job relays through its own explicit ready/endpoint file, so several relays
 can run concurrently on one login node without a global registry.  The CLI is::
 
-    computemcp-relay.py [--job-id ID] [--ready-file FILE] PORT SLURM_JOB_ID NODE [READY]
+    computemcp-relay.py [--job-id ID] [--cluster CLUSTER] [--ready-file FILE]
+                        PORT SLURM_JOB_ID NODE [READY]
 
 ``--ready-file`` is an alias for the historical positional READY argument.  The
 ready file is replaced atomically (``<pid> <port>\\n``) so a reader never sees a
@@ -104,11 +105,16 @@ def parse_server_argv(argv):
         else:
             positional.append(arg)
         index += 1
-    if len(positional) != 3:
+    if len(positional) not in (3, 4):
         raise SystemExit(USAGE)
-    port, jobid, node = positional
+    port, jobid, node = positional[:3]
+    positional_ready = positional[3] if len(positional) == 4 else None
+    if positional_ready is not None:
+        if ready is not None:
+            raise SystemExit('specify READY positionally or --ready-file, not both')
+        ready = positional_ready
     if not ready:
-        raise SystemExit('--ready-file is required')
+        raise SystemExit('--ready-file or positional READY is required')
     if cluster is not None:
         import re as _re
         if not _re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', cluster):
@@ -117,7 +123,7 @@ def parse_server_argv(argv):
 
 
 USAGE = ('usage: computemcp-relay.py [--job-id ID] [--cluster CLUSTER] '
-         '--ready-file FILE PORT SLURM_JOB_ID NODE')
+         '[--ready-file FILE] PORT SLURM_JOB_ID NODE [READY]')
 
 # Guard the mode dispatch so an empty/partial argv prints usage instead of
 # raising IndexError and dumping a traceback.
@@ -147,7 +153,17 @@ if sys.argv[1] == '--connect':
         conn.settimeout(None)
         reader = conn.makefile('rb', buffering=0)
         writer = conn.makefile('wb', buffering=0)
-        threading.Thread(target=pump, args=(sys.stdin.buffer, writer), daemon=True).start()
+
+        def upstream():
+            try:
+                pump(sys.stdin.buffer, writer)
+            finally:
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        threading.Thread(target=upstream, daemon=True).start()
         pump(reader, sys.stdout.buffer)
     sys.exit(0)
 
