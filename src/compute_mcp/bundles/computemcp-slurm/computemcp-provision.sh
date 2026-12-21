@@ -285,7 +285,10 @@ NODES="${COMPUTEMCP_NODES:-1}"
 # <home-base>/agents/<client_id>/ with an optional clean_home resolved beneath
 # that private home.  A client id, clean_home and clean_home path components
 # are validated and symlink escapes are rejected.  The heavy lifting is in
-# Python so the same check is safe against concurrent changes.
+# Python so the same check is safe against concurrent changes.  Resolution is
+# validation-only: the container helper creates and chmods the home after it
+# acquires the writable-sandbox lock, so lock contention leaves a fresh
+# home/clean_home tree untouched.
 COMPUTEMCP_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
 JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 case "$JOB_KIND" in
@@ -592,10 +595,16 @@ if kind == "shared" and clean:
     raise SystemExit("COMPUTEMCP_CLEAN_HOME is only valid for private jobs")
 
 base = os.path.abspath(base)
-os.makedirs(base, exist_ok=True)
+if os.path.lexists(base) and not os.path.isdir(base):
+    raise SystemExit("home base is not a directory: " + base)
 base = os.path.realpath(base)
-if base != "/":
-    os.chmod(base, 0o700)
+current = "/"
+for part in [part for part in base.split("/") if part]:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        raise SystemExit("refusing a symlink in the home path: " + current)
+    if os.path.lexists(current) and not os.path.isdir(current):
+        raise SystemExit("home path component is not a directory: " + current)
 if kind == "private":
     rel = ["agents", client]
 else:
@@ -616,16 +625,11 @@ for part in rel:
     current = os.path.join(current, part)
     if os.path.islink(current):
         raise SystemExit("refusing a symlink in the home path: " + current)
-    try:
-        os.mkdir(current)
-    except FileExistsError:
-        if os.path.islink(current) or not os.path.isdir(current):
-            raise SystemExit("home path component is not a directory: " + current)
-    os.chmod(current, 0o700)
+    if os.path.lexists(current) and not os.path.isdir(current):
+        raise SystemExit("home path component is not a directory: " + current)
 resolved = os.path.realpath(current)
 if os.path.commonpath([base, resolved]) != base:
     raise SystemExit("resolved home escapes the home base")
-os.chmod(resolved, 0o700)
 print(resolved)
 PY
 }

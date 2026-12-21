@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -6694,6 +6695,72 @@ def test_v2_provision_direct_safe_home_fallback_and_overlap_rejection(
     rejected_root = _run_provision(root_env, workdir, "prepare", "bad-root")
     assert rejected_root.returncode == 2
     assert "cannot derive a default home_base" in rejected_root.stderr
+
+
+@pytest.mark.parametrize("action", ["prepare", "submit"])
+def test_v2_provision_lock_contention_leaves_fresh_clean_home_absent(
+    tmp_path, stubs, fake_slurm_env, action
+):
+    """A refused prepare/submit must not create a fresh clean_home tree."""
+    system = "v2lock"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2lock"
+    )
+    generation = "f" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / "alpaka"
+        / "sandbox"
+    )
+    fresh_root = tmp_path / "fresh-homes"
+    fresh_home = fresh_root / "agents" / "alpaka" / "fresh-clean-home"
+    apptainer_bin = tmp_path / "apptainer-bin"
+    apptainer_bin.mkdir()
+    apptainer = apptainer_bin / "apptainer"
+    apptainer.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    apptainer.chmod(0o755)
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "alpaka",
+            "COMPUTEMCP_CLEAN_HOME": "fresh-clean-home",
+            "COMPUTEMCP_HOME_BASE": str(fresh_root),
+            "COMPUTEMCP_LOCK_WAIT_SECONDS": "1",
+            "PATH": str(apptainer_bin) + os.pathsep + env["PATH"],
+        }
+    )
+    sandbox.mkdir(parents=True)
+    writable.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        result = _run_provision(env, workdir, action, "v2lock")
+    assert result.returncode == 75, (result.returncode, result.stderr)
+    assert "Writable sandbox" in result.stderr and "busy" in result.stderr
+    assert not fresh_home.exists()
+    assert not fresh_root.exists()
 
 
 def test_container_rejects_explicit_state_dir_overlapping_protected_paths(
