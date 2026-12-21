@@ -629,6 +629,42 @@ async def test_read_shrinks_cut_before_incomplete_trailing_sequence():
     await _cleanup(harness)
 
 
+async def test_unbounded_read_preserves_incomplete_trailing_utf8_bytes():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3")
+
+    first = await harness.manager.read(session.id, "c", 0)
+
+    assert first["data"] == "a"
+    assert first["buffered_bytes"] == 1
+    session.output_buffer.extend(b"\xa9")
+    second = await harness.manager.read(session.id, "c", 0)
+    assert second["data"] == "é"
+    assert second["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
+async def test_waiting_read_ignores_incomplete_utf8_prefix_until_progress():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"\xc3")
+
+    async def complete_sequence():
+        await asyncio.sleep(0.05)
+        session.output_buffer.extend(b"\xa9")
+
+    feeder = asyncio.create_task(complete_sequence())
+    try:
+        result = await harness.manager.read(session.id, "c", 0, wait=1.0)
+    finally:
+        await feeder
+
+    assert result["data"] == "é"
+    assert result["buffered_bytes"] == 0
+    await _cleanup(harness)
+
+
 class _ServerShell(asyncssh.SSHServerSession):
     """AsyncSSH server shell that ignores TERM like interactive bash."""
 

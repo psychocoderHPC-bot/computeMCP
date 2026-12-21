@@ -177,6 +177,14 @@ def _utf8_safe_read_len(buf: bytearray, max_bytes: int) -> int:
     return 0
 
 
+def _available_read_len(buf: bytearray, max_bytes: int) -> int:
+    """Readable bytes for a request; non-positive max_bytes is unbounded."""
+    if not buf:
+        return 0
+    limit = len(buf) if max_bytes <= 0 else max_bytes
+    return _utf8_safe_read_len(buf, limit)
+
+
 class SessionManager:
     def __init__(
         self,
@@ -518,10 +526,11 @@ class SessionManager:
         if wait > 0:
             # Block until there is new output, the session closes, or timeout,
             # then report whatever arrived.  Mirrors a waiting PTY read so an
-            # agent watching a build does not have to poll + sleep.
+            # agent watching a build does not have to poll + sleep.  Incomplete
+            # UTF-8 prefixes do not count as output, so wait for readable bytes.
             deadline = time.monotonic() + wait
             while (
-                not session.output_buffer
+                _available_read_len(session.output_buffer, max_bytes) <= 0
                 and not session.closed
                 and time.monotonic() < deadline
             ):
@@ -533,13 +542,9 @@ class SessionManager:
         if self._sessions.get(session_id) is not session:
             raise SessionNotFound(session_id)
         buf = session.output_buffer
-        if max_bytes <= 0:
-            chunk = bytes(buf)
-            buf.clear()
-        else:
-            length = _utf8_safe_read_len(buf, max_bytes)
-            chunk = bytes(buf[:length])
-            del buf[:length]
+        length = _available_read_len(buf, max_bytes)
+        chunk = bytes(buf[:length])
+        del buf[:length]
         return {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),
