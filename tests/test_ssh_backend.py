@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: ISC
 import asyncio
+import dataclasses
 from types import SimpleNamespace
 
 import pytest

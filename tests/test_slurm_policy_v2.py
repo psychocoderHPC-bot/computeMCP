@@ -2180,10 +2180,12 @@ def test_snapshot_deep_freezes_stage_options_and_ignores_source_mutation():
     # A live snapshot keeps rendering and its plan digest after source edits.
     render_base = _complete_policy()
     render_v100 = render_base.queues["gpu-v100"]
+    render_sbatch_options = dict(render_v100.stages["sbatch"].options)
+    render_sbatch_mapping = dict(render_v100.stages["sbatch"].mapping)
     render_source_stages = {
         "sbatch": SlurmStageConfig(
-            options=dict(render_v100.stages["sbatch"].options),
-            mapping=dict(render_v100.stages["sbatch"].mapping),
+            options=render_sbatch_options,
+            mapping=render_sbatch_mapping,
         ),
         "srun": SlurmStageConfig(
             options=dict(render_v100.stages["srun"].options),
