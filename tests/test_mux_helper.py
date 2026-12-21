@@ -1127,6 +1127,60 @@ async def test_helper_bad_version_unknown_frame_and_bad_caps_fail_closed(tmp_pat
     assert read_stub_calls(root) == []
 
 
+async def test_raw_peer_rejects_nonzero_control_header_stream_id():
+    # OPEN and CREDIT must carry stream id 0 in the header even if the body
+    # names a stream. Nonzero header ids fail the link instead of dispatching.
+    for frame_type, payload in (
+        (
+            FrameType.OPEN,
+            b'{"type":"OPEN","stream_id":5,"kind":"INSPECT","request_id":"r"}',
+        ),
+        (
+            FrameType.CREDIT,
+            b'{"type":"CREDIT","stream_id":5,"credit":1024}',
+        ),
+    ):
+        proc, peer, _body = await spawn_raw_helper(HELPER)
+        try:
+            await peer.send_version(
+                version=3, min_version=3, capabilities=sorted(TYPED_OPERATIONS)
+            )
+            await peer.send_ping()
+            await peer.recv_until(FrameType.PONG)
+            await peer.send_frame(frame_type, 5, payload, version=3)
+            returncode = await asyncio.wait_for(proc.wait(), TIMEOUT)
+            assert returncode != 0
+        finally:
+            peer.close()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    # Valid frames with header stream id 0 continue to work.
+    relay = await RelayServer(b"V3C:").start()
+    proc, peer, _body = await spawn_raw_helper(HELPER)
+    try:
+        await peer.send_version(
+            version=3, min_version=3, capabilities=sorted(TYPED_OPERATIONS)
+        )
+        await peer.send_open(5, kind="relay", job_id="job", endpoint=endpoint(relay))
+        ok = await peer.recv_until(FrameType.OPEN_OK)
+        assert json.loads(ok[4])["stream_id"] == 5
+        await peer.recv_until(FrameType.CREDIT, 0)
+        await peer.send_credit(5)
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        await peer.send_frame(FrameType.RESET, 5, b"{}", version=3)
+    finally:
+        peer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        await relay.stop()
+
+
 async def test_typed_op_mismatch_and_oversize_request_fail_closed(tmp_path):
     bundle, helper, root = make_stub_bundle(tmp_path, "guard")
     proc, mux = await spawn_helper(helper)
