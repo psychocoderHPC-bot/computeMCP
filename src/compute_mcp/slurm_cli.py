@@ -14,9 +14,11 @@ filtering, sanitization and scheduler access remain in the gateway.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import json
 import os
+import re
 import sys
 import urllib.parse
 from collections.abc import Mapping, Sequence
@@ -170,6 +172,69 @@ def attach_multi_node_scope(result: object, nodes: object) -> object:
     out = dict(result)
     out.setdefault(MULTI_NODE_SCOPE_FIELD, notice)
     return out
+
+
+_SHAPE_NODES_RE = re.compile(r"^nodes=([0-9]+)(?:,|$)")
+_REPORT_OVERRIDES_RE = re.compile(r"\boverrides=(\{[^{}\n]*\})")
+
+
+def _nodes_from_tested_shapes(shapes: object) -> int | None:
+    """Read nodes from the documented ``tested_shapes`` schema labels."""
+    if not isinstance(shapes, (list, tuple)) or not shapes:
+        return None
+    found: set[int] = set()
+    for item in shapes:
+        if not isinstance(item, str):
+            return None
+        match = _SHAPE_NODES_RE.match(item)
+        if match is None:
+            return None
+        nodes = int(match.group(1))
+        if nodes <= 0:
+            return None
+        found.add(nodes)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def _nodes_from_report_overrides(artifacts: object) -> int | None:
+    """Read the requested node override from the documented report lines."""
+    if not isinstance(artifacts, Mapping):
+        return None
+    report = artifacts.get("report")
+    if not isinstance(report, str) or not report:
+        return None
+    found: set[int] = set()
+    for match in _REPORT_OVERRIDES_RE.findall(report):
+        try:
+            parsed = ast.literal_eval(match)
+        except (ValueError, SyntaxError):
+            continue
+        if not isinstance(parsed, Mapping) or "nodes" not in parsed:
+            continue
+        nodes = parsed.get("nodes")
+        if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 0:
+            return None
+        found.add(nodes)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def _draft_revision_nodes(body: Mapping[str, object], artifacts: object) -> int | None:
+    """Derive the allocation node count from the DraftRevision schema only.
+
+    ``DraftRevision.to_dict()`` has no top-level ``nodes`` field.  The real
+    payload exposes the tested shape labels and an artifact report that records
+    the requested overrides; unknown/legacy keys are deliberately ignored so
+    unsupported payloads never produce a false multi-node notice.
+    """
+    tested = _nodes_from_tested_shapes(body.get("tested_shapes"))
+    reported = _nodes_from_report_overrides(artifacts)
+    if tested is not None and reported is not None and tested != reported:
+        return None
+    return tested if tested is not None else reported
 
 
 class InterfaceError(ValueError):
@@ -797,13 +862,9 @@ def render_test_result(body: Mapping[str, object]) -> str:
         f"submitted: {_sanitize_cell(body.get('submitted'))}",
         f"resources_allocated: {_sanitize_cell(body.get('resources_allocated'))}",
     ]
-    resources = body.get("resources")
-    nodes = body.get("nodes")
-    if nodes is None and isinstance(resources, Mapping):
-        nodes = resources.get("nodes")
-    notice = multi_node_scope_notice(nodes)
-    if notice is not None:
-        lines.append(f"{MULTI_NODE_SCOPE_FIELD}: {notice}")
+    # SchedulerTestResult.to_dict() carries no node-count field.  Do not infer
+    # a notice from unknown/legacy keys (nodes/resources): unsupported payload
+    # shapes stay silent instead of rendering a false multi-node notice.
     diagnostics = body.get("diagnostics")
     if isinstance(diagnostics, list) and diagnostics:
         for entry in diagnostics:
@@ -817,10 +878,18 @@ def render_test_result(body: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _sanitize_text_block(value: object) -> str:
+    """Sanitize multiline artifact text while preserving lines and tabs."""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(
+        ch if ch in "\n\t" or 32 <= ord(ch) < 127 else " " for ch in text
+    )
+
+
 def render_artifacts(body: Mapping[str, object], *, artifacts: Mapping[str, object] | None = None) -> str:
     """Human-readable summary of a draft revision and its artifacts."""
     arts = artifacts if artifacts is not None else body.get("artifacts")
-    nodes = body.get("nodes")
+    nodes = _draft_revision_nodes(body, arts)
     notice = multi_node_scope_notice(nodes)
     lines = [
         f"draft_id: {_sanitize_cell(body.get('draft_id'))}",
@@ -850,7 +919,7 @@ def render_artifacts(body: Mapping[str, object], *, artifacts: Mapping[str, obje
             value = arts.get(key)
             if isinstance(value, str) and value:
                 lines.append(f"--- {key} ---")
-                lines.append(value)
+                lines.append(_sanitize_text_block(value))
     return "\n".join(lines)
 
 
@@ -891,7 +960,13 @@ async def _post_gateway(
                 )
             if not text:
                 return {}
-            parsed = json.loads(text)
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                raise GatewayHTTPError(
+                    response.status,
+                    {"code": "invalid_response", "message": "gateway returned invalid JSON"},
+                ) from None
             if not isinstance(parsed, dict):
                 raise GatewayHTTPError(
                     response.status,

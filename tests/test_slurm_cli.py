@@ -41,12 +41,18 @@ class FakeGateway:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.responses: dict[tuple[str, str], dict] = {}
+        self.raw_responses: dict[tuple[str, str], tuple[int, str]] = {}
         self.errors: dict[tuple[str, str], tuple[int, dict, dict]] = {}
         self.default_response: dict = {"ok": True}
         self.default_error: tuple[int, dict] | None = None
 
     def set_response(self, method: str, path: str, body: dict) -> None:
         self.responses[(method, path)] = body
+
+    def set_raw_response(
+        self, method: str, path: str, text: str, status: int = 200
+    ) -> None:
+        self.raw_responses[(method, path)] = (status, text)
 
     def set_error(
         self,
@@ -73,6 +79,11 @@ class FakeGateway:
             }
         )
         key = (request.method, request.path)
+        if key in self.raw_responses:
+            status, text = self.raw_responses[key]
+            return web.Response(
+                text=text, status=status, content_type="application/json"
+            )
         if key in self.errors:
             status, payload, headers = self.errors[key]
             return web.json_response(payload, status=status, headers=headers)
@@ -645,6 +656,21 @@ async def test_shim_sinfo_squeue_sacct_use_gateway_bodies_and_local_formatting(
         page = json.loads(capsys.readouterr().out)
         assert page["operation"] == "accounting"
         assert page["rows"][0]["managed_job_id"] == "job-1"
+
+
+async def test_shim_malformed_json_http_200_maps_to_invalid_response(capsys):
+    async with running_gateway() as (gateway, base):
+        gateway.set_raw_response(
+            "POST", "/v1/targets/rosi/slurm", '{"operation": "partitions"'
+        )
+        args = slurm_cli.build_shim_parser().parse_args(
+            ["--target", "rosi", "sinfo"]
+        )
+        assert await slurm_cli._execute_view(args, base=base, token="tok") == 1
+        err = json.loads(capsys.readouterr().err)
+        assert err["code"] == "invalid_response"
+        assert err["code"] != "gateway_unavailable"
+        assert "gateway_unavailable" not in json.dumps(err)
 
 
 def test_shim_rejects_sbatch_srun_salloc_and_unknown_flags_no_fallback_shell(
