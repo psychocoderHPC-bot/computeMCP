@@ -29,6 +29,21 @@ semantic versioning.
 
 ### Added
 
+- Apptainer fakeroot sandboxes now run Dropbear, the login shell and headless
+  commands in the root-mapped user namespace without a global libfakeroot
+  preload, stripping Apptainer-injected `LD_PRELOAD`/`FAKEROOT*` variables
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`. `configure` installs a non-setuid
+  `/usr/local/bin/sudo` shim for normal `sudo apt-get`, `sudo dpkg`, `sudo gpg`,
+  `sudo tee /etc/...` and `sudo chown` workflows under a short-lived
+  `/usr/bin/fakeroot` environment; it accepts `-E`, `-H`, `-n`, `--` and
+  `-u root`/`-u 0`, rejects non-root `-u` and interactive `-i`/`-s`, preserves
+  stdin/stdout and the exit code, strips stale fakeroot variables and avoids
+  nested fakeroot. Sandboxes carry a runtime contract marker so old global
+  wrapper templates/writable copies fail closed; a bundle change updates the
+  build helper revision and deployment generation. The prerequisite probe
+  verifies the plain root-mapped user namespace and fails closed when
+  unsupported.
 - Streaming folder upload via `computeMCP_file_upload_tar` and
   `PUT /v1/files/upload-tar`: the MCP client streams a plain tar of a local
   directory in one request without a temporary archive file, and the gateway

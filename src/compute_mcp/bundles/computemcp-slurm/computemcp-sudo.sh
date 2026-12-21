@@ -1,0 +1,166 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
+# computeMCP non-setuid sudo shim for Apptainer fakeroot sandboxes.
+#
+# The sandbox runtime runs without a global libfakeroot preload.  This shim
+# gives privileged commands a short-lived /usr/bin/fakeroot environment so
+# package managers, keyring helpers, file writers and ownership changes see a
+# fake root user while background descendants of the normal login shell remain
+# clean.  It grants no password authentication and never changes host state:
+# the fake root only exists inside the container namespace.
+set -eu
+
+usage() {
+    echo "usage: sudo [-EHn] [-u root] [--] command [args...]" >&2
+    exit 1
+}
+
+check_user() {
+    case "$1" in
+        root|0) ;;
+        *)
+            echo "sudo: only root (-u root or -u 0) is supported in computeMCP fakeroot containers (requested: $1)." >&2
+            exit 1
+            ;;
+    esac
+}
+
+HOME_OVERRIDE=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --)
+            shift
+            break
+            ;;
+        -E|-n)
+            shift
+            ;;
+        -H)
+            HOME_OVERRIDE=1
+            shift
+            ;;
+        -i|-s|--login|--shell)
+            echo "sudo: interactive login or shell options (-i/-s) are not supported in computeMCP fakeroot containers; run a non-interactive command in the existing session instead." >&2
+            exit 1
+            ;;
+        -u)
+            [ "$#" -ge 2 ] || {
+                echo "sudo: -u requires a user argument." >&2
+                exit 1
+            }
+            check_user "$2"
+            shift 2
+            ;;
+        --user)
+            [ "$#" -ge 2 ] || {
+                echo "sudo: --user requires a user argument." >&2
+                exit 1
+            }
+            check_user "$2"
+            shift 2
+            ;;
+        -u=*|--user=*)
+            check_user "${1#*=}"
+            shift
+            ;;
+        -?*)
+            CLUSTER="${1#-}"
+            if [ -z "$CLUSTER" ]; then
+                break
+            fi
+            while [ -n "$CLUSTER" ]; do
+                CHAR="${CLUSTER%"${CLUSTER#?}"}"
+                CLUSTER="${CLUSTER#?}"
+                case "$CHAR" in
+                    E|n) ;;
+                    H) HOME_OVERRIDE=1 ;;
+                    i|s)
+                        echo "sudo: interactive login or shell options (-i/-s) are not supported in computeMCP fakeroot containers; run a non-interactive command in the existing session instead." >&2
+                        exit 1
+                        ;;
+                    u)
+                        if [ -n "$CLUSTER" ]; then
+                            check_user "$CLUSTER"
+                            CLUSTER=""
+                        else
+                            [ "$#" -ge 2 ] || {
+                                echo "sudo: -u requires a user argument." >&2
+                                exit 1
+                            }
+                            check_user "$2"
+                            shift
+                        fi
+                        ;;
+                    *)
+                        echo "sudo: unsupported option: -$CHAR" >&2
+                        exit 1
+                        ;;
+                esac
+            done
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+[ "$#" -gt 0 ] || usage
+
+if [ "$HOME_OVERRIDE" = 1 ]; then
+    HOME=/root
+    export HOME
+fi
+
+# A command invoked inside an existing fakeroot environment (including a nested
+# sudo from a command started by this shim) must not start a second faked
+# daemon.  Execute it directly and preserve the active fakeroot environment.
+# Stale FAKEROOT* variables without a loaded libfakeroot are stripped below
+# instead, so a new short-lived fakeroot can start cleanly.
+NESTED_FAKEROOT=0
+if [ "${COMPUTEMCP_SUDO_FAKEROOT_ACTIVE:-}" = 1 ]; then
+    NESTED_FAKEROOT=1
+elif [ -n "${FAKEROOTKEY:-}" ]; then
+    if [ -r /proc/self/maps ]; then
+        while IFS= read -r MAP_LINE; do
+            case "$MAP_LINE" in
+                *libfakeroot*)
+                    NESTED_FAKEROOT=1
+                    break
+                    ;;
+            esac
+        done < /proc/self/maps
+    else
+        case "${LD_PRELOAD:-}" in
+            *libfakeroot*) NESTED_FAKEROOT=1 ;;
+        esac
+    fi
+fi
+if [ "$NESTED_FAKEROOT" = 1 ]; then
+    exec "$@"
+fi
+
+# Remove stale fakeroot state from the enclosing environment before starting a
+# fresh short-lived fakeroot instance.  PATH, CUDA_VISIBLE_DEVICES and a valid
+# LD_LIBRARY_PATH stay untouched.
+unset LD_PRELOAD FAKEROOTKEY FAKEROOTUID FAKEROOTGID FAKEROOTEUID \
+    FAKEROOTEGID FAKEROOTDONTTRYCHOWN FAKEROOTNOCHOWN \
+    COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+
+FAKEROOT_BIN="${COMPUTEMCP_SUDO_FAKEROOT:-/usr/bin/fakeroot}"
+if [ ! -x "$FAKEROOT_BIN" ]; then
+    if [ -x /usr/bin/fakeroot-sysv ]; then
+        FAKEROOT_BIN=/usr/bin/fakeroot-sysv
+    else
+        echo "sudo: /usr/bin/fakeroot is missing; the fakeroot package must remain installed in the sandbox." >&2
+        exit 1
+    fi
+fi
+
+COMPUTEMCP_SUDO_FAKEROOT_ACTIVE=1
+export COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+exec "$FAKEROOT_BIN" -- "$@"

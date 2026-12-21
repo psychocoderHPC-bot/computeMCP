@@ -25,6 +25,9 @@ umask 077
 # conmon outlive this helper and must not inherit job (8) or provision (9) locks.
 exec 8>&- 9>&-
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SUDO_SHIM_TEMPLATE="$SCRIPT_DIR/computemcp-sudo.sh"
+
 # Keep bash/mkdir/apptainer/python3 resolvable even when a restrictive
 # scheduler export leaves a minimal PATH; fixed system dirs are appended only
 # when missing.  HOME stays caller-owned so explicit no-HOME callers fail with
@@ -186,6 +189,9 @@ SSH_WAIT_SECONDS="${COMPUTEMCP_SSH_WAIT_SECONDS:-120}"
 # Root mode.  ``fakeroot`` is the persistent writable per-target sandbox;
 # ``clean`` is an operator-prepared immutable SIF whose digest is recorded and
 # which gets its own writable runtime directories per job.
+# The sandbox runtime contract marker prevents old writable copies or templates
+# with a global libfakeroot login/start wrapper from being reused silently.
+SANDBOX_RUNTIME_CONTRACT="2"
 ROOT_MODE="${COMPUTEMCP_ROOT_MODE:-fakeroot}"
 case "$ROOT_MODE" in
     fakeroot|clean) ;;
@@ -584,6 +590,28 @@ apptainer_userns_works() {
         unshare --user --map-root-user true >/dev/null 2>&1
 }
 
+# The fakeroot runtime executes Dropbear, the login shell and headless commands
+# in Apptainer's plain root-mapped user namespace without relying on a global
+# libfakeroot preload.  Verify that stripping the preload still leaves UID 0
+# inside the container; fail closed when the site provides only a fakeroot
+# preload over a non-root namespace.
+apptainer_root_mapped_userns_works() {
+    local BIN="$1" IMAGE="$2"
+    [ -n "$IMAGE" ] || return 0
+    [ "$(id -u)" = 0 ] && return 0
+    if [ -n "${COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE:-}" ]; then
+        "$COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE" >/dev/null 2>&1
+        return $?
+    fi
+    if [ -n "${COMPUTEMCP_APPTAINER_PROBE:-}" ]; then
+        "$COMPUTEMCP_APPTAINER_PROBE" >/dev/null 2>&1
+        return $?
+    fi
+    run_bounded "$BIN" exec --fakeroot "$IMAGE" /bin/sh -c \
+        'unset LD_PRELOAD FAKEROOTKEY FAKEROOTUID FAKEROOTGID FAKEROOTEUID FAKEROOTEGID FAKEROOTDONTTRYCHOWN; test "$(id -u)" -eq 0' \
+        >/dev/null 2>&1
+}
+
 check_apptainer_prerequisites() {
     local BIN VERSION_RAW MAJOR
     BIN="$(command -v apptainer || true)"
@@ -604,13 +632,15 @@ check_apptainer_prerequisites() {
     if [ "$(id -u)" = 0 ]; then
         return 0
     fi
-    if apptainer_fakeroot_works "$BIN"; then
-        return 0
-    fi
-    if apptainer_setuid_starter_present "$BIN"; then
-        return 0
-    fi
-    if apptainer_userns_works; then
+    if apptainer_fakeroot_works "$BIN" ||
+        apptainer_setuid_starter_present "$BIN" ||
+        apptainer_userns_works; then
+        if [ "$ROOT_MODE" = fakeroot ] && [ -d "$SANDBOX" ]; then
+            if ! apptainer_root_mapped_userns_works "$BIN" "$SANDBOX"; then
+                echo "Apptainer root-mapped user namespace is unavailable for $SANDBOX: the fakeroot runtime requires a plain root-mapped user namespace without a global libfakeroot preload. Verify Apptainer --fakeroot support on this node; see the bundle README." >&2
+                exit 1
+            fi
+        fi
         return 0
     fi
     echo "Apptainer --fakeroot is unavailable: '$BIN' cannot start a fakeroot container, no setuid starter-suid/starter helper was found, and unprivileged user namespaces are disabled by site policy. Ask your site administrators to enable unprivileged user namespaces or install the setuid Apptainer package (apptainer-suid); see the bundle README." >&2
@@ -1122,12 +1152,29 @@ DEF
     fi
     rm -f -- "$DEF"
     trap - EXIT
+    if ! apptainer_root_mapped_userns_works "$(command -v apptainer)" "$SANDBOX"; then
+        rm -rf -- "$SANDBOX"
+        echo "Apptainer root-mapped user namespace probe failed for the new sandbox; removed partial sandbox $SANDBOX." >&2
+        return 1
+    fi
 }
 
 apptainer_configure() {
     command -v apptainer >/dev/null || return 1
     [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; return 1; }
     command -v python3 >/dev/null || return 1
+    local SHIM_TEMPLATE="${SUDO_SHIM_TEMPLATE:-${SCRIPT_DIR:-}/computemcp-sudo.sh}"
+    if [ ! -r "$SHIM_TEMPLATE" ]; then
+        local DERIVED_DIR
+        DERIVED_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+        if [ -n "$DERIVED_DIR" ] && [ -r "$DERIVED_DIR/computemcp-sudo.sh" ]; then
+            SHIM_TEMPLATE="$DERIVED_DIR/computemcp-sudo.sh"
+        fi
+    fi
+    [ -r "$SHIM_TEMPLATE" ] || {
+        echo "Missing sudo shim template: $SHIM_TEMPLATE" >&2
+        return 1
+    }
     local CONFIGURE_STATUS=0
     # Edit the actual sandbox files, not Apptainer's runtime /etc/passwd mount.
     # No host account files are changed. Existing Ubuntu UID/GID are retained.
@@ -1138,7 +1185,7 @@ apptainer_configure() {
     # every downstream reference (home, shell, authorized_keys, startscript)
     # follows the renamed account.  The emitted account line goes to stderr so
     # the helper keeps stdout clean for the gateway's ENDPOINT parse.
-    python3 - "$SANDBOX" "$CONTAINER_PORT" "$SSH_USER" >&2 <<'CONFIGURE' || CONFIGURE_STATUS=$?
+    python3 - "$SANDBOX" "$CONTAINER_PORT" "$SSH_USER" "$SHIM_TEMPLATE" >&2 <<'CONFIGURE' || CONFIGURE_STATUS=$?
 import os
 import re
 import shutil
@@ -1150,8 +1197,15 @@ from pathlib import Path
 root = Path(sys.argv[1]).resolve(strict=True)
 port = int(sys.argv[2])
 user = sys.argv[3]
+shim_path = Path(sys.argv[4])
 if not __import__("re").fullmatch(r"[a-z_][a-z0-9_-]*", user) or user == "root":
     raise SystemExit(f"Invalid container user: {user!r}")
+try:
+    sudo_shim = shim_path.read_text(encoding="utf-8")
+except OSError as exc:
+    raise SystemExit(f"Unable to read sudo shim template: {exc}")
+if not sudo_shim.startswith("#!/bin/sh\n") or "\x00" in sudo_shim:
+    raise SystemExit("Invalid sudo shim template")
 home = "/home/" + user
 shell = "/usr/local/bin/computemcp-" + user + "-shell"
 
@@ -1336,13 +1390,16 @@ for relative in ("root", "home/" + user, "usr/local/bin", "usr/libexec",
                  "computemcp-identity", "computemcp/workspace"):
     target(relative).mkdir(parents=True, exist_ok=True)
 
+write("usr/local/bin/sudo", sudo_shim, 0o755)
+write("etc/computemcp/runtime-contract", "2\n", 0o644)
+
 write(shell.lstrip("/"), '''#!/bin/sh
 export HOME=%s USER=%s LOGNAME=%s
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
-    -u FAKEROOTEUID -u FAKEROOTEGID FAKEROOTDONTTRYCHOWN=1 \\
-    /usr/bin/fakeroot /bin/bash "$@"
+    -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \\
+    /bin/bash "$@"
 ''' % (home, user, user), 0o755)
 shells = target("etc/shells")
 content = shells.read_text() if shells.exists() else ""
@@ -1370,9 +1427,12 @@ RUNTIME_DIR=/computemcp-runtime
     exit 1
 }
 PORT="$(cat "$RUNTIME_DIR/container.port")"
-# User namespaces are not required for the fakeroot-command fallback.
-exec env -u LD_PRELOAD -u FAKEROOTKEY FAKEROOTDONTTRYCHOWN=1 \\
-    /usr/bin/fakeroot /usr/sbin/dropbear -F -E -e -s -j -k \\
+# Run Dropbear directly in the root-mapped user namespace; strip any
+# Apptainer-injected fakeroot preload so login sessions and their background
+# descendants do not inherit a global libfakeroot/libfaked environment.
+exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
+    -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \\
+    /usr/sbin/dropbear -F -E -e -s -j -k \\
     -p 127.0.0.1:$PORT -P "$RUNTIME_DIR/dropbear.pid" \\
     -r /computemcp-identity/dropbear_ed25519_host_key
 ''' % (home,), 0o755)
@@ -1383,6 +1443,24 @@ CONFIGURE
     fi
     install_authorized_key || return $?
     echo "Configured sandbox $SSH_USER account and authorized_keys." >&2
+}
+
+# Reject sandboxes created by an older runtime generation.  Old login/start
+# wrappers ran every user process under a global libfakeroot preload; the
+# current contract removes that preload and installs the sudo shim instead.
+check_sandbox_runtime_contract() {
+    local ROOT_PATH="$1" CONTRACT_FILE VALUE=""
+    CONTRACT_FILE="$ROOT_PATH/etc/computemcp/runtime-contract"
+    if [ ! -f "$CONTRACT_FILE" ] || [ -L "$CONTRACT_FILE" ]; then
+        echo "Sandbox runtime contract is missing in $ROOT_PATH; run configure or rebuild the deployment generation before reusing this sandbox." >&2
+        return 1
+    fi
+    VALUE="$(head -n 1 "$CONTRACT_FILE" 2>/dev/null || true)"
+    if [ "$VALUE" != "$SANDBOX_RUNTIME_CONTRACT" ]; then
+        echo "Sandbox runtime contract '$VALUE' in $ROOT_PATH is stale (expected '$SANDBOX_RUNTIME_CONTRACT'); run configure or rebuild the deployment generation before reusing this sandbox." >&2
+        return 1
+    fi
+    return 0
 }
 
 # --- Runtime instance helpers ----------------------------------------------
@@ -1684,6 +1762,10 @@ apptainer_run() {
     for ITEM in "${RUN_ENV_ARGS[@]}"; do
         ENV_ARGS+=(--env "$ITEM")
     done
+    local USER_CMD_ENV=(
+        env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
+        -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN
+    )
     local BASE
     if [ "$V2_ENV" = 1 ]; then
         if [ "$ROOT_MODE" = clean ]; then
@@ -1721,6 +1803,7 @@ apptainer_run() {
             v2_verify_manifest || exit 1
             check_sandbox_arch "$WRITABLE_SANDBOX"
             verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
+            check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
             cd /
             exec 5>&- 6>&- 7>&- 8>&-
             exec apptainer exec --fakeroot --writable --containall --cleanenv \
@@ -1731,11 +1814,13 @@ apptainer_run() {
                 ${WS_BIND[@]+"${WS_BIND[@]}"} \
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-                "${ENV_ARGS[@]}" "$WRITABLE_SANDBOX" "${RUN_ARGV[@]}"
+                "${ENV_ARGS[@]}" "$WRITABLE_SANDBOX" \
+                "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
         fi
     else
         [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
         check_sandbox_arch "$SANDBOX"
+        check_sandbox_runtime_contract "$SANDBOX" || exit 1
         cd /
         exec 5>&- 6>&- 7>&- 8>&-
         exec apptainer exec --fakeroot --writable --containall --cleanenv \
@@ -1746,7 +1831,8 @@ apptainer_run() {
             ${WS_BIND[@]+"${WS_BIND[@]}"} \
             ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
             ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-            "${ENV_ARGS[@]}" "$SANDBOX" "${RUN_ARGV[@]}"
+            "${ENV_ARGS[@]}" "$SANDBOX" \
+            "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
     fi
 }
 
@@ -1876,6 +1962,7 @@ apptainer_start() {
         return
     fi
     [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
+    check_sandbox_runtime_contract "$SANDBOX" || exit 1
     test -x "$SANDBOX$(printf '/usr/local/bin/computemcp-%s-shell' "$SSH_USER")" || {
         echo "Run configure once before starting this existing sandbox." >&2
         exit 1
@@ -3451,6 +3538,7 @@ v2_fakeroot_prepare() {
         }
         verify_protected_host_key "$IMAGE_DIR/identity" || exit 1
         verify_no_writable_host_key "$TEMPLATE" || exit 1
+        check_sandbox_runtime_contract "$TEMPLATE" || exit 1
     else
         echo "Refusing symlink/invalid generation directory: $IMAGE_DIR" >&2
         exit 1
@@ -3463,6 +3551,7 @@ v2_fakeroot_prepare() {
             exit 1
         }
         verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
+        check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
     else
         local TMPW="${WRITABLE_SANDBOX}.tmp.$$"
         rm -rf -- "$TMPW"
@@ -3681,6 +3770,7 @@ v2_fakeroot_start() {
         echo "Missing writable sandbox; configure first." >&2
         exit 1
     }
+    check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
     test -x "$WRITABLE_SANDBOX/usr/local/bin/computemcp-$SSH_USER-shell" || {
         echo "Run configure once before starting this existing sandbox." >&2
         exit 1

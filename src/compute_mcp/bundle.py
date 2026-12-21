@@ -86,6 +86,7 @@ REQUIRED_BUNDLE_FILES = (
     "computemcp-job.sh",
     "computemcp-relay.py",
     "computemcp-mux.py",
+    "computemcp-sudo.sh",
 )
 TYPED_HELPER_OPERATIONS = (
     "INSPECT",
@@ -118,6 +119,7 @@ _EXECUTABLE = {
     "computemcp-job.sh",
     "computemcp-provision.sh",
     "computemcp-slurm-ops.py",
+    "computemcp-sudo.sh",
 }
 
 

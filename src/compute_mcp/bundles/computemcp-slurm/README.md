@@ -522,6 +522,12 @@ opaque error:
   used as the test.  When none of these work the helper names the site policy:
   enable unprivileged user namespaces or install the setuid package
   (`apptainer-suid`).
+* **Plain root-mapped user namespace.**  For fakeroot sandboxes the helper
+  probes `apptainer exec --fakeroot <sandbox> /bin/sh -c ...` with
+  `LD_PRELOAD`/`FAKEROOT*` cleared and requires `id -u` to be `0`.  This fails
+  closed before start/run when the site has only a fakeroot preload over a
+  non-root namespace; `COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE` is the
+  test/operator override.
 * **A writable sandbox account.**  Some base images ship no `ubuntu` account.
   `%post` creates one when the shadow tools are present, and `configure` creates
   a non-root account with a free UID/GID when the image still has none.
@@ -742,7 +748,27 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 
 * **fakeroot** keeps one persistent writable Apptainer sandbox per target.
   Running fakeroot jobs on one node see packages installed by another, and
-  changes survive job termination.
+  changes survive job termination.  Dropbear, the login shell and headless
+  commands run in Apptainer's root-mapped user namespace without a global
+  libfakeroot preload (`LD_PRELOAD=libfakeroot-sysv.so`, `FAKEROOTKEY`/`faked`);
+  the runtime strips Apptainer-injected fakeroot variables from user processes
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`.  `configure` installs a non-setuid `/usr/local/bin/sudo`
+  shim into the sandbox.  Normal commands such as `sudo apt-get ...`,
+  `sudo dpkg ...`, `sudo gpg ...`, `sudo tee /etc/...` and `sudo chown ...`
+  run under a short-lived `/usr/bin/fakeroot` environment.  The shim accepts
+  `-E`, `-H`, `-n`, `--` and `-u root`/`-u 0`, rejects non-root `-u` and
+  interactive `-i`/`-s`, preserves stdin/stdout and the exact exit code, strips
+  stale fakeroot variables and avoids nested fakeroot.  It has no password
+  authentication or setuid bit; fake root exists only inside the container
+  namespace.  Interactive `sudo -i`/`sudo -s` is unsupported; use the existing
+  container session or run `sudo <command>`.  Sandboxes carry a runtime
+  contract marker; old templates or writable copies that still wrap the login
+  shell, Dropbear or headless command in `/usr/bin/fakeroot` are rejected and
+  must be rebuilt or reconfigured.  A bundle update changes the build helper
+  revision and therefore the deployment generation, so old fakeroot
+  generations are not reused; `configure` safely upgrades a legacy writable
+  sandbox in place.
 * **clean** starts an operator-prepared immutable SIF named by
   `COMPUTEMCP_CLEAN_IMAGE`.  The helper records its SHA-256 in
   `state/jobs/<job_id>/image.digest` and prints the digest; the base is never

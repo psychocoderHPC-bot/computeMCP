@@ -51,6 +51,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -2285,6 +2286,11 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     assert f"HOME=/home/{expected}" in shell_text
     assert f"USER={expected}" in shell_text
     assert f"LOGNAME={expected}" in shell_text
+    assert "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" in shell_text
+    assert "/usr/bin/fakeroot" not in shell_text
+    assert "-u LD_PRELOAD" in shell_text
+    assert "-u FAKEROOTKEY" in shell_text
+    assert '/bin/bash "$@"' in shell_text
     assert (
         (sandbox / "etc/shells")
         .read_text(encoding="utf-8")
@@ -2296,6 +2302,21 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     startscript = (sandbox / ".singularity.d/startscript").read_text(encoding="utf-8")
     assert f"/home/{expected}/.ssh/authorized_keys" in startscript
     assert "CONTAINER_PORT" not in startscript  # substituted, not left literal
+    assert "/usr/bin/fakeroot" not in startscript
+    assert "/usr/sbin/dropbear" in startscript
+    assert "-u LD_PRELOAD" in startscript
+    assert "-u FAKEROOTKEY" in startscript
+
+    shim_path = sandbox / "usr/local/bin/sudo"
+    assert shim_path.is_file(), shim_path
+    assert os.access(shim_path, os.X_OK)
+    assert not (shim_path.stat().st_mode & (stat.S_ISUID | stat.S_ISGID))
+    assert shim_path.read_text(encoding="utf-8") == (
+        BUNDLE_DIR / "computemcp-sudo.sh"
+    ).read_text(encoding="utf-8")
+    assert (sandbox / "etc/computemcp/runtime-contract").read_text(
+        encoding="utf-8"
+    ) == "2\n"
 
     auth = host_home / ".ssh/authorized_keys"
     assert auth.read_text(encoding="utf-8") == (
@@ -2326,6 +2347,74 @@ def test_apptainer_configure_creates_runtime_bind_destination(tmp_path):
     workspace_dir = sandbox / "computemcp" / "workspace"
     assert workspace_dir.is_dir(), workspace_dir
     assert not workspace_dir.is_symlink(), workspace_dir
+
+
+def test_login_shell_strips_fakeroot_preload_and_keeps_runtime_env(tmp_path):
+    """Login shell runs without fakeroot preload and keeps inherited settings.
+
+    Background descendants launched from the login shell must not inherit a
+    global libfakeroot/faked environment.
+    """
+    result, sandbox, _ = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port()
+    )
+    assert result.returncode == 0, result.stderr
+    shell_path = sandbox / "usr/local/bin/computemcp-ubuntu-shell"
+    out = tmp_path / "shell.env"
+    background = tmp_path / "background.env"
+    env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    env.pop("ENV", None)
+    env.update(
+        {
+            "LD_PRELOAD": "libfakeroot-sysv.so",
+            "FAKEROOTKEY": "stale",
+            "FAKEROOTUID": "1",
+            "FAKEROOTGID": "1",
+            "FAKEROOTEUID": "1",
+            "FAKEROOTEGID": "1",
+            "LD_LIBRARY_PATH": "/valid/lib",
+            "CUDA_VISIBLE_DEVICES": "1,2",
+            "SHELL_ENV_OUT": str(out),
+            "SHELL_ENV_BG": str(background),
+        }
+    )
+    command = (
+        '/usr/bin/env > "$SHELL_ENV_OUT"; '
+        '(/bin/sleep 0.05; /usr/bin/env > "$SHELL_ENV_BG") & wait'
+    )
+    run = subprocess.run(
+        [str(shell_path), "-c", command],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    for path in (out, background):
+        values = dict(
+            line.split("=", 1)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        for key in (
+            "LD_PRELOAD",
+            "FAKEROOTKEY",
+            "FAKEROOTUID",
+            "FAKEROOTGID",
+            "FAKEROOTEUID",
+            "FAKEROOTEGID",
+            "FAKEROOTDONTTRYCHOWN",
+        ):
+            assert key not in values, (path.name, key)
+        assert values["HOME"] == "/home/ubuntu"
+        assert values["USER"] == "ubuntu"
+        assert values["LOGNAME"] == "ubuntu"
+        assert values["LD_LIBRARY_PATH"] == "/valid/lib"
+        assert values["CUDA_VISIBLE_DEVICES"] == "1,2"
+        assert values["PATH"] == (
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        )
 
 
 def test_apptainer_configure_rejects_invalid_ssh_user(tmp_path):
@@ -2712,6 +2801,96 @@ def test_apptainer_start_after_rename_uses_new_shell_path(tmp_path):
         result.stdout,
         result.stderr,
     )
+
+
+def test_apptainer_start_rejects_old_runtime_contract_and_failed_userns_probe(
+    tmp_path,
+):
+    """Old sandbox wrappers and an unsupported root-mapped userns fail closed."""
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    result, sandbox, host_home = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox
+    )
+    assert result.returncode == 0, result.stderr
+    marker = sandbox / "etc/computemcp/runtime-contract"
+    assert marker.read_text(encoding="utf-8") == "2\n"
+
+    calls = root / "apptainer-calls.log"
+    _write_stub(
+        root / "bin" / "apptainer",
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then echo "apptainer version 1.3.3"; exit 0; fi\n'
+        f"printf '%s\\n' \"$*\" >> {calls}\n"
+        "exit 0\n",
+    )
+    port = _free_port()
+    env = dict(os.environ)
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_SYSTEM": "apcontract",
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_HOST_HOME": str(host_home),
+            "COMPUTEMCP_STATE_DIR": str(root / "storage" / "apcontract" / "state"),
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
+            "COMPUTEMCP_STORAGE_ROOT": str(root / "storage"),
+            "COMPUTEMCP_SSH_USER": "ubuntu",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "2",
+            "COMPUTEMCP_CONTAINER_PORT": str(port),
+            "PATH": str(root / "bin") + os.pathsep + env.get("PATH", ""),
+        }
+    )
+
+    marker.write_text("1\n", encoding="utf-8")
+    stale = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert stale.returncode != 0, (stale.returncode, stale.stdout, stale.stderr)
+    assert "runtime contract" in stale.stderr, stale.stderr
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" not in calls_text, calls_text
+
+    marker.write_text("2\n", encoding="utf-8")
+    env["COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE"] = "false"
+    probe_failed = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert probe_failed.returncode != 0, (
+        probe_failed.returncode,
+        probe_failed.stdout,
+        probe_failed.stderr,
+    )
+    assert "root-mapped user namespace" in probe_failed.stderr, (
+        probe_failed.stderr
+    )
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" not in calls_text, calls_text
+
+    env.pop("COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE")
+    reached = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert "Apptainer SSH endpoint did not become ready." in reached.stderr, (
+        reached.stderr
+    )
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" in calls_text, calls_text
 
 
 def test_apptainer_configure_rejects_ambiguous_accounts(tmp_path):
@@ -5053,6 +5232,9 @@ def test_fakeroot_and_clean_root_modes_differ_and_record_digest(tmp_path, stubs)
         assert "--writable-tmpfs" in clean_line, clean_line
         assert " --writable " not in clean_line, clean_line
         assert str(image) in clean_line, clean_line
+        # Clean mode keeps its immutable SIF path and never uses the fakeroot
+        # sandbox or its runtime contract marker.
+        assert str(sandbox) not in clean_line, clean_line
         digest = (clean_state / "image.digest").read_text().strip()
         assert digest == hashlib.sha256(image.read_bytes()).hexdigest()
     finally:
@@ -5433,6 +5615,7 @@ def test_apptainer_configure_propagates_failure_in_conditional_context(
         + _shell_function(script, "install_authorized_key")
         + _shell_function(script, "apptainer_configure")
         + f"SANDBOX={shlex.quote(str(sandbox))}\n"
+        + f"SUDO_SHIM_TEMPLATE={shlex.quote(str(BUNDLE_DIR / 'computemcp-sudo.sh'))}\n"
         + "CONTAINER_PORT=2222\nSSH_USER=ubuntu\n"
         + f"HOST_HOME={shlex.quote(str(host_home))}\n"
         + "export COMPUTEMCP_SSH_PUBLIC_KEY='ssh-ed25519 AAAATEST fixture@test'\n"

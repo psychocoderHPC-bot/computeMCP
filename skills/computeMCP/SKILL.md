@@ -1015,6 +1015,38 @@ Worked example: `pip download tabulate` here, upload the wheel, then on the
 target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 `PYTHONPATH=pylibs python3 -c 'import tabulate; print(tabulate.__version__)'`.
 
+### Fakeroot sandboxes: normal `sudo` workflow
+
+Apptainer fakeroot sandboxes run Dropbear, the login shell and headless commands
+in the root-mapped user namespace without a global libfakeroot preload, so
+background builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`,
+`FAKEROOTKEY` or `faked` daemon.  The runtime strips Apptainer-injected
+fakeroot variables while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+`LD_LIBRARY_PATH`.
+
+Use normal `sudo` for root operations; a non-setuid `/usr/local/bin/sudo` shim
+starts a short-lived `/usr/bin/fakeroot` environment for that command only:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends PACKAGE
+sudo dpkg -i PACKAGE.deb
+sudo gpg --dearmor -o /etc/apt/keyrings/KEY.gpg
+printf '%s\n' 'line' | sudo tee /etc/apt/sources.list.d/example.list
+sudo chown -R root:root /opt/example
+```
+
+The shim accepts `-E`, `-H`, `-n`, `--`, `-u root` and `-u 0`, preserves
+stdin/stdout and the exact exit code, strips stale fakeroot variables and
+avoids nested fakeroot.  It rejects non-root `-u` and interactive `-i`/`-s`:
+use the existing container session or a non-interactive `sudo <command>`
+instead of `sudo -i`/`sudo -s`.  It uses no password authentication and no
+setuid bit; fake root exists only inside the container namespace.
+
+Sandboxes with the old global-wrapper runtime contract fail closed; rebuild the
+deployment generation (a bundle update changes the build helper revision) or
+reconfigure a legacy writable sandbox.
+
 ## 5. Tool reference
 
 | Tool | Purpose |
