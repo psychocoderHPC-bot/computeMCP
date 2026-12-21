@@ -117,8 +117,8 @@ _MEMORY_MULT = {
 _GPU_CONFLICT_KEYS = ("gres", "gpus", "gpus-per-task", "gpus-per-node")
 
 #: Manual option names conflicting with an enabled ``memory-per-node`` mapping
-#: (the design's resource-family rule, including the alternative form).
-_MEMORY_CONFLICT_KEYS = ("mem", "mem-per-cpu")
+#: (the design's resource-family rule, including the alternative forms).
+_MEMORY_CONFLICT_KEYS = ("mem", "mem-per-cpu", "mem-per-gpu")
 
 #: Manual option names conflicting with an enabled ``nodes`` mapping.
 _NODES_CONFLICT_KEYS = ("nodes", "n")
@@ -347,6 +347,15 @@ def manual_resource_owners(options: Mapping[str, Any]) -> dict[str, str]:
         if owner is not None:
             owners[field] = owner
     return owners
+
+
+def manual_resource_family_keys(options: Mapping[str, Any]) -> frozenset[str]:
+    """Return every manual option key in the resource families present."""
+    keys: set[str] = set()
+    for field in _DEFAULT_ORDER:
+        if _manual_owner(options, field) is not None:
+            keys.update(_DEFAULT_OWNER_KEYS[field])
+    return frozenset(keys)
 
 
 def validate_managed_stages(target: TargetConfig) -> None:

@@ -9,6 +9,8 @@ from compute_mcp.allocation import (
     MERGED_DEFAULT_KEYS,
     PROTOCOL_OPTIONS,
     compute_plan,
+    manual_resource_family_keys,
+    manual_resource_owners,
     merge_plan_defaults,
     parse_memory_mib,
     plan_summary,
@@ -434,6 +436,7 @@ def test_mode_override_allowed_for_single_node():
         ("gpus-per-node", "gpus-per-node", "1"),
         ("memory-per-node", "mem", "64G"),
         ("memory-per-node", "mem-per-cpu", "100M"),
+        ("memory-per-node", "mem-per-gpu", "100M"),
         ("exclusive", "exclusive", True),
     ],
 )
@@ -526,6 +529,7 @@ def test_multi_node_full_rejects_memory_override():
         ("cpus-per-gpu", 6),
         ("mem", "1G"),
         ("mem-per-cpu", "1G"),
+        ("mem-per-gpu", "1G"),
         ("exclusive", True),
     ],
 )
@@ -536,6 +540,26 @@ def test_validate_managed_stages_rejects_manual_resource_owners(key, value):
         target = make_target(node=ROSI_NODE, slurm=SlurmConfig(**kwargs))
         with pytest.raises(ConfigError, match="managed policy stage"):
             validate_managed_stages(target)
+
+
+def test_mem_per_gpu_owns_memory_family_and_suppresses_default():
+    assert manual_resource_owners({"mem-per-gpu": "8G"}) == {
+        "memory-per-node": "mem-per-gpu"
+    }
+    assert manual_resource_family_keys({"mem": "1G", "mem-per-gpu": "8G"}) == (
+        frozenset({"mem", "mem-per-cpu", "mem-per-gpu"})
+    )
+    target = make_target(
+        node=ROSI_NODE,
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options={"mem-per-gpu": "8G"}),
+            srun=SlurmStageConfig(),
+        ),
+    )
+    plan = compute_plan(target)
+    sbatch, _ = render_args(target, plan)
+    assert "--mem-per-gpu=8G" in sbatch
+    assert not any(arg.startswith("--mem=") for arg in sbatch)
 
 
 def test_validate_managed_stages_allows_mappings_and_placement_options():
