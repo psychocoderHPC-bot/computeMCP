@@ -2035,6 +2035,7 @@ def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
     "branch",
     [
         "dead_pid",
+        "oversized_pid",
         "changed_start_ticks",
         "boot_id",
         "remote_lease_expired",
@@ -2076,6 +2077,8 @@ def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
         lease = dict(submission["dispatch_lease"])
         if branch == "dead_pid":
             lease["pid"] = 2_000_000_000
+        elif branch == "oversized_pid":
+            lease["pid"] = 2**63
         elif branch == "changed_start_ticks":
             assert isinstance(lease.get("start_ticks"), int)
             lease["start_ticks"] = lease["start_ticks"] + 1
@@ -2271,6 +2274,274 @@ async def test_conflicting_ack_during_stopping_preserves_cancel_and_never_ready(
 
 
 @pytest.mark.asyncio
+async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "conflict-ready-switch")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="conflict-ready-switch",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    starting = await manager.poll(job_id)
+    assert starting.state == jobs.STARTING
+    ready = await manager.mark_ready(
+        job_id,
+        node="old-node",
+        container_endpoint="10.0.0.7:2222",
+        relay_endpoint="127.0.0.1:31001",
+        generation=7,
+    )
+    assert ready.state == jobs.READY
+    assert ready.container_endpoint == "10.0.0.7:2222"
+
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=103.0)
+    assert conflict.state == jobs.SUBMISSION_UNKNOWN
+    assert conflict.slurm_job_id == "4242"
+    assert conflict.generation == 7
+
+    # 4242 is terminal, so reconciliation switches the primary to never-ready
+    # RUNNING 9999.  The old ready.json has the same generation but belongs to
+    # 4242 and must not be copied onto the new primary.
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["9999"] = "RUNNING"
+    await manager.reconcile_job(job_id)
+    switched = store.load_record(job_id)
+    assert switched.slurm_job_id == "9999"
+    assert switched.state == jobs.STARTING
+    assert switched.state != jobs.READY
+    assert switched.generation == 7
+    assert switched.node is None
+    assert switched.container_endpoint is None
+    assert switched.relay_endpoint is None
+    assert switched.relay_host is None
+    assert switched.relay_port is None
+    assert switched.ready_at is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+    # Even a ready artifact whose generation is ahead of the record must be
+    # rejected when it belongs to the old primary scheduler id.
+    store.save_ready(
+        job_id,
+        {
+            "node": "old-node-again",
+            "container_endpoint": "10.0.0.9:2222",
+            "relay_endpoint": "127.0.0.1:31009",
+            "generation": 8,
+            "slurm_job_id": "4242",
+        },
+    )
+    store.save_relay(
+        job_id,
+        {
+            "endpoint": "127.0.0.1:31009",
+            "host": "127.0.0.1",
+            "port": 31009,
+            "pid": 4242,
+            "generation": 8,
+        },
+    )
+    await manager.reconcile_job(job_id)
+    still_starting = store.load_record(job_id)
+    assert still_starting.state == jobs.STARTING
+    assert still_starting.generation == 7
+    assert still_starting.container_endpoint is None
+    assert still_starting.relay_endpoint is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+    with pytest.raises(jobs.JobError) as excinfo:
+        await manager.mark_ready(
+            job_id,
+            node="stale-old-node",
+            container_endpoint="10.0.0.9:2222",
+            relay_endpoint="127.0.0.1:31009",
+            generation=8,
+            slurm_job_id="4242",
+        )
+    assert str(excinfo.value) == "stale_scheduler_id"
+    rejected = store.load_record(job_id)
+    assert rejected.state == jobs.STARTING
+    assert rejected.generation == 7
+    assert rejected.container_endpoint is None
+    assert rejected.relay_endpoint is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+    re_ready = await manager.mark_ready(
+        job_id,
+        node="new-node",
+        container_endpoint="10.0.0.8:2222",
+        relay_endpoint="127.0.0.1:31002",
+        generation=7,
+        slurm_job_id="9999",
+    )
+    assert re_ready.state == jobs.READY
+    assert re_ready.node == "new-node"
+    assert re_ready.container_endpoint == "10.0.0.8:2222"
+    assert re_ready.relay_endpoint == "127.0.0.1:31002"
+
+
+@pytest.mark.asyncio
+async def test_inflight_mark_ready_old_scheduler_id_rejected_after_reopen(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "inflight-ready-reopen")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="inflight-ready-reopen",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    switched: list[str] = []
+
+    def reopen_during_ready_publish(phase, record):
+        if phase != "before_ready_publish" or switched:
+            return
+        switched.append(phase)
+
+        def mark_terminal(current):
+            current.state = jobs.TERMINAL
+            current.charged = False
+            current.terminal_reason = "scheduler_completed"
+            current.terminal_at = 105.0
+            return current
+
+        store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=mark_terminal,
+            now=105.0,
+        )
+        store.record_ack(job_id, "9999", "cluster-2", now=106.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(
+        store,
+        scheduler,
+        quota,
+        phase_hook=reopen_during_ready_publish,
+    )
+    starting = await manager.poll(job_id)
+    assert starting.state == jobs.STARTING
+    assert starting.generation == 0
+
+    # A stale attach for old primary 4242 computed generation 0 + 1 before
+    # the terminal reopen switched the primary to 9999 and bumped generation.
+    with pytest.raises(jobs.JobError) as excinfo:
+        await manager.mark_ready(
+            job_id,
+            node="old-node",
+            container_endpoint="10.0.0.7:2222",
+            relay_endpoint="127.0.0.1:31001",
+            generation=1,
+            slurm_job_id="4242",
+        )
+    assert str(excinfo.value) == "stale_scheduler_id"
+    assert switched == ["before_ready_publish"]
+    current = store.load_record(job_id)
+    assert current.slurm_job_id == "9999"
+    assert current.state == jobs.SUBMISSION_UNKNOWN
+    assert current.generation == 1
+    assert current.node is None
+    assert current.container_endpoint is None
+    assert current.relay_endpoint is None
+    assert current.ready_at is None
+    assert current.auth_verified is False
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+
+@pytest.mark.asyncio
+async def test_ready_ahead_of_record_generation_recovers_after_crash(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "ready-ahead-crash")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="ready-ahead-crash",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    starting = await manager.poll(job_id)
+    assert starting.state == jobs.STARTING
+    assert starting.generation == 0
+
+    def crash_record_save(record, *, now=None):
+        raise SimulatedCrash("ready_ahead_record_save")
+
+    monkeypatch.setattr(store, "save_record", crash_record_save)
+    with pytest.raises(SimulatedCrash):
+        await manager.mark_ready(
+            job_id,
+            node="ready-ahead-node",
+            container_endpoint="10.0.0.7:2222",
+            relay_endpoint="127.0.0.1:31001",
+            generation=7,
+        )
+    monkeypatch.undo()
+
+    # ready.json was persisted before the crashing record save, so its
+    # generation is ahead of the still-persisted STARTING record.
+    crashed = store.load_record(job_id)
+    assert crashed.state == jobs.STARTING
+    assert crashed.generation == 0
+    ready_payload = store.load_ready(job_id)
+    assert ready_payload["generation"] == 7
+    assert ready_payload["slurm_job_id"] == "4242"
+
+    await manager.reconcile_job(job_id)
+    recovered = store.load_record(job_id)
+    assert recovered.state == jobs.READY
+    assert recovered.generation == 7
+    assert recovered.node == "ready-ahead-node"
+    assert recovered.container_endpoint == "10.0.0.7:2222"
+    assert recovered.relay_endpoint == "127.0.0.1:31001"
+
+
+@pytest.mark.asyncio
 async def test_active_conflict_unverifiable_second_id_requires_operator_resolution(
     tmp_path,
 ):
@@ -2361,6 +2632,111 @@ async def test_terminal_late_ack_crash_before_record_save_recovers_charge(
     assert finished.state == jobs.TERMINAL
     assert finished.charged is False
     assert quota.counted("A", "rosi") == 0
+
+
+@pytest.mark.asyncio
+async def test_late_ack_reopen_clears_stale_ready_artifacts_and_bumps_generation(
+    tmp_path,
+):
+    store = JobStore(tmp_path / "late-ack-ready")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="late-ack-ready",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.TERMINAL,
+        slurm_job_id="4242",
+        cluster="cluster-1",
+        scheduler_state="COMPLETED",
+        node="old-node",
+        container_endpoint="10.0.0.7:2222",
+        relay_endpoint="127.0.0.1:31001",
+        relay_host="127.0.0.1",
+        relay_port=31001,
+        relay_pid=4242,
+        generation=7,
+        terminal_reason="scheduler_completed",
+        terminal_at=12.0,
+        ready_at=10.5,
+        auth_verified=True,
+        auth_verified_at=10.6,
+        scheduler_running_at=10.4,
+        charged=False,
+    )
+    store.save_record(record)
+    store.save_ready(
+        job_id,
+        {
+            "node": "old-node",
+            "container_endpoint": "10.0.0.7:2222",
+            "relay_endpoint": "127.0.0.1:31001",
+            "generation": 7,
+        },
+    )
+    store.save_relay(
+        job_id,
+        {
+            "endpoint": "127.0.0.1:31001",
+            "host": "127.0.0.1",
+            "port": 31001,
+            "pid": 4242,
+            "generation": 7,
+        },
+    )
+    store.save_scheduler(
+        job_id,
+        {
+            "slurm_job_id": "8888",
+            "cluster": "cluster-1",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    store.save_submission(
+        job_id,
+        {
+            "status": "unknown",
+            "dispatch_state": "late_ack",
+            "slurm_job_id": "8888",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    store.save_terminal(
+        job_id,
+        {
+            "superseded": True,
+            "late_slurm_job_id": "8888",
+            "slurm_job_id": "4242",
+        },
+    )
+
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["8888"] = "PENDING"
+    quota = QuotaManager({}, default_limit=10)
+    manager = JobManager(store, scheduler, quota)
+    await manager.reconcile_job(job_id)
+
+    reopened = store.load_record(job_id)
+    assert reopened.state == jobs.PENDING
+    assert reopened.slurm_job_id == "8888"
+    assert reopened.charged is True
+    assert reopened.generation == 8
+    assert reopened.node is None
+    assert reopened.container_endpoint is None
+    assert reopened.relay_endpoint is None
+    assert reopened.relay_host is None
+    assert reopened.relay_port is None
+    assert reopened.relay_pid is None
+    assert reopened.ready_at is None
+    assert reopened.auth_verified is False
+    assert reopened.auth_verified_at is None
+    assert reopened.scheduler_running_at is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
 
 
 @pytest.mark.asyncio

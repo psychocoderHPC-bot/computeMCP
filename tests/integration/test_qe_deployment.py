@@ -1773,6 +1773,192 @@ async def test_clean_fakeroot_override_digest_immutable_isolation_concurrency(
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
+@pytest.mark.parametrize("policy_line", ["explicit-off", "default-off"])
+async def test_job_dial_target_host_key_off_skips_verification_and_stays_frozen(
+    tmp_path, monkeypatch, mode, policy_line
+):
+    path, cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="off",
+        target_pin=False,
+        local_dev_pin=False,
+    )
+    text = path.read_text(encoding="utf-8")
+    if policy_line == "default-off":
+        text = text.replace('host_key_check = "off"\n', "", 1)
+    text = text.replace(
+        "[targets.site]\n",
+        '[targets.site]\nhost_key_algorithms = ["ssh-ed25519"]\n',
+        1,
+    )
+    path.write_text(text, encoding="utf-8")
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    calls = _capture_final_ssh_connector(monkeypatch)
+    route_pin = cfg.targets["site"].route_host_key_sha256
+    try:
+        if mode == "mux":
+            env.gw.runtimes["site"].tunnel.mux = _FakeMux()
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": f"host-key-off-{policy_line}",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.state == jobcore.READY
+            assert record.deployment_identity["host_key_sha256"] is None
+            assert record.deployment_identity["host_key_check"] == "off"
+
+            dial = await env.gw._job_dial_target(record)
+            assert dial.host_key_check == "off"
+            assert dial.host_key_sha256 is None
+            assert dial.known_hosts is None
+            assert dial.host_key_algorithms == ("ssh-ed25519",)
+            assert dial.user == "site-login"
+            assert dial.route_host_key_sha256 == route_pin
+
+            await env.gw._job_connection(record)
+            captured = calls[-1]
+            assert captured["username"] == "developer"
+            assert captured["pin"] is None
+            assert captured["accept_any"] is True
+            assert captured["name"] == "site"
+            await env.gw.backend.disconnect_job(job_id)
+
+            # A later target policy change cannot retroactively make the
+            # admitted off job verify or make an on job skip verification.
+            changed = path.read_text(encoding="utf-8")
+            if 'host_key_check = "off"' in changed:
+                changed = changed.replace(
+                    'host_key_check = "off"',
+                    'host_key_check = "on"',
+                    1,
+                )
+            else:
+                changed = changed.replace(
+                    "[targets.site]\n",
+                    '[targets.site]\nhost_key_check = "on"\n',
+                    1,
+                )
+            path.write_text(changed, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            frozen = env.gw.job_store.load_record(job_id)
+            frozen_dial = await env.gw._job_dial_target(frozen)
+            assert frozen_dial.host_key_check == "off"
+            assert frozen_dial.host_key_sha256 is None
+            assert frozen_dial.known_hosts is None
+    finally:
+        await env.gw.stop()
+
+
+@pytest.mark.parametrize("mode", ["direct", "mux"])
+async def test_job_dial_target_explicit_environment_pin_wins_over_target_off(
+    tmp_path, monkeypatch, mode
+):
+    path, cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="off",
+        target_pin=False,
+        local_dev_pin=True,
+    )
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    calls = _capture_final_ssh_connector(monkeypatch)
+    try:
+        if mode == "mux":
+            env.gw.runtimes["site"].tunnel.mux = _FakeMux()
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "pin-wins-over-off",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.deployment_identity["host_key_sha256"] == B.PIN_A
+            assert record.deployment_identity["host_key_check"] == "off"
+            dial = await env.gw._job_dial_target(record)
+            assert dial.host_key_check == "on"
+            assert dial.host_key_sha256 == B.PIN_A
+            assert dial.known_hosts is None
+            await env.gw._job_connection(record)
+            captured = calls[-1]
+            assert captured["pin"] == _norm_pin(B.PIN_A)
+            assert captured["accept_any"] is False
+            await env.gw.backend.disconnect_job(job_id)
+    finally:
+        await env.gw.stop()
+
+
+async def test_job_dial_target_explicit_on_without_pin_stays_pending_trust(
+    tmp_path,
+):
+    path, _cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="on",
+        target_pin=False,
+        local_dev_pin=False,
+    )
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "explicit-on-no-pin",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert "host_key_check" not in record.deployment_identity
+            with pytest.raises(JobNotReady) as excinfo:
+                await env.gw._job_dial_target(record)
+            assert excinfo.value.state == "pending_trust"
+    finally:
+        await env.gw.stop()
+
+
+@pytest.mark.parametrize("mode", ["direct", "mux"])
 async def test_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect(
     tmp_path, monkeypatch, mode
 ):
