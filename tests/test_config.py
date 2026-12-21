@@ -2012,6 +2012,66 @@ def test_append_include_multiline_without_trailing_comma(tmp_path, include_text)
     assert reparsed["include"] == ["systems/a.toml", "systems/b.toml"]
 
 
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_include_preserves_file_mode(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(tmp_path, 'include = ["systems/a.toml"]\n\n')
+    path.chmod(mode)
+    append_include(path, "systems/b.toml")
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_include_preserves_file_mode_on_rollback(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import ConfigError, append_include
+
+    path = _include_base(tmp_path)
+    before = path.read_text()
+    path.chmod(mode)
+    with pytest.raises(ConfigError):
+        append_include(path, "systems/missing.toml")
+    assert path.read_text() == before
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize(
+    ("include_literal", "include_path", "filename"),
+    [
+        ('"""systems/a""""', 'systems/a"', 'a"'),
+        ('"""systems/a"""""', 'systems/a""', 'a""'),
+        ("'''systems/a''''", "systems/a'", "a'"),
+        ("'''systems/a'''''", "systems/a''", "a''"),
+    ],
+)
+def test_append_include_multiline_string_with_trailing_quotes(
+    tmp_path, include_literal, include_path, filename
+):
+    from compute_mcp.config import append_include, load_config
+
+    # Valid multiline strings whose content ends in one or two quotes:
+    # ``"""systems/a""""`` parses to ``systems/a"`` and
+    # ``"""systems/a"""""`` parses to ``systems/a""``; literal strings behave
+    # the same with apostrophes.
+    (tmp_path / "systems").mkdir()
+    (tmp_path / "systems" / filename).write_text(
+        '[targets.a]\nssh_targets = ["a"]\nuser = "agent"\n'
+        "native_access = true\n"
+    )
+    path = _include_base(
+        tmp_path, f"include = [\n    {include_literal}\n]\n\n"
+    )
+    append_include(path, "systems/b.toml")
+    reparsed = tomllib.loads(path.read_text())
+    assert reparsed["include"] == [include_path, "systems/b.toml"]
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
 def test_append_include_standalone_comment_after_unterminated_last_element(tmp_path):
     from compute_mcp.config import append_include, load_config
 
