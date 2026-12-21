@@ -177,7 +177,7 @@ _HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
 #: Schema versions supported by this reader.  Schema 3 is the canonical
 #: config-v2 queue/env record; schema 4 adds locked preset provenance.  Legacy
 #: version-1/2 records are rejected instead of being migrated.
-SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({3, 4})
+SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({3, 4, 5})
 _PRESET_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PRESET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 #: Upper bound for how long a persisted dispatch lease without a live local
@@ -675,6 +675,38 @@ def _resources_to_payload(resources: Any) -> dict[str, int] | None:
     }
 
 
+def _parse_run_command_payload(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise JobError("run_command must be an argv list")
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise JobError("run_command entries must be non-empty strings")
+        result.append(item)
+    return tuple(result)
+
+
+def _parse_run_env_payload(raw: object) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise JobError("run_env must be a list of key/value pairs")
+    result: list[tuple[str, str]] = []
+    for item in raw:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not item[0]
+            or not isinstance(item[1], str)
+        ):
+            raise JobError("run_env entries must be string pairs")
+        result.append((item[0], item[1]))
+    return tuple(result)
+
+
 def _resources_from_payload(raw: Any) -> Any:
     if raw is None:
         return None
@@ -772,6 +804,14 @@ class JobRecord:
     preset_binding_digest: str | None = None
     preset_lock_digest: str | None = None
     preset_parent_chain: tuple[str, ...] = ()
+    # -- additive schema v5 headless/workspace fields ------------------------
+    run_mode: str | None = None
+    run_command: tuple[str, ...] = ()
+    run_env: tuple[tuple[str, str], ...] = ()
+    run_cwd: str | None = None
+    workspace_scope: str | None = None
+    workspace_mode: str | None = None
+    workspace_dir: str | None = None
     # -- additive scheduler conflict tracking fields ------------------------
     conflicting_slurm_job_ids: tuple[str, ...] = ()
     resolved_slurm_job_ids: tuple[str, ...] = ()
@@ -833,20 +873,22 @@ class JobRecord:
                 if normalized not in cleaned_ids:
                     cleaned_ids.append(normalized)
             setattr(self, attr, tuple(cleaned_ids))
-        if self.schema_version == 3:
-            if (
-                self.selector is not None
-                or self.preset_alias is not None
-                or self.preset_binding_digest is not None
-                or self.preset_lock_digest is not None
-                or self.preset_parent_chain
-            ):
-                raise JobError(
-                    "preset provenance fields require schema_version 4"
-                )
-        else:
+        preset_present = bool(
+            self.selector is not None
+            or self.preset_alias is not None
+            or self.preset_binding_digest is not None
+            or self.preset_lock_digest is not None
+            or self.preset_parent_chain
+        )
+        if self.schema_version == 3 and preset_present:
+            raise JobError(
+                "preset provenance fields require schema_version 4"
+            )
+        if self.schema_version == 4 or (
+            self.schema_version == 5 and preset_present
+        ):
             if self.kind != "private":
-                raise JobError("schema 4 preset records must be private jobs")
+                raise JobError("preset records must be private jobs")
             if not _valid_preset_selector(self.selector):
                 raise JobError(
                     "schema 4 selector must be a safe non-empty name"
@@ -903,6 +945,92 @@ class JobRecord:
                 raise JobError(
                     "schema 4 preset record requires recipe_build_revision"
                 )
+        # Validate additive schema-5 execution/workspace fields.  Older schema
+        # records default to the interactive behavior.
+        if self.run_mode == "interactive":
+            self.run_mode = None
+        if self.run_mode not in (None, "headless"):
+            raise JobError("invalid run_mode")
+        raw_command = self.run_command
+        if isinstance(raw_command, list):
+            raw_command = tuple(raw_command)
+        if not isinstance(raw_command, tuple) or any(
+            not isinstance(item, str)
+            or not item
+            or "\x00" in item
+            or "\r" in item
+            for item in raw_command
+        ):
+            raise JobError("run_command must be a tuple of non-empty safe strings")
+        self.run_command = raw_command
+        raw_env = self.run_env
+        if isinstance(raw_env, Mapping):
+            raw_env = tuple(sorted(raw_env.items()))
+        if isinstance(raw_env, list):
+            raw_env = tuple(
+                tuple(item) if isinstance(item, list) else item
+                for item in raw_env
+            )
+        if not isinstance(raw_env, tuple):
+            raise JobError("run_env must be a tuple of key/value pairs")
+        env_clean: list[tuple[str, str]] = []
+        for item in raw_env:
+            if (
+                not isinstance(item, (tuple, list))
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or not item[0]
+                or not isinstance(item[1], str)
+                or "\x00" in item[0]
+                or "\r" in item[0]
+                or "\x00" in item[1]
+                or "\r" in item[1]
+            ):
+                raise JobError("run_env entries must be safe string pairs")
+            env_clean.append((item[0], item[1]))
+        self.run_env = tuple(env_clean)
+        if self.run_mode == "headless" and self.kind != "private":
+            raise JobError("headless records must be private")
+        if self.run_cwd is not None and (
+            not isinstance(self.run_cwd, str)
+            or not self.run_cwd.startswith("/")
+            or ".." in self.run_cwd.split("/")
+            or any(ch in self.run_cwd for ch in ("\x00", "\r", "\n"))
+        ):
+            raise JobError("invalid run_cwd")
+        if self.run_mode != "headless" and (
+            self.run_command or self.run_env or self.run_cwd is not None
+        ):
+            raise JobError("command/env/cwd require headless run_mode")
+        if self.run_mode == "headless" and not self.run_command:
+            raise JobError("headless records require run_command")
+        if (self.workspace_scope is None) != (self.workspace_mode is None):
+            raise JobError("workspace scope and mode must be set together")
+        if self.workspace_scope is not None:
+            if self.workspace_scope not in ("private", "shared"):
+                raise JobError("invalid workspace_scope")
+            if self.workspace_mode not in ("ro", "rw"):
+                raise JobError("invalid workspace_mode")
+            if (
+                not isinstance(self.workspace_dir, str)
+                or not self.workspace_dir.startswith("/")
+                or ".." in self.workspace_dir.split("/")
+                or any(ch in self.workspace_dir for ch in ("\x00", "\r", "\n"))
+            ):
+                raise JobError("workspace records require a safe workspace_dir")
+        elif self.workspace_dir is not None:
+            raise JobError("workspace_dir requires workspace scope/mode")
+        has_execution_fields = bool(
+            self.run_mode is not None
+            or self.run_command
+            or self.run_env
+            or self.run_cwd is not None
+            or self.workspace_scope is not None
+            or self.workspace_mode is not None
+            or self.workspace_dir is not None
+        )
+        if has_execution_fields and self.schema_version != 5:
+            raise JobError("headless/workspace fields require schema_version 5")
         if not isinstance(self.walltime_minutes, int) or isinstance(
             self.walltime_minutes, bool
         ) or self.walltime_minutes < 0:
@@ -983,8 +1111,8 @@ class JobRecord:
         self.requested_selectors = _plain_json_value(
             self.requested_selectors, what="requested_selectors"
         )
-        if self.schema_version >= 4:
-            # Schema-4 records must carry their stored alias/target provenance:
+        if self.schema_version == 4 or self.preset_alias is not None:
+            # Preset records must carry their stored alias/target provenance:
             # a missing or mismatched target selector must never be silently
             # accepted and later authorized against the current alias target.
             if self.requested_selectors.get("target") != {
@@ -1072,7 +1200,9 @@ class JobRecord:
             and self.deployment_identity
             and self.recipe_build_revision
         )
-        if complete and self.schema_version == 4:
+        if complete and (
+            self.schema_version == 4 or self.preset_alias is not None
+        ):
             complete = bool(
                 _valid_preset_selector(self.selector)
                 and _valid_preset_selector(self.preset_alias)
@@ -1151,6 +1281,13 @@ class JobRecord:
             "preset_binding_digest": self.preset_binding_digest,
             "preset_lock_digest": self.preset_lock_digest,
             "preset_parent_chain": list(self.preset_parent_chain),
+            "run_mode": self.run_mode,
+            "run_command": list(self.run_command),
+            "run_env": [[key, value] for key, value in self.run_env],
+            "run_cwd": self.run_cwd,
+            "workspace_scope": self.workspace_scope,
+            "workspace_mode": self.workspace_mode,
+            "workspace_dir": self.workspace_dir,
             "revision": self.revision,
             "scheduler_status": self.scheduler_status,
             "scheduler_code": self.scheduler_code,
@@ -1257,6 +1394,13 @@ class JobRecord:
             "deployment_identity": dict(raw_identity),
             "recipe_build_revision": payload.get("recipe_build_revision"),
             "requested_selectors": dict(raw_selectors),
+            "run_mode": payload.get("run_mode"),
+            "run_command": _parse_run_command_payload(payload.get("run_command")),
+            "run_env": _parse_run_env_payload(payload.get("run_env")),
+            "run_cwd": payload.get("run_cwd"),
+            "workspace_scope": payload.get("workspace_scope"),
+            "workspace_mode": payload.get("workspace_mode"),
+            "workspace_dir": payload.get("workspace_dir"),
         }
         return cls(
             job_id=str(payload["job_id"]),
@@ -2255,7 +2399,7 @@ def _preset_record_identity_valid(record: "JobRecord") -> bool:
     """Whether a record carries complete, well-formed schema-4 provenance."""
     if not isinstance(record, JobRecord):
         return False
-    if record.schema_version != 4 or record.kind != "private":
+    if record.schema_version not in (4, 5) or record.kind != "private":
         return False
     if not _valid_preset_selector(record.selector):
         return False
@@ -2849,10 +2993,10 @@ def usage_report(
             used = sum(
                 1
                 for record in records_list
-                if record.schema_version == 4
+                if record.schema_version in (4, 5)
+                and record.preset_alias == alias
                 and record.kind == "private"
                 and record.state != TERMINAL
-                and record.preset_alias == alias
                 and record.owner_client_id == principal
                 and record.target == target
             )
@@ -4620,12 +4764,12 @@ class JobStore:
                 record
                 for record in matching_request_records
                 if record.preset_alias is not None
-                or record.schema_version >= 4
+                or record.schema_version == 4
             ]
             if incoming_alias is not None or existing_alias_records:
                 for existing_match in matching_request_records:
                     if (
-                        existing_match.schema_version != 4
+                        existing_match.schema_version not in (4, 5)
                         or existing_match.preset_alias is None
                     ):
                         return Admission(
@@ -4994,10 +5138,10 @@ class JobStore:
                     alias_used = sum(
                         1
                         for rec in active_records
-                        if rec.schema_version == 4
+                        if rec.schema_version in (4, 5)
+                        and rec.preset_alias == incoming_alias
                         and rec.kind == "private"
                         and rec.owner_client_id == principal
-                        and rec.preset_alias == incoming_alias
                         and rec.target == physical_target
                     )
                     if alias_grant is None:
@@ -5009,7 +5153,17 @@ class JobStore:
                             ADMISSION_DENIED,
                             code=PRESET_QUOTA_CODE,
                         )
-            schema_version = 4 if incoming_alias is not None else 3
+            has_execution_fields = bool(
+                getattr(plan, "run_mode", None)
+                or getattr(plan, "workspace_scope", None) is not None
+                or getattr(plan, "workspace_dir", None) is not None
+            )
+            if has_execution_fields:
+                schema_version = 5
+            elif incoming_alias is not None:
+                schema_version = 4
+            else:
+                schema_version = 3
             plan_environment = getattr(plan, "environment", None)
             plan_deployment_id = getattr(plan, "deployment_id", None)
             plan_recipe_revision = getattr(plan, "recipe_build_revision", None)
@@ -5142,6 +5296,13 @@ class JobStore:
                 deployment_identity=plan_identity,
                 recipe_build_revision=plan_recipe_revision,
                 requested_selectors=requested_selectors,
+                run_mode=getattr(plan, "run_mode", None),
+                run_command=tuple(getattr(plan, "run_command", ()) or ()),
+                run_env=tuple(getattr(plan, "run_env", ()) or ()),
+                run_cwd=getattr(plan, "run_cwd", None),
+                workspace_scope=getattr(plan, "workspace_scope", None),
+                workspace_mode=getattr(plan, "workspace_mode", None),
+                workspace_dir=getattr(plan, "workspace_dir", None),
                 selector=incoming_alias,
                 preset_alias=incoming_alias,
                 preset_binding_digest=(
@@ -5337,9 +5498,11 @@ class JobStore:
                         record=aborted,
                         code="managed_binding_incomplete",
                     )
-                if record.schema_version == 4 and not (
-                    _preset_record_identity_valid(record)
-                ):
+                record_is_preset = (
+                    record.schema_version == 4
+                    or record.preset_alias is not None
+                )
+                if record_is_preset and not _preset_record_identity_valid(record):
                     aborted = self._abort_unsent_locked(
                         record, "managed_binding_incomplete", when
                     )
@@ -5348,7 +5511,6 @@ class JobStore:
                         record=aborted,
                         code="managed_binding_incomplete",
                     )
-                record_is_preset = record.schema_version == 4
                 denial = _recheck_grants_for_fields(
                     snapshot,
                     principal=record.owner_client_id,
@@ -7486,7 +7648,7 @@ def _request_signature(
 
 
 def _record_signature(record: JobRecord) -> str:
-    preset = record.schema_version == 4 and record.preset_alias is not None
+    preset = record.preset_alias is not None
     return _request_signature(
         kind=record.kind,
         target=record.target,
@@ -8172,6 +8334,8 @@ class JobManager:
             initial = self.store.load_record(job_id)
         except JobNotFound:
             raise
+        if getattr(initial, "run_mode", None) == "headless":
+            raise JobError("headless jobs cannot become ready")
         self._phase("before_ready_publish", initial)
         rejected: list[str] = []
 
@@ -8795,21 +8959,22 @@ class JobManager:
                         )
                     if current.scheduler_running_at is None:
                         current.scheduler_running_at = when
-                    ready = self.store.load_ready(current.job_id)
-                    if current.state == STARTING and ready is not None:
-                        if self._ready_matches_primary(current, ready):
-                            self._apply_ready_payload(current, ready)
-                            transition(
-                                current,
-                                READY,
-                                scheduler_state=state,
-                                now=when,
-                            )
-                            current.auth_verified = False
-                            current.auth_verified_at = None
-                        else:
-                            self._clear_record_readiness(current)
-                            self.store.clear_ready(current.job_id)
+                    if current.run_mode != "headless":
+                        ready = self.store.load_ready(current.job_id)
+                        if current.state == STARTING and ready is not None:
+                            if self._ready_matches_primary(current, ready):
+                                self._apply_ready_payload(current, ready)
+                                transition(
+                                    current,
+                                    READY,
+                                    scheduler_state=state,
+                                    now=when,
+                                )
+                                current.auth_verified = False
+                                current.auth_verified_at = None
+                            else:
+                                self._clear_record_readiness(current)
+                                self.store.clear_ready(current.job_id)
             if conflict_persists:
                 current.uncertainty_code = "scheduler_id_conflict"
             elif state is not None and (
@@ -9018,21 +9183,22 @@ class JobManager:
                     )
                 if current.scheduler_running_at is None:
                     current.scheduler_running_at = when
-                ready = self.store.load_ready(current.job_id)
-                if current.state == STARTING and ready is not None:
-                    if self._ready_matches_primary(current, ready):
-                        self._apply_ready_payload(current, ready)
-                        transition(
-                            current,
-                            READY,
-                            scheduler_state=state,
-                            now=when,
-                        )
-                        current.auth_verified = False
-                        current.auth_verified_at = None
-                    else:
-                        self._clear_record_readiness(current)
-                        self.store.clear_ready(current.job_id)
+                if current.run_mode != "headless":
+                    ready = self.store.load_ready(current.job_id)
+                    if current.state == STARTING and ready is not None:
+                        if self._ready_matches_primary(current, ready):
+                            self._apply_ready_payload(current, ready)
+                            transition(
+                                current,
+                                READY,
+                                scheduler_state=state,
+                                now=when,
+                            )
+                            current.auth_verified = False
+                            current.auth_verified_at = None
+                        else:
+                            self._clear_record_readiness(current)
+                            self.store.clear_ready(current.job_id)
                 self.store.save_scheduler(
                     current.job_id,
                     self._scheduler_payload(current, state, now=when),

@@ -13,6 +13,7 @@ submit and test-only) shares exactly one authorization and allocation path.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.resources
 import json
@@ -107,6 +108,31 @@ _ALLOWED_OVERRIDE_KEYS = (
     "mem-per-node",
     "mode",
 )
+RUN_MODES = ("interactive", "headless")
+WORKSPACE_SCOPES = ("private", "shared")
+WORKSPACE_MODES = ("ro", "rw")
+WORKSPACE_MOUNT_PATH = "/computemcp/workspace"
+_RUN_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_RUN_ENV_FORBIDDEN_KEYS = frozenset(
+    {
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "BASHOPTS",
+        "SHELLOPTS",
+        "IFS",
+        "CDPATH",
+        "GLOBIGNORE",
+        "PS4",
+        "PROMPT_COMMAND",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+    }
+)
+_RUN_CWD_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+#: Base64-encoded RUN_PAYLOAD setting bound.  Keep it below the generic
+#: 32 KiB single-setting limit so other managed settings fit the 48 KiB total.
+MAX_RUN_PAYLOAD_B64_BYTES = 16384
 #: Canonical managed submission binding.  The helper requires the derived
 #: ``--job-name=computemcp-<20hex>`` token and a trusted script bound to the
 #: protected per-job settings path; the bonded rendering is the only wire-valid
@@ -1810,6 +1836,15 @@ class PlanInput:
     # None to represent an explicit JSON null; they are never hashed into plan
     # identity except through the normalized accepted value.
     raw_supplied: Mapping[str, object] = field(default_factory=dict)
+    # Additive headless/workspace request fields.  The gateway normalizes
+    # command/env into tuples; validation also accepts lists/mappings for
+    # programmatic callers.
+    run_mode: str | None = None
+    run_command: object = None
+    run_env: object = None
+    run_cwd: str | None = None
+    workspace_scope: str | None = None
+    workspace_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1917,6 +1952,15 @@ class EffectivePlan:
     preset_binding_digest: str | None = None
     preset_lock_digest: str | None = None
     preset_parent_chain: tuple[str, ...] = ()
+    # Additive headless/workspace execution attributes.  They stay empty/None
+    # for legacy interactive jobs so existing plan/intent digests do not rotate.
+    run_mode: str | None = None
+    run_command: tuple[str, ...] = ()
+    run_env: tuple[tuple[str, str], ...] = ()
+    run_cwd: str | None = None
+    workspace_scope: str | None = None
+    workspace_mode: str | None = None
+    workspace_dir: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -2766,9 +2810,11 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in request.request_id)
         ):
             raise _invalid_request("invalid request_id")
+    run_features = _validate_run_features(request)
     return {
         "walltime_minutes": walltime_minutes,
         "overrides": normalized_overrides,
+        **run_features,
     }
 
 
@@ -3056,6 +3102,7 @@ def _prepare_alias_request_inputs(
     normalized = {
         "walltime_minutes": walltime_minutes,
         "overrides": dict(merged_overrides),
+        **_validate_run_features(request),
     }
     return scope, effective_request, normalized
 
@@ -3083,6 +3130,41 @@ def _requested_selectors_for(
     )
 
 
+def _run_features_payload(request: PlanInput) -> dict[str, object] | None:
+    command = (
+        tuple(request.run_command)
+        if isinstance(request.run_command, (tuple, list))
+        else ()
+    )
+    raw_env = request.run_env
+    if isinstance(raw_env, Mapping):
+        env_items = sorted((str(k), str(v)) for k, v in raw_env.items())
+    elif isinstance(raw_env, (tuple, list)) and all(
+        isinstance(item, (tuple, list)) and len(item) == 2
+        for item in raw_env
+    ):
+        env_items = sorted((str(item[0]), str(item[1])) for item in raw_env)
+    else:
+        env_items = []
+    if not (
+        request.run_mode
+        or command
+        or env_items
+        or request.run_cwd is not None
+        or request.workspace_scope is not None
+        or request.workspace_mode is not None
+    ):
+        return None
+    return {
+        "run_mode": request.run_mode,
+        "command": list(command),
+        "env": [[key, value] for key, value in env_items],
+        "cwd": request.run_cwd,
+        "workspace_scope": request.workspace_scope,
+        "workspace_mode": request.workspace_mode,
+    }
+
+
 def _intent_digest_for(
     request: PlanInput,
     normalized: Mapping[str, object],
@@ -3104,6 +3186,9 @@ def _intent_digest_for(
         "root_mode": request.root_mode,
         "home": request.home,
     }
+    execution = _run_features_payload(request)
+    if execution is not None:
+        payload["execution"] = execution
     if include_environment:
         payload["environment"] = _selector_for(request.environment)
     if preset_alias is not None:
@@ -3145,6 +3230,13 @@ def _plan_digest_for(
     preset_binding_digest: str | None = None,
     preset_lock_digest: str | None = None,
     preset_parent_chain: tuple[str, ...] = (),
+    run_mode: str | None = None,
+    run_command: tuple[str, ...] = (),
+    run_env: tuple[tuple[str, str], ...] = (),
+    run_cwd: str | None = None,
+    workspace_scope: str | None = None,
+    workspace_mode: str | None = None,
+    workspace_dir: str | None = None,
 ) -> str:
     payload = {
         "intent_digest": intent_digest,
@@ -3195,6 +3287,22 @@ def _plan_digest_for(
         payload["preset_binding_digest"] = preset_binding_digest
         payload["preset_lock_digest"] = preset_lock_digest
         payload["preset_parent_chain"] = list(preset_parent_chain)
+    if (
+        run_mode
+        or run_command
+        or run_env
+        or run_cwd is not None
+        or workspace_scope is not None
+    ):
+        payload["execution"] = {
+            "run_mode": run_mode,
+            "command": list(run_command),
+            "env": [[key, value] for key, value in run_env],
+            "cwd": run_cwd,
+            "workspace_scope": workspace_scope,
+            "workspace_mode": workspace_mode,
+            "workspace_dir": workspace_dir,
+        }
     return _digest(payload)
 
 
@@ -3806,6 +3914,297 @@ def _resolve_home_base(
         )
     return _validate_safe_absolute_path(
         result, what="environment home base", error_cls=PlanInvalid
+    )
+
+
+def _validate_run_features(request: PlanInput) -> dict[str, object]:
+    """Validate and normalize additive headless/workspace request fields."""
+    raw_mode = request.run_mode
+    if request.kind == "shared" and (
+        raw_mode is not None
+        or request.run_command is not None
+        or request.run_env is not None
+        or request.run_cwd is not None
+        or request.workspace_scope is not None
+        or request.workspace_mode is not None
+    ):
+        raise _invalid_request(
+            "run_mode, command, env, cwd and workspace are only permitted "
+            "for private jobs"
+        )
+    if raw_mode is None or raw_mode == "interactive":
+        run_mode = None
+    elif raw_mode in RUN_MODES:
+        run_mode = raw_mode
+    else:
+        raise _invalid_request("run_mode must be 'interactive' or 'headless'")
+
+    raw_command = request.run_command
+    command_supplied = raw_command is not None
+    if isinstance(raw_command, str):
+        raw_command = ("/bin/bash", "--noprofile", "--norc", "-c", raw_command)
+    if raw_command is None:
+        raw_command = ()
+    if not isinstance(raw_command, (tuple, list)):
+        raise _invalid_request("command must be a string or argv list")
+    command: list[str] = []
+    total_command = 0
+    for item in raw_command:
+        if (
+            not isinstance(item, str)
+            or not item
+            or "\x00" in item
+            or "\r" in item
+        ):
+            raise _invalid_request("command arguments must be non-empty safe strings")
+        total_command += len(item)
+        if len(item) > 8192 or total_command > 32768:
+            raise _invalid_request("command is too large")
+        command.append(item)
+
+    raw_env = request.run_env
+    env_supplied = raw_env is not None
+    if raw_env is None:
+        raw_env = {}
+    if not isinstance(raw_env, Mapping):
+        raise _invalid_request("env must be an object of strings")
+    if len(raw_env) > 64:
+        raise _invalid_request("env has too many entries")
+    env_items: list[tuple[str, str]] = []
+    total_env = 0
+    for key in sorted(raw_env):
+        value = raw_env[key]
+        if (
+            not isinstance(key, str)
+            or not _RUN_ENV_KEY_RE.fullmatch(key)
+            or key.startswith("COMPUTEMCP_")
+            or key in _RUN_ENV_FORBIDDEN_KEYS
+        ):
+            raise _invalid_request("invalid env variable name")
+        if not isinstance(value, str) or "\x00" in value or "\r" in value:
+            raise _invalid_request("env values must be safe strings")
+        total_env += len(key) + len(value)
+        if len(value) > 2048 or total_env > 8192:
+            raise _invalid_request("env is too large")
+        env_items.append((key, value))
+    run_env = tuple(env_items)
+
+    run_cwd = request.run_cwd
+    if run_cwd is not None:
+        if (
+            not isinstance(run_cwd, str)
+            or not run_cwd
+            or len(run_cwd) > 1024
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in run_cwd)
+            or not run_cwd.startswith("/")
+            or not _RUN_CWD_RE.fullmatch(run_cwd)
+            or run_cwd.endswith("/")
+            or "//" in run_cwd
+            or any(
+                part in ("", ".", "..")
+                for part in run_cwd.split("/")[1:]
+            )
+        ):
+            raise _invalid_request("invalid cwd")
+
+    if run_mode == "headless":
+        if request.kind != "private":
+            raise _invalid_request("headless jobs must be private")
+        if not command:
+            raise _invalid_request("headless jobs require command")
+        raw_payload = json.dumps(
+            {
+                "version": 1,
+                "argv": command,
+                "env": {key: value for key, value in env_items},
+                "cwd": run_cwd,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(base64.b64encode(raw_payload)) > MAX_RUN_PAYLOAD_B64_BYTES:
+            raise _invalid_request("run payload is too large")
+    else:
+        if (
+            command
+            or command_supplied
+            or run_env
+            or env_supplied
+            or run_cwd is not None
+        ):
+            raise _invalid_request(
+                "command, env and cwd require run_mode='headless'"
+            )
+
+    scope = request.workspace_scope
+    mode = request.workspace_mode
+    if (scope is None) != (mode is None):
+        raise _invalid_request("workspace scope and mode must be set together")
+    if scope is not None:
+        if request.kind != "private":
+            raise _invalid_request("workspace is only permitted for private jobs")
+        if scope not in WORKSPACE_SCOPES:
+            raise _invalid_request("invalid workspace scope")
+        if mode not in WORKSPACE_MODES:
+            raise _invalid_request("invalid workspace mode")
+
+    return {
+        "run_mode": run_mode,
+        "run_command": tuple(command),
+        "run_env": run_env,
+        "run_cwd": run_cwd,
+        "workspace_scope": scope,
+        "workspace_mode": mode,
+    }
+
+
+def _resolve_target_workspace_root(target_config: TargetConfig) -> str:
+    """Resolve R/workspaces (target-scoped, sibling of the queue tree)."""
+    validate_target_name(target_config.name)
+    if target_config.home_base is not None:
+        base = _validate_safe_absolute_path(
+            target_config.home_base.rstrip("/") or "/",
+            what="home_base",
+        )
+        root = (
+            "/" + target_config.name
+            if base == "/"
+            else base + "/" + target_config.name
+        )
+    else:
+        storage_root = (
+            target_config.container.storage_root
+            if target_config.container is not None
+            else None
+        )
+        if storage_root is None:
+            raise PlanInvalid(
+                "target workspace requires a container storage-root or home_base"
+            )
+        root_value = _validate_safe_absolute_path(
+            storage_root.rstrip("/") or "/",
+            what="container storage-root",
+        )
+        if root_value == "/":
+            raise PlanInvalid(
+                "target workspace requires an explicit home_base when "
+                "container storage-root is /"
+            )
+        try:
+            homes = _validate_safe_absolute_path(
+                root_value + "-homes",
+                what="derived home root",
+            )
+        except PlanInvalid as exc:
+            raise PlanInvalid(
+                "target workspace cannot be derived from container "
+                f"storage-root {root_value!r}: {exc}"
+            ) from exc
+        root = (
+            "/" + target_config.name
+            if homes == "/"
+            else homes + "/" + target_config.name
+        )
+    return _validate_safe_absolute_path(
+        root + "/workspaces",
+        what="target workspace root",
+    )
+
+
+def _workspace_dir_for_principal(
+    target_config: TargetConfig, principal: str, scope: str
+) -> str:
+    from .bundle import DeploymentLayoutError, validate_path_component
+
+    try:
+        validate_path_component(principal, "client")
+    except DeploymentLayoutError as exc:
+        raise PlanInvalid(str(exc)) from exc
+    workspace_root = _resolve_target_workspace_root(target_config)
+    if scope == "private":
+        suffix = "agents/" + principal
+    elif scope == "shared":
+        suffix = "shared"
+    else:
+        raise _invalid_request("invalid workspace scope")
+    return _validate_safe_absolute_path(
+        workspace_root + "/" + suffix,
+        what="workspace directory",
+    )
+
+
+def workspace_dir_for_principal(
+    target_config: TargetConfig, principal: str, scope: str
+) -> str:
+    """Public wrapper for server-computed target workspace directories."""
+    return _workspace_dir_for_principal(target_config, principal, scope)
+
+
+def _validate_workspace_layout(
+    target_config: TargetConfig,
+    *,
+    queue: str,
+    environment: str,
+    workspace_dir: str,
+) -> None:
+    """Reject workspace roots overlapping protected trees or control paths."""
+    from .config import _layout_paths_overlap_fail_closed
+
+    workspace_root = _resolve_target_workspace_root(target_config)
+    if not (
+        workspace_dir == workspace_root
+        or workspace_dir.startswith(workspace_root + "/")
+    ):
+        raise PlanInvalid("workspace path escapes the target workspace root")
+    target_root = workspace_root.rsplit("/workspaces", 1)[0]
+    forbidden: list[tuple[str, str]] = [
+        ("queue tree", target_root + "/queues"),
+    ]
+    container = target_config.container
+    if container is not None:
+        if container.storage_root:
+            storage = container.storage_root.rstrip("/") or "/"
+            forbidden.append(("storage-root", storage))
+            if storage != "/":
+                forbidden.extend(
+                    [
+                        ("state", f"{storage}/{target_config.name}/state"),
+                        ("deploy", f"{storage}/bundle"),
+                    ]
+                )
+        if container.host_home:
+            forbidden.append(("host-home", container.host_home))
+    bundle_cfg = getattr(target_config, "bundle", None)
+    deploy_dir = getattr(bundle_cfg, "deploy_dir", None) if bundle_cfg else None
+    if deploy_dir:
+        forbidden.append(("deploy", str(deploy_dir)))
+    for label, path in forbidden:
+        if _layout_paths_overlap_fail_closed(workspace_root, path):
+            raise PlanInvalid(f"workspace root overlaps the {label} path")
+
+
+def _shared_use_capability_allowed(
+    snapshot: PolicySnapshot,
+    principal: str,
+    target_name: str,
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+) -> bool:
+    shared_queue = target_policy.shared_queue
+    if shared_queue is None:
+        return False
+    profile = target_policy.queues.get(shared_queue)
+    if not isinstance(profile, QueueProfile):
+        return False
+    if not queue_visible(snapshot, principal, target_name, shared_queue):
+        return False
+    entry = queue_access(client_policy, target_name, shared_queue)
+    default_env = _effective_default_environment(profile)
+    return bool(
+        entry is not None
+        and entry.shared_use
+        and default_env is not None
+        and default_env in entry.environments
     )
 
 
@@ -5881,6 +6280,16 @@ def resolve_effective_plan(
         scope = None
         effective_request = request
 
+    effective_request = replace(
+        effective_request,
+        run_mode=normalized.get("run_mode"),
+        run_command=tuple(normalized.get("run_command", ())),
+        run_env=tuple(normalized.get("run_env", ())),
+        run_cwd=normalized.get("run_cwd"),
+        workspace_scope=normalized.get("workspace_scope"),
+        workspace_mode=normalized.get("workspace_mode"),
+    )
+
     # Authorize the resolved physical target before any resolution/default.
     client_config, target_config = _authorize_target(
         snapshot,
@@ -5964,6 +6373,50 @@ def resolve_effective_plan(
     requested_selectors = _requested_selectors_for(effective_request)
     queue_limits_value = fields.get("queue_limits")
 
+    if effective_request.run_mode == "headless" and resources.nodes != 1:
+        raise PlanInvalid("headless jobs are single-node")
+    workspace_dir_value: str | None = None
+    workspace_scope_value = effective_request.workspace_scope
+    workspace_mode_value = effective_request.workspace_mode
+    if effective_request.kind == "shared":
+        shared_workspace_dir = _workspace_dir_for_principal(
+            target_config, effective_request.principal, "shared"
+        )
+        _validate_workspace_layout(
+            target_config,
+            queue=queue_value,
+            environment=environment_value,
+            workspace_dir=shared_workspace_dir,
+        )
+    if workspace_scope_value is not None:
+        if effective_request.kind != "private":
+            raise _invalid_request("workspace is only permitted for private jobs")
+        if workspace_scope_value == "shared" and not _shared_use_capability_allowed(
+            snapshot,
+            effective_request.principal,
+            resolution.physical_target,
+            target_policy,
+            client_policy,
+        ):
+            raise PolicyDenied("shared access is not permitted")
+        workspace_dir_value = _workspace_dir_for_principal(
+            target_config, effective_request.principal, workspace_scope_value
+        )
+        _validate_workspace_layout(
+            target_config,
+            queue=queue_value,
+            environment=environment_value,
+            workspace_dir=workspace_dir_value,
+        )
+    if effective_request.run_cwd is not None:
+        container_user_value = fields["container_user"]
+        allowed = ["/home/" + str(container_user_value)]
+        if workspace_scope_value is not None:
+            allowed.append(WORKSPACE_MOUNT_PATH)
+        cwd = effective_request.run_cwd
+        if not any(cwd == prefix or cwd.startswith(prefix + "/") for prefix in allowed):
+            raise _invalid_request("cwd must be inside the home or mounted workspace")
+
     runtime = (
         target_config.container.runtime
         if target_config.container is not None
@@ -5999,6 +6452,13 @@ def resolve_effective_plan(
         preset_binding_digest=preset_binding_digest_value,
         preset_lock_digest=preset_lock_digest_value,
         preset_parent_chain=preset_parent_chain_value,
+        run_mode=effective_request.run_mode,
+        run_command=tuple(effective_request.run_command),
+        run_env=tuple(effective_request.run_env),
+        run_cwd=effective_request.run_cwd,
+        workspace_scope=workspace_scope_value,
+        workspace_mode=workspace_mode_value,
+        workspace_dir=workspace_dir_value,
     )
     effective = EffectivePlan(
         principal=request.principal,
@@ -6046,6 +6506,13 @@ def resolve_effective_plan(
         preset_binding_digest=preset_binding_digest_value,
         preset_lock_digest=preset_lock_digest_value,
         preset_parent_chain=preset_parent_chain_value,
+        run_mode=effective_request.run_mode,
+        run_command=tuple(effective_request.run_command),
+        run_env=tuple(effective_request.run_env),
+        run_cwd=effective_request.run_cwd,
+        workspace_scope=workspace_scope_value,
+        workspace_mode=workspace_mode_value,
+        workspace_dir=workspace_dir_value,
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -6324,7 +6791,7 @@ def _validate_argv(
                 )
         if managed and stage == "sbatch" and (
             canonical not in SUPPORTED_SBATCH_OPTIONS
-            and canonical not in ("parsable", "test-only")
+            and canonical not in ("parsable", "test-only", "output", "error")
         ):
             raise PlanInvalid(
                 f"sbatch argv contains an option {canonical!r} that is not "
@@ -6695,6 +7162,13 @@ def _validated_plan_render_inputs(
         preset_binding_digest=plan.preset_binding_digest,
         preset_lock_digest=plan.preset_lock_digest,
         preset_parent_chain=plan.preset_parent_chain,
+        run_mode=plan.run_mode,
+        run_command=tuple(plan.run_command or ()),
+        run_env=tuple(plan.run_env or ()),
+        run_cwd=plan.run_cwd,
+        workspace_scope=plan.workspace_scope,
+        workspace_mode=plan.workspace_mode,
+        workspace_dir=plan.workspace_dir,
     )
     if expected_digest != plan.plan_digest:
         raise PlanInvalid("effective plan digest does not match the plan fields")
@@ -7810,6 +8284,14 @@ def _render_plan_impl(
                 "--parsable",
             )
         )
+        if getattr(plan, "run_mode", None) == "headless":
+            state_dir = binding.settings_path.rsplit("/", 1)[0]
+            sbatch_list.extend(
+                (
+                    f"--output={state_dir}/slurm-%j.out",
+                    f"--error={state_dir}/slurm-%j.err",
+                )
+            )
     else:
         sbatch_list = list(sbatch_args)
         sbatch_list.extend(SUBMISSION_PROTOCOL_FLAGS)
@@ -7995,6 +8477,14 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
             "shared": plan.shared,
         }
     )
+    if plan.run_mode == "headless":
+        summary["run_mode"] = "headless"
+    if plan.workspace_scope is not None:
+        summary["workspace"] = {
+            "scope": plan.workspace_scope,
+            "mode": plan.workspace_mode,
+            "mount_path": WORKSPACE_MOUNT_PATH,
+        }
     if plan.queue_limits is not None:
         summary["queue_limits"] = dict(_jsonable(plan.queue_limits))
     if plan.preset_alias is not None:

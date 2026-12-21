@@ -871,8 +871,13 @@ def _record_has_preset_identity(record: JobRecord) -> bool:
         return True
     if getattr(record, "selector", None) is not None:
         return True
+    if any(
+        getattr(record, name, None) is not None
+        for name in ("preset_binding_digest", "preset_lock_digest")
+    ) or bool(getattr(record, "preset_parent_chain", ())):
+        return True
     try:
-        return int(getattr(record, "schema_version", 0)) >= 4
+        return int(getattr(record, "schema_version", 0)) == 4
     except Exception:  # noqa: BLE001 - malformed schema fails closed
         return True
 

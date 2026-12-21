@@ -579,6 +579,17 @@ Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 Exec, PTY, and file tools accept an optional `job_id`. With no `job_id` they
 address the target's current shared job only.
 
+Managed Slurm private jobs can run headless without an SSH endpoint. Additive
+private preview/start fields `run_mode`, `command`, `env`, `cwd` and
+`workspace` start a one-shot command and mount a target-scoped workspace at
+`/computemcp/workspace`; CPU and GPU queues of the same target share that
+workspace path, so data stays in place between simulation and analysis. No new
+TOML schema keys are required; existing private and shared-use grants still
+apply. Headless jobs capture Slurm stdout/stderr under the protected job state
+and expose bounded tails through `computeMCP_job_logs` so the agent can
+distinguish start or execution failures from a successful run. See [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) for the
+path rules, schema-5 lifecycle and helper capability gates.
+
 See [docs/architecture.md](docs/architecture.md) for the route/job state split
 and the job transport, [docs/operations.md](docs/operations.md) for the operator
 workflow, quotas, and reconciliation, and

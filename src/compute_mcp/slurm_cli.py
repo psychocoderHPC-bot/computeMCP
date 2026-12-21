@@ -495,6 +495,11 @@ def build_plan_body(
     walltime: str | None = None,
     request_id: str | None = None,
     kind: str | None = None,
+    run_mode: str | None = None,
+    command: object = None,
+    env: object = None,
+    cwd: str | None = None,
+    workspace: object = None,
     supplied: object = None,
     preserve_overrides: bool = False,
 ) -> dict[str, object] | None:
@@ -572,6 +577,57 @@ def build_plan_body(
         body["kind"] = kind
     elif kind is None and was_supplied("kind"):
         body["kind"] = None
+    if run_mode is not None:
+        if run_mode not in ("interactive", "headless"):
+            raise _invalid("run_mode must be 'interactive' or 'headless'")
+        body["run_mode"] = run_mode
+    elif was_supplied("run_mode"):
+        body["run_mode"] = None
+    if command is not None:
+        if isinstance(command, str):
+            cmd: object = command
+        elif isinstance(command, (list, tuple)):
+            if any(not isinstance(item, str) for item in command):
+                raise _invalid("command argv must contain strings")
+            cmd = list(command)
+        else:
+            raise _invalid("command must be a string or argv list")
+        body["command"] = cmd
+    elif was_supplied("command"):
+        body["command"] = None
+    if env is not None:
+        if not isinstance(env, Mapping) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in env.items()
+        ):
+            raise _invalid("env must map strings to strings")
+        body["env"] = dict(env)
+    elif was_supplied("env"):
+        body["env"] = None
+    if cwd is not None:
+        _nonempty_str(cwd, "cwd")
+        body["cwd"] = cwd
+    elif was_supplied("cwd"):
+        body["cwd"] = None
+    if workspace is not None:
+        if not isinstance(workspace, Mapping):
+            raise _invalid("workspace must be an object with scope and mode")
+        if set(workspace) != {"scope", "mode"}:
+            raise _invalid("workspace accepts only scope and mode")
+        scope = workspace.get("scope")
+        mode = workspace.get("mode")
+        if (
+            not isinstance(scope, str)
+            or not isinstance(mode, str)
+            or scope not in ("private", "shared")
+            or mode not in ("ro", "rw")
+        ):
+            raise _invalid(
+                "workspace requires scope private/shared and mode ro/rw"
+            )
+        body["workspace"] = {"scope": scope, "mode": mode}
+    elif was_supplied("workspace"):
+        body["workspace"] = None
     return body or None
 
 

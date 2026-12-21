@@ -1613,6 +1613,75 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   evidence and a fresh binding check. Operator, reason, evidence and
   confirmation are recorded in the job and audit log.
 
+### 5.3.2 Headless private jobs and target-scoped workspace
+
+A headless job uses the normal managed private submission path and stops
+before the SSH/relay endpoint. The gateway skips endpoint publication, attach
+and detach for schema-5 records with `run_mode = "headless"`. Job state
+follows the scheduler from `pending` to `starting` and then `terminal`; only
+`computeMCP_job_wait` is meaningful for completion, and job exec, PTY, files
+and detach return `headless_no_endpoint`. The job result is written to
+`<storage-root>/<target>/state/jobs/<job_id>/result.json` with `exit_code`,
+`state`, `job_id`, `slurm_job_id` and `finished_at`. Operators keep the normal
+quota, pool and cancellation rules. Apptainer fakeroot headless jobs still
+acquire the persistent writable-sandbox lock shared with interactive jobs for
+the same client and environment, so a concurrent job exits 75 before starting.
+Headless Docker runs skip that persistent-sandbox lock and may run
+concurrently. Clean root mode uses disposable tmpfs writes and can run
+concurrently.
+
+The additive request fields are available on private managed
+`computeMCP_job_preview`, `computeMCP_job_start` and HTTP `/preview`/`/sbatch`:
+
+- `run_mode`: `"interactive"` (the default) or `"headless"`.
+- `command`: a string (run as `/bin/bash --noprofile --norc -c`) or a non-empty
+  argv list whose entries are non-empty. The executable path is resolved inside
+  the image or the mounted workspace/home. There is no command registry and no
+  TOML change. The canonical base64 run payload is bounded to 16 KiB.
+- `env`: optional string map applied only to the command. Keys starting with
+  `COMPUTEMCP_`, keys `PATH`, `BASH_ENV`, `ENV`, `BASHOPTS`, `SHELLOPTS`,
+  `IFS`, `CDPATH`, `GLOBIGNORE`, `PS4`, `PROMPT_COMMAND`, `LD_PRELOAD` and
+  `LD_AUDIT`, and NUL/CR values are rejected; `LD_LIBRARY_PATH` remains
+  allowed for staged shared libraries. Docker headless runs stage the remaining
+  variables and apply them only after dropping to the container user.
+  Apptainer fakeroot headless runs execute as UID 0 inside the fakeroot user
+  namespace and apply the environment directly to that process; writes under
+  the container root persist in the writable sandbox, so use clean root mode
+  when disposable container writes are required.
+- `cwd`: optional absolute directory without `..`, `.` or control characters.
+  It must be inside the container home or `/computemcp/workspace`.
+- `workspace`: optional `{scope: "private"|"shared", mode: "ro"|"rw"}`. The
+  host directory is fixed by the target, not supplied by the client:
+  `<home_base>/<target>/workspaces/agents/<client>` for a private workspace and
+  `<home_base>/<target>/workspaces/shared` for a shared workspace (or the
+  equivalent under `<storage-root>-homes/<target>`). It is mounted at
+  `/computemcp/workspace`; fakeroot sandboxes and derived Docker images create
+  that directory, and clean root images must already contain it. A shared workspace requires the target's existing
+  shared-use grant; shared jobs always mount the shared workspace read-write.
+  The path is identical across CPU and GPU queues of the same target, so one
+  queue can write a simulation output and another queue can analyse it without
+  copying. Existing TOML schema keys and grants are unchanged.
+
+Slurm writes a headless job's stdout and stderr to protected per-job files
+`<storage-root>/<target>/state/jobs/<job_id>/slurm-<slurm_job_id>.out` and
+`.err`; the same directory holds `result.json` with `exit_code`, `state`,
+`job_id`, `slurm_job_id` and `finished_at`. `computeMCP_job_logs` (or
+`GET /v1/jobs/{job_id}/logs?stream=both|stdout|stderr`) returns at most 32 KiB
+per selected stream, sanitized for control characters, plus the small result
+summary. Missing logs while a job is pending report `available: false` with a
+safe `code`; a foreign or unknown job id returns the same not-found answer.
+Start-time Slurm rejection messages still appear in the submission error
+diagnostics; logs are bounded and owner-scoped.
+
+Headless submission and shared-job workspace mounting are gated on helper
+manifest capabilities `headless_jobs_v1` and `target_workspace_v1`. The helper validates the payload
+and workspace path before writing protected settings; `computemcp-provision.sh`
+creates the expected leaf directory with mode `0700`; and
+`computemcp-job.sh` executes the container `run` action and records the exit
+code. Symlink, traversal and overlap checks reject a workspace that crosses
+state, deploy, environment, image or home trees. The workspace exposes shared
+data only inside the container namespace; it does not grant host access.
+
 ### 5.4 Diagnose an owned job
 
 ```sh
@@ -1893,11 +1962,12 @@ exit 2, and bootstrap prints the shorthand `--access-target` approval command (c
 | Tool | Signature / behavior |
 |---|---|
 | `computeMCP_slurm` | `computeMCP_slurm(target, operation, queue=None, job_id=None, partition=None, cursor=None, environment=None)`. Read-only closed operation enum: `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. Operation-specific filters are validated locally and at the gateway; v2 `environment` narrows visible inventory/accounting. |
-| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None, environment=None)`. Sanitized preview, reserves nothing, opens nothing. `target` may be a physical target, a queue/local target, or a granted v2 preset alias for private preview; additive `selector`/`physical_target`/`preset`/`preset_locks`/digests/`budgets` and `queue_limits` pass through. |
-| `computeMCP_job_start` | `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None, environment=None)`. A granted preset alias is accepted for private submit only; explicit supplied `null` values are forwarded to lock validation rather than dropped. There is no separate `preset` argument. `kind="shared"` rejects `queue` and `walltime` locally (`invalid_request`) because the shared plan is pinned; the HTTP `/shared` route rejects those fields with 400 as well. |
+| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None)`. Sanitized preview, reserves nothing, opens nothing. Private preview accepts the additive headless/workspace fields and returns top-level `run_mode` and `workspace` metadata. `target` may be a physical target, a queue/local target, or a granted v2 preset alias for private preview; additive `selector`/`physical_target`/`preset`/`preset_locks`/digests/`budgets` and `queue_limits` pass through. |
+| `computeMCP_job_start` | `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None)`. Private starts accept the additive headless/workspace fields; shared starts reject them. A granted preset alias is accepted for private submit only; explicit supplied `null` values are forwarded to lock validation rather than dropped. There is no separate `preset` argument. `kind="shared"` rejects `queue` and `walltime` locally (`invalid_request`) because the shared plan is pinned; the HTTP `/shared` route rejects those fields with 400 as well. |
 | `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None, environment=None)`. Offline draft with redacted artifacts and incomplete markers; v2 pending trust omits the host pin. |
 | `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None, environment=None)`. Dedicated TEST_ONLY route; exactly one selector form (draft form rejects environment); never creates a job. |
 | `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id, environment=None)`. Owned job projection; no cancellation or resubmission. |
+| `computeMCP_job_logs` | `computeMCP_job_logs(job_id, stream="both")`. Bounded, sanitized Slurm stdout/stderr and result summary for a headless private job; `stream` is `both`, `stdout` or `stderr`; returns `available: false` with a safe `code` when logs are not created yet. |
 | `computeMCP_job_stop` | `computeMCP_job_stop(job_id)`. Cancels via `POST /v1/jobs/{job_id}/cancel`; private owner or operator for the shared job; safe to repeat. |
 | `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queues, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). Its closed input schema sets `additionalProperties: false`. |
 
@@ -1922,7 +1992,7 @@ New or extended endpoints, relative to `/v1`:
 | `GET /health` | Unauthenticated health check returning `{"status":"ok","version":...}`. |
 | `GET /targets/{target}/slurm-capabilities` | Client-visible capability set; `GET /targets/{target}` also carries additive `slurm_capabilities`. A missing capability forbids optional flags and is not permission to retry without them. Config v2 adds `capability_version=2`, `queue_environments`, `config_versions=[2]`, `environment_support` and permitted queue environment metadata. |
 | `POST /targets/{target}/slurm` | Closed inspection operation body `{operation, queue?, job_id?, partition?, cursor?, environment?}`; returns the sanitized page. |
-| `POST /targets/{target}/preview` and `/sbatch`, `/shared` | Existing bodies remain valid; optional `queue`, v2 `environment`, optional `walltime`; preview returns sanitized effective plan and quota. Managed targets use the shared resolver and atomic admission; canonical shared pins its fixed queue/default environment and `/shared` rejects `queue`/`walltime` fields with 400 `invalid_request`. |
+| `POST /targets/{target}/preview` and `/sbatch`, `/shared` | Existing bodies remain valid; optional `queue`, v2 `environment`, optional `walltime`, and on private preview/sbatch the additive `run_mode`, `command`, `env`, `cwd` and `workspace` fields; preview returns sanitized effective plan and quota plus top-level `run_mode` and `workspace`. Managed targets use the shared resolver and atomic admission; canonical shared pins its fixed queue/default environment and `/shared` rejects `queue`/`walltime` fields with 400 `invalid_request`. |
 | `POST /targets/{source}/drafts` | Closed body `{partition, name, overrides?, walltime?, association?, association_confirmed?, previous?, environment?}`; returns the immutable draft revision. `association_confirmed = true` is admin-only (403 `operation_denied` for non-admins) and requires an explicit association. |
 | `GET /targets/{target}/drafts/{draft_id}` | Fetch an owned immutable draft revision (optional `revision` query). |
 | `POST /targets/{target}/drafts/{draft_id}/revoke` | Revoke an owned draft revision. |
@@ -1931,6 +2001,7 @@ New or extended endpoints, relative to `/v1`:
 | `POST /targets/{target}/drafts/{draft_id}/installer-preview` / `installer-apply` | Admin-only offline installer preview/apply with expected revision/digest; apply requires `expected_revision` (400 `expected_revision_required` when absent); unresolved artifacts are rejected. |
 | `POST /targets/{target}/sbatch-test` | Closed body with exactly one of `{draft_id, revision}` or `{queue, walltime?, overrides?, environment?}`; returns `SchedulerTestResult`; never creates a job record. |
 | `POST /jobs/{job_id}/diagnose` | Owned/operator-visible job diagnosis mapping; v2 optional `environment` filter. |
+| `GET /jobs/{job_id}/logs` | Bounded headless job logs (`stream=both|stdout|stderr`); owner/operator authorization, sanitized stdout/stderr and `result.json` summary. |
 | `POST /jobs/{job_id}/cancel` | Existing job stop retained. |
 | `POST /jobs/{job_id}/detach` | Detach the job relay without cancelling the scheduler job. |
 
