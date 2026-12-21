@@ -1341,8 +1341,9 @@ partition.
 
 ## Host-key verification
 
-The wizard writes `host_key_check = "off"` if you leave the fingerprint blank.
-If you trust the first connection, enter `accept-new` at that prompt to set
+Container host-key verification defaults to `host_key_check = "off"` (disabled);
+the wizard uses that policy if you leave the fingerprint blank. If you trust
+the first connection, enter `accept-new` at that prompt to set
 [`host_key_check = "accept-new"`](docs/configuration.md#trust-on-first-use)
 instead. The gateway saves the first fingerprint in the
 target TOML without changing the policy. It rejects a different key while
@@ -1360,17 +1361,22 @@ ssh myTargetHost 'ssh-keyscan -t ed25519 -p 2222 127.0.0.1 2>/dev/null' | ssh-ke
 ```
 
 Set the result as `host_key_sha256` in the `myTargetHost` target, add
-`host_key_algorithms = ["ssh-ed25519"]`, and restore `host_key_check` to its
-default `"on"`; then `computeMCP-gatewayctl reload`. A recreation of the
+`host_key_algorithms = ["ssh-ed25519"]`, and set `host_key_check = "on"` to
+require verification; then `computeMCP-gatewayctl reload`. A recreation of the
 container changes its host key, so re-read it and `target-refresh myTargetHost`
 after recreating. Full reference in [docs/provisioning.md](docs/provisioning.md).
 
 Config v2 queue-local environments own their pin separately and never inherit
-target/recipe pins. A pinless canonical job fails closed (`pending_trust`);
-enrolling a config pin afterward does not by itself bind that already-submitted
-job. The operator resolves it with the admin/operator-only atomic one-time
-`Gateway.adopt_pending_job_host_key(...)` API (no HTTP/CLI/MCP route by design)
-and never by relaxing host-key checking. Adoption requires a configured route
+target/recipe pins. The target `host_key_check` defaults to `"off"`, so a
+pinless canonical job freezes that opt-out in its deployment identity and dials
+without verification unless the target explicitly sets `"on"` or `"accept-new"`
+(under which a pinless job fails closed with `pending_trust`); an explicit
+environment pin always wins. Enrolling a config pin afterward does not by
+itself bind an already-submitted pinless job, and a later policy change does
+not retroactively relax it. The operator resolves pending trust with the
+admin/operator-only atomic one-time `Gateway.adopt_pending_job_host_key(...)`
+API (no HTTP/CLI/MCP route by design), or by stopping and resubmitting under
+the desired policy. Adoption requires a configured route
 policy `cluster_id` to match the record's non-None `cluster` (`cluster_mismatch`,
 no writes); per-job dial and managed attach also refuse route-cluster drift
 with `cluster_mismatch` (HTTP 409 / refused attach). Fakeroot container host

@@ -2742,6 +2742,36 @@ def test_rate_limiter_clamps_future_events_after_clock_stepback(tmp_path):
     assert limiter.consume("site", "A", "submissions", 1, now=1061.0).allowed
 
 
+def test_rate_limiter_clamps_future_waiting_after_clock_stepback(tmp_path):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=2000.0
+        ).allowed
+    denied = limiter.consume("pool", "B", "inspections", 1, now=2000.0)
+    assert denied.allowed is False
+    # The clock steps back and an unrelated caller refreshes state.  The
+    # future-dated waiter must be clamped to the corrected clock and TTL
+    # instead of surviving until t=2180 and capping callers past its TTL.
+    denied_c = limiter.consume("pool", "C", "inspections", 1, now=1000.0)
+    assert denied_c.allowed is False
+    state = json.loads(limiter.state_path("pool").read_text(encoding="utf-8"))
+    waiting_b = [
+        entry for entry in state.get("waiting", []) if entry["principal"] == "B"
+    ]
+    assert len(waiting_b) == 1
+    assert waiting_b[0]["since"] <= 1000.0
+    assert waiting_b[0]["until"] <= 1000.0 + limiter.waiting_seconds
+    # Once the corrected waiting TTL passes, B is gone and A alone regains
+    # the full configured allowance.
+    after_ttl = 1000.0 + limiter.waiting_seconds + 1.0
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=after_ttl
+        ).allowed
+
+
 def test_rate_limiter_gives_each_principal_a_share_below_pool_budget(tmp_path):
     raw = v2_raw()
     raw["resource_pools"]["pool"]["max-inspections-per-minute"] = 4
@@ -2787,6 +2817,43 @@ def _fair_snapshot(limit: int = 4):
     raw["resource_pools"]["pool"]["max-inspections-per-minute"] = limit
     _, snapshot = snapshot_for(raw)
     return snapshot
+
+
+def test_rate_limiter_reserves_oldest_waiter_fair_share_for_three_principals(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "X", "inspections", 1, now=100.0
+        ).allowed
+    # A and B are denied at the same time and share the oldest waiting tier.
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=100.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 1, now=100.0
+    ).allowed
+    # At the boundary the active principals are the two waiters plus fresh C.
+    # C must reserve each older waiter's fair share (2 + 2 of 4) and cannot
+    # consume capacity reserved for the oldest waiting tier.
+    denied_c = limiter.consume("pool", "C", "inspections", 1, now=160.0)
+    assert denied_c.allowed is False
+    assert denied_c.retry_after == 60
+    # Both oldest-tier waiters are served their fair share in the new window.
+    a_allowed = sum(
+        1
+        for _ in range(4)
+        if limiter.consume("pool", "A", "inspections", 1, now=160.0).allowed
+    )
+    b_allowed = sum(
+        1
+        for _ in range(4)
+        if limiter.consume("pool", "B", "inspections", 1, now=160.0).allowed
+    )
+    assert a_allowed == 2
+    assert b_allowed == 2
 
 
 def test_rate_limiter_waiting_principal_survives_boundary_and_is_served(

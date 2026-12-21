@@ -428,11 +428,13 @@ def test_approve_legacy_arguments_rejected_before_state_change():
         mgr.approve(pending.request_id, job_limits={"rosi": 1})
     assert pending.status == "pending"
     assert pending.access is None
-    # Re-approving an approved request is idempotent with a valid access tree.
+    # Re-approving an approved request is rejected without changing it.
     mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 1}})
     assert pending.status == APPROVED
     token = pending.token
-    mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 1}})
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 2}})
+    assert pending.status == APPROVED
     assert pending.token == token
     assert pending.access == {"rosi": {"max-jobs": 1}}
 
@@ -646,3 +648,79 @@ def test_approved_request_is_live_with_status_and_claim_blocks_deny():
         mgr.deny(other.request_id)
     mgr.release_claim(other.request_id)
     assert mgr.deny(other.request_id).status == DENIED
+
+
+def test_expired_terminal_history_is_pollable_and_bounded(monkeypatch):
+    import compute_mcp.enrollment as enrollment_module
+
+    class Clock:
+        now = 1000.0
+
+        @classmethod
+        def time(cls):
+            return cls.now
+
+    monkeypatch.setattr(enrollment_module, "time", Clock)
+    mgr = EnrollmentManager(ttl=10.0, max_pending=2)
+    first, first_secret = mgr.create("first", (), None, None)
+    Clock.now = 1001.0
+    second, second_secret = mgr.create("second", (), None, None)
+    Clock.now = 1012.0
+    got = mgr.get(first.request_id, first_secret)
+    assert got.status == "expired"
+    assert got.token is None
+    assert mgr.get_by_id(second.request_id).status == "expired"
+    assert mgr.get(second.request_id, second_secret).status == "expired"
+    assert mgr.list_pending() == []
+    # Expired history is bounded: a new live request evicts the oldest
+    # terminal entry while the newest expired status remains pollable.
+    Clock.now = 1013.0
+    mgr.create("third", (), None, None)
+    with pytest.raises(EnrollmentError):
+        mgr.get(first.request_id, first_secret)
+    assert mgr.get(second.request_id, second_secret).status == "expired"
+    assert len(mgr._requests) <= 2
+
+
+def test_reapproval_of_approved_or_consumed_preserves_grants_and_claim():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("ci", ("rosi",), None, None)
+    original_access = {"rosi": {"max-jobs": 1}}
+    original_limits = {"rosi-site": {"max-active-jobs": 1}}
+    mgr.approve(
+        pending.request_id,
+        access=original_access,
+        resource_limits=original_limits,
+    )
+    token = pending.token
+    assert token
+    # Simulate an in-flight denial reservation; re-approval must not release it.
+    assert mgr.begin_deny(pending.request_id) is pending
+    assert pending.request_id in mgr._claimed
+    with pytest.raises(EnrollmentError):
+        mgr.approve(
+            pending.request_id,
+            access={"rosi": {"max-jobs": 9}},
+            resource_limits={"rosi-site": {"max-active-jobs": 9}},
+        )
+    assert pending.status == APPROVED
+    assert pending.token == token
+    assert pending.access == original_access
+    assert pending.resource_limits == original_limits
+    assert pending.request_id in mgr._claimed
+    mgr.abort_deny(pending.request_id)
+    assert pending.request_id not in mgr._claimed
+
+    assert mgr.consume(pending) == token
+    assert pending.status == "consumed"
+    with pytest.raises(EnrollmentError):
+        mgr.approve(
+            pending.request_id,
+            access={"rosi": {"max-jobs": 9}},
+            resource_limits={"rosi-site": {"max-active-jobs": 9}},
+        )
+    assert pending.status == "consumed"
+    assert pending.token is None
+    assert pending.access == original_access
+    assert pending.resource_limits == original_limits
+    assert pending.request_id not in mgr._claimed
