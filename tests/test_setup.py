@@ -4521,6 +4521,84 @@ def test_v2_commented_test_policy_uses_site_defaults_and_uncomments(tmp_path):
     assert test_policy.max_time_minutes == 240
 
 
+def test_v2_provision_env_rejects_whitespace_only_entries():
+    from compute_mcp.setup import render_v2_queue_block
+
+    for bad in ("   ", " \t "):
+        profile = QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            provision_env_login=("ok", bad),
+        )
+        with pytest.raises(ConfigError, match="entries must be"):
+            render_v2_queue_block("rosi", profile)
+
+
+def test_v2_queue_allocation_max_nodes_enforces_global_limit(tmp_path):
+    from compute_mcp.setup import render_v2_queue_block
+
+    def profile(max_nodes):
+        return QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            max_nodes=max_nodes,
+            max_gpus_per_node=4,
+            max_cpus_per_node=16,
+            max_mem_per_node="32000M",
+            max_time="04:00:00",
+            default_time="00:30:00",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            allocation_max_nodes=max_nodes,
+        )
+
+    with pytest.raises(
+        ConfigError, match="must not exceed 100000"
+    ):
+        render_v2_queue_block("rosi", profile(100001))
+    block = render_v2_queue_block("rosi", profile(100000))
+    assert "max-nodes = 100000" in block
+
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        use_slurm=True,
+        node_cpus=16,
+        node_gpus=4,
+        node_memory="32000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=100000,
+        sbatch_time="01:00:00",
+        resource_pool="rosi-site",
+        default_queue="gpu",
+        queue_profiles=(profile(100000),),
+        config_version=2,
+    )
+    cfg, _ = _write_and_load(tmp_path, answers)
+    queued = cfg.policy_snapshot.targets["rosi"].queues["gpu"]
+    assert queued.allocation.max_nodes == 100000
+
+
 def test_bootstrap_v2_commented_presets_and_grant_uncomment_and_load(tmp_path):
     quiet = lambda *args, **kwargs: None
     config_path = tmp_path / "config.toml"

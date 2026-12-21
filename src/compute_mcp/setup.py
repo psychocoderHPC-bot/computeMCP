@@ -46,6 +46,7 @@ from .config import (
     CONTAINER_USER_RE,
     DISCOVERY_FIELDS,
     INSPECT_OPERATIONS,
+    MAX_ALLOCATION_NODES,
     MULTI_NODE_MODES,
     OPERATOR_TOKEN_NAME,
     ROOT_MODES,
@@ -2043,6 +2044,8 @@ def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
             or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
         ):
             raise ConfigError(f"{what} entries must be non-empty single-line strings")
+        if not value.strip():
+            raise ConfigError(f"{what} entries must be non-empty single-line strings")
         rendered.append(value)
     return rendered
 
@@ -2339,15 +2342,16 @@ def render_v2_queue_block(
             )
             alloc_active.add("multi-node")
         if profile.allocation_max_nodes is not None:
-            alloc_lines.append(
-                "max-nodes = "
-                + str(
-                    _validate_positive_int(
-                        profile.allocation_max_nodes,
-                        f"queue {alias!r} allocation.max-nodes",
-                    )
-                )
+            allocation_max_nodes = _validate_positive_int(
+                profile.allocation_max_nodes,
+                f"queue {alias!r} allocation.max-nodes",
             )
+            if allocation_max_nodes > MAX_ALLOCATION_NODES:
+                raise ConfigError(
+                    f"queue {alias!r} allocation.max-nodes must not exceed "
+                    f"{MAX_ALLOCATION_NODES}"
+                )
+            alloc_lines.append(f"max-nodes = {allocation_max_nodes}")
             alloc_active.add("max-nodes")
         if profile.allocation_default_gpus is not None:
             alloc_lines.append(
