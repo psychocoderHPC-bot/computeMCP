@@ -1440,6 +1440,39 @@ def test_legacy_builder_payloads_unchanged_when_v2_arguments_omitted():
     assert build_sbatch_test_body(queue="short") == {"queue": "short"}
 
 
+def test_zero_gpu_override_accepts_cpu_only_and_rejects_bad_counts():
+    from compute_mcp.slurm_cli import (
+        InterfaceError,
+        build_draft_body,
+        build_plan_body,
+        build_sbatch_test_body,
+    )
+    from compute_mcp.slurm_policy import PolicyError
+
+    assert build_sbatch_test_body(
+        queue="short", overrides={"gpus-per-node": 0}
+    ) == {"queue": "short", "overrides": {"gpus-per-node": 0}}
+    assert build_plan_body(overrides={"gpus-per-node": 0}) == {
+        "set": {"gpus-per-node": 0}
+    }
+    assert build_draft_body(
+        "cpu", "rosi-cpu", overrides={"gpus-per-node": 0}
+    ) == {
+        "partition": "cpu",
+        "name": "rosi-cpu",
+        "overrides": {"gpus-per-node": 0},
+    }
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises((InterfaceError, PolicyError)) as excinfo:
+            build_sbatch_test_body(queue="short", overrides=bad)
+        assert excinfo.value.code == "invalid_request"
+
+
 def test_render_inspection_page_diagnose_includes_stale_column():
     from compute_mcp.slurm_cli import render_inspection_page
 

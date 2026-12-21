@@ -890,6 +890,92 @@ async def test_empty_stubs_two_empty_entries_distinct_and_guesses_fail_closed(tm
     assert_no_job_records(env.store)
 
 
+async def test_zero_gpu_override_direct_cpu_only_test_and_gpu_rejection(tmp_path):
+    parsed = validate_sbatch_test_request(
+        {"queue": "q-v100", "overrides": {"gpus-per-node": 0}}
+    )
+    assert parsed["overrides"] == {"gpus-per-node": 0}
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises(PolicyError) as excinfo:
+            validate_sbatch_test_request({"queue": "q-v100", "overrides": bad})
+        assert excinfo.value.code == "invalid_request"
+
+    cpu_raw = base_v2_raw()
+    queue = cpu_raw["targets"]["rosi"]["queues"]["q-v100"]
+    queue["node"] = {"cpus": 48, "gpus": 0, "memory": "300000M"}
+    queue["limits"].update(
+        {
+            "gpus-per-node": 0,
+            "cpus-per-node": 48,
+            "mem-per-node": "300000M",
+        }
+    )
+    queue["allocation"] = {
+        "single-node": "cpu-proportional",
+        "multi-node": "full",
+        "max-nodes": 2,
+    }
+    for env_table in queue["environments"].values():
+        env_table.pop("gpus-per-node", None)
+        env_table["gpus"] = []
+        env_table["cpus-per-node"] = 16
+        env_table["mem-per-node"] = "75000M"
+        env_table["walltime"] = "00:20:00"
+    env = make_v2_env(tmp_path / "cpu", raw=cpu_raw)
+    passed = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        overrides={"gpus-per-node": 0},
+        now=env.clock.now(),
+    )
+    assert passed.status == "passed"
+    assert passed.submitted is False
+    assert env.helper.test_only_requests == 1
+    assert env.helper.requests[0]["constraints"]["gpus_per_node"] == 0
+    assert env.helper.requests[0]["constraints"]["cpus_per_node"] == 16
+
+    calls_before = env.helper.test_only_requests
+    for bad in (
+        {"gpus-per-node": -1},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises(PolicyError):
+            await env.service.test_queue(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "q-v100",
+                environment="development",
+                overrides=bad,
+                now=env.clock.now(),
+            )
+    assert env.helper.test_only_requests == calls_before
+
+    gpu_env = make_v2_env(tmp_path / "gpu")
+    gpu_calls_before = gpu_env.helper.test_only_requests
+    with pytest.raises(PolicyError) as gpu_zero:
+        await gpu_env.service.test_queue(
+            gpu_env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            environment="development",
+            overrides={"gpus-per-node": 0},
+            now=gpu_env.clock.now(),
+        )
+    assert gpu_zero.value.code == "plan_invalid"
+    assert gpu_env.helper.test_only_requests == gpu_calls_before
+
+
 # ---------------------------------------------------------------------------
 # Stub test grants and activation
 # ---------------------------------------------------------------------------

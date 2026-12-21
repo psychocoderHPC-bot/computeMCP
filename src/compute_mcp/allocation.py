@@ -180,6 +180,12 @@ def _positive_int(value: Any, where: str) -> int:
     return value
 
 
+def _non_negative_int(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"{where} must be a non-negative integer")
+    return value
+
+
 def _target_is_managed_target(target: TargetConfig) -> bool:
     """Whether the target uses the managed gateway/helper submission path."""
     policy = getattr(target, "slurm_policy", None)
@@ -518,8 +524,10 @@ def _parse_overrides(target: TargetConfig, overrides: Mapping[str, Any] | None) 
             )
         if key == "nodes":
             parsed[key] = _positive_int(value, "--set nodes")
-        elif key in ("gpus-per-node", "cpus-per-node"):
-            parsed[key] = _positive_int(value, f"--set {key}")
+        elif key == "gpus-per-node":
+            parsed[key] = _non_negative_int(value, "--set gpus-per-node")
+        elif key == "cpus-per-node":
+            parsed[key] = _positive_int(value, "--set cpus-per-node")
         elif key == "mem-per-node":
             parse_memory_mib(value, where="--set mem-per-node")
             parsed[key] = value
@@ -550,9 +558,21 @@ class MergedPlanInputs:
     cleared: tuple[str, ...]
 
 
-def _normalize_plan_value(key: str, value: Any, *, where: str) -> Any:
-    if key in ("nodes", "gpus-per-node", "cpus-per-node"):
-        return _positive_int(value, f"{where} {key}")
+def _normalize_plan_value(
+    key: str,
+    value: Any,
+    *,
+    where: str,
+    allow_zero_gpus: bool = False,
+) -> Any:
+    if key == "nodes":
+        return _positive_int(value, f"{where} nodes")
+    if key == "gpus-per-node":
+        if allow_zero_gpus:
+            return _non_negative_int(value, f"{where} gpus-per-node")
+        return _positive_int(value, f"{where} gpus-per-node")
+    if key == "cpus-per-node":
+        return _positive_int(value, f"{where} cpus-per-node")
     if key == "mem-per-node":
         return parse_memory_mib_exact(value, where=f"{where} {key}")
     if key == "mode":
@@ -584,6 +604,7 @@ def _normalize_plan_layer(
     layer_name: str,
     allowed_keys: tuple[str, ...],
     skip_none: bool = True,
+    allow_zero_gpus: bool = False,
 ) -> dict[str, Any]:
     if layer is None:
         return {}
@@ -599,7 +620,10 @@ def _normalize_plan_layer(
         if value is None and skip_none:
             continue
         normalized[key] = _normalize_plan_value(
-            key, value, where=layer_name
+            key,
+            value,
+            where=layer_name,
+            allow_zero_gpus=allow_zero_gpus,
         )
     return normalized
 
@@ -687,6 +711,7 @@ def merge_plan_defaults(
         layer_name="--set",
         allowed_keys=OVERRIDE_KEYS,
         skip_none=False,
+        allow_zero_gpus=True,
     )
     _validate_default_layer(queue_layer, layer_name="queue defaults")
     _validate_default_layer(
@@ -994,7 +1019,9 @@ def merge_preset_locks_into_request(
                 continue
             result[key] = normalized
         else:
-            result[key] = _normalize_plan_value(key, value, where="--set")
+            result[key] = _normalize_plan_value(
+                key, value, where="--set", allow_zero_gpus=True
+            )
 
     for key in OVERRIDE_KEYS:
         if key not in normalized_locks:
@@ -1149,6 +1176,13 @@ def compute_plan(
     )
     if capacity_gpus is not None and capacity_gpus == 0:
         capacity_gpus = None
+    if gpus == 0 and (
+        node is None or (node.gpus is not None and node.gpus > 0)
+    ):
+        raise ConfigError(
+            f"target {target.name!r}: requested 0 GPUs per node is only "
+            "valid for a CPU-only allocation"
+        )
 
     if policy == "gpu-proportional":
         # Resolve the requested GPU count per node (default: one GPU).

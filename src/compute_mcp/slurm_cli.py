@@ -503,7 +503,8 @@ def build_plan_body(
     The override key stays ``set`` so gateway payloads keep the closed set
     field when overrides are present.  ``queue``, ``environment`` and
     ``walltime`` select a managed config v2 queue and environment on the
-    target.
+    target.  ``gpus-per-node = 0`` is preserved as a structurally valid
+    CPU-only request; the gateway performs preset lock and range checks.
 
     ``supplied`` carries the caller's authoritative set of explicitly supplied
     field names (for example from MCP presence-aware argument models).  A

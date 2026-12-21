@@ -940,7 +940,16 @@ def _normalize_overrides(overrides: object) -> dict[str, object]:
             raise _invalid("unsupported override field")
         value = overrides[key]
         if key in ("nodes", "gpus-per-node", "cpus-per-node"):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _invalid(f"override {key!r} must be an integer")
+            if key == "gpus-per-node":
+                # Zero is structurally valid for CPU-only hardware/presets;
+                # the planner/gateway decides whether the plan is CPU-only.
+                if value < 0:
+                    raise _invalid(
+                        "override 'gpus-per-node' must be a non-negative integer"
+                    )
+            elif value <= 0:
                 raise _invalid(f"override {key!r} must be a positive integer")
             normalized[key] = value
         elif key == "mem-per-node":

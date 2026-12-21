@@ -1014,6 +1014,23 @@ def test_default_nodes_emission():
     assert "--nodes=1" in sbatch
 
 
+def test_zero_gpu_override_requires_known_cpu_only_node():
+    with pytest.raises(ConfigError, match="CPU-only"):
+        compute_plan(make_target(node=None), {"gpus-per-node": 0})
+    with pytest.raises(ConfigError, match="CPU-only"):
+        compute_plan(make_slurm_target(), {"gpus-per-node": 0})
+    cpu_node = NodeConfig(cpus=16, memory="64000M")
+    plan = compute_plan(
+        make_target(
+            node=cpu_node,
+            alloc=AllocationConfig(single_node="cpu-proportional"),
+        ),
+        {"gpus-per-node": 0},
+    )
+    assert plan.gpus_per_node == 0
+    assert plan.cpus_per_node == 16
+
+
 def test_default_gpus_emission():
     target = make_slurm_target()
     plan = compute_plan(target)

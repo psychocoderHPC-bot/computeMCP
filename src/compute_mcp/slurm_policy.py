@@ -2474,7 +2474,12 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
         if key in ("nodes", "gpus-per-node", "cpus-per-node"):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise _invalid_request(f"override {key!r} must be an integer")
-            if value <= 0:
+            if key == "gpus-per-node":
+                if value < 0:
+                    raise PlanInvalid(
+                        "override 'gpus-per-node' must be a non-negative integer"
+                    )
+            elif value <= 0:
                 raise PlanInvalid(f"override {key!r} must be positive")
             if value > MAX_POLICY_COUNT:
                 raise PlanInvalid(f"override {key!r} is out of range")
@@ -2745,7 +2750,12 @@ def _prepare_alias_request_inputs(
             if key in ("nodes", "gpus-per-node", "cpus-per-node"):
                 if isinstance(primary, bool) or not isinstance(primary, int):
                     raise _invalid_request(f"override {key!r} must be an integer")
-                if primary <= 0:
+                if key == "gpus-per-node":
+                    if primary < 0:
+                        raise PlanInvalid(
+                            "override 'gpus-per-node' must be a non-negative integer"
+                        )
+                elif primary <= 0:
                     raise PlanInvalid(f"override {key!r} must be positive")
                 if primary > MAX_POLICY_COUNT:
                     raise PlanInvalid(f"override {key!r} is out of range")
