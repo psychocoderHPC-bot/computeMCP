@@ -171,9 +171,16 @@ fi
 redact_live_tokens() {
     local root="$LIVE_LOGS"
     [ -d "$root" ] || return 0
+    # sshd/MariaDB/Munge and copied state files may be owned by daemon users
+    # (or root) with mode 0600/0400; make the log tree readable before scanning
+    # and rewrites. The route-owned log directory still permits atomic replace.
+    sudo find "$root" -type d -exec chmod a+rx {} + 2>/dev/null || true
+    sudo find "$root" -type f -exec chmod a+r {} + 2>/dev/null || true
     if ! "$PYTHON_BIN" "${SCRIPT_DIR}/redact_tokens.py" "$root"; then
         log "ERROR: token redaction failed; deleting log artifacts to prevent secret leakage"
-        find "$root" -type f -delete 2>/dev/null || true
+        sudo find "$root" -type f -delete 2>/dev/null \
+            || find "$root" -type f -delete 2>/dev/null \
+            || true
         return 1
     fi
 }
