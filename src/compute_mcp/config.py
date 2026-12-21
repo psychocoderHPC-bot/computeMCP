@@ -973,8 +973,17 @@ def _manual_layout_nodes(options: Mapping[str, Any]) -> int | None:
             return raw
         if isinstance(raw, str):
             text = raw.strip()
-            if text.isdigit() and int(text) > 0:
-                return int(text)
+            if text.isdigit():
+                if not text.isascii():
+                    raise ConfigError(
+                        f"slurm {key} must be a positive ASCII integer "
+                        f"(got {raw!r})"
+                    )
+                if len(text) > 128:
+                    raise ConfigError(f"slurm {key} is out of range")
+                value = int(text)
+                if value > 0:
+                    return value
         return None
     return None
 

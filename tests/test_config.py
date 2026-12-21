@@ -2900,6 +2900,27 @@ def test_canonical_v2_fixture_loads():
     assert cfg.targets["site"].slurm_policy.queues["q1"].partition == "p1"
 
 
+@pytest.mark.parametrize("nodes_value", ("\u00b2", "\u0663"))
+def test_canonical_load_rejects_unicode_digit_manual_nodes(nodes_value):
+    raw = _canonical_v2_raw()
+    sbatch = raw["targets"]["site"]["slurm"]["sbatch"]
+    del sbatch["ntasks-per-node"]
+    sbatch["ntasks"] = 1
+    sbatch["nodes"] = nodes_value
+    with pytest.raises(ConfigError, match="positive ASCII integer"):
+        parse_config(raw)
+
+
+def test_canonical_load_rejects_long_ascii_digit_manual_nodes():
+    raw = _canonical_v2_raw()
+    sbatch = raw["targets"]["site"]["slurm"]["sbatch"]
+    del sbatch["ntasks-per-node"]
+    sbatch["ntasks"] = 1
+    sbatch["nodes"] = "9" * 5000
+    with pytest.raises(ConfigError, match="out of range"):
+        parse_config(raw)
+
+
 @pytest.mark.parametrize(
     "value",
     [
