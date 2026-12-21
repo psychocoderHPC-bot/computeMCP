@@ -460,7 +460,9 @@ class Stream:
         self._wake.set()
         self._mux._maybe_finalize(self)
 
-    def _receive_reset(self, reason: str) -> None:
+    def _receive_reset(
+        self, reason: str, *, open_exc: Exception | None = None
+    ) -> None:
         if self._reset:
             return
         self._reset = True
@@ -469,6 +471,9 @@ class Stream:
         self._send_bytes = 0
         self._space.set()
         self._wake.set()
+        future = self._open_future
+        if future is not None and not future.done():
+            future.set_exception(open_exc or StreamReset(reason))
         self._mux._maybe_finalize(self, force=True)
 
 
@@ -703,7 +708,10 @@ class Multiplexer:
             return
         self._closing = True
         for stream in list(self._streams.values()):
-            stream._receive_reset("multiplexer closed")
+            stream._receive_reset(
+                "multiplexer closed",
+                open_exc=ConnectionClosed("multiplexer closed"),
+            )
         self._streams.clear()
         self.stats.open_streams = 0
         await self._close_transport("multiplexer closed")
@@ -1185,16 +1193,16 @@ class Multiplexer:
         body = _parse_json(frame.payload)
         stream_id = _require_int(body, "stream_id", minimum=1)
         job_id = body.get("job_id")
-        if job_id is not None and not isinstance(job_id, str):
-            raise ProtocolError("OPEN job_id must be a string")
         endpoint = body.get("endpoint")
-        if endpoint is not None and not isinstance(endpoint, str):
-            raise ProtocolError("OPEN endpoint must be a string")
         raw_kind = body.get("kind")
         request_id = body.get("request_id")
         kind = raw_kind
         error: str | None = None
-        if not isinstance(kind, str) or kind not in (
+        if job_id is not None and not isinstance(job_id, str):
+            error = "invalid_request"
+        elif endpoint is not None and not isinstance(endpoint, str):
+            error = "invalid_request"
+        elif not isinstance(kind, str) or kind not in (
             {RELAY_STREAM_KIND} | TYPED_OPERATIONS
         ):
             error = "unsupported_operation"
@@ -1211,9 +1219,7 @@ class Multiplexer:
             elif endpoint is not None:
                 error = "invalid_request"
         else:
-            if endpoint is not None and not isinstance(endpoint, str):
-                error = "invalid_request"
-            elif request_id is not None and not isinstance(request_id, str):
+            if request_id is not None and not isinstance(request_id, str):
                 error = "invalid_request"
         if error is not None:
             # Isolatable rejection: the connection and unrelated streams
@@ -1289,9 +1295,9 @@ class Multiplexer:
             return
         self._streams.pop(stream_id, None)
         self.stats.open_streams = len(self._streams)
-        stream._receive_reset(f"open rejected: {reason}")
         if not future.done():
             future.set_exception(OpenError(str(reason)))
+        stream._receive_reset(f"open rejected: {reason}")
 
     def _handle_credit(self, frame: Frame) -> None:
         if frame.stream_id != CONTROL_STREAM_ID:
@@ -1401,7 +1407,9 @@ class Multiplexer:
             if not future.done():
                 future.set_exception(ConnectionClosed(message))
         for stream in list(self._streams.values()):
-            stream._receive_reset(message)
+            stream._receive_reset(
+                message, open_exc=ConnectionClosed(message)
+            )
         self._streams.clear()
         self.stats.open_streams = 0
         current = asyncio.current_task()
