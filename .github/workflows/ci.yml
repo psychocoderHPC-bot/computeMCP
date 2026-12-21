@@ -186,6 +186,7 @@ jobs:
             tests/test_bundle_v2.py \
             tests/test_capability_gates.py \
             tests/test_docker_device_args_offline.py \
+            tests/test_docker_host_identity.py \
             tests/test_environment_deployment.py \
             tests/test_environments.py \
             tests/test_fake_slurm.py \
@@ -193,6 +194,7 @@ jobs:
             tests/test_handshake.py \
             tests/test_host_keys.py \
             tests/test_inspect_binding_projection.py \
+            tests/test_live_stack_helpers.py \
             tests/test_managed_binding_helpers.py \
             tests/test_minimal_target_add.py \
             tests/test_mux_helper.py \
