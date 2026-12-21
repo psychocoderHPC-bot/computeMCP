@@ -3186,3 +3186,45 @@ async def test_test_only_rate_limiter_uses_exact_request_snapshot(tmp_path):
             now=queue_env.clock.now() + 2,
         )
     assert queue_limited.value.code == "rate_limited"
+
+
+async def test_container_capabilities_still_require_test_only_gates(tmp_path):
+    env = make_v2_env(tmp_path, capabilities=frozenset({"TEST_ONLY"}))
+    result = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now(),
+    )
+    assert result.status == "unsupported"
+    assert [dict(entry) for entry in result.diagnostics] == [
+        {"code": "unsupported_capability"}
+    ]
+    assert env.helper.test_only_requests == 0
+
+
+async def test_min_interval_attempt_key_is_scoped_per_target(tmp_path):
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["test"]["min-interval-seconds"] = 15
+    second = copy.deepcopy(raw["targets"]["rosi"])
+    second["ssh_targets"] = ["rosi-two"]
+    raw["targets"]["rosi-two"] = second
+    raw["clients"]["alpaka"]["access"]["rosi-two"] = copy.deepcopy(
+        raw["clients"]["alpaka"]["access"]["rosi"]
+    )
+    env = make_v2_env(tmp_path, raw=raw)
+    first = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "q-v100", now=env.clock.now() + 1
+    )
+    assert first.status == "passed"
+    with pytest.raises(PolicyError) as throttled:
+        await env.service.test_queue(
+            env.snapshot, "alpaka", "rosi", "q-v100", now=env.clock.now() + 2
+        )
+    assert throttled.value.code == "rate_limited"
+    other = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi-two", "q-v100", now=env.clock.now() + 2
+    )
+    assert other.status == "passed"

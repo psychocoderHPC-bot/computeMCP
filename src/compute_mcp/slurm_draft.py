@@ -3769,18 +3769,18 @@ async def _capability_allows_test_async(
         except TypeError:
             return False, None
         ops_ok = "TEST_ONLY" in values or "test" in values
-        return ops_ok, None
-    for attr in ("operations", "capabilities"):
-        candidate = _json_attr(caps, attr, None)
-        if candidate is None:
-            continue
-        try:
-            values = set(candidate)
-        except TypeError:
-            continue
-        if "TEST_ONLY" in values or "test" in values:
-            ops_ok = True
-            break
+    else:
+        for attr in ("operations", "capabilities"):
+            candidate = _json_attr(caps, attr, None)
+            if candidate is None:
+                continue
+            try:
+                values = set(candidate)
+            except TypeError:
+                continue
+            if "TEST_ONLY" in values or "test" in values:
+                ops_ok = True
+                break
     if not ops_ok:
         return False, None
     # Typed TEST_ONLY depends on stdout/stderr separation and the documented
@@ -3836,7 +3836,7 @@ def validate_sbatch_test_request(body: object) -> dict[str, object]:
             raise _invalid("draft test request has unsupported fields")
         draft_id = body.get("draft_id")
         revision = body.get("revision")
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _invalid("invalid draft_id")
         if (
             isinstance(revision, bool)
@@ -3856,7 +3856,10 @@ def validate_sbatch_test_request(body: object) -> dict[str, object]:
         raise _invalid("invalid queue alias") from exc
     environment = _validate_environment_selector(body.get("environment"))
     walltime, _minutes = _parse_walltime(body.get("walltime"))
-    overrides = _normalize_overrides(body.get("overrides"))
+    try:
+        overrides = _normalize_overrides(body.get("overrides"))
+    except PlanInvalid as exc:
+        raise _invalid(str(exc)) from exc
     result: dict[str, object] = {
         "mode": "queue",
         "queue": queue,
@@ -3896,9 +3899,9 @@ def _atomic_write_json_file(path: Path, payload: Mapping[str, object], *, mode: 
     _fsync_dir(path.parent)
 
 
-def _attempt_key(principal: str, partition: str) -> str:
+def _attempt_key(principal: str, target: str, partition: str) -> str:
     return hashlib.sha256(
-        f"{principal}\x1f{partition}".encode("utf-8")
+        f"{principal}\x1f{target}\x1f{partition}".encode("utf-8")
     ).hexdigest()
 
 
@@ -4556,7 +4559,7 @@ class SlurmDraftService:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not isinstance(principal, str) or not principal.strip():
             raise _invalid("principal must be a non-empty string")
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _draft_not_found()
         record = self._store.load(draft_id)
         if record is None or record.get("principal") != principal:
@@ -5051,7 +5054,7 @@ class SlurmDraftService:
                     previous_revision = prev_rev_raw
             else:
                 raise _invalid("previous must be a draft id or reference object")
-            if not _DRAFT_ID_RE.match(previous_id):
+            if not _DRAFT_ID_RE.fullmatch(previous_id):
                 raise _draft_not_found()
             with self._store.locked():
                 prev_record = self._store.load(previous_id)
@@ -5655,7 +5658,7 @@ class SlurmDraftService:
         distinguish hidden drafts.
         """
         self._now(now)
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _draft_not_found()
         try:
             with self._store.locked():
@@ -6072,7 +6075,7 @@ class SlurmDraftService:
                     "test_attempts_exhausted",
                     "draft scheduler test attempt budget exhausted",
                 )
-            last_key = _attempt_key(principal, partition)
+            last_key = _attempt_key(principal, target, partition)
             last = ledger["last"].get(last_key)
             if last is not None and when - last < min_interval:
                 retry = math.ceil(min_interval - (when - last))
@@ -6290,7 +6293,7 @@ class SlurmDraftService:
         pool_id = target_policy.resource_pool
         with self._store.locked():
             ledger = self._store.load_attempts()
-            last_key = _attempt_key(principal, plan.partition)
+            last_key = _attempt_key(principal, target, plan.partition)
             last = ledger["last"].get(last_key)
             if last is not None and when - last < min_interval:
                 retry = math.ceil(min_interval - (when - last))
