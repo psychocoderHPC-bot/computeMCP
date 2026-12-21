@@ -348,7 +348,7 @@ class TargetAnswers:
     container_user: str | None = None
     host_key_sha256: str | None = None
     route_host_key_sha256: str | None = None
-    host_key_check: str = "on"
+    host_key_check: str = "off"
     host_key_algorithms: tuple[str, ...] = ()
     known_hosts: str | None = None
     proxy_jump: str | None = None
@@ -1129,7 +1129,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
         "optional pin for the login/route host key",
     ),
     ("host_key_algorithms", ["ssh-ed25519"], "accepted endpoint host-key algorithms"),
-    ("host_key_check", "on", "on requires a pin; accept-new trusts first key; off disables"),
+    ("host_key_check", "off", "off disables verification; on requires a pin; accept-new trusts first key"),
     ("known_hosts", "", "known_hosts path; empty uses the local default"),
     ("connect_mode", "shared", "shared multiplexes; dedicated opens one connection per session"),
     ("job_transport", "direct", "direct reuses the route; mux uses one helper channel"),
@@ -2826,6 +2826,9 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
         lines.append(
             f"route_host_key_sha256 = {_toml_str(answers.route_host_key_sha256)}"
         )
+    # The config default is "off"; an inspection-only minimal target keeps the
+    # explicit fail-closed "on" policy for a future container endpoint.
+    lines.append('host_key_check = "on"')
     if answers.interactive_auth:
         lines.append("interactive_auth = true")
     if answers.auto_connect:
@@ -2841,6 +2844,7 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
         "user",
         "client_key",
         "route_host_key_sha256",
+        "host_key_check",
         "interactive_auth",
         "auto_connect",
         "transport",
@@ -2975,7 +2979,7 @@ def render_target_block(
         lines.append(
             f"route_host_key_sha256 = {_toml_str(answers.route_host_key_sha256)}"
         )
-    if answers.host_key_check != "on":
+    if answers.host_key_check != "off":
         lines.append(f'host_key_check = {_toml_str(answers.host_key_check)}')
     if answers.host_key_algorithms:
         lines.append(
@@ -3028,7 +3032,7 @@ def render_target_block(
             ("agent_path", bool(answers.agent_path)),
             ("host_key_sha256", bool(answers.host_key_sha256)),
             ("route_host_key_sha256", bool(answers.route_host_key_sha256)),
-            ("host_key_check", answers.host_key_check != "on"),
+            ("host_key_check", answers.host_key_check != "off"),
             ("host_key_algorithms", bool(answers.host_key_algorithms)),
             ("known_hosts", bool(answers.known_hosts)),
             ("proxy_jump", bool(answers.proxy_jump)),
@@ -4109,6 +4113,7 @@ def collect_target(
             '["ssh-ed25519"].'
         )
     else:
+        answers.host_key_check = "on"
         answers.host_key_sha256 = host_key
         algorithms = wizard.ask(
             "Host-key algorithms",

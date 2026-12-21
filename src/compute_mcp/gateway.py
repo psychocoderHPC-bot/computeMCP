@@ -5323,12 +5323,16 @@ class Gateway:
 
         The route target is never mutated: ``user`` (the login account),
         ``route_host_key_sha256`` and every route field stay untouched.  Only
-        the container account and container host-key pin come from this job's
-        verified frozen deployment identity.  A pending-trust job (no frozen
-        pin yet) fails closed with ``pending_trust``; a record cluster that
-        conflicts with a configured route policy cluster fails closed with
-        ``cluster_mismatch``; it never falls back to a target-level current
-        pin/``host_key_check='off'`` or another job's credentials.
+        the container account and container host-key trust come from this
+        job's verified frozen deployment identity.  A frozen
+        ``host_key_check = "off"`` with no environment pin disables container
+        host-key verification for that job; an explicit frozen pin still wins
+        and forces verification on.  A pending-trust job (no frozen pin and no
+        frozen opt-out) fails closed with ``pending_trust``; a record cluster
+        that conflicts with a configured route policy cluster fails closed with
+        ``cluster_mismatch``.  It never falls back to a target-level current
+        pin, ``known_hosts``, or a later ``host_key_check='off'`` change, or to
+        another job's credentials.
         """
         base = self._target(record.target)
         if not self._is_canonical_v2_target(record.target):
@@ -5351,8 +5355,19 @@ class Gateway:
             or container_user == "root"
         ):
             raise JobNotReady(record.job_id, "identity_mismatch")
+        policy = identity.get("host_key_check", "on")
+        if policy not in ("on", "off", "accept-new"):
+            raise JobNotReady(record.job_id, "identity_mismatch")
         pin = identity.get("host_key_sha256")
         if pin is None or pin == "":
+            if policy == "off":
+                return dataclasses.replace(
+                    base,
+                    container_user=container_user,
+                    host_key_sha256=None,
+                    host_key_check="off",
+                    known_hosts=None,
+                )
             raise JobNotReady(record.job_id, "pending_trust")
         if not isinstance(pin, str) or not re.match(
             r"^SHA256:[A-Za-z0-9+/=_-]{8,}$", pin

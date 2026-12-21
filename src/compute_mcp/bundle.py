@@ -824,6 +824,8 @@ def environment_deployment_identity(
         "shared_home": layout.shared_home,
         "container_key": environment_container_key(deployment_id),
     }
+    if target.host_key_check == "off":
+        identity["host_key_check"] = "off"
     return types.MappingProxyType(identity)
 
 

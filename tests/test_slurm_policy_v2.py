@@ -2454,6 +2454,33 @@ def test_managed_submission_only_sbatch_option_rejected_at_preview(option):
         assert "managed renderer" in excinfo.value.safe_message
 
 
+def test_deployment_identity_freezes_target_off_policy_and_default_omits_it():
+    _cfg, snapshot, target = _fixture()
+    profile = snapshot.targets["rosi"].queues["gpu-v100"]
+    base_identity = deployment_identity_for(target, profile, "development")
+    base_digest = deployment_digest_for(target, profile, "development")
+    assert "host_key_check" not in base_identity
+
+    off_target = _with_target_field(_make_target(), host_key_check="off")
+    off_identity = deployment_identity_for(off_target, profile, "development")
+    off_digest = deployment_digest_for(off_target, profile, "development")
+    assert off_identity["host_key_check"] == "off"
+    assert off_identity["host_key_sha256"] == base_identity["host_key_sha256"]
+    assert off_digest != base_digest
+
+    # The process default is off: a target built without host_key_check freezes
+    # the opt-out just like an explicit off value.
+    default_value = TargetConfig.__dataclass_fields__["host_key_check"].default
+    assert default_value == "off"
+    default_target = dataclasses.replace(target, host_key_check=default_value)
+    assert (
+        deployment_identity_for(
+            default_target, profile, "development"
+        )["host_key_check"]
+        == "off"
+    )
+
+
 def test_host_home_and_clean_home_rotate_policy_revision_and_deployment_digest():
     _cfg, snapshot, target = _fixture()
     profile = snapshot.targets["rosi"].queues["gpu-v100"]

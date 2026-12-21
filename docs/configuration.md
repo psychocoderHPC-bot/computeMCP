@@ -438,11 +438,14 @@ operators use everywhere (ACLs, `computeMCP_targets()`, `--system` allow-lists,
 `container_user` appears in plan, preview and draft outputs because it affects
 runtime behavior; true secrets such as private keys, tokens, host pins and
 protected paths remain sanitized or redacted. For canonical config v2 managed
-jobs, the resolved account and host-key pin are frozen in the deployment
-identity at admission and used to build one job-specific dial target for both
-direct and mux paths; an old job never falls back to the current target/global
-account or pin. Missing pins fail closed (`pending_trust`), identity mismatch
-with `identity_mismatch`, and configured route-cluster drift with
+jobs, the resolved account and container host-key trust are frozen in the
+deployment identity at admission and used to build one job-specific dial target
+for both direct and mux paths; an old job never falls back to the current
+target/global account or policy. An explicit pin always verifies; otherwise the
+target's `host_key_check` policy is frozen, with the default `"off"` disabling
+verification and `"on"`/`"accept-new"` failing pinless jobs closed
+(`pending_trust`). Identity mismatch fails with `identity_mismatch`, and
+configured route-cluster drift with
 `cluster_mismatch` (per-job dial 409 / refused attach; unset route cluster or
 null record cluster allowed). `cluster_id` scopes `sacct` accounting and
 `own_associations`; it never threads through `sinfo`/`squeue` discovery,
@@ -468,11 +471,11 @@ closed.
 | `client_key` | optional | string | Container private-key path on the gateway. A bundle requires this or `client_public_key`. Route authentication uses the SSH alias identities, never this key. The container dial offers only this key: the agent of `SSH_AUTH_SOCK` is not offered, and an opted-in `agent_path` only signs for this key. The agent is never forwarded to the container. | e.g. `"~/.ssh/computemcp_ed25519"` | not set |
 | `client_public_key` | optional | string | Public-key path selecting the container agent identity and supplying bundle `authorized_keys`. | e.g. `"~/.ssh/computemcp_ed25519.pub"` | not set |
 | `agent_path` | optional | string | Opt into agent authentication; route `IdentityAgent` overrides this socket. | `"SSH_AUTH_SOCK"`, socket path, or `"none"` | not set → key-based authentication without an agent |
-| `known_hosts` | optional | string | Path to a known-hosts file. Used when `host_key_sha256` is not set and `host_key_check = "on"`. | e.g. `"~/.ssh/computemcp_known_hosts"` | not set |
+| `known_hosts` | optional | string | Path to a known-hosts file. Used when `host_key_sha256` is not set, including with `host_key_check = "off"`; an explicit trust source stays enforced. | e.g. `"~/.ssh/computemcp_known_hosts"` | not set |
 | `host_key_sha256` | optional (conditionally mandatory when `host_key_check = "on"` and `known_hosts` is unset) | string | Exact SHA-256 host key fingerprint pinning the **container** host. Must start with `SHA256:` and be at least 12 characters long. | e.g. `"SHA256:aaa…"` (real fingerprint) | not set |
 | `route_host_key_sha256` | optional | string | Exact SHA-256 fingerprint pinning the **route/login** host, checked before any container dial. Same shape constraint as `host_key_sha256`. | e.g. `"SHA256:bbb…"` | not set |
 | `host_key_algorithms` | optional | array of strings | Offered host key algorithms (asyncssh negotiation order). Restrict listing changes negotiation; leave unset for the library default. | e.g. `["ssh-ed25519"]` | `()` (library default) |
-| `host_key_check` | optional | string | `"on"` requires `host_key_sha256` or `known_hosts`. `"accept-new"` pins the first key when neither is set. `"off"` accepts any unpinned key. An explicit fingerprint always wins. | `"on"` / `"accept-new"` / `"off"` | `"on"` |
+| `host_key_check` | optional | string | `"off"` (default) accepts any key only when neither `host_key_sha256` nor `known_hosts` is set. `"on"` requires `host_key_sha256` or `known_hosts`. `"accept-new"` pins the first key when neither is set. An explicit fingerprint or `known_hosts` file always wins. | `"on"` / `"accept-new"` / `"off"` | `"off"` |
 | `connect_mode` | optional | string | How the gateway contacts this target when it is already connected: `"shared"` reuses an existing connection; `"dedicated"` opens a fresh one. | `"shared"` / `"dedicated"` | `"shared"` |
 | `job_transport` | optional (conditionally mandatory - `"mux"` requires `transport = "tunnel"`) | string | How a multi-job Slurm target carries per-job container SSH on its authenticated route connection. `"direct"` installs one direct-tcpip forward on that connection per active job and retires it when the job stops; it skips the mux helper and needs a login node that allows multiple forwarding channels. `"mux"` sends every job stream through one persistent `computemcp-mux.py` helper channel and is required when the login node allows one channel per connection (e.g. Frontier `MaxSessions=1`). Omitting the key selects `"direct"`. | `"direct"` / `"mux"` | `"direct"` |
 | `root_mode` | optional | string | Root filesystem mode for private Slurm container jobs. `"fakeroot"` uses the persistent writable sandbox shared by fakeroot jobs. `"clean"` starts an operator-prepared immutable base image and reports its digest. Target-level default; a submission can override it. Non-Slurm Docker targets ignore it. The key alias `root-mode` is also accepted. | `"fakeroot"` / `"clean"` | `"fakeroot"` |
@@ -596,12 +599,17 @@ For direct targets this policy applies to the direct SSH server. It never
 changes how the gateway verifies the route or jump hosts.
 
 On canonical config v2 targets the queue-local environment is the declaration
-site and the pin is never inherited from the target or a recipe. A job
-admitted before a pin exists freezes `host_key_sha256 = null`; enrolling the
-config pin later does not by itself make that job dialable. The operator-only
-one-time API `Gateway.adopt_pending_job_host_key(name, queue, environment,
-job_id, fingerprint, *, client=None)` (admin/operator client; no HTTP/CLI/MCP
-route by design) commits the pin and atomically binds that exact pending
+site and the pin is never inherited from the target or a recipe. The target
+`host_key_check` defaults to `"off"`, so a pinless environment runs with
+container host-key verification disabled unless the target explicitly sets
+`"on"` or `"accept-new"`; that policy is frozen in the job deployment identity
+at admission. A job admitted under `"on"`/`"accept-new"` before a pin exists
+freezes `host_key_sha256 = null`; enrolling the config pin later does not by
+itself make that job dialable, and a later target change to `"off"` does not
+retroactively relax it. The operator-only one-time API
+`Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+fingerprint, *, client=None)` (admin/operator client; no HTTP/CLI/MCP route by
+design) commits the pin and atomically binds that exact pending
 deployment/generation, without `scancel` and without relaxing host-key
 checking. Adoption also requires the record's non-None `cluster` to match a
 configured route policy `cluster_id` (`cluster_mismatch` otherwise, with no
@@ -1175,7 +1183,7 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   means the dataclass field takes its annotation default (e.g.
   `container_user = None`, `client_key = None`), which the loader records as
   unset. A few keys have concrete loader defaults (e.g.
-  `host_key_check = "on"`, `connect_mode = "shared"`,
+  `host_key_check = "off"`, `connect_mode = "shared"`,
   `job_transport = "direct"`, `sharing = "unknown"`,
   `provision_timeout = 900.0`, `auto-deploy = True`). "No default" in the
   tables above always means the loader supplies nothing.
@@ -1908,8 +1916,10 @@ explicit module initialization in each trusted hook stage (for example
 `source /etc/profile.d/modules.sh`, no full login environment inheritance),
 accept-new/operator pin enrollment plus the operator-only one-time
 `Gateway.adopt_pending_job_host_key(...)` pending-trust bootstrap (no
-HTTP/CLI/MCP route by design, never relaxed; adoption and per-job dial/attach
-require configured route-cluster match with `cluster_mismatch` refusal),
+HTTP/CLI/MCP route by design; adoption never relaxes verification and per-job
+dial/attach require configured route-cluster match with `cluster_mismatch`
+refusal), default target `host_key_check = "off"` with a frozen per-job opt-out
+(explicit pin always wins; explicit on/accept-new missing pins fail closed),
 frozen per-job dial identity/readiness (`scheduler_running`, `endpoint_published`,
 `authenticated_ready`) and serialized revision-CAS transitions, CLI/MCP/HTTP/
 shim delta including additive `multi_node_scope` and unavailable

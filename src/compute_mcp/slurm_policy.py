@@ -3901,6 +3901,12 @@ def deployment_identity_for(
         "home_base": resolved_home,
         "recipe_build_revision": revision,
     }
+    # Freeze a target-level host-key verification opt-out so an admitted
+    # pinless job stays dialable without falling back to a later target policy
+    # change.  Explicit "on"/"accept-new" identities keep their existing shape
+    # and remain fail-closed when the queue-local environment has no pin.
+    if target_config.host_key_check == "off":
+        identity["host_key_check"] = "off"
     return MappingProxyType(identity)
 
 

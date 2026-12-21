@@ -2894,7 +2894,7 @@ def _v2_candidate_render_context(
         algos = list(source_target_config.host_key_algorithms)
         cred_full["host_key_algorithms"] = algos
         cred_public["host_key_algorithms"] = algos
-    if source_target_config.host_key_check != "on":
+    if source_target_config.host_key_check != "off":
         cred_full["host_key_check"] = source_target_config.host_key_check
         cred_public["host_key_check"] = source_target_config.host_key_check
     if (
