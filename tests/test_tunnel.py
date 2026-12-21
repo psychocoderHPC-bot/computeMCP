@@ -94,12 +94,15 @@ def _free_port_block(width):
     raise RuntimeError("no free loopback port block available")
 
 
-async def test_resolve_route_expands_identity_agent_tokens(monkeypatch):
-    """Tokens from a route IdentityAgent are expanded with the route context."""
-    import getpass
-    import os
-
+async def test_resolve_route_preserves_expanded_identity_agent_percent(monkeypatch):
+    """ssh -G already expanded IdentityAgent; literal percent must stay intact."""
+    from compute_mcp.ssh_auth import agent_socket
     from compute_mcp.tunnel import _resolve_route
+
+    expanded = (
+        "/run/agents/dev-1000-/home/dev-login.example.org-alice-2222-"
+        "login-%h.sock"
+    )
 
     async def fake_ssh_g(alias, ssh):
         return "\n".join(
@@ -107,17 +110,76 @@ async def test_resolve_route_expands_identity_agent_tokens(monkeypatch):
                 "hostname login.example.org",
                 "user alice",
                 "port 2222",
-                "identityagent /run/agents/%u-%i-%d-%h-%r-%p-%n-%%.sock",
+                f"identityagent {expanded}",
             ]
         )
 
     monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
     info = await _resolve_route("login", SSHConfig())
-    expected = (
-        f"/run/agents/{getpass.getuser()}-{os.getuid()}-"
-        f"{os.path.expanduser('~')}-login.example.org-alice-2222-login-%.sock"
-    )
-    assert info["agent_path"] == expected
+    assert info["agent_path"] == expanded
+    assert agent_socket(info["agent_path"]) == expanded
+
+
+async def test_resolve_route_proxyjump_identity_agent_uses_jump_context(monkeypatch):
+    """ProxyJump -l/-p overrides reach ssh -G for %r/%p expansion."""
+    from compute_mcp.tunnel import _resolve_route
+
+    calls = []
+
+    async def fake_ssh_g(alias, ssh, *, user=None, port=None):
+        calls.append((alias, user, port))
+        if alias == "route":
+            return "\n".join(
+                [
+                    "hostname route.example",
+                    "user alice",
+                    "port 22",
+                    "proxyjump bob@jump:2200",
+                ]
+            )
+        expanded = f"/run/agents/{user}-{port}.sock"
+        return "\n".join(
+            [
+                "hostname jump.example",
+                f"user {user}",
+                f"port {port}",
+                f"identityagent {expanded}",
+            ]
+        )
+
+    monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+    info = await _resolve_route("route", SSHConfig())
+    jump = info["jumps"][0]
+    assert ("jump", "bob", 2200) in calls
+    assert jump["user"] == "bob"
+    assert jump["port"] == 2200
+    assert jump["agent_path"] == "/run/agents/bob-2200.sock"
+
+
+async def test_ssh_g_passes_jump_user_and_port_overrides(monkeypatch):
+    """The ssh -G argv carries -l/-p so OpenSSH expands tokens with jump context."""
+    from compute_mcp.tunnel import _ssh_g
+
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = b"hostname jump.example\n"
+        stderr = b""
+
+        async def communicate(self):
+            return self.stdout, self.stderr
+
+    async def fake_exec(*argv, **kwargs):
+        seen["argv"] = list(argv)
+        return _Proc()
+
+    monkeypatch.setattr("compute_mcp.tunnel.asyncio.create_subprocess_exec", fake_exec)
+    await _ssh_g("jump", SSHConfig(), user="bob", port=2200)
+    argv = seen["argv"]
+    assert argv[argv.index("-l") + 1] == "bob"
+    assert argv[argv.index("-p") + 1] == "2200"
+    assert argv[-2:] == ["-G", "jump"]
 
 
 def test_allocate_loopback_port_avoids_reserved():

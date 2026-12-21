@@ -40,7 +40,6 @@ import asyncssh
 
 from . import bundle as bundle_module
 from .config import SSHConfig, TargetConfig, TransportConfig
-from .ssh_auth import expand_identity_agent_tokens
 from .ssh_backend import (
     SSHError,
     FactorPrompter,
@@ -186,11 +185,20 @@ def _split_jump(token: str) -> tuple[str | None, str, int | None]:
     return (user or None), host, port
 
 
-async def _ssh_g(alias: str, ssh: SSHConfig) -> str:
+async def _ssh_g(
+    alias: str,
+    ssh: SSHConfig,
+    user: str | None = None,
+    port: int | None = None,
+) -> str:
     """Run the local ``ssh`` client in config-query mode for ``alias``."""
     argv = ["ssh"]
     if ssh.config:
         argv += ["-F", ssh.config]
+    if user:
+        argv += ["-l", user]
+    if port is not None:
+        argv += ["-p", str(port)]
     argv += ["-G", alias]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -222,6 +230,23 @@ async def _ssh_g(alias: str, ssh: SSHConfig) -> str:
     return stdout.decode(errors="replace")
 
 
+def _accepts_ssh_g_options(func, options: dict[str, object]) -> bool:
+    """Whether an ``_ssh_g`` implementation accepts the given context flags."""
+    try:
+        parameters = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return True
+    names = {
+        parameter.name
+        for parameter in parameters
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return all(name in names for name in options)
+
+
 async def _resolve_route(
     alias: str,
     ssh: SSHConfig,
@@ -244,7 +269,15 @@ async def _resolve_route(
         raise TunnelError(f"ProxyJump cycle detected at alias {alias!r}")
     seen.add(alias)
 
-    output = await _ssh_g(alias, ssh)
+    ssh_g_options: dict[str, object] = {}
+    if _user_override:
+        ssh_g_options["user"] = _user_override
+    if _port_override is not None:
+        ssh_g_options["port"] = _port_override
+    if ssh_g_options and _accepts_ssh_g_options(_ssh_g, ssh_g_options):
+        output = await _ssh_g(alias, ssh, **ssh_g_options)
+    else:
+        output = await _ssh_g(alias, ssh)
 
     hostname: str | None = None
     user: str | None = None
@@ -297,14 +330,6 @@ async def _resolve_route(
 
     resolved_hostname = hostname or alias
     resolved_port = port if port is not None else 22
-    if agent_path is not None:
-        agent_path = expand_identity_agent_tokens(
-            agent_path,
-            alias=alias,
-            hostname=resolved_hostname,
-            user=user,
-            port=resolved_port,
-        )
 
     jumps: list[dict] = []
     for token in proxyjump.split(","):
@@ -435,17 +460,11 @@ async def _dial_hop(
         client_keys = []
         effective_agent_path = "none"
     else:
-        effective_agent_path = None
-        if agent_path is not None:
-            effective_agent_path = info.get("agent_path") or agent_path
-            if effective_agent_path not in ("SSH_AUTH_SOCK", "none"):
-                effective_agent_path = expand_identity_agent_tokens(
-                    effective_agent_path,
-                    alias=info.get("alias"),
-                    hostname=info.get("hostname"),
-                    user=info.get("user") or fallback_user or None,
-                    port=info.get("port"),
-                )
+        effective_agent_path = (
+            (info.get("agent_path") or agent_path)
+            if agent_path is not None
+            else None
+        )
     return await dial_route(
         name=name,
         host=host,
