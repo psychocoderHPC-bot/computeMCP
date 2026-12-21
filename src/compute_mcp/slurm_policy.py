@@ -6049,6 +6049,7 @@ def _validate_argv(
             "cpus-per-gpu",
             "mem",
             "mem-per-cpu",
+            "mem-per-gpu",
             "exclusive",
             "test-only",
             "parsable",
@@ -6080,7 +6081,8 @@ def _validate_argv(
     if cpu_family > 1:
         raise PlanInvalid(f"{stage} argv contains duplicate CPU option aliases")
     mem_family = sum(
-        family_counts.get(k, 0) for k in ("mem", "mem-per-cpu")
+        family_counts.get(k, 0)
+        for k in ("mem", "mem-per-cpu", "mem-per-gpu")
     )
     if mem_family > 1:
         raise PlanInvalid(f"{stage} argv contains duplicate memory option aliases")
@@ -6490,6 +6492,7 @@ _SCRIPT_OPTION_TO_LOCK_PATH = {
     "cpus-per-gpu": "allocation.cpus-per-node",
     "mem": "allocation.mem-per-node",
     "mem-per-cpu": "allocation.mem-per-node",
+    "mem-per-gpu": "allocation.mem-per-node",
     "exclusive": "allocation.mode",
     "partition": "queue",
     "account": "queue",
@@ -6825,7 +6828,7 @@ def verify_preset_locks(
         mismatch("allocation.cpus-per-node")
 
     # Memory per-node.
-    mem_names = ("mem", "mem-per-cpu")
+    mem_names = ("mem", "mem-per-cpu", "mem-per-gpu")
     sbatch_mem = [
         (canon, value)
         for _name, canon, value in sbatch_items
@@ -7100,7 +7103,7 @@ def _verify_rendered_against_plan(
                 raise PlanInvalid(
                     "sbatch argv CPU request does not match the effective plan"
                 )
-    mem_names = ("mem", "mem-per-cpu")
+    mem_names = ("mem", "mem-per-cpu", "mem-per-gpu")
     mem_matches = [
         (canon, value)
         for _name, canon, value in sbatch_items

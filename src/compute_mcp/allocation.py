@@ -118,7 +118,7 @@ _GPU_CONFLICT_KEYS = ("gres", "gpus", "gpus-per-task", "gpus-per-node")
 
 #: Manual option names conflicting with an enabled ``memory-per-node`` mapping
 #: (the design's resource-family rule, including the alternative form).
-_MEMORY_CONFLICT_KEYS = ("mem", "mem-per-cpu")
+_MEMORY_CONFLICT_KEYS = ("mem", "mem-per-cpu", "mem-per-gpu")
 
 #: Manual option names conflicting with an enabled ``nodes`` mapping.
 _NODES_CONFLICT_KEYS = ("nodes", "n")
