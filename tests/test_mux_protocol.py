@@ -1095,6 +1095,115 @@ async def test_reset_and_close_during_open_fail_immediately():
         await close_all(mux)
 
 
+async def test_repeated_start_reflects_failed_handshake():
+    left, right = socket.socketpair()
+    mux_reader, mux_writer = await _socket_reader_writer(left)
+    peer_reader, peer_writer = await _socket_reader_writer(right)
+    mux = Multiplexer(mux_reader, mux_writer, initiator=True)
+    peer = RawPeer(peer_reader, peer_writer)
+    try:
+        start = asyncio.ensure_future(mux.start())
+        await peer.send_version(
+            version=PROTOCOL_VERSION + 1,
+            min_version=PROTOCOL_VERSION + 1,
+        )
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
+        assert mux.negotiated_version is None
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(mux.start(), HANDSHAKE_TIMEOUT)
+        assert mux.negotiated_version is None
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_concurrent_starts_wait_for_handshake():
+    left, right = socket.socketpair()
+    mux_reader, mux_writer = await _socket_reader_writer(left)
+    peer_reader, peer_writer = await _socket_reader_writer(right)
+    mux = Multiplexer(mux_reader, mux_writer, initiator=True)
+    peer = RawPeer(peer_reader, peer_writer)
+    try:
+        first = asyncio.ensure_future(mux.start())
+        version_frame = await peer.recv_frame()
+        assert version_frame.type is FrameType.VERSION
+        second = asyncio.ensure_future(mux.start())
+        await asyncio.sleep(0.05)
+        assert not first.done()
+        assert not second.done()
+
+        await peer.send_version()
+        results = await asyncio.wait_for(
+            asyncio.gather(first, second), HANDSHAKE_TIMEOUT
+        )
+        assert results == [PROTOCOL_VERSION, PROTOCOL_VERSION]
+        assert mux.negotiated_version == PROTOCOL_VERSION
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_read_after_reset_raises_despite_buffered_bytes():
+    mux, peer = await make_raw_pair()
+    try:
+        body = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 7,
+                "kind": "relay",
+                "job_id": "job-reset-read",
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, body)
+        await peer.recv_until(FrameType.OPEN_OK, 0)
+        await peer.recv_until(FrameType.CREDIT, 0)
+        stream = await asyncio.wait_for(mux.accept(), HANDSHAKE_TIMEOUT)
+
+        await peer.send_frame(FrameType.DATA, 7, b"buffered-before-reset")
+        await asyncio.sleep(0.05)
+        assert stream._recv
+        await peer.send_frame(
+            FrameType.RESET,
+            7,
+            json.dumps(
+                {"type": "RESET", "reason": "drop buffered"},
+                separators=(",", ":"),
+            ).encode(),
+        )
+        deadline = asyncio.get_running_loop().time() + HANDSHAKE_TIMEOUT
+        while not stream._reset and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        assert stream._reset
+        with pytest.raises(StreamReset):
+            await asyncio.wait_for(stream.read(64), HANDSHAKE_TIMEOUT)
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_cancelled_open_sends_reset_to_peer():
+    mux, peer = await make_raw_pair()
+    try:
+        open_task = asyncio.ensure_future(
+            mux.open_stream("job-cancel-open", timeout=10.0)
+        )
+        open_frame = await peer.recv_until(FrameType.OPEN, 0)
+        stream_id = json.loads(open_frame.payload.decode())["stream_id"]
+        open_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await open_task
+        reset = await peer.recv_until(FrameType.RESET, stream_id)
+        payload = json.loads(reset.payload.decode())
+        assert payload["type"] == "RESET"
+        assert "cancel" in payload["reason"]
+        assert stream_id not in mux._streams
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
 async def test_protocol_error_accounted_once():
     errors = []
     mux, peer = await make_raw_pair(

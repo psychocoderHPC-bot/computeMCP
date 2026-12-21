@@ -467,6 +467,7 @@ class Stream:
             return
         self._reset = True
         self._reset_reason = reason
+        self._recv.clear()
         self._send_queue.clear()
         self._send_bytes = 0
         self._space.set()
@@ -656,42 +657,46 @@ class Multiplexer:
 
     async def start(self) -> int:
         """Start the tasks and complete the version handshake."""
-        if self._reader_task is not None:
-            return self._negotiated_version or self._version
-        loop = asyncio.get_running_loop()
-        self._handshake_future = loop.create_future()
-        self._reader_task = loop.create_task(self._reader_loop())
-        self._writer_task = loop.create_task(self._writer_loop())
-        if self._handshake_enabled:
-            version_fields: dict[str, object] = {
-                "version": self._version,
-                "min_version": self._min_version,
-            }
-            if self._version >= 3:
-                version_fields["capabilities"] = sorted(self._capabilities)
-            self._enqueue_control(
-                FrameType.VERSION,
-                payload=_json_bytes("VERSION", **version_fields),
-            )
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(self._handshake_future), self._handshake_timeout
+        if self._handshake_future is None:
+            loop = asyncio.get_running_loop()
+            self._handshake_future = loop.create_future()
+            self._reader_task = loop.create_task(self._reader_loop())
+            self._writer_task = loop.create_task(self._writer_loop())
+            if self._handshake_enabled:
+                version_fields: dict[str, object] = {
+                    "version": self._version,
+                    "min_version": self._min_version,
+                }
+                if self._version >= 3:
+                    version_fields["capabilities"] = sorted(self._capabilities)
+                self._enqueue_control(
+                    FrameType.VERSION,
+                    payload=_json_bytes("VERSION", **version_fields),
                 )
-            except asyncio.TimeoutError as exc:
-                await self._fail_connection("version handshake timed out")
-                self._discard_handshake_exception()
-                raise ProtocolError("version handshake timed out") from exc
-            except ConnectionClosed as exc:
-                self._discard_handshake_exception()
-                raise ProtocolError(f"handshake failed: {exc}") from exc
-        else:
-            self._negotiated_version = self._version
-            self._handshake_done = True
-            if self._version >= 3:
-                self._negotiated_capabilities = self._capabilities
-            if not self._handshake_future.done():
-                self._handshake_future.set_result(self._version)
-        return self._negotiated_version or self._version
+            else:
+                self._negotiated_version = self._version
+                self._handshake_done = True
+                if self._version >= 3:
+                    self._negotiated_capabilities = self._capabilities
+                if not self._handshake_future.done():
+                    self._handshake_future.set_result(self._version)
+        return await self._await_handshake()
+
+    async def _await_handshake(self) -> int:
+        future = self._handshake_future
+        assert future is not None
+        try:
+            result = await asyncio.wait_for(
+                asyncio.shield(future), self._handshake_timeout
+            )
+        except asyncio.TimeoutError as exc:
+            await self._fail_connection("version handshake timed out")
+            self._discard_handshake_exception()
+            raise ProtocolError("version handshake timed out") from exc
+        except ConnectionClosed as exc:
+            self._discard_handshake_exception()
+            raise ProtocolError(f"handshake failed: {exc}") from exc
+        return result
 
     def _discard_handshake_exception(self) -> None:
         future = self._handshake_future
@@ -822,6 +827,11 @@ class Multiplexer:
             self._streams.pop(stream_id, None)
             stream._receive_reset("open timed out")
             self._send_reset(stream_id, "open timed out")
+            raise
+        except asyncio.CancelledError:
+            self._streams.pop(stream_id, None)
+            stream._receive_reset("open cancelled")
+            self._send_reset(stream_id, "open cancelled")
             raise
         except BaseException:
             self._streams.pop(stream_id, None)
