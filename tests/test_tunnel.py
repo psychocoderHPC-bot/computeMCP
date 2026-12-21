@@ -94,6 +94,32 @@ def _free_port_block(width):
     raise RuntimeError("no free loopback port block available")
 
 
+async def test_resolve_route_expands_identity_agent_tokens(monkeypatch):
+    """Tokens from a route IdentityAgent are expanded with the route context."""
+    import getpass
+    import os
+
+    from compute_mcp.tunnel import _resolve_route
+
+    async def fake_ssh_g(alias, ssh):
+        return "\n".join(
+            [
+                "hostname login.example.org",
+                "user alice",
+                "port 2222",
+                "identityagent /run/agents/%u-%i-%d-%h-%r-%p-%n-%%.sock",
+            ]
+        )
+
+    monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+    info = await _resolve_route("login", SSHConfig())
+    expected = (
+        f"/run/agents/{getpass.getuser()}-{os.getuid()}-"
+        f"{os.path.expanduser('~')}-login.example.org-alice-2222-login-%.sock"
+    )
+    assert info["agent_path"] == expected
+
+
 def test_allocate_loopback_port_avoids_reserved():
     base = _free_port_block(6)
     ssh = SSHConfig(internal_port_min=base, internal_port_max=base + 5)

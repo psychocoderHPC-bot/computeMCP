@@ -227,11 +227,44 @@ async def test_container_dial_without_key_follows_agent_opt_in(agent, monkeypatc
         TEST_PORT,
     )
     legacy, opted_in = seen
-    assert legacy["client_keys"] is None
+    assert legacy["client_keys"] == []
     assert [key.public_data for key in opted_in["client_keys"]] == [loaded.public_data]
     for options in seen:
         assert options["agent_path"] is None
         assert options["agent_forwarding"] is False
+
+
+async def test_legacy_route_target_without_identity_files_uses_ambient_agent(
+    agent, monkeypatch
+):
+    """A legacy target with no identity files keeps AsyncSSH ambient auth."""
+    from compute_mcp.tunnel import TunnelManager
+
+    _, add, _ = agent
+    key, _ = add("ambient")
+    async with login_server(key) as (port, host_key):
+        async def fake_ssh_g(alias, ssh):
+            return "\n".join(
+                [
+                    f"hostname {LOCALHOST}",
+                    "user tester",
+                    f"port {port}",
+                ]
+            )
+
+        monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+        target = TargetConfig(
+            name="test",
+            user="tester",
+            route_host_key_sha256=host_key.get_fingerprint(),
+            transport=TransportConfig(kind="tunnel", ssh_targets=("login",)),
+        )
+        manager = TunnelManager(SSHConfig())
+        conn = await manager.open_route_connection(
+            target, "login", connection_timeout=TIMEOUT
+        )
+        async with conn:
+            assert not conn.is_closed()
 
 
 def _add_encrypted_identity(agent_path, tmp_path, passphrase):
@@ -522,7 +555,9 @@ async def test_omitted_agent_path_preserves_native_auth_options(tmp_path, monkey
 
     monkeypatch.setattr(asyncssh, "connect", capture)
     options = await connect_ssh(LOCALHOST, port=TEST_PORT, name="test", client_keys=paths)
-    assert options["client_keys"] == paths
+    # An empty legacy key list keeps native default/ambient identity loading;
+    # None would disable AsyncSSH public-key authentication entirely.
+    assert options["client_keys"] == (paths or [])
     assert "agent_path" not in options
     assert "agent_forwarding" not in options
 

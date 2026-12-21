@@ -384,7 +384,9 @@ async def test_container_dial_without_key_or_agent_opt_in_uses_no_agent(monkeypa
     """Without client_key and agent_path the container gets no agent key, as before."""
     monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "agent.sock"))
     seen = await _capture_container_dial(monkeypatch, _container_target())
-    assert seen["client_keys"] is None
+    # An empty list keeps AsyncSSH native default-key loading; agent_path=None
+    # still keeps the ambient agent out of the untrusted container hop.
+    assert seen["client_keys"] == []
     assert seen["agent_path"] is None
     assert seen["agent_forwarding"] is False
 

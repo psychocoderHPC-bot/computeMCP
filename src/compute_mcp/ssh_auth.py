@@ -5,7 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
+import hashlib
 import os
+import re
+import socket
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
@@ -16,12 +20,68 @@ class AgentError(RuntimeError):
     """The requested SSH agent cannot supply an authentication identity."""
 
 
-def agent_socket(value: str | None = None) -> str:
+def _local_username() -> str:
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+
+
+def expand_identity_agent_tokens(
+    value: str,
+    *,
+    alias: str | None = None,
+    hostname: str | None = None,
+    user: str | None = None,
+    port: int | str | None = None,
+) -> str:
+    """Expand OpenSSH ``IdentityAgent`` percent tokens using route context."""
+    if "%" not in value:
+        return value
+    local_user = _local_username()
+    local_host = socket.gethostname()
+    remote_host = hostname or alias or ""
+    remote_user = user if user is not None else local_user
+    remote_port = "" if port is None else str(port)
+    tokens = {
+        "%": "%",
+        "d": os.path.expanduser("~"),
+        "u": local_user,
+        "i": str(os.getuid()),
+        "h": remote_host,
+        "r": remote_user,
+        "p": remote_port,
+        "n": alias or remote_host,
+        "k": alias or remote_host,
+        "l": local_host,
+        "L": local_host,
+        "C": hashlib.sha1(
+            f"{local_host}{remote_host}{remote_port}{remote_user}".encode()
+        ).hexdigest(),
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        return tokens.get(match.group(1), match.group(0))
+
+    return re.sub(r"%(.)", replace, value, flags=re.DOTALL)
+
+
+def agent_socket(
+    value: str | None = None,
+    *,
+    alias: str | None = None,
+    hostname: str | None = None,
+    user: str | None = None,
+    port: int | str | None = None,
+) -> str:
     """Resolve an OpenSSH IdentityAgent value, defaulting to SSH_AUTH_SOCK."""
     if value == "none":
         return ""
     if value in (None, "SSH_AUTH_SOCK"):
         return os.environ.get("SSH_AUTH_SOCK", "")
+    value = expand_identity_agent_tokens(
+        value, alias=alias, hostname=hostname, user=user, port=port
+    )
     if value.startswith("$") and not value.startswith("${"):
         value = os.environ.get(value[1:], "")
     return os.path.expanduser(os.path.expandvars(value))
@@ -49,7 +109,9 @@ async def authentication_keys(
 ):
     """Use legacy key arguments unless an agent is explicitly selected."""
     if agent_path is None:
-        yield list(identity_files) or None
+        # Keep an explicit empty list so AsyncSSH still loads its ambient
+        # agent and default identity files instead of disabling public-key auth.
+        yield list(identity_files)
         return
     paths = [os.path.expanduser(path) for path in identity_files]
     socket_path = agent_socket(agent_path)
