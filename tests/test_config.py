@@ -3305,6 +3305,24 @@ def test_slurm_stage_config_valid_roundtrip_and_frozen_snapshot():
     assert SlurmStageConfig().mapping == {}
 
 
+def test_slurm_stage_config_deep_freezes_nested_containers():
+    nested_list = ["cn1", ["cn2"]]
+    nested_map = {"nested": ["a"]}
+    options = {"partition": "gpu", "exclude": nested_list, "extra": nested_map}
+    stage = SlurmStageConfig(options=options, mapping={"nodes": "nodes"})
+    assert stage.options["exclude"] == ("cn1", ("cn2",))
+    assert stage.options["extra"] == {"nested": ("a",)}
+    nested_list.append("evil")
+    nested_list[1].append("evil")
+    nested_map["nested"].append("evil")
+    assert stage.options["exclude"] == ("cn1", ("cn2",))
+    assert stage.options["extra"] == {"nested": ("a",)}
+    with pytest.raises(AttributeError):
+        stage.options["exclude"].append("x")
+    with pytest.raises(TypeError):
+        stage.options["extra"]["nested"] = ("b",)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

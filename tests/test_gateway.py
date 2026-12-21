@@ -70,6 +70,35 @@ async def make_client(gateway):
     return client
 
 
+def test_transport_override_tunnel_from_direct_target_supplies_ssh_target():
+    gw = Gateway(make_gateway().config, transport_override="tunnel")
+    for name in ("hal", "gpu03"):
+        transport = gw.config.targets[name].transport
+        assert transport.kind == "tunnel"
+        assert transport.ssh_targets == (name,)
+        assert transport.proxy_jump is None
+
+
+def test_transport_override_direct_from_tunnel_clears_proxy_jump():
+    base = make_gateway().config
+    tunnel_target = TargetConfig(
+        name="hal",
+        user="agent",
+        transport=TransportConfig(
+            kind="tunnel",
+            ssh_targets=("login",),
+            proxy_jump="jump",
+        ),
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    cfg = dataclasses.replace(base, targets={"hal": tunnel_target})
+    gw = Gateway(cfg, transport_override="direct")
+    transport = gw.config.targets["hal"].transport
+    assert transport.kind == "direct"
+    assert transport.ssh_targets == ("login",)
+    assert transport.proxy_jump is None
+
+
 def auth(token):
     return {"Authorization": f"Bearer {token}"}
 

@@ -617,6 +617,19 @@ class AllocationConfig:
             )
 
 
+def _freeze_stage_value(value: object) -> object:
+    """Recursively convert mutable stage option containers to read-only forms."""
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_stage_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_stage_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_stage_value(item) for item in value)
+    return value
+
+
 @dataclass(frozen=True)
 class SlurmStageConfig:
     """One Slurm stage: manual options plus an optional value mapping.
@@ -642,11 +655,9 @@ class SlurmStageConfig:
             raise ConfigError("slurm stage options must be a mapping")
         if not isinstance(self.mapping, Mapping):
             raise ConfigError("slurm stage mapping must be a mapping")
-        options = dict(self.options)
-        mapping = dict(self.mapping)
-        if not all(isinstance(key, str) for key in options):
+        if not all(isinstance(key, str) for key in self.options):
             raise ConfigError("slurm stage option names must be strings")
-        if not all(isinstance(key, str) for key in mapping):
+        if not all(isinstance(key, str) for key in self.mapping):
             raise ConfigError("slurm stage mapping keys must be strings")
         if self.account is not None:
             if not isinstance(self.account, str):
@@ -659,8 +670,20 @@ class SlurmStageConfig:
                     "slurm stage account must not contain whitespace, "
                     "newlines, carriage returns or NUL"
                 )
-        object.__setattr__(self, "options", MappingProxyType(options))
-        object.__setattr__(self, "mapping", MappingProxyType(mapping))
+        options = MappingProxyType(
+            {
+                key: _freeze_stage_value(value)
+                for key, value in self.options.items()
+            }
+        )
+        mapping = MappingProxyType(
+            {
+                key: _freeze_stage_value(value)
+                for key, value in self.mapping.items()
+            }
+        )
+        object.__setattr__(self, "options", options)
+        object.__setattr__(self, "mapping", mapping)
 
 
 @dataclass(frozen=True)
