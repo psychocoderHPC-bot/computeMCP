@@ -31,8 +31,12 @@ def agent_socket(value: str | None = None) -> str:
     match = _ENV_REFERENCE.match(value)
     if match:
         name = match.group(1) or match.group(2)
-        value = os.environ.get(name, "") + match.group(3)
-    return os.path.expanduser(os.path.expandvars(value))
+        if name not in os.environ:
+            return ""
+        value = os.environ[name] + os.path.expandvars(match.group(3))
+    else:
+        value = os.path.expandvars(value)
+    return os.path.expanduser(value)
 
 
 def public_identity(path: str) -> asyncssh.SSHKey | None:

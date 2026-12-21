@@ -482,6 +482,11 @@ def test_socket_environment_reference(tmp_path, monkeypatch):
     assert agent_socket("${MY_AGENT}") == path
     assert agent_socket("$MY_AGENT/sub") == path + "/sub"
     assert agent_socket("${MY_AGENT}/sub") == path + "/sub"
+    monkeypatch.delenv("MISSING_AGENT", raising=False)
+    assert agent_socket("$MISSING_AGENT/sub") == ""
+    assert agent_socket("${MISSING_AGENT}/sub") == ""
+    monkeypatch.setenv("LITERAL_AGENT", "${MY_AGENT}/literal")
+    assert agent_socket("$LITERAL_AGENT/sub") == "${MY_AGENT}/literal/sub"
     assert agent_socket("none") == ""
 
 
