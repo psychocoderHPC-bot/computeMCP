@@ -782,10 +782,9 @@ class Multiplexer:
                     "typed streams do not name a relay endpoint",
                 )
         else:
-            if not isinstance(endpoint, str) or not endpoint:
+            if endpoint is not None and not isinstance(endpoint, str):
                 raise UnsupportedOperation(
-                    "invalid_request",
-                    "relay stream requires a non-empty endpoint string",
+                    "invalid_request", "endpoint must be a string"
                 )
             if request_id is not None and not isinstance(request_id, str):
                 raise UnsupportedOperation(
