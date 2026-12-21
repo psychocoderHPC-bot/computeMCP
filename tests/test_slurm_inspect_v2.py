@@ -21,7 +21,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
-from compute_mcp.config import parse_config
+from compute_mcp.config import ConfigError, parse_config
 from compute_mcp.jobs import (
     JobRecord,
     JobStore,
@@ -1943,33 +1943,12 @@ async def test_stub_test_grant_missing_pair_hidden_association_activation_no_sub
         assert denied.value.code == "operation_denied"
     assert env_no_fields.transport.calls == []
 
-    # Missing approved test pair fails closed in the synthetic probe; the
+    # Missing approved test pair is rejected by the policy model; the
     # inspection service never performs a test/submit/allocation.
     stub = policy.queues["next"]
     assert stub.test is not None
-    bad_stub = dataclasses.replace(
-        stub, test=dataclasses.replace(stub.test, pairs=())
-    )
-    snap_bad_pair = _replace_stub(snap, "next", bad_stub)
-    with pytest.raises(PolicyDenied):
-        _plan(snap_bad_pair, "alpaka", queue="next", mode="test")
-    env_bad_pair = make_service(
-        tmp_path / "badpair",
-        snapshot=snap_bad_pair,
-        transport=StubTransport(lambda t, r: result(partition_rows())),
-    )
-    await env_bad_pair.service.inspect(
-        env_bad_pair.snapshot,
-        "alpaka",
-        "rosi",
-        "partitions",
-        queue="next",
-        now=clock.now(),
-    )
-    assert all(
-        call.request.kind in INSPECT_OPERATIONS
-        for call in env_bad_pair.transport.calls
-    )
+    with pytest.raises(ConfigError):
+        dataclasses.replace(stub.test, pairs=())
 
     # Activation after queue configuration: promote the stub to a full queue.
     # The existing test/association-only grant stays visible but gains no
