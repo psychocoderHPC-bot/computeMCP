@@ -8880,18 +8880,28 @@ class Gateway:
         preliminary_removed = [
             name for name in self.runtimes if name not in prepared.targets
         ]
+        # Lock every target whose config may need cleanup regardless of its
+        # current live state: an idle inherited environment can become
+        # connected while lock acquisition awaits, and the post-lock
+        # reclassification must already hold its lock before teardown.
         preliminary_changed = [
             name
             for name, target in prepared.targets.items()
             if name in self.runtimes
-            and self._reload_change_kind(
-                name,
-                target,
-                previous_config,
-                prepared,
-                self.runtimes[name],
-            )[0]
-            == "changed"
+            and (
+                self._target_config_changed(
+                    self.runtimes[name],
+                    target,
+                    previous_targets.get(name),
+                )
+                or (
+                    name in previous_targets
+                    and self._target_connection_signature(
+                        previous_targets[name]
+                    )
+                    != self._target_connection_signature(target)
+                )
+            )
         ]
         locks_needed = sorted(
             set(preliminary_removed) | set(preliminary_changed)
@@ -8996,6 +9006,7 @@ class Gateway:
                 self.backend.invalidate_target(name)
                 old_tunnel = runtime.tunnel
                 tunnel_to_close = old_tunnel
+                route_disconnected = False
                 if target.transport.kind == "direct":
                     # Direct targets have no route login to re-provision: drop
                     # the old container cache/jobs/SFTP/PTY state and keep a
@@ -9007,6 +9018,7 @@ class Gateway:
                     self._clear_runtime_route(runtime)
                     runtime.state = "disconnected"
                     runtime.route_invalidated_by_reload = True
+                    route_disconnected = True
                 else:
                     # Only container/deployment settings changed: the login
                     # route remains valid, while cached container/job state is
@@ -9017,8 +9029,12 @@ class Gateway:
                     # A container-only change inherited from the declaring
                     # target reconciles an active environment but must not arm
                     # recovery/refresh for it.  Only an already pending
-                    # reconnect keeps its marker.
-                    arm_recovery = was_recovering
+                    # reconnect keeps its marker, unless this deployment change
+                    # altered the route signature and disconnected a live
+                    # environment, in which case recovery is required.
+                    arm_recovery = was_recovering or (
+                        was_connected and route_disconnected
+                    )
                 else:
                     # Never arm recovery for a target that was never connected;
                     # lazy targets, stopped targets and idle-stopped
