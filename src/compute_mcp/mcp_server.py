@@ -242,9 +242,13 @@ def _optional_job_id(job_id: object) -> str | None:
 
 
 def _reject_shared_selector(
-    field: str, value: object, supplied: frozenset[str]
+    field: str,
+    value: object,
+    supplied: frozenset[str],
+    *,
+    reject_present_null: bool = True,
 ) -> None:
-    if value is not None or field in supplied:
+    if value is not None or (reject_present_null and field in supplied):
         raise InterfaceError(
             "invalid_request",
             f"'{field}' is not accepted for kind='shared'; shared jobs use "
@@ -871,7 +875,9 @@ def build_server(client: GatewayClient) -> MCPServer:
           These are exported in the remote shell, so they work even when the
           container sshd does not accept env (AcceptEnv).
         - `stdin`: text piped to the command's standard input.
-        - `timeout`: seconds; use persistent sessions for long-running commands.
+        - `timeout`: seconds; omit it to use the gateway's configured
+          `server.exec_timeout` default. Use persistent sessions for
+          long-running commands.
         - `job_id`: select a specific shared or own job; omit it to use the
           target's current shared job.
         """
@@ -890,7 +896,11 @@ def build_server(client: GatewayClient) -> MCPServer:
             "POST",
             "/v1/exec",
             json=payload,
-            timeout=(timeout + EXEC_TIMEOUT_PADDING) if timeout else DEFAULT_TIMEOUT * 10,
+            timeout=(
+                timeout + EXEC_TIMEOUT_PADDING
+                if timeout is not None
+                else None
+            ),
         )
 
     @mcp.tool()
@@ -963,13 +973,28 @@ def build_server(client: GatewayClient) -> MCPServer:
             raise ValueError("kind must be 'private' or 'shared'")
         supplied = supplied - {"target", "kind"}
         if kind == "shared":
+            for field, value in (
+                ("queue", queue),
+                ("walltime", walltime),
+                ("root_mode", root_mode),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied
+                    )
+                )
+            for field, value in (
+                ("clean_home", clean_home),
+                ("request_id", request_id),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied, reject_present_null=False
+                    )
+                )
+            # An explicit JSON null is equivalent to omission here; the
+            # closed /shared schema never carries clean_home or request_id.
             supplied = supplied - {"clean_home", "request_id"}
-            _local_validate(
-                lambda: _reject_shared_selector("queue", queue, supplied)
-            )
-            _local_validate(
-                lambda: _reject_shared_selector("walltime", walltime, supplied)
-            )
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,
@@ -1035,10 +1060,10 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Returns the gateway's sanitized preview: effective queue and
         environment selection, resolved resources, duration, rendered
-        sbatch/srun arguments, remaining quota and origin of defaults. A
-        multi-node preview reserves all requested nodes; the container and
-        relay launch on the first allocated node only (per-node container steps
-        and system MPI are deferred). Optional
+        sbatch/srun arguments, remaining quota and origin of defaults.
+        Preview reserves nothing. A submitted multi-node allocation reserves all
+        nodes; the container/relay launch on the first allocated node only
+        (per-node container steps and system MPI are deferred). Optional
         `queue`/`environment`/`walltime` select a managed config v2 target;
         omitting them previews the target defaults without selector fields.
         `kind` must be
@@ -1063,6 +1088,26 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
+        supplied = supplied - {"target", "kind"}
+        if kind == "shared":
+            for field, value in (
+                ("queue", queue),
+                ("walltime", walltime),
+                ("root_mode", root_mode),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied
+                    )
+                )
+            _local_validate(
+                lambda: _reject_shared_selector(
+                    "clean_home",
+                    clean_home,
+                    supplied,
+                    reject_present_null=False,
+                )
+            )
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,
@@ -1204,12 +1249,18 @@ def build_server(client: GatewayClient) -> MCPServer:
                 previous=previous,
             )
         )
-        return await _request_structured(
+        result = await _request_structured(
             client,
             "POST",
             f"/v1/targets/{selector}/drafts",
             json=body,
         )
+        nodes = result.get("nodes") if isinstance(result, dict) else None
+        if isinstance(result, dict) and nodes is None:
+            resources = result.get("resources")
+            if isinstance(resources, dict):
+                nodes = resources.get("nodes")
+        return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()
     async def computeMCP_job_test(
@@ -1252,9 +1303,17 @@ def build_server(client: GatewayClient) -> MCPServer:
                 supplied=supplied,
             )
         )
-        return await _request_structured(
+        result = await _request_structured(
             client, "POST", f"/v1/targets/{selector}/sbatch-test", json=body
         )
+        nodes = None
+        if isinstance(result, dict):
+            nodes = result.get("nodes")
+            if nodes is None:
+                resources = result.get("resources")
+                if isinstance(resources, dict):
+                    nodes = resources.get("nodes")
+        return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()
     async def computeMCP_job_diagnose(
