@@ -921,3 +921,28 @@ async def test_remove_unlinks_symlinks_without_touching_target_directory():
 
     await harness.service.remove("A", "/target")
     assert ("rmtree", "/target") in sftp.calls
+
+async def test_sftpv3_upload_falls_back_to_plain_rename():
+    """AsyncSSH defines posix_rename even for SFTPv3 servers without it."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    result = await harness.service.upload("A", "/uploaded", [b"payload"])
+
+    assert result["written"] == 7
+    assert sftp.files["/uploaded"] == b"payload"
+    assert any(
+        call[0] == "posix_rename" and call[2] == "/uploaded"
+        for call in sftp.calls
+    )
+    assert any(
+        call[0] == "rename" and call[2] == "/uploaded"
+        for call in sftp.calls
+    )
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)

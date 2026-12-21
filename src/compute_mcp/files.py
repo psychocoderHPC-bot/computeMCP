@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import posixpath
 import secrets
@@ -157,12 +158,29 @@ async def _remove_quietly(sftp: Any, path: str) -> None:
         await remove(path)
 
 
+# ``posix_rename`` exists on every AsyncSSH client object even when the peer
+# only speaks SFTPv3 without the OpenSSH extension; it then raises
+# SFTPOpUnsupported.  A safe equivalent is a local ENOSYS/EOPNOTSUPP failure
+# from an older client or shim.  In either case plain rename is the fallback.
+_POSIX_RENAME_UNSUPPORTED_ERRNOS = frozenset(
+    errno_value
+    for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP")
+    if (errno_value := getattr(errno, name, None)) is not None
+)
+
+
 async def _replace_file(sftp: Any, source: str, destination: str) -> None:
     posix_rename = getattr(sftp, "posix_rename", None)
     if posix_rename is not None:
-        await posix_rename(source, destination)
-    else:
-        await sftp.rename(source, destination)
+        try:
+            await posix_rename(source, destination)
+            return
+        except asyncssh.SFTPOpUnsupported:
+            pass
+        except OSError as exc:
+            if exc.errno not in _POSIX_RENAME_UNSUPPORTED_ERRNOS:
+                raise
+    await sftp.rename(source, destination)
 
 
 async def upload(
