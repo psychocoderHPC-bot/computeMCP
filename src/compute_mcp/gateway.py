@@ -13087,28 +13087,30 @@ class Gateway:
         finally:
             self._interactive = False
 
-    async def _read_console_line(self) -> str:
-        """Read one console line without occupying the default executor.
+    async def _console_blocking(
+        self, func: Callable[..., Any], *args: Any, thread_name: str
+    ) -> Any:
+        """Run a blocking callable on an abandonable daemon worker thread.
 
-        A blocked ``input()`` in a default-executor worker keeps
-        ``asyncio.run``'s executor shutdown waiting until the user presses
-        Enter or EOF.  A daemon worker thread hands its result back to the
-        event loop and can be abandoned when the console task is cancelled.
+        A blocked call in a default-executor worker keeps ``asyncio.run``'s
+        executor shutdown waiting until the call returns.  A daemon worker
+        thread hands its result back to the event loop and can be abandoned
+        when the awaiting task is cancelled.
         """
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[str] = loop.create_future()
+        future: asyncio.Future[Any] = loop.create_future()
 
-        def _deliver(result: str | None, error: BaseException | None) -> None:
+        def _deliver(result: Any, error: BaseException | None) -> None:
             if future.done():
                 return
             if error is not None:
                 future.set_exception(error)
             else:
-                future.set_result(result if result is not None else "")
+                future.set_result(result)
 
         def _worker() -> None:
             try:
-                value = input("gateway> ")
+                value = func(*args)
             except BaseException as exc:  # noqa: BLE001
                 result, error = None, exc
             else:
@@ -13118,10 +13120,16 @@ class Gateway:
 
         threading.Thread(
             target=_worker,
-            name="computeMCP-console-input",
+            name=thread_name,
             daemon=True,
         ).start()
         return await future
+
+    async def _read_console_line(self) -> str:
+        """Read one console line without occupying the default executor."""
+        return await self._console_blocking(
+            input, "gateway> ", thread_name="computeMCP-console-input"
+        )
 
     @staticmethod
     def _parse_2fa_flag(args: list[str]) -> tuple[bool, list[str]]:
@@ -13167,7 +13175,9 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = await asyncio.to_thread(prompt_factor)
+                    factor = await self._console_blocking(
+                        prompt_factor, thread_name="computeMCP-console-2fa"
+                    )
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -13185,7 +13195,9 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = await asyncio.to_thread(prompt_factor)
+                    factor = await self._console_blocking(
+                        prompt_factor, thread_name="computeMCP-console-2fa"
+                    )
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True

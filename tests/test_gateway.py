@@ -3790,6 +3790,41 @@ async def test_console_2fa_prompt_does_not_block_event_loop(monkeypatch):
         await client.close()
 
 
+async def test_console_2fa_prompt_cancel_lets_shutdown_complete(monkeypatch):
+    import threading
+
+    gw = make_gateway()
+    started = threading.Event()
+    release = threading.Event()
+    prompt_finished = threading.Event()
+
+    def blocking_prompt():
+        started.set()
+        try:
+            release.wait(timeout=5)
+            return "SECRET"
+        finally:
+            prompt_finished.set()
+
+    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", blocking_prompt)
+    task = asyncio.create_task(gw._console_command("connect --2fa t"))
+    try:
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert started.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert not prompt_finished.is_set()
+        loop = asyncio.get_running_loop()
+        shutdown = loop.shutdown_default_executor()
+        await asyncio.wait_for(shutdown, timeout=1)
+    finally:
+        release.set()
+
+
 async def test_factor_never_in_status_or_logs(monkeypatch, caplog):
     gw, _ = _interactive_gateway()
     rec = {"calls": []}
