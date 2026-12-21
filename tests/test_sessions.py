@@ -25,7 +25,12 @@ import pytest
 from compute_mcp import sessions as sessions_module
 from compute_mcp.config import SessionConfig, TargetConfig, TransportConfig
 from compute_mcp.files import JOB_ACCESS_DENIED_MESSAGE, JobAccessError
-from compute_mcp.sessions import SessionError, SessionManager, SessionNotFound
+from compute_mcp.sessions import (
+    SessionError,
+    SessionLimitError,
+    SessionManager,
+    SessionNotFound,
+)
 from compute_mcp.ssh_backend import SSHBackend, SSHError
 
 pytestmark = pytest.mark.asyncio
@@ -143,6 +148,45 @@ class Harness:
 async def _cleanup(harness):
     for session_id in list(harness.manager._sessions):
         await harness.manager.close(session_id, owner=None)
+
+
+async def test_set_config_lowering_and_raising_max_per_client():
+    harness = Harness()
+    harness.manager.set_config(SessionConfig(max_per_client=2))
+    first = await harness.create()
+    second = await harness.create()
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+
+    harness.manager.set_config(SessionConfig(max_per_client=1))
+    assert first.id in harness.manager._sessions
+    assert second.id in harness.manager._sessions
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+
+    harness.manager.set_config(SessionConfig(max_per_client=3))
+    third = await harness.create()
+    assert harness.manager.count_for_client("c") == 3
+    assert third.id in harness.manager._sessions
+    with pytest.raises(SessionLimitError):
+        await harness.create()
+    await _cleanup(harness)
+
+
+async def test_set_config_applies_idle_timeout_to_reaper():
+    harness = Harness()
+    session = await harness.create()
+    session.last_activity = 100.0
+
+    harness.manager.set_config(SessionConfig(idle_timeout=1000.0))
+    assert await harness.manager._reap_idle_once(now=1100.0) == 0
+    assert session.id in harness.manager._sessions
+
+    harness.manager.set_config(SessionConfig(idle_timeout=10.0))
+    assert await harness.manager._reap_idle_once(now=1100.0) == 1
+    assert harness.manager._sessions == {}
+    assert session.closed is True
+    assert session.process.terminated == 1
 
 
 async def test_job_id_is_forwarded_and_recorded():

@@ -8887,6 +8887,7 @@ class Gateway:
             # block: no request can observe new config with an old live route,
             # and no in-flight dial can publish after the generation bump.
             self.config = prepared
+            self.sessions.set_config(prepared.sessions)
             self.policy_snapshot = snapshot
             self.auth.replace_clients(self.config.clients)
             for revoked_client in revoked_clients:

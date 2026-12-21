@@ -167,6 +167,15 @@ class SessionManager:
         self._readers: dict[str, asyncio.Task] = {}
         self._janitor: asyncio.Task | None = None
 
+    def set_config(self, config: SessionConfig) -> None:
+        """Replace the live session limits without touching existing sessions.
+
+        ``SessionConfig`` is frozen, so the single reference swap is atomic:
+        creates, the idle reaper and output draining all observe either the
+        previous limits or the new limits, never a partial mixture.
+        """
+        self.config = config
+
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         if self._janitor is None:
@@ -634,20 +643,27 @@ class SessionManager:
         try:
             while True:
                 await asyncio.sleep(30)
-                now = time.time()
-                for session_id, session in list(self._sessions.items()):
-                    if now - session.last_activity > self.config.idle_timeout:
-                        try:
-                            await self.close(
-                                session_id, owner=None, reason="idle timeout"
-                            )
-                        except SessionError:
-                            pass
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning(
-                                "idle session %s close failed: %s",
-                                session_id,
-                                exc,
-                            )
+                await self._reap_idle_once()
         except asyncio.CancelledError:
             raise
+
+    async def _reap_idle_once(self, now: float | None = None) -> int:
+        if now is None:
+            now = time.time()
+        reaped = 0
+        for session_id, session in list(self._sessions.items()):
+            if now - session.last_activity > self.config.idle_timeout:
+                try:
+                    await self.close(
+                        session_id, owner=None, reason="idle timeout"
+                    )
+                    reaped += 1
+                except SessionError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "idle session %s close failed: %s",
+                        session_id,
+                        exc,
+                    )
+        return reaped
