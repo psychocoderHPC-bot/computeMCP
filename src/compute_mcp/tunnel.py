@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
+import getpass
+import glob
 import inspect
 import logging
 import os
@@ -163,8 +166,219 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _default_ssh_user() -> str | None:
+    """Return the local account OpenSSH uses when no ``User`` is configured."""
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - no local account name available
+        return None
+
+
+def _ssh_config_tokens(text: str) -> list[str]:
+    """Split an SSH config directive argument list, honoring quoting."""
+    try:
+        return shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return text.split()
+
+
+def _ssh_patterns_match(
+    value: str, patterns: list[str], *, case_sensitive: bool = True
+) -> bool:
+    """Match a value against OpenSSH host/user patterns."""
+    candidate = value if case_sensitive else value.lower()
+    matched = False
+    for group in patterns:
+        for raw_pattern in group.split(","):
+            pattern = raw_pattern.strip()
+            if not pattern:
+                continue
+            negated = pattern.startswith("!")
+            if negated:
+                pattern = pattern[1:]
+            if not case_sensitive:
+                pattern = pattern.lower()
+            if fnmatch.fnmatchcase(candidate, pattern):
+                if negated:
+                    return False
+                matched = True
+    return matched
+
+
+def _ssh_match_matches(
+    tokens: list[str],
+    alias: str,
+    state: dict,
+    local_user: str | None,
+) -> bool:
+    """Evaluate the ``Match`` criteria used to scope config directives."""
+    if not tokens:
+        return False
+    # ``Match user`` sees the user known at this point in config parsing,
+    # initially OpenSSH's implicit local-account default.
+    current_user = local_user
+    index = 0
+    while index < len(tokens):
+        raw_keyword = tokens[index]
+        index += 1
+        negated = raw_keyword.startswith("!")
+        keyword = raw_keyword[1:].lower() if negated else raw_keyword.lower()
+        if keyword == "all":
+            condition = True
+        elif keyword == "canonical":
+            condition = state["canonicalize_hostname"]
+        elif keyword == "final":
+            condition = True
+        elif keyword == "exec":
+            if index >= len(tokens):
+                return False
+            index += 1
+            # ``ssh -G`` already evaluated Match exec.  Re-running it here
+            # would repeat side effects and block the event loop.  Treat the
+            # criterion as potentially matching so an explicit User inside the
+            # block is preserved instead of being cleared.
+            continue
+        else:
+            if index >= len(tokens):
+                return False
+            argument = tokens[index]
+            index += 1
+            if keyword == "host":
+                condition = _ssh_patterns_match(
+                    state["hostname"], [argument], case_sensitive=False
+                )
+            elif keyword == "originalhost":
+                condition = _ssh_patterns_match(
+                    alias, [argument], case_sensitive=False
+                )
+            elif keyword == "user":
+                condition = bool(current_user) and _ssh_patterns_match(
+                    current_user, [argument]
+                )
+            elif keyword == "localuser":
+                condition = bool(local_user) and _ssh_patterns_match(
+                    local_user, [argument]
+                )
+            else:
+                condition = False
+        if negated:
+            condition = not condition
+        if not condition:
+            return False
+    return True
+
+
+def _scan_ssh_config_file(
+    path: str,
+    alias: str,
+    state: dict,
+    local_user: str | None,
+    stack: set[str],
+) -> bool:
+    """Whether an active ``User`` directive exists for ``alias`` in ``path``."""
+    try:
+        real_path = os.path.realpath(path)
+        if real_path in stack:
+            return False
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return False
+    stack.add(real_path)
+    try:
+        active = True
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.match(r"^([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*|\s+)(.*)$", line)
+            if not match:
+                continue
+            keyword = match.group(1).lower()
+            arguments = _ssh_config_tokens(match.group(2))
+            if keyword == "include":
+                if not active:
+                    continue
+                for pattern in arguments:
+                    expanded = os.path.expanduser(pattern)
+                    if not os.path.isabs(expanded):
+                        expanded = os.path.join(
+                            os.path.expanduser("~/.ssh"), expanded
+                        )
+                    for include_path in sorted(glob.glob(expanded)):
+                        if _scan_ssh_config_file(
+                            include_path, alias, state, local_user, stack
+                        ):
+                            return True
+                continue
+            if keyword == "host":
+                active = _ssh_patterns_match(alias, arguments)
+                continue
+            if keyword == "match":
+                active = _ssh_match_matches(
+                    arguments, alias, state, local_user
+                )
+                continue
+            if not active:
+                continue
+            if keyword == "hostname" and arguments and not state["hostname_set"]:
+                state["hostname"] = arguments[0]
+                state["hostname_set"] = True
+            elif keyword == "port" and arguments and not state["port_set"]:
+                with contextlib.suppress(ValueError):
+                    state["port"] = int(arguments[0])
+                    state["port_set"] = True
+            elif (
+                keyword == "canonicalizehostname"
+                and arguments
+                and not state["canonicalize_set"]
+            ):
+                state["canonicalize_hostname"] = (
+                    arguments[0].lower() in ("yes", "always")
+                )
+                state["canonicalize_set"] = True
+            elif keyword == "user" and arguments:
+                return True
+        return False
+    finally:
+        stack.remove(real_path)
+
+
+def _ssh_config_paths(ssh: SSHConfig) -> list[str]:
+    """Return the SSH config files OpenSSH would read for this request."""
+    if ssh.config:
+        return [os.path.expanduser(ssh.config)]
+    return [
+        os.path.expanduser("~/.ssh/config"),
+        "/etc/ssh/ssh_config",
+    ]
+
+
+def _ssh_config_sets_user(alias: str, ssh: SSHConfig) -> bool:
+    """Whether the effective SSH config explicitly sets ``User`` for alias."""
+    local_user = _default_ssh_user()
+    state = {
+        "hostname": alias,
+        "hostname_set": False,
+        "port": 22,
+        "port_set": False,
+        "canonicalize_hostname": False,
+        "canonicalize_set": False,
+    }
+    stack: set[str] = set()
+    for path in _ssh_config_paths(ssh):
+        if _scan_ssh_config_file(path, alias, state, local_user, stack):
+            return True
+    return False
+
+
 def _split_jump(token: str) -> tuple[str | None, str, int | None]:
-    """Split a ``[user@]host[:port]`` ProxyJump element into its parts."""
+    """Split a ``[user@]host[:port]`` or ``ssh://`` ProxyJump element."""
+    if token.lower().startswith("ssh://"):
+        token = token[len("ssh://"):]
+        # ProxyJump URIs have no path/query; ignore any trailing component.
+        for separator in ("/", "?", "#"):
+            token = token.split(separator, 1)[0]
     user: str | None = None
     host = token
     port: int | None = None
@@ -283,6 +497,23 @@ async def _resolve_route(
             f"alias {alias!r} uses ProxyCommand, which is not supported; "
             "use ProxyJump instead"
         )
+
+    # OpenSSH always emits a ``user`` line in ``ssh -G`` output, falling back
+    # to the local account name when the alias sets no ``User``.  Keep that
+    # implicit default out of the route info so ``_dial_hop`` can apply the
+    # configured target user; an explicit alias ``User`` still wins, even when
+    # it happens to equal the local account name.  An explicit config file is
+    # authoritative; for default configs a resolved user differing from the
+    # local account is already explicit without reading the config files.
+    if user is not None:
+        if ssh.config is not None:
+            explicit_user = _ssh_config_sets_user(alias, ssh)
+        else:
+            explicit_user = user != _default_ssh_user()
+            if not explicit_user:
+                explicit_user = _ssh_config_sets_user(alias, ssh)
+        if not explicit_user:
+            user = None
 
     jumps: list[dict] = []
     for token in proxyjump.split(","):
