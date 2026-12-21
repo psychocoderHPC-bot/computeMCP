@@ -3389,3 +3389,73 @@ async def test_submit_managed_offloads_reserve_intent_from_event_loop(
                 pass
     assert record.state == jobs.PENDING
     assert scheduler.submit_calls == 1
+
+
+def test_timestamp_helpers_reject_nonfinite_overflowing_and_negative_values():
+    bad_values = (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+        -(10**400),
+        -1.0,
+        -1,
+    )
+    for value in bad_values:
+        assert jobs.parse_scheduler_timestamp(value) is None
+
+    for text in ("nan", "inf", "-inf", "1e400", "-1", "10" * 400):
+        assert jobs.parse_scheduler_timestamp(text) is None
+
+    assert jobs.parse_scheduler_timestamp(0) == 0.0
+    assert jobs.parse_scheduler_timestamp(1700000000) == 1700000000.0
+    assert jobs.parse_scheduler_timestamp("1700000000") == 1700000000.0
+    assert (
+        jobs.parse_scheduler_timestamp("2023-11-14T22:13:20Z")
+        == 1700000000.0
+    )
+    assert jobs.parse_scheduler_timestamp("1969-12-31T23:59:59Z") is None
+
+    for name in ("created_at", "submitted_at", "terminal_at"):
+        for value in bad_values:
+            record = JobRecord(
+                job_id=jobs.new_job_id(),
+                request_id="ts-invalid",
+                owner_client_id="A",
+                target="site",
+                kind="private",
+                **{name: value},
+            )
+            assert jobs._record_timestamp(record, name) is None
+
+    valid = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="ts-valid",
+        owner_client_id="A",
+        target="site",
+        kind="private",
+        created_at=100.0,
+        submitted_at=105.0,
+        terminal_at=130.0,
+    )
+    assert jobs._record_timestamp(valid, "created_at") == 100.0
+    assert jobs.accounting_interval_matches(valid, 105.0, 110.0, 120.0)
+
+    for invalid in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+        -(10**400),
+        -1.0,
+    ):
+        record = JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="ts-guard",
+            owner_client_id="A",
+            target="site",
+            kind="private",
+            created_at=invalid,
+        )
+        assert jobs._record_timestamp(record, "created_at") is None
+        assert not jobs.accounting_interval_matches(record, 105.0, 110.0, 120.0)

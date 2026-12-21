@@ -1676,8 +1676,11 @@ def parse_scheduler_timestamp(value: object) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-        return number if math.isfinite(number) else None
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return number if math.isfinite(number) and number >= 0.0 else None
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -1688,9 +1691,9 @@ def parse_scheduler_timestamp(value: object) -> float | None:
     if re.match(r"^[+-]?[0-9]+(?:\.[0-9]+)?$", text):
         try:
             number = float(text)
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
-        return number if math.isfinite(number) else None
+        return number if math.isfinite(number) and number >= 0.0 else None
     iso = text
     if iso.endswith(("Z", "z")):
         iso = iso[:-1] + "+00:00"
@@ -1704,7 +1707,7 @@ def parse_scheduler_timestamp(value: object) -> float | None:
         timestamp = parsed.timestamp()
     except (OverflowError, OSError, ValueError):
         return None
-    return timestamp if math.isfinite(timestamp) else None
+    return timestamp if math.isfinite(timestamp) and timestamp >= 0.0 else None
 
 
 def accounting_cancelled_before_start(state: object) -> bool:
@@ -1739,7 +1742,11 @@ def _record_timestamp(record: JobRecord, name: str) -> float | None:
     value = getattr(record, name, None)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0.0 else None
 
 
 def accounting_interval_matches(
