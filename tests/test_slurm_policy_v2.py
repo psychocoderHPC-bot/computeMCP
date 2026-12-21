@@ -46,6 +46,7 @@ from compute_mcp.slurm_policy import (
     PolicyDenied,
     PolicyError,
     PoolLimits,
+    PresetLocked,
     QueueAccess,
     QueueEnvironment,
     QueueProfile,
@@ -84,6 +85,7 @@ from compute_mcp.slurm_policy import (
     target_access,
     association_matches_test_policy,
     validate_target_policy,
+    verify_preset_locks,
     verify_rendered_plan,
 )
 
@@ -586,6 +588,33 @@ def _replace_client_policy(
     old = updated[principal]
     updated[principal] = dataclasses.replace(old, slurm_policy=policy)
     return updated
+
+
+_LOCKED_CPU_MEM_DEFINITIONS = """
+[presets.locked-cpu-mem]
+target = "rosi"
+queue = "q-v100"
+environment = "development"
+allocation.nodes = 1
+allocation.gpus-per-node = 1
+allocation.cpus-per-node = 12
+allocation.mem-per-node = "75000M"
+slurm.sbatch.time = "00:30:00"
+"""
+
+
+def _locked_cpu_mem_plan():
+    import test_presets_policy_v2 as preset_fixture
+
+    _, snapshot = preset_fixture._build(
+        definitions_toml=_LOCKED_CPU_MEM_DEFINITIONS,
+        grants={"ci": (("locked-cpu-mem", 1),)},
+    )
+    return resolve_effective_plan(
+        snapshot,
+        PlanInput(principal="ci", target="locked-cpu-mem"),
+        mode="preview",
+    )
 
 
 # -- Example A-D fixtures and recipe precedence ---------------------------
@@ -2798,6 +2827,140 @@ def test_short_option_n_maps_to_ntasks():
     assert policy_module._canonical_opt_name("N") == "nodes"
 
 
+@pytest.mark.parametrize("stage", ("sbatch", "srun"))
+def test_nonpreset_mincpus_above_plan_cpus_is_rejected_in_preview(stage):
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    assert isinstance(v100, QueueProfile)
+    stages = dict(v100.stages)
+    stages[stage] = dataclasses.replace(
+        stages[stage],
+        options={**stages[stage].options, "mincpus": 48},
+    )
+    policy = _replace_queue(
+        policy,
+        "gpu-v100",
+        dataclasses.replace(v100, stages=MappingProxyType(stages)),
+    )
+    _cfg, snapshot, _ = _fixture(policy=policy)
+    with pytest.raises(PlanInvalid, match="CPU request does not match"):
+        _plan(snapshot, queue="gpu-v100", environment="development")
+
+
+def test_nonpreset_mincpus_within_plan_cpus_is_accepted_in_preview():
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    assert isinstance(v100, QueueProfile)
+    stages = dict(v100.stages)
+    stages["sbatch"] = dataclasses.replace(
+        stages["sbatch"],
+        options={**stages["sbatch"].options, "mincpus": 8},
+    )
+    policy = _replace_queue(
+        policy,
+        "gpu-v100",
+        dataclasses.replace(v100, stages=MappingProxyType(stages)),
+    )
+    _cfg, snapshot, _ = _fixture(policy=policy)
+    plan = _plan(snapshot, queue="gpu-v100", environment="development")
+    assert "--mincpus=8" in plan.rendered.sbatch_argv
+    verify_rendered_plan(plan, plan.rendered)
+
+
+def test_verify_preset_locks_cpu_lock_accounts_for_mincpus_and_tasks():
+    plan = _locked_cpu_mem_plan()
+    verify_preset_locks(plan, plan.rendered, plan)
+    assert "--cpus-per-task=12" in plan.rendered.sbatch_argv
+
+    def replace_arg(argv, old, new):
+        return tuple(new if arg == old else arg for arg in argv)
+
+    for stage in ("sbatch", "srun"):
+        argv = getattr(plan.rendered, f"{stage}_argv")
+        tampered_cases = (
+            argv + ("--mincpus=48",),
+            replace_arg(
+                argv, "--ntasks-per-node=1", "--ntasks-per-node=2"
+            ),
+        )
+        for tampered_argv in tampered_cases:
+            with pytest.raises(PresetLocked) as excinfo:
+                verify_preset_locks(
+                    plan,
+                    dataclasses.replace(
+                        plan.rendered, **{f"{stage}_argv": tampered_argv}
+                    ),
+                    plan,
+                )
+            assert excinfo.value.path == "allocation.cpus-per-node"
+            assert excinfo.value.reason == "planner_mismatch"
+        # A valid multi-task layout whose product still matches the lock passes.
+        valid_tasks = replace_arg(
+            replace_arg(argv, "--ntasks-per-node=1", "--ntasks-per-node=2"),
+            "--cpus-per-task=12",
+            "--cpus-per-task=6",
+        )
+        verify_preset_locks(
+            plan,
+            dataclasses.replace(plan.rendered, **{f"{stage}_argv": valid_tasks}),
+            plan,
+        )
+    # A mincpus floor within the locked CPU value does not change the request.
+    valid = dataclasses.replace(
+        plan.rendered,
+        sbatch_argv=plan.rendered.sbatch_argv + ("--mincpus=8",),
+    )
+    verify_preset_locks(plan, valid, plan)
+
+
+def test_verify_preset_locks_memory_family_includes_mem_per_gpu():
+    plan = _locked_cpu_mem_plan()
+    verify_preset_locks(plan, plan.rendered, plan)
+    assert "--mem=75000M" in plan.rendered.sbatch_argv
+    valid_srun = dataclasses.replace(
+        plan.rendered,
+        srun_argv=plan.rendered.srun_argv + ("--mem=75000M",),
+    )
+    verify_preset_locks(plan, valid_srun, plan)
+    for stage in ("sbatch", "srun"):
+        argv = getattr(plan.rendered, f"{stage}_argv")
+        extra = (
+            ("--mem=75000M", "--mem-per-gpu=100M")
+            if stage == "srun"
+            else ("--mem-per-gpu=100M",)
+        )
+        tampered = dataclasses.replace(
+            plan.rendered, **{f"{stage}_argv": argv + extra}
+        )
+        with pytest.raises(PresetLocked) as excinfo:
+            verify_preset_locks(plan, tampered, plan)
+        assert excinfo.value.path == "allocation.mem-per-node"
+        assert excinfo.value.reason == "planner_mismatch"
+
+    from compute_mcp import slurm_policy as policy_module
+
+    for stage in ("sbatch", "srun"):
+        with pytest.raises(PlanInvalid, match="duplicate memory option aliases"):
+            policy_module._validate_argv(
+                ("--mem=75000M", "--mem-per-gpu=100M"),
+                stage=stage,
+                mode="submit",
+                managed=True,
+            )
+    policy_module._validate_argv(
+        ("--mem=75000M", "--parsable"),
+        stage="sbatch",
+        mode="submit",
+        managed=True,
+    )
+    policy_module._validate_argv(
+        ("--mem=75000M",),
+        stage="srun",
+        mode="submit",
+        managed=True,
+    )
+
+
 def test_test_policy_validates_normalizes_and_isolates_inputs():
     base = _next_test_policy()
     pairs = [["project123", "normal"]]
@@ -2986,6 +3149,8 @@ def test_inspection_policy_validates_normalizes_and_isolates_inputs():
     for changes in malformed:
         with pytest.raises(ConfigError):
             dataclasses.replace(base, **changes)
+
+
 def test_short_option_aliases_canonicalize_attached_forms():
     from compute_mcp import slurm_policy as policy_module
 
