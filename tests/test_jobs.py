@@ -803,6 +803,202 @@ def test_managed_record_methods_are_idempotent_and_hold_charge(tmp_path):
     assert terminal_again.terminal_reason == "scheduler_completed"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_sid", ["4242", None])
+async def test_record_ack_terminal_reopen_clears_stale_readiness_and_generation(
+    tmp_path, old_sid
+):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    terminal_reason = (
+        "scheduler_completed" if old_sid is not None else "operator_released"
+    )
+    record = JobRecord(
+        job_id=job_id,
+        request_id="ack-terminal-ready",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.TERMINAL,
+        slurm_job_id=old_sid,
+        cluster="cluster-1",
+        scheduler_state="COMPLETED" if old_sid is not None else None,
+        node="old-node",
+        container_endpoint="10.0.0.7:2222",
+        relay_endpoint="127.0.0.1:31001",
+        relay_host="127.0.0.1",
+        relay_port=31001,
+        relay_pid=4242,
+        generation=7,
+        terminal_reason=terminal_reason,
+        terminal_at=12.0,
+        ready_at=10.5,
+        auth_verified=True,
+        auth_verified_at=10.6,
+        scheduler_running_at=10.4,
+        charged=False,
+    )
+    store.save_record(record)
+    store.save_ready(
+        job_id,
+        {
+            "node": "old-node",
+            "container_endpoint": "10.0.0.7:2222",
+            "relay_endpoint": "127.0.0.1:31001",
+            "generation": 7,
+        },
+    )
+    store.save_relay(
+        job_id,
+        {
+            "endpoint": "127.0.0.1:31001",
+            "host": "127.0.0.1",
+            "port": 31001,
+            "pid": 4242,
+            "generation": 7,
+        },
+    )
+    new_sid = "9999" if old_sid is not None else "8888"
+    reopened = store.record_ack(job_id, new_sid, "cluster-2", now=20.0)
+    assert reopened.state == jobs.SUBMISSION_UNKNOWN
+    assert reopened.slurm_job_id == new_sid
+    assert reopened.cluster == "cluster-2"
+    assert reopened.generation == 8
+    assert reopened.node is None
+    assert reopened.container_endpoint is None
+    assert reopened.relay_endpoint is None
+    assert reopened.relay_host is None
+    assert reopened.relay_port is None
+    assert reopened.relay_pid is None
+    assert reopened.ready_at is None
+    assert reopened.auth_verified is False
+    assert reopened.auth_verified_at is None
+    assert reopened.scheduler_running_at is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+    scheduler = FakeScheduler()
+    if old_sid is not None:
+        scheduler.states[old_sid] = "COMPLETED"
+    scheduler.states[new_sid] = "RUNNING"
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=10)
+    )
+    await manager.reconcile_job(job_id)
+    reconciled = store.load_record(job_id)
+    assert reconciled.state == jobs.STARTING
+    assert reconciled.node is None
+    assert reconciled.container_endpoint is None
+    assert reconciled.relay_endpoint is None
+    assert reconciled.auth_verified is False
+
+
+@pytest.mark.asyncio
+async def test_late_ack_reopen_ignores_cluster_from_unmatched_scheduler_evidence(
+    tmp_path,
+):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="late-cluster-stale",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.TERMINAL,
+        slurm_job_id="4242",
+        cluster="cluster-1",
+        scheduler_state="COMPLETED",
+        terminal_reason="scheduler_completed",
+        terminal_at=10.0,
+        charged=False,
+    )
+    store.save_record(record)
+    store.save_scheduler(
+        job_id,
+        {
+            "slurm_job_id": "4242",
+            "cluster": "stale-cluster",
+            "scheduler_state": "COMPLETED",
+        },
+    )
+    store.save_submission(
+        job_id,
+        {
+            "status": "unknown",
+            "dispatch_state": "late_ack",
+            "slurm_job_id": "777",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["777"] = "PENDING"
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=10)
+    )
+
+    reopened = await manager.poll(job_id)
+    assert reopened.state == jobs.PENDING
+    assert reopened.slurm_job_id == "777"
+    assert reopened.cluster == "cluster-1"
+
+
+@pytest.mark.asyncio
+async def test_late_ack_reopen_adopts_new_cluster_from_scheduler_evidence(
+    tmp_path,
+):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="late-cluster",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.TERMINAL,
+        slurm_job_id="4242",
+        cluster="cluster-1",
+        scheduler_state="COMPLETED",
+        terminal_reason="scheduler_completed",
+        terminal_at=10.0,
+        charged=False,
+    )
+    store.save_record(record)
+    store.save_scheduler(
+        job_id,
+        {
+            "slurm_job_id": "777",
+            "cluster": "cluster-2",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    store.save_submission(
+        job_id,
+        {
+            "status": "unknown",
+            "dispatch_state": "late_ack",
+            "slurm_job_id": "777",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["777"] = "PENDING"
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=10)
+    )
+
+    reopened = await manager.poll(job_id)
+    assert reopened.state == jobs.PENDING
+    assert reopened.slurm_job_id == "777"
+    assert reopened.cluster == "cluster-2"
+    assert reopened.uncertainty_code is None
+
+
 def test_conflicting_late_ack_on_terminal_record_reopens_charged_conflict(
     tmp_path,
 ):

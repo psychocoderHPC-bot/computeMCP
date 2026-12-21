@@ -3728,6 +3728,33 @@ class JobStore:
     def load_ready(self, job_id: str) -> dict[str, Any] | None:
         return self._read_json(job_id, "ready.json")
 
+    def clear_ready(self, job_id: str) -> None:
+        """Remove persisted readiness endpoint artifacts for *job_id*."""
+        removed = False
+        for name in ("ready.json", "relay.json"):
+            try:
+                self._file(job_id, name).unlink()
+            except FileNotFoundError:
+                continue
+            removed = True
+        if removed:
+            _fsync_dir(self.job_dir(job_id))
+
+    def reset_reopened_terminal_readiness(self, record: JobRecord) -> None:
+        """Discard readiness/auth state from a terminal record being reopened."""
+        record.node = None
+        record.container_endpoint = None
+        record.relay_endpoint = None
+        record.relay_host = None
+        record.relay_port = None
+        record.relay_pid = None
+        record.ready_at = None
+        record.auth_verified = False
+        record.auth_verified_at = None
+        record.scheduler_running_at = None
+        record.generation += 1
+        self.clear_ready(record.job_id)
+
     def save_relay(self, job_id: str, payload: Mapping[str, Any]) -> None:
         self._write_json(job_id, "relay.json", payload)
 
@@ -5473,6 +5500,7 @@ class JobStore:
                     record.scheduler_state = None
                     record.scheduler_status = None
                     record.scheduler_code = None
+                    self.reset_reopened_terminal_readiness(record)
                     record.updated_at = when
                     record.revision += 1
                     existing_terminal = self.load_terminal(record.job_id)
@@ -5626,6 +5654,7 @@ class JobStore:
                 record.scheduler_state = None
                 record.scheduler_status = None
                 record.scheduler_code = None
+                self.reset_reopened_terminal_readiness(record)
                 record.updated_at = when
                 record.revision += 1
                 existing_terminal = self.load_terminal(record.job_id)
@@ -8109,8 +8138,14 @@ class JobManager:
         relay_endpoint: str | None = None,
         relay_pid: int | None = None,
         generation: int | None = None,
+        slurm_job_id: str | None = None,
     ) -> JobRecord:
-        """Publish readiness atomically under the per-record guard."""
+        """Publish readiness atomically under the per-record guard.
+
+        *slurm_job_id* fences an attach that started against an older primary
+        scheduler id: publication is rejected if the durable record's primary
+        has switched or been reopened before the endpoint is published.
+        """
         validate_job_id(job_id)
         when = self._now()
         try:
@@ -8123,6 +8158,22 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state in (STOPPING, TERMINAL):
                 rejected.append(current.state)
+                return None
+            current_scheduler_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            expected_scheduler_id = (
+                str(slurm_job_id).strip()
+                if slurm_job_id is not None
+                else None
+            )
+            if (
+                expected_scheduler_id is not None
+                and expected_scheduler_id != current_scheduler_id
+            ):
+                rejected.append("stale_scheduler_id")
                 return None
             if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
                 transition(current, PENDING, now=when)
@@ -8145,6 +8196,7 @@ class JobManager:
                 "container_endpoint": container_endpoint,
                 "relay_endpoint": relay_endpoint,
                 "generation": target_generation,
+                "slurm_job_id": current.slurm_job_id,
                 "published_at": when,
             }
             # Ready/relay payloads are written under the same guard before the
@@ -8185,8 +8237,8 @@ class JobManager:
         )
         if not update.applied:
             reason = rejected[-1] if rejected else update.record.state
-            if reason == "stale_generation":
-                raise JobError("stale_generation")
+            if reason in ("stale_generation", "stale_scheduler_id"):
+                raise JobError(reason)
             raise IllegalTransition(update.record.state, READY)
         record = update.record
         await self.quota.mark(job_id, record.state)
@@ -8203,11 +8255,13 @@ class JobManager:
         relay_endpoint: str | None = None,
         relay_pid: int | None = None,
         generation: int | None = None,
+        slurm_job_id: str | None = None,
     ) -> JobRecord:
         """Refresh a ready job's endpoint only while it remains READY.
 
-        A concurrent stop/terminal transition or a stale generation rejects
-        the publication; no stale endpoint is ever written.
+        A concurrent stop/terminal transition, primary scheduler switch or
+        stale generation rejects the publication; no stale endpoint is ever
+        written.
         """
         validate_job_id(job_id)
         if not relay_endpoint:
@@ -8218,6 +8272,16 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state != READY:
                 rejected.append(current.state)
+                return None
+            current_scheduler_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            if slurm_job_id is not None and (
+                str(slurm_job_id).strip() != current_scheduler_id
+            ):
+                rejected.append("stale_scheduler_id")
                 return None
             if generation is not None:
                 requested = int(generation)
@@ -8242,6 +8306,7 @@ class JobManager:
                 "container_endpoint": current.container_endpoint,
                 "relay_endpoint": current.relay_endpoint,
                 "generation": current.generation,
+                "slurm_job_id": current.slurm_job_id,
                 "published_at": published_at,
             }
             self.store.save_ready(job_id, payload)
@@ -8266,8 +8331,8 @@ class JobManager:
         )
         if not update.applied:
             reason = rejected[-1] if rejected else update.record.state
-            if reason == "stale_generation":
-                raise JobError("stale_generation")
+            if reason in ("stale_generation", "stale_scheduler_id"):
+                raise JobError(reason)
             raise IllegalTransition(update.record.state, READY)
         return update.record
 
@@ -8453,7 +8518,25 @@ class JobManager:
                 if isinstance(raw_ids, (list, tuple)):
                     accepted_candidates.extend(raw_ids)
             scheduler = self.store.load_scheduler(current.job_id)
+            scheduler_cluster: str | None = None
+            scheduler_evidence_ids: set[str] = set()
             if isinstance(scheduler, Mapping):
+                raw_cluster = scheduler.get("cluster")
+                if isinstance(raw_cluster, str) and raw_cluster.strip():
+                    scheduler_cluster = raw_cluster.strip()
+                scheduler_evidence_ids.update(
+                    _ordered_scheduler_ids(
+                        (
+                            scheduler.get("slurm_job_id"),
+                            scheduler.get("previous_slurm_job_id"),
+                            scheduler.get("conflicting_slurm_job_id"),
+                        )
+                    )
+                )
+                raw_ids = scheduler.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    scheduler_evidence_ids.update(_ordered_scheduler_ids(raw_ids))
+                    accepted_candidates.extend(raw_ids)
                 if scheduler.get("late_ack") is True or scheduler.get(
                     "conflicting_ack"
                 ):
@@ -8464,9 +8547,6 @@ class JobManager:
                 accepted_candidates.append(
                     scheduler.get("conflicting_slurm_job_id")
                 )
-                raw_ids = scheduler.get("conflicting_slurm_job_ids")
-                if isinstance(raw_ids, (list, tuple)):
-                    accepted_candidates.extend(raw_ids)
             terminal = self.store.load_terminal(current.job_id)
             if isinstance(terminal, Mapping) and terminal.get("superseded") is True:
                 accepted_candidates.append(
@@ -8498,6 +8578,12 @@ class JobManager:
                 old_resolved.add(current_id)
             new_primary = new_ids[0]
             current.slurm_job_id = new_primary
+            if (
+                scheduler_cluster is not None
+                and new_primary in scheduler_evidence_ids
+                and scheduler_cluster != current.cluster
+            ):
+                current.cluster = scheduler_cluster
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in all_ids if sid != new_primary
             )
@@ -8511,6 +8597,7 @@ class JobManager:
             current.scheduler_state = None
             current.scheduler_status = None
             current.scheduler_code = None
+            self.store.reset_reopened_terminal_readiness(current)
             current.uncertainty_code = (
                 "accepted_after_terminal"
                 if current_id is None
@@ -8636,6 +8723,10 @@ class JobManager:
                     (sid for sid in unresolved if sid in active_unresolved),
                     unresolved[0],
                 )
+            previous_primary = current.slurm_job_id
+            if new_primary != previous_primary:
+                self._clear_record_readiness(current)
+                self.store.clear_ready(current.job_id)
             current.slurm_job_id = new_primary
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in current_known if sid != new_primary
@@ -8686,13 +8777,7 @@ class JobManager:
                         current.scheduler_running_at = when
                     ready = self.store.load_ready(current.job_id)
                     if current.state == STARTING and ready is not None:
-                        ready_generation = ready.get("generation")
-                        stale_ready = (
-                            isinstance(ready_generation, int)
-                            and not isinstance(ready_generation, bool)
-                            and ready_generation < current.generation
-                        )
-                        if not stale_ready:
+                        if self._ready_matches_primary(current, ready):
                             self._apply_ready_payload(current, ready)
                             transition(
                                 current,
@@ -8702,6 +8787,9 @@ class JobManager:
                             )
                             current.auth_verified = False
                             current.auth_verified_at = None
+                        else:
+                            self._clear_record_readiness(current)
+                            self.store.clear_ready(current.job_id)
             if conflict_persists:
                 current.uncertainty_code = "scheduler_id_conflict"
             elif state is not None and (
@@ -8912,13 +9000,7 @@ class JobManager:
                     current.scheduler_running_at = when
                 ready = self.store.load_ready(current.job_id)
                 if current.state == STARTING and ready is not None:
-                    ready_generation = ready.get("generation")
-                    stale_ready = (
-                        isinstance(ready_generation, int)
-                        and not isinstance(ready_generation, bool)
-                        and ready_generation < current.generation
-                    )
-                    if not stale_ready:
+                    if self._ready_matches_primary(current, ready):
                         self._apply_ready_payload(current, ready)
                         transition(
                             current,
@@ -8928,6 +9010,9 @@ class JobManager:
                         )
                         current.auth_verified = False
                         current.auth_verified_at = None
+                    else:
+                        self._clear_record_readiness(current)
+                        self.store.clear_ready(current.job_id)
                 self.store.save_scheduler(
                     current.job_id,
                     self._scheduler_payload(current, state, now=when),
@@ -8953,6 +9038,38 @@ class JobManager:
             else:
                 await self.quota.mark(update.record.job_id, update.record.state)
         return update.record
+
+    @staticmethod
+    def _ready_matches_primary(
+        record: JobRecord, payload: Mapping[str, Any] | None
+    ) -> bool:
+        """Reject readiness published for another scheduler id or generation."""
+        if not isinstance(payload, Mapping):
+            return False
+        ready_generation = payload.get("generation")
+        if (
+            not isinstance(ready_generation, int)
+            or isinstance(ready_generation, bool)
+            or ready_generation < record.generation
+        ):
+            return False
+        ready_scheduler_id = payload.get("slurm_job_id")
+        return (
+            record.slurm_job_id is not None
+            and ready_scheduler_id == record.slurm_job_id
+        )
+
+    @staticmethod
+    def _clear_record_readiness(record: JobRecord) -> None:
+        record.node = None
+        record.container_endpoint = None
+        record.relay_endpoint = None
+        record.relay_host = None
+        record.relay_port = None
+        record.relay_pid = None
+        record.ready_at = None
+        record.auth_verified = False
+        record.auth_verified_at = None
 
     @staticmethod
     def _apply_ready_payload(record: JobRecord, payload: Mapping[str, Any]) -> None:
