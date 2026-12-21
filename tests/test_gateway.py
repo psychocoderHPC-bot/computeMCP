@@ -3631,9 +3631,9 @@ async def test_console_stop_cancels_blocked_input_and_shutdown_completes(monkeyp
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=2)
         assert gw._interactive is False
-        await asyncio.wait_for(
-            asyncio.get_running_loop().shutdown_default_executor(), timeout=1
-        )
+        loop = asyncio.get_running_loop()
+        shutdown = loop.shutdown_default_executor()
+        await asyncio.wait_for(shutdown, timeout=1)
     finally:
         release.set()
 
