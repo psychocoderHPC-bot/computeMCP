@@ -483,19 +483,10 @@ class EnrollmentManager:
     def _prune_terminal_history(self) -> None:
         """Keep the in-memory queue bounded to ``max_pending`` entries total.
 
-        Live requests always win over terminal status tombstones; expired
-        entries are dropped immediately, and the oldest terminal entries are
-        evicted once live requests plus terminal history exceed the bound.
+        Live requests always win over terminal status tombstones; the oldest
+        terminal entries are evicted once live requests plus terminal history
+        exceed the bound.
         """
-        now = time.time()
-        for request_id, request in list(self._requests.items()):
-            if request_id in self._claimed:
-                continue
-            if (
-                request.status in (DENIED, CONSUMED, EXPIRED)
-                and request.is_expired(now)
-            ):
-                self._requests.pop(request_id, None)
         live = sum(
             1
             for r in self._requests.values()
@@ -552,26 +543,20 @@ class EnrollmentManager:
             access=access,
             resource_limits=resource_limits,
         )
-        if request.status == PENDING:
-            status = APPROVED
-            token = new_token()
-        elif request.status in (APPROVED, CONSUMED):
-            status = request.status
-            token = request.token or ""
-        else:
+        if request.status != PENDING:
             raise EnrollmentError(
                 f"request {request_id!r} is {request.status}, cannot approve"
             )
+        token = new_token()
         # Apply only after every validation and status check succeeded.
         for name, grant in normalized_grants.items():
             if grant is not None:
                 setattr(request, name, grant)
-        if status == APPROVED and request.status != APPROVED:
-            request.status = APPROVED
-            request.token = token
+        request.status = APPROVED
+        request.token = token
         self._claimed.discard(request_id)
         self._prune_terminal_history()
-        return request, request.token or ""
+        return request, token
 
     def begin_deny(self, request_id: str) -> PendingEnrollment:
         """Reserve a request for operator denial without mutating its status.
@@ -650,9 +635,4 @@ class EnrollmentManager:
             ):
                 request.status = EXPIRED
                 request.token = None
-        for request_id in [
-            r.request_id for r in self._requests.values() if r.status == EXPIRED
-        ]:
-            if request_id not in self._claimed:
-                self._requests.pop(request_id, None)
         self._prune_terminal_history()
