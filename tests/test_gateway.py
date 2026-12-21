@@ -3605,6 +3605,39 @@ async def _async_noop_kw(*a, **k):
     return None
 
 
+async def test_console_stop_cancels_blocked_input_and_shutdown_completes(monkeypatch):
+    import threading
+
+    gw = make_gateway()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_input(prompt=""):
+        started.set()
+        release.wait(timeout=2)
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", blocking_input)
+    task = asyncio.create_task(gw.run_console())
+    try:
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert started.is_set()
+        assert gw._interactive is True
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert gw._interactive is False
+        await asyncio.wait_for(
+            asyncio.get_running_loop().shutdown_default_executor(), timeout=1
+        )
+    finally:
+        release.set()
+
+
 # -- console 2FA parsing -----------------------------------------------------
 
 async def test_console_connect_factor_before_and_after_target(monkeypatch):
