@@ -30,7 +30,7 @@ import pytest
 
 from compute_mcp import jobs as jobs_module
 from compute_mcp import slurm_draft as draft_module
-from compute_mcp.config import load_config, parse_config
+from compute_mcp.config import ConfigError, load_config, parse_config
 from compute_mcp.jobs import JobStore, RateLimiter
 from compute_mcp.slurm_draft import (
     InstallerError,
@@ -890,6 +890,92 @@ async def test_empty_stubs_two_empty_entries_distinct_and_guesses_fail_closed(tm
     assert_no_job_records(env.store)
 
 
+async def test_zero_gpu_override_direct_cpu_only_test_and_gpu_rejection(tmp_path):
+    parsed = validate_sbatch_test_request(
+        {"queue": "q-v100", "overrides": {"gpus-per-node": 0}}
+    )
+    assert parsed["overrides"] == {"gpus-per-node": 0}
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises(PolicyError) as excinfo:
+            validate_sbatch_test_request({"queue": "q-v100", "overrides": bad})
+        assert excinfo.value.code == "invalid_request"
+
+    cpu_raw = base_v2_raw()
+    queue = cpu_raw["targets"]["rosi"]["queues"]["q-v100"]
+    queue["node"] = {"cpus": 48, "gpus": 0, "memory": "300000M"}
+    queue["limits"].update(
+        {
+            "gpus-per-node": 0,
+            "cpus-per-node": 48,
+            "mem-per-node": "300000M",
+        }
+    )
+    queue["allocation"] = {
+        "single-node": "cpu-proportional",
+        "multi-node": "full",
+        "max-nodes": 2,
+    }
+    for env_table in queue["environments"].values():
+        env_table.pop("gpus-per-node", None)
+        env_table["gpus"] = []
+        env_table["cpus-per-node"] = 16
+        env_table["mem-per-node"] = "75000M"
+        env_table["walltime"] = "00:20:00"
+    env = make_v2_env(tmp_path / "cpu", raw=cpu_raw)
+    passed = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        overrides={"gpus-per-node": 0},
+        now=env.clock.now(),
+    )
+    assert passed.status == "passed"
+    assert passed.submitted is False
+    assert env.helper.test_only_requests == 1
+    assert env.helper.requests[0]["constraints"]["gpus_per_node"] == 0
+    assert env.helper.requests[0]["constraints"]["cpus_per_node"] == 16
+
+    calls_before = env.helper.test_only_requests
+    for bad in (
+        {"gpus-per-node": -1},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises(PolicyError):
+            await env.service.test_queue(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "q-v100",
+                environment="development",
+                overrides=bad,
+                now=env.clock.now(),
+            )
+    assert env.helper.test_only_requests == calls_before
+
+    gpu_env = make_v2_env(tmp_path / "gpu")
+    gpu_calls_before = gpu_env.helper.test_only_requests
+    with pytest.raises(PolicyError) as gpu_zero:
+        await gpu_env.service.test_queue(
+            gpu_env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            environment="development",
+            overrides={"gpus-per-node": 0},
+            now=gpu_env.clock.now(),
+        )
+    assert gpu_zero.value.code == "plan_invalid"
+    assert gpu_env.helper.test_only_requests == gpu_calls_before
+
+
 # ---------------------------------------------------------------------------
 # Stub test grants and activation
 # ---------------------------------------------------------------------------
@@ -1335,6 +1421,23 @@ async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tm
     assert payload["trust_status"] == "pending"
     assert script_config.read_bytes() == script_before
     assert not (script_root / "systems").exists()
+    stale_root = tmp_path / "script-stale"
+    stale_root.mkdir()
+    stale_config = stale_root / "config.toml"
+    changed_raw = copy.deepcopy(raw)
+    changed_raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 7
+    stale_config.write_text(_render_generic_toml(changed_raw), encoding="utf-8")
+    stale_config.chmod(0o600)
+    stale_run = subprocess.run(
+        ["sh", str(script), str(stale_config)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert stale_run.returncode != 0
+    stale_error = json.loads(stale_run.stderr)
+    assert stale_error["error"]["code"] == "stale_revision"
     refused = subprocess.run(
         ["sh", str(script), str(script_config), "--apply"],
         env=sub_env,
@@ -1859,6 +1962,65 @@ async def test_presets_draft_denies_alias_selectors_and_emits_no_presets(tmp_pat
     assert rejected.value.code == "invalid_fragment"
     assert config_path.read_bytes() == before
     assert not (root_dir / "systems").exists()
+
+
+async def test_preset_fallback_resolves_inherits_chain_for_alias_authorization(
+    tmp_path,
+):
+    env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
+    config = env.snapshot.config
+    raw_view = config.raw
+    raw_view["presets"] = {
+        "rosi-base": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+        },
+        "rosi-child": {"inherits": "rosi-base"},
+    }
+    raw_view["clients"]["alpaka"]["presets"] = {
+        "rosi-child": {"max-jobs": 1}
+    }
+
+    with pytest.raises(PolicyError) as granted_raw:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi-child",
+            "q-v100",
+            "alias-child-raw",
+            now=env.clock.now(),
+        )
+    assert granted_raw.value.code == "operation_denied"
+    with pytest.raises(PolicyError) as ungranted_raw:
+        await env.service.create(
+            env.snapshot,
+            "restricted",
+            "rosi-child",
+            "q-v100",
+            "alias-child-raw-restricted",
+            now=env.clock.now(),
+        )
+    assert ungranted_raw.value.code == "not_found"
+
+    from compute_mcp import presets as presets_module
+
+    definitions = presets_module.parse_preset_definitions_v2(
+        copy.deepcopy(raw_view["presets"]),
+        real_target_names=frozenset(config.targets),
+    )
+    object.__setattr__(config, "preset_definitions", definitions)
+    raw_view.pop("presets", None)
+    with pytest.raises(PolicyError) as granted_defs:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi-child",
+            "q-v100",
+            "alias-child-defs",
+            now=env.clock.now(),
+        )
+    assert granted_defs.value.code == "operation_denied"
 
 
 def test_presets_installer_include_insert_preserves_root_tables_and_comments():
@@ -2913,11 +3075,30 @@ def test_toml_key_emitter_rejects_trailing_newline():
     assert draft_module._toml_table_component("gpu\n") == '"gpu\\n"'
 
 
+def test_del_stage_option_key_rejected_and_toml_escaped():
+    key = "x\x7fy"
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["sbatch"][key] = "1"
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+    assert draft_module._clean_stage_options({key: 1, "ok": 2}) == {"ok": 2}
+    assert draft_module._toml_quote(key) == '"x\\u007fy"'
+    assert draft_module._toml_key(key) == '"x\\u007fy"'
+    assert draft_module._toml_table_component(key) == '"x\\u007fy"'
+    rendered = draft_module._render_generic_toml(
+        {"targets": {"rosi": {"slurm": {"sbatch": {key: "v", "ok": 1}}}}}
+    )
+    parsed = tomllib.loads(rendered)
+    assert parsed["targets"]["rosi"]["slurm"]["sbatch"] == {key: "v", "ok": 1}
+
+
 async def test_path_collision_omits_foreign_target_name_and_detects_nesting(
     tmp_path,
 ):
     raw = copy.deepcopy(raw_without_hooks())
     foreign = copy.deepcopy(raw["targets"]["rosi"])
+    foreign["home_base"] = f"{HOME_BASE}-foreign"
     foreign["container"]["storage-root"] = f"{HOME_BASE}/rosi-v100/state"
     raw["targets"]["secret-target"] = foreign
     env = make_v2_env(tmp_path, raw=raw)

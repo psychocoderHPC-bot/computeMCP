@@ -1161,6 +1161,82 @@ def test_environment_selector_validation_and_unknown_override_rejection():
         )
 
 
+def test_zero_gpu_override_validation_across_cli_and_draft_request_builders():
+    from compute_mcp.slurm_draft import validate_sbatch_test_request
+
+    assert slurm_cli.build_sbatch_test_body(
+        queue="short", overrides={"gpus-per-node": 0}
+    ) == {"queue": "short", "overrides": {"gpus-per-node": 0}}
+    assert slurm_cli.build_plan_body(overrides={"gpus-per-node": 0}) == {
+        "set": {"gpus-per-node": 0}
+    }
+    parsed = validate_sbatch_test_request(
+        {"queue": "short", "overrides": {"gpus-per-node": 0}}
+    )
+    assert parsed["overrides"] == {"gpus-per-node": 0}
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises((slurm_cli.InterfaceError, PolicyError)):
+            slurm_cli.build_sbatch_test_body(queue="short", overrides=bad)
+        with pytest.raises(PolicyError) as excinfo:
+            validate_sbatch_test_request({"queue": "short", "overrides": bad})
+        assert excinfo.value.code == "invalid_request"
+
+
+async def test_zero_gpu_sbatch_test_body_parity_cli_mcp_http(
+    monkeypatch, capsys
+):
+    passed = {
+        "status": "passed",
+        "policy_valid": True,
+        "submitted": False,
+        "resources_allocated": False,
+        "authorization_guaranteed": False,
+        "tested_at": "2026-12-17T12:00:00Z",
+        "estimated_start": None,
+        "plan_digest": "sha256:example",
+        "diagnostics": [],
+    }
+    async with running_gateway() as (gateway, base):
+        gateway.set_response("POST", "/v1/targets/rosi/sbatch-test", passed)
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "target-sbatch-test", "rosi", "--queue", "short",
+                "--set", "gpus-per-node=0",
+            ],
+        )
+        cli_body = gateway.requests[-1]["body"]
+        await _call_mcp(
+            base,
+            "computeMCP_job_test",
+            {
+                "target": "rosi",
+                "queue": "short",
+                "overrides": {"gpus-per-node": 0},
+            },
+        )
+        mcp_body = gateway.requests[-1]["body"]
+        status, raw = await _raw_post(
+            base,
+            "/v1/targets/rosi/sbatch-test",
+            {"queue": "short", "overrides": {"gpus-per-node": 0}},
+            token=TOKEN,
+        )
+        assert status == 200
+        raw_body = gateway.requests[-1]["body"]
+        assert cli_body == mcp_body == raw_body == {
+            "queue": "short",
+            "overrides": {"gpus-per-node": 0},
+        }
+
+
 async def test_cli_and_mcp_reject_invalid_selectors_before_gateway(
     monkeypatch, capsys
 ):
@@ -1539,13 +1615,22 @@ async def test_shim_environment_filter_for_sinfo_squeue_sacct(monkeypatch, capsy
 
     # Native commands are still rejected; an environment value equal to a
     # native command name is parsed as a value, not as a forbidden command.
-    assert slurm_cli._forbidden_command(
-        ["--target", "rosi", "sinfo", "--environment", "sbatch"]
-    ) is None
+    for flag in ("--environment", "--env"):
+        assert slurm_cli._forbidden_command(
+            ["--target", "rosi", "sinfo", flag, "sbatch"]
+        ) is None
+        assert slurm_cli._forbidden_command(
+            ["--target", "rosi", flag, "development", "sbatch"]
+        ) == "sbatch"
+        assert slurm_cli._forbidden_command(
+            ["--target", "rosi", flag, "sbatch", "sinfo"]
+        ) is None
     for argv in (
         ["--target", "rosi", "sbatch", "--environment", "development"],
         ["--target", "rosi", "srun", "--environment", "development"],
         ["--target", "rosi", "salloc", "--environment", "development"],
+        ["--target", "rosi", "sbatch", "--env", "development"],
+        ["--target", "rosi", "--env", "development", "sbatch"],
     ):
         assert slurm_cli.main(argv) == 2
         err = capsys.readouterr()
@@ -1569,6 +1654,15 @@ def test_shim_argv0_inference_preserves_environment_filter(monkeypatch):
     assert seen[0].target == "rosi"
     assert seen[0].environment == "development"
 
+    monkeypatch.setattr("sys.argv", [
+        "sinfo", "--env", "development", "--target", "rosi",
+    ])
+    assert slurm_cli.main() == 0
+    assert len(seen) == 2
+    assert seen[1].view == "sinfo"
+    assert seen[1].target == "rosi"
+    assert seen[1].environment == "development"
+
 
 def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):
     from compute_mcp import slurm_cli
@@ -1581,20 +1675,96 @@ def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):
     assert "first allocated node only" in notice
     assert "system MPI" in notice
 
-    test_text = slurm_cli.render_test_result(
-        {"status": "passed", "resources": {"nodes": 2}}
-    )
-    assert "multi_node_scope:" in test_text
-    assert "first allocated node only" in test_text
+    # DraftRevision.to_dict() carries tested shape labels and artifact report
+    # text, not a top-level nodes field.  Derive the notice from those schema
+    # fields.
+    shape_label = "nodes=4,gpus=4,cpus=48,memory_mib=128000,time_minutes=60"
     artifacts = slurm_cli.render_artifacts(
-        {"draft_id": "draft-1", "revision": 1, "nodes": 4}
+        {
+            "draft_id": "draft-1",
+            "revision": 1,
+            "tested_shapes": [shape_label],
+            "artifacts": {"report": "Scheduler test evidence"},
+        }
     )
     assert "multi_node_scope:" in artifacts
     assert "reserves 4 nodes" in artifacts
-    single = slurm_cli.render_test_result(
-        {"status": "passed", "resources": {"nodes": 1}}
+    assert "first allocated node only" in artifacts
+    report_fallback = slurm_cli.render_artifacts(
+        {
+            "draft_id": "draft-1",
+            "revision": 1,
+            "tested_shapes": [],
+            "artifacts": {
+                "report": (
+                    "Proposed target and queue profile:\n"
+                    "  request spec: overrides={'nodes': 3} walltime=None\n"
+                    "Offline validation:\n"
+                    "  plan_preview=ok (overrides={'nodes': 3}, "
+                    "walltime=None) digest=sha256:x\n"
+                )
+            },
+        }
+    )
+    assert "multi_node_scope:" in report_fallback
+    assert "reserves 3 nodes" in report_fallback
+    single = slurm_cli.render_artifacts(
+        {
+            "draft_id": "draft-1",
+            "revision": 1,
+            "tested_shapes": ["nodes=1,gpus=1,cpus=12,memory_mib=64000,time_minutes=60"],
+        }
     )
     assert "multi_node_scope" not in single
+    # Unknown/legacy payload keys are unsupported and must not create a false
+    # notice; real SchedulerTestResult payloads have no node-count field.
+    unsupported = slurm_cli.render_artifacts(
+        {"draft_id": "draft-1", "revision": 1, "nodes": 4}
+    )
+    assert "multi_node_scope" not in unsupported
+    test_text = slurm_cli.render_test_result(
+        {
+            "status": "passed",
+            "policy_valid": True,
+            "submitted": False,
+            "resources_allocated": False,
+            "authorization_guaranteed": False,
+            "tested_at": "2026-12-17T12:00:00Z",
+            "estimated_start": None,
+            "estimate_status": "unknown",
+            "plan_digest": "sha256:example",
+            "diagnostics": [],
+            "nodes": 2,
+            "resources": {"nodes": 2},
+        }
+    )
+    assert "multi_node_scope" not in test_text
+
+
+def test_render_artifacts_sanitizes_control_characters_preserving_lines_and_tabs():
+    from compute_mcp import slurm_cli
+
+    body = {
+        "draft_id": "draft-1",
+        "revision": 1,
+        "artifacts": {
+            "toml_fragment": (
+                "[targets.demo]\n"
+                "\tname = \"ok\"\x1b[31mRED\x07\x7f\x85\r\n"
+                "last\n"
+            ),
+            "report": "first\x1b]0;pwn\x07\nsecond\rthird",
+            "installer": "#!/bin/sh\necho \x9b31mok\x9b0m\n",
+        },
+    }
+    out = slurm_cli.render_artifacts(body)
+    for ch in out:
+        assert ch in "\n\t" or 32 <= ord(ch) < 127
+    assert "[targets.demo]\n" in out
+    assert "\tname = \"ok\" [31mRED" in out
+    assert "\nlast\n" in out
+    assert "first ]0;pwn \nsecond\nthird" in out
+    assert "echo  31mok 0m" in out
 
 
 # ---------------------------------------------------------------------------
@@ -1701,6 +1871,14 @@ def test_parse_gateway_error_payload_handles_non_object_bodies():
     }
 
 
+def test_parse_gateway_error_payload_bounds_structured_code_and_message():
+    payload = slurm_cli.parse_gateway_error_payload(
+        422,
+        json.dumps({"code": "c" * 900, "message": "m" * 900}),
+    )
+    assert payload == {"code": "c" * 500, "message": "m" * 500}
+
+
 def test_validate_overrides_and_build_plan_body_presence_contract():
     for overrides in (
         {"nodes": None},
@@ -1775,6 +1953,41 @@ def test_validate_overrides_and_build_plan_body_presence_contract():
     # The removed preset selector is not accepted by the plan builder.
     with pytest.raises(TypeError):
         slurm_cli.build_plan_body(preset="legacy-a")
+
+
+def test_build_draft_body_rejects_empty_previous_draft_id():
+    for previous in ("", {"draft_id": ""}):
+        with pytest.raises(slurm_cli.InterfaceError) as excinfo:
+            slurm_cli.build_draft_body(
+                "gpu-long", "rosi-draft", previous=previous
+            )
+        assert excinfo.value.code == "invalid_request"
+    assert slurm_cli.build_draft_body(
+        "gpu-long", "rosi-draft", previous="draft-" + "a" * 24
+    )["previous"] == "draft-" + "a" * 24
+
+
+def test_build_sbatch_test_body_preserves_explicit_null_selector_keys():
+    draft = "draft-" + "a" * 24
+    for raw in (
+        {"draft_id": draft, "revision": 1, "queue": None},
+        {"draft_id": draft, "revision": 1, "environment": None},
+        {"draft_id": draft, "revision": 1, "walltime": None},
+        {"draft_id": draft, "revision": 1, "overrides": None},
+        {"queue": None},
+    ):
+        with pytest.raises((slurm_cli.InterfaceError, PolicyError)):
+            slurm_cli.build_sbatch_test_body(
+                **raw, supplied=set(raw)
+            )
+    # A valid queue payload with explicit null extras is still accepted.
+    assert slurm_cli.build_sbatch_test_body(
+        queue="short",
+        environment=None,
+        walltime=None,
+        overrides=None,
+        supplied={"queue", "environment", "walltime", "overrides"},
+    ) == {"queue": "short"}
 
 
 def test_target_selector_validation_accepts_alias_names_rejects_junk():
@@ -2107,12 +2320,16 @@ async def test_mcp_presence_forwards_explicit_null_and_override_values():
         None,
     )
     client.calls.clear()
-    with pytest.raises(Exception) as excinfo:
-        await server.call_tool(
-            "computeMCP_job_start",
-            {"target": "rosi", "kind": "shared", "queue": None},
-        )
-    assert "invalid_request" in str(excinfo.value)
+    for rejected in (
+        {"target": "rosi", "kind": "shared", "queue": None},
+        {"target": "rosi", "kind": "shared", "walltime": None},
+        {"target": "rosi", "kind": "shared", "root_mode": None},
+        {"target": "rosi", "kind": "shared", "clean_home": "bench"},
+        {"target": "rosi", "kind": "shared", "request_id": "r1"},
+    ):
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool("computeMCP_job_start", rejected)
+        assert "invalid_request" in str(excinfo.value)
     assert client.calls == []
 
     # Explicit null override arguments and known-key null/boolean/float/
@@ -2224,8 +2441,17 @@ async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
             allocation.mode = "cpu-proportional"
             allocation.gpus-per-node = 0
             slurm.sbatch.time = "00:30:00"
+
+            [presets.cpu-unlocked]
+            target = "rosi"
+            queue = "q-v100"
+            environment = "development"
+            allocation.mode = "cpu-proportional"
+            slurm.sbatch.time = "00:30:00"
         """,
-        grants={"restricted": (("cpu-only", 1),)},
+        grants={
+            "restricted": (("cpu-only", 1), ("cpu-unlocked", 1)),
+        },
     )
     gw = Gateway(
         cfg, state_root=tmp_path / "state", slurm_transport=FakeTransport()
@@ -2271,6 +2497,82 @@ async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
         assert cli_zero == mcp_zero == http_zero
         assert cli_zero["preset"] == "cpu-only"
         assert cli_zero["preset_locks"]["allocation.gpus-per-node"] == 0
+
+        # Unlocked CPU-only preset alias: zero is accepted across all surfaces
+        # and the planner proves the CPU-only plan.
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "--json", "target-sbatch", "cpu-unlocked",
+                "--set", "gpus-per-node=0", "--dry-run",
+            ],
+            cfg=cfg,
+            token="tok-restricted",
+        )
+        cli_unlocked = json.loads(capsys.readouterr().out)
+        mcp_unlocked = await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "cpu-unlocked",
+                "kind": "private",
+                "overrides": {"gpus-per-node": 0},
+            },
+            token="tok-restricted",
+        )
+        status, http_unlocked = await _raw_post(
+            base,
+            "/v1/targets/cpu-unlocked/preview",
+            {"set": {"gpus-per-node": 0}},
+            token="tok-restricted",
+        )
+        assert status == 200, http_unlocked
+        assert cli_unlocked == mcp_unlocked == http_unlocked
+        assert cli_unlocked["preset"] == "cpu-unlocked"
+        assert "allocation.gpus-per-node" not in cli_unlocked["preset_locks"]
+        assert cli_unlocked["resources"]["gpus"] == 0
+
+        # Direct CPU-only queue requests also accept zero across CLI/MCP/HTTP.
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "--json", "target-sbatch", "rosi",
+                "--queue", "q-v100", "--environment", "development",
+                "--set", "gpus-per-node=0", "--dry-run",
+            ],
+            cfg=cfg,
+            token="tok-alpaka",
+        )
+        cli_direct_zero = json.loads(capsys.readouterr().out)
+        mcp_direct_zero = await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "rosi",
+                "kind": "private",
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"gpus-per-node": 0},
+            },
+            token="tok-alpaka",
+        )
+        status, http_direct_zero = await _raw_post(
+            base,
+            "/v1/targets/rosi/preview",
+            {
+                "set": {"gpus-per-node": 0},
+                "queue": "q-v100",
+                "environment": "development",
+            },
+            token="tok-alpaka",
+        )
+        assert status == 200, http_direct_zero
+        assert cli_direct_zero == mcp_direct_zero == http_direct_zero
+        assert cli_direct_zero["resources"]["gpus"] == 0
 
         # Conflicting nonzero GPU override returns preset_locked everywhere.
         capsys.readouterr()

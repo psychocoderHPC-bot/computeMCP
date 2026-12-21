@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: ISC
 import asyncio
 import dataclasses
+import os
 import shlex
 import socket
 
@@ -61,6 +62,11 @@ class _FakeConn:
         return _FakeRunResult(0, b"", b"")
 
 
+def _g_output(**fields) -> str:
+    """Build a minimal ``ssh -G`` stdout string from key/value pairs."""
+    return "\n".join(f"{key} {value}" for key, value in fields.items()) + "\n"
+
+
 def make_target(name, ssh_targets, host_key="SHA256:abcdefghijklmnopqrstuvwxyz0123456789"):
     return TargetConfig(
         name=name,
@@ -92,6 +98,470 @@ def _free_port_block(width):
                 sock.close()
         return base
     raise RuntimeError("no free loopback port block available")
+
+
+async def test_resolve_route_default_os_user_defers_to_target_fallback(
+    tmp_path, monkeypatch
+):
+    """An implicit ``ssh -G`` user must fall back to the configured target user."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway", port="22")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["user"] is None
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "alice"
+
+
+async def test_resolve_route_explicit_alias_user_wins_over_fallback(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n  HostName login.example\n  User bob\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="bob", port="22")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["user"] == "bob"
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "bob"
+
+
+async def test_resolve_route_implicit_user_with_config_uses_fallback(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] is None
+
+
+async def test_resolve_route_explicit_local_user_is_preserved(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n  HostName login.example\n  User gateway\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway", port="22")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "gateway"
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=SSHConfig(config=str(config)),
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "gateway"
+
+
+async def test_proxy_jump_explicit_local_user_is_preserved(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host route\n"
+        "  HostName route.example\n"
+        "  ProxyJump h1\n"
+        "Host h1\n"
+        "  HostName h1.example\n"
+        "  User gateway\n"
+        "  Port 2222\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        if alias == "route":
+            return _g_output(
+                hostname="route.example", user="gateway", proxyjump="h1"
+            )
+        return _g_output(hostname="h1.example", user="gateway", port="2222")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+    ssh = SSHConfig(config=str(config))
+    info = await tunnel_module._resolve_route("route", ssh)
+    assert info["user"] is None
+    jump = info["jumps"][0]
+    assert jump["user"] == "gateway"
+    assert jump["port"] == 2222
+    await tunnel_module._dial_hop(
+        jump,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="route",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "gateway"
+
+
+async def test_resolve_route_match_user_with_inline_comment(
+    tmp_path, monkeypatch
+):
+    """An inline comment on ``Match`` must not hide an explicit ``User``."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Match user gateway # local account\n"
+        "  User alice # explicit override\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="alice", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "alice"
+
+
+def test_default_ssh_user_ignores_environment(monkeypatch):
+    """OpenSSH uses the passwd entry, not ``USER``/``LOGNAME``."""
+    import pwd as pwd_module
+
+    from compute_mcp.tunnel import _default_ssh_user
+
+    expected = pwd_module.getpwuid(os.geteuid()).pw_name
+    monkeypatch.setenv("USER", "not-the-local-user")
+    monkeypatch.setenv("LOGNAME", "also-not-the-local-user")
+    assert _default_ssh_user() == expected
+
+
+async def test_resolve_route_gateway_user_with_altered_env_uses_fallback(
+    tmp_path, monkeypatch
+):
+    """Environment overrides must not make the implicit user look explicit."""
+    import pwd as pwd_module
+
+    from compute_mcp import tunnel as tunnel_module
+
+    local_user = pwd_module.getpwuid(os.geteuid()).pw_name
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+    monkeypatch.setenv("USER", "not-the-local-user")
+    monkeypatch.setenv("LOGNAME", "also-not-the-local-user")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user=local_user, port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] is None
+
+
+async def test_resolve_route_match_user_uses_initial_local_account(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Match user gateway\n"
+        "  User alice\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="alice", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "alice"
+
+
+@pytest.mark.parametrize(
+    ("criteria", "expected"),
+    [
+        ("Match localuser gateway", "alice"),
+        ("Match localuser GATEWAY", None),
+        ("Match user gateway", "alice"),
+        ("Match user GATEWAY", None),
+    ],
+)
+async def test_resolve_route_match_user_and_localuser_are_case_sensitive(
+    tmp_path, monkeypatch, criteria, expected
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(f"{criteria}\n  User alice\n")
+
+    async def fake_ssh_g(alias, ssh):
+        user = "alice" if expected else "gateway"
+        return _g_output(hostname="login.example", user=user, port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == expected
+
+
+async def test_resolve_route_include_and_wildcard_user_directive(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    include_dir = tmp_path / "included"
+    include_dir.mkdir()
+    (include_dir / "10-login.conf").write_text(
+        "Host *.example.com !bad.example.com\n"
+        "  User gateway\n"
+    )
+    config = tmp_path / "ssh_config"
+    config.write_text(f"Include {include_dir}/*.conf\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname=f"{alias}.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    ssh = SSHConfig(config=str(config))
+    good = await tunnel_module._resolve_route("login.example.com", ssh)
+    bad = await tunnel_module._resolve_route("bad.example.com", ssh)
+    assert good["user"] == "gateway"
+    assert bad["user"] is None
+
+
+@pytest.mark.parametrize("directive", ["Match exec true", "Match exec false"])
+async def test_resolve_route_match_exec_preserves_explicit_user(
+    tmp_path, monkeypatch, directive
+):
+    """Match exec is conservatively active: never re-run it or clear User."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(f"{directive}\n  User gateway\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "gateway"
+
+
+async def test_resolve_route_nested_include_and_cycle(tmp_path, monkeypatch):
+    from compute_mcp import tunnel as tunnel_module
+
+    first = tmp_path / "first.conf"
+    second = tmp_path / "second.conf"
+    main = tmp_path / "ssh_config"
+    main.write_text(f"Include {first}\n")
+    first.write_text(f"Include {second}\n")
+    second.write_text(
+        f"Include {first}\n"
+        "Host login\n"
+        "  HostName login.example\n"
+        "  User gateway\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(main))
+    )
+    assert info["user"] == "gateway"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("CanonicalizeHostname yes\n", "gateway"),
+        ("", None),
+    ],
+)
+async def test_resolve_route_match_canonical_user_directive(
+    tmp_path, monkeypatch, prefix, expected
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        f"{prefix}Match canonical\n  User gateway\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == expected
+
+
+async def test_resolve_route_default_config_paths_are_injected_hermetically(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    user_config = tmp_path / "user_config"
+    system_config = tmp_path / "system_config"
+    user_config.write_text("Host other\n  User bob\n")
+    system_config.write_text("Host login\n  User gateway\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(
+        tunnel_module,
+        "_ssh_config_paths",
+        lambda ssh: [str(user_config), str(system_config)],
+    )
+    info = await tunnel_module._resolve_route("login", SSHConfig())
+    assert info["user"] == "gateway"
+
+
+def test_split_jump_parses_ssh_uri_user_host_and_port():
+    from compute_mcp.tunnel import _split_jump
+
+    assert _split_jump("ssh://u@h1:2222") == ("u", "h1", 2222)
+    assert _split_jump("ssh://u@[2001:db8::1]:2222") == ("u", "2001:db8::1", 2222)
+    assert _split_jump("ssh://h1") == (None, "h1", None)
+
+
+async def test_proxy_jump_ssh_uri_hop_keeps_user_and_port(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host route\n"
+        "  HostName route.example\n"
+        "  ProxyJump ssh://u@h1:2222\n"
+        "Host h1\n"
+        "  HostName h1.example\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        if alias == "route":
+            return _g_output(
+                hostname="route.example",
+                user="gateway",
+                proxyjump="ssh://u@h1:2222",
+            )
+        assert alias == "h1"
+        return _g_output(hostname="h1.example", user="gateway", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "route", SSHConfig(config=str(config))
+    )
+    assert info["jumps"][0]["alias"] == "h1"
+    assert info["jumps"][0]["hostname"] == "h1.example"
+    assert info["jumps"][0]["user"] == "u"
+    assert info["jumps"][0]["port"] == 2222
 
 
 def test_allocate_loopback_port_avoids_reserved():
@@ -2129,12 +2599,15 @@ async def test_retire_forward_releases_reserved_port_when_cancelled():
 
     class CancellingForward:
         local_port = 40011
+        calls = 0
 
         async def fence_forward(self):
             pass
 
-        async def drain_forwarded_channels(self):
-            raise asyncio.CancelledError()
+        async def drain_forwarded_channels(self, timeout=5.0):
+            self.calls += 1
+            if self.calls == 1:
+                raise asyncio.CancelledError()
 
     tunnel = JobRouteTunnel(
         target=target,
@@ -2145,7 +2618,7 @@ async def test_retire_forward_releases_reserved_port_when_cancelled():
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await tunnel._retire_forward(CancellingForward())
+        await tunnel._retire_forward(("A", 0), CancellingForward())
 
     assert released == [40011]
 
@@ -2157,12 +2630,15 @@ async def test_forward_job_cleans_remaining_stales_on_cancel_during_retire():
     class CancellingForward:
         def __init__(self, local_port):
             self.local_port = local_port
+            self.calls = 0
 
         async def fence_forward(self):
-            raise asyncio.CancelledError()
-
-        async def drain_forwarded_channels(self):
             pass
+
+        async def drain_forwarded_channels(self, timeout=5.0):
+            self.calls += 1
+            if self.calls == 1:
+                raise asyncio.CancelledError()
 
     class CleanForward:
         def __init__(self, local_port):
@@ -2196,7 +2672,7 @@ async def test_forward_job_cleans_remaining_stales_on_cancel_during_retire():
     assert released == [40020, 40021]
 
 
-async def test_forward_job_cleanup_releases_failed_retire_port_once():
+async def test_forward_job_cleanup_preserves_unfinished_retire_entries():
     target = make_target("t", ("route",))
     released = []
 
@@ -2227,14 +2703,22 @@ async def test_forward_job_cleanup_releases_failed_retire_port_once():
         mux=None,
         _release_port=lambda port: released.append(port),
     )
-    tunnel._forwards[("A", 1)] = CancellingForward(40030)
-    tunnel._forwards[("A", 2)] = FailingCleanForward(40031)
+    cancelling = CancellingForward(40030)
+    failing = FailingCleanForward(40031)
+    tunnel._forwards[("A", 1)] = cancelling
+    tunnel._forwards[("A", 2)] = failing
+    tunnel._port_owners[40030] = cancelling
+    tunnel._port_owners[40031] = failing
 
     with pytest.raises(asyncio.CancelledError):
         await tunnel.forward_job("A", "h", 1111, generation=3)
 
-    assert tunnel._forwards == {}
-    assert released == [40030, 40031]
+    # An unfinished retirement stays tracked with its port reservation so a
+    # reused port cannot be stolen by another job.
+    assert tunnel._forwards == {("A", 1): cancelling, ("A", 2): failing}
+    assert tunnel._port_owners[40030] is cancelling
+    assert tunnel._port_owners[40031] is failing
+    assert released == []
 
 
 @pytest.mark.parametrize("status", [124, 137])
@@ -2554,3 +3038,499 @@ async def test_open_job_route_direct_records_resolved_deploy_dir(monkeypatch):
         "python3",
         "/data/home2/agent/cmcp/computemcp-slurm-ops.py",
     )
+
+
+async def test_dial_route_wraps_key_encryption_error_and_closes_jump(
+    monkeypatch,
+):
+    """A wrong key passphrase on the final hop must not leak the jump hop."""
+    import asyncssh
+
+    jump_info = _hop("jump_alias")
+    route_info = _hop("hal", jumps=(jump_info,))
+
+    async def fake_resolve(alias, ssh, _seen=None):
+        assert alias == "hal"
+        return route_info
+
+    jump_conn = _FakeConn(("jump", 22))
+    dialed = []
+
+    async def fake_dial_hop(info, **kwargs):
+        dialed.append((info["alias"], kwargs.get("tunnel")))
+        if info["alias"] == "jump_alias":
+            return jump_conn
+        assert kwargs["tunnel"] is jump_conn
+        raise asyncssh.KeyEncryptionError("wrong passphrase for OpenSSH key")
+
+    monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+    monkeypatch.setattr("compute_mcp.tunnel._dial_hop", fake_dial_hop)
+
+    mgr = TunnelManager(SSHConfig())
+    target = make_target("hal", ["hal"])
+    with pytest.raises(
+        TunnelError, match="route 'hal' connection failed:.*wrong passphrase"
+    ) as error:
+        await mgr._dial_route(target, "hal", None, None, None)
+
+    assert dialed == [("jump_alias", None), ("hal", jump_conn)]
+    assert jump_conn.is_closed()
+    assert isinstance(error.value.__cause__, asyncssh.KeyEncryptionError)
+
+
+@pytest.mark.parametrize("phase", ["provision", "bundle", "manifest", "mux"])
+async def test_open_job_route_cancellation_cleans_owned_connection(
+    monkeypatch, phase
+):
+    """Cancellation in any awaited setup phase closes the owned connection."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    target = make_target("t", ("route",))
+    conn = _FakeConn(("login", 22))
+    muxes = []
+
+    async def fake_deploy(*args, **kwargs):
+        return "/remote/bundle"
+
+    if phase == "provision":
+        target = dataclasses.replace(target, provision_command=("provision",))
+    elif phase == "bundle":
+        target = dataclasses.replace(
+            target,
+            bundle=BundleConfig(
+                source="computemcp-container", deploy_dir="$HOME/cmcp"
+            ),
+        )
+        monkeypatch.setattr(
+            "compute_mcp.tunnel.bundle_module.ensure_deployed", block
+        )
+    elif phase == "manifest":
+        target = dataclasses.replace(
+            target,
+            job_transport="mux",
+            bundle=BundleConfig(
+                source="computemcp-container", deploy_dir="$HOME/cmcp"
+            ),
+        )
+        monkeypatch.setattr(
+            "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+        )
+        monkeypatch.setattr(
+            "compute_mcp.tunnel.bundle_module.read_deployed_manifest", block
+        )
+    else:
+        target = dataclasses.replace(target, job_transport="mux")
+
+        class BlockingMux:
+            def __init__(self, *args, **kwargs):
+                muxes.append(self)
+                self.closed = False
+
+            async def start(self):
+                entered.set()
+                await asyncio.Event().wait()
+
+            def is_alive(self):
+                return True
+
+            async def close(self):
+                self.closed = True
+
+        monkeypatch.setattr(
+            "compute_mcp.tunnel.RouteMuxTransport", BlockingMux
+        )
+
+    mgr = TunnelManager(SSHConfig())
+
+    async def fake_open_route(*args, **kwargs):
+        return conn
+
+    monkeypatch.setattr(mgr, "open_route_connection", fake_open_route)
+    if phase == "provision":
+        monkeypatch.setattr(mgr, "_provision_on_connection", block)
+
+    kwargs = {"helper_argv": ("python3", "/x/computemcp-mux.py")} if phase == "mux" else {}
+    task = asyncio.create_task(
+        mgr.open_job_route(
+            target,
+            "route",
+            provision=phase == "provision",
+            **kwargs,
+        )
+    )
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert conn.is_closed()
+    if phase == "mux":
+        assert muxes and muxes[0].closed
+
+
+async def test_open_job_route_cancellation_releases_owned_login_lease(
+    monkeypatch,
+):
+    """A cancelled owner must release its LoginLease and close a sole login."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        login="shared-login",
+        provision_command=("provision",),
+    )
+    conn = _FakeConn(("login", 22))
+    mgr = TunnelManager(SSHConfig())
+
+    async def fake_dial_route(*args, **kwargs):
+        return conn
+
+    monkeypatch.setattr(mgr, "_dial_route", fake_dial_route)
+    monkeypatch.setattr(mgr, "_provision_on_connection", block)
+
+    task = asyncio.create_task(mgr.open_job_route(target, "route"))
+    await entered.wait()
+    assert "shared-login" in mgr._logins
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert conn.is_closed()
+    assert mgr._logins["shared-login"].closed
+    assert mgr._live_login(target) is None
+
+
+async def test_open_job_route_cancellation_keeps_supplied_connection(
+    monkeypatch,
+):
+    """A caller-supplied connection is never closed, even on cancellation."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)), provision_command=("provision",)
+    )
+    conn = _FakeConn(("login", 22))
+    mgr = TunnelManager(SSHConfig())
+    monkeypatch.setattr(mgr, "_provision_on_connection", block)
+
+    task = asyncio.create_task(
+        mgr.open_job_route(target, "route", connection=conn)
+    )
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not conn.is_closed()
+
+
+async def test_forward_job_cancellation_releases_reserved_port():
+    entered = asyncio.Event()
+
+    class BlockingConn(_FakeConn):
+        async def forward_local_port(self, host, port, dest_host, dest_port):
+            entered.set()
+            await asyncio.Event().wait()
+
+    port = _free_port_block(1)
+    ssh = SSHConfig(internal_port_min=port, internal_port_max=port)
+    reserved = set()
+    target = make_target("t", ("route",))
+    conn = BlockingConn(("login", 22))
+    tunnel = JobRouteTunnel(
+        target=target,
+        route="route",
+        connection=conn,
+        mux=None,
+        _allocate_port=lambda: allocate_loopback_port(ssh, reserved),
+        _release_port=reserved.discard,
+    )
+
+    task = asyncio.create_task(tunnel.forward_job("job", "host", 22))
+    await entered.wait()
+    assert reserved == {port}
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert reserved == set()
+    assert tunnel._forwards == {}
+    assert not conn.is_closed()
+
+
+class _GateChannel:
+    def __init__(self, bucket):
+        self.bucket = bucket
+        self.closed = False
+        self.aborted = False
+        self.waited = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def close(self):
+        self.closed = True
+
+    def abort(self):
+        self.aborted = True
+        self.bucket.pop(id(self), None)
+
+    async def wait_closed(self):
+        self.waited += 1
+        self.started.set()
+        await self.release.wait()
+        self.bucket.pop(id(self), None)
+
+
+class _ForwardingChanConn(_ChanConn):
+    def __init__(self):
+        super().__init__()
+        self.listeners = []
+
+    async def forward_local_port(
+        self, host, port, dest_host, dest_port, **kwargs
+    ):
+        listener = _FakeListener()
+        self.listeners.append(listener)
+        return listener
+
+
+async def test_close_job_forward_cancellation_reuses_port_without_stealing(
+    monkeypatch,
+):
+    """Cancelled retirement drains and frees its port; a reused port stays owned."""
+    from compute_mcp.tunnel import RouteTunnel
+
+    port = _free_port_block(1)
+    ssh = SSHConfig(internal_port_min=port, internal_port_max=port)
+    reserved = {port}
+    target = make_target("t", ("route",))
+    conn = _ForwardingChanConn()
+    bucket = {}
+    channel = _GateChannel(bucket)
+    bucket[id(channel)] = channel
+    listener = _FakeListener()
+    monkeypatch.setattr(
+        "compute_mcp.tunnel._forwarded_tcp_channels",
+        lambda connection: list(bucket.values()),
+    )
+    forward = RouteTunnel(
+        target=target,
+        route="route",
+        local_port=port,
+        connection=conn,
+        forward_listener=listener,
+    )
+    tunnel = JobRouteTunnel(
+        target=target,
+        route="route",
+        connection=conn,
+        mux=None,
+        _allocate_port=lambda: allocate_loopback_port(ssh, reserved),
+        _release_port=reserved.discard,
+    )
+    tunnel._forwards[("old-job", 0)] = forward
+    tunnel._port_owners[port] = forward
+
+    task = asyncio.create_task(tunnel.close_job_forward("old-job"))
+    await channel.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Cancellation completes a forced drain, frees the listener and port, and
+    # removes the old forward instead of deferring the channels to a retry.
+    assert channel.closed and channel.aborted
+    assert bucket == {}
+    assert listener.closed and listener.waited
+    assert port not in reserved
+    assert tunnel._forwards == {}
+    assert tunnel._port_owners == {}
+    assert not conn.closed
+
+    # A new job can now reuse the port. Retiring the old job again must not
+    # discard the new reservation.
+    _, new_port = await tunnel.forward_job("new-job", "host", 22)
+    assert new_port == port
+    assert reserved == {port}
+    assert ("new-job", 0) in tunnel._forwards
+    await tunnel.close_job_forward("old-job")
+    assert reserved == {port}
+    assert ("new-job", 0) in tunnel._forwards
+
+    await tunnel.close_job_forward("new-job")
+    assert reserved == set()
+    assert tunnel._forwards == {}
+
+
+async def test_close_job_forward_cancellation_retry_preserves_new_owner(
+    monkeypatch,
+):
+    """Unfinished cancelled retirement keeps its port; retry never steals a new owner."""
+    from compute_mcp.tunnel import RouteTunnel
+
+    port = _free_port_block(1)
+    reserved = {port}
+    target = make_target("t", ("route",))
+    conn = _ChanConn()
+    listener = _FakeListener()
+    started = asyncio.Event()
+    calls = 0
+
+    async def flaky_drain(timeout=5.0):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await asyncio.Event().wait()
+        if calls == 2:
+            raise RuntimeError("forced cleanup failed")
+
+    forward = RouteTunnel(
+        target=target,
+        route="route",
+        local_port=port,
+        connection=conn,
+        forward_listener=listener,
+    )
+    forward.drain_forwarded_channels = flaky_drain
+    tunnel = JobRouteTunnel(
+        target=target,
+        route="route",
+        connection=conn,
+        mux=None,
+        _release_port=reserved.discard,
+    )
+    tunnel._forwards[("job", 0)] = forward
+    tunnel._port_owners[port] = forward
+
+    task = asyncio.create_task(tunnel.close_job_forward("job"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Forced cleanup did not finish: the forward remains tracked and the port
+    # stays reserved so no other job can be assigned the same port yet.
+    assert listener.closed
+    assert port in reserved
+    assert ("job", 0) in tunnel._forwards
+    assert tunnel._port_owners[port] is forward
+
+    # Simulate a new reservation taking over the port before the old retry
+    # finishes; retrying the old retirement must not discard it.
+    new_forward = RouteTunnel(
+        target=target,
+        route="route",
+        local_port=port,
+        connection=conn,
+    )
+    tunnel._port_owners[port] = new_forward
+    await tunnel.close_job_forward("job")
+    assert calls == 3
+    assert port in reserved
+    assert ("job", 0) not in tunnel._forwards
+    assert tunnel._port_owners[port] is new_forward
+
+
+@pytest.mark.parametrize("phase", ["probe", "wait_forward_idle"])
+async def test_open_for_route_cancellation_closes_connection_and_listener(
+    monkeypatch, phase
+):
+    """Cancellation during forward setup fences the listener and closes dial."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    bucket = {}
+    conn = _ProvConn(bucket)
+    target = make_target("hal", ["hal"])
+    local_port = _free_port_block(1)
+    mgr = _install_route(monkeypatch, conn, local_port)
+
+    if phase == "probe":
+        monkeypatch.setattr("compute_mcp.tunnel.probe", block)
+    else:
+        async def fake_probe(*args, **kwargs):
+            return True
+
+        monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+        monkeypatch.setattr(
+            "compute_mcp.tunnel.RouteTunnel.wait_forward_idle", block
+        )
+
+    task = asyncio.create_task(mgr.open_for_route(target, "hal", local_port))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert conn.closed is True
+    assert conn.listener.closed is True
+    assert conn.listener.waited is True
+
+
+async def test_open_for_route_cancellation_during_provision_closes_connection(
+    monkeypatch,
+):
+    """Cancellation while provisioning must close the freshly dialed route."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    conn = _FakeConn(("127.0.0.1", 22))
+    local_port = _free_port_block(1)
+    target = dataclasses.replace(
+        make_target("hal", ["hal"]), provision_command=("provision",)
+    )
+    mgr = _install_route(monkeypatch, conn, local_port)
+    monkeypatch.setattr(mgr, "_provision_on_connection", block)
+
+    task = asyncio.create_task(mgr.open_for_route(target, "hal", local_port))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert conn.is_closed()
+
+
+async def test_bundle_close_without_connection_raises_without_release_report(
+    caplog,
+):
+    """A derived bundle stop needs a live route and must not claim success."""
+    from compute_mcp.config import BundleConfig, ContainerConfig
+
+    mgr = TunnelManager(SSHConfig(internal_port_min=31720, internal_port_max=31730))
+    target = make_target("rosi", ["rosi"])
+    target = dataclasses.replace(
+        target,
+        transport=TransportConfig(
+            kind="tunnel", ssh_targets=("rosi",), remote_port=2222
+        ),
+        container=ContainerConfig(
+            runtime="apptainer", storage_root="/scratch/agent/computemcp"
+        ),
+        bundle=BundleConfig(source="computemcp-container"),
+    )
+
+    with caplog.at_level("INFO"):
+        with pytest.raises(TunnelError, match="no live route connection"):
+            await mgr.run_close_command(target, "rosi", connection=None)
+
+    assert "close_command completed" not in caplog.text

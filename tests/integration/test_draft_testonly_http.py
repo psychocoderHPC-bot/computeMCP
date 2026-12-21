@@ -170,6 +170,96 @@ async def test_d01_discover_only_source_offline_draft_no_test_submit_second_clie
         await env.harness.close()
 
 
+async def test_multi_node_scope_from_real_gateway_draft_and_test(
+    tmp_path, monkeypatch, fake_clock
+):
+    monkeypatch.setattr("time.time", fake_clock.now)
+    raw = H.managed_raw(tmp_path)
+    config_path = tmp_path / "config.toml"
+    env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
+    try:
+        async with H.running_client(env.gw) as client:
+            base = H.server_url(client)
+            draft_multi = await H.mcp_call(
+                base,
+                H.A_TOKEN,
+                "computeMCP_target_draft",
+                {
+                    "source_target": "rosi",
+                    "partition": "gpu",
+                    "name": "rosi-multi",
+                    "overrides": {"nodes": 2},
+                },
+            )
+            assert draft_multi["resources"]["nodes"] == 2
+            assert draft_multi["nodes"] == 2
+            assert "reserves 2 nodes" in draft_multi["multi_node_scope"]
+            assert "first allocated node only" in draft_multi["multi_node_scope"]
+
+            test_draft = await H.mcp_call(
+                base,
+                H.A_TOKEN,
+                "computeMCP_job_test",
+                {
+                    "target": "rosi",
+                    "draft_id": draft_multi["draft_id"],
+                    "revision": draft_multi["revision"],
+                },
+            )
+            assert test_draft["status"] == "passed"
+            assert test_draft["nodes"] == 2
+            assert test_draft["resources"]["nodes"] == 2
+            assert "reserves 2 nodes" in test_draft["multi_node_scope"]
+
+            fake_clock.advance(16)
+            test_queue = await H.mcp_call(
+                base,
+                H.A_TOKEN,
+                "computeMCP_job_test",
+                {
+                    "target": "rosi",
+                    "queue": "long",
+                    "environment": "development",
+                    "overrides": {"nodes": 2},
+                },
+            )
+            assert test_queue["status"] == "passed"
+            assert test_queue["nodes"] == 2
+            assert test_queue["resources"]["nodes"] == 2
+            assert "first allocated node only" in test_queue["multi_node_scope"]
+
+            draft_single = await H.mcp_call(
+                base,
+                H.A_TOKEN,
+                "computeMCP_target_draft",
+                {
+                    "source_target": "rosi",
+                    "partition": "gpu",
+                    "name": "rosi-single",
+                },
+            )
+            assert draft_single["nodes"] == 1
+            assert "multi_node_scope" not in draft_single
+
+            fake_clock.advance(16)
+            test_single = await H.mcp_call(
+                base,
+                H.A_TOKEN,
+                "computeMCP_job_test",
+                {
+                    "target": "rosi",
+                    "queue": "long",
+                    "environment": "development",
+                },
+            )
+            assert test_single["status"] == "passed"
+            assert test_single["nodes"] == 1
+            assert "multi_node_scope" not in test_single
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
 async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissions(
     tmp_path, monkeypatch, fake_clock
 ):

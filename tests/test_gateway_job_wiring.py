@@ -1025,8 +1025,13 @@ if [ "$ACTION" = prepare ]; then
   SETTINGS="$STATE/srun-$SYSTEM.settings"
   {
     printf '# computeMCP per-job settings for job %s (slurm none)\\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_SYSTEM=%q\\n' "$SYSTEM"
+    printf 'export COMPUTEMCP_STORAGE_ROOT=%q\\n' "${COMPUTEMCP_STORAGE_ROOT:?}"
     printf 'export COMPUTEMCP_JOB_ID=%q\\n' "$JOB_ID"
     printf 'export COMPUTEMCP_STATE_DIR=%q\\n' "$STATE"
+    printf 'export COMPUTEMCP_JOB_KIND=%q\\n' "${COMPUTEMCP_JOB_KIND:?}"
+    printf 'export COMPUTEMCP_ROOT_MODE=%q\\n' "${COMPUTEMCP_ROOT_MODE:?}"
+    printf 'export COMPUTEMCP_CONTAINER_RUNTIME=%q\\n' "${COMPUTEMCP_CONTAINER_RUNTIME:?}"
   } > "$SETTINGS.tmp"
   chmod 600 "$SETTINGS.tmp"
   mv -- "$SETTINGS.tmp" "$SETTINGS"

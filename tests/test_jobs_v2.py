@@ -2724,6 +2724,47 @@ def test_pool_admission_fails_closed_on_canonical_nonmember_unpriced_record(
     admitted = store.reserve_intent(snapshot, new_req, new_plan, now=12.0)
     assert admitted.status == "reserved"
 
+def test_pool_admission_counts_zero_node_active_record_as_active_job(tmp_path):
+    for label, resources in (
+        ("zero", ResourceVector(nodes=0, gpus=0, cpus=0, memory_mib=0)),
+        ("nonzero", ResourceVector(nodes=1, gpus=1, cpus=12, memory_mib=75000)),
+    ):
+        raw = v2_raw()
+        raw["resource_pools"]["pool"]["max-active-jobs"] = 1
+        _, snapshot = snapshot_for(raw)
+        store = JobStore(tmp_path / f"pool-active-{label}")
+        # Another principal's pending record occupies the single pool slot.
+        # The zero-node vector is schema-valid and still consumes active_jobs.
+        record = JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id=f"active-{label}",
+            owner_client_id="B",
+            target="site",
+            kind="private",
+            schema_version=3,
+            state=jobs.PENDING,
+            charged=True,
+            pool_id="pool",
+            partition="p1",
+            queue="q1",
+            environment="dev",
+            resources=resources,
+            walltime_minutes=120,
+        )
+        store.save_record(record)
+        new_req = request(
+            "A", queue="q1", environment="dev", request_id=f"after-{label}"
+        )
+        new_plan = resolve_effective_plan(snapshot, new_req, mode="submit")
+        denied = store.reserve_intent(snapshot, new_req, new_plan, now=10.0)
+        assert denied.status == "denied"
+        assert denied.code == "pool_quota_exceeded"
+        # Draining the record restores pool admission for both vectors.
+        store.record_terminal(record.job_id, "operator_cleanup", now=11.0)
+        admitted = store.reserve_intent(snapshot, new_req, new_plan, now=12.0)
+        assert admitted.status == "reserved"
+
+
 # ---------------------------------------------------------------------------
 # Regression coverage: rate clock, fair share, scoped corruption, submit
 # ---------------------------------------------------------------------------
@@ -2740,6 +2781,36 @@ def test_rate_limiter_clamps_future_events_after_clock_stepback(tmp_path):
     assert denied.allowed is False
     assert denied.retry_after == 60
     assert limiter.consume("site", "A", "submissions", 1, now=1061.0).allowed
+
+
+def test_rate_limiter_clamps_future_waiting_after_clock_stepback(tmp_path):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=2000.0
+        ).allowed
+    denied = limiter.consume("pool", "B", "inspections", 1, now=2000.0)
+    assert denied.allowed is False
+    # The clock steps back and an unrelated caller refreshes state.  The
+    # future-dated waiter must be clamped to the corrected clock and TTL
+    # instead of surviving until t=2180 and capping callers past its TTL.
+    denied_c = limiter.consume("pool", "C", "inspections", 1, now=1000.0)
+    assert denied_c.allowed is False
+    state = json.loads(limiter.state_path("pool").read_text(encoding="utf-8"))
+    waiting_b = [
+        entry for entry in state.get("waiting", []) if entry["principal"] == "B"
+    ]
+    assert len(waiting_b) == 1
+    assert waiting_b[0]["since"] <= 1000.0
+    assert waiting_b[0]["until"] <= 1000.0 + limiter.waiting_seconds
+    # Once the corrected waiting TTL passes, B is gone and A alone regains
+    # the full configured allowance.
+    after_ttl = 1000.0 + limiter.waiting_seconds + 1.0
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=after_ttl
+        ).allowed
 
 
 def test_rate_limiter_gives_each_principal_a_share_below_pool_budget(tmp_path):
@@ -2787,6 +2858,43 @@ def _fair_snapshot(limit: int = 4):
     raw["resource_pools"]["pool"]["max-inspections-per-minute"] = limit
     _, snapshot = snapshot_for(raw)
     return snapshot
+
+
+def test_rate_limiter_reserves_oldest_waiter_fair_share_for_three_principals(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "X", "inspections", 1, now=100.0
+        ).allowed
+    # A and B are denied at the same time and share the oldest waiting tier.
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=100.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 1, now=100.0
+    ).allowed
+    # At the boundary the active principals are the two waiters plus fresh C.
+    # C must reserve each older waiter's fair share (2 + 2 of 4) and cannot
+    # consume capacity reserved for the oldest waiting tier.
+    denied_c = limiter.consume("pool", "C", "inspections", 1, now=160.0)
+    assert denied_c.allowed is False
+    assert denied_c.retry_after == 60
+    # Both oldest-tier waiters are served their fair share in the new window.
+    a_allowed = sum(
+        1
+        for _ in range(4)
+        if limiter.consume("pool", "A", "inspections", 1, now=160.0).allowed
+    )
+    b_allowed = sum(
+        1
+        for _ in range(4)
+        if limiter.consume("pool", "B", "inspections", 1, now=160.0).allowed
+    )
+    assert a_allowed == 2
+    assert b_allowed == 2
 
 
 def test_rate_limiter_waiting_principal_survives_boundary_and_is_served(
@@ -3389,3 +3497,73 @@ async def test_submit_managed_offloads_reserve_intent_from_event_loop(
                 pass
     assert record.state == jobs.PENDING
     assert scheduler.submit_calls == 1
+
+
+def test_timestamp_helpers_reject_nonfinite_overflowing_and_negative_values():
+    bad_values = (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+        -(10**400),
+        -1.0,
+        -1,
+    )
+    for value in bad_values:
+        assert jobs.parse_scheduler_timestamp(value) is None
+
+    for text in ("nan", "inf", "-inf", "1e400", "-1", "10" * 400):
+        assert jobs.parse_scheduler_timestamp(text) is None
+
+    assert jobs.parse_scheduler_timestamp(0) == 0.0
+    assert jobs.parse_scheduler_timestamp(1700000000) == 1700000000.0
+    assert jobs.parse_scheduler_timestamp("1700000000") == 1700000000.0
+    assert (
+        jobs.parse_scheduler_timestamp("2023-11-14T22:13:20Z")
+        == 1700000000.0
+    )
+    assert jobs.parse_scheduler_timestamp("1969-12-31T23:59:59Z") is None
+
+    for name in ("created_at", "submitted_at", "terminal_at"):
+        for value in bad_values:
+            record = JobRecord(
+                job_id=jobs.new_job_id(),
+                request_id="ts-invalid",
+                owner_client_id="A",
+                target="site",
+                kind="private",
+                **{name: value},
+            )
+            assert jobs._record_timestamp(record, name) is None
+
+    valid = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="ts-valid",
+        owner_client_id="A",
+        target="site",
+        kind="private",
+        created_at=100.0,
+        submitted_at=105.0,
+        terminal_at=130.0,
+    )
+    assert jobs._record_timestamp(valid, "created_at") == 100.0
+    assert jobs.accounting_interval_matches(valid, 105.0, 110.0, 120.0)
+
+    for invalid in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+        -(10**400),
+        -1.0,
+    ):
+        record = JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="ts-guard",
+            owner_client_id="A",
+            target="site",
+            kind="private",
+            created_at=invalid,
+        )
+        assert jobs._record_timestamp(record, "created_at") is None
+        assert not jobs.accounting_interval_matches(record, 105.0, 110.0, 120.0)

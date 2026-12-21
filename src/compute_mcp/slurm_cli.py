@@ -14,9 +14,11 @@ filtering, sanitization and scheduler access remain in the gateway.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import json
 import os
+import re
 import sys
 import urllib.parse
 from collections.abc import Mapping, Sequence
@@ -170,6 +172,69 @@ def attach_multi_node_scope(result: object, nodes: object) -> object:
     out = dict(result)
     out.setdefault(MULTI_NODE_SCOPE_FIELD, notice)
     return out
+
+
+_SHAPE_NODES_RE = re.compile(r"^nodes=([0-9]+)(?:,|$)")
+_REPORT_OVERRIDES_RE = re.compile(r"\boverrides=(\{[^{}\n]*\})")
+
+
+def _nodes_from_tested_shapes(shapes: object) -> int | None:
+    """Read nodes from the documented ``tested_shapes`` schema labels."""
+    if not isinstance(shapes, (list, tuple)) or not shapes:
+        return None
+    found: set[int] = set()
+    for item in shapes:
+        if not isinstance(item, str):
+            return None
+        match = _SHAPE_NODES_RE.match(item)
+        if match is None:
+            return None
+        nodes = int(match.group(1))
+        if nodes <= 0:
+            return None
+        found.add(nodes)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def _nodes_from_report_overrides(artifacts: object) -> int | None:
+    """Read the requested node override from the documented report lines."""
+    if not isinstance(artifacts, Mapping):
+        return None
+    report = artifacts.get("report")
+    if not isinstance(report, str) or not report:
+        return None
+    found: set[int] = set()
+    for match in _REPORT_OVERRIDES_RE.findall(report):
+        try:
+            parsed = ast.literal_eval(match)
+        except (ValueError, SyntaxError):
+            continue
+        if not isinstance(parsed, Mapping) or "nodes" not in parsed:
+            continue
+        nodes = parsed.get("nodes")
+        if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 0:
+            return None
+        found.add(nodes)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def _draft_revision_nodes(body: Mapping[str, object], artifacts: object) -> int | None:
+    """Derive the allocation node count from the DraftRevision schema only.
+
+    ``DraftRevision.to_dict()`` has no top-level ``nodes`` field.  The real
+    payload exposes the tested shape labels and an artifact report that records
+    the requested overrides; unknown/legacy keys are deliberately ignored so
+    unsupported payloads never produce a false multi-node notice.
+    """
+    tested = _nodes_from_tested_shapes(body.get("tested_shapes"))
+    reported = _nodes_from_report_overrides(artifacts)
+    if tested is not None and reported is not None and tested != reported:
+        return None
+    return tested if tested is not None else reported
 
 
 class InterfaceError(ValueError):
@@ -334,7 +399,11 @@ def validate_association(association: object) -> dict[str, object] | None:
 
 
 def _validate_previous(previous: object) -> object:
-    if previous is None or isinstance(previous, str):
+    if previous is None:
+        return None
+    if isinstance(previous, str):
+        if not previous:
+            raise _invalid("previous draft_id must be a non-empty string")
         return previous
     if not isinstance(previous, Mapping):
         raise _invalid("previous must be a draft id or reference object")
@@ -434,7 +503,8 @@ def build_plan_body(
     The override key stays ``set`` so gateway payloads keep the closed set
     field when overrides are present.  ``queue``, ``environment`` and
     ``walltime`` select a managed config v2 queue and environment on the
-    target.
+    target.  ``gpus-per-node = 0`` is preserved as a structurally valid
+    CPU-only request; the gateway performs preset lock and range checks.
 
     ``supplied`` carries the caller's authoritative set of explicitly supplied
     field names (for example from MCP presence-aware argument models).  A
@@ -544,28 +614,45 @@ def build_sbatch_test_body(
     environment: str | None = None,
     walltime: object = None,
     overrides: object = None,
+    supplied: object = None,
 ) -> dict[str, object]:
     """Validate the closed ``sbatch-test`` selector with the S4b validator.
 
     Exactly one of the draft revision selector or configured queue selector is
     accepted.  Mixed payloads, unknown fields and invalid values raise
     ``PolicyError("invalid_request")`` from ``validate_sbatch_test_request``
-    before any gateway request is made.
+    before any gateway request is made.  ``supplied`` carries explicit caller
+    field names so an explicitly supplied null selector stays present and is
+    validated the same way as the raw HTTP body instead of being dropped.
     """
+    supplied_names = frozenset(supplied) if supplied is not None else frozenset()
+
     raw: dict[str, object] = {}
     if draft_id is not None:
         raw["draft_id"] = draft_id
+    elif "draft_id" in supplied_names:
+        raw["draft_id"] = None
     if revision is not None:
         raw["revision"] = revision
+    elif "revision" in supplied_names:
+        raw["revision"] = None
     if queue is not None:
         raw["queue"] = queue
+    elif "queue" in supplied_names:
+        raw["queue"] = None
     environment_v = validate_environment_name(environment)
     if environment_v is not None:
         raw["environment"] = environment_v
+    elif "environment" in supplied_names:
+        raw["environment"] = None
     if walltime is not None:
         raw["walltime"] = walltime
+    elif "walltime" in supplied_names:
+        raw["walltime"] = None
     if overrides is not None:
         raw["overrides"] = overrides
+    elif "overrides" in supplied_names:
+        raw["overrides"] = None
     from .slurm_draft import validate_sbatch_test_request
 
     parsed = validate_sbatch_test_request(raw)
@@ -601,9 +688,9 @@ def parse_gateway_error_payload(status: int, text: str) -> dict[str, object]:
         raw_code = candidate.get("code")
         raw_message = candidate.get("message")
         if isinstance(raw_code, str) and raw_code:
-            code = raw_code
+            code = raw_code[:500]
         if isinstance(raw_message, str) and raw_message:
-            message = raw_message
+            message = raw_message[:500]
         raw_retry = candidate.get("retry_after")
         if (
             not isinstance(raw_retry, bool)
@@ -756,9 +843,12 @@ def render_diagnosis(body: Mapping[str, object]) -> str:
         ("stale", "stale"),
         ("suggestion", "suggestion"),
     )
-    return "\n".join(
+    lines = [
         f"{label}: {_sanitize_cell(body.get(key))}" for label, key in labels
-    )
+    ]
+    if body.get("code") is not None:
+        lines.append(f"code: {_sanitize_cell(body.get('code'))}")
+    return "\n".join(lines)
 
 
 def render_test_result(body: Mapping[str, object]) -> str:
@@ -773,30 +863,42 @@ def render_test_result(body: Mapping[str, object]) -> str:
         f"submitted: {_sanitize_cell(body.get('submitted'))}",
         f"resources_allocated: {_sanitize_cell(body.get('resources_allocated'))}",
     ]
-    resources = body.get("resources")
-    nodes = body.get("nodes")
-    if nodes is None and isinstance(resources, Mapping):
-        nodes = resources.get("nodes")
-    notice = multi_node_scope_notice(nodes)
-    if notice is not None:
-        lines.append(f"{MULTI_NODE_SCOPE_FIELD}: {notice}")
+    # SchedulerTestResult.to_dict() carries no node-count field.  Do not infer
+    # a notice from unknown/legacy keys (nodes/resources): unsupported payload
+    # shapes stay silent instead of rendering a false multi-node notice.
     diagnostics = body.get("diagnostics")
     if isinstance(diagnostics, list) and diagnostics:
         for entry in diagnostics:
             if isinstance(entry, Mapping):
+                exit_status = entry.get("exit_status")
                 code = _sanitize_cell(entry.get("code"))
                 message = entry.get("message")
-                if message is not None:
+                if exit_status is not None:
+                    line = f"diagnostic: exit_status: {_sanitize_cell(exit_status)}"
+                    if entry.get("code") is not None:
+                        line += f": {code}"
+                    if message is not None:
+                        line += f": {_sanitize_cell(message)}"
+                    lines.append(line)
+                elif message is not None:
                     lines.append(f"diagnostic: {code}: {_sanitize_cell(message)}")
                 else:
                     lines.append(f"diagnostic: {code}")
     return "\n".join(lines)
 
 
+def _sanitize_text_block(value: object) -> str:
+    """Sanitize multiline artifact text while preserving lines and tabs."""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(
+        ch if ch in "\n\t" or 32 <= ord(ch) < 127 else " " for ch in text
+    )
+
+
 def render_artifacts(body: Mapping[str, object], *, artifacts: Mapping[str, object] | None = None) -> str:
     """Human-readable summary of a draft revision and its artifacts."""
     arts = artifacts if artifacts is not None else body.get("artifacts")
-    nodes = body.get("nodes")
+    nodes = _draft_revision_nodes(body, arts)
     notice = multi_node_scope_notice(nodes)
     lines = [
         f"draft_id: {_sanitize_cell(body.get('draft_id'))}",
@@ -826,7 +928,7 @@ def render_artifacts(body: Mapping[str, object], *, artifacts: Mapping[str, obje
             value = arts.get(key)
             if isinstance(value, str) and value:
                 lines.append(f"--- {key} ---")
-                lines.append(value)
+                lines.append(_sanitize_text_block(value))
     return "\n".join(lines)
 
 
@@ -867,13 +969,43 @@ async def _post_gateway(
                 )
             if not text:
                 return {}
-            parsed = json.loads(text)
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                raise GatewayHTTPError(
+                    response.status,
+                    {"code": "invalid_response", "message": "gateway returned invalid JSON"},
+                ) from None
             if not isinstance(parsed, dict):
                 raise GatewayHTTPError(
                     response.status,
                     {"code": "invalid_response", "message": "gateway returned a non-object response"},
                 )
             return parsed
+
+
+_VALUE_OPTIONS = frozenset(
+    {"--target", "--cursor", "--queue", "--environment", "--job-id", "-j"}
+)
+_LONG_OPTIONS = (
+    "--target",
+    "--cursor",
+    "--queue",
+    "--environment",
+    "--job-id",
+    "--json",
+    "--help",
+)
+
+
+def _is_value_option(token: str) -> bool:
+    """Match a value-taking option name or its unambiguous argparse prefix."""
+    if token in _VALUE_OPTIONS:
+        return True
+    if not token.startswith("--") or "=" in token:
+        return False
+    matches = [option for option in _LONG_OPTIONS if option.startswith(token)]
+    return len(matches) == 1 and matches[0] in _VALUE_OPTIONS
 
 
 def _forbidden_command(argv: Sequence[str]) -> str | None:
@@ -883,16 +1015,8 @@ def _forbidden_command(argv: Sequence[str]) -> str | None:
         if skip_next:
             skip_next = False
             continue
-        if token in (
-            "--target", "--cursor", "--queue", "--environment", "--job-id", "-j"
-        ):
+        if _is_value_option(token):
             skip_next = True
-            continue
-        if (
-            token.startswith("--target=")
-            or token.startswith("--cursor=")
-            or token.startswith("--environment=")
-        ):
             continue
         if token.startswith("-"):
             continue

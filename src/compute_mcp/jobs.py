@@ -1676,8 +1676,11 @@ def parse_scheduler_timestamp(value: object) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-        return number if math.isfinite(number) else None
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return number if math.isfinite(number) and number >= 0.0 else None
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -1688,9 +1691,9 @@ def parse_scheduler_timestamp(value: object) -> float | None:
     if re.match(r"^[+-]?[0-9]+(?:\.[0-9]+)?$", text):
         try:
             number = float(text)
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
-        return number if math.isfinite(number) else None
+        return number if math.isfinite(number) and number >= 0.0 else None
     iso = text
     if iso.endswith(("Z", "z")):
         iso = iso[:-1] + "+00:00"
@@ -1704,7 +1707,7 @@ def parse_scheduler_timestamp(value: object) -> float | None:
         timestamp = parsed.timestamp()
     except (OverflowError, OSError, ValueError):
         return None
-    return timestamp if math.isfinite(timestamp) else None
+    return timestamp if math.isfinite(timestamp) and timestamp >= 0.0 else None
 
 
 def accounting_cancelled_before_start(state: object) -> bool:
@@ -1739,7 +1742,11 @@ def _record_timestamp(record: JobRecord, name: str) -> float | None:
     value = getattr(record, name, None)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0.0 else None
 
 
 def accounting_interval_matches(
@@ -2190,7 +2197,7 @@ def _owner_bucket_for(snapshot: Any, principal: str, kind: str) -> str:
     return principal
 
 
-def _resource_values(resources: Any) -> dict[str, int] | None:
+def _resource_totals(resources: Any) -> dict[str, int] | None:
     if resources is None:
         return None
     values: dict[str, int] = {}
@@ -2199,7 +2206,12 @@ def _resource_values(resources: Any) -> dict[str, int] | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         values[name] = value
-    if values["nodes"] < 1:
+    return values
+
+
+def _resource_values(resources: Any) -> dict[str, int] | None:
+    values = _resource_totals(resources)
+    if values is None or values["nodes"] < 1:
         return None
     return values
 
@@ -2698,10 +2710,12 @@ def _usage_of(records: Iterable[JobRecord]) -> dict[str, int]:
         "memory_mib": 0,
     }
     for record in records:
-        values = _resource_values(record.resources)
+        # Every active pool record occupies an active-job slot even when its
+        # schema-valid resource vector charges zero nodes, matching preview.
+        usage["active_jobs"] += 1
+        values = _resource_totals(record.resources)
         if values is None:
             continue
-        usage["active_jobs"] += 1
         for name in ("nodes", "gpus", "cpus", "memory_mib"):
             usage[name] += values[name]
     return usage
@@ -2991,9 +3005,13 @@ def _boot_id() -> str:
 def _proc_start_ticks(pid: int) -> int | None:
     """Return field 22 (starttime) from ``/proc/<pid>/stat`` when available."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
+    # The process comm field is user-controlled and may contain non-ASCII
+    # bytes; decoding with replacement keeps numeric fields parseable without
+    # aborting lock staleness detection.
+    text = raw.decode("ascii", errors="replace")
     try:
         tail = text.rsplit(")", 1)[1].split()
         # tail[0] is field 3 (state); starttime is field 22.
@@ -3003,7 +3021,12 @@ def _proc_start_ticks(pid: int) -> int | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or pid > 2**31 - 1
+    ):
         return False
     try:
         os.kill(pid, 0)
@@ -3011,7 +3034,7 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 
@@ -3718,6 +3741,33 @@ class JobStore:
 
     def load_ready(self, job_id: str) -> dict[str, Any] | None:
         return self._read_json(job_id, "ready.json")
+
+    def clear_ready(self, job_id: str) -> None:
+        """Remove persisted readiness endpoint artifacts for *job_id*."""
+        removed = False
+        for name in ("ready.json", "relay.json"):
+            try:
+                self._file(job_id, name).unlink()
+            except FileNotFoundError:
+                continue
+            removed = True
+        if removed:
+            _fsync_dir(self.job_dir(job_id))
+
+    def reset_reopened_terminal_readiness(self, record: JobRecord) -> None:
+        """Discard readiness/auth state from a terminal record being reopened."""
+        record.node = None
+        record.container_endpoint = None
+        record.relay_endpoint = None
+        record.relay_host = None
+        record.relay_port = None
+        record.relay_pid = None
+        record.ready_at = None
+        record.auth_verified = False
+        record.auth_verified_at = None
+        record.scheduler_running_at = None
+        record.generation += 1
+        self.clear_ready(record.job_id)
 
     def save_relay(self, job_id: str, payload: Mapping[str, Any]) -> None:
         self._write_json(job_id, "relay.json", payload)
@@ -4710,7 +4760,7 @@ class JobStore:
                     if record.target in pool_members:
                         if (
                             record.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
-                            or record.resources is None
+                            or _resource_totals(record.resources) is None
                             or record.pool_id != pool_id
                             or record.environment is None
                         ):
@@ -4721,7 +4771,7 @@ class JobStore:
                     elif record.pool_id == pool_id:
                         if (
                             record.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
-                            or record.resources is None
+                            or _resource_totals(record.resources) is None
                             or record.environment is None
                         ):
                             return Admission(
@@ -5464,6 +5514,7 @@ class JobStore:
                     record.scheduler_state = None
                     record.scheduler_status = None
                     record.scheduler_code = None
+                    self.reset_reopened_terminal_readiness(record)
                     record.updated_at = when
                     record.revision += 1
                     existing_terminal = self.load_terminal(record.job_id)
@@ -5617,6 +5668,7 @@ class JobStore:
                 record.scheduler_state = None
                 record.scheduler_status = None
                 record.scheduler_code = None
+                self.reset_reopened_terminal_readiness(record)
                 record.updated_at = when
                 record.revision += 1
                 existing_terminal = self.load_terminal(record.job_id)
@@ -6555,6 +6607,18 @@ class RateLimiter:
         cutoff = now_value - self.window_seconds
         retained = [entry for entry in events if entry["t"] > cutoff]
         waiting_before = waiting
+        waiting_clamped = False
+        max_waiting_until = now_value + float(self.waiting_seconds)
+        for entry in waiting:
+            # A backward wall-clock step must not leave a future-dated waiter
+            # alive past the corrected waiting TTL or make its ordering
+            # timestamp outlive the corrected clock.
+            if entry["since"] > now_value:
+                entry["since"] = now_value
+                waiting_clamped = True
+            if entry["until"] > max_waiting_until:
+                entry["until"] = max_waiting_until
+                waiting_clamped = True
         waiting = [entry for entry in waiting if entry["until"] > now_value]
         policy_snapshot = self._resolve_snapshot(snapshot)
         limit = self._limit_for(pool_id, bucket, policy_snapshot)
@@ -6578,7 +6642,7 @@ class RateLimiter:
         # fair share or refresh its TTL forever.
         waiting = [entry for entry in waiting if _waiting_entry_servable(entry)]
         waiting_changed = waiting != waiting_before
-        if clamped or waiting_changed:
+        if clamped or waiting_clamped or waiting_changed:
             try:
                 self._save_state(pool_id, path, retained, waiting)
             except OSError:
@@ -6657,6 +6721,9 @@ class RateLimiter:
             if limit > 1
             else limit
         )
+        waiting_by_principal = {
+            entry["principal"]: entry for entry in waiting_bucket
+        }
         waiting_since = {
             entry["principal"]: entry.get("since", entry["until"])
             for entry in waiting_bucket
@@ -6668,15 +6735,6 @@ class RateLimiter:
                 for name, since in waiting_since.items()
                 if name != principal and since < current_since
             }
-            if not older_waiters:
-                # The oldest waiting tier (including simultaneous denials)
-                # keeps its fair share without yielding to newer waiters.
-                principal_limit = base_limit
-            else:
-                # A newer waiter cannot jump ahead of older denied
-                # principals; reserve one unit for each of them.
-                capacity_for_current = max(0, limit - len(older_waiters))
-                principal_limit = min(base_limit, capacity_for_current)
         else:
             # A fresh denial would take ``since = now``.  Only principals
             # already waiting strictly earlier are ahead of it; simultaneous
@@ -6687,18 +6745,35 @@ class RateLimiter:
                 for name, since in waiting_since.items()
                 if since < now_value
             }
-            if older_waiters:
-                # Reserve one unit for every older waiting principal when the
-                # configured budget is too small to split evenly.
-                capacity_for_current = max(0, limit - len(older_waiters))
-                principal_limit = min(base_limit, capacity_for_current)
-            else:
-                principal_limit = base_limit
+        # Each older waiter reserves its effective fair share (at least the
+        # fair-share unit, and enough for its pending request).  Reserving a
+        # single unit underestimated the reservation whenever base_limit > 1,
+        # letting fresh/newer principals consume the share reserved for the
+        # oldest waiting tier.  The reservation also caps the aggregate budget
+        # available to the caller so several newer principals cannot jointly
+        # drain it.
+        reserved_units = 0
+        for name in older_waiters:
+            entry = waiting_by_principal.get(name)
+            waiter_cost = int(entry.get("cost", 1)) if entry is not None else 1
+            reserved_units += min(limit, max(base_limit, waiter_cost))
+        reserved_units = min(limit, reserved_units)
+        capacity_for_current = max(0, limit - reserved_units)
+        if older_waiters:
+            principal_limit = min(base_limit, capacity_for_current)
+            aggregate_limit = capacity_for_current
+        else:
+            # The oldest waiting tier (including simultaneous denials) keeps
+            # its fair share without yielding to newer waiters.
+            principal_limit = base_limit
+            aggregate_limit = limit
         retry_values: list[int | None] = [
             self._retry_after_for(
                 principal_events, principal_limit, cost, now_value
             ),
-            self._retry_after_for(aggregate_events, limit, cost, now_value),
+            self._retry_after_for(
+                aggregate_events, aggregate_limit, cost, now_value
+            ),
         ]
         retries = [value for value in retry_values if value is not None]
         if retries:
@@ -8077,8 +8152,14 @@ class JobManager:
         relay_endpoint: str | None = None,
         relay_pid: int | None = None,
         generation: int | None = None,
+        slurm_job_id: str | None = None,
     ) -> JobRecord:
-        """Publish readiness atomically under the per-record guard."""
+        """Publish readiness atomically under the per-record guard.
+
+        *slurm_job_id* fences an attach that started against an older primary
+        scheduler id: publication is rejected if the durable record's primary
+        has switched or been reopened before the endpoint is published.
+        """
         validate_job_id(job_id)
         when = self._now()
         try:
@@ -8091,6 +8172,22 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state in (STOPPING, TERMINAL):
                 rejected.append(current.state)
+                return None
+            current_scheduler_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            expected_scheduler_id = (
+                str(slurm_job_id).strip()
+                if slurm_job_id is not None
+                else None
+            )
+            if (
+                expected_scheduler_id is not None
+                and expected_scheduler_id != current_scheduler_id
+            ):
+                rejected.append("stale_scheduler_id")
                 return None
             if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
                 transition(current, PENDING, now=when)
@@ -8113,6 +8210,7 @@ class JobManager:
                 "container_endpoint": container_endpoint,
                 "relay_endpoint": relay_endpoint,
                 "generation": target_generation,
+                "slurm_job_id": current.slurm_job_id,
                 "published_at": when,
             }
             # Ready/relay payloads are written under the same guard before the
@@ -8153,8 +8251,8 @@ class JobManager:
         )
         if not update.applied:
             reason = rejected[-1] if rejected else update.record.state
-            if reason == "stale_generation":
-                raise JobError("stale_generation")
+            if reason in ("stale_generation", "stale_scheduler_id"):
+                raise JobError(reason)
             raise IllegalTransition(update.record.state, READY)
         record = update.record
         await self.quota.mark(job_id, record.state)
@@ -8171,11 +8269,13 @@ class JobManager:
         relay_endpoint: str | None = None,
         relay_pid: int | None = None,
         generation: int | None = None,
+        slurm_job_id: str | None = None,
     ) -> JobRecord:
         """Refresh a ready job's endpoint only while it remains READY.
 
-        A concurrent stop/terminal transition or a stale generation rejects
-        the publication; no stale endpoint is ever written.
+        A concurrent stop/terminal transition, primary scheduler switch or
+        stale generation rejects the publication; no stale endpoint is ever
+        written.
         """
         validate_job_id(job_id)
         if not relay_endpoint:
@@ -8186,6 +8286,16 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state != READY:
                 rejected.append(current.state)
+                return None
+            current_scheduler_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            if slurm_job_id is not None and (
+                str(slurm_job_id).strip() != current_scheduler_id
+            ):
+                rejected.append("stale_scheduler_id")
                 return None
             if generation is not None:
                 requested = int(generation)
@@ -8210,6 +8320,7 @@ class JobManager:
                 "container_endpoint": current.container_endpoint,
                 "relay_endpoint": current.relay_endpoint,
                 "generation": current.generation,
+                "slurm_job_id": current.slurm_job_id,
                 "published_at": published_at,
             }
             self.store.save_ready(job_id, payload)
@@ -8234,8 +8345,8 @@ class JobManager:
         )
         if not update.applied:
             reason = rejected[-1] if rejected else update.record.state
-            if reason == "stale_generation":
-                raise JobError("stale_generation")
+            if reason in ("stale_generation", "stale_scheduler_id"):
+                raise JobError(reason)
             raise IllegalTransition(update.record.state, READY)
         return update.record
 
@@ -8421,7 +8532,25 @@ class JobManager:
                 if isinstance(raw_ids, (list, tuple)):
                     accepted_candidates.extend(raw_ids)
             scheduler = self.store.load_scheduler(current.job_id)
+            scheduler_cluster: str | None = None
+            scheduler_evidence_ids: set[str] = set()
             if isinstance(scheduler, Mapping):
+                raw_cluster = scheduler.get("cluster")
+                if isinstance(raw_cluster, str) and raw_cluster.strip():
+                    scheduler_cluster = raw_cluster.strip()
+                scheduler_evidence_ids.update(
+                    _ordered_scheduler_ids(
+                        (
+                            scheduler.get("slurm_job_id"),
+                            scheduler.get("previous_slurm_job_id"),
+                            scheduler.get("conflicting_slurm_job_id"),
+                        )
+                    )
+                )
+                raw_ids = scheduler.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)):
+                    scheduler_evidence_ids.update(_ordered_scheduler_ids(raw_ids))
+                    accepted_candidates.extend(raw_ids)
                 if scheduler.get("late_ack") is True or scheduler.get(
                     "conflicting_ack"
                 ):
@@ -8432,9 +8561,6 @@ class JobManager:
                 accepted_candidates.append(
                     scheduler.get("conflicting_slurm_job_id")
                 )
-                raw_ids = scheduler.get("conflicting_slurm_job_ids")
-                if isinstance(raw_ids, (list, tuple)):
-                    accepted_candidates.extend(raw_ids)
             terminal = self.store.load_terminal(current.job_id)
             if isinstance(terminal, Mapping) and terminal.get("superseded") is True:
                 accepted_candidates.append(
@@ -8466,6 +8592,12 @@ class JobManager:
                 old_resolved.add(current_id)
             new_primary = new_ids[0]
             current.slurm_job_id = new_primary
+            if (
+                scheduler_cluster is not None
+                and new_primary in scheduler_evidence_ids
+                and scheduler_cluster != current.cluster
+            ):
+                current.cluster = scheduler_cluster
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in all_ids if sid != new_primary
             )
@@ -8479,6 +8611,7 @@ class JobManager:
             current.scheduler_state = None
             current.scheduler_status = None
             current.scheduler_code = None
+            self.store.reset_reopened_terminal_readiness(current)
             current.uncertainty_code = (
                 "accepted_after_terminal"
                 if current_id is None
@@ -8604,6 +8737,10 @@ class JobManager:
                     (sid for sid in unresolved if sid in active_unresolved),
                     unresolved[0],
                 )
+            previous_primary = current.slurm_job_id
+            if new_primary != previous_primary:
+                self._clear_record_readiness(current)
+                self.store.clear_ready(current.job_id)
             current.slurm_job_id = new_primary
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in current_known if sid != new_primary
@@ -8654,13 +8791,7 @@ class JobManager:
                         current.scheduler_running_at = when
                     ready = self.store.load_ready(current.job_id)
                     if current.state == STARTING and ready is not None:
-                        ready_generation = ready.get("generation")
-                        stale_ready = (
-                            isinstance(ready_generation, int)
-                            and not isinstance(ready_generation, bool)
-                            and ready_generation < current.generation
-                        )
-                        if not stale_ready:
+                        if self._ready_matches_primary(current, ready):
                             self._apply_ready_payload(current, ready)
                             transition(
                                 current,
@@ -8670,6 +8801,9 @@ class JobManager:
                             )
                             current.auth_verified = False
                             current.auth_verified_at = None
+                        else:
+                            self._clear_record_readiness(current)
+                            self.store.clear_ready(current.job_id)
             if conflict_persists:
                 current.uncertainty_code = "scheduler_id_conflict"
             elif state is not None and (
@@ -8880,13 +9014,7 @@ class JobManager:
                     current.scheduler_running_at = when
                 ready = self.store.load_ready(current.job_id)
                 if current.state == STARTING and ready is not None:
-                    ready_generation = ready.get("generation")
-                    stale_ready = (
-                        isinstance(ready_generation, int)
-                        and not isinstance(ready_generation, bool)
-                        and ready_generation < current.generation
-                    )
-                    if not stale_ready:
+                    if self._ready_matches_primary(current, ready):
                         self._apply_ready_payload(current, ready)
                         transition(
                             current,
@@ -8896,6 +9024,9 @@ class JobManager:
                         )
                         current.auth_verified = False
                         current.auth_verified_at = None
+                    else:
+                        self._clear_record_readiness(current)
+                        self.store.clear_ready(current.job_id)
                 self.store.save_scheduler(
                     current.job_id,
                     self._scheduler_payload(current, state, now=when),
@@ -8921,6 +9052,38 @@ class JobManager:
             else:
                 await self.quota.mark(update.record.job_id, update.record.state)
         return update.record
+
+    @staticmethod
+    def _ready_matches_primary(
+        record: JobRecord, payload: Mapping[str, Any] | None
+    ) -> bool:
+        """Reject readiness published for another scheduler id or generation."""
+        if not isinstance(payload, Mapping):
+            return False
+        ready_generation = payload.get("generation")
+        if (
+            not isinstance(ready_generation, int)
+            or isinstance(ready_generation, bool)
+            or ready_generation < record.generation
+        ):
+            return False
+        ready_scheduler_id = payload.get("slurm_job_id")
+        return (
+            record.slurm_job_id is not None
+            and ready_scheduler_id == record.slurm_job_id
+        )
+
+    @staticmethod
+    def _clear_record_readiness(record: JobRecord) -> None:
+        record.node = None
+        record.container_endpoint = None
+        record.relay_endpoint = None
+        record.relay_host = None
+        record.relay_port = None
+        record.relay_pid = None
+        record.ready_at = None
+        record.auth_verified = False
+        record.auth_verified_at = None
 
     @staticmethod
     def _apply_ready_payload(record: JobRecord, payload: Mapping[str, Any]) -> None:

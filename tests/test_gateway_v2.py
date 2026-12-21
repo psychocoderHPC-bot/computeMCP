@@ -234,6 +234,15 @@ class FakeTransport:
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
+            "parser_versions": {
+                "sinfo": "fake-v2",
+                "squeue": "fake-v2",
+                "sacct": "fake-v2",
+                "sacctmgr": "fake-v2",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "fake-v2",
+            },
         }
 
     async def inspect(self, target, request, *, timeout=None):
@@ -338,7 +347,12 @@ class FakeTransport:
                 },
             )
         )
-        return SimpleNamespace(status="ok", code="ok", records=records)
+        return SimpleNamespace(
+            status="ok",
+            code="ok",
+            records=records,
+            parser_version="squeue-binding-v4",
+        )
 
     async def cancel_job(self, target, **kwargs):
         self.cancel_calls.append(kwargs)
@@ -3345,6 +3359,269 @@ async def test_adopt_pending_job_host_key_rolls_back_pin_on_bind_race(
         await gw.stop()
 
 
+async def test_adopt_pending_job_host_key_prewrite_pin_failure_preserves_concurrent_edit(
+    tmp_path, monkeypatch
+):
+    """A failed pin write rollback must not revert a concurrent config edit."""
+    from compute_mcp import gateway as gateway_module
+    from compute_mcp.auth import Client
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.ssh_backend import HostKeyError
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    for queue in ("q-v100", "q-h100"):
+        for env_table in (
+            raw["targets"]["rosi"]["queues"][queue]["environments"].values()
+        ):
+            env_table.pop("host_key_sha256", None)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    try:
+        policy = cfg.policy_snapshot.targets["rosi"]
+        profile = policy.queues["q-v100"]
+        identity = dict(
+            deployment_identity_for(
+                cfg.targets["rosi"], profile, "development"
+            )
+        )
+        record = jobcore.JobRecord(
+            job_id=jobcore.new_job_id(),
+            request_id="pending-prewrite-failure",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            pool_id="rosi-site",
+            partition=profile.partition,
+            queue="q-v100",
+            environment="development",
+            deployment_id=str(identity["deployment_id"]),
+            deployment_identity=identity,
+            recipe_build_revision=str(identity["recipe_build_revision"]),
+            plan_digest="sha256:" + "2" * 64,
+            policy_revision=str(cfg.policy_snapshot.revision),
+            correlation_token="cmcp-pending-prewrite",
+            slurm_job_id="43",
+            state=jobcore.PENDING,
+            created_at=1.0,
+            updated_at=1.0,
+        )
+        jobcore.JobStore(tmp_path / "state").save_record(record)
+        fingerprint = "SHA256:" + "F" * 43
+        original_pin = gateway_module._pin_queue_environment_host_key
+
+        def concurrent_edit_pin(config, target_name, queue, environment, pin):
+            # An operator edit lands after the rollback snapshot was read but
+            # before the pin writer validates the configuration, forcing the
+            # raw-mismatch ConfigError path.
+            text = config_path.read_text(encoding="utf-8")
+            config_path.write_text(
+                text + "\n[concurrent]\nvalue = 1\n", encoding="utf-8"
+            )
+            return original_pin(
+                config, target_name, queue, environment, pin
+            )
+
+        monkeypatch.setattr(
+            gateway_module,
+            "_pin_queue_environment_host_key",
+            concurrent_edit_pin,
+        )
+        admin = Client(
+            client_id=jobcore.OPERATOR_PRINCIPAL,
+            allow_all=True,
+            targets=frozenset({"rosi"}),
+            admin=True,
+        )
+        with pytest.raises(
+            HostKeyError, match="cannot pin queue-local host key"
+        ):
+            await gw.adopt_pending_job_host_key(
+                "rosi",
+                "q-v100",
+                "development",
+                record.job_id,
+                fingerprint,
+                client=admin,
+            )
+        import tomllib
+
+        text = config_path.read_text(encoding="utf-8")
+        assert fingerprint not in text
+        assert tomllib.loads(text)["concurrent"]["value"] == 1
+    finally:
+        await gw.stop()
+
+
+async def test_adopt_pending_job_host_key_bind_rollback_uses_root_config_lock(
+    tmp_path, monkeypatch
+):
+    """Bind-failure rollback blocks on the root config lock for included pins."""
+    from compute_mcp.auth import Client
+    from compute_mcp.config import _config_file_lock
+    from compute_mcp.gateway import Gateway
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    for queue in ("q-v100", "q-h100"):
+        for env_table in (
+            raw["targets"]["rosi"]["queues"][queue]["environments"].values()
+        ):
+            env_table.pop("host_key_sha256", None)
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    pin_path = systems / "rosi.toml"
+    pin_path.write_text(
+        _render_generic_toml(
+            {"targets": {"rosi": copy.deepcopy(target_raw)}}
+        ),
+        encoding="utf-8",
+    )
+    pin_path.chmod(0o600)
+    (systems / "clients.toml").write_text(
+        _render_generic_toml(
+            {
+                "resource_pools": copy.deepcopy(raw["resource_pools"]),
+                "clients": copy.deepcopy(raw["clients"]),
+            }
+        ),
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "config-version = 2\n"
+        'include = ["systems/rosi.toml", "systems/clients.toml"]\n',
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    policy = cfg.policy_snapshot.targets["rosi"]
+    profile = policy.queues["q-v100"]
+    identity = dict(
+        deployment_identity_for(cfg.targets["rosi"], profile, "development")
+    )
+    record = jobcore.JobRecord(
+        job_id=jobcore.new_job_id(),
+        request_id="pending-root-lock",
+        owner_client_id="alpaka",
+        target="rosi",
+        kind="private",
+        schema_version=3,
+        pool_id="rosi-site",
+        partition=profile.partition,
+        queue="q-v100",
+        environment="development",
+        deployment_id=str(identity["deployment_id"]),
+        deployment_identity=identity,
+        recipe_build_revision=str(identity["recipe_build_revision"]),
+        plan_digest="sha256:" + "3" * 64,
+        policy_revision=str(cfg.policy_snapshot.revision),
+        correlation_token="cmcp-pending-root-lock",
+        slurm_job_id="44",
+        state=jobcore.PENDING,
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    jobcore.JobStore(tmp_path / "state").save_record(record)
+    before_bytes = pin_path.read_bytes()
+    fingerprint = "SHA256:" + "G" * 43
+    bind_reached = threading.Event()
+    root_locked = threading.Event()
+    release_root = threading.Event()
+
+    def hold_root_lock():
+        bind_reached.wait(timeout=10)
+        with _config_file_lock(config_path):
+            root_locked.set()
+            release_root.wait(timeout=10)
+
+    holder = threading.Thread(target=hold_root_lock, daemon=True)
+    holder.start()
+    original_bind = jobcore.JobManager.bind_pending_host_key
+
+    async def racing_bind(manager, job_id, **kwargs):
+        bind_reached.set()
+        assert await asyncio.to_thread(root_locked.wait, 10)
+
+        def terminal(current):
+            current.state = jobcore.TERMINAL
+            return current
+
+        manager.store.mutate_record(
+            job_id, expected_revision=None, mutate=terminal
+        )
+        return await original_bind(manager, job_id, **kwargs)
+
+    monkeypatch.setattr(jobcore.JobManager, "bind_pending_host_key", racing_bind)
+    admin = Client(
+        client_id=jobcore.OPERATOR_PRINCIPAL,
+        allow_all=True,
+        targets=frozenset({"rosi"}),
+        admin=True,
+    )
+    outcome = {}
+
+    def run_adopt():
+        async def call():
+            try:
+                await gw.adopt_pending_job_host_key(
+                    "rosi",
+                    "q-v100",
+                    "development",
+                    record.job_id,
+                    fingerprint,
+                    client=admin,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                outcome["exc"] = exc
+            finally:
+                await gw.stop()
+
+        asyncio.run(call())
+
+    worker = threading.Thread(target=run_adopt, daemon=True)
+    worker.start()
+    try:
+        assert root_locked.wait(10)
+        await asyncio.sleep(0.2)
+        # With the root config lock held, rollback must not complete.  The old
+        # pin_file lock let rollback finish while the root writer held its lock.
+        assert worker.is_alive()
+        release_root.set()
+        worker.join(timeout=10)
+        holder.join(timeout=10)
+        assert not worker.is_alive()
+        assert isinstance(outcome.get("exc"), jobcore.ManagedBindingError)
+        assert outcome["exc"].code == "not_pending"
+        assert fingerprint not in pin_path.read_text(encoding="utf-8")
+        assert pin_path.read_bytes() == before_bytes
+    finally:
+        release_root.set()
+        worker.join(timeout=10)
+        holder.join(timeout=10)
+
+
 async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path):
     from compute_mcp.gateway import Gateway
 
@@ -5785,6 +6062,143 @@ async def test_gateway_lifecycle_submit_payload_carries_partition_constraints(
         assert constraints["cpus_per_node"] == 12
         assert constraints["mem_mib_per_node"] == 75000
         assert constraints["time_minutes"] == 120
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_managed_submit_type_error_after_invocation_is_ambiguous_not_retried(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    calls = []
+
+    async def post_submit_type_error(target, plan, **kwargs):
+        calls.append(kwargs)
+        raise TypeError("response decode failed after successful submission")
+
+    transport.submit_plan = post_submit_type_error
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "type-error-no-retry",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        assert len(calls) == 1
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.state == jobcore.SUBMISSION_UNKNOWN
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_managed_submit_legacy_signature_selected_before_invocation(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    calls = []
+
+    async def legacy_submit(target, plan, *, managed_job_id, request_id):
+        calls.append((managed_job_id, request_id))
+        return SimpleNamespace(
+            status="ok",
+            code="accepted",
+            records=[
+                {"scheduler_id": "88888", "cluster": "testcluster"}
+            ],
+        )
+
+    transport.submit_plan = legacy_submit
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "legacy-submit-signature",
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(calls) == 1
+        record = env.gw.job_store.load_record((await resp.json())["job_id"])
+        assert record.slurm_job_id == "88888"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.parametrize("proof_sid", [None, "99999"])
+async def test_helper_inconclusive_cluster_mismatch_cancel_proof_bound_to_scheduler_id(
+    tmp_path, proof_sid
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        proof = {
+            "cancel_requested": True,
+            "cancel_status": "ok",
+            "cancel_code": "cancel_requested",
+            "cancel_unproven": False,
+        }
+        if proof_sid is not None:
+            proof["scheduler_id"] = proof_sid
+        return SimpleNamespace(
+            status="inconclusive",
+            code="cluster_mismatch",
+            records=[
+                {"scheduler_id": "77780", "cluster": "othercluster"},
+                proof,
+            ],
+        )
+
+    async def unavailable_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="unavailable", code="scancel_unavailable", records=()
+        )
+
+    transport.submit_plan = inconclusive_submit
+    transport.cancel_job = unavailable_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": f"cancel-proof-unbound-{proof_sid}",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        assert len(transport.cancel_calls) == 1
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "77780"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
     finally:
         await client.close()
         await env.gw.stop()

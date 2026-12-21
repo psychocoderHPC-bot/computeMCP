@@ -1250,3 +1250,140 @@ async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
             await client.close()
     finally:
         await gw.stop()
+
+
+async def _submitted_managed_record(tmp_path, transport, request_id):
+    raw = _two_target_raw()
+    gw = await _new_gateway(tmp_path, raw, transport)
+    client = await _client(gw)
+    try:
+        resp = await _submit(client, "rosi", request_id)
+        assert resp.status == 200, await resp.text()
+        job_id = (await resp.json())["job_id"]
+    finally:
+        await client.close()
+    return gw, gw.job_store.load_record(job_id)
+
+
+@pytest.mark.parametrize("capability_case", ["missing", "empty", "malformed", "fallback"])
+async def test_binding_parser_gate_missing_or_malformed_capability_fails_closed(
+    tmp_path, capability_case
+):
+    transport = ScriptedManagedTransport()
+    gw, record = await _submitted_managed_record(
+        tmp_path, transport, f"parser-gate-{capability_case}"
+    )
+    try:
+        original_capabilities = transport.capabilities
+
+        def broken_capabilities(target=None):
+            if capability_case == "fallback":
+                raise RuntimeError("capability lookup failed")
+            raw = original_capabilities(target)
+            if capability_case == "missing":
+                raw.pop("parser_versions", None)
+            elif capability_case == "empty":
+                raw["parser_versions"] = {}
+            else:
+                raw["parser_versions"] = {
+                    "squeue_binding": "squeue-binding-v4"
+                }
+            return raw
+
+        transport.capabilities = broken_capabilities
+        observes_before = len(transport.ops("OBSERVE"))
+        observation = await gw._managed_observe_dispatch(record)
+        assert observation.status == "unavailable"
+        assert observation.code == "unsupported_capability"
+        assert observation.state is None
+        assert len(transport.ops("OBSERVE")) == observes_before
+
+        recover_record = copy.deepcopy(record)
+        recover_record.slurm_job_id = None
+        recover_record.state = jobs.SUBMISSION_UNKNOWN
+        assert await gw._managed_recover_binding(recover_record) is None
+        assert len(transport.ops("OBSERVE")) == observes_before
+    finally:
+        await gw.stop()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [None, 1, ["squeue-binding-v4"]],
+    ids=["none", "int", "list"],
+)
+async def test_binding_parser_gate_rejects_non_string_advertised_versions(
+    tmp_path, bad_value
+):
+    transport = ScriptedManagedTransport()
+    gw, record = await _submitted_managed_record(
+        tmp_path, transport, f"parser-non-string-{type(bad_value).__name__}"
+    )
+    try:
+        original_capabilities = transport.capabilities
+
+        def malformed_capabilities(target=None):
+            raw = original_capabilities(target)
+            raw["parser_versions"] = {
+                "squeue_binding": bad_value,
+                "sacct_binding": "sacct-binding-v4",
+            }
+            return raw
+
+        transport.capabilities = malformed_capabilities
+        observes_before = len(transport.ops("OBSERVE"))
+        observation = await gw._managed_observe_dispatch(record)
+        assert observation.status == "unavailable"
+        assert observation.code == "unsupported_capability"
+        assert observation.state is None
+        assert len(transport.ops("OBSERVE")) == observes_before
+    finally:
+        await gw.stop()
+
+
+async def test_binding_parser_gate_rejects_stale_parser_with_single_capability_fetch(
+    tmp_path,
+):
+    transport = ScriptedManagedTransport()
+    gw, record = await _submitted_managed_record(
+        tmp_path, transport, "parser-gate-stale"
+    )
+    try:
+        capability_calls = []
+        original_capabilities = transport.capabilities
+
+        def counting_capabilities(target=None):
+            capability_calls.append(getattr(target, "name", None))
+            return original_capabilities(target)
+
+        transport.capabilities = counting_capabilities
+
+        def stale_observe(target, kwargs):
+            return SimpleNamespace(
+                status="ok",
+                code="ok",
+                records=[_binding_row(target, kwargs, state="PENDING")],
+                parser_version="squeue-binding-v1",
+            )
+
+        transport.observe_result = stale_observe
+        observation = await gw._managed_observe_dispatch(record)
+        assert observation.status == "unavailable"
+        assert observation.code == "unsupported_capability"
+        assert len(capability_calls) == 1
+
+        recover_record = copy.deepcopy(record)
+        recover_record.slurm_job_id = None
+        recover_record.state = jobs.SUBMISSION_UNKNOWN
+        capability_calls.clear()
+        assert await gw._managed_recover_binding(recover_record) is None
+        assert len(capability_calls) == 1
+
+        transport.observe_result = None
+        capability_calls.clear()
+        fresh = await gw._managed_observe_dispatch(record)
+        assert fresh.status == "ok"
+        assert fresh.state == "PENDING"
+        assert len(capability_calls) == 1
+    finally:
+        await gw.stop()

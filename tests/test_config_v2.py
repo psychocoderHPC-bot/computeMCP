@@ -31,6 +31,7 @@ from compute_mcp.config import (
     load_config,
     parse_config,
     parse_config_v2,
+    parse_duration_minutes_exact,
     pin_queue_environment_host_key,
 )
 from compute_mcp.slurm_policy import (
@@ -68,6 +69,38 @@ V2_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "config-v2.examp
 
 def _example_toml() -> str:
     return V2_EXAMPLE.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1-12", 2160),
+        ("1-12:30", 2190),
+        ("2-00", 2880),
+        ("0-01", 60),
+        ("1-12:00:00", 2160),
+    ],
+)
+def test_parse_duration_accepts_day_hour_forms(value, expected):
+    assert parse_duration_minutes_exact(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1-12.5",
+        "1-12:30.5",
+        "1-24",
+        "1-12:60",
+        "1-12:30:60",
+        "0-00",
+        "-1-12",
+        "1--12",
+    ],
+)
+def test_parse_duration_rejects_fractional_and_invalid_day_hour_forms(value):
+    with pytest.raises(ConfigError):
+        parse_duration_minutes_exact(value)
 
 
 def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:
@@ -1097,6 +1130,97 @@ def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     pinned = pin_host_key(pin_cfg, pin_cfg.targets["host.a"], PIN_A)
     assert pinned.targets["host.a"].host_key_sha256 == PIN_A
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == PIN_A
+
+
+def test_v2_layout_fails_closed_on_symbolic_host_home_overlap():
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/site/state"
+    with pytest.raises(ConfigError, match="host_home.*overlaps the state path"):
+        parse_config(raw)
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "~/u"
+    with pytest.raises(ConfigError, match="host_home.*overlaps"):
+        parse_config(raw)
+
+    # A trailing absolute suffix matching the symbolic prefix fails closed even
+    # when the symbolic path has extra trailing components.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/u/x/y"
+    with pytest.raises(ConfigError, match="host_home.*overlaps"):
+        parse_config(raw)
+
+    # Clearly disjoint mixed host_home still loads; runtime resolves it.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/computemcp/home"
+    cfg = parse_config(raw)
+    assert (
+        cfg.targets["site"].container.host_home == "$HOME/computemcp/home"
+    )
+
+
+def test_v2_layout_rejects_home_base_ancestor_with_runnable_environments():
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator"
+    raw["targets"]["site"]["container"]["storage-root"] = (
+        "/scratch/operator/computemcp"
+    )
+    with pytest.raises(ConfigError, match="home_base.*overlaps"):
+        parse_config(raw)
+
+    # A base home containing an explicit deploy-dir rejects at the deploy path
+    # too, even when state and queue environments stay disjoint from it.
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator/homes"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = (
+        "/scratch/operator/homes/deploy"
+    )
+    with pytest.raises(
+        ConfigError, match="home_base.*overlaps the deploy path"
+    ):
+        parse_config(raw)
+
+    # A sibling base whose name shares a prefix stays disjoint and loads.
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator"
+    raw["targets"]["site"]["container"]["storage-root"] = (
+        "/scratch/operator2/computemcp"
+    )
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].home_base == "/scratch/operator"
+
+
+def test_v2_layout_fails_closed_on_unresolved_symbolic_deploy_state_overlap():
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/site/state"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/site/state/bundle"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    # Clearly disjoint absolute paths still load and keep the explicit layout.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/u/bundle"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].bundle.deploy_dir == "/scratch/u/bundle"
+
+    # A symbolic deploy suffix that does not meet the absolute state segments
+    # remains valid at load; the runtime revalidates the resolved path.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/computemcp/bundle"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].bundle.deploy_dir == "$HOME/computemcp/bundle"
 
 
 def test_v2_non_slurm_layout_rejects_deploy_state_and_home_overlaps():
@@ -3315,7 +3439,9 @@ def test_v2_canonical_host_home_normalized_into_revision_and_digest(spelling):
 
 
 def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
+    storage_root = "/scratch/operator/store"
     baseline = _v2_raw()
+    baseline["targets"]["site"]["container"]["storage-root"] = storage_root
     baseline["targets"]["site"]["container"]["host-home"] = (
         "$HOME/computemcp/rosi/home"
     )
@@ -3327,6 +3453,7 @@ def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
     base_revision, base_identity, base_digest = _canonical_identity(base_config)
 
     raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = storage_root
     raw["targets"]["site"]["container"]["host-home"] = (
         "$HOME/computemcp/rosi/home/"
     )
@@ -3341,6 +3468,7 @@ def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
     assert digest == base_digest
 
     tilde = _v2_raw()
+    tilde["targets"]["site"]["container"]["storage-root"] = storage_root
     tilde["targets"]["site"]["container"]["host-home"] = (
         "~/computemcp/rosi/home/"
     )
@@ -3564,3 +3692,20 @@ def test_v2_append_client_dotted_paths_round_trip_and_preserve_prefix(tmp_path):
     assert newci.slurm_policy.resource_limits["pool.a"]["max-active-jobs"] == 1
     assert newci.preset_grants["pre.a"].max_jobs == 1
     assert set(updated.clients["ci"].preset_grants) == set()
+
+
+def test_v2_loaded_stage_mappings_and_gpus_are_immutable_snapshots():
+    cfg = parse_config_v2(_v2_raw())
+    target = cfg.targets["site"]
+    assert target.slurm is not None
+    stage = target.slurm.sbatch
+    assert stage.options["ntasks-per-node"] == 1
+    assert stage.mapping["nodes"] == "nodes"
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"
+    assert target.container is not None
+    assert target.container.gpus == ("nvidia",)
+    with pytest.raises(AttributeError):
+        target.container.gpus = ("amd",)

@@ -70,6 +70,35 @@ async def make_client(gateway):
     return client
 
 
+def test_transport_override_tunnel_from_direct_target_supplies_ssh_target():
+    gw = Gateway(make_gateway().config, transport_override="tunnel")
+    for name in ("hal", "gpu03"):
+        transport = gw.config.targets[name].transport
+        assert transport.kind == "tunnel"
+        assert transport.ssh_targets == (name,)
+        assert transport.proxy_jump is None
+
+
+def test_transport_override_direct_from_tunnel_clears_proxy_jump():
+    base = make_gateway().config
+    tunnel_target = TargetConfig(
+        name="hal",
+        user="agent",
+        transport=TransportConfig(
+            kind="tunnel",
+            ssh_targets=("login",),
+            proxy_jump="jump",
+        ),
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    cfg = dataclasses.replace(base, targets={"hal": tunnel_target})
+    gw = Gateway(cfg, transport_override="direct")
+    transport = gw.config.targets["hal"].transport
+    assert transport.kind == "direct"
+    assert transport.ssh_targets == ("login",)
+    assert transport.proxy_jump is None
+
+
 def auth(token):
     return {"Authorization": f"Bearer {token}"}
 
@@ -188,6 +217,61 @@ async def test_exec_uses_backend(monkeypatch):
         assert resp.status == 400
     finally:
         await client.close()
+
+
+async def test_mcp_exec_omitted_timeout_uses_gateway_exec_timeout(monkeypatch):
+    from compute_mcp.mcp_server import GatewayClient, build_server
+
+    gw = make_gateway()
+    gw.config = dataclasses.replace(
+        gw.config,
+        server=dataclasses.replace(gw.config.server, exec_timeout=1200.0),
+    )
+
+    class FakeResult:
+        exit_status = 0
+        stdout = b"ok\n"
+        stderr = b""
+
+    seen = {}
+
+    async def fake_run(conn, command, cwd=None, timeout=None, env=None, stdin=None):
+        seen["timeout"] = timeout
+        return FakeResult()
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    monkeypatch.setattr(gw.backend, "run", fake_run)
+    monkeypatch.setattr(gw, "_connection_provider", fake_provider)
+
+    server = TestServer(gw.create_app())
+    await server.start_server()
+    base = str(server.make_url("/")).rstrip("/")
+
+    class RecordingGatewayClient(GatewayClient):
+        def __init__(self, base_url, token):
+            super().__init__(base_url, token)
+            self.timeouts = []
+
+        async def request(self, method, path, *, json=None, params=None, timeout=None):
+            self.timeouts.append(timeout)
+            return await super().request(
+                method, path, json=json, params=params, timeout=timeout
+            )
+
+    client = RecordingGatewayClient(base, "alpaka-token")
+    try:
+        mcp = build_server(client)
+        await mcp.call_tool(
+            "computeMCP_exec", {"target": "hal", "command": "true"}
+        )
+        assert client.timeouts == [None]
+        assert seen["timeout"] == 1200.0
+    finally:
+        await client.close()
+        await server.close()
+        await gw.stop()
 
 
 async def test_session_isolation_between_clients(monkeypatch):
@@ -3605,6 +3689,39 @@ async def _async_noop_kw(*a, **k):
     return None
 
 
+async def test_console_stop_cancels_blocked_input_and_shutdown_completes(monkeypatch):
+    import threading
+
+    gw = make_gateway()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_input(prompt=""):
+        started.set()
+        release.wait(timeout=2)
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", blocking_input)
+    task = asyncio.create_task(gw.run_console())
+    try:
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert started.is_set()
+        assert gw._interactive is True
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert gw._interactive is False
+        loop = asyncio.get_running_loop()
+        shutdown = loop.shutdown_default_executor()
+        await asyncio.wait_for(shutdown, timeout=1)
+    finally:
+        release.set()
+
+
 # -- console 2FA parsing -----------------------------------------------------
 
 async def test_console_connect_factor_before_and_after_target(monkeypatch):
@@ -3704,6 +3821,92 @@ async def test_console_2fa_prompt_error_keeps_console(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert keep_going is True
     assert "no tty" in out
+
+
+async def test_console_2fa_prompt_does_not_block_event_loop(monkeypatch):
+    import contextlib
+    import io
+    import threading
+
+    gw = make_gateway()
+    started = threading.Event()
+    release = threading.Event()
+    prompt_finished = threading.Event()
+
+    def blocking_prompt():
+        started.set()
+        try:
+            release.wait(timeout=5)
+            return "SECRET"
+        finally:
+            prompt_finished.set()
+
+    async def fake_connect(name, factor=None):
+        return {"state": "connected", "name": name, "factor": factor}
+
+    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", blocking_prompt)
+    monkeypatch.setattr(gw, "connect_target", fake_connect)
+    client = await make_client(gw)
+    try:
+        task = asyncio.create_task(
+            gw._console_command("connect --2fa t")
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(started.wait, 5), timeout=2
+            )
+            assert started.is_set()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                resp = await asyncio.wait_for(
+                    client.get("/v1/targets/hal", headers=auth("alpaka-token")),
+                    timeout=2,
+                )
+            assert resp.status == 200, await resp.text()
+            assert not prompt_finished.is_set()
+        finally:
+            release.set()
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert await asyncio.wait_for(task, timeout=2) is True
+        assert prompt_finished.is_set()
+    finally:
+        release.set()
+        await client.close()
+
+
+async def test_console_2fa_prompt_cancel_lets_shutdown_complete(monkeypatch):
+    import threading
+
+    gw = make_gateway()
+    started = threading.Event()
+    release = threading.Event()
+    prompt_finished = threading.Event()
+
+    def blocking_prompt():
+        started.set()
+        try:
+            release.wait(timeout=5)
+            return "SECRET"
+        finally:
+            prompt_finished.set()
+
+    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", blocking_prompt)
+    task = asyncio.create_task(gw._console_command("connect --2fa t"))
+    try:
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert started.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert not prompt_finished.is_set()
+        loop = asyncio.get_running_loop()
+        shutdown = loop.shutdown_default_executor()
+        await asyncio.wait_for(shutdown, timeout=1)
+    finally:
+        release.set()
 
 
 async def test_factor_never_in_status_or_logs(monkeypatch, caplog):

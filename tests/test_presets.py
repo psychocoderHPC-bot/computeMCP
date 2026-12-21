@@ -1805,11 +1805,34 @@ def test_lock_comparison_precision_and_invalid_values():
         ("allocation.mode", None),
         ("slurm.sbatch.time", 30),
         ("allocation.mem-per-node", -1),
+        # Invalid values mentioning precision/rounding in the echoed input
+        # must map to invalid_value, not unsupported_precision.
+        ("allocation.mem-per-node", "precision"),
+        ("allocation.mem-per-node", "rounding"),
+        ("allocation.mem-per-node", "1precision"),
+        ("slurm.sbatch.time", "precision"),
+        ("slurm.sbatch.time", "rounding"),
+        ("allocation.nodes", "precision"),
     ]:
         equal, normalized, reason = compare_lock_value(path, supplied, 30)
         assert not equal
         assert normalized is None
         assert reason == "invalid_value"
+
+    # A where label containing precision/rounding must not flip genuine
+    # precision refusals or invalid values.
+    assert compare_lock_value(
+        "slurm.sbatch.time", "00:00:30", 30, where="precision"
+    ) == (False, None, "unsupported_precision")
+    assert compare_lock_value(
+        "slurm.sbatch.time", "precision", 30, where="rounding"
+    ) == (False, None, "invalid_value")
+    assert compare_lock_value(
+        "allocation.mem-per-node", "0.5M", 30, where="rounding"
+    ) == (False, None, "unsupported_precision")
+    assert compare_lock_value(
+        "allocation.mem-per-node", "rounding", 30, where="precision"
+    ) == (False, None, "invalid_value")
 
     with pytest.raises(ConfigError):
         compare_lock_value("not-a-path", 1, 1)
@@ -1954,6 +1977,44 @@ def test_resolved_policy_empty_stability_and_canonical_payload():
     assert policy == empty
     assert policy.revision == empty.revision
     assert policy.canonical_payload() == payload
+
+
+def test_discovery_rejects_grant_above_target_ceiling_and_non_int_max_jobs():
+    snapshot, _, _ = _make_snapshot(
+        access={
+            "ci": {"rosi": TargetAccess(max_jobs=2, queues={})},
+        }
+    )
+    definitions = dict(_grant_definitions())
+    definitions.update(
+        _parse(
+            """
+            [presets.rosi-short]
+            inherits = "base"
+            slurm.sbatch.time = "00:30:00"
+            allocation.nodes = 1
+            allocation.gpus-per-node = 1
+            """
+        )
+    )
+    valid = resolve_preset_policy(
+        snapshot,
+        definitions,
+        {("ci", "rosi-short"): _grant("ci", "rosi-short", 2)},
+    )
+    assert (
+        valid.discovery_for(snapshot, "ci", "rosi")["rosi-short"]["can_submit"]
+        is True
+    )
+    for bad_max in (3, 0, True, False, "2", 2.0):
+        policy = ResolvedPresetPolicy(
+            definitions=valid.definitions,
+            grants={
+                ("ci", "rosi-short"): _grant("ci", "rosi-short", bad_max),
+            },
+            candidates=valid.candidates,
+        )
+        assert dict(policy.discovery_for(snapshot, "ci", "rosi")) == {}
 
 
 def test_policy_validation_structural_reference_and_candidate_failures():

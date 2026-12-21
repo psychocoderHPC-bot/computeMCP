@@ -540,6 +540,37 @@ def make_job_record(owner, *, request_id, queue, partition, environment, sid):
     return record
 
 
+def make_preset_job_record(
+    owner, *, request_id, queue, partition, environment, sid, alias="short"
+):
+    record = make_job_record(
+        owner,
+        request_id=request_id,
+        queue=queue,
+        partition=partition,
+        environment=environment,
+        sid=sid,
+    )
+    deployment_id = f"rosi/queues/{queue}/environments/{environment}"
+    record.schema_version = 4
+    record.deployment_id = deployment_id
+    record.deployment_identity = {
+        "target": "rosi",
+        "queue": queue,
+        "environment": environment,
+        "partition": partition,
+        "deployment_id": deployment_id,
+    }
+    record.recipe_build_revision = "sha256:" + "c" * 64
+    record.selector = alias
+    record.preset_alias = alias
+    record.preset_binding_digest = "sha256:" + "a" * 64
+    record.preset_lock_digest = "sha256:" + "b" * 64
+    record.preset_parent_chain = (alias,)
+    record.requested_selectors = {"target": {"named": alias}}
+    return record
+
+
 def make_service(
     tmp_path,
     *,
@@ -1291,6 +1322,366 @@ async def test_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosu
     assert all(
         call.request.kind in INSPECT_OPERATIONS for call in transport.calls
     )
+
+
+async def test_missing_environment_record_rejected_by_explicit_job_scoped_filter(
+    tmp_path,
+):
+    raw = base_v2_raw()
+    raw["clients"]["operator"] = {
+        "token": "tok-operator",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    snap = snapshot_for(raw)
+    rec_missing = make_job_record(
+        "alpaka",
+        request_id="missing-env",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment=None,
+        sid="510",
+    )
+    store = MemoryStore([rec_missing])
+
+    def handler(target, request):
+        if request.kind == "jobs" and request.filters.scheduler_id is None:
+            return result([managed_job(rec_missing, scheduler_id="510")])
+        if request.kind == "accounting":
+            return result(
+                [managed_accounting(rec_missing, scheduler_id="510")]
+            )
+        return result([managed_job(rec_missing, scheduler_id="510")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    for principal in ("alpaka", "operator"):
+        jobs_filtered = await env.service.inspect(
+            env.snapshot,
+            principal,
+            "rosi",
+            "jobs",
+            environment="development",
+            now=clock.now(),
+        )
+        assert jobs_filtered.rows == ()
+        for operation in ("accounting", "diagnose"):
+            calls = len(transport.calls)
+            with pytest.raises(PolicyError) as exc:
+                await env.service.inspect(
+                    env.snapshot,
+                    principal,
+                    "rosi",
+                    operation,
+                    job_id=rec_missing.job_id,
+                    environment="development",
+                    now=clock.now(),
+                )
+            assert exc.value.code == "not_found"
+            assert len(transport.calls) == calls
+
+    # An unfiltered job-scoped lookup still authorizes the legacy record.
+    acct = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec_missing.job_id,
+        now=clock.now(),
+    )
+    assert acct.unavailable is False
+    assert acct.rows[0]["managed_job_id"] == rec_missing.job_id
+
+
+async def test_public_diagnose_requires_private_owner_keeps_shared_and_admin(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec_dev = make_job_record(
+        "alpaka",
+        request_id="f85-private",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="750",
+    )
+    rec_shared = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="f85-shared",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="development",
+            sid="751",
+        ),
+        kind="shared",
+    )
+    assert rec_shared.kind == "shared" and rec_shared.shared is True
+    store = MemoryStore([rec_dev, rec_shared])
+    by_sid = {"750": rec_dev, "751": rec_shared}
+
+    def handler(target, request):
+        sid = request.filters.scheduler_id
+        return result(
+            [managed_job(by_sid[sid], scheduler_id=sid, state="RUNNING")]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    owner_diag = await env.service.diagnose(
+        env.snapshot, rec_dev, principal="alpaka", now=clock.now()
+    )
+    assert owner_diag["state"] == "RUNNING"
+    assert owner_diag["stale"] is False
+
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as foreign:
+        await env.service.diagnose(
+            env.snapshot,
+            rec_dev,
+            principal="restricted",
+            now=clock.now(),
+        )
+    assert foreign.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+    shared_diag = await env.service.diagnose(
+        env.snapshot, rec_shared, principal="restricted", now=clock.now()
+    )
+    assert shared_diag["state"] == "RUNNING"
+    assert shared_diag["stale"] is False
+
+    admin_diag = await env.service.diagnose(
+        env.snapshot,
+        rec_dev,
+        principal="restricted",
+        admin=True,
+        now=clock.now(),
+    )
+    assert admin_diag["state"] == "RUNNING"
+    assert admin_diag["stale"] is False
+
+
+async def test_job_scoped_env_allows_preset_owner_and_admin_filters(
+    tmp_path,
+):
+    from compute_mcp import presets
+
+    raw = base_v2_raw()
+    raw["clients"]["presetowner"] = {
+        "token": "tok-presetowner",
+        "access": {"rosi": {"max-jobs": 1}},
+    }
+    raw["clients"]["operator"] = {
+        "token": "tok-operator",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    snap = snapshot_for(raw)
+    definitions = presets.parse_preset_definitions_v2(
+        {
+            "rosi-dev": {
+                "target": "rosi",
+                "queue": "q-v100",
+                "environment": "development",
+                "slurm": {"sbatch": {"time": "00:30:00"}},
+                "allocation": {"nodes": 1, "gpus-per-node": 1},
+            }
+        },
+        real_target_names=frozenset(snap.config.targets),
+    )
+    grant = presets.PresetGrant(
+        "presetowner",
+        "rosi-dev",
+        1,
+        "clients.presetowner.presets.rosi-dev",
+    )
+    preset_policy = presets.resolve_preset_policy(
+        snap, definitions, {("presetowner", "rosi-dev"): grant}
+    )
+    object.__setattr__(snap, "presets", preset_policy)
+
+    owner_rec = make_job_record(
+        "presetowner",
+        request_id="preset-dev",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="700",
+    )
+    owner_rec.schema_version = 4
+    owner_rec.selector = "rosi-dev"
+    owner_rec.preset_alias = "rosi-dev"
+    owner_rec.preset_binding_digest = "sha256:" + "1" * 64
+    owner_rec.preset_lock_digest = "sha256:" + "2" * 64
+    owner_rec.preset_parent_chain = ("rosi-dev",)
+    owner_rec.deployment_id = (
+        "rosi/queues/q-v100/environments/development"
+    )
+    owner_rec.deployment_identity = {
+        "target": "rosi",
+        "queue": "q-v100",
+        "environment": "development",
+        "partition": "gpu-v100-int",
+        "deployment_id": owner_rec.deployment_id,
+    }
+    owner_rec.recipe_build_revision = "sha256:" + "3" * 64
+    owner_rec.requested_selectors = {
+        "queue": {"named": "q-v100"},
+        "environment": {"named": "development"},
+        "target": {"named": "rosi-dev"},
+    }
+    admin_rec = make_job_record(
+        "alpaka",
+        request_id="admin-bench",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="benchmark",
+        sid="701",
+    )
+    store = MemoryStore([owner_rec, admin_rec])
+
+    def handler(target, request):
+        sid = request.filters.scheduler_id
+        record = owner_rec if sid == "700" else admin_rec
+        if request.kind == "accounting":
+            return result(
+                [
+                    managed_accounting(
+                        record,
+                        scheduler_id=sid,
+                        state="RUNNING",
+                        start=OBSERVED,
+                        end="Unknown",
+                        submit="2023-11-14T22:13:18Z",
+                    )
+                ]
+            )
+        return result([managed_job(record, scheduler_id=sid, state="RUNNING")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    owner_page = await env.service.inspect(
+        env.snapshot,
+        "presetowner",
+        "rosi",
+        "accounting",
+        job_id=owner_rec.job_id,
+        environment="development",
+        now=clock.now(),
+    )
+    assert owner_page.unavailable is False
+    assert owner_page.stale is False
+    assert owner_page.rows[0]["managed_job_id"] == owner_rec.job_id
+    assert owner_page.rows[0]["environment"] == "development"
+    assert owner_page.rows[0]["state"] == "RUNNING"
+
+    owner_diag = await env.service.inspect(
+        env.snapshot,
+        "presetowner",
+        "rosi",
+        "diagnose",
+        job_id=owner_rec.job_id,
+        environment="development",
+        now=clock.now(),
+    )
+    assert owner_diag.unavailable is False
+    assert owner_diag.rows[0]["state"] == "RUNNING"
+    assert owner_diag.rows[0]["environment"] == "development"
+    assert owner_diag.rows[0]["stale"] is False
+
+    admin_page = await env.service.inspect(
+        env.snapshot,
+        "operator",
+        "rosi",
+        "accounting",
+        job_id=admin_rec.job_id,
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert admin_page.unavailable is False
+    assert admin_page.rows[0]["managed_job_id"] == admin_rec.job_id
+    assert admin_page.rows[0]["environment"] == "benchmark"
+    assert admin_page.rows[0]["state"] == "RUNNING"
+
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as owner_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "presetowner",
+            "rosi",
+            "accounting",
+            job_id=owner_rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as admin_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "accounting",
+            job_id=admin_rec.job_id,
+            environment="development",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as admin_preset_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "accounting",
+            job_id=owner_rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as admin_preset_diag_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "diagnose",
+            job_id=owner_rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
+    assert owner_denied.value.code == "not_found"
+    assert admin_denied.value.code == "not_found"
+    assert admin_preset_denied.value.code == "not_found"
+    assert admin_preset_diag_denied.value.code == "not_found"
+    assert len(transport.calls) == calls
 
 
 async def test_diagnose_accepts_helper_known_other_and_unknown_states(tmp_path):
@@ -2053,6 +2444,146 @@ async def test_stub_test_grant_missing_pair_hidden_association_activation_no_sub
         call.request.kind in INSPECT_OPERATIONS
         for call in env_promoted.transport.calls
     )
+
+
+async def test_operator_preset_job_environment_filter_mismatch_is_not_found(
+    tmp_path,
+):
+    raw = copy.deepcopy(base_v2_raw())
+    raw["clients"]["operator"] = {
+        "token": "tok-operator",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development", "benchmark"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    snap = snapshot_for(raw)
+    rec = make_preset_job_record(
+        "alpaka",
+        request_id="operator-preset",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="610",
+    )
+    store = MemoryStore([rec])
+
+    def handler(target, request):
+        assert request.kind == "accounting"
+        return result([managed_accounting(rec, scheduler_id="610")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path / "preset-operator",
+        snapshot=snap,
+        transport=transport,
+        store=store,
+    )
+    clock = FakeClock()
+    with pytest.raises(PolicyError) as mismatch:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "accounting",
+            job_id=rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
+    assert mismatch.value.code == "not_found"
+    assert transport.calls == []
+    with pytest.raises(PolicyError) as diag_mismatch:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "diagnose",
+            job_id=rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
+    assert diag_mismatch.value.code == "not_found"
+    assert transport.calls == []
+    matched = await env.service.inspect(
+        env.snapshot,
+        "operator",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        environment="development",
+        now=clock.now(),
+    )
+    assert matched.rows[0]["managed_job_id"] == rec.job_id
+
+
+async def test_queue_record_missing_environment_does_not_match_explicit_filter(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec_none = make_job_record(
+        "alpaka",
+        request_id="missing-env",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment=None,
+        sid="611",
+    )
+    store = MemoryStore([rec_none])
+    transport = StubTransport(
+        lambda target, request: (
+            result([managed_job(rec_none, scheduler_id="611")])
+            if request.kind == "jobs"
+            else result([managed_accounting(rec_none, scheduler_id="611")])
+        )
+    )
+    env = make_service(
+        tmp_path / "missing-env",
+        snapshot=snap,
+        transport=transport,
+        store=store,
+    )
+    clock = FakeClock()
+    jobs = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "jobs",
+        environment="development",
+        now=clock.now(),
+    )
+    assert jobs.rows == ()
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as denied:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "accounting",
+            job_id=rec_none.job_id,
+            environment="development",
+            now=clock.now(),
+        )
+    assert denied.value.code == "not_found"
+    with pytest.raises(PolicyError) as diag_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "diagnose",
+            job_id=rec_none.job_id,
+            environment="development",
+            now=clock.now(),
+        )
+    assert diag_denied.value.code == "not_found"
+    assert len(transport.calls) == calls
 
 
 async def test_reserved_operator_inspection_shortcut_requires_explicit_admin(

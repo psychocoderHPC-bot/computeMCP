@@ -41,12 +41,18 @@ class FakeGateway:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.responses: dict[tuple[str, str], dict] = {}
+        self.raw_responses: dict[tuple[str, str], tuple[int, str]] = {}
         self.errors: dict[tuple[str, str], tuple[int, dict, dict]] = {}
         self.default_response: dict = {"ok": True}
         self.default_error: tuple[int, dict] | None = None
 
     def set_response(self, method: str, path: str, body: dict) -> None:
         self.responses[(method, path)] = body
+
+    def set_raw_response(
+        self, method: str, path: str, text: str, status: int = 200
+    ) -> None:
+        self.raw_responses[(method, path)] = (status, text)
 
     def set_error(
         self,
@@ -73,6 +79,11 @@ class FakeGateway:
             }
         )
         key = (request.method, request.path)
+        if key in self.raw_responses:
+            status, text = self.raw_responses[key]
+            return web.Response(
+                text=text, status=status, content_type="application/json"
+            )
         if key in self.errors:
             status, payload, headers = self.errors[key]
             return web.json_response(payload, status=status, headers=headers)
@@ -504,6 +515,18 @@ def test_e02_all_documented_commands_parse_with_help(capsys):
 # ---------------------------------------------------------------------------
 
 
+def test_render_test_result_renders_exit_status_diagnostic():
+    text = slurm_cli.render_test_result(
+        {
+            "status": "rejected",
+            "diagnostics": [{"exit_status": "1"}, {"code": "unsupported_gres"}],
+        }
+    )
+    assert "diagnostic: exit_status: 1" in text
+    assert "diagnostic: unsupported_gres" in text
+    assert "diagnostic: -" not in text
+
+
 async def test_shim_sinfo_squeue_sacct_use_gateway_bodies_and_local_formatting(
     capsys,
 ):
@@ -645,6 +668,21 @@ async def test_shim_sinfo_squeue_sacct_use_gateway_bodies_and_local_formatting(
         page = json.loads(capsys.readouterr().out)
         assert page["operation"] == "accounting"
         assert page["rows"][0]["managed_job_id"] == "job-1"
+
+
+async def test_shim_malformed_json_http_200_maps_to_invalid_response(capsys):
+    async with running_gateway() as (gateway, base):
+        gateway.set_raw_response(
+            "POST", "/v1/targets/rosi/slurm", '{"operation": "partitions"'
+        )
+        args = slurm_cli.build_shim_parser().parse_args(
+            ["--target", "rosi", "sinfo"]
+        )
+        assert await slurm_cli._execute_view(args, base=base, token="tok") == 1
+        err = json.loads(capsys.readouterr().err)
+        assert err["code"] == "invalid_response"
+        assert err["code"] != "gateway_unavailable"
+        assert "gateway_unavailable" not in json.dumps(err)
 
 
 def test_shim_rejects_sbatch_srun_salloc_and_unknown_flags_no_fallback_shell(
@@ -1414,6 +1452,39 @@ def test_legacy_builder_payloads_unchanged_when_v2_arguments_omitted():
     assert build_sbatch_test_body(queue="short") == {"queue": "short"}
 
 
+def test_zero_gpu_override_accepts_cpu_only_and_rejects_bad_counts():
+    from compute_mcp.slurm_cli import (
+        InterfaceError,
+        build_draft_body,
+        build_plan_body,
+        build_sbatch_test_body,
+    )
+    from compute_mcp.slurm_policy import PolicyError
+
+    assert build_sbatch_test_body(
+        queue="short", overrides={"gpus-per-node": 0}
+    ) == {"queue": "short", "overrides": {"gpus-per-node": 0}}
+    assert build_plan_body(overrides={"gpus-per-node": 0}) == {
+        "set": {"gpus-per-node": 0}
+    }
+    assert build_draft_body(
+        "cpu", "rosi-cpu", overrides={"gpus-per-node": 0}
+    ) == {
+        "partition": "cpu",
+        "name": "rosi-cpu",
+        "overrides": {"gpus-per-node": 0},
+    }
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises((InterfaceError, PolicyError)) as excinfo:
+            build_sbatch_test_body(queue="short", overrides=bad)
+        assert excinfo.value.code == "invalid_request"
+
+
 def test_render_inspection_page_diagnose_includes_stale_column():
     from compute_mcp.slurm_cli import render_inspection_page
 
@@ -1460,6 +1531,24 @@ def test_render_inspection_page_diagnose_includes_stale_column():
     assert lines[2].split() == [
         "J2", "RUNNING", "-", "-", "-", "-", "-", "-",
     ]
+
+
+def test_render_diagnosis_includes_code_only_when_present():
+    from compute_mcp.slurm_cli import render_diagnosis
+
+    body = {
+        "job_id": "J1",
+        "state": "PENDING",
+        "reason": "Resources",
+        "estimated_start": None,
+        "observed_at": "2026-12-17T12:00:00Z",
+        "unavailable": True,
+        "stale": False,
+        "suggestion": "wait",
+    }
+    assert "code:" not in render_diagnosis(body)
+    with_code = render_diagnosis({**body, "code": "route_not_connected"})
+    assert "code: route_not_connected" in with_code.splitlines()
 
 
 def test_render_inspection_page_reports_incomplete_and_cursor_markers():

@@ -29,6 +29,7 @@ import math
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import stat as stat_module
 import subprocess
@@ -659,9 +660,12 @@ def environment_deployment_layout(
         else None
     )
     home_base = resolved_home_base(target, queue, environment)
+    configured_home_base = target.home_base
     from .config import (
         ConfigError,
         _layout_paths_overlap,
+        _layout_paths_overlap_fail_closed,
+        _validate_canonical_deployment_path,
         _validate_canonical_host_home,
     )
 
@@ -682,7 +686,7 @@ def environment_deployment_layout(
             raise DeploymentLayoutError(
                 "bundle.deploy_dir must not be the filesystem root"
             )
-        if _layout_paths_overlap(state_path, deploy_dir):
+        if _layout_paths_overlap_fail_closed(state_path, deploy_dir):
             raise DeploymentLayoutError(
                 f"deploy path {deploy_dir!r} overlaps the state path "
                 f"{state_path!r}"
@@ -696,6 +700,17 @@ def environment_deployment_layout(
             ("storage-root", storage_root),
         ]
     )
+    if bundle_cfg is not None:
+        for label, protected_path in (
+            ("environment", environment_dir),
+            ("image", image_dir),
+            ("writable", writable_root),
+        ):
+            if _layout_paths_overlap_fail_closed(protected_path, deploy_dir):
+                raise DeploymentLayoutError(
+                    f"deploy path {deploy_dir!r} overlaps the {label} path "
+                    f"{protected_path!r}"
+                )
     host_home = (
         target.container.host_home
         if target.container is not None
@@ -708,19 +723,35 @@ def environment_deployment_layout(
             )
         except ConfigError as exc:
             raise DeploymentLayoutError(str(exc)) from exc
+    if configured_home_base is not None:
+        try:
+            configured_home_base = _validate_canonical_deployment_path(
+                configured_home_base, "target home_base"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
     for label, protected_path in protected_paths:
-        if _layout_paths_overlap(home_base, protected_path):
+        if _layout_paths_overlap_fail_closed(home_base, protected_path):
             raise DeploymentLayoutError(
                 f"resolved home_base {home_base!r} overlaps the {label} "
                 f"path {protected_path!r}"
             )
-        if host_home is not None and _layout_paths_overlap(
+        if host_home is not None and _layout_paths_overlap_fail_closed(
             host_home, protected_path
         ):
             raise DeploymentLayoutError(
                 f"container host-home {host_home!r} overlaps the {label} "
                 f"path {protected_path!r}"
             )
+    if configured_home_base is not None:
+        for label, protected_path in protected_paths:
+            if _layout_paths_overlap_fail_closed(
+                configured_home_base, protected_path
+            ):
+                raise DeploymentLayoutError(
+                    f"configured home_base {configured_home_base!r} overlaps "
+                    f"the {label} path {protected_path!r}"
+                )
     shared_home = _join_safe(home_base, "shared")
     private_home = (
         _join_safe(home_base, "agents", principal)
@@ -824,6 +855,8 @@ def environment_deployment_identity(
         "shared_home": layout.shared_home,
         "container_key": environment_container_key(deployment_id),
     }
+    if target.host_key_check == "off":
+        identity["host_key_check"] = "off"
     return types.MappingProxyType(identity)
 
 
@@ -1298,6 +1331,7 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         ConfigError,
         _layout_path_contains,
         _layout_paths_overlap,
+        _layout_paths_overlap_fail_closed,
         _validate_canonical_host_home,
     )
 
@@ -1311,14 +1345,14 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         default_deploy_dir,
         default_state_dir,
     ):
-        if _layout_paths_overlap(home_base, forbidden):
+        if _layout_paths_overlap_fail_closed(home_base, forbidden):
             raise _RequestRejected("invalid_settings")
     state_dir = settings.get("COMPUTEMCP_STATE_DIR", "")
     if state_dir:
         state_dir = _validate_managed_path_bundle(state_dir, "invalid_settings")
-        if _layout_paths_overlap(home_base, state_dir) or _layout_paths_overlap(
-            home_base, default_state_dir
-        ):
+        if _layout_paths_overlap_fail_closed(
+            home_base, state_dir
+        ) or _layout_paths_overlap_fail_closed(home_base, default_state_dir):
             raise _RequestRejected("invalid_settings")
         for forbidden in (
             environment_dir,
@@ -1326,7 +1360,7 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
             f"{environment_dir}/writable/{generation}",
             default_deploy_dir,
         ):
-            if _layout_paths_overlap(state_dir, forbidden):
+            if _layout_paths_overlap_fail_closed(state_dir, forbidden):
                 raise _RequestRejected("invalid_settings")
         # An explicit state directory may live under storage-root (the default
         # layout), but it must not contain the storage root itself.
@@ -1348,11 +1382,11 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
             default_deploy_dir,
             default_state_dir,
         ):
-            if _layout_paths_overlap(host_home, forbidden):
+            if _layout_paths_overlap_fail_closed(host_home, forbidden):
                 raise _RequestRejected("invalid_settings")
-        if state_dir and _layout_paths_overlap(host_home, state_dir):
+        if state_dir and _layout_paths_overlap_fail_closed(host_home, state_dir):
             raise _RequestRejected("invalid_settings")
-        if _layout_paths_overlap(host_home, default_state_dir):
+        if _layout_paths_overlap_fail_closed(host_home, default_state_dir):
             raise _RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
@@ -1969,6 +2003,44 @@ def provision_argv(
 HOME_COMMAND = 'cd -P -- "$HOME" && pwd -P'
 
 
+def _is_home_rooted_remote_path(path: str) -> bool:
+    return (
+        path == "$HOME"
+        or path.startswith("$HOME/")
+        or path == "~"
+        or path.startswith("~/")
+    )
+
+
+def _expand_remote_home_path(path: str, home: str) -> str:
+    if not path.startswith("/") and not _is_home_rooted_remote_path(path):
+        raise BundleError(
+            f"deploy directory must be absolute or start with $HOME/~: {path!r}"
+        )
+    if path.startswith("/"):
+        return path
+    if not isinstance(home, str) or not home.startswith("/"):
+        raise BundleError(f"remote home directory is not absolute: {home!r}")
+    remainder = (
+        path[1:]
+        if path == "~"
+        else path[len("$HOME") :]
+        if path.startswith("$HOME")
+        else path[1:]
+    )
+    return home + (remainder or "")
+
+
+async def _read_remote_home(conn, run) -> str:
+    result = await run(conn, HOME_COMMAND)
+    if getattr(result, "exit_status", 1) != 0:
+        raise BundleError("could not resolve the remote home directory")
+    home = (getattr(result, "stdout", b"") or b"").decode(errors="replace").strip()
+    if not home.startswith("/"):
+        raise BundleError(f"remote home directory is not absolute: {home!r}")
+    return home
+
+
 async def resolve_remote_dir(conn, path: str, run=None) -> str:
     """Expand a leading ``$HOME``/``~`` in ``path`` using the remote account.
 
@@ -1979,17 +2051,155 @@ async def resolve_remote_dir(conn, path: str, run=None) -> str:
     """
     if path.startswith("/"):
         return path
-    if not (path == "$HOME" or path.startswith("$HOME/") or path == "~" or path.startswith("~/")):
+    if not _is_home_rooted_remote_path(path):
         raise BundleError(f"deploy directory must be absolute or start with $HOME/~: {path!r}")
     run = run or _run
-    result = await run(conn, HOME_COMMAND)
-    if getattr(result, "exit_status", 1) != 0:
-        raise BundleError("could not resolve the remote home directory")
-    home = (getattr(result, "stdout", b"") or b"").decode(errors="replace").strip()
-    if not home.startswith("/"):
-        raise BundleError(f"remote home directory is not absolute: {home!r}")
-    remainder = path[1:] if path == "~" else path[len("$HOME") :] if path.startswith("$HOME") else path[1:]
-    return home + (remainder or "")
+    home = await _read_remote_home(conn, run)
+    return _expand_remote_home_path(path, home)
+
+
+def _validate_resolved_deploy_layout(
+    target: TargetConfig,
+    deploy_dir: str,
+    *,
+    resolved_host_home: str | None = None,
+) -> None:
+    """Fail closed on a resolved deploy dir overlapping runtime protected paths.
+
+    ``bundle.deploy-dir`` may use ``$HOME``/``~`` and the remote home is only
+    known after connecting.  The lexical config check cannot prove separation
+    from absolute state/storage/home/environment trees, so revalidate the
+    absolute resolved directory against those runtime paths before any marker
+    probe, remote mkdir or SFTP transfer.
+    """
+    from .config import (
+        ConfigError,
+        _derived_default_home_base,
+        _layout_paths_overlap,
+        _validate_canonical_deployment_path,
+    )
+
+    try:
+        deploy_dir = _validate_canonical_deployment_path(
+            deploy_dir, "resolved bundle deploy-dir"
+        )
+    except ConfigError as exc:
+        raise DeploymentLayoutError(str(exc)) from exc
+    if deploy_dir == "/":
+        raise DeploymentLayoutError(
+            "resolved bundle deploy-dir must not be the filesystem root"
+        )
+
+    container = target.container
+    storage_root = container.storage_root if container is not None else None
+    state_path: str | None = None
+    if storage_root is not None:
+        try:
+            storage_root = _validate_canonical_deployment_path(
+                storage_root, "container storage-root"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+        root_prefix = "" if storage_root == "/" else storage_root
+        state_path = f"{root_prefix}/{target.name}/state"
+        if _layout_paths_overlap(deploy_dir, state_path):
+            raise DeploymentLayoutError(
+                f"resolved deploy path {deploy_dir!r} overlaps the state path "
+                f"{state_path!r}; keep job state and the deploy directory separate"
+            )
+
+    raw_host_home = container.host_home if container is not None else None
+    if raw_host_home is not None:
+        if resolved_host_home is None:
+            if not raw_host_home.startswith("/"):
+                raise DeploymentLayoutError(
+                    "cannot validate unresolved symbolic container host_home "
+                    f"{raw_host_home!r}"
+                )
+            resolved_host_home = raw_host_home
+        try:
+            resolved_host_home = _validate_canonical_deployment_path(
+                resolved_host_home, "resolved container host_home"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+        if _layout_paths_overlap(deploy_dir, resolved_host_home):
+            raise DeploymentLayoutError(
+                f"resolved deploy path {deploy_dir!r} overlaps the container "
+                f"host_home path {resolved_host_home!r}"
+            )
+        if state_path is not None and _layout_paths_overlap(
+            resolved_host_home, state_path
+        ):
+            raise DeploymentLayoutError(
+                f"resolved container host_home {resolved_host_home!r} overlaps "
+                f"the state path {state_path!r}"
+            )
+        if storage_root is not None and _layout_paths_overlap(
+            resolved_host_home, storage_root
+        ):
+            raise DeploymentLayoutError(
+                f"resolved container host_home {resolved_host_home!r} overlaps "
+                f"the storage-root path {storage_root!r}"
+            )
+
+    home_base = target.home_base
+    if home_base is not None:
+        try:
+            home_base = _validate_canonical_deployment_path(
+                home_base, "target home_base"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+    elif storage_root is not None and storage_root != "/":
+        try:
+            home_base = _derived_default_home_base(
+                storage_root, target=target.name
+            )
+        except ConfigError:
+            home_base = None
+    if home_base is not None and _layout_paths_overlap(deploy_dir, home_base):
+        raise DeploymentLayoutError(
+            f"resolved deploy path {deploy_dir!r} overlaps the home_base path "
+            f"{home_base!r}"
+        )
+
+    policy = getattr(target, "slurm_policy", None)
+    queues = getattr(policy, "queues", None) or {}
+    from .slurm_policy import QueueProfile
+
+    for queue_name, queue in sorted(queues.items()):
+        if not isinstance(queue, QueueProfile):
+            continue
+        for environment_name in sorted(queue.environments):
+            if storage_root is not None:
+                environment_dir = _join_safe(
+                    storage_root,
+                    target.name,
+                    "queues",
+                    queue_name,
+                    "environments",
+                    environment_name,
+                )
+                if _layout_paths_overlap(deploy_dir, environment_dir):
+                    raise DeploymentLayoutError(
+                        f"resolved deploy path {deploy_dir!r} overlaps the "
+                        f"environment path {environment_dir!r}"
+                    )
+            if home_base is not None:
+                environment_home = _join_safe(
+                    home_base,
+                    target.name,
+                    "queues",
+                    queue_name,
+                    "environments",
+                    environment_name,
+                )
+                if _layout_paths_overlap(deploy_dir, environment_home):
+                    raise DeploymentLayoutError(
+                        f"resolved deploy path {deploy_dir!r} overlaps the "
+                        f"environment home path {environment_home!r}"
+                    )
 
 
 async def ensure_deployed(
@@ -2010,7 +2220,39 @@ async def ensure_deployed(
         return ""
     contents = load_bundle(bundle_cfg.source)
     run = run or _run
-    deploy_dir = await resolve_remote_dir(conn, resolve_deploy_dir(target), run)
+    configured_deploy = resolve_deploy_dir(target)
+    remote_home: str | None = None
+    if configured_deploy.startswith("/"):
+        deploy_dir = configured_deploy
+    else:
+        if not _is_home_rooted_remote_path(configured_deploy):
+            raise BundleError(
+                "deploy directory must be absolute or start with "
+                f"$HOME/~: {configured_deploy!r}"
+            )
+        remote_home = await _read_remote_home(conn, run)
+        deploy_dir = _expand_remote_home_path(configured_deploy, remote_home)
+    resolved_host_home: str | None = None
+    raw_host_home = (
+        target.container.host_home if target.container is not None else None
+    )
+    if raw_host_home is not None:
+        if raw_host_home.startswith("/"):
+            resolved_host_home = raw_host_home
+        else:
+            if not _is_home_rooted_remote_path(raw_host_home):
+                raise BundleError(
+                    "container host_home must be absolute or start with "
+                    f"$HOME/~: {raw_host_home!r}"
+                )
+            if remote_home is None:
+                remote_home = await _read_remote_home(conn, run)
+            resolved_host_home = _expand_remote_home_path(
+                raw_host_home, remote_home
+            )
+    _validate_resolved_deploy_layout(
+        target, deploy_dir, resolved_host_home=resolved_host_home
+    )
     marker = marker_name(contents.digest)
 
     if await _marker_present(conn, deploy_dir, marker, run):
@@ -2081,33 +2323,69 @@ async def _marker_present(conn, deploy_dir: str, marker: str, run) -> bool:
     return getattr(result, "exit_status", 1) == 0
 
 
+async def _sftp_lstat_or_none(sftp, path: str):
+    try:
+        return await sftp.lstat(path)
+    except (
+        FileNotFoundError,
+        asyncssh.SFTPNoSuchFile,
+        asyncssh.SFTPNoSuchPath,
+    ):
+        return None
+
+
+def _reject_unsafe_sftp_target(path: str, info) -> None:
+    if info is None:
+        return
+    permissions = info.permissions or 0
+    if stat_module.S_ISLNK(permissions):
+        raise BundleError(f"refusing to deploy through symlink: {path}")
+    if stat_module.S_ISDIR(permissions):
+        raise BundleError(f"refusing to deploy over directory: {path}")
+
+
+async def _sftp_rename(sftp, oldpath: str, newpath: str) -> None:
+    posix_rename = getattr(sftp, "posix_rename", None)
+    if posix_rename is not None:
+        try:
+            await posix_rename(oldpath, newpath)
+            return
+        except asyncssh.SFTPOpUnsupported:
+            pass
+    await sftp.rename(oldpath, newpath)
+
+
 async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, marker: str) -> None:
     async with factory(conn) as sftp:
         await sftp.makedirs(deploy_dir, exist_ok=True)
         for name, data in contents.files:
             path = posixpath.join(deploy_dir, name)
-            try:
-                info = await sftp.lstat(path)
-            except (
-                FileNotFoundError,
-                asyncssh.SFTPNoSuchFile,
-                asyncssh.SFTPNoSuchPath,
-            ):
-                info = None
-            if info is not None and stat_module.S_ISLNK(info.permissions or 0):
-                raise BundleError(f"refusing to deploy through symlink: {path}")
+            _reject_unsafe_sftp_target(path, await _sftp_lstat_or_none(sftp, path))
             async with sftp.open(path, "wb") as handle:
                 await handle.write(data)
             await sftp.chmod(path, 0o700 if name in _EXECUTABLE else 0o600)
+        marker_path = posixpath.join(deploy_dir, marker)
+        _reject_unsafe_sftp_target(
+            marker_path, await _sftp_lstat_or_none(sftp, marker_path)
+        )
+        tmp_path = posixpath.join(
+            deploy_dir, f".computemcp-tmp.{secrets.token_hex(8)}"
+        )
+        try:
+            async with sftp.open(tmp_path, "wb") as handle:
+                await handle.write(contents.digest.encode("ascii"))
+            await sftp.chmod(tmp_path, 0o600)
+            await _sftp_rename(sftp, tmp_path, marker_path)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await sftp.remove(tmp_path)
+            raise
         # Remove stale markers only after the new files and marker are in place.
         for entry in await sftp.readdir(deploy_dir):
             name = entry.filename
             if name.startswith(MARKER_PREFIX) and name != marker:
                 with contextlib.suppress(Exception):
                     await sftp.remove(posixpath.join(deploy_dir, name))
-        async with sftp.open(posixpath.join(deploy_dir, marker), "wb") as handle:
-            await handle.write(contents.digest.encode("ascii"))
-        await sftp.chmod(posixpath.join(deploy_dir, marker), 0o600)
 
 
 def _result_stderr_text(result, *, limit: int = 512) -> str:
@@ -2120,6 +2398,35 @@ def _result_stderr_text(result, *, limit: int = 512) -> str:
     return stderr
 
 
+def _shell_safe_write_command(target: str, mode: str, body: str) -> str:
+    """Build a shell command that writes ``target`` via temp file and rename.
+
+    The target must not be a symlink or directory: a redirect or an ``mv -f``
+    onto a directory would otherwise follow the link or move the temp file
+    inside the directory and still exit zero.
+    """
+    path = shlex.quote(target)
+    tmp_template = shlex.quote(
+        posixpath.join(posixpath.dirname(target), ".computemcp-tmp.XXXXXX")
+    )
+    reject = (
+        f'if [ -L {path} ] || [ -d {path} ]; then '
+        f'echo "refusing symlink or directory: " {path} >&2; exit 1; fi'
+    )
+    return (
+        f"{reject}; "
+        f"tmp=$(mktemp {tmp_template}) || exit 1; "
+        f'trap \'rm -f "$tmp"\' 0 1 2 15; '
+        f"{body} || exit 1; "
+        f'chmod {mode} "$tmp" || exit 1; '
+        f'mv -f "$tmp" {path} || exit 1; '
+        f'if [ -L {path} ] || [ -d {path} ] || [ ! -f {path} ]; then '
+        f'echo "refusing symlink or directory: " {path} >&2; '
+        f'rm -f "$tmp"; exit 1; fi; '
+        f"trap - 0 1 2 15"
+    )
+
+
 async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker: str, run) -> None:
     quoted_dir = shlex.quote(deploy_dir)
     result = await run(conn, f"mkdir -p {quoted_dir}")
@@ -2128,26 +2435,14 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
     for name, data in contents.files:
         # Stream the base64 payload over stdin instead of embedding it in the
         # command line: a shipped helper exceeds Linux MAX_ARG_STRLEN
-        # (131072 bytes) once base64-encoded.  decode into a same-directory
+        # (131072 bytes) once base64-encoded.  Decode into a same-directory
         # temp file and publish with an atomic rename; the trap removes the
         # temp file if any step fails or is interrupted.
         payload = base64.b64encode(data) + b"\n"
         target = posixpath.join(deploy_dir, name)
-        path = shlex.quote(target)
-        tmp_template = shlex.quote(
-            posixpath.join(deploy_dir, ".computemcp-tmp.XXXXXX")
-        )
         mode = "700" if name in _EXECUTABLE else "600"
-        # Refuse a planted symlink before writing, matching the SFTP path.
-        # `> path` would otherwise follow it outside the deploy directory.
-        command = (
-            f'[ -L {path} ] && {{ echo "refusing symlink: " {path} >&2; exit 1; }}; '
-            f"tmp=$(mktemp {tmp_template}) || exit 1; "
-            f'trap \'rm -f "$tmp"\' 0 1 2 15; '
-            f'base64 -d > "$tmp" || exit 1; '
-            f'chmod {mode} "$tmp" || exit 1; '
-            f'mv -f "$tmp" {path} || exit 1; '
-            f"trap - 0 1 2 15"
+        command = _shell_safe_write_command(
+            target, mode, 'base64 -d > "$tmp"'
         )
         result = await run(conn, command, stdin=payload)
         if getattr(result, "exit_status", 1) != 0:
@@ -2156,31 +2451,37 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
             if detail:
                 message += f": {detail}"
             raise BundleError(message)
-    marker_path = shlex.quote(posixpath.join(deploy_dir, marker))
+    marker_target = posixpath.join(deploy_dir, marker)
+    marker_path = shlex.quote(marker_target)
+    marker_command = _shell_safe_write_command(
+        marker_target,
+        "600",
+        f"printf %s {shlex.quote(contents.digest)} > \"$tmp\"",
+    )
+    result = await run(conn, marker_command)
+    if getattr(result, "exit_status", 1) != 0:
+        detail = _result_stderr_text(result)
+        message = f"could not write bundle marker in {deploy_dir}"
+        if detail:
+            message += f": {detail}"
+        raise BundleError(message)
     cleanup = (
         f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "
         f'[ -e "$f" ] && [ "$f" != {marker_path} ] && rm -f "$f"; done; true'
     )
     await run(conn, cleanup)
-    result = await run(
-        conn,
-        f"printf %s {shlex.quote(contents.digest)} > {marker_path} && "
-        f"chmod 600 {marker_path}",
-    )
-    if getattr(result, "exit_status", 1) != 0:
-        raise BundleError(f"could not write bundle marker in {deploy_dir}")
 
 
 # ---------------------------------------------------------------------------
 # Frozen typed transport contract (helper protocol 1)
 # ---------------------------------------------------------------------------
 
-_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
-_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
-_PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\Z")
+_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}\Z")
+_PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}\Z")
 INSPECT_KINDS = frozenset(
     {
         "partitions",
@@ -3427,12 +3728,39 @@ class TransportClient:
     def _mux_multiplexer(mux):
         return getattr(mux, "mux", mux)
 
+    @classmethod
+    def _mux_transport_closed(cls, mux) -> bool:
+        if mux is None:
+            return True
+        transport_ok = getattr(mux, "is_alive", None)
+        if callable(transport_ok) and not transport_ok():
+            return True
+        multiplexer = cls._mux_multiplexer(mux)
+        for candidate in (mux, multiplexer):
+            if candidate is None:
+                continue
+            closed = getattr(candidate, "closed", None)
+            if callable(closed):
+                closed = closed()
+            if closed is True:
+                return True
+        return False
+
+    @staticmethod
+    def _connection_is_closed(connection) -> bool:
+        if connection is None:
+            return False
+        is_closed = getattr(connection, "is_closed", None)
+        if callable(is_closed) and is_closed():
+            return True
+        closed = getattr(connection, "closed", None)
+        if callable(closed):
+            closed = closed()
+        return closed is True
+
     def _mux_state(self, target):
         mux = self._resolve_mux(target)
-        if mux is None:
-            return None, None, "route_not_connected"
-        transport = getattr(mux, "is_alive", None)
-        if callable(transport) and not transport():
+        if mux is None or self._mux_transport_closed(mux):
             return None, None, "route_not_connected"
         multiplexer = self._mux_multiplexer(mux)
         negotiated = getattr(multiplexer, "negotiated_version", None)
@@ -3501,8 +3829,7 @@ class TransportClient:
             )
         mux = self._resolve_mux(target)
         if mux is not None:
-            transport_ok = getattr(mux, "is_alive", None)
-            if callable(transport_ok) and not transport_ok():
+            if self._mux_transport_closed(mux):
                 return CapabilitySet(
                     **base,
                     operations=frozenset(),
@@ -4177,6 +4504,21 @@ class TransportClient:
                     expected_request_id=request_id,
                     max_bytes=self._max_response_bytes,
                 )
+            if isinstance(response, Mapping):
+                try:
+                    encoded_response = json.dumps(
+                        dict(response),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                except (TypeError, ValueError):
+                    return _reject("malformed_response", status="inconclusive")
+                return _parse_remote_response(
+                    encoded_response,
+                    expected_request_id=request_id,
+                    max_bytes=self._max_response_bytes,
+                )
             return _parse_remote_mapping(
                 response, expected_request_id=request_id
             )
@@ -4193,8 +4535,7 @@ class TransportClient:
         timeout: float | None,
         bucket: str,
     ) -> RemoteResult:
-        transport_ok = getattr(mux, "is_alive", None)
-        if callable(transport_ok) and not transport_ok():
+        if self._mux_transport_closed(mux):
             return _reject("route_not_connected", status="unavailable")
         multiplexer = self._mux_multiplexer(mux)
         negotiated = getattr(multiplexer, "negotiated_version", None)
@@ -4333,6 +4674,8 @@ class TransportClient:
     ) -> RemoteResult:
         connection = self._resolve_connection(target)
         if connection is None and self._helper_runner is None:
+            return _reject("route_not_connected", status="unavailable")
+        if self._connection_is_closed(connection):
             return _reject("route_not_connected", status="unavailable")
         deploy_dir = self._resolve_deploy_dir(target)
         if not deploy_dir or not str(deploy_dir).startswith("/") or any(

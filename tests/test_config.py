@@ -8,7 +8,11 @@ from pathlib import Path
 import pytest
 
 from compute_mcp.config import (
+    MAX_POLICY_COUNT,
+    MAX_POLICY_MEMORY_MIB,
+    BundleConfig,
     ConfigError,
+    ContainerConfig,
     SlurmConfig,
     SlurmStageConfig,
     TargetConfig,
@@ -513,9 +517,9 @@ def test_bad_host_key_fingerprint_rejected():
         parse_config(raw)
 
 
-def test_host_key_check_defaults_on():
+def test_host_key_check_defaults_off():
     cfg = parse_config(base_raw())
-    assert cfg.targets["hal"].host_key_check == "on"
+    assert cfg.targets["hal"].host_key_check == "off"
 
 
 def test_host_key_check_off_without_pin_is_valid():
@@ -1019,6 +1023,106 @@ def test_load_tokens_malformed_wrapped_as_config_error(tmp_path):
     tok.write_text("[tokens\nbroken")
     with pytest.raises(ConfigError, match="malformed token file"):
         load_tokens(tok)
+
+
+def test_load_tokens_invalid_utf8_wrapped_as_config_error(tmp_path):
+    tok = tmp_path / "tokens.toml"
+    tok.write_bytes(b"\xff\xfe[tokens]\nci = \"secret\"\n")
+    with pytest.raises(ConfigError, match="malformed token file"):
+        load_tokens(tok)
+
+
+def test_load_tokens_flat_file_with_client_id_tokens(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text('tokens = "flat-secret"\n')
+    assert load_tokens(tok) == {"tokens": "flat-secret"}
+    raw = base_raw()
+    raw["clients"] = {"tokens": {"access": {"hal": {"max-jobs": 1}}}}
+    cfg = parse_config(raw, token_file=str(tok))
+    assert cfg.clients["tokens"].token_sha256 == hash_token("flat-secret")
+
+
+def test_append_token_hash_treats_flat_client_id_tokens_as_root(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text('tokens = "old-secret"\n')
+    from compute_mcp.config import append_token_hash
+
+    append_token_hash(tok, "other", "new-secret")
+    parsed = tomllib.loads(tok.read_text())
+    assert parsed["tokens"] == "old-secret"
+    assert parsed["other"] == hash_token("new-secret")
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:",
+        "sha256:" + "a" * 63,
+        "sha256:" + "a" * 65,
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "SHA256:" + "a" * 64,
+        "md5:" + "a" * 64,
+    ],
+)
+def test_malformed_inline_token_hash_rejected(bad_hash):
+    raw = base_raw()
+    raw["clients"] = {
+        "a": {"token_hash": bad_hash, "access": {"hal": {"max-jobs": 1}}}
+    }
+    with pytest.raises(ConfigError, match="token_hash must be"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:",
+        "sha256:" + "a" * 63,
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "SHA256:" + "a" * 64,
+    ],
+)
+def test_malformed_file_token_hash_rejected(tmp_path, bad_hash):
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(f'[tokens]\na = "{bad_hash}"\n')
+    raw = base_raw()
+    raw["clients"] = {"a": {"access": {"hal": {"max-jobs": 1}}}}
+    with pytest.raises(ConfigError, match="token hash for 'a'"):
+        parse_config(raw, token_file=str(tok))
+
+
+def test_canonical_inline_token_hash_and_duplicate_detected():
+    from compute_mcp.auth import hash_token
+
+    raw = base_raw()
+    digest = hash_token("SAME")
+    raw["clients"] = {
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"token_hash": digest, "access": {}},
+    }
+    with pytest.raises(ConfigError, match="unique token"):
+        parse_config(raw)
+
+
+def test_uppercase_token_hash_duplicate_not_silently_bypassed(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    digest = hash_token("SAME")
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(f'[tokens]\nb = "sha256:{digest.split(":", 1)[1].upper()}"\n')
+    raw = base_raw()
+    raw["clients"] = {
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"access": {}},
+    }
+    with pytest.raises(ConfigError, match="token hash for 'b'"):
+        parse_config(raw, token_file=str(tok))
 
 
 def test_legacy_hash_keyed_token_table_rejected(tmp_path):
@@ -1912,6 +2016,66 @@ def test_append_include_multiline_without_trailing_comma(tmp_path, include_text)
     assert reparsed["include"] == ["systems/a.toml", "systems/b.toml"]
 
 
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_include_preserves_file_mode(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(tmp_path, 'include = ["systems/a.toml"]\n\n')
+    path.chmod(mode)
+    append_include(path, "systems/b.toml")
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_include_preserves_file_mode_on_rollback(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import ConfigError, append_include
+
+    path = _include_base(tmp_path)
+    before = path.read_text()
+    path.chmod(mode)
+    with pytest.raises(ConfigError):
+        append_include(path, "systems/missing.toml")
+    assert path.read_text() == before
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize(
+    ("include_literal", "include_path", "filename"),
+    [
+        ('"""systems/a""""', 'systems/a"', 'a"'),
+        ('"""systems/a"""""', 'systems/a""', 'a""'),
+        ("'''systems/a''''", "systems/a'", "a'"),
+        ("'''systems/a'''''", "systems/a''", "a''"),
+    ],
+)
+def test_append_include_multiline_string_with_trailing_quotes(
+    tmp_path, include_literal, include_path, filename
+):
+    from compute_mcp.config import append_include, load_config
+
+    # Valid multiline strings whose content ends in one or two quotes:
+    # ``"""systems/a""""`` parses to ``systems/a"`` and
+    # ``"""systems/a"""""`` parses to ``systems/a""``; literal strings behave
+    # the same with apostrophes.
+    (tmp_path / "systems").mkdir()
+    (tmp_path / "systems" / filename).write_text(
+        '[targets.a]\nssh_targets = ["a"]\nuser = "agent"\n'
+        "native_access = true\n"
+    )
+    path = _include_base(
+        tmp_path, f"include = [\n    {include_literal}\n]\n\n"
+    )
+    append_include(path, "systems/b.toml")
+    reparsed = tomllib.loads(path.read_text())
+    assert reparsed["include"] == [include_path, "systems/b.toml"]
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
 def test_append_include_standalone_comment_after_unterminated_last_element(tmp_path):
     from compute_mcp.config import append_include, load_config
 
@@ -2800,6 +2964,27 @@ def test_canonical_v2_fixture_loads():
     assert cfg.targets["site"].slurm_policy.queues["q1"].partition == "p1"
 
 
+@pytest.mark.parametrize("nodes_value", ("\u00b2", "\u0663"))
+def test_canonical_load_rejects_unicode_digit_manual_nodes(nodes_value):
+    raw = _canonical_v2_raw()
+    sbatch = raw["targets"]["site"]["slurm"]["sbatch"]
+    del sbatch["ntasks-per-node"]
+    sbatch["ntasks"] = 1
+    sbatch["nodes"] = nodes_value
+    with pytest.raises(ConfigError, match="positive ASCII integer"):
+        parse_config(raw)
+
+
+def test_canonical_load_rejects_long_ascii_digit_manual_nodes():
+    raw = _canonical_v2_raw()
+    sbatch = raw["targets"]["site"]["slurm"]["sbatch"]
+    del sbatch["ntasks-per-node"]
+    sbatch["ntasks"] = 1
+    sbatch["nodes"] = "9" * 5000
+    with pytest.raises(ConfigError, match="out of range"):
+        parse_config(raw)
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -2820,6 +3005,38 @@ def test_parse_memory_mib_exact_keeps_exact_fraction():
 def test_parse_duration_rejects_huge_digit_input_without_valueerror():
     with pytest.raises(ConfigError):
         parse_duration_minutes_exact("1" * 5000)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1-12", 2160),
+        ("1-12:30", 2190),
+        ("2-00", 2880),
+        ("0-01", 60),
+        ("1-12:00:00", 2160),
+    ],
+)
+def test_parse_duration_accepts_day_hour_forms(value, expected):
+    assert parse_duration_minutes_exact(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1-12.5",
+        "1-12:30.5",
+        "1-24",
+        "1-12:60",
+        "1-12:30:60",
+        "0-00",
+        "-1-12",
+        "1--12",
+    ],
+)
+def test_parse_duration_rejects_fractional_and_invalid_day_hour_forms(value):
+    with pytest.raises(ConfigError):
+        parse_duration_minutes_exact(value)
 
 
 def test_literal_and_target_names_reject_trailing_newline():
@@ -3213,3 +3430,205 @@ def test_shipped_slurm_gpu_apptainer_example_has_disjoint_homes():
         assert not home.startswith(
             f"{storage_root}/myTargetHost/queues/gpu/environments/"
         )
+
+
+# -- direct config dataclass constructor validation -------------------------
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"remote_port": True},
+        {"remote_port": False},
+        {"remote_port": "2222"},
+        {"remote_port": 2222.0},
+        {"remote_port": None},
+        {"remote_port": 0},
+        {"remote_port": 65536},
+        {"ssh_targets": "login"},
+        {"ssh_targets": None},
+        {"ssh_targets": 123},
+        {"ssh_targets": ("login", 1)},
+        {"ssh_targets": ["login", None]},
+        {"remote_host": None},
+        {"proxy_jump": 123},
+    ],
+)
+def test_transport_config_direct_malformed_raises_config_error(kwargs):
+    with pytest.raises(ConfigError):
+        TransportConfig(kind="direct", **kwargs)
+
+
+def test_transport_config_valid_roundtrip_and_snapshot():
+    targets = ["login", "route"]
+    transport = TransportConfig(
+        kind="tunnel",
+        remote_host="10.0.0.5",
+        remote_port=2200,
+        ssh_targets=targets,
+        proxy_jump="jump",
+    )
+    assert transport.kind == "tunnel"
+    assert transport.remote_host == "10.0.0.5"
+    assert transport.remote_port == 2200
+    assert transport.ssh_targets == ("login", "route")
+    assert transport.proxy_jump == "jump"
+    targets.append("mutated")
+    assert transport.ssh_targets == ("login", "route")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"options": None},
+        {"options": ["partition"]},
+        {"options": "partition=gpu"},
+        {"mapping": None},
+        {"mapping": ["nodes"]},
+        {"mapping": "nodes=nodes"},
+        {"options": {1: "gpu"}},
+        {"mapping": {1: "nodes"}},
+        {"account": 1},
+        {"account": "acct name"},
+        {"account": "acct\n--wrap=x"},
+        {"account": "acct\r"},
+        {"account": "acct\x00"},
+    ],
+)
+def test_slurm_stage_config_direct_malformed_raises_config_error(kwargs):
+    with pytest.raises(ConfigError):
+        SlurmStageConfig(**kwargs)
+
+
+def test_slurm_stage_config_valid_roundtrip_and_frozen_snapshot():
+    options = {"partition": "gpu", "ntasks-per-node": 1}
+    mapping = {"nodes": "nodes", "gpus-per-node": "gres"}
+    stage = SlurmStageConfig(options=options, mapping=mapping, account="proj")
+    assert stage.options == options
+    assert stage.mapping == mapping
+    assert stage.account == "proj"
+    options["partition"] = "evil"
+    mapping["nodes"] = "evil"
+    assert stage.options["partition"] == "gpu"
+    assert stage.mapping["nodes"] == "nodes"
+    with pytest.raises(TypeError):
+        stage.options["partition"] = "other"
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"
+    assert SlurmStageConfig().options == {}
+    assert SlurmStageConfig().mapping == {}
+
+
+def test_slurm_stage_config_deep_freezes_nested_containers():
+    nested_list = ["cn1", ["cn2"]]
+    nested_map = {"nested": ["a"]}
+    options = {"partition": "gpu", "exclude": nested_list, "extra": nested_map}
+    stage = SlurmStageConfig(options=options, mapping={"nodes": "nodes"})
+    assert stage.options["exclude"] == ("cn1", ("cn2",))
+    assert stage.options["extra"] == {"nested": ("a",)}
+    nested_list.append("evil")
+    nested_list[1].append("evil")
+    nested_map["nested"].append("evil")
+    assert stage.options["exclude"] == ("cn1", ("cn2",))
+    assert stage.options["extra"] == {"nested": ("a",)}
+    with pytest.raises(AttributeError):
+        stage.options["exclude"].append("x")
+    with pytest.raises(TypeError):
+        stage.options["extra"]["nested"] = ("b",)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"runtime": "docker", "cpus": True},
+        {"runtime": "docker", "cpus": False},
+        {"runtime": "docker", "cpus": -1},
+        {"runtime": "docker", "cpus": "4"},
+        {"runtime": "docker", "cpus": MAX_POLICY_COUNT + 1},
+        {"runtime": "docker", "memory_mib": True},
+        {"runtime": "docker", "memory_mib": -1},
+        {"runtime": "docker", "memory_mib": "1G"},
+        {"runtime": "docker", "memory_mib": MAX_POLICY_MEMORY_MIB + 1},
+        {"runtime": "apptainer", "cpus": 1},
+        {"runtime": "apptainer", "memory_mib": 1024},
+        {"runtime": "docker", "gpus": "nvidia"},
+        {"runtime": "docker", "gpus": None},
+        {"runtime": "docker", "gpus": ["nvidia", ["amd"]]},
+        {"runtime": "docker", "gpus": [{"vendor": "nvidia"}]},
+    ],
+)
+def test_container_config_direct_malformed_raises_config_error(kwargs):
+    with pytest.raises(ConfigError):
+        ContainerConfig(**kwargs)
+
+
+def test_container_config_valid_roundtrip_and_snapshot():
+    gpus = ["nvidia", "amd", "nvidia"]
+    container = ContainerConfig(
+        runtime="docker",
+        storage_root="/scratch/x",
+        image="ubuntu:24.04",
+        gpus=gpus,
+        host_home="/home/x",
+        sandbox=True,
+        build_location=" COMPUTE ",
+        cpus=0,
+        memory_mib=0,
+    )
+    assert container.runtime == "docker"
+    assert container.storage_root == "/scratch/x"
+    assert container.image == "ubuntu:24.04"
+    assert container.gpus == ("nvidia", "amd")
+    assert container.host_home == "/home/x"
+    assert container.sandbox is True
+    assert container.build_location == "compute"
+    assert container.cpus == 0
+    assert container.memory_mib == 0
+    gpus.append("intel")
+    assert container.gpus == ("nvidia", "amd")
+    with pytest.raises(AttributeError):
+        container.cpus = 2
+    apptainer = ContainerConfig(runtime="apptainer")
+    assert apptainer.gpus == ()
+    assert apptainer.cpus is None
+    assert apptainer.memory_mib is None
+
+
+@pytest.mark.parametrize(
+    "provision_env",
+    [
+        "module load apptainer",
+        None,
+        123,
+        ("ok", 1),
+        ["ok", ""],
+        ["a\x00b"],
+        ["a\rb"],
+    ],
+)
+def test_bundle_config_direct_malformed_raises_config_error(provision_env):
+    with pytest.raises(ConfigError):
+        BundleConfig(
+            source="computemcp-container", provision_env=provision_env
+        )
+
+
+def test_bundle_config_valid_roundtrip_and_snapshot():
+    lines = ["module load apptainer", "source /etc/profile"]
+    bundle = BundleConfig(
+        source="computemcp-container",
+        deploy_dir="/scratch/x/bundle",
+        auto_deploy=False,
+        provision_env=lines,
+    )
+    assert bundle.source == "computemcp-container"
+    assert bundle.deploy_dir == "/scratch/x/bundle"
+    assert bundle.auto_deploy is False
+    assert bundle.provision_env == (
+        "module load apptainer",
+        "source /etc/profile",
+    )
+    lines.append("evil")
+    assert bundle.provision_env == (
+        "module load apptainer",
+        "source /etc/profile",
+    )

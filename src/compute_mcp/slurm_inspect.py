@@ -966,8 +966,15 @@ def _v2_scoped_aliases(
     environment: str | None,
     *,
     base: Sequence[str] | None = None,
+    raise_on_empty: bool = True,
 ) -> tuple[str, ...]:
-    """Restrict ``base`` (default: visible queues) to those granting env."""
+    """Restrict ``base`` (default: visible queues) to those granting env.
+
+    Job-scoped accounting/diagnose pass ``raise_on_empty=False`` so a
+    schema-4 preset owner or authorized administrator can still be
+    authorized from the stored record when no direct queue grant covers the
+    requested environment.  All other callers keep failing closed.
+    """
     aliases = (
         tuple(base)
         if base is not None
@@ -985,7 +992,7 @@ def _v2_scoped_aliases(
             target_policy, client_policy, target, alias
         )
     )
-    if not scoped:
+    if not scoped and raise_on_empty:
         raise _not_found()
     return scoped
 
@@ -1216,6 +1223,25 @@ def _record_environment(record: JobRecord) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _record_inspect_fingerprint(
+    record: JobRecord, expected_partition: str
+) -> tuple[object, ...]:
+    """Cache identity for mutable record fields used by job projections."""
+    return (
+        record.job_id,
+        str(record.slurm_job_id),
+        expected_partition,
+        record.state,
+        getattr(record, "scheduler_state", None),
+        getattr(record, "terminal_reason", None),
+        getattr(record, "terminal_at", None),
+        getattr(record, "created_at", None),
+        getattr(record, "submitted_at", None),
+        record.queue,
+        _record_environment(record),
+    )
+
+
 def _v2_record_visible(
     snapshot: PolicySnapshot,
     target_policy: TargetSlurmPolicy,
@@ -1229,11 +1255,7 @@ def _v2_record_visible(
 ) -> bool:
     env = _record_environment(record)
     if operator:
-        if (
-            environment_filter is not None
-            and env is not None
-            and env != environment_filter
-        ):
+        if environment_filter is not None and env != environment_filter:
             return False
         return True
     visible = _v2_visible_queue_names(
@@ -1248,20 +1270,12 @@ def _v2_record_visible(
         profile = target_policy.queues.get(alias)
         if not isinstance(profile, QueueProfile):
             return False
+        if environment_filter is not None and env != environment_filter:
+            return False
         if env is not None:
             if env not in profile.environments:
                 return False
             if not environment_granted(client_policy, target, alias, env):
-                return False
-        elif environment_filter is not None:
-            if environment_filter not in profile.environments:
-                return False
-            if not environment_granted(
-                client_policy, target, alias, environment_filter
-            ):
-                return False
-        if environment_filter is not None and env is not None:
-            if env != environment_filter:
                 return False
         return True
 
@@ -1335,7 +1349,7 @@ def _record_authorized_for_job_inspect(
     environment_matches = True
     if environment_filter is not None:
         record_env = _record_environment(record)
-        if record_env is not None and record_env != environment_filter:
+        if record_env != environment_filter:
             environment_matches = False
     if _record_has_preset_identity(record):
         # Schema-4 alias jobs authorize ownership from stored provenance
@@ -1348,9 +1362,9 @@ def _record_authorized_for_job_inspect(
             operation="use",
         ):
             return False
+        if not environment_matches:
+            return False
         if not operator_request:
-            if not environment_matches:
-                return False
             direct_visible = _record_visible(
                 target_policy,
                 client_policy,
@@ -1366,13 +1380,21 @@ def _record_authorized_for_job_inspect(
             ):
                 return False
         return True
+    operator = operator_request or operator_principal_allowed(
+        snapshot, principal
+    )
+    if (
+        getattr(record, "kind", None) != "shared"
+        and not operator
+        and record.owner_client_id != principal
+    ):
+        return False
     return environment_matches and _record_visible(
         target_policy,
         client_policy,
         target,
         record,
-        operator=operator_request
-        or operator_principal_allowed(snapshot, principal),
+        operator=operator,
         snapshot=snapshot,
         principal=principal,
         environment_filter=environment_filter,
@@ -3707,7 +3729,7 @@ class SlurmInspectionService:
                             continue
                     if env_filter is not None:
                         rec_env = _record_environment(record)
-                        if rec_env is not None and rec_env != env_filter:
+                        if rec_env != env_filter:
                             continue
             elif target_policy.queues and not operator:
                 if record.queue is not None:
@@ -3978,6 +4000,7 @@ class SlurmInspectionService:
                 client_policy,
                 env_filter,
                 base=visible,
+                raise_on_empty=False,
             )
         store = self._resolve_store()
         if store is None:
@@ -4120,10 +4143,8 @@ class SlurmInspectionService:
             if v2
             else None
         )
-        cache_extra: tuple[object, ...] = (
-            record.job_id,
-            scheduler_id,
-            expected_partition,
+        cache_extra: tuple[object, ...] = _record_inspect_fingerprint(
+            record, expected_partition
         )
         if v2:
             cache_extra += (env_filter, sorted(scoped_aliases))
@@ -4211,6 +4232,7 @@ class SlurmInspectionService:
                 client_policy,
                 environment_filter,
                 base=visible,
+                raise_on_empty=False,
             )
         if not _record_authorized_for_job_inspect(
             snapshot,
@@ -4356,10 +4378,8 @@ class SlurmInspectionService:
                 None,
                 scoped_aliases,
             )
-        cache_extra: tuple[object, ...] = (
-            record.job_id,
-            scheduler_id,
-            expected_partition,
+        cache_extra: tuple[object, ...] = _record_inspect_fingerprint(
+            record, expected_partition
         )
         if v2:
             cache_extra += (
@@ -4818,6 +4838,13 @@ class SlurmInspectionService:
         operator_request = bool(admin) or operator_principal_allowed(
             snapshot, caller_principal
         )
+        if (
+            not _record_has_preset_identity(authoritative)
+            and getattr(authoritative, "kind", None) != "shared"
+            and not operator_request
+            and authoritative.owner_client_id != caller_principal
+        ):
+            raise _not_found()
         try:
             prepared = self._prepare_diagnose_record(
                 snapshot,

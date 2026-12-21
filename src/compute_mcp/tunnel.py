@@ -25,10 +25,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
+import glob
 import inspect
 import logging
 import os
 import posixpath
+import pwd
 import re
 import shlex
 import socket
@@ -163,8 +166,242 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _default_ssh_user() -> str | None:
+    """Return the local account OpenSSH uses when no ``User`` is configured."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except Exception:  # noqa: BLE001 - no local account name available
+        return None
+
+
+def _strip_ssh_comment(line: str) -> str:
+    """Remove an unquoted ``#`` comment from an SSH config line."""
+    quote: str | None = None
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "#":
+            return line[:index]
+    return line
+
+
+def _ssh_config_tokens(text: str) -> list[str]:
+    """Split an SSH config directive argument list, honoring quoting."""
+    text = _strip_ssh_comment(text)
+    try:
+        return shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return text.split()
+
+
+def _ssh_patterns_match(
+    value: str, patterns: list[str], *, case_sensitive: bool = True
+) -> bool:
+    """Match a value against OpenSSH host/user patterns."""
+    candidate = value if case_sensitive else value.lower()
+    matched = False
+    for group in patterns:
+        for raw_pattern in group.split(","):
+            pattern = raw_pattern.strip()
+            if not pattern:
+                continue
+            negated = pattern.startswith("!")
+            if negated:
+                pattern = pattern[1:]
+            if not case_sensitive:
+                pattern = pattern.lower()
+            if fnmatch.fnmatchcase(candidate, pattern):
+                if negated:
+                    return False
+                matched = True
+    return matched
+
+
+def _ssh_match_matches(
+    tokens: list[str],
+    alias: str,
+    state: dict,
+    local_user: str | None,
+) -> bool:
+    """Evaluate the ``Match`` criteria used to scope config directives."""
+    if not tokens:
+        return False
+    # ``Match user`` sees the user known at this point in config parsing,
+    # initially OpenSSH's implicit local-account default.
+    current_user = local_user
+    index = 0
+    while index < len(tokens):
+        raw_keyword = tokens[index]
+        index += 1
+        negated = raw_keyword.startswith("!")
+        keyword = raw_keyword[1:].lower() if negated else raw_keyword.lower()
+        if keyword == "all":
+            condition = True
+        elif keyword == "canonical":
+            condition = state["canonicalize_hostname"]
+        elif keyword == "final":
+            condition = True
+        elif keyword == "exec":
+            if index >= len(tokens):
+                return False
+            index += 1
+            # ``ssh -G`` already evaluated Match exec.  Re-running it here
+            # would repeat side effects and block the event loop.  Treat the
+            # criterion as potentially matching so an explicit User inside the
+            # block is preserved instead of being cleared.
+            continue
+        else:
+            if index >= len(tokens):
+                return False
+            argument = tokens[index]
+            index += 1
+            if keyword == "host":
+                condition = _ssh_patterns_match(
+                    state["hostname"], [argument], case_sensitive=False
+                )
+            elif keyword == "originalhost":
+                condition = _ssh_patterns_match(
+                    alias, [argument], case_sensitive=False
+                )
+            elif keyword == "user":
+                condition = bool(current_user) and _ssh_patterns_match(
+                    current_user, [argument]
+                )
+            elif keyword == "localuser":
+                condition = bool(local_user) and _ssh_patterns_match(
+                    local_user, [argument]
+                )
+            else:
+                condition = False
+        if negated:
+            condition = not condition
+        if not condition:
+            return False
+    return True
+
+
+def _scan_ssh_config_file(
+    path: str,
+    alias: str,
+    state: dict,
+    local_user: str | None,
+    stack: set[str],
+) -> bool:
+    """Whether an active ``User`` directive exists for ``alias`` in ``path``."""
+    try:
+        real_path = os.path.realpath(path)
+        if real_path in stack:
+            return False
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return False
+    stack.add(real_path)
+    try:
+        active = True
+        for raw_line in lines:
+            line = _strip_ssh_comment(raw_line).strip()
+            if not line:
+                continue
+            match = re.match(r"^([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*|\s+)(.*)$", line)
+            if not match:
+                continue
+            keyword = match.group(1).lower()
+            arguments = _ssh_config_tokens(match.group(2))
+            if keyword == "include":
+                if not active:
+                    continue
+                for pattern in arguments:
+                    expanded = os.path.expanduser(pattern)
+                    if not os.path.isabs(expanded):
+                        expanded = os.path.join(
+                            os.path.expanduser("~/.ssh"), expanded
+                        )
+                    for include_path in sorted(glob.glob(expanded)):
+                        if _scan_ssh_config_file(
+                            include_path, alias, state, local_user, stack
+                        ):
+                            return True
+                continue
+            if keyword == "host":
+                active = _ssh_patterns_match(alias, arguments)
+                continue
+            if keyword == "match":
+                active = _ssh_match_matches(
+                    arguments, alias, state, local_user
+                )
+                continue
+            if not active:
+                continue
+            if keyword == "hostname" and arguments and not state["hostname_set"]:
+                state["hostname"] = arguments[0]
+                state["hostname_set"] = True
+            elif keyword == "port" and arguments and not state["port_set"]:
+                with contextlib.suppress(ValueError):
+                    state["port"] = int(arguments[0])
+                    state["port_set"] = True
+            elif (
+                keyword == "canonicalizehostname"
+                and arguments
+                and not state["canonicalize_set"]
+            ):
+                state["canonicalize_hostname"] = (
+                    arguments[0].lower() in ("yes", "always")
+                )
+                state["canonicalize_set"] = True
+            elif keyword == "user" and arguments:
+                return True
+        return False
+    finally:
+        stack.remove(real_path)
+
+
+def _ssh_config_paths(ssh: SSHConfig) -> list[str]:
+    """Return the SSH config files OpenSSH would read for this request."""
+    if ssh.config:
+        return [os.path.expanduser(ssh.config)]
+    return [
+        os.path.expanduser("~/.ssh/config"),
+        "/etc/ssh/ssh_config",
+    ]
+
+
+def _ssh_config_sets_user(alias: str, ssh: SSHConfig) -> bool:
+    """Whether the effective SSH config explicitly sets ``User`` for alias."""
+    local_user = _default_ssh_user()
+    state = {
+        "hostname": alias,
+        "hostname_set": False,
+        "port": 22,
+        "port_set": False,
+        "canonicalize_hostname": False,
+        "canonicalize_set": False,
+    }
+    stack: set[str] = set()
+    for path in _ssh_config_paths(ssh):
+        if _scan_ssh_config_file(path, alias, state, local_user, stack):
+            return True
+    return False
+
+
 def _split_jump(token: str) -> tuple[str | None, str, int | None]:
-    """Split a ``[user@]host[:port]`` ProxyJump element into its parts."""
+    """Split a ``[user@]host[:port]`` or ``ssh://`` ProxyJump element."""
+    if token.lower().startswith("ssh://"):
+        token = token[len("ssh://"):]
+        # ProxyJump URIs have no path/query; ignore any trailing component.
+        for separator in ("/", "?", "#"):
+            token = token.split(separator, 1)[0]
     user: str | None = None
     host = token
     port: int | None = None
@@ -283,6 +520,23 @@ async def _resolve_route(
             f"alias {alias!r} uses ProxyCommand, which is not supported; "
             "use ProxyJump instead"
         )
+
+    # OpenSSH always emits a ``user`` line in ``ssh -G`` output, falling back
+    # to the local account name when the alias sets no ``User``.  Keep that
+    # implicit default out of the route info so ``_dial_hop`` can apply the
+    # configured target user; an explicit alias ``User`` still wins, even when
+    # it happens to equal the local account name.  An explicit config file is
+    # authoritative; for default configs a resolved user differing from the
+    # local account is already explicit without reading the config files.
+    if user is not None:
+        if ssh.config is not None:
+            explicit_user = _ssh_config_sets_user(alias, ssh)
+        else:
+            explicit_user = user != _default_ssh_user()
+            if not explicit_user:
+                explicit_user = _ssh_config_sets_user(alias, ssh)
+        if not explicit_user:
+            user = None
 
     jumps: list[dict] = []
     for token in proxyjump.split(","):
@@ -493,6 +747,9 @@ def allocate_loopback_port(ssh: SSHConfig, reserved: set[int]) -> int:
 # counting session and forwarding channels against the same budget, so the old
 # forward is fenced and every accepted channel is closed and awaited first.
 _FORWARD_DRAIN_TIMEOUT = 5.0
+# A cancelled retirement gets a short grace to close channels before aborting
+# them, so cancellation does not leave a MaxSessions slot occupied.
+_CANCEL_DRAIN_TIMEOUT = 0.1
 # The readiness probe opens one transient direct-tcpip channel.  It must be
 # gone before the caller opens a session channel on the same connection.
 _PROBE_DRAIN_TIMEOUT = 2.0
@@ -802,6 +1059,20 @@ class RouteTunnel:
         finally:
             self.forward_listener = None
 
+    @staticmethod
+    def _listener_closed(listener: object | None) -> bool:
+        """Whether a listener was already closed and may be awaited safely."""
+        if listener is None:
+            return False
+        closed = getattr(listener, "closed", None)
+        if isinstance(closed, bool):
+            return closed
+        is_serving = getattr(listener, "is_serving", None)
+        if callable(is_serving):
+            with contextlib.suppress(Exception):
+                return not is_serving()
+        return False
+
     async def drain_forwarded_channels(
         self, timeout: float = _FORWARD_DRAIN_TIMEOUT, *, close: bool = True
     ) -> None:
@@ -835,7 +1106,15 @@ class RouteTunnel:
                     continue
                 if drained:
                     remaining = max(0.0, deadline - loop.time())
-                    await self._wait_forward_listener(remaining)
+                    await self._wait_forward_listener(
+                        remaining if remaining > 0 else _CANCEL_DRAIN_TIMEOUT
+                    )
+                elif self._listener_closed(self.forward_listener):
+                    # A fenced listener with no accepted channel is still
+                    # awaited so its local port is fully released.
+                    remaining = max(0.0, deadline - loop.time())
+                    if remaining > 0:
+                        await self._wait_forward_listener(remaining)
                 return
             drained = True
             if close:
@@ -850,7 +1129,7 @@ class RouteTunnel:
                 for channel in channels:
                     with contextlib.suppress(Exception):
                         channel.abort()
-                await self._wait_forward_listener(0.0)
+                await self._wait_forward_listener(_CANCEL_DRAIN_TIMEOUT)
                 return
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
@@ -1002,6 +1281,9 @@ class JobRouteTunnel:
     _release_port: Callable[[int], None] | None = field(
         default=None, repr=False
     )
+    _port_owners: dict[int, RouteTunnel] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def is_direct(self) -> bool:
@@ -1019,19 +1301,45 @@ class JobRouteTunnel:
     def is_current(self, generation: int) -> bool:
         return self.generation == generation and self.is_alive()
 
-    def _release_local_port(self, port: int) -> None:
+    def _release_forward_port(self, forward: RouteTunnel) -> None:
+        """Release a port only while this forward still owns the reservation."""
+        port = forward.local_port
+        if port in self._port_owners and self._port_owners[port] is not forward:
+            return
+        self._port_owners.pop(port, None)
         releaser = self._release_port
         if releaser is not None:
             with contextlib.suppress(Exception):
                 releaser(port)
 
-    async def _retire_forward(self, forward: RouteTunnel) -> None:
-        """Fence and drain one job forward without touching other jobs."""
+    async def _retire_forward(
+        self, key: tuple[str, int], forward: RouteTunnel
+    ) -> None:
+        """Fence, drain and retire one job forward without touching others.
+
+        The port reservation is released only after retirement completes, and
+        only when this forward still owns it.  A cancelled drain is finished
+        with a short forced cleanup before the cancellation is re-raised; if
+        that cleanup cannot complete, the forward stays tracked with its port
+        reserved so a later retry cannot steal a reused port.
+        """
+        await forward.fence_forward()
+        cancelled: asyncio.CancelledError | None = None
         try:
-            await forward.fence_forward()
             await forward.drain_forwarded_channels()
-        finally:
-            self._release_local_port(forward.local_port)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            try:
+                await forward.drain_forwarded_channels(
+                    timeout=_CANCEL_DRAIN_TIMEOUT
+                )
+            except BaseException:
+                raise exc
+        self._release_forward_port(forward)
+        if self._forwards.get(key) is forward:
+            self._forwards.pop(key, None)
+        if cancelled is not None:
+            raise cancelled
 
     async def forward_job(
         self,
@@ -1072,6 +1380,7 @@ class JobRouteTunnel:
             if (
                 existing is not None
                 and existing.channel_endpoint == dest
+                and not existing._draining
                 and existing.is_alive()
             ):
                 return "127.0.0.1", existing.local_port
@@ -1083,22 +1392,18 @@ class JobRouteTunnel:
             ]
             try:
                 for old_key, old in stale:
-                    # Remove this entry immediately before its own await; if
-                    # retirement is cancelled, the handler below still cleans
-                    # up the remaining stale forwards and their ports.
-                    self._forwards.pop(old_key, None)
-                    await self._retire_forward(old)
+                    await self._retire_forward(old_key, old)
             except BaseException:
+                # A cancelled or failed retirement must still clean up the
+                # remaining stale forwards. Failed retirements stay tracked so
+                # their port reservation cannot be stolen by a reused port.
                 for rem_key, rem in list(self._forwards.items()):
                     if rem_key[0] == job_id and (
                         rem_key[1] < generation or rem_key == key
                     ):
-                        self._forwards.pop(rem_key, None)
                         try:
-                            await self._retire_forward(rem)
+                            await self._retire_forward(rem_key, rem)
                         except BaseException:
-                            # _retire_forward already released the port in its
-                            # finally block; keep cleaning up remaining entries.
                             pass
                 raise
             if not self.is_alive():
@@ -1120,6 +1425,8 @@ class JobRouteTunnel:
                 provisioned_endpoint=dest,
                 channel_endpoint=dest,
             )
+            self._port_owners[local_port] = forward
+            installed = False
             try:
                 kwargs = {}
                 if _supports_accept_handler(self.connection.forward_local_port):
@@ -1132,14 +1439,17 @@ class JobRouteTunnel:
                     int(port),
                     **kwargs,
                 )
+                installed = True
             except BaseException as exc:
-                self._release_local_port(local_port)
                 if isinstance(exc, (OSError, asyncssh.Error)):
                     raise ForwardError(
                         f"route {self.route!r} could not forward job {job_id!r} "
                         f"to {host}:{port}: {exc}"
                     ) from exc
                 raise
+            finally:
+                if not installed:
+                    self._release_forward_port(forward)
             # The job's container SSH dial is the readiness check for this
             # forward.  A separate probe would open a transient direct-tcpip
             # channel and, on a login node with a low channel cap, could race
@@ -1166,10 +1476,8 @@ class JobRouteTunnel:
                 if key[0] == job_id
                 and (generation is None or key[1] == generation)
             ]
-            for key, _forward in stale:
-                self._forwards.pop(key, None)
-            for _key, forward in stale:
-                await self._retire_forward(forward)
+            for key, forward in stale:
+                await self._retire_forward(key, forward)
 
     async def close_transport(self) -> None:
         """Close the job transport but keep the authenticated route open."""
@@ -1177,10 +1485,9 @@ class JobRouteTunnel:
             await self.mux.close()
             return
         async with self._forward_lock:
-            forwards = list(self._forwards.values())
-            self._forwards.clear()
-            for forward in forwards:
-                await self._retire_forward(forward)
+            forwards = list(self._forwards.items())
+            for key, forward in forwards:
+                await self._retire_forward(key, forward)
 
     async def stop(self, *, close_connection: bool = True) -> None:
         """Close the job transport; optionally close the shared outer route."""
@@ -1361,10 +1668,19 @@ class TunnelManager:
                 )
                 opened.append(tunnel_conn)
                 conn = tunnel_conn
-        except (SSHError, TunnelError, asyncssh.KeyImportError) as exc:
+        except (
+            SSHError,
+            TunnelError,
+            asyncssh.KeyImportError,
+            asyncssh.KeyEncryptionError,
+        ) as exc:
             for opened_conn in reversed(opened):
                 await _close_connection(opened_conn)
             raise TunnelError(f"route {route!r} connection failed: {exc}") from exc
+        except BaseException:
+            for opened_conn in reversed(opened):
+                await _close_connection(opened_conn)
+            raise
 
         assert conn is not None  # _iter_hops always yields at least the route
         return conn
@@ -1409,19 +1725,20 @@ class TunnelManager:
             )
         direct_jobs = target.job_transport == "direct"
         owns_connection = connection is None
-        if connection is None:
-            if prompter is None and factor is not None:
-                prompter = make_factor_prompter(factor)
-            connection = await self.open_route_connection(
-                target,
-                route,
-                connection_timeout,
-                factor=factor,
-                prompter=prompter,
-            )
-            if prompter is not None:
-                prompter.clear()
+        mux_transport: RouteMuxTransport | None = None
         try:
+            if connection is None:
+                if prompter is None and factor is not None:
+                    prompter = make_factor_prompter(factor)
+                connection = await self.open_route_connection(
+                    target,
+                    route,
+                    connection_timeout,
+                    factor=factor,
+                    prompter=prompter,
+                )
+                if prompter is not None:
+                    prompter.clear()
             provisioned: tuple[str, int] | None = None
             deploy_dir: str | None = None
             deployed_manifest: object | None = None
@@ -1429,7 +1746,6 @@ class TunnelManager:
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
                 )
-            mux_transport: RouteMuxTransport | None = None
             if direct_jobs:
                 if target.bundle is not None:
                     deploy_dir = await self._deploy_bundle(
@@ -1475,9 +1791,15 @@ class TunnelManager:
                             connection, deploy_dir
                         )
                     )
-        except Exception:
-            if owns_connection:
-                await _close_connection(connection)
+        except BaseException:
+            try:
+                if mux_transport is not None:
+                    with contextlib.suppress(Exception):
+                        await mux_transport.close()
+            finally:
+                if owns_connection and connection is not None:
+                    with contextlib.suppress(Exception):
+                        await _close_connection(connection)
             raise
         if direct_jobs:
             log.info(
@@ -1627,10 +1949,19 @@ class TunnelManager:
                 )
                 opened.append(tunnel_conn)
                 conn = tunnel_conn
-        except (SSHError, TunnelError, asyncssh.KeyImportError) as exc:
+        except (
+            SSHError,
+            TunnelError,
+            asyncssh.KeyImportError,
+            asyncssh.KeyEncryptionError,
+        ) as exc:
             for opened_conn in reversed(opened):
                 await _close_connection(opened_conn)
             raise TunnelError(f"route {route!r} connection failed: {exc}") from exc
+        except BaseException:
+            for opened_conn in reversed(opened):
+                await _close_connection(opened_conn)
+            raise
 
         assert conn is not None  # _iter_hops always yields at least the route
 
@@ -1654,9 +1985,10 @@ class TunnelManager:
                 dest_port,
                 provisioned,
             )
-        except TunnelError:
-            # This method owns the freshly dialed connection: an error before
-            # the caller receives a RouteTunnel closes every opened hop.
+        except BaseException:
+            # This method owns the freshly dialed connection: an error or
+            # cancellation before the caller receives a RouteTunnel closes
+            # every opened hop.
             for opened_conn in reversed(opened):
                 await _close_connection(opened_conn)
             raise
@@ -1823,28 +2155,35 @@ class TunnelManager:
             channel_endpoint=(dest_host, dest_port),
         )
         try:
-            kwargs = {}
-            if _supports_accept_handler(connection.forward_local_port):
-                kwargs["accept_handler"] = tunnel._accept_forward
-                tunnel._tracks_origins = True
-            listener = await connection.forward_local_port(
-                "127.0.0.1", local_port, dest_host, dest_port, **kwargs
-            )
-        except (OSError, asyncssh.Error) as exc:
-            raise ForwardError(
-                f"route {route!r} could not establish forwarding to "
-                f"{dest_host}:{dest_port}: {exc}"
-            ) from exc
-        tunnel.forward_listener = listener
-        if not await probe("127.0.0.1", local_port):
-            await tunnel.fence_forward()
-            await tunnel.drain_forwarded_channels()
-            raise ForwardError(
-                f"route {route!r} did not establish forwarding to "
-                f"{dest_host}:{dest_port}"
-            )
-        await tunnel.wait_forward_idle()
-        return tunnel
+            try:
+                kwargs = {}
+                if _supports_accept_handler(connection.forward_local_port):
+                    kwargs["accept_handler"] = tunnel._accept_forward
+                    tunnel._tracks_origins = True
+                listener = await connection.forward_local_port(
+                    "127.0.0.1", local_port, dest_host, dest_port, **kwargs
+                )
+            except (OSError, asyncssh.Error) as exc:
+                raise ForwardError(
+                    f"route {route!r} could not establish forwarding to "
+                    f"{dest_host}:{dest_port}: {exc}"
+                ) from exc
+            tunnel.forward_listener = listener
+            if not await probe("127.0.0.1", local_port):
+                raise ForwardError(
+                    f"route {route!r} did not establish forwarding to "
+                    f"{dest_host}:{dest_port}"
+                )
+            await tunnel.wait_forward_idle()
+            return tunnel
+        except BaseException:
+            # A failed or cancelled setup must not leave its listener open.
+            # The caller owns ``connection`` and closes it separately.
+            if tunnel.forward_listener is not None:
+                await tunnel.fence_forward()
+                with contextlib.suppress(Exception):
+                    await tunnel.drain_forwarded_channels()
+            raise
 
     async def _run_route_command(
         self,
@@ -1975,7 +2314,11 @@ class TunnelManager:
         container-runtime variable cannot be resolved.
         """
         argv = target.close_command
-        if not argv and target.bundle is not None and connection is not None:
+        if not argv and target.bundle is not None:
+            if connection is None:
+                raise TunnelError(
+                    f"target {target.name}: close_command has no live route connection"
+                )
             resolved = await bundle_module.resolve_remote_dir(
                 connection, bundle_module.resolve_deploy_dir(target)
             )
