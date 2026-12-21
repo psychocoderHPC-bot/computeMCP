@@ -285,7 +285,10 @@ NODES="${COMPUTEMCP_NODES:-1}"
 # <home-base>/agents/<client_id>/ with an optional clean_home resolved beneath
 # that private home.  A client id, clean_home and clean_home path components
 # are validated and symlink escapes are rejected.  The heavy lifting is in
-# Python so the same check is safe against concurrent changes.
+# Python so the same check is safe against concurrent changes.  Resolution is
+# validation-only: the container helper creates and chmods the home after it
+# acquires the writable-sandbox lock, so lock contention leaves a fresh
+# home/clean_home tree untouched.
 COMPUTEMCP_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
 JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 case "$JOB_KIND" in
@@ -592,10 +595,16 @@ if kind == "shared" and clean:
     raise SystemExit("COMPUTEMCP_CLEAN_HOME is only valid for private jobs")
 
 base = os.path.abspath(base)
-os.makedirs(base, exist_ok=True)
+if os.path.lexists(base) and not os.path.isdir(base):
+    raise SystemExit("home base is not a directory: " + base)
 base = os.path.realpath(base)
-if base != "/":
-    os.chmod(base, 0o700)
+current = "/"
+for part in [part for part in base.split("/") if part]:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        raise SystemExit("refusing a symlink in the home path: " + current)
+    if os.path.lexists(current) and not os.path.isdir(current):
+        raise SystemExit("home path component is not a directory: " + current)
 if kind == "private":
     rel = ["agents", client]
 else:
@@ -616,16 +625,11 @@ for part in rel:
     current = os.path.join(current, part)
     if os.path.islink(current):
         raise SystemExit("refusing a symlink in the home path: " + current)
-    try:
-        os.mkdir(current)
-    except FileExistsError:
-        if os.path.islink(current) or not os.path.isdir(current):
-            raise SystemExit("home path component is not a directory: " + current)
-    os.chmod(current, 0o700)
+    if os.path.lexists(current) and not os.path.isdir(current):
+        raise SystemExit("home path component is not a directory: " + current)
 resolved = os.path.realpath(current)
 if os.path.commonpath([base, resolved]) != base:
     raise SystemExit("resolved home escapes the home base")
-os.chmod(resolved, 0o700)
 print(resolved)
 PY
 }
@@ -644,6 +648,7 @@ select_home() {
         fi
         V2_BASE="$(expand_home_prefix "$V2_BASE")"
         HOST_HOME="$(resolve_home "$V2_BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
+        export COMPUTEMCP_HOST_HOME="$HOST_HOME"
         return 0
     fi
     # Preserve the previous host-home behavior when neither the new home base
@@ -654,10 +659,12 @@ select_home() {
         [ -z "$CLIENT_ID" ] && [ -z "$CLEAN_HOME" ]; then
         if [ "$HAVE_SLURM" != 1 ]; then
             HOST_HOME="${COMPUTEMCP_HOST_HOME:-$SYSTEM_DIR/home}"
+            export COMPUTEMCP_HOST_HOME="$HOST_HOME"
             return 0
         fi
         if [ -n "${COMPUTEMCP_HOST_HOME:-}" ]; then
             HOST_HOME="$COMPUTEMCP_HOST_HOME"
+            export COMPUTEMCP_HOST_HOME="$HOST_HOME"
             return 0
         fi
     fi
@@ -666,6 +673,7 @@ select_home() {
     BASE="$(expand_home_prefix "$BASE")"
     RESOLVED="$(resolve_home "$BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
     HOST_HOME="$RESOLVED"
+    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
 }
 
 # Re-export the resolved layout so computemcp-container.sh uses the same paths
@@ -1220,8 +1228,12 @@ job_name_token_state() {
 # Return convention: 0 -> "id|cluster" printed; 1 -> proven absent (both
 # successful views had no matching row); 2 -> query failed/ambiguous/malformed.
 recover_jobid_by_job_name() {
-    local SLURM_JOB_NAME="$1" ID="" CLUSTER_HINT=""
+    local SLURM_JOB_NAME="$1" ID="" CLUSTER_HINT="" SUPERSEDED=""
     [ -n "$SLURM_JOB_NAME" ] || return 1
+    if [ -s "$STATE/superseded_jobids" ]; then
+        SUPERSEDED="$(awk '/^[0-9]+$/ { printf "%s%s", sep, $0; sep=" " }' \
+            "$STATE/superseded_jobids")"
+    fi
     if command -v squeue >/dev/null 2>&1; then
         local SEP=$'\x1f' QFMT QARGS
         QFMT="%i${SEP}%j"
@@ -1231,12 +1243,17 @@ recover_jobid_by_job_name() {
         QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
         [ "$QRC" -eq 0 ] || return 2
         ID="$(printf '%s\n' "$QOUT" |
-            awk -F "$SEP" -v expected="$SLURM_JOB_NAME" '
+            awk -F "$SEP" -v expected="$SLURM_JOB_NAME" -v superseded="$SUPERSEDED" '
+            BEGIN {
+                n = split(superseded, list, " ")
+                for (i = 1; i <= n; i++) if (list[i] != "") sup[list[i]] = 1
+            }
             $0 == "" { next }
             NF != 2 { bad = 1; next }
             {
                 id = $1
                 name = $2
+                if (id in sup) next
                 if (name == expected) {
                     if (id !~ /^[0-9]+$/) { bad = 1; next }
                     if (id in seen_other) { bad = 1; next }
@@ -1267,7 +1284,8 @@ recover_jobid_by_job_name() {
         [ "$SRC" -eq 0 ] || return 2
         local MATCH
         MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' \
-            -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" '
+            -v expected="$SLURM_JOB_NAME" -v cluster="$CLUSTER" \
+            -v superseded="$SUPERSEDED" '
             function canon(value,    state) {
                 state = value
                 sub(/^[[:space:]]+/, "", state)
@@ -1277,10 +1295,15 @@ recover_jobid_by_job_name() {
                 if (state == "CANCELED") state = "CANCELLED"
                 return state
             }
+            BEGIN {
+                n = split(superseded, list, " ")
+                for (i = 1; i <= n; i++) if (list[i] != "") sup[list[i]] = 1
+            }
             $0 == "" { next }
             NF != 4 { bad = 1; next }
             {
                 id = $1
+                if (id in sup) next
                 row_state = canon($2)
                 row_cluster = $3
                 name = $4
@@ -1348,13 +1371,70 @@ ensure_jobid() {
     return 0
 }
 
+# Verify that a live PID really is THIS job's relay, not a recycled PID that
+# now belongs to another process (for example another job's relay using the
+# shared bundle script path).  The command line must name this relay script,
+# carry this job id and this state directory's ready file, and agree on the
+# federation cluster when one is tracked.
+relay_pid_owned() {
+    local PID="$1"
+    local -a ARGV=()
+    [[ "$PID" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$PID" 2>/dev/null || return 1
+    [ -r "/proc/$PID/cmdline" ] || return 1
+    mapfile -d '' -t ARGV < "/proc/$PID/cmdline" 2>/dev/null || return 1
+    local SCRIPT_OK=0 JOB_OK=0 READY_OK=0 CLUSTER_FOUND=0
+    local EXPECT_CLUSTER="${CLUSTER:-}"
+    local I=0 ARG VALUE
+    while (( I < ${#ARGV[@]} )); do
+        ARG="${ARGV[I]}"
+        case "$ARG" in
+            "$RELAY"|"$STATE/relay.py") SCRIPT_OK=1 ;;
+            "$STATE/relay.ready") READY_OK=1 ;;
+            --job-id)
+                if (( I + 1 < ${#ARGV[@]} )); then
+                    I=$((I + 1))
+                    [ "${ARGV[I]}" = "$JOB_ID" ] && JOB_OK=1
+                fi
+                ;;
+            --job-id=*)
+                [ "${ARG#--job-id=}" = "$JOB_ID" ] && JOB_OK=1
+                ;;
+            --ready-file)
+                if (( I + 1 < ${#ARGV[@]} )); then
+                    I=$((I + 1))
+                    [ "${ARGV[I]}" = "$STATE/relay.ready" ] && READY_OK=1
+                fi
+                ;;
+            --ready-file=*)
+                [ "${ARG#--ready-file=}" = "$STATE/relay.ready" ] && READY_OK=1
+                ;;
+            --cluster)
+                if (( I + 1 < ${#ARGV[@]} )); then
+                    I=$((I + 1))
+                    VALUE="${ARGV[I]}"
+                    [ "$VALUE" = "$EXPECT_CLUSTER" ] || return 1
+                    CLUSTER_FOUND=1
+                fi
+                ;;
+            --cluster=*)
+                VALUE="${ARG#--cluster=}"
+                [ "$VALUE" = "$EXPECT_CLUSTER" ] || return 1
+                CLUSTER_FOUND=1
+                ;;
+        esac
+        I=$((I + 1))
+    done
+    [ "$SCRIPT_OK" = 1 ] && [ "$JOB_OK" = 1 ] && [ "$READY_OK" = 1 ] || return 1
+    if [ -n "$EXPECT_CLUSTER" ] && [ "$CLUSTER_FOUND" != 1 ]; then
+        return 1
+    fi
+    return 0
+}
 relay_running() {
     local PID
     PID="$(cat "$STATE/relay.pid" 2>/dev/null || true)"
-    [[ "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null &&
-        [ -r "/proc/$PID/cmdline" ] &&
-        tr '\0' '\n' < "/proc/$PID/cmdline" |
-        grep -Fxq -e "$RELAY" -e "$STATE/relay.py"
+    relay_pid_owned "$PID"
 }
 relay_ready_port() {
     local LINE READY_PID READY_PORT
@@ -1365,9 +1445,14 @@ relay_ready_port() {
     printf '%s\n' "$READY_PORT"
 }
 stop_relay() {
-    if relay_running; then
-        kill "$(cat "$STATE/relay.pid")"
-        for (( I = 0; I < 50; I++ )); do relay_running || break; sleep 0.1; done
+    local PID
+    PID="$(cat "$STATE/relay.pid" 2>/dev/null || true)"
+    if relay_pid_owned "$PID"; then
+        kill "$PID" 2>/dev/null || true
+        for (( I = 0; I < 50; I++ )); do
+            relay_pid_owned "$PID" || break
+            sleep 0.1
+        done
     fi
     rm -f "$STATE/relay.pid" "$STATE/tunnel-job" "$STATE/relay.ready" "$STATE/relay.port"
 }
@@ -1403,11 +1488,29 @@ job_container_port() {
 # sbatch.  A re-submit reuses the per-job state directory, so a stale ready
 # node, container port/endpoint or cancellation marker would make observe and
 # attach report (or dial) the dead allocation's endpoint.
+# Also forget the previous allocation's native id and cluster: if the new
+# sbatch fails or the helper dies before persisting its answer, ensure_jobid
+# must run job-name recovery for the new attempt instead of accepting the old
+# id as current.
 clear_stale_runtime_state() {
-    local MARKER
+    local MARKER SUPERSEDED_FILE
+    stop_relay
+    # Remember the allocation this attempt supersedes so job-name recovery can
+    # never resurrect it after the new attempt fails or dies before writing id.
+    if [ -n "$JOBID" ] && [[ "$JOBID" =~ ^[0-9]+$ ]]; then
+        SUPERSEDED_FILE="$STATE/superseded_jobids"
+        if ! { [ -s "$SUPERSEDED_FILE" ] && grep -Fxq -- "$JOBID" "$SUPERSEDED_FILE"; }; then
+            printf '%s\n' "$JOBID" >> "$SUPERSEDED_FILE"
+        fi
+    fi
     rm -f -- "$STATE/ready" "$STATE/container.port" \
-        "$STATE/container.endpoint" "$STATE/cancelled"
-    for MARKER in "$STATE"/ready.*; do
+        "$STATE/container.endpoint" "$STATE/cancelled" \
+        "$STATE/relay.pid" "$STATE/relay.ready" "$STATE/relay.port" \
+        "$STATE/tunnel-job" "$STATE/jobid" "$STATE/cluster"
+    JOBID=""
+    CLUSTER=""
+    for MARKER in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
+        "$STATE"/container.endpoint.tmp.*; do
         [ -e "$MARKER" ] || continue
         rm -f -- "$MARKER"
     done
@@ -1655,11 +1758,15 @@ observe_job() {
     printf 'STATE %s\n' "$STATE_NAME"
     [ -z "$JOBID" ] || printf 'SLURM_JOB_ID %s\n' "$JOBID"
     [ -z "$CLUSTER" ] || printf 'CLUSTER %s\n' "$CLUSTER"
-    if [ -s "$STATE/ready" ]; then
+    # Readiness files are per-attempt state.  Only report them when the
+    # scheduler confirms this allocation is RUNNING and ready, never while it
+    # is requeued/preempted (a stale old-attempt ready file would otherwise
+    # point observe at the dead node and port).
+    if [ "$STATE_NAME" = ready ] && [ -s "$STATE/ready" ]; then
         printf 'NODE %s\n' "$(head -n 1 "$STATE/ready")"
     fi
     local CPORT
-    if CPORT="$(job_container_port 2>/dev/null)"; then
+    if [ "$STATE_NAME" = ready ] && CPORT="$(job_container_port 2>/dev/null)"; then
         printf 'CONTAINER_PORT %s\n' "$CPORT"
     fi
     return 0
@@ -1692,7 +1799,12 @@ attach_job() {
             ready)
                 [ -n "$NODE" ] && break
                 ;;
-            pending|starting) ;;
+            pending|starting)
+                # A ready file from an earlier allocation attempt is stale
+                # while the scheduler is requeued/pending/starting; never let
+                # it survive a timeout and look like a ready node.
+                NODE=""
+                ;;
             terminal)
                 tail -n 60 "$STATE/slurm-$JOBID.log" >&2 2>/dev/null || true
                 echo "Job $JOBID is terminal ($RAW)." >&2
