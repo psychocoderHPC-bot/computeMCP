@@ -31,6 +31,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import asyncssh
+from aiohttp import web
 
 from .ssh_backend import SSHError
 
@@ -560,8 +561,10 @@ class FileService:
     async def _resolve(self, job_id: str) -> asyncssh.SSHClientConnection:
         try:
             conn = await self.resolve_job(job_id)
-        except (KeyError, LookupError) as exc:
-            # A lookup race must not turn into "this id used to exist".
+        except (KeyError, LookupError, web.HTTPNotFound) as exc:
+            # A lookup race must not turn into "this id used to exist", and a
+            # resolver 404 must not leak its own message or escape the gateway
+            # error mapping.
             raise JobAccessError() from exc
         if conn is None:
             raise JobAccessError()

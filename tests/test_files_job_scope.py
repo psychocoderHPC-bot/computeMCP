@@ -286,6 +286,60 @@ async def test_resolver_lookup_race_uses_the_same_public_error():
     assert harness.resolve_calls == ["ghost"]
 
 
+async def test_resolver_http_not_found_uses_the_same_public_error():
+    from aiohttp import web
+
+    harness = _harness("shared")
+
+    async def vanished(job_id):
+        harness.resolve_calls.append(job_id)
+        raise web.HTTPNotFound(text="resolver-specific detail")
+
+    harness.service.resolve_job = vanished
+
+    with pytest.raises(JobAccessError) as info:
+        await harness.service.stat("shared", "/f")
+
+    assert str(info.value) == JOB_ACCESS_DENIED_MESSAGE
+    assert "resolver-specific" not in str(info.value)
+    assert isinstance(info.value.__cause__, web.HTTPNotFound)
+    assert harness.resolve_calls == ["shared"]
+    assert harness.service.job_count() == 0
+
+
+async def test_gateway_resolver_http_not_found_response_matches_job_miss():
+    from aiohttp import web
+
+    gw = _legacy_gateway_for_sftp()
+
+    async def authorize(job_id):
+        return job_id == "vanished"
+
+    async def resolve(job_id):
+        raise web.HTTPNotFound(text="resolver-specific detail")
+
+    gw.files.authorize_job = authorize
+    gw.files.resolve_job = resolve
+
+    with pytest.raises(web.HTTPNotFound) as vanished:
+        await gw._run_file_op(
+            object(),
+            "vanished",
+            lambda job_id: gw.files.stat(job_id, "/f"),
+        )
+    with pytest.raises(web.HTTPNotFound) as missed:
+        await gw._run_file_op(
+            object(),
+            "missing",
+            lambda job_id: gw.files.stat(job_id, "/f"),
+        )
+
+    assert vanished.value.status == missed.value.status == 404
+    assert vanished.value.text == missed.value.text == JOB_ACCESS_DENIED_MESSAGE
+    assert "resolver-specific" not in vanished.value.text
+    assert gw.files.job_count() == 0
+
+
 async def test_resolver_lookup_failure_leaves_job_count_unchanged():
     harness = _harness("shared")
     before = harness.service.job_count()
