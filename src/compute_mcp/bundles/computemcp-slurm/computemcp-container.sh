@@ -1235,6 +1235,66 @@ def write(relative, content, mode=0o644):
             os.unlink(temporary)
 
 
+def safe_sandbox_path(relative, allow_leaf_symlink=False):
+    parts = relative.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise SystemExit(f"Refusing invalid sandbox path: {relative}")
+    current = root
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SystemExit(f"Unable to inspect sandbox path {current}: {exc}")
+        is_leaf = index == len(parts) - 1
+        if stat.S_ISLNK(st.st_mode):
+            if is_leaf and allow_leaf_symlink:
+                continue
+            raise SystemExit(f"Refusing configuration through symlink: {current}")
+        if not is_leaf and not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(
+                f"Refusing configuration through non-directory: {current}"
+            )
+    return root / relative
+
+
+def container_resolved_path(relative, max_links=40):
+    pending = [part for part in relative.split("/") if part not in ("", ".")]
+    current = []
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            if not current:
+                raise SystemExit(f"Refusing sandbox symlink escape: {relative}")
+            current.pop()
+            continue
+        candidate = root.joinpath(*current, part)
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            current.append(part)
+            continue
+        except OSError as exc:
+            raise SystemExit(f"Unable to inspect sandbox path {candidate}: {exc}")
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > max_links:
+                raise SystemExit(f"Refusing sandbox symlink loop: {relative}")
+            link_target = os.readlink(candidate)
+            link_parts = [
+                piece for piece in link_target.split("/") if piece not in ("", ".")
+            ]
+            if link_target.startswith("/"):
+                current = []
+            pending = link_parts + pending
+            continue
+        current.append(part)
+    return "/" + "/".join(current)
+
+
 for relative in (
     "usr/bin/fakeroot", "usr/sbin/dropbear", "usr/lib/openssh/sftp-server"
 ):
@@ -1417,12 +1477,21 @@ exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
     -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE \\
     /usr/lib/openssh/sftp-server "$@"
 '''
-for relative in ("usr/lib/sftp-server", "usr/libexec/sftp-server"):
-    path = root / relative
+sftp_wrapper_paths = ("usr/lib/sftp-server", "usr/libexec/sftp-server")
+for relative in sftp_wrapper_paths:
+    safe_sandbox_path(relative, allow_leaf_symlink=True)
+sftp_server_resolved = container_resolved_path("usr/lib/openssh/sftp-server")
+if sftp_server_resolved.lstrip("/") in sftp_wrapper_paths:
+    raise SystemExit(
+        "Refusing SFTP wrapper recursion: /usr/lib/openssh/sftp-server resolves to "
+        f"{sftp_server_resolved}, which is replaced by the computeMCP SFTP wrapper"
+    )
+for relative in sftp_wrapper_paths:
+    path = safe_sandbox_path(relative, allow_leaf_symlink=True)
     if path.is_dir() and not path.is_symlink():
         raise SystemExit(f"Refusing SFTP wrapper over directory: {path}")
-    if path.is_symlink() or path.exists():
-        path.unlink()
+    if os.path.lexists(path):
+        os.unlink(path)
     write(relative, sftp_wrapper, 0o755)
 
 # The Dropbear port is a RUNTIME setting: baking it into the shared sandbox

@@ -2612,6 +2612,69 @@ def test_sftp_wrapper_unsets_fakeroot_env_and_preserves_arguments(tmp_path):
         assert key_name not in values, key_name
 
 
+def test_sftp_setup_rejects_symlinked_parent_without_unlinking_host_file(
+    tmp_path,
+):
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    outside = tmp_path / "outside"
+    (outside / "openssh").mkdir(parents=True)
+    _write_stub(outside / "openssh" / "sftp-server", "#!/bin/sh\nexit 0\n")
+    victim = outside / "sftp-server"
+    victim.write_text("host-victim\n", encoding="utf-8")
+    shutil.rmtree(sandbox / "usr/lib")
+    (sandbox / "usr/lib").symlink_to(outside, target_is_directory=True)
+    result, _, _ = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox
+    )
+    assert result.returncode != 0, (result.returncode, result.stderr)
+    assert "symlink" in result.stderr, result.stderr
+    assert victim.exists(), "host file behind symlinked parent was unlinked"
+    assert victim.read_text(encoding="utf-8") == "host-victim\n"
+
+
+def test_sftp_setup_replaces_leaf_symlink_without_touching_target(tmp_path):
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    outside = tmp_path / "outside-target"
+    outside.write_text("host-target\n", encoding="utf-8")
+    (sandbox / "usr/libexec").mkdir(parents=True, exist_ok=True)
+    leaf = sandbox / "usr/libexec/sftp-server"
+    leaf.symlink_to(outside)
+    result, sandbox, _ = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox
+    )
+    assert result.returncode == 0, result.stderr
+    assert not leaf.is_symlink()
+    assert leaf.is_file()
+    wrapper_text = leaf.read_text(encoding="utf-8")
+    assert "/usr/lib/openssh/sftp-server" in wrapper_text
+    assert outside.exists(), "leaf symlink target was removed"
+    assert outside.read_text(encoding="utf-8") == "host-target\n"
+
+    second, _, _ = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox
+    )
+    assert second.returncode == 0, second.stderr
+    assert leaf.read_text(encoding="utf-8") == wrapper_text
+
+
+def test_sftp_setup_rejects_wrapper_recursion(tmp_path):
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    original = sandbox / "usr/lib/sftp-server"
+    _write_stub(original, "#!/bin/sh\nexit 0\n")
+    openssh = sandbox / "usr/lib/openssh/sftp-server"
+    openssh.unlink()
+    openssh.symlink_to("../sftp-server")
+    result, _, _ = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox
+    )
+    assert result.returncode != 0, (result.returncode, result.stderr)
+    assert "recursion" in result.stderr, result.stderr
+    assert original.read_text(encoding="utf-8") == "#!/bin/sh\nexit 0\n"
+
+
 def test_apptainer_configure_rejects_invalid_ssh_user(tmp_path):
     result, _, _ = _run_apptainer_configure(tmp_path, "root", _free_port())
     assert result.returncode == 2, result
