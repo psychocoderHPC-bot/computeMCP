@@ -3445,6 +3445,84 @@ async def test_test_only_rate_limiter_uses_exact_request_snapshot(tmp_path):
     assert queue_limited.value.code == "rate_limited"
 
 
+async def test_confirm_association_rejects_stale_policy_and_source_revision(
+    tmp_path,
+):
+    env = make_v2_env(tmp_path / "env", raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-confirm-stale",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    assert "association_operator_confirmation_required" in draft.unresolved
+
+    raw = raw_without_hooks()
+    raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 7
+    stale_policy_snapshot = parse_config(raw).policy_snapshot
+    assert str(stale_policy_snapshot.revision) != str(env.snapshot.revision)
+    with pytest.raises(PolicyError) as stale_policy:
+        env.service.confirm_association(
+            draft.draft_id,
+            snapshot=stale_policy_snapshot,
+            now=env.clock.now() + 1,
+        )
+    assert stale_policy.value.code == "stale_policy"
+
+    changed_target = dataclasses.replace(
+        env.snapshot.config.targets["rosi"], user="changed-login"
+    )
+    changed_config = dataclasses.replace(
+        env.snapshot.config,
+        targets={**env.snapshot.config.targets, "rosi": changed_target},
+    )
+    stale_source_snapshot = dataclasses.replace(
+        env.snapshot, config=changed_config
+    )
+    with pytest.raises(PolicyError) as stale_source:
+        env.service.confirm_association(
+            draft.draft_id,
+            snapshot=stale_source_snapshot,
+            now=env.clock.now() + 2,
+        )
+    assert stale_source.value.code == "stale_policy"
+
+    unchanged = env.service.get(
+        "alpaka",
+        draft.draft_id,
+        snapshot=env.snapshot,
+        now=env.clock.now() + 3,
+    )
+    assert "association_operator_confirmation_required" in unchanged.unresolved
+    assert unchanged.digest == draft.digest
+    full = env.service.render_installer_artifacts(
+        unchanged,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now() + 3,
+    )
+    assert full.installer is None
+
+    confirmed = env.service.confirm_association(
+        draft.draft_id,
+        snapshot=env.snapshot,
+        now=env.clock.now() + 4,
+    )
+    assert "association_operator_confirmation_required" not in confirmed.unresolved
+    revision_obj, artifacts = env.service.export_artifacts(
+        draft.draft_id,
+        source_target="rosi",
+        snapshot=env.snapshot,
+        now=env.clock.now() + 5,
+    )
+    assert revision_obj.digest == confirmed.digest
+    assert artifacts.installer is not None
+
+
 async def test_container_capabilities_still_require_test_only_gates(tmp_path):
     env = make_v2_env(tmp_path, capabilities=frozenset({"TEST_ONLY"}))
     result = await env.service.test_queue(

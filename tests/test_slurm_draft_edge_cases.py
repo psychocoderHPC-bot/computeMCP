@@ -493,6 +493,209 @@ async def test_failed_index_write_leaves_no_unrecovered_orphan(
     assert len(store._load_index("alpaka")) == 2
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"nodes": 2},
+        {"gpus-per-node": 3},
+        {"cpus-per-node": 25},
+        {"mem-per-node": "150001M"},
+    ],
+)
+async def test_draft_create_rejects_out_of_bounds_override_with_blocker(
+    tmp_path, overrides
+):
+    env = d.make_v2_env(
+        tmp_path / next(iter(overrides)),
+        raw=d.raw_without_hooks(),
+    )
+    with pytest.raises(PolicyError) as invalid:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-oob",
+            association={"account": "project123", "qos": "normal"},
+            overrides=overrides,
+            now=env.clock.now(),
+        )
+    assert invalid.value.code == "plan_invalid"
+    assert env.service.list_drafts("alpaka", now=env.clock.now()) == ()
+
+
+async def test_confirm_association_preserves_validation_and_untested_shapes(
+    tmp_path,
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-confirm-validation",
+        association={"account": "project123", "qos": "normal"},
+        walltime="00:30:00",
+        now=env.clock.now(),
+    )
+    confirmed = env.service.confirm_association(
+        draft.draft_id,
+        snapshot=env.snapshot,
+        now=env.clock.now() + 1,
+    )
+    report = confirmed.artifacts.report
+    assert "syntax=ok (isolated candidate config accepted by real loader)" in report
+    assert "plan_preview=ok" in report
+    assert "default_plan=ok" in report
+    assert "untested: nodes=1,gpus=1,cpus=12,memory_mib=75000,time_minutes=60" in report
+
+
+async def test_confirm_association_revalidates_before_promotion(tmp_path):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-confirm-fail",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+
+    def fail_plan(**kwargs):
+        raise draft_module.PlanInvalid("forced validation failure")
+
+    original = draft_module._resolve_candidate_plan
+    draft_module._resolve_candidate_plan = fail_plan
+    try:
+        with pytest.raises(PolicyError) as failed:
+            env.service.confirm_association(
+                draft.draft_id,
+                snapshot=env.snapshot,
+                now=env.clock.now() + 1,
+            )
+    finally:
+        draft_module._resolve_candidate_plan = original
+    assert failed.value.code == "plan_invalid"
+    unchanged = env.service.get(
+        "alpaka",
+        draft.draft_id,
+        snapshot=env.snapshot,
+        now=env.clock.now() + 2,
+    )
+    assert "association_operator_confirmation_required" in unchanged.unresolved
+    full = env.service.render_installer_artifacts(
+        unchanged,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now() + 2,
+    )
+    assert full.installer is None
+
+
+async def test_confirm_association_keeps_incomplete_validation_error(tmp_path):
+    def handler(target, request):
+        if request.kind == "discover_partitions":
+            record = d.node_record(
+                "gpu-v100-int", **d.PARTITION_NODES["gpu-v100-int"]
+            )
+            record["memory_mib"] = None
+            return d.result([record])
+        return d.result([])
+
+    env = d.make_v2_env(
+        tmp_path / "env", raw=d.raw_without_hooks(), handler=handler
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-confirm-incomplete",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    assert "missing_memory" in draft.unresolved
+
+    def fail_plan(**kwargs):
+        raise draft_module.PlanInvalid("forced validation failure")
+
+    original = draft_module._resolve_candidate_plan
+    draft_module._resolve_candidate_plan = fail_plan
+    try:
+        confirmed = env.service.confirm_association(
+            draft.draft_id,
+            snapshot=env.snapshot,
+            now=env.clock.now() + 1,
+        )
+    finally:
+        draft_module._resolve_candidate_plan = original
+    assert confirmed.status == "incomplete"
+    assert "missing_memory" in confirmed.unresolved
+    assert "offline_validation=incomplete" in confirmed.artifacts.report
+    assert confirmed.artifacts.installer is None
+
+
+async def test_validate_offline_distinguishes_syntax_load_and_plan_errors(
+    tmp_path, monkeypatch
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-syntax",
+        now=env.clock.now(),
+    )
+    original = draft_module._resolve_candidate_plan
+
+    def invalid_toml(**kwargs):
+        kwargs["fragment_text"] = "not = ["
+        return original(**kwargs)
+
+    monkeypatch.setattr(draft_module, "_resolve_candidate_plan", invalid_toml)
+    toml_validation = await env.service.validate_offline(
+        draft,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert toml_validation["syntax_ok"] is False
+    assert toml_validation["plan_valid"] is False
+    assert toml_validation["issues"] == ["plan_invalid"]
+
+    def loader_failure(path):
+        raise draft_module.ConfigError("candidate loader rejected config")
+
+    monkeypatch.setattr(draft_module, "_resolve_candidate_plan", original)
+    monkeypatch.setattr(draft_module, "load_config", loader_failure)
+    loader_validation = await env.service.validate_offline(
+        draft,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert loader_validation["syntax_ok"] is False
+    assert loader_validation["plan_valid"] is False
+    assert loader_validation["issues"] == ["plan_invalid"]
+
+    def semantic_failure(**kwargs):
+        raise draft_module.PlanInvalid("override 'nodes' is out of range")
+
+    monkeypatch.setattr(draft_module, "_resolve_candidate_plan", semantic_failure)
+    semantic_validation = await env.service.validate_offline(
+        draft,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert semantic_validation["syntax_ok"] is True
+    assert semantic_validation["plan_valid"] is False
+    assert semantic_validation["issues"] == ["plan_invalid"]
+
+
 def test_validate_sbatch_test_request_rejects_trailing_newline_draft_id():
     with pytest.raises(PolicyError) as invalid:
         validate_sbatch_test_request(
