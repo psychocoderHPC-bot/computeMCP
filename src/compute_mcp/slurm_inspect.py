@@ -1374,9 +1374,9 @@ def _record_authorized_for_job_inspect(
             operation="use",
         ):
             return False
+        if not environment_matches:
+            return False
         if not operator_request:
-            if not environment_matches:
-                return False
             direct_visible = _record_visible(
                 target_policy,
                 client_policy,

@@ -1470,8 +1470,30 @@ async def test_job_scoped_env_allows_preset_owner_and_admin_filters(
             environment="development",
             now=clock.now(),
         )
+    with pytest.raises(PolicyError) as admin_preset_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "accounting",
+            job_id=owner_rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as admin_preset_diag_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "operator",
+            "rosi",
+            "diagnose",
+            job_id=owner_rec.job_id,
+            environment="benchmark",
+            now=clock.now(),
+        )
     assert owner_denied.value.code == "not_found"
     assert admin_denied.value.code == "not_found"
+    assert admin_preset_denied.value.code == "not_found"
+    assert admin_preset_diag_denied.value.code == "not_found"
     assert len(transport.calls) == calls
 
 
