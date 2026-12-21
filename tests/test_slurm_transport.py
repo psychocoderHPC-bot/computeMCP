@@ -183,6 +183,7 @@ def _managed_settings_for_storage(
         "COMPUTEMCP_BUILD_HELPER_REVISION": build_helper_revision(),
         "COMPUTEMCP_GPU_VENDORS": "",
         "COMPUTEMCP_NODES": "1",
+        "COMPUTEMCP_MAX_NODES": "1",
         "COMPUTEMCP_CPUS_PER_NODE": "24",
         "COMPUTEMCP_GPUS_PER_NODE": "1",
         "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",

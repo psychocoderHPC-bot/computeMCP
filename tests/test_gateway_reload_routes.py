@@ -498,6 +498,88 @@ async def test_inherited_route_reload_still_recovers_connected_environment(
         await gw.stop()
 
 
+async def test_inherited_bundle_reload_still_recovers_connected_environment(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    runtime, tunnel = _attach_connected_env(gw)
+    dials = []
+
+    async def fake_ensure(name):
+        dials.append(name)
+        return gw.runtimes[name]
+
+    monkeypatch.setattr(gw, "ensure_connected", fake_ensure)
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["bundle"]["deploy-dir"] = "/srv/other"
+    try:
+        report = await gw.apply_config(parse_config(changed))
+        assert "host.idle" in report["changed"], report
+        assert tunnel.stopped is True
+        assert runtime.state == "disconnected"
+        assert runtime.needs_refresh is True
+        assert runtime.recoverable is True
+        assert runtime.route_invalidated_by_reload is True
+        assert runtime.applied_target.bundle.deploy_dir == "/srv/other"
+        await gw._recover_tunnels_once()
+        task = runtime.recovery_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5.0)
+        assert dials == ["host.idle"]
+    finally:
+        await gw.stop()
+
+
+async def test_reload_teardown_holds_all_cleaned_target_locks(
+    tmp_path, monkeypatch
+):
+    raw = _user_environment_raw()
+    gw = Gateway(parse_config(copy.deepcopy(raw)), state_root=tmp_path / "state")
+    idle_runtime = gw.runtimes["host.idle"]
+    changed = copy.deepcopy(raw)
+    changed["targets"]["host"]["container"]["cpus"] = 1
+
+    async def no_close(name):
+        return None
+
+    monkeypatch.setattr(gw, "_run_close_command", no_close)
+    teardowns = []
+    original_teardown = gw._teardown_target_connection
+
+    async def spy_teardown(name, runtime, old_tunnel, *, reason):
+        teardowns.append((name, gw._lock(name).locked()))
+        await original_teardown(name, runtime, old_tunnel, reason=reason)
+
+    monkeypatch.setattr(gw, "_teardown_target_connection", spy_teardown)
+    host_lock = gw._lock("host")
+    await host_lock.acquire()
+    try:
+        reload_task = asyncio.create_task(
+            gw.apply_config(parse_config(changed))
+        )
+        await asyncio.sleep(0)
+        assert not reload_task.done()
+        # The idle inherited environment becomes live while apply_config waits
+        # for the base target lock.
+        _attach_connected_env(gw)
+        host_lock.release()
+        report = await asyncio.wait_for(reload_task, timeout=5.0)
+        cleaned = [
+            name
+            for name in ("host", "host.idle")
+            if name in report["changed"]
+        ]
+        assert "host.idle" in cleaned, report
+        assert sorted(name for name, _ in teardowns) == sorted(cleaned)
+        assert all(locked for _name, locked in teardowns), teardowns
+        assert idle_runtime.state == "connected"
+    finally:
+        if host_lock.locked():
+            host_lock.release()
+        await gw.stop()
+
+
 async def test_explicit_environment_change_on_inactive_env_reconciles_without_start(
     tmp_path, monkeypatch
 ):

@@ -152,3 +152,49 @@ def test_resolver_rejects_non_canonical_unprofiled_target():
             PlanInput(principal="A", target="native"),
             mode="preview",
         )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--partition=gpu\x00", "--parsable"),
+        ("--partition=gpu\n", "--parsable"),
+        ("--partition=gpu\t", "--parsable"),
+        ("--partition=gpu\x1b", "--parsable"),
+        ("--partition=gpu\x7f", "--parsable"),
+        ("--constraint", "--parsable"),
+        ("--constraint=", "--parsable"),
+        ("--exclusive=true", "--parsable"),
+        ("--parsable=1",),
+        ("--test-only=1",),
+        ("--partition=bad/name", "--parsable"),
+        ("--account=bad name", "--parsable"),
+        ("--constraint=gpu;evil", "--parsable"),
+        ("--partition=" + "a" * 129, "--parsable"),
+        ("--time=" + "1" * 513, "--parsable"),
+        ("--" + "a" * 65 + "=1", "--parsable"),
+        ("--foo-plugin=x", "--parsable"),
+    ],
+)
+def test_validate_argv_mirrors_helper_token_contract(argv):
+    from compute_mcp import slurm_policy as policy_module
+
+    with pytest.raises(policy_module.PlanInvalid):
+        policy_module._validate_argv(argv, stage="sbatch", mode="submit")
+
+
+def test_validate_argv_accepts_helper_flag_and_value_contract():
+    from compute_mcp import slurm_policy as policy_module
+
+    policy_module._validate_argv(
+        (
+            "--partition=gpu-v100",
+            "--account=proj_1",
+            "--exclusive",
+            "--constraint=gpu&test:v100[0-1],debug",
+            "--parsable",
+        ),
+        stage="sbatch",
+        mode="submit",
+        managed=True,
+    )

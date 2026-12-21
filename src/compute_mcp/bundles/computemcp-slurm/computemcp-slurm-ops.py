@@ -3433,7 +3433,9 @@ def _verify_submit_constraints(options, constraints, fields):
         "COMPUTEMCP_GPUS_PER_NODE": str(constraints["gpus_per_node"]),
         "COMPUTEMCP_MEMORY_PER_NODE_MIB": str(constraints["mem_mib_per_node"]),
     }
-    _validate_submit_settings_match(options, resource_settings, fields)
+    _validate_submit_settings_match(
+        options, resource_settings, fields, require_max_nodes=False
+    )
 
 
 def _validate_submit_render_args(argv, settings):
@@ -3826,6 +3828,82 @@ def _v2_safe_path(value, code="invalid_settings"):
     return _validate_managed_path(value, code)
 
 
+def _validate_v2_host_home(value):
+    """Validate a canonical host_home path or ``$HOME``/``~`` spelling."""
+    if not isinstance(value, str) or not value:
+        raise RequestRejected("invalid_settings")
+    if len(value) > 1024:
+        raise RequestRejected("invalid_settings")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise RequestRejected("invalid_settings")
+    root = None
+    if value == "$HOME" or value.startswith("$HOME/"):
+        root = "$HOME"
+    elif value == "~" or value.startswith("~/"):
+        root = "~"
+    if root is not None:
+        suffix = value[len(root):]
+        if suffix:
+            if suffix.endswith("//"):
+                raise RequestRejected("invalid_settings")
+            if suffix.endswith("/"):
+                suffix = suffix[:-1]
+                if not suffix:
+                    return root
+            if (
+                not suffix.startswith("/")
+                or not _MANAGED_PATH_RE.match(suffix)
+            ):
+                raise RequestRejected("invalid_settings")
+            parts = suffix.split("/")[1:]
+            if any(part in ("", ".", "..") for part in parts):
+                raise RequestRejected("invalid_settings")
+        return root + suffix
+    normalized = value
+    if normalized != "/":
+        if normalized.endswith("//"):
+            raise RequestRejected("invalid_settings")
+        if normalized.endswith("/"):
+            normalized = normalized[:-1]
+    if (
+        not normalized.startswith("/")
+        or not _MANAGED_PATH_RE.match(normalized)
+    ):
+        raise RequestRejected("invalid_settings")
+    if normalized == "/":
+        return normalized
+    if "//" in normalized:
+        raise RequestRejected("invalid_settings")
+    if any(
+        part in ("", ".", "..")
+        for part in normalized.split("/")[1:]
+    ):
+        raise RequestRejected("invalid_settings")
+    return normalized
+
+
+def _v2_compare_path(path):
+    if path == "~":
+        return "$HOME"
+    if path.startswith("~/"):
+        return "$HOME/" + path[2:]
+    return path
+
+
+def _v2_path_contains(ancestor, path):
+    base = _v2_compare_path(ancestor)
+    candidate = _v2_compare_path(path)
+    if base == "/":
+        return candidate.startswith("/")
+    return candidate == base or candidate.startswith(base + "/")
+
+
+def _v2_paths_overlap(first, second):
+    return _v2_path_contains(first, second) or _v2_path_contains(
+        second, first
+    )
+
+
 def _validate_v2_settings(settings):
     """Validate the complete queue-local environment deployment identity."""
     for key in _V2_IDENTITY_KEYS:
@@ -3922,27 +4000,47 @@ def _validate_v2_settings(settings):
     if not home_base:
         raise RequestRejected("invalid_settings")
     home_base = _v2_safe_path(home_base)
+    writable_root = "%s/writable/%s" % (environment_dir, generation)
+    default_state_dir = "%s/%s/state" % (storage_root, system)
+    default_deploy_dir = "%s/bundle" % storage_root
     forbidden_paths = [
         ("storage-root", storage_root),
         ("environment", environment_dir),
         ("image", image_dir),
-        ("writable", "%s/writable/%s" % (environment_dir, generation)),
-        ("state", "%s/%s/state" % (storage_root, system)),
-        ("deploy", "%s/bundle" % storage_root),
+        ("writable", writable_root),
+        ("state", default_state_dir),
+        ("deploy", default_deploy_dir),
     ]
     state_dir_setting = settings.get("COMPUTEMCP_STATE_DIR", "")
+    state_dir = ""
     if state_dir_setting:
-        forbidden_paths.append(
-            ("state", _v2_safe_path(state_dir_setting))
-        )
-
-    def _contains(base, path):
-        if base == "/":
-            return path.startswith("/")
-        return path == base or path.startswith(base + "/")
-
+        state_dir = _v2_safe_path(state_dir_setting)
+        if _v2_paths_overlap(
+            home_base, state_dir
+        ) or _v2_paths_overlap(home_base, default_state_dir):
+            raise RequestRejected("invalid_settings")
+        for forbidden in (
+            environment_dir,
+            image_dir,
+            writable_root,
+            default_deploy_dir,
+        ):
+            if _v2_paths_overlap(state_dir, forbidden):
+                raise RequestRejected("invalid_settings")
+        # An explicit state directory may live under storage-root (the default
+        # layout), but it must not contain the storage root itself.
+        if _v2_path_contains(state_dir, storage_root):
+            raise RequestRejected("invalid_settings")
+    host_home = settings.get("COMPUTEMCP_HOST_HOME", "")
+    if host_home:
+        host_home = _validate_v2_host_home(host_home)
+        for _label, forbidden in forbidden_paths:
+            if _v2_paths_overlap(host_home, forbidden):
+                raise RequestRejected("invalid_settings")
+        if state_dir and _v2_paths_overlap(host_home, state_dir):
+            raise RequestRejected("invalid_settings")
     for _label, forbidden in forbidden_paths:
-        if _contains(home_base, forbidden) or _contains(forbidden, home_base):
+        if _v2_paths_overlap(home_base, forbidden):
             raise RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
@@ -4236,7 +4334,9 @@ def _submit_tasks_per_node(options, nodes):
     return 1, nodes
 
 
-def _validate_submit_settings_match(options, settings, fields):
+def _validate_submit_settings_match(
+    options, settings, fields, *, require_max_nodes=True
+):
     def _expected_int(key, code="constraint_mismatch"):
         value = settings.get(key)
         if not isinstance(value, str) or not re.match(r"^[0-9]{1,12}$", value):
@@ -4248,8 +4348,9 @@ def _validate_submit_settings_match(options, settings, fields):
         raise RequestRejected("constraint_mismatch")
     if _expected_int("COMPUTEMCP_NODES") != nodes:
         raise RequestRejected("constraint_mismatch")
-    if "COMPUTEMCP_MAX_NODES" in settings:
-        if nodes > _expected_int("COMPUTEMCP_MAX_NODES"):
+    if require_max_nodes or "COMPUTEMCP_MAX_NODES" in settings:
+        max_nodes = _expected_int("COMPUTEMCP_MAX_NODES")
+        if nodes > max_nodes:
             raise RequestRejected("constraint_mismatch")
     tasks_per_node, total_tasks = _submit_tasks_per_node(options, nodes)
 
@@ -4379,16 +4480,32 @@ def _expected_bound_script(settings_path):
 
 def _ensure_state_dir(state_dir):
     path = _validate_managed_path(state_dir)
-    try:
-        os.makedirs(path, mode=0o700, exist_ok=True)
+    owner_uid = os.getuid()
+
+    def _check_existing():
         try:
-            os.chmod(path, 0o700)
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
         except OSError:
-            pass
+            raise RequestRejected("state_dir_invalid")
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RequestRejected("state_dir_invalid")
+        if st.st_uid != owner_uid:
+            raise RequestRejected("state_dir_invalid")
+        return True
+
+    if not _check_existing():
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        except OSError:
+            raise RequestRejected("state_dir_invalid")
+        if not _check_existing():
+            raise RequestRejected("state_dir_invalid")
+    try:
+        os.chmod(path, 0o700)
     except OSError:
-        raise RequestRejected("state_dir_invalid")
-    if os.path.islink(path) or not os.path.isdir(path):
-        raise RequestRejected("state_dir_invalid")
+        pass
     return path
 
 
@@ -4546,6 +4663,9 @@ def _parse_frozen_settings_text(text, managed_job_id):
 def _compare_frozen_settings(frozen, expected_settings):
     for key in ("COMPUTEMCP_PROVISION_ENV", "COMPUTEMCP_COMPUTE_PROVISION_ENV"):
         if frozen.get(key, "") != expected_settings.get(key, ""):
+            raise RequestRejected("settings_mismatch")
+    for key in MANAGED_SETTINGS_REQUIRED:
+        if key in expected_settings and key not in frozen:
             raise RequestRejected("settings_mismatch")
     for key, value in frozen.items():
         # HOST_HOME is resolved per job by provision.sh from HOME_BASE and the

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import errno
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -176,11 +177,21 @@ async def test_inspector_cursor_cap_marker_fails_draft_closed(tmp_path):
 async def test_root_home_base_collision_is_detected(tmp_path):
     raw = copy.deepcopy(d.raw_without_hooks())
     foreign = copy.deepcopy(raw["targets"]["rosi"])
-    foreign["home_base"] = "/"
     raw["targets"]["foreign-root"] = foreign
     env = d.make_v2_env(tmp_path / "root-collision", raw=raw)
-    draft = await env.service.create(
+    # Model a pre-existing/runtime snapshot target whose root home_base would
+    # now be rejected at config load; draft collision handling must still
+    # detect it defensively without naming the foreign target.
+    targets = dict(env.snapshot.config.targets)
+    targets["foreign-root"] = dataclasses.replace(
+        targets["foreign-root"], home_base="/"
+    )
+    snapshot = dataclasses.replace(
         env.snapshot,
+        config=dataclasses.replace(env.snapshot.config, targets=targets),
+    )
+    draft = await env.service.create(
+        snapshot,
         "alpaka",
         "rosi",
         "q-v100",
@@ -779,5 +790,119 @@ async def test_draft_preview_rejects_noncanonical_or_inconsistent_walltime(
             principal="alpaka",
             snapshot=env.snapshot,
             now=env.clock.now(),
+        )
+    assert invalid.value.code == "invalid_request"
+
+
+def test_toml_quote_escapes_delete_character():
+    quoted = draft_module._toml_quote("a\x7fb")
+    assert quoted == '"a\\u007fb"'
+    rendered = draft_module._render_generic_toml({"value": "a\x7fb"})
+    assert "\\u007f" in rendered
+    assert tomllib.loads(rendered) == {"value": "a\x7fb"}
+
+
+async def test_non_default_target_scalars_preserved_in_draft_fragment(tmp_path):
+    raw = d.raw_without_hooks()
+    target_raw = raw["targets"]["rosi"]
+    target_raw["connect_backoff_initial"] = 30.0
+    target_raw["connect_backoff_max"] = 300.0
+    target_raw["agent"] = [{"agent": "opencode", "model": "test-model"}]
+    target_raw["close_command_timeout"] = 45.0
+    target_raw["connect_command_timeout"] = 55.0
+    env = d.make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-scalars",
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    rendered = parsed["targets"]["rosi-scalars"]
+    assert rendered["connect_backoff_initial"] == 30.0
+    assert rendered["connect_backoff_max"] == 300.0
+    assert rendered["agent"] == [{"agent": "opencode", "model": "test-model"}]
+    assert rendered["close_command_timeout"] == 45.0
+    assert rendered["connect_command_timeout"] == 55.0
+
+    policy = env.snapshot.targets["rosi"]
+    source_target = env.snapshot.config.targets["rosi"]
+    for field, value in (
+        ("connect_backoff_initial", 31.0),
+        ("connect_backoff_max", 301.0),
+        ("agent", (("opencode", "other-model"),)),
+        ("close_command_timeout", 46.0),
+        ("connect_command_timeout", 56.0),
+    ):
+        changed = dataclasses.replace(source_target, **{field: value})
+        assert (
+            draft_module._source_revision_for(changed, policy)
+            != draft.source_revision
+        )
+
+
+async def test_non_default_route_control_preserved_in_draft_fragment(tmp_path):
+    raw = d.raw_without_hooks()
+    raw["targets"]["rosi"]["route_control"] = "operator"
+    env = d.make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-route",
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    assert parsed["targets"]["rosi-route"]["route_control"] == "operator"
+
+
+async def test_draft_drops_manual_mem_per_gpu_for_injected_memory_mapping(
+    tmp_path,
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    target = env.snapshot.config.targets["rosi"]
+    stage = dataclasses.replace(
+        target.slurm.sbatch,
+        options={**target.slurm.sbatch.options, "mem-per-gpu": "8G"},
+    )
+    modified_target = dataclasses.replace(
+        target, slurm=dataclasses.replace(target.slurm, sbatch=stage)
+    )
+    modified_config = dataclasses.replace(
+        env.snapshot.config,
+        targets={**env.snapshot.config.targets, "rosi": modified_target},
+    )
+    snapshot = dataclasses.replace(env.snapshot, config=modified_config)
+    draft = await env.service.create(
+        snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-mem",
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    sbatch = parsed["targets"]["rosi-mem"]["slurm"]["sbatch"]
+    assert "mem-per-gpu" not in sbatch
+    assert sbatch["mapping"]["memory-per-node"] == "mem"
+    assert draft_module._clean_stage_options(
+        {"mem": "2G", "mem-per-gpu": "8G"}
+    ) == {}
+
+
+@pytest.mark.parametrize("now", [10**400, 1e20, -1e20])
+async def test_out_of_range_now_rejected_as_invalid_request(tmp_path, now):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    with pytest.raises(PolicyError) as invalid:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-bad-now",
+            now=now,
         )
     assert invalid.value.code == "invalid_request"

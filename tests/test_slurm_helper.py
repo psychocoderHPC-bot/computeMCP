@@ -220,8 +220,13 @@ if [ "$ACTION" = prepare ]; then
   SETTINGS="$STATE/srun-$SYSTEM.settings"
   {
     printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_SYSTEM=%q\n' "$SYSTEM"
+    printf 'export COMPUTEMCP_STORAGE_ROOT=%q\n' "${COMPUTEMCP_STORAGE_ROOT:?}"
     printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
     printf 'export COMPUTEMCP_STATE_DIR=%q\n' "$STATE"
+    printf 'export COMPUTEMCP_JOB_KIND=%q\n' "${COMPUTEMCP_JOB_KIND:?}"
+    printf 'export COMPUTEMCP_ROOT_MODE=%q\n' "${COMPUTEMCP_ROOT_MODE:?}"
+    printf 'export COMPUTEMCP_CONTAINER_RUNTIME=%q\n' "${COMPUTEMCP_CONTAINER_RUNTIME:?}"
     printf 'export COMPUTEMCP_CPUS_PER_NODE=%q\n' "${COMPUTEMCP_CPUS_PER_NODE:-}"
     printf 'export COMPUTEMCP_PROVISION_ENV=%q\n' "${COMPUTEMCP_PROVISION_ENV:-}"
     printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
@@ -2941,6 +2946,117 @@ def test_submit_rejects_invalid_managed_binding_before_prepare(
     assert scheduler.provision_entries() == []
 
 
+def test_v2_settings_reject_state_dir_and_host_home_overlaps(scheduler):
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location("v2_layout_ops", str(HELPER))
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    base = request["settings"]
+    storage = base["COMPUTEMCP_STORAGE_ROOT"]
+    environment_dir = base["COMPUTEMCP_ENVIRONMENT_DIR"]
+    image_dir = base["COMPUTEMCP_IMAGE_DIR"]
+    generation = Path(image_dir).name
+    writable_root = str(Path(environment_dir) / "writable" / generation)
+    deploy_dir = str(Path(storage) / "bundle")
+    default_state = str(Path(storage) / "rosi" / "state")
+
+    def rejected(settings):
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._validate_v2_settings(settings)
+        assert excinfo.value.code == "invalid_settings"
+
+    # The default valid layout and disjoint optional paths stay accepted.
+    module._validate_v2_settings(dict(base))
+    for host_home in (
+        "/scratch/host-home",
+        "/scratch/host-home/",
+        "$HOME/computemcp/home",
+        "~/computemcp/home",
+    ):
+        valid = dict(base)
+        valid["COMPUTEMCP_HOST_HOME"] = host_home
+        module._validate_v2_settings(valid)
+    valid = dict(base)
+    valid["COMPUTEMCP_STATE_DIR"] = "/scratch/operator/custom-state/job-1"
+    module._validate_v2_settings(valid)
+    valid_host = dict(base)
+    valid_host["COMPUTEMCP_HOST_HOME"] = "/scratch/host-home"
+    module._validate_v2_settings(valid_host)
+
+    # Explicit state directories may live under storage-root but must not
+    # overlap environment/image/writable/deploy/home trees or contain storage.
+    bad_states = (
+        storage,
+        str(Path(storage).parent),
+        deploy_dir,
+        environment_dir,
+        image_dir,
+        writable_root,
+        base["COMPUTEMCP_HOME_BASE"] + "/state",
+    )
+    for bad_state in bad_states:
+        forged = dict(base)
+        forged["COMPUTEMCP_STATE_DIR"] = bad_state
+        rejected(forged)
+    custom_state = "/scratch/operator/custom-state/job-1"
+    custom_base = dict(base)
+    custom_base["COMPUTEMCP_STATE_DIR"] = custom_state
+    module._validate_v2_settings(custom_base)
+    forged_host = dict(custom_base)
+    forged_host["COMPUTEMCP_HOST_HOME"] = custom_state + "/home"
+    rejected(forged_host)
+
+    # Host-home spellings are canonicalized and validated like bundle.py.
+    for bad_host in (
+        "relative/home",
+        "/scratch/../home",
+        "/scratch/./home",
+        "/scratch//home",
+        "/scratch/home//",
+        "/scratch/$HOME",
+        "/scratch/home\n",
+    ):
+        forged = dict(base)
+        forged["COMPUTEMCP_HOST_HOME"] = bad_host
+        rejected(forged)
+    for bad_host in (
+        storage,
+        environment_dir,
+        image_dir,
+        writable_root,
+        deploy_dir,
+        default_state + "/agent",
+    ):
+        forged = dict(base)
+        forged["COMPUTEMCP_HOST_HOME"] = bad_host
+        rejected(forged)
+
+
+def test_submit_rejects_host_home_overlap_before_prepare(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["settings"]["COMPUTEMCP_HOST_HOME"] = request["settings"][
+        "COMPUTEMCP_ENVIRONMENT_DIR"
+    ]
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "invalid_settings", result
+    assert scheduler.invocations() == []
+    assert scheduler.provision_entries() == []
+
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["settings"]["COMPUTEMCP_HOST_HOME"] = (
+        request["settings"]["COMPUTEMCP_STORAGE_ROOT"] + "-host-home"
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+
+
 def test_attach_and_detach_use_frozen_settings_without_rebuilding(scheduler):
     scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
     request = submit_request()
@@ -4945,6 +5061,116 @@ def test_pol14_attach_detach_verify_frozen_settings_and_reject_hooks(scheduler):
         "attach",
         "detach",
     ]
+
+
+def test_frozen_settings_require_protected_keys(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+
+    settings_path = Path(request["settings_path"])
+    lines = settings_path.read_text(encoding="utf-8").splitlines(
+        keepends=True
+    )
+    filtered = [
+        line
+        for line in lines
+        if not line.startswith("export COMPUTEMCP_ROOT_MODE=")
+    ]
+    assert len(filtered) == len(lines) - 1
+    settings_path.write_text("".join(filtered), encoding="utf-8")
+    settings_path.chmod(0o600)
+
+    _proc, result = scheduler.call(
+        {
+            "protocol_version": 1,
+            "request_id": "attach-missing-root-mode",
+            "op": "ATTACH",
+            "plan_digest": PLAN_DIGEST,
+            "managed_job_id": "job-1",
+            "scheduler_id": "9001",
+            "rounded_walltime_minutes": None,
+            "settings": copy.deepcopy(request["settings"]),
+            "settings_path": request["settings_path"],
+            "timeout_s": 10,
+        }
+    )
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare"
+    ]
+
+
+def test_submit_requires_max_nodes(scheduler):
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    del request["settings"]["COMPUTEMCP_MAX_NODES"]
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_ensure_state_dir_rejects_unsafe_paths_before_mutation(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+
+    target = tmp_path / "state-target"
+    target.mkdir()
+    target.chmod(0o755)
+    link = tmp_path / "state-link"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(module.RequestRejected) as exc:
+        module._ensure_state_dir(str(link))
+    assert exc.value.code == "state_dir_invalid"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert link.is_symlink()
+
+    regular = tmp_path / "state-file"
+    regular.write_text("not a directory", encoding="utf-8")
+    regular.chmod(0o644)
+    with pytest.raises(module.RequestRejected) as exc:
+        module._ensure_state_dir(str(regular))
+    assert exc.value.code == "state_dir_invalid"
+    assert stat.S_IMODE(regular.stat().st_mode) == 0o644
+
+    foreign = tmp_path / "state-foreign"
+    foreign.mkdir()
+    foreign.chmod(0o755)
+    original_lstat = module.os.lstat
+    original_makedirs = module.os.makedirs
+    original_chmod = module.os.chmod
+    mutations = []
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o755
+        st_uid = os.getuid() + 12345
+
+    def fake_lstat(path, *args, **kwargs):
+        if str(path) == str(foreign):
+            return FakeStat()
+        return original_lstat(path, *args, **kwargs)
+
+    def fake_makedirs(path, *args, **kwargs):
+        mutations.append(("makedirs", str(path)))
+        return original_makedirs(path, *args, **kwargs)
+
+    def fake_chmod(path, *args, **kwargs):
+        mutations.append(("chmod", str(path)))
+        return original_chmod(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    monkeypatch.setattr(module.os, "makedirs", fake_makedirs)
+    monkeypatch.setattr(module.os, "chmod", fake_chmod)
+    with pytest.raises(module.RequestRejected) as exc:
+        module._ensure_state_dir(str(foreign))
+    assert exc.value.code == "state_dir_invalid"
+    assert mutations == []
+    assert stat.S_IMODE(foreign.stat().st_mode) == 0o755
 
 
 def test_slm11_tools_dir_owner_and_write_bits_fail_closed(

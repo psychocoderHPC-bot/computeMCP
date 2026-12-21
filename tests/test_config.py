@@ -513,9 +513,9 @@ def test_bad_host_key_fingerprint_rejected():
         parse_config(raw)
 
 
-def test_host_key_check_defaults_on():
+def test_host_key_check_defaults_off():
     cfg = parse_config(base_raw())
-    assert cfg.targets["hal"].host_key_check == "on"
+    assert cfg.targets["hal"].host_key_check == "off"
 
 
 def test_host_key_check_off_without_pin_is_valid():
@@ -1019,6 +1019,106 @@ def test_load_tokens_malformed_wrapped_as_config_error(tmp_path):
     tok.write_text("[tokens\nbroken")
     with pytest.raises(ConfigError, match="malformed token file"):
         load_tokens(tok)
+
+
+def test_load_tokens_invalid_utf8_wrapped_as_config_error(tmp_path):
+    tok = tmp_path / "tokens.toml"
+    tok.write_bytes(b"\xff\xfe[tokens]\nci = \"secret\"\n")
+    with pytest.raises(ConfigError, match="malformed token file"):
+        load_tokens(tok)
+
+
+def test_load_tokens_flat_file_with_client_id_tokens(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text('tokens = "flat-secret"\n')
+    assert load_tokens(tok) == {"tokens": "flat-secret"}
+    raw = base_raw()
+    raw["clients"] = {"tokens": {"access": {"hal": {"max-jobs": 1}}}}
+    cfg = parse_config(raw, token_file=str(tok))
+    assert cfg.clients["tokens"].token_sha256 == hash_token("flat-secret")
+
+
+def test_append_token_hash_treats_flat_client_id_tokens_as_root(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text('tokens = "old-secret"\n')
+    from compute_mcp.config import append_token_hash
+
+    append_token_hash(tok, "other", "new-secret")
+    parsed = tomllib.loads(tok.read_text())
+    assert parsed["tokens"] == "old-secret"
+    assert parsed["other"] == hash_token("new-secret")
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:",
+        "sha256:" + "a" * 63,
+        "sha256:" + "a" * 65,
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "SHA256:" + "a" * 64,
+        "md5:" + "a" * 64,
+    ],
+)
+def test_malformed_inline_token_hash_rejected(bad_hash):
+    raw = base_raw()
+    raw["clients"] = {
+        "a": {"token_hash": bad_hash, "access": {"hal": {"max-jobs": 1}}}
+    }
+    with pytest.raises(ConfigError, match="token_hash must be"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:",
+        "sha256:" + "a" * 63,
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "SHA256:" + "a" * 64,
+    ],
+)
+def test_malformed_file_token_hash_rejected(tmp_path, bad_hash):
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(f'[tokens]\na = "{bad_hash}"\n')
+    raw = base_raw()
+    raw["clients"] = {"a": {"access": {"hal": {"max-jobs": 1}}}}
+    with pytest.raises(ConfigError, match="token hash for 'a'"):
+        parse_config(raw, token_file=str(tok))
+
+
+def test_canonical_inline_token_hash_and_duplicate_detected():
+    from compute_mcp.auth import hash_token
+
+    raw = base_raw()
+    digest = hash_token("SAME")
+    raw["clients"] = {
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"token_hash": digest, "access": {}},
+    }
+    with pytest.raises(ConfigError, match="unique token"):
+        parse_config(raw)
+
+
+def test_uppercase_token_hash_duplicate_not_silently_bypassed(tmp_path):
+    from compute_mcp.auth import hash_token
+
+    digest = hash_token("SAME")
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(f'[tokens]\nb = "sha256:{digest.split(":", 1)[1].upper()}"\n')
+    raw = base_raw()
+    raw["clients"] = {
+        "a": {"token": "SAME", "access": {"hal": {"max-jobs": 1}}},
+        "b": {"access": {}},
+    }
+    with pytest.raises(ConfigError, match="token hash for 'b'"):
+        parse_config(raw, token_file=str(tok))
 
 
 def test_legacy_hash_keyed_token_table_rejected(tmp_path):
@@ -1912,6 +2012,66 @@ def test_append_include_multiline_without_trailing_comma(tmp_path, include_text)
     assert reparsed["include"] == ["systems/a.toml", "systems/b.toml"]
 
 
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_include_preserves_file_mode(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(tmp_path, 'include = ["systems/a.toml"]\n\n')
+    path.chmod(mode)
+    append_include(path, "systems/b.toml")
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_include_preserves_file_mode_on_rollback(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import ConfigError, append_include
+
+    path = _include_base(tmp_path)
+    before = path.read_text()
+    path.chmod(mode)
+    with pytest.raises(ConfigError):
+        append_include(path, "systems/missing.toml")
+    assert path.read_text() == before
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+@pytest.mark.parametrize(
+    ("include_literal", "include_path", "filename"),
+    [
+        ('"""systems/a""""', 'systems/a"', 'a"'),
+        ('"""systems/a"""""', 'systems/a""', 'a""'),
+        ("'''systems/a''''", "systems/a'", "a'"),
+        ("'''systems/a'''''", "systems/a''", "a''"),
+    ],
+)
+def test_append_include_multiline_string_with_trailing_quotes(
+    tmp_path, include_literal, include_path, filename
+):
+    from compute_mcp.config import append_include, load_config
+
+    # Valid multiline strings whose content ends in one or two quotes:
+    # ``"""systems/a""""`` parses to ``systems/a"`` and
+    # ``"""systems/a"""""`` parses to ``systems/a""``; literal strings behave
+    # the same with apostrophes.
+    (tmp_path / "systems").mkdir()
+    (tmp_path / "systems" / filename).write_text(
+        '[targets.a]\nssh_targets = ["a"]\nuser = "agent"\n'
+        "native_access = true\n"
+    )
+    path = _include_base(
+        tmp_path, f"include = [\n    {include_literal}\n]\n\n"
+    )
+    append_include(path, "systems/b.toml")
+    reparsed = tomllib.loads(path.read_text())
+    assert reparsed["include"] == [include_path, "systems/b.toml"]
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
 def test_append_include_standalone_comment_after_unterminated_last_element(tmp_path):
     from compute_mcp.config import append_include, load_config
 
@@ -2798,6 +2958,27 @@ def _canonical_v2_raw() -> dict:
 def test_canonical_v2_fixture_loads():
     cfg = parse_config(_canonical_v2_raw())
     assert cfg.targets["site"].slurm_policy.queues["q1"].partition == "p1"
+
+
+@pytest.mark.parametrize("nodes_value", ("\u00b2", "\u0663"))
+def test_canonical_load_rejects_unicode_digit_manual_nodes(nodes_value):
+    raw = _canonical_v2_raw()
+    sbatch = raw["targets"]["site"]["slurm"]["sbatch"]
+    del sbatch["ntasks-per-node"]
+    sbatch["ntasks"] = 1
+    sbatch["nodes"] = nodes_value
+    with pytest.raises(ConfigError, match="positive ASCII integer"):
+        parse_config(raw)
+
+
+def test_canonical_load_rejects_long_ascii_digit_manual_nodes():
+    raw = _canonical_v2_raw()
+    sbatch = raw["targets"]["site"]["slurm"]["sbatch"]
+    del sbatch["ntasks-per-node"]
+    sbatch["ntasks"] = 1
+    sbatch["nodes"] = "9" * 5000
+    with pytest.raises(ConfigError, match="out of range"):
+        parse_config(raw)
 
 
 @pytest.mark.parametrize(
