@@ -784,9 +784,17 @@ def render_test_result(body: Mapping[str, object]) -> str:
     if isinstance(diagnostics, list) and diagnostics:
         for entry in diagnostics:
             if isinstance(entry, Mapping):
+                exit_status = entry.get("exit_status")
                 code = _sanitize_cell(entry.get("code"))
                 message = entry.get("message")
-                if message is not None:
+                if exit_status is not None:
+                    line = f"diagnostic: exit_status: {_sanitize_cell(exit_status)}"
+                    if entry.get("code") is not None:
+                        line += f": {code}"
+                    if message is not None:
+                        line += f": {_sanitize_cell(message)}"
+                    lines.append(line)
+                elif message is not None:
                     lines.append(f"diagnostic: {code}: {_sanitize_cell(message)}")
                 else:
                     lines.append(f"diagnostic: {code}")
@@ -876,6 +884,30 @@ async def _post_gateway(
             return parsed
 
 
+_VALUE_OPTIONS = frozenset(
+    {"--target", "--cursor", "--queue", "--environment", "--job-id", "-j"}
+)
+_LONG_OPTIONS = (
+    "--target",
+    "--cursor",
+    "--queue",
+    "--environment",
+    "--job-id",
+    "--json",
+    "--help",
+)
+
+
+def _is_value_option(token: str) -> bool:
+    """Match a value-taking option name or its unambiguous argparse prefix."""
+    if token in _VALUE_OPTIONS:
+        return True
+    if not token.startswith("--") or "=" in token:
+        return False
+    matches = [option for option in _LONG_OPTIONS if option.startswith(token)]
+    return len(matches) == 1 and matches[0] in _VALUE_OPTIONS
+
+
 def _forbidden_command(argv: Sequence[str]) -> str | None:
     """Find a forbidden native command token without parsing its flags."""
     skip_next = False
@@ -883,16 +915,8 @@ def _forbidden_command(argv: Sequence[str]) -> str | None:
         if skip_next:
             skip_next = False
             continue
-        if token in (
-            "--target", "--cursor", "--queue", "--environment", "--job-id", "-j"
-        ):
+        if _is_value_option(token):
             skip_next = True
-            continue
-        if (
-            token.startswith("--target=")
-            or token.startswith("--cursor=")
-            or token.startswith("--environment=")
-        ):
             continue
         if token.startswith("-"):
             continue
