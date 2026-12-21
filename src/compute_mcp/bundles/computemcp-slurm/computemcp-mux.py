@@ -252,7 +252,7 @@ def _request_timeout(data):
     """
     obj = _parse_request_object_loose(data)
     op = obj.get("op") if obj is not None else None
-    if op in TYPED_LIFECYCLE_OPERATIONS:
+    if isinstance(op, str) and op in TYPED_LIFECYCLE_OPERATIONS:
         default_timeout = min(
             TYPED_MAX_TIMEOUT,
             TYPED_LIFECYCLE_DEFAULT_TIMEOUT + TYPED_TIMEOUT_GRACE,
@@ -577,8 +577,13 @@ class HelperStream:
                 take = min(MAX_DATA_FRAME, self._send_credit)
                 try:
                     data = await self.relay_reader.read(take)
-                except (OSError, asyncio.IncompleteReadError):
+                except asyncio.IncompleteReadError:
                     data = b""
+                except OSError as exc:
+                    self._relay_failed(
+                        "relay read failed: %s" % _short(exc)
+                    )
+                    return
                 if not data:
                     await self._send_eof()
                     return
@@ -1071,7 +1076,10 @@ class Helper:
                     await self.send_reset(
                         stream_id, "oversize DATA frame %d > %d" % (length, limit)
                     )
-                return (version, frame_type, flags, stream_id, b"")
+                stream = self._streams.get(stream_id)
+                if stream is not None:
+                    stream.gateway_reset()
+                return (version, frame_type, flags, stream_id, None)
             raise ProtocolError("oversize control frame %d > %d" % (length, limit))
         return (version, frame_type, flags, stream_id, payload)
 
@@ -1125,6 +1133,8 @@ class Helper:
                 % (version, self._negotiated)
             )
 
+        if payload is None:
+            return
         if frame_type == DATA:
             await self._handle_data(stream_id, payload)
         elif frame_type == OPEN:
