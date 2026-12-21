@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import errno
 import logging
+import math
 import os
 import re
 import shlex
@@ -315,7 +316,7 @@ HELPER_ENV_ALLOWED = frozenset(
 )
 HELPER_DEFAULT_MAX_OUTPUT = 256 * 1024
 HELPER_KILL_GRACE = 2.0
-_HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+_HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
 
 
 def _validate_visible_trusted_directory(value: str, label: str) -> None:
@@ -438,11 +439,13 @@ def _validate_helper_tools_dir(value) -> str:
     if (
         not isinstance(value, str)
         or not value
+        or len(value) > 1024
         or not value.startswith("/")
-        or ":" in value
+        or not _HELPER_SAFE_PATH_RE.match(value)
         or "\x00" in value
         or "\n" in value
         or "\r" in value
+        or any(seg in ("", ".", "..") for seg in value.split("/")[1:])
     ):
         raise HelperUnavailable(
             "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
@@ -492,6 +495,9 @@ def _validate_slurm_conf(value) -> str:
         or not value
         or len(value) > 1024
         or not value.startswith("/")
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
         or not _HELPER_SAFE_PATH_RE.match(value)
         or value.endswith("/")
         or "//" in value
@@ -639,27 +645,42 @@ def build_helper_command(
         if "\x00" in token or "\n" in token or "\r" in token:
             raise HelperUnavailable("helper argv contains a control character")
     env_values = dict(env) if env is not None else helper_environment()
+    validated_tools = None
+    site_dirs: list[str] = []
     for key, value in env_values.items():
-        value = str(value)
         if key not in HELPER_ENV_ALLOWED:
             raise HelperUnavailable(
                 f"helper environment key {key!r} is not allowed"
             )
+        value = str(value)
         if "\x00" in value or "\n" in value or "\r" in value:
             raise HelperUnavailable(
                 f"helper environment key {key!r} has an invalid value"
             )
-        if key == "PATH":
+        if key in ("LANG", "LC_ALL"):
+            if value != "C":
+                raise HelperUnavailable(f"helper {key} must be C")
+        elif key == "PATH":
             value = _validate_helper_search_path(value)
-        elif key in ("LANG", "LC_ALL") and value != "C":
-            raise HelperUnavailable(f"helper {key} must be C")
         elif key == "COMPUTEMCP_SLURM_TOOLS_DIR":
-            value = _validate_helper_tools_dir(value)
+            validated_tools = _validate_helper_tools_dir(value)
+            value = validated_tools
         elif key == "COMPUTEMCP_SLURM_PATH":
-            value = ":".join(_validate_helper_site_path(value))
+            site_dirs = _validate_helper_site_path(value)
+            value = ":".join(site_dirs)
         elif key == "COMPUTEMCP_SLURM_CONF":
             value = _validate_slurm_conf(value)
         env_values[key] = value
+    for required in ("PATH", "LANG", "LC_ALL"):
+        if required not in env_values:
+            raise HelperUnavailable(
+                f"helper environment is missing fixed {required}"
+            )
+    fixed_path = _compose_helper_search_path(validated_tools, site_dirs)
+    if env_values["PATH"] != fixed_path:
+        raise HelperUnavailable(
+            "helper PATH is fixed by the transport contract"
+        )
     pieces = ["/usr/bin/env", "-i"]
     pieces.extend(f"{key}={env_values[key]}" for key in sorted(env_values))
     pieces.extend(argv)
@@ -887,18 +908,41 @@ class RouteMuxTransport:
             and not self.connection.is_closed()
         )
 
+    async def _cleanup_failed_start(
+        self, process, mux, drain_task
+    ) -> None:
+        """Discard a start that failed or raced with close without publishing."""
+        if mux is not None:
+            with contextlib.suppress(Exception):
+                await mux.close()
+        if process is not None:
+            with contextlib.suppress(Exception):
+                process.close()
+        if drain_task is not None and not drain_task.done():
+            drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await drain_task
+        if self.process is process:
+            self.process = None
+        if self.mux is mux:
+            self.mux = None
+        if self._stderr_task is drain_task:
+            self._stderr_task = None
+
     async def start(self) -> int:
         """Open the single helper channel and complete the mux handshake."""
         async with self._start_lock:
+            if self._closed:
+                raise MuxTransportError("mux transport is closed")
             if self._started:
                 if self.mux is None:
                     return 1
                 return self.mux.negotiated_version or 1
-            if self._closed:
-                raise MuxTransportError("mux transport is closed")
             if self.connection.is_closed():
                 raise MuxTransportError("route connection is closed")
             await _wait_for_no_session_channels(self.connection)
+            if self._closed:
+                raise MuxTransportError("mux transport is closed")
             if self._env is None:
                 command = shlex.join(self.helper_argv)
             else:
@@ -925,8 +969,13 @@ class RouteMuxTransport:
                 raise MuxTransportError(
                     f"could not start the route mux helper: {exc}"
                 ) from exc
+            if self._closed:
+                with contextlib.suppress(Exception):
+                    process.close()
+                raise MuxTransportError("mux transport is closed")
             self.process = process
-            self._stderr_task = asyncio.create_task(self._drain_stderr(process))
+            drain_task = asyncio.create_task(self._drain_stderr(process))
+            self._stderr_task = drain_task
             mux = mux_module.Multiplexer(
                 process.stdout,
                 process.stdin,
@@ -940,8 +989,7 @@ class RouteMuxTransport:
             try:
                 version = await mux.start()
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    process.close()
+                await self._cleanup_failed_start(process, mux, drain_task)
                 raise
             except Exception as exc:
                 with contextlib.suppress(Exception):
@@ -949,16 +997,21 @@ class RouteMuxTransport:
                 # Give the drain a moment to collect what the helper printed
                 # before it exited (a missing file, an old Python, a usage
                 # error); without it the cause never reaches the caller.
-                if self._stderr_task is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(
-                            asyncio.shield(self._stderr_task), 1.0
-                        )
+                with contextlib.suppress(
+                    asyncio.CancelledError, Exception
+                ):
+                    await asyncio.wait_for(
+                        asyncio.shield(drain_task), 1.0
+                    )
                 detail = _stderr_detail(self.stderr_tail)
+                await self._cleanup_failed_start(process, mux, drain_task)
                 raise MuxTransportError(
                     "route mux helper did not complete its version handshake"
                     + (f": {detail}" if detail else "")
                 ) from exc
+            if self._closed:
+                await self._cleanup_failed_start(process, mux, drain_task)
+                raise MuxTransportError("mux transport is closed")
             self.mux = mux
             self._started = True
             return version
@@ -973,12 +1026,24 @@ class RouteMuxTransport:
         """Open one inner stream to *job_id*'s loopback relay *endpoint*.
 
         The endpoint travels in the ``OPEN`` frame, so the helper needs no
-        registry file shared with the gateway host.
+        registry file shared with the gateway host.  An omitted or ``None``
+        timeout uses the bounded mux default instead of waiting forever.
         """
         if not self._started or self.mux is None:
             raise MuxTransportError("mux transport not started")
         if self.mux.closed:
             raise MuxTransportError("mux transport closed")
+        if timeout is None:
+            timeout = mux_module.DEFAULT_OPEN_TIMEOUT
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise MuxTransportError(
+                "mux stream open timeout must be positive and finite"
+            )
         return await self.mux.open_stream(
             job_id, endpoint=endpoint, timeout=timeout
         )
@@ -1004,28 +1069,33 @@ class RouteMuxTransport:
             return
 
     async def close(self) -> None:
-        """Close the mux, the helper channel and its pump, in that order."""
-        if self._closed:
-            return
+        """Close the mux, the helper channel and its pump, in that order.
+
+        The closed flag is set before any await so an in-flight ``start`` that
+        returns from ``create_process`` or the handshake observes it and fails
+        without publishing the helper or mux.  Cleanup can run without waiting
+        for that blocked start; the start path discards its own local process.
+        """
         self._closed = True
         mux = self.mux
+        self.mux = None
+        process = self.process
+        self.process = None
+        task = self._stderr_task
+        self._stderr_task = None
+        self._started = False
         if mux is not None:
             with contextlib.suppress(Exception):
                 await mux.close()
-        process = self.process
         if process is not None:
             with contextlib.suppress(Exception):
                 process.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(process.wait_closed(), 5.0)
-        task = self._stderr_task
-        self._stderr_task = None
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-        self.mux = None
-        self.process = None
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid
         return (
