@@ -144,6 +144,57 @@ async def _close_remote_process(process) -> None:
         ) from exc
 
 
+def _utf8_safe_read_len(
+    buf: bytearray, max_bytes: int, *, closed: bool = False
+) -> int:
+    """Return a byte count <= max_bytes that does not split a UTF-8 sequence.
+
+    Incomplete trailing bytes stay buffered for the next read.  When the
+    buffer starts with a codepoint longer than max_bytes and the whole
+    codepoint is available, return it intact instead of making no progress.
+    Once the session is closed no more bytes can complete a truncated tail,
+    so the remaining bytes are consumed and decoded with replacement.
+    """
+    end = min(max_bytes, len(buf))
+    if end <= 0:
+        return 0
+    index = end - 1
+    while index >= max(0, end - 4) and 0x80 <= buf[index] <= 0xBF:
+        index -= 1
+    if index < 0:
+        return end
+    lead = buf[index]
+    if lead < 0x80:
+        return end
+    if 0xC2 <= lead <= 0xDF:
+        need = 2
+    elif 0xE0 <= lead <= 0xEF:
+        need = 3
+    elif 0xF0 <= lead <= 0xF4:
+        need = 4
+    else:
+        return end
+    if end - index >= need:
+        return end
+    if closed and len(buf) < index + need:
+        return end
+    if index > 0:
+        return index
+    if len(buf) >= need:
+        return need
+    return 0
+
+
+def _available_read_len(
+    buf: bytearray, max_bytes: int, *, closed: bool = False
+) -> int:
+    """Readable bytes for a request; non-positive max_bytes is unbounded."""
+    if not buf:
+        return 0
+    limit = len(buf) if max_bytes <= 0 else max_bytes
+    return _utf8_safe_read_len(buf, limit, closed=closed)
+
+
 class SessionManager:
     def __init__(
         self,
@@ -610,10 +661,13 @@ class SessionManager:
         if wait > 0:
             # Block until there is new output, the session closes, or timeout,
             # then report whatever arrived.  Mirrors a waiting PTY read so an
-            # agent watching a build does not have to poll + sleep.
+            # agent watching a build does not have to poll + sleep.  Incomplete
+            # UTF-8 prefixes do not count as output, so wait for readable bytes.
             deadline = time.monotonic() + wait
             while (
-                not session.output_buffer
+                _available_read_len(
+                    session.output_buffer, max_bytes, closed=session.closed
+                ) <= 0
                 and not session.closed
                 and time.monotonic() < deadline
             ):
@@ -629,12 +683,9 @@ class SessionManager:
         if self._sessions.get(session_id) is not session:
             raise SessionNotFound(session_id)
         buf = session.output_buffer
-        if max_bytes <= 0:
-            chunk = bytes(buf)
-            buf.clear()
-        else:
-            chunk = bytes(buf[:max_bytes])
-            del buf[:max_bytes]
+        length = _available_read_len(buf, max_bytes, closed=session.closed)
+        chunk = bytes(buf[:length])
+        del buf[:length]
         return {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),
