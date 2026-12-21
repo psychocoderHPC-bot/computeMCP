@@ -8106,8 +8106,14 @@ class JobManager:
         relay_endpoint: str | None = None,
         relay_pid: int | None = None,
         generation: int | None = None,
+        slurm_job_id: str | None = None,
     ) -> JobRecord:
-        """Publish readiness atomically under the per-record guard."""
+        """Publish readiness atomically under the per-record guard.
+
+        *slurm_job_id* fences an attach that started against an older primary
+        scheduler id: publication is rejected if the durable record's primary
+        has switched or been reopened before the endpoint is published.
+        """
         validate_job_id(job_id)
         when = self._now()
         try:
@@ -8120,6 +8126,22 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state in (STOPPING, TERMINAL):
                 rejected.append(current.state)
+                return None
+            current_scheduler_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            expected_scheduler_id = (
+                str(slurm_job_id).strip()
+                if slurm_job_id is not None
+                else None
+            )
+            if (
+                expected_scheduler_id is not None
+                and expected_scheduler_id != current_scheduler_id
+            ):
+                rejected.append("stale_scheduler_id")
                 return None
             if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
                 transition(current, PENDING, now=when)
@@ -8183,8 +8205,8 @@ class JobManager:
         )
         if not update.applied:
             reason = rejected[-1] if rejected else update.record.state
-            if reason == "stale_generation":
-                raise JobError("stale_generation")
+            if reason in ("stale_generation", "stale_scheduler_id"):
+                raise JobError(reason)
             raise IllegalTransition(update.record.state, READY)
         record = update.record
         await self.quota.mark(job_id, record.state)
@@ -8201,11 +8223,13 @@ class JobManager:
         relay_endpoint: str | None = None,
         relay_pid: int | None = None,
         generation: int | None = None,
+        slurm_job_id: str | None = None,
     ) -> JobRecord:
         """Refresh a ready job's endpoint only while it remains READY.
 
-        A concurrent stop/terminal transition or a stale generation rejects
-        the publication; no stale endpoint is ever written.
+        A concurrent stop/terminal transition, primary scheduler switch or
+        stale generation rejects the publication; no stale endpoint is ever
+        written.
         """
         validate_job_id(job_id)
         if not relay_endpoint:
@@ -8216,6 +8240,16 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state != READY:
                 rejected.append(current.state)
+                return None
+            current_scheduler_id = (
+                str(current.slurm_job_id).strip()
+                if current.slurm_job_id is not None
+                else None
+            )
+            if slurm_job_id is not None and (
+                str(slurm_job_id).strip() != current_scheduler_id
+            ):
+                rejected.append("stale_scheduler_id")
                 return None
             if generation is not None:
                 requested = int(generation)
@@ -8265,8 +8299,8 @@ class JobManager:
         )
         if not update.applied:
             reason = rejected[-1] if rejected else update.record.state
-            if reason == "stale_generation":
-                raise JobError("stale_generation")
+            if reason in ("stale_generation", "stale_scheduler_id"):
+                raise JobError(reason)
             raise IllegalTransition(update.record.state, READY)
         return update.record
 

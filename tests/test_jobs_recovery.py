@@ -2298,17 +2298,118 @@ async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
     assert store.load_ready(job_id) is None
     assert store.load_relay(job_id) is None
 
+    with pytest.raises(jobs.JobError) as excinfo:
+        await manager.mark_ready(
+            job_id,
+            node="stale-old-node",
+            container_endpoint="10.0.0.9:2222",
+            relay_endpoint="127.0.0.1:31009",
+            generation=8,
+            slurm_job_id="4242",
+        )
+    assert str(excinfo.value) == "stale_scheduler_id"
+    rejected = store.load_record(job_id)
+    assert rejected.state == jobs.STARTING
+    assert rejected.generation == 7
+    assert rejected.container_endpoint is None
+    assert rejected.relay_endpoint is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
     re_ready = await manager.mark_ready(
         job_id,
         node="new-node",
         container_endpoint="10.0.0.8:2222",
         relay_endpoint="127.0.0.1:31002",
         generation=7,
+        slurm_job_id="9999",
     )
     assert re_ready.state == jobs.READY
     assert re_ready.node == "new-node"
     assert re_ready.container_endpoint == "10.0.0.8:2222"
     assert re_ready.relay_endpoint == "127.0.0.1:31002"
+
+
+@pytest.mark.asyncio
+async def test_inflight_mark_ready_old_scheduler_id_rejected_after_reopen(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "inflight-ready-reopen")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="inflight-ready-reopen",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    switched: list[str] = []
+
+    def reopen_during_ready_publish(phase, record):
+        if phase != "before_ready_publish" or switched:
+            return
+        switched.append(phase)
+
+        def mark_terminal(current):
+            current.state = jobs.TERMINAL
+            current.charged = False
+            current.terminal_reason = "scheduler_completed"
+            current.terminal_at = 105.0
+            return current
+
+        store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=mark_terminal,
+            now=105.0,
+        )
+        store.record_ack(job_id, "9999", "cluster-2", now=106.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(
+        store,
+        scheduler,
+        quota,
+        phase_hook=reopen_during_ready_publish,
+    )
+    starting = await manager.poll(job_id)
+    assert starting.state == jobs.STARTING
+    assert starting.generation == 0
+
+    # A stale attach for old primary 4242 computed generation 0 + 1 before
+    # the terminal reopen switched the primary to 9999 and bumped generation.
+    with pytest.raises(jobs.JobError) as excinfo:
+        await manager.mark_ready(
+            job_id,
+            node="old-node",
+            container_endpoint="10.0.0.7:2222",
+            relay_endpoint="127.0.0.1:31001",
+            generation=1,
+            slurm_job_id="4242",
+        )
+    assert str(excinfo.value) == "stale_scheduler_id"
+    assert switched == ["before_ready_publish"]
+    current = store.load_record(job_id)
+    assert current.slurm_job_id == "9999"
+    assert current.state == jobs.SUBMISSION_UNKNOWN
+    assert current.generation == 1
+    assert current.node is None
+    assert current.container_endpoint is None
+    assert current.relay_endpoint is None
+    assert current.ready_at is None
+    assert current.auth_verified is False
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
 
 
 @pytest.mark.asyncio

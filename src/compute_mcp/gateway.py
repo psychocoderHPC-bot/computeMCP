@@ -4225,6 +4225,7 @@ class Gateway:
             "node": node,
             "relay_endpoint": endpoint,
             "generation": record.generation + 1,
+            "slurm_job_id": record.slurm_job_id,
         }
         container_endpoint = first.get("container_endpoint")
         if isinstance(container_endpoint, str) and re.match(
@@ -5485,6 +5486,7 @@ class Gateway:
                     relay_endpoint=payload.get("relay_endpoint"),
                     relay_pid=payload.get("relay_pid"),
                     generation=payload.get("generation"),
+                    slurm_job_id=payload.get("slurm_job_id"),
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
@@ -5563,6 +5565,7 @@ class Gateway:
                         relay_endpoint=payload.get("relay_endpoint"),
                         relay_pid=payload.get("relay_pid"),
                         generation=payload.get("generation"),
+                        slurm_job_id=payload.get("slurm_job_id"),
                     )
                 except Exception as exc:  # noqa: BLE001 - keep other jobs going
                     log.warning(
@@ -6244,6 +6247,7 @@ class Gateway:
                             relay_endpoint=payload.get("relay_endpoint"),
                             relay_pid=payload.get("relay_pid"),
                             generation=payload.get("generation"),
+                            slurm_job_id=payload.get("slurm_job_id"),
                         )
                     except jobcore.JobError as exc:
                         log.debug(
