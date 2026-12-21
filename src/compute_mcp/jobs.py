@@ -2190,7 +2190,7 @@ def _owner_bucket_for(snapshot: Any, principal: str, kind: str) -> str:
     return principal
 
 
-def _resource_values(resources: Any) -> dict[str, int] | None:
+def _resource_totals(resources: Any) -> dict[str, int] | None:
     if resources is None:
         return None
     values: dict[str, int] = {}
@@ -2199,7 +2199,12 @@ def _resource_values(resources: Any) -> dict[str, int] | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         values[name] = value
-    if values["nodes"] < 1:
+    return values
+
+
+def _resource_values(resources: Any) -> dict[str, int] | None:
+    values = _resource_totals(resources)
+    if values is None or values["nodes"] < 1:
         return None
     return values
 
@@ -2698,10 +2703,12 @@ def _usage_of(records: Iterable[JobRecord]) -> dict[str, int]:
         "memory_mib": 0,
     }
     for record in records:
-        values = _resource_values(record.resources)
+        # Every active pool record occupies an active-job slot even when its
+        # schema-valid resource vector charges zero nodes, matching preview.
+        usage["active_jobs"] += 1
+        values = _resource_totals(record.resources)
         if values is None:
             continue
-        usage["active_jobs"] += 1
         for name in ("nodes", "gpus", "cpus", "memory_mib"):
             usage[name] += values[name]
     return usage
@@ -4746,7 +4753,7 @@ class JobStore:
                     if record.target in pool_members:
                         if (
                             record.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
-                            or record.resources is None
+                            or _resource_totals(record.resources) is None
                             or record.pool_id != pool_id
                             or record.environment is None
                         ):
@@ -4757,7 +4764,7 @@ class JobStore:
                     elif record.pool_id == pool_id:
                         if (
                             record.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
-                            or record.resources is None
+                            or _resource_totals(record.resources) is None
                             or record.environment is None
                         ):
                             return Admission(
