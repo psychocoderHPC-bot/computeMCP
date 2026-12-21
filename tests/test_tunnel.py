@@ -2419,3 +2419,95 @@ async def test_close_job_forward_cancellation_retry_preserves_new_owner(
     assert port in reserved
     assert ("job", 0) not in tunnel._forwards
     assert tunnel._port_owners[port] is new_forward
+
+
+@pytest.mark.parametrize("phase", ["probe", "wait_forward_idle"])
+async def test_open_for_route_cancellation_closes_connection_and_listener(
+    monkeypatch, phase
+):
+    """Cancellation during forward setup fences the listener and closes dial."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    bucket = {}
+    conn = _ProvConn(bucket)
+    target = make_target("hal", ["hal"])
+    local_port = _free_port_block(1)
+    mgr = _install_route(monkeypatch, conn, local_port)
+
+    if phase == "probe":
+        monkeypatch.setattr("compute_mcp.tunnel.probe", block)
+    else:
+        async def fake_probe(*args, **kwargs):
+            return True
+
+        monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+        monkeypatch.setattr(
+            "compute_mcp.tunnel.RouteTunnel.wait_forward_idle", block
+        )
+
+    task = asyncio.create_task(mgr.open_for_route(target, "hal", local_port))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert conn.closed is True
+    assert conn.listener.closed is True
+    assert conn.listener.waited is True
+
+
+async def test_open_for_route_cancellation_during_provision_closes_connection(
+    monkeypatch,
+):
+    """Cancellation while provisioning must close the freshly dialed route."""
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    conn = _FakeConn(("127.0.0.1", 22))
+    local_port = _free_port_block(1)
+    target = dataclasses.replace(
+        make_target("hal", ["hal"]), provision_command=("provision",)
+    )
+    mgr = _install_route(monkeypatch, conn, local_port)
+    monkeypatch.setattr(mgr, "_provision_on_connection", block)
+
+    task = asyncio.create_task(mgr.open_for_route(target, "hal", local_port))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert conn.is_closed()
+
+
+async def test_bundle_close_without_connection_raises_without_release_report(
+    caplog,
+):
+    """A derived bundle stop needs a live route and must not claim success."""
+    from compute_mcp.config import BundleConfig, ContainerConfig
+
+    mgr = TunnelManager(SSHConfig(internal_port_min=31720, internal_port_max=31730))
+    target = make_target("rosi", ["rosi"])
+    target = dataclasses.replace(
+        target,
+        transport=TransportConfig(
+            kind="tunnel", ssh_targets=("rosi",), remote_port=2222
+        ),
+        container=ContainerConfig(
+            runtime="apptainer", storage_root="/scratch/agent/computemcp"
+        ),
+        bundle=BundleConfig(source="computemcp-container"),
+    )
+
+    with caplog.at_level("INFO"):
+        with pytest.raises(TunnelError, match="no live route connection"):
+            await mgr.run_close_command(target, "rosi", connection=None)
+
+    assert "close_command completed" not in caplog.text

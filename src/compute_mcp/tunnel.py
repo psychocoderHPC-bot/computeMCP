@@ -1714,27 +1714,34 @@ class TunnelManager:
             provisioned_endpoint=provisioned,
         )
         try:
-            kwargs = {}
-            if _supports_accept_handler(connection.forward_local_port):
-                kwargs["accept_handler"] = tunnel._accept_forward
-            listener = await connection.forward_local_port(
-                "127.0.0.1", local_port, dest_host, dest_port, **kwargs
-            )
-        except (OSError, asyncssh.Error) as exc:
-            raise ForwardError(
-                f"route {route!r} could not establish forwarding to "
-                f"{dest_host}:{dest_port}: {exc}"
-            ) from exc
-        tunnel.forward_listener = listener
-        if not await probe("127.0.0.1", local_port):
-            await tunnel.fence_forward()
-            await tunnel.drain_forwarded_channels()
-            raise ForwardError(
-                f"route {route!r} did not establish forwarding to "
-                f"{dest_host}:{dest_port}"
-            )
-        await tunnel.wait_forward_idle()
-        return tunnel
+            try:
+                kwargs = {}
+                if _supports_accept_handler(connection.forward_local_port):
+                    kwargs["accept_handler"] = tunnel._accept_forward
+                listener = await connection.forward_local_port(
+                    "127.0.0.1", local_port, dest_host, dest_port, **kwargs
+                )
+            except (OSError, asyncssh.Error) as exc:
+                raise ForwardError(
+                    f"route {route!r} could not establish forwarding to "
+                    f"{dest_host}:{dest_port}: {exc}"
+                ) from exc
+            tunnel.forward_listener = listener
+            if not await probe("127.0.0.1", local_port):
+                raise ForwardError(
+                    f"route {route!r} did not establish forwarding to "
+                    f"{dest_host}:{dest_port}"
+                )
+            await tunnel.wait_forward_idle()
+            return tunnel
+        except BaseException:
+            # A failed or cancelled setup must not leave its listener open.
+            # The caller owns ``connection`` and closes it separately.
+            if tunnel.forward_listener is not None:
+                await tunnel.fence_forward()
+                with contextlib.suppress(Exception):
+                    await tunnel.drain_forwarded_channels()
+            raise
 
     async def _run_route_command(
         self,
@@ -1865,7 +1872,11 @@ class TunnelManager:
         container-runtime variable cannot be resolved.
         """
         argv = target.close_command
-        if not argv and target.bundle is not None and connection is not None:
+        if not argv and target.bundle is not None:
+            if connection is None:
+                raise TunnelError(
+                    f"target {target.name}: close_command has no live route connection"
+                )
             resolved = await bundle_module.resolve_remote_dir(
                 connection, bundle_module.resolve_deploy_dir(target)
             )
