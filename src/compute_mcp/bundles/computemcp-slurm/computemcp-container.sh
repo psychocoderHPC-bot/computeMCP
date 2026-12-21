@@ -231,6 +231,7 @@ case "$RUNTIME" in
     "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
+EFFECTIVE_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
 if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
     # provision.sh exports the resolved per-job home into the settings file;
     # direct v2 invocations without it must not fall back to a home beneath
@@ -244,6 +245,7 @@ if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
     else
         _V2_HOME_BASE="${STORAGE_ROOT}-homes/$DEPLOYMENT_ID"
     fi
+    EFFECTIVE_HOME_BASE="$_V2_HOME_BASE"
     case "$JOB_KIND" in
         shared) HOST_HOME="$_V2_HOME_BASE/shared" ;;
         private)
@@ -260,7 +262,7 @@ if [ "$V2_ENV" = 1 ]; then
         "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
         "$SSH_USER" "$CLEAN_IMAGE" "$IMAGE_DIGEST" "$ARCHITECTURE" \
         "$JOB_KIND" "$CLIENT_ID" "$HOST_HOME" "$IMAGE" "$BUILD_LOCATION" \
-        "$RUNTIME" "$STATE" "${COMPUTEMCP_HOME_BASE:-}" <<'PYLAYOUT'
+        "$RUNTIME" "$STATE" "$EFFECTIVE_HOME_BASE" <<'PYLAYOUT'
 import re
 import sys
 
@@ -296,12 +298,12 @@ def fail(message):
     home_base,
 ) = sys.argv[1:24]
 
-COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
-ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
-REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
-DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\Z")
+REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}\Z")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 
 
 def component(value, what):
