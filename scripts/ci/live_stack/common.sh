@@ -79,6 +79,18 @@ wait_for_file() {
     done
 }
 
+wait_for_socket() {
+    local path="$1"
+    local timeout="${2:-30}"
+    local deadline=$((SECONDS + timeout))
+    while [ ! -S "$path" ]; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
 wait_for_pid() {
     local pidfile="$1"
     local timeout="${2:-20}"

@@ -225,7 +225,10 @@ sudo -u munge bash -c "nohup /usr/sbin/munged --foreground --force \
     --pid-file '${MUNGE_PID}' \
     --log-file '${LIVE_LOGS}/munged.log' \
     >'${LIVE_LOGS}/munged.stdout.log' 2>&1 &"
-wait_for_file /run/munge/munge.socket.2 20 || die "munge socket did not appear"
+wait_for_socket /run/munge/munge.socket.2 20 || {
+    sudo tail -n 50 "${LIVE_LOGS}/munged.stdout.log" "${LIVE_LOGS}/munged.log" || true
+    die "munge socket did not appear"
+}
 munge_probe=""
 for _ in $(seq 1 50); do
     if munge_probe="$(munge -n 2>/dev/null | unmunge 2>/dev/null)"; then
