@@ -1469,10 +1469,14 @@ def _discovery_anchor_ok(
         access_entry = access_map[target]
         if access_entry is None:
             return False
-        return (
-            grant.max_jobs > 0
-            and _access_ceiling(access_entry) > 0
-        )
+        if (
+            isinstance(grant.max_jobs, bool)
+            or not isinstance(grant.max_jobs, int)
+            or grant.max_jobs <= 0
+        ):
+            return False
+        ceiling = _access_ceiling(access_entry)
+        return ceiling > 0 and grant.max_jobs <= ceiling
     except Exception:
         return False
 

@@ -1956,6 +1956,44 @@ def test_resolved_policy_empty_stability_and_canonical_payload():
     assert policy.canonical_payload() == payload
 
 
+def test_discovery_rejects_grant_above_target_ceiling_and_non_int_max_jobs():
+    snapshot, _, _ = _make_snapshot(
+        access={
+            "ci": {"rosi": TargetAccess(max_jobs=2, queues={})},
+        }
+    )
+    definitions = dict(_grant_definitions())
+    definitions.update(
+        _parse(
+            """
+            [presets.rosi-short]
+            inherits = "base"
+            slurm.sbatch.time = "00:30:00"
+            allocation.nodes = 1
+            allocation.gpus-per-node = 1
+            """
+        )
+    )
+    valid = resolve_preset_policy(
+        snapshot,
+        definitions,
+        {("ci", "rosi-short"): _grant("ci", "rosi-short", 2)},
+    )
+    assert (
+        valid.discovery_for(snapshot, "ci", "rosi")["rosi-short"]["can_submit"]
+        is True
+    )
+    for bad_max in (3, 0, True, False, "2", 2.0):
+        policy = ResolvedPresetPolicy(
+            definitions=valid.definitions,
+            grants={
+                ("ci", "rosi-short"): _grant("ci", "rosi-short", bad_max),
+            },
+            candidates=valid.candidates,
+        )
+        assert dict(policy.discovery_for(snapshot, "ci", "rosi")) == {}
+
+
 def test_policy_validation_structural_reference_and_candidate_failures():
     snapshot, _, _ = _make_snapshot()
     empty_policy = resolve_preset_policy(snapshot, {}, {})
