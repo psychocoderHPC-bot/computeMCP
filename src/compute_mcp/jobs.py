@@ -6555,6 +6555,18 @@ class RateLimiter:
         cutoff = now_value - self.window_seconds
         retained = [entry for entry in events if entry["t"] > cutoff]
         waiting_before = waiting
+        waiting_clamped = False
+        max_waiting_until = now_value + float(self.waiting_seconds)
+        for entry in waiting:
+            # A backward wall-clock step must not leave a future-dated waiter
+            # alive past the corrected waiting TTL or make its ordering
+            # timestamp outlive the corrected clock.
+            if entry["since"] > now_value:
+                entry["since"] = now_value
+                waiting_clamped = True
+            if entry["until"] > max_waiting_until:
+                entry["until"] = max_waiting_until
+                waiting_clamped = True
         waiting = [entry for entry in waiting if entry["until"] > now_value]
         policy_snapshot = self._resolve_snapshot(snapshot)
         limit = self._limit_for(pool_id, bucket, policy_snapshot)
@@ -6578,7 +6590,7 @@ class RateLimiter:
         # fair share or refresh its TTL forever.
         waiting = [entry for entry in waiting if _waiting_entry_servable(entry)]
         waiting_changed = waiting != waiting_before
-        if clamped or waiting_changed:
+        if clamped or waiting_clamped or waiting_changed:
             try:
                 self._save_state(pool_id, path, retained, waiting)
             except OSError:
@@ -6657,6 +6669,9 @@ class RateLimiter:
             if limit > 1
             else limit
         )
+        waiting_by_principal = {
+            entry["principal"]: entry for entry in waiting_bucket
+        }
         waiting_since = {
             entry["principal"]: entry.get("since", entry["until"])
             for entry in waiting_bucket
@@ -6668,15 +6683,6 @@ class RateLimiter:
                 for name, since in waiting_since.items()
                 if name != principal and since < current_since
             }
-            if not older_waiters:
-                # The oldest waiting tier (including simultaneous denials)
-                # keeps its fair share without yielding to newer waiters.
-                principal_limit = base_limit
-            else:
-                # A newer waiter cannot jump ahead of older denied
-                # principals; reserve one unit for each of them.
-                capacity_for_current = max(0, limit - len(older_waiters))
-                principal_limit = min(base_limit, capacity_for_current)
         else:
             # A fresh denial would take ``since = now``.  Only principals
             # already waiting strictly earlier are ahead of it; simultaneous
@@ -6687,18 +6693,35 @@ class RateLimiter:
                 for name, since in waiting_since.items()
                 if since < now_value
             }
-            if older_waiters:
-                # Reserve one unit for every older waiting principal when the
-                # configured budget is too small to split evenly.
-                capacity_for_current = max(0, limit - len(older_waiters))
-                principal_limit = min(base_limit, capacity_for_current)
-            else:
-                principal_limit = base_limit
+        # Each older waiter reserves its effective fair share (at least the
+        # fair-share unit, and enough for its pending request).  Reserving a
+        # single unit underestimated the reservation whenever base_limit > 1,
+        # letting fresh/newer principals consume the share reserved for the
+        # oldest waiting tier.  The reservation also caps the aggregate budget
+        # available to the caller so several newer principals cannot jointly
+        # drain it.
+        reserved_units = 0
+        for name in older_waiters:
+            entry = waiting_by_principal.get(name)
+            waiter_cost = int(entry.get("cost", 1)) if entry is not None else 1
+            reserved_units += min(limit, max(base_limit, waiter_cost))
+        reserved_units = min(limit, reserved_units)
+        capacity_for_current = max(0, limit - reserved_units)
+        if older_waiters:
+            principal_limit = min(base_limit, capacity_for_current)
+            aggregate_limit = capacity_for_current
+        else:
+            # The oldest waiting tier (including simultaneous denials) keeps
+            # its fair share without yielding to newer waiters.
+            principal_limit = base_limit
+            aggregate_limit = limit
         retry_values: list[int | None] = [
             self._retry_after_for(
                 principal_events, principal_limit, cost, now_value
             ),
-            self._retry_after_for(aggregate_events, limit, cost, now_value),
+            self._retry_after_for(
+                aggregate_events, aggregate_limit, cost, now_value
+            ),
         ]
         retries = [value for value in retry_values if value is not None]
         if retries:
