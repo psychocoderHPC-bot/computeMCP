@@ -2008,6 +2008,12 @@ def render_v2_queue_environment_block(
 
 
 def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(
+        values, Sequence
+    ):
+        raise ConfigError(
+            f"{what} must be a sequence of non-empty single-line strings"
+        )
     rendered: list[str] = []
     for value in values:
         if (
@@ -2018,6 +2024,50 @@ def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
             raise ConfigError(f"{what} entries must be non-empty single-line strings")
         rendered.append(value)
     return rendered
+
+
+def _v2_queue_node_shape_hints(profile: QueueProfileAnswers) -> tuple[int, int]:
+    """Return effective node CPU/GPU hints for a queue profile."""
+    node_cpus = (
+        profile.node_cpus
+        if profile.node_cpus is not None
+        else profile.max_cpus_per_node
+    )
+    node_gpus = (
+        profile.node_gpus
+        if profile.node_gpus is not None
+        else profile.max_gpus_per_node
+    )
+    if node_cpus is None:
+        node_cpus = 24
+    if node_gpus is None:
+        node_gpus = 0
+    if profile.limits_cpus_per_node is not None:
+        node_cpus = min(node_cpus, profile.limits_cpus_per_node)
+    if profile.limits_gpus_per_node is not None:
+        node_gpus = min(node_gpus, profile.limits_gpus_per_node)
+    return node_cpus, node_gpus
+
+
+def _v2_queue_allocation_optionals(
+    profile: QueueProfileAnswers,
+) -> list[tuple[str, object, str]]:
+    """Node-shaped commented allocation defaults for one queue profile."""
+    node_cpus, node_gpus = _v2_queue_node_shape_hints(profile)
+    entries: list[tuple[str, object, str]] = []
+    for key, value, hint in TARGET_ALLOCATION_OPTIONALS:
+        if key == "default-gpus":
+            if node_gpus <= 0:
+                continue
+            value = min(1, node_gpus)
+        elif key == "default-cpus":
+            if node_cpus <= 0:
+                continue
+            value = min(4, node_cpus)
+        elif key == "single-node":
+            value = "gpu-proportional" if node_gpus > 0 else "cpu-proportional"
+        entries.append((key, value, hint))
+    return entries
 
 
 def render_v2_queue_block(
@@ -2238,20 +2288,28 @@ def render_v2_queue_block(
         lines.extend(alloc_lines)
         lines.extend(
             _commented_defaults(
-                TARGET_ALLOCATION_OPTIONALS, skip=tuple(alloc_active)
+                _v2_queue_allocation_optionals(profile),
+                skip=tuple(alloc_active),
             )
         )
     else:
         alloc_max_hint = profile.max_nodes if profile.max_nodes else 1
+        allocation_comments = [
+            (
+                key,
+                alloc_max_hint if key == "max-nodes" else value,
+                hint,
+            )
+            for key, value, hint in _v2_queue_allocation_optionals(profile)
+        ]
         lines += [
             "",
             "# Optional complete queue-local allocation replacement (comments only):",
             f"# [{_toml_key_path(('targets', target, 'queues', alias, 'allocation'))}]",
-            "# default-gpus = 1",
-            "# default-cpus = 4",
-            '# single-node = "gpu-proportional"',
-            '# multi-node = "full"',
-            f"# max-nodes = {alloc_max_hint}",
+        ]
+        lines += [
+            f"# {key} = {_toml_value(value)}"
+            for key, value, _hint in allocation_comments
         ]
     lines += [
         "",
@@ -2401,6 +2459,49 @@ def render_v2_access_block(client_id: str, access: Mapping[str, object]) -> str:
     return "\n".join(render_v2_access_lines(client_id, access)) + "\n"
 
 
+def _commented_resource_limit_hints(
+    resource_pool: ResourcePoolAnswers | None,
+) -> tuple[int, int, int, int, int]:
+    """Return budget hints capped to the anchored resource pool maxima."""
+    if resource_pool is None:
+        return 2, 2, 8, 64, 256000
+    if not isinstance(resource_pool, ResourcePoolAnswers):
+        raise ConfigError("resource_pools entries must be ResourcePoolAnswers")
+    active = min(
+        2,
+        _validate_positive_int(
+            resource_pool.max_active_jobs, "pool max-active-jobs"
+        ),
+    )
+    nodes = min(
+        2,
+        _validate_positive_int(
+            resource_pool.max_total_nodes, "pool max-total-nodes"
+        ),
+    )
+    gpus = min(
+        8,
+        _validate_positive_int(
+            resource_pool.max_total_gpus,
+            "pool max-total-gpus",
+            allow_zero=True,
+        ),
+    )
+    cpus = min(
+        64,
+        _validate_positive_int(
+            resource_pool.max_total_cpus, "pool max-total-cpus"
+        ),
+    )
+    memory_mib = min(
+        256000,
+        parse_memory_mib_exact(
+            resource_pool.max_total_memory, where="pool max-total-memory"
+        ),
+    )
+    return active, nodes, gpus, cpus, memory_mib
+
+
 def _commented_v2_client_access_snippet(
     client_id: str,
     *,
@@ -2409,6 +2510,7 @@ def _commented_v2_client_access_snippet(
     queue_name: str = "short",
     environment_name: str = "development",
     pool_name: str = "rosi-site",
+    resource_pool: ResourcePoolAnswers | None = None,
 ) -> list[str]:
     client = validate_target_name(client_id)
     target = validate_target_name(target_name)
@@ -2433,15 +2535,18 @@ def _commented_v2_client_access_snippet(
         "# shared-use = false  # attach/use the fixed shared job",
     ]
     if include_resource_limits:
+        active, nodes, gpus, cpus, memory_mib = _commented_resource_limit_hints(
+            resource_pool
+        )
         lines += [
             "#",
             "# Optional cross-target pool budget (comments only):",
             f"# [{_toml_key_path(('clients', client, 'resource_limits', pool))}]",
-            "# max-active-jobs = 2",
-            "# max-total-nodes = 2",
-            "# max-total-gpus = 8",
-            "# max-total-cpus = 64",
-            '# max-total-memory = "256000M"',
+            f"# max-active-jobs = {active}",
+            f"# max-total-nodes = {nodes}",
+            f"# max-total-gpus = {gpus}",
+            f"# max-total-cpus = {cpus}",
+            f"# max-total-memory = {_toml_str(f'{memory_mib}M')}",
         ]
     lines += [
         "#",
@@ -3810,11 +3915,8 @@ def render_gateway_config(
         lines.append(
             f"[{_toml_key_path(('clients', client_id, 'access'))}]"
         )
-        example_pool = (
-            resource_pools[0].name
-            if resource_pools
-            else "rosi-site"
-        )
+        example_pool = resource_pools[0] if resource_pools else None
+        pool_name = example_pool.name if example_pool is not None else "rosi-site"
         lines.extend(
             _commented_v2_client_access_snippet(
                 client_id,
@@ -3822,7 +3924,8 @@ def render_gateway_config(
                 target_name=preset_example_target or "rosi",
                 queue_name=preset_example_queue or "short",
                 environment_name=preset_example_environment or "development",
-                pool_name=example_pool,
+                pool_name=pool_name,
+                resource_pool=example_pool,
             )
         )
     else:

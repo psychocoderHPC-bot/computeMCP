@@ -4135,6 +4135,227 @@ def test_v2_commented_blocks_and_nested_limit_overrides_load(tmp_path):
     assert loaded.clients["alpaka"].preset_grants["short-1"].max_jobs == 1
 
 
+@pytest.mark.parametrize(
+    "queue_name,node_cpus,node_gpus,mode,container_gpus,"
+    "expected_gpus_line,expected_cpus_line,expected_mode",
+    [
+        (
+            "small-gpu",
+            2,
+            1,
+            "gpu-proportional",
+            ("nvidia",),
+            "# default-gpus = 1",
+            "# default-cpus = 2",
+            '# single-node = "gpu-proportional"',
+        ),
+        (
+            "cpu-only",
+            8,
+            0,
+            "cpu-proportional",
+            (),
+            None,
+            "# default-cpus = 4",
+            '# single-node = "cpu-proportional"',
+        ),
+    ],
+)
+def test_v2_queue_allocation_comments_follow_node_shape_and_load(
+    tmp_path,
+    queue_name,
+    node_cpus,
+    node_gpus,
+    mode,
+    container_gpus,
+    expected_gpus_line,
+    expected_cpus_line,
+    expected_mode,
+):
+    queue = QueueProfileAnswers(
+        name=queue_name,
+        partition=queue_name,
+        account="proj",
+        qos="normal",
+        max_nodes=1,
+        max_gpus_per_node=node_gpus,
+        max_cpus_per_node=node_cpus,
+        max_mem_per_node="4096M",
+        max_time="00:30:00",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+        node_cpus=node_cpus,
+        node_gpus=node_gpus,
+        node_memory="4096M",
+    )
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=container_gpus,
+        bundle=True,
+        use_slurm=True,
+        allocation_single=mode,
+        allocation_multi="full",
+        allocation_max_nodes=1,
+        sbatch_time="00:30:00",
+        resource_pool="rosi-site",
+        default_queue=queue_name,
+        queue_profiles=(queue,),
+        config_version=2,
+    )
+    target_text = render_target_file(answers)
+    alloc_marker = f"# [targets.rosi.queues.{queue_name}.allocation]"
+    alloc_start = target_text.index(alloc_marker)
+    alloc_end = target_text.index(
+        "# Optional complete queue-local stage replacement", alloc_start
+    )
+    alloc_block = target_text[alloc_start:alloc_end]
+    if expected_gpus_line is None:
+        assert "# default-gpus" not in alloc_block
+    else:
+        assert expected_gpus_line in alloc_block
+    assert expected_cpus_line in alloc_block
+    assert expected_mode in alloc_block
+
+    uncommented = target_text[:alloc_start] + "\n".join(
+        line[2:] if line.startswith("# ") else line
+        for line in alloc_block.splitlines()
+    ) + "\n" + target_text[alloc_end:]
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    write_target_file(tmp_path, answers, config_version=2)
+    target_path = tmp_path / "systems" / "rosi.toml"
+    target_path.write_text(uncommented)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path("rosi")],
+            config_version=2,
+            client_access={},
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    cfg = load_config(config_path)
+    allocation = cfg.policy_snapshot.targets["rosi"].queues[queue_name].allocation
+    assert allocation.single_node == mode
+    assert allocation.default_cpus == min(4, node_cpus)
+    assert allocation.default_gpus == (1 if node_gpus > 0 else None)
+
+
+def test_v2_commented_client_resource_limits_cap_to_tiny_pool_and_load(tmp_path):
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    pool = ResourcePoolAnswers(
+        name="tiny",
+        max_active_jobs=1,
+        max_total_nodes=1,
+        max_total_gpus=0,
+        max_total_cpus=1,
+        max_total_memory="1M",
+    )
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        config_version=2,
+        client_access={},
+        resource_pools=[pool],
+    )
+    for line in (
+        "# [clients.alpaka.resource_limits.tiny]",
+        "# max-active-jobs = 1",
+        "# max-total-nodes = 1",
+        "# max-total-gpus = 0",
+        "# max-total-cpus = 1",
+        '# max-total-memory = "1M"',
+    ):
+        assert line in main_text
+    lines = main_text.splitlines()
+    start = lines.index("# [clients.alpaka.resource_limits.tiny]")
+    end = next(
+        index
+        for index in range(start + 1, len(lines))
+        if lines[index].startswith("# max-total-memory")
+    )
+    for index in range(start, end + 1):
+        lines[index] = lines[index][2:]
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("\n".join(lines) + "\n")
+    cfg = load_config(config_path)
+    limits = cfg.clients["alpaka"].slurm_policy.resource_limits["tiny"]
+    assert dict(limits) == {
+        "max-active-jobs": 1,
+        "max-total-nodes": 1,
+        "max-total-gpus": 0,
+        "max-total-cpus": 1,
+        "max-total-memory": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_login,message",
+    [
+        ("module load apptainer", "must be a sequence"),
+        (b"module load apptainer", "must be a sequence"),
+        (["ok", 1], "entries must be"),
+        (["ok", ""], "entries must be"),
+        (["ok", "line\nbreak"], "entries must be"),
+    ],
+)
+def test_v2_provision_env_rejects_bare_strings_and_bad_entries(
+    bad_login, message
+):
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="proj",
+        qos="normal",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+        provision_env_login=bad_login,
+    )
+    with pytest.raises(ConfigError, match=message):
+        render_v2_queue_block("rosi", profile)
+    assert 'login = ["ok"]' in render_v2_queue_block(
+        "rosi",
+        QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            provision_env_login=("ok",),
+        ),
+    )
+
+
 def test_bootstrap_v2_commented_presets_and_grant_uncomment_and_load(tmp_path):
     quiet = lambda *args, **kwargs: None
     config_path = tmp_path / "config.toml"
