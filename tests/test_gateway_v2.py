@@ -3359,6 +3359,269 @@ async def test_adopt_pending_job_host_key_rolls_back_pin_on_bind_race(
         await gw.stop()
 
 
+async def test_adopt_pending_job_host_key_prewrite_pin_failure_preserves_concurrent_edit(
+    tmp_path, monkeypatch
+):
+    """A failed pin write rollback must not revert a concurrent config edit."""
+    from compute_mcp import gateway as gateway_module
+    from compute_mcp.auth import Client
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.ssh_backend import HostKeyError
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    for queue in ("q-v100", "q-h100"):
+        for env_table in (
+            raw["targets"]["rosi"]["queues"][queue]["environments"].values()
+        ):
+            env_table.pop("host_key_sha256", None)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    try:
+        policy = cfg.policy_snapshot.targets["rosi"]
+        profile = policy.queues["q-v100"]
+        identity = dict(
+            deployment_identity_for(
+                cfg.targets["rosi"], profile, "development"
+            )
+        )
+        record = jobcore.JobRecord(
+            job_id=jobcore.new_job_id(),
+            request_id="pending-prewrite-failure",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            pool_id="rosi-site",
+            partition=profile.partition,
+            queue="q-v100",
+            environment="development",
+            deployment_id=str(identity["deployment_id"]),
+            deployment_identity=identity,
+            recipe_build_revision=str(identity["recipe_build_revision"]),
+            plan_digest="sha256:" + "2" * 64,
+            policy_revision=str(cfg.policy_snapshot.revision),
+            correlation_token="cmcp-pending-prewrite",
+            slurm_job_id="43",
+            state=jobcore.PENDING,
+            created_at=1.0,
+            updated_at=1.0,
+        )
+        jobcore.JobStore(tmp_path / "state").save_record(record)
+        fingerprint = "SHA256:" + "F" * 43
+        original_pin = gateway_module._pin_queue_environment_host_key
+
+        def concurrent_edit_pin(config, target_name, queue, environment, pin):
+            # An operator edit lands after the rollback snapshot was read but
+            # before the pin writer validates the configuration, forcing the
+            # raw-mismatch ConfigError path.
+            text = config_path.read_text(encoding="utf-8")
+            config_path.write_text(
+                text + "\n[concurrent]\nvalue = 1\n", encoding="utf-8"
+            )
+            return original_pin(
+                config, target_name, queue, environment, pin
+            )
+
+        monkeypatch.setattr(
+            gateway_module,
+            "_pin_queue_environment_host_key",
+            concurrent_edit_pin,
+        )
+        admin = Client(
+            client_id=jobcore.OPERATOR_PRINCIPAL,
+            allow_all=True,
+            targets=frozenset({"rosi"}),
+            admin=True,
+        )
+        with pytest.raises(
+            HostKeyError, match="cannot pin queue-local host key"
+        ):
+            await gw.adopt_pending_job_host_key(
+                "rosi",
+                "q-v100",
+                "development",
+                record.job_id,
+                fingerprint,
+                client=admin,
+            )
+        import tomllib
+
+        text = config_path.read_text(encoding="utf-8")
+        assert fingerprint not in text
+        assert tomllib.loads(text)["concurrent"]["value"] == 1
+    finally:
+        await gw.stop()
+
+
+async def test_adopt_pending_job_host_key_bind_rollback_uses_root_config_lock(
+    tmp_path, monkeypatch
+):
+    """Bind-failure rollback blocks on the root config lock for included pins."""
+    from compute_mcp.auth import Client
+    from compute_mcp.config import _config_file_lock
+    from compute_mcp.gateway import Gateway
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    for queue in ("q-v100", "q-h100"):
+        for env_table in (
+            raw["targets"]["rosi"]["queues"][queue]["environments"].values()
+        ):
+            env_table.pop("host_key_sha256", None)
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    pin_path = systems / "rosi.toml"
+    pin_path.write_text(
+        _render_generic_toml(
+            {"targets": {"rosi": copy.deepcopy(target_raw)}}
+        ),
+        encoding="utf-8",
+    )
+    pin_path.chmod(0o600)
+    (systems / "clients.toml").write_text(
+        _render_generic_toml(
+            {
+                "resource_pools": copy.deepcopy(raw["resource_pools"]),
+                "clients": copy.deepcopy(raw["clients"]),
+            }
+        ),
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "config-version = 2\n"
+        'include = ["systems/rosi.toml", "systems/clients.toml"]\n',
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    policy = cfg.policy_snapshot.targets["rosi"]
+    profile = policy.queues["q-v100"]
+    identity = dict(
+        deployment_identity_for(cfg.targets["rosi"], profile, "development")
+    )
+    record = jobcore.JobRecord(
+        job_id=jobcore.new_job_id(),
+        request_id="pending-root-lock",
+        owner_client_id="alpaka",
+        target="rosi",
+        kind="private",
+        schema_version=3,
+        pool_id="rosi-site",
+        partition=profile.partition,
+        queue="q-v100",
+        environment="development",
+        deployment_id=str(identity["deployment_id"]),
+        deployment_identity=identity,
+        recipe_build_revision=str(identity["recipe_build_revision"]),
+        plan_digest="sha256:" + "3" * 64,
+        policy_revision=str(cfg.policy_snapshot.revision),
+        correlation_token="cmcp-pending-root-lock",
+        slurm_job_id="44",
+        state=jobcore.PENDING,
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    jobcore.JobStore(tmp_path / "state").save_record(record)
+    before_bytes = pin_path.read_bytes()
+    fingerprint = "SHA256:" + "G" * 43
+    bind_reached = threading.Event()
+    root_locked = threading.Event()
+    release_root = threading.Event()
+
+    def hold_root_lock():
+        bind_reached.wait(timeout=10)
+        with _config_file_lock(config_path):
+            root_locked.set()
+            release_root.wait(timeout=10)
+
+    holder = threading.Thread(target=hold_root_lock, daemon=True)
+    holder.start()
+    original_bind = jobcore.JobManager.bind_pending_host_key
+
+    async def racing_bind(manager, job_id, **kwargs):
+        bind_reached.set()
+        assert await asyncio.to_thread(root_locked.wait, 10)
+
+        def terminal(current):
+            current.state = jobcore.TERMINAL
+            return current
+
+        manager.store.mutate_record(
+            job_id, expected_revision=None, mutate=terminal
+        )
+        return await original_bind(manager, job_id, **kwargs)
+
+    monkeypatch.setattr(jobcore.JobManager, "bind_pending_host_key", racing_bind)
+    admin = Client(
+        client_id=jobcore.OPERATOR_PRINCIPAL,
+        allow_all=True,
+        targets=frozenset({"rosi"}),
+        admin=True,
+    )
+    outcome = {}
+
+    def run_adopt():
+        async def call():
+            try:
+                await gw.adopt_pending_job_host_key(
+                    "rosi",
+                    "q-v100",
+                    "development",
+                    record.job_id,
+                    fingerprint,
+                    client=admin,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                outcome["exc"] = exc
+            finally:
+                await gw.stop()
+
+        asyncio.run(call())
+
+    worker = threading.Thread(target=run_adopt, daemon=True)
+    worker.start()
+    try:
+        assert root_locked.wait(10)
+        await asyncio.sleep(0.2)
+        # With the root config lock held, rollback must not complete.  The old
+        # pin_file lock let rollback finish while the root writer held its lock.
+        assert worker.is_alive()
+        release_root.set()
+        worker.join(timeout=10)
+        holder.join(timeout=10)
+        assert not worker.is_alive()
+        assert isinstance(outcome.get("exc"), jobcore.ManagedBindingError)
+        assert outcome["exc"].code == "not_pending"
+        assert fingerprint not in pin_path.read_text(encoding="utf-8")
+        assert pin_path.read_bytes() == before_bytes
+    finally:
+        release_root.set()
+        worker.join(timeout=10)
+        holder.join(timeout=10)
+
+
 async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path):
     from compute_mcp.gateway import Gateway
 
@@ -5799,6 +6062,237 @@ async def test_gateway_lifecycle_submit_payload_carries_partition_constraints(
         assert constraints["cpus_per_node"] == 12
         assert constraints["mem_mib_per_node"] == 75000
         assert constraints["time_minutes"] == 120
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# managed locked-preset alias admission fail-closed regressions
+# ---------------------------------------------------------------------------
+
+_PRESET_DEFINITIONS = {
+    "rosi-short": {
+        "target": "rosi",
+        "queue": "q-v100",
+        "environment": "development",
+        "slurm": {"sbatch": {"time": "00:30:00"}},
+        "allocation": {"nodes": 1, "gpus-per-node": 1},
+    },
+    "rosi-open-short": {
+        "target": "rosi",
+        "slurm": {"sbatch": {"time": "00:15:00"}},
+        "allocation": {"nodes": 1, "gpus-per-node": 1},
+    },
+}
+
+
+async def _open_locked_alias_gateway(tmp_path):
+    from compute_mcp import presets
+
+    env = await open_gateway(tmp_path)
+    snapshot = env.gw._policy_snapshot()
+    definitions = presets.parse_preset_definitions_v2(
+        copy.deepcopy(_PRESET_DEFINITIONS),
+        real_target_names=frozenset(snapshot.config.targets),
+    )
+    grants = {
+        ("restricted", alias): presets.PresetGrant(
+            "restricted",
+            alias,
+            1,
+            f"clients.restricted.presets.{alias}",
+        )
+        for alias in ("rosi-short", "rosi-open-short")
+    }
+    policy = presets.resolve_preset_policy(snapshot, definitions, grants)
+    object.__setattr__(snapshot, "presets", policy)
+    env.gw.policy_snapshot = snapshot
+    return env, policy
+
+
+async def test_managed_alias_selector_unknown_or_mismatched_rejected(tmp_path):
+    env, policy = await _open_locked_alias_gateway(tmp_path)
+    try:
+        snapshot = env.gw._policy_snapshot()
+        restricted = env.gw.auth.authenticate_bearer("Bearer tok-restricted")
+        valid = env.gw._resolve_alias_selector(
+            snapshot,
+            restricted,
+            "rosi-short",
+            kind="private",
+            mode="submit",
+            operation="submit",
+        )
+        assert valid.preset_alias == "rosi-short"
+        assert valid.binding is not None and valid.resolved_preset is not None
+
+        # A resolution that claims an alias but lacks the frozen locked preset
+        # must never fall through to a physical-target plan.
+        unbounded = SimpleNamespace(
+            selector="rosi-short",
+            physical_target="rosi",
+            preset_alias="rosi-short",
+            resolved_preset=None,
+            binding=None,
+            grant=valid.grant,
+            fixed_pair=True,
+        )
+        with pytest.raises(PolicyError) as missing:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="rosi-short",
+                    kind="private",
+                    request_id="alias-missing-binding",
+                ),
+                "submit",
+                unbounded,
+            )
+        assert missing.value.code in ("not_found", "plan_invalid")
+
+        # Resolution for alias A cannot admit raw target or alias B.
+        with pytest.raises(PolicyError) as raw_fallback:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="rosi",
+                    kind="private",
+                    request_id="alias-raw-fallback",
+                ),
+                "submit",
+                valid,
+            )
+        assert raw_fallback.value.code == "not_found"
+        open_preset = policy.definitions["rosi-open-short"]
+        from compute_mcp import presets
+
+        mismatched = SimpleNamespace(
+            selector="rosi-open-short",
+            physical_target="rosi",
+            preset_alias="rosi-open-short",
+            resolved_preset=open_preset,
+            binding=presets.make_preset_binding(open_preset),
+            grant=None,
+            fixed_pair=False,
+        )
+        with pytest.raises(PolicyError) as alias_mismatch:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="rosi-short",
+                    kind="private",
+                    request_id="alias-mismatch",
+                ),
+                "submit",
+                mismatched,
+            )
+        assert alias_mismatch.value.code == "not_found"
+
+        # Unknown preset resolution also fails closed instead of treating the
+        # selector as a raw target.
+        unknown = SimpleNamespace(
+            selector="missing-alias",
+            physical_target="rosi",
+            preset_alias="missing-alias",
+            resolved_preset=None,
+            binding=None,
+            grant=None,
+            fixed_pair=False,
+        )
+        with pytest.raises(PolicyError) as unknown_error:
+            env.gw._resolve_plan_for_selector(
+                snapshot,
+                PlanInput(
+                    principal="restricted",
+                    target="missing-alias",
+                    kind="private",
+                    request_id="alias-unknown",
+                ),
+                "submit",
+                unknown,
+            )
+        assert unknown_error.value.code == "not_found"
+
+        # Plan input construction also rejects a selector/resolution mismatch.
+        with pytest.raises(PolicyError) as input_mismatch:
+            env.gw._managed_plan_input(
+                "rosi",
+                restricted,
+                kind="private",
+                request_id="alias-input-mismatch",
+                snapshot=snapshot,
+                resolution=valid,
+            )
+        assert input_mismatch.value.code == "not_found"
+
+        # HTTP unknown alias stays a non-enumerating 404 and never dispatches.
+        client = await http_client(env.gw, env.gw.create_app())
+        try:
+            resp = await client.post(
+                "/v1/targets/missing-alias/sbatch",
+                headers=auth("tok-restricted"),
+                json={"request_id": "alias-http-unknown"},
+            )
+            assert resp.status == 404
+            assert (await resp.json())["code"] == "not_found"
+        finally:
+            await client.close()
+        assert env.transport.submits == []
+    finally:
+        await env.gw.stop()
+
+
+async def test_managed_locked_alias_admission_preserved(tmp_path):
+    env, policy = await _open_locked_alias_gateway(tmp_path)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # Conflicting locked value still rejects before dispatch.
+        conflict = await client.post(
+            "/v1/targets/rosi-short/sbatch",
+            headers=auth("tok-restricted"),
+            json={
+                "request_id": "alias-conflict",
+                "walltime": "00:10:00",
+            },
+        )
+        assert conflict.status == 422
+        assert (await conflict.json())["code"] == "preset_locked"
+        assert env.transport.submits == []
+
+        # Valid locked alias admission resolves to its physical deployment and
+        # carries the frozen preset binding on the admitted record.
+        submitted = await client.post(
+            "/v1/targets/rosi-short/sbatch",
+            headers=auth("tok-restricted"),
+            json={"request_id": "alias-valid"},
+        )
+        assert submitted.status == 200, await submitted.text()
+        job = await submitted.json()
+        binding = policy.definitions["rosi-short"]
+        from compute_mcp import presets
+
+        expected_binding = presets.make_preset_binding(binding)
+        assert job["target"] == "rosi"
+        assert job["selector"] == "rosi-short"
+        assert job["preset"] == "rosi-short"
+        assert job["queue"] == "q-v100"
+        assert job["environment"] == "development"
+        assert job["walltime_minutes"] == 30
+        assert len(env.transport.submits) == 1
+        assert env.transport.submits[0][0].target == "rosi"
+        record = env.gw.job_store.load_record(job["job_id"])
+        assert record.schema_version == 4
+        assert record.preset_alias == "rosi-short"
+        assert record.selector == "rosi-short"
+        assert record.requested_selectors["target"] == {
+            "named": "rosi-short"
+        }
+        assert record.preset_binding_digest == expected_binding.binding_digest
+        assert record.preset_lock_digest == expected_binding.lock_digest
     finally:
         await client.close()
         await env.gw.stop()
