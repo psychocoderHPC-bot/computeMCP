@@ -188,6 +188,45 @@ async def test_run_env_file_writes_0600_and_sources_from_bashrc(
     assert "tok-secret" not in rc.read_text()
 
 
+def test_write_env_file_rejects_symlink(tmp_path, capsys):
+    victim = tmp_path / "victim"
+    victim.write_text("original\n")
+    env = tmp_path / "env"
+    env.symlink_to(victim)
+    with pytest.raises(HandshakeError, match="symlink"):
+        _write_env_file(env, _render_env_file("http://gw:2223", "tok"))
+    assert victim.read_text() == "original\n"
+    assert env.is_symlink()
+
+
+async def test_run_env_file_rejects_symlink_without_touching_target(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    victim = tmp_path / "victim"
+    victim.write_text("original\n")
+    env = tmp_path / "env"
+    env.symlink_to(victim)
+    rc = tmp_path / ".bashrc"
+    args = handshake_mod.build_parser().parse_args(
+        ["--env-file", str(env), "--bashrc", str(rc), "--json", "ci"]
+    )
+    with pytest.raises(HandshakeError, match="symlink"):
+        await handshake_mod._run(args)
+    assert victim.read_text() == "original\n"
+    assert env.is_symlink()
+    assert not rc.exists()
+
+
 async def test_run_env_file_resolves_absolute_and_quotes_for_any_cwd(
     tmp_path, monkeypatch
 ):

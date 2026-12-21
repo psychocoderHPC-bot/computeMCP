@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -170,6 +171,14 @@ def _write_env_file(path: Path, content: str) -> None:
     """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and stat.S_ISLNK(existing.st_mode):
+            raise HandshakeError(
+                f"refusing to write env file through symlink {path}"
+            )
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
         )
@@ -326,8 +335,9 @@ async def _run(args: argparse.Namespace) -> int:
     source_file = None
     if not args.no_write:
         if args.env_file is not None:
-            source_file = args.env_file.expanduser().resolve()
-            _write_env_file(source_file, _render_env_file(base, token))
+            env_path = Path(os.path.abspath(args.env_file.expanduser()))
+            _write_env_file(env_path, _render_env_file(base, token))
+            source_file = env_path.resolve()
         _update_bashrc(args.bashrc, source_file=source_file, url=base, token=token)
         print(
             f"Updated {args.bashrc}"
