@@ -1032,10 +1032,10 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Returns the gateway's sanitized preview: effective queue and
         environment selection, resolved resources, duration, rendered
-        sbatch/srun arguments, remaining quota and origin of defaults. A
-        multi-node preview reserves all requested nodes; the container and
-        relay launch on the first allocated node only (per-node container steps
-        and system MPI are deferred). Optional
+        sbatch/srun arguments, remaining quota and origin of defaults.
+        Preview reserves nothing. A submitted multi-node allocation reserves all
+        nodes; the container/relay launch on the first allocated node only
+        (per-node container steps and system MPI are deferred). Optional
         `queue`/`environment`/`walltime` select a managed config v2 target;
         omitting them previews the target defaults without selector fields.
         `kind` must be

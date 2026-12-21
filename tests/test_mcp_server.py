@@ -1215,6 +1215,16 @@ async def test_v2_selector_fields_are_additive_and_schemas_stay_closed():
     assert "preset" not in tools["computeMCP_job_preview"].input_schema["properties"]
 
 
+async def test_job_preview_docs_clarify_non_reservation():
+    from compute_mcp.mcp_server import build_server
+
+    tools = {tool.name: tool for tool in await build_server(None).list_tools()}
+    description = tools["computeMCP_job_preview"].description or ""
+    assert "preview reserves nothing" in description.lower()
+    assert "submitted multi-node allocation reserves" in description
+    assert "multi-node preview reserves" not in description.lower()
+
+
 async def test_release_multi_node_scope_in_mcp_preview_and_start():
     from compute_mcp.mcp_server import build_server
 
