@@ -31,16 +31,18 @@ semantic versioning.
 
 - Apptainer fakeroot sandboxes now run Dropbear, the login shell and headless
   commands in the root-mapped user namespace without a global libfakeroot
-  preload, stripping Apptainer-injected `LD_PRELOAD`/`FAKEROOT*` variables
-  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
-  `LD_LIBRARY_PATH`. `configure` installs a non-setuid
-  `/usr/local/bin/sudo` shim for normal `sudo apt-get`, `sudo dpkg`, `sudo gpg`,
-  `sudo tee /etc/...` and `sudo chown` workflows under a short-lived
+  preload, stripping Apptainer-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE`
+  and stale sudo-fakeroot marker variables while preserving `PATH`,
+  `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`. `configure` installs a
+  non-setuid `/usr/local/bin/sudo` shim for normal `sudo apt-get`, `sudo dpkg`,
+  `sudo gpg`, `sudo tee /etc/...` and `sudo chown` workflows under a short-lived
   `/usr/bin/fakeroot` environment; it accepts `-E`, `-H`, `-n`, `--` and
   `-u root`/`-u 0`, rejects non-root `-u` and interactive `-i`/`-s`, preserves
   stdin/stdout and the exit code, strips stale fakeroot variables and avoids
-  nested fakeroot. Sandboxes carry a runtime contract marker so old global
-  wrapper templates/writable copies fail closed; a bundle change updates the
+  nested fakeroot unless live fakeroot state is present. Sandboxes carry a
+  runtime contract marker so old global-wrapper v2 templates/writable copies
+  fail closed and must be rebuilt by removing the stale generation; non-v2
+  sandboxes are upgraded in place by `configure`. A bundle change updates the
   build helper revision and deployment generation. The prerequisite probe
   verifies the plain root-mapped user namespace and fails closed when
   unsupported.

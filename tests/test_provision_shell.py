@@ -2290,6 +2290,10 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     assert "/usr/bin/fakeroot" not in shell_text
     assert "-u LD_PRELOAD" in shell_text
     assert "-u FAKEROOTKEY" in shell_text
+    assert "-u FAKED_MODE" in shell_text
+    assert "-u FAKEROOTNOCHOWN" in shell_text
+    assert "-u FAKEROOT_FD_BASE" in shell_text
+    assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in shell_text
     assert '/bin/bash "$@"' in shell_text
     assert (
         (sandbox / "etc/shells")
@@ -2306,6 +2310,10 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     assert "/usr/sbin/dropbear" in startscript
     assert "-u LD_PRELOAD" in startscript
     assert "-u FAKEROOTKEY" in startscript
+    assert "-u FAKED_MODE" in startscript
+    assert "-u FAKEROOTNOCHOWN" in startscript
+    assert "-u FAKEROOT_FD_BASE" in startscript
+    assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in startscript
 
     shim_path = sandbox / "usr/local/bin/sudo"
     assert shim_path.is_file(), shim_path
@@ -2373,6 +2381,10 @@ def test_login_shell_strips_fakeroot_preload_and_keeps_runtime_env(tmp_path):
             "FAKEROOTGID": "1",
             "FAKEROOTEUID": "1",
             "FAKEROOTEGID": "1",
+            "FAKEROOTNOCHOWN": "1",
+            "FAKEROOT_FD_BASE": "9",
+            "FAKED_MODE": "stale-mode",
+            "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE": "1",
             "LD_LIBRARY_PATH": "/valid/lib",
             "CUDA_VISIBLE_DEVICES": "1,2",
             "SHELL_ENV_OUT": str(out),
@@ -2405,6 +2417,10 @@ def test_login_shell_strips_fakeroot_preload_and_keeps_runtime_env(tmp_path):
             "FAKEROOTEUID",
             "FAKEROOTEGID",
             "FAKEROOTDONTTRYCHOWN",
+            "FAKEROOTNOCHOWN",
+            "FAKEROOT_FD_BASE",
+            "FAKED_MODE",
+            "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE",
         ):
             assert key not in values, (path.name, key)
         assert values["HOME"] == "/home/ubuntu"
@@ -2891,6 +2907,111 @@ def test_apptainer_start_rejects_old_runtime_contract_and_failed_userns_probe(
     )
     calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
     assert "instance start" in calls_text, calls_text
+
+
+def test_root_mapped_userns_probe_generic_override_does_not_bypass(tmp_path):
+    """Only the dedicated root-mapped probe override affects the probe."""
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    result, sandbox, host_home = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox
+    )
+    assert result.returncode == 0, result.stderr
+    calls = root / "apptainer-calls.log"
+    _write_stub(
+        root / "bin" / "apptainer",
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then echo "apptainer version 1.3.3"; exit 0; fi\n'
+        f"printf '%s\\n' \"$*\" >> {calls}\n"
+        'if [ "$1" = exec ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    env = dict(os.environ)
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_SYSTEM": "approbe",
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_HOST_HOME": str(host_home),
+            "COMPUTEMCP_STATE_DIR": str(root / "storage" / "approbe" / "state"),
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
+            "COMPUTEMCP_STORAGE_ROOT": str(root / "storage"),
+            "COMPUTEMCP_SSH_USER": "ubuntu",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "2",
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_APPTAINER_PROBE": "true",
+            "PATH": str(root / "bin") + os.pathsep + env.get("PATH", ""),
+        }
+    )
+    failed = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert failed.returncode != 0, (failed.returncode, failed.stderr)
+    assert "root-mapped user namespace" in failed.stderr, failed.stderr
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" not in calls_text, calls_text
+
+    env["COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE"] = "true"
+    reached = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert "Apptainer SSH endpoint did not become ready." in reached.stderr, (
+        reached.stderr
+    )
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" in calls_text, calls_text
+
+
+def test_root_mapped_userns_probe_fails_closed_without_image(tmp_path):
+    """The helper fails closed for missing images and ignores the generic probe."""
+    script = CONTAINER.read_text(encoding="utf-8")
+    code = (
+        "set -euo pipefail\n"
+        + _shell_function(script, "run_bounded")
+        + _shell_function(script, "apptainer_root_mapped_userns_works")
+        + 'if apptainer_root_mapped_userns_works "$1" "$2"; then exit 0; else exit 1; fi\n'
+    )
+    env = dict(os.environ)
+    env.pop("COMPUTEMCP_APPTAINER_PROBE", None)
+    env["COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE"] = "true"
+    for bad_image in ("", str(tmp_path / "missing-sandbox")):
+        result = subprocess.run(
+            ["bash", "-c", code, "sh", "/bin/true", bad_image],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert result.returncode == 1, (bad_image, result.stderr)
+    existing = tmp_path / "sandbox-image"
+    existing.mkdir()
+    allowed = subprocess.run(
+        ["bash", "-c", code, "sh", "/bin/true", str(existing)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+
+    generic_env = dict(env)
+    generic_env.pop("COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE")
+    generic_env["COMPUTEMCP_APPTAINER_PROBE"] = "true"
+    generic = subprocess.run(
+        ["bash", "-c", code, "sh", "/bin/false", str(existing)],
+        capture_output=True,
+        text=True,
+        env=generic_env,
+    )
+    assert generic.returncode == 1, generic.stderr
 
 
 def test_apptainer_configure_rejects_ambiguous_accounts(tmp_path):

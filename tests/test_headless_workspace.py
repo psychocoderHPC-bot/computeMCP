@@ -2013,6 +2013,9 @@ apptainer_run
     assert "/usr/bin/fakeroot" not in argv, argv
     assert "env -u LD_PRELOAD" in argv, argv
     assert "-u FAKEROOTKEY" in argv, argv
+    assert "-u FAKED_MODE" in argv, argv
+    assert "-u FAKEROOT_FD_BASE" in argv, argv
+    assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in argv, argv
     assert "/bin/true" in argv, argv
 
 

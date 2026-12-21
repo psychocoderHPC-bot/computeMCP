@@ -1111,8 +1111,9 @@ explicit local/recipe mode rejects conflicting request overrides.
   identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
   Runtime processes (Dropbear, the login shell and headless commands) run in
   the root-mapped user namespace without a global libfakeroot preload; the
-  runtime strips Apptainer-injected `LD_PRELOAD`/`FAKEROOT*` variables while
-  preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`.
+  runtime strips Apptainer-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE`
+  and stale sudo-fakeroot marker variables while preserving `PATH`,
+  `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`.
   `configure` installs a non-setuid `/usr/local/bin/sudo` shim for normal
   package and ownership commands (`sudo apt-get`, `sudo dpkg`, `sudo gpg`,
   `sudo tee /etc/...`, `sudo chown ...`), which run under a short-lived
@@ -1122,11 +1123,11 @@ explicit local/recipe mode rejects conflicting request overrides.
   and avoids nested fakeroot; it has no password authentication or setuid bit
   and grants fake root only inside the container namespace.  Use
   `sudo <command>` in the existing session instead of interactive `sudo -i`/`-s`.
-  Sandboxes carry a runtime contract marker; old templates/writable copies with
-  the old global fakeroot wrappers fail closed and must be rebuilt or
-  reconfigured.  A bundle change updates the build helper revision and thus
-  the deployment generation, so old generations are not reused; legacy
-  writable sandboxes are upgraded in place by `configure`.
+  Sandboxes carry a runtime contract marker; v2 templates and writable copies
+  with the old global fakeroot wrappers fail closed and must be rejected by
+  removing/rebuilding the generation (a bundle update changes the build helper
+  revision and thus the deployment generation).  Non-v2 legacy sandboxes are
+  upgraded in place by `configure`.
 - **`clean`** requires an operator-approved prepared SIF (`clean-image`) and its
   expected SHA-256 (`image-digest`, `sha256:<64 hex>`). The gateway verifies the
   regular non-symlink source and digest, materializes an immutable 0444

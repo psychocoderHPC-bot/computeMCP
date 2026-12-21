@@ -138,6 +138,9 @@ def test_sudo_shim_strips_stale_fakeroot_environment(tmp_path):
             "FAKEROOTEUID": "123",
             "FAKEROOTEGID": "456",
             "FAKEROOTDONTTRYCHOWN": "1",
+            "FAKEROOTNOCHOWN": "1",
+            "FAKEROOT_FD_BASE": "9",
+            "FAKED_MODE": "stale-mode",
             "LD_LIBRARY_PATH": "/valid/lib",
             "CUDA_VISIBLE_DEVICES": "7",
         }
@@ -159,61 +162,159 @@ def test_sudo_shim_strips_stale_fakeroot_environment(tmp_path):
         "FAKEROOTEUID",
         "FAKEROOTEGID",
         "FAKEROOTDONTTRYCHOWN",
+        "FAKEROOTNOCHOWN",
+        "FAKEROOT_FD_BASE",
+        "FAKED_MODE",
     ):
         assert key not in values, key
     assert values["LD_LIBRARY_PATH"] == "/valid/lib"
     assert values["CUDA_VISIBLE_DEVICES"] == "7"
 
 
-def test_sudo_shim_avoids_nested_fakeroot_and_sudo(tmp_path):
-    stub, calls, env_log = _fakeroot_stub(tmp_path)
-    env = _base_env(tmp_path, stub)
-    nested = subprocess.run(
-        [
-            str(SHIM),
-            "-u",
-            "root",
-            "--",
-            str(SHIM),
-            "-u",
-            "root",
-            "--",
-            "/bin/sh",
-            "-c",
-            "printf nested >&2; exit 5",
-        ],
-        text=True,
-        env=env,
-        capture_output=True,
-    )
-    assert nested.returncode == 5, nested.stderr
-    assert nested.stderr == "nested"
-    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
+def test_sudo_shim_stale_marker_starts_fresh_fakeroot(tmp_path):
+    for stale in (
+        {"COMPUTEMCP_SUDO_FAKEROOT_ACTIVE": "1"},
+        {
+            "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE": "1",
+            "FAKEROOTKEY": "stale-key",
+            "LD_PRELOAD": "libfakeroot-sysv.so",
+            "FAKEROOTUID": "1",
+            "FAKEROOT_FD_BASE": "9",
+            "FAKED_MODE": "stale-mode",
+        },
+    ):
+        case_dir = tmp_path / f"case-{len(list(tmp_path.glob('case-*')))}"
+        case_dir.mkdir()
+        stub, calls, env_log = _fakeroot_stub(case_dir)
+        env = _base_env(case_dir, stub)
+        env.update(stale)
+        result = subprocess.run(
+            [str(SHIM), "-u", "root", "--", "/bin/true"],
+            text=True,
+            env=env,
+            capture_output=True,
+        )
+        assert result.returncode == 0, (stale, result.stderr)
+        assert calls.read_text(encoding="utf-8").strip().endswith("/bin/true")
+        values = _parse_env(env_log)
+        for key in (
+            "LD_PRELOAD",
+            "FAKEROOTKEY",
+            "FAKEROOTUID",
+            "FAKEROOT_FD_BASE",
+            "FAKED_MODE",
+        ):
+            assert key not in values, (stale, key)
+        assert values["COMPUTEMCP_SUDO_FAKEROOT_ACTIVE"] == "1"
 
+
+def test_sudo_shim_avoids_nested_fakeroot_and_sudo(tmp_path):
     if shutil.which("fakeroot") is None:
         pytest.skip("fakeroot binary is not installed on the test host")
-    calls.unlink()
-    fakeroot_nested = subprocess.run(
-        [
-            "fakeroot",
-            "--",
-            "env",
-            f"COMPUTEMCP_SUDO_FAKEROOT={stub}",
-            str(SHIM),
-            "-u",
-            "root",
-            "--",
-            "/bin/sh",
-            "-c",
-            "printf faked >&2; exit 4",
-        ],
+    stub, calls, env_log = _fakeroot_stub(tmp_path)
+    env = _base_env(tmp_path, stub)
+    for extra_env, expected_stderr, expected_rc in (
+        (
+            {},
+            "faked",
+            4,
+        ),
+        (
+            {"COMPUTEMCP_SUDO_FAKEROOT_ACTIVE": "1"},
+            "nested",
+            5,
+        ),
+    ):
+        calls.unlink(missing_ok=True)
+        command_env = dict(env)
+        command_env.update(extra_env)
+        fakeroot_nested = subprocess.run(
+            [
+                "fakeroot",
+                "--",
+                "env",
+                f"COMPUTEMCP_SUDO_FAKEROOT={stub}",
+                str(SHIM),
+                "-u",
+                "root",
+                "--",
+                "/bin/sh",
+                "-c",
+                f"printf {expected_stderr} >&2; exit {expected_rc}",
+            ],
+            text=True,
+            env=command_env,
+            capture_output=True,
+        )
+        assert fakeroot_nested.returncode == expected_rc, fakeroot_nested.stderr
+        assert fakeroot_nested.stderr == expected_stderr
+        assert not calls.exists()
+
+
+def test_sudo_shim_real_fakeroot_fresh_path(tmp_path):
+    fakeroot = shutil.which("fakeroot")
+    if fakeroot is None:
+        pytest.skip("fakeroot binary is not installed on the test host")
+    env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    env.pop("ENV", None)
+    env.update(
+        {
+            "COMPUTEMCP_SUDO_FAKEROOT": fakeroot,
+            "LD_PRELOAD": "libfakeroot-sysv.so",
+            "FAKEROOTKEY": "stale-key",
+            "FAKEROOTUID": "123",
+            "FAKEROOTGID": "456",
+            "FAKEROOTEUID": "123",
+            "FAKEROOTEGID": "456",
+            "FAKEROOTDONTTRYCHOWN": "1",
+            "FAKEROOTNOCHOWN": "1",
+            "FAKEROOT_FD_BASE": "9",
+            "FAKED_MODE": "stale-mode",
+            "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE": "1",
+            "LD_LIBRARY_PATH": "/valid/lib",
+            "CUDA_VISIBLE_DEVICES": "3",
+        }
+    )
+    snapshot = tmp_path / "fresh.env"
+    command = (
+        "printf 'uid=%s\\n' \"$(id -u)\"; "
+        "printf 'preload=%s\\n' \"${LD_PRELOAD:-}\"; "
+        "printf 'key=%s\\n' \"${FAKEROOTKEY:-}\"; "
+        f"/usr/bin/env > {shlex.quote(str(snapshot))}; "
+        "exit 7"
+    )
+    result = subprocess.run(
+        [str(SHIM), "-u", "root", "--", "/bin/sh", "-c", command],
         text=True,
         env=env,
         capture_output=True,
     )
-    assert fakeroot_nested.returncode == 4, fakeroot_nested.stderr
-    assert fakeroot_nested.stderr == "faked"
-    assert not calls.exists()
+    assert result.returncode == 7, result.stderr
+    assert "uid=0\n" in result.stdout
+    assert "preload=libfakeroot-sysv.so" in result.stdout
+    key_line = [
+        line for line in result.stdout.splitlines() if line.startswith("key=")
+    ]
+    assert key_line and key_line[0] != "key=stale-key"
+    assert key_line[0].split("=", 1)[1].isdigit()
+    values = _parse_env(snapshot)
+    assert values["LD_PRELOAD"] == "libfakeroot-sysv.so"
+    assert values["FAKEROOTKEY"] != "stale-key"
+    assert values["FAKED_MODE"] == "unknown-is-root"
+    assert values["LD_LIBRARY_PATH"].endswith("/valid/lib")
+    assert values["CUDA_VISIBLE_DEVICES"] == "3"
+    for key in (
+        "FAKEROOTUID",
+        "FAKEROOTGID",
+        "FAKEROOTEUID",
+        "FAKEROOTEGID",
+        "FAKEROOTDONTTRYCHOWN",
+        "FAKEROOTNOCHOWN",
+        "FAKEROOT_FD_BASE",
+    ):
+        assert key not in values, key
+    assert values["COMPUTEMCP_SUDO_FAKEROOT_ACTIVE"] == "1"
 
 
 @pytest.mark.parametrize(

@@ -1021,7 +1021,8 @@ Apptainer fakeroot sandboxes run Dropbear, the login shell and headless commands
 in the root-mapped user namespace without a global libfakeroot preload, so
 background builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`,
 `FAKEROOTKEY` or `faked` daemon.  The runtime strips Apptainer-injected
-fakeroot variables while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+`LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker
+variables while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
 `LD_LIBRARY_PATH`.
 
 Use normal `sudo` for root operations; a non-setuid `/usr/local/bin/sudo` shim
@@ -1043,9 +1044,10 @@ use the existing container session or a non-interactive `sudo <command>`
 instead of `sudo -i`/`sudo -s`.  It uses no password authentication and no
 setuid bit; fake root exists only inside the container namespace.
 
-Sandboxes with the old global-wrapper runtime contract fail closed; rebuild the
-deployment generation (a bundle update changes the build helper revision) or
-reconfigure a legacy writable sandbox.
+Sandboxes with the old global-wrapper runtime contract fail closed; v2
+templates and writable copies must be rebuilt by removing the stale generation
+(a bundle update changes the build helper revision), while non-v2 legacy
+writable sandboxes are upgraded in place by `configure`.
 
 ## 5. Tool reference
 

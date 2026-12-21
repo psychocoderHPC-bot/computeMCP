@@ -1654,8 +1654,9 @@ The additive request fields are available on private managed
   `sudo apt-get`, `sudo dpkg`, `sudo gpg`, `sudo tee /etc/...` and `sudo chown`
   under a short-lived `/usr/bin/fakeroot` environment without a global
   libfakeroot preload; `sudo -i`/`sudo -s` are rejected, so use the existing
-  session or `sudo <command>`.  Old sandbox runtime-contract generations with
-  the previous global wrappers fail closed and require rebuild/configure.
+  session or `sudo <command>`.  Old runtime-contract v2 generations with the
+  previous global wrappers fail closed and must be rebuilt by removing the
+  stale generation; non-v2 legacy sandboxes are upgraded by `configure`.
 - `cwd`: optional absolute directory without `..`, `.` or control characters.
   It must be inside the container home or `/computemcp/workspace`.
 - `workspace`: optional `{scope: "private"|"shared", mode: "ro"|"rw"}`. The

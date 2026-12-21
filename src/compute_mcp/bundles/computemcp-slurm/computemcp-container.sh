@@ -597,18 +597,16 @@ apptainer_userns_works() {
 # preload over a non-root namespace.
 apptainer_root_mapped_userns_works() {
     local BIN="$1" IMAGE="$2"
-    [ -n "$IMAGE" ] || return 0
+    [ -n "$IMAGE" ] && [ -e "$IMAGE" ] || return 1
     [ "$(id -u)" = 0 ] && return 0
     if [ -n "${COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE:-}" ]; then
         "$COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE" >/dev/null 2>&1
         return $?
     fi
-    if [ -n "${COMPUTEMCP_APPTAINER_PROBE:-}" ]; then
-        "$COMPUTEMCP_APPTAINER_PROBE" >/dev/null 2>&1
-        return $?
-    fi
+    [ -n "$BIN" ] || BIN="$(command -v apptainer || true)"
+    [ -n "$BIN" ] || return 1
     run_bounded "$BIN" exec --fakeroot "$IMAGE" /bin/sh -c \
-        'unset LD_PRELOAD FAKEROOTKEY FAKEROOTUID FAKEROOTGID FAKEROOTEUID FAKEROOTEGID FAKEROOTDONTTRYCHOWN; test "$(id -u)" -eq 0' \
+        'unset LD_PRELOAD FAKEROOTKEY FAKEROOTUID FAKEROOTGID FAKEROOTEUID FAKEROOTEGID FAKEROOTDONTTRYCHOWN FAKEROOTNOCHOWN FAKEROOT_FD_BASE FAKED_MODE COMPUTEMCP_SUDO_FAKEROOT_ACTIVE; test "$(id -u)" -eq 0' \
         >/dev/null 2>&1
 }
 
@@ -1107,7 +1105,10 @@ apptainer_build() {
     apt-get update
     apt-get install -y --no-install-recommends fakeroot
 
-    env -u LD_PRELOAD -u LD_LIBRARY_PATH -u FAKEROOTKEY \
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH -u FAKEROOTKEY -u FAKEROOTUID \
+        -u FAKEROOTGID -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \
+        -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE \
+        -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE \
         FAKEROOTDONTTRYCHOWN=1 \
         /usr/bin/fakeroot-sysv /bin/bash -eu <<'CONTAINER_SETUP'
 export DEBIAN_FRONTEND=noninteractive
@@ -1399,6 +1400,8 @@ export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
     -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \\
+    -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE \\
+    -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE \\
     /bin/bash "$@"
 ''' % (home, user, user), 0o755)
 shells = target("etc/shells")
@@ -1432,6 +1435,8 @@ PORT="$(cat "$RUNTIME_DIR/container.port")"
 # descendants do not inherit a global libfakeroot/libfaked environment.
 exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
     -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \\
+    -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE \\
+    -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE \\
     /usr/sbin/dropbear -F -E -e -s -j -k \\
     -p 127.0.0.1:$PORT -P "$RUNTIME_DIR/dropbear.pid" \\
     -r /computemcp-identity/dropbear_ed25519_host_key
@@ -1765,6 +1770,8 @@ apptainer_run() {
     local USER_CMD_ENV=(
         env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
         -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN
+        -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE
+        -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
     )
     local BASE
     if [ "$V2_ENV" = 1 ]; then

@@ -118,29 +118,28 @@ fi
 
 # A command invoked inside an existing fakeroot environment (including a nested
 # sudo from a command started by this shim) must not start a second faked
-# daemon.  Execute it directly and preserve the active fakeroot environment.
-# Stale FAKEROOT* variables without a loaded libfakeroot are stripped below
-# instead, so a new short-lived fakeroot can start cleanly.
-NESTED_FAKEROOT=0
-if [ "${COMPUTEMCP_SUDO_FAKEROOT_ACTIVE:-}" = 1 ]; then
-    NESTED_FAKEROOT=1
-elif [ -n "${FAKEROOTKEY:-}" ]; then
+# daemon.  The shim marker alone is not proof of a live fakeroot: require
+# FAKEROOTKEY plus a loaded libfakeroot (or the equivalent preload when maps is
+# unreadable).  Execute inside a live fakeroot directly; otherwise strip stale
+# variables below and start a fresh short-lived fakeroot instance.
+FAKEROOT_LIVE=0
+if [ -n "${FAKEROOTKEY:-}" ]; then
     if [ -r /proc/self/maps ]; then
         while IFS= read -r MAP_LINE; do
             case "$MAP_LINE" in
                 *libfakeroot*)
-                    NESTED_FAKEROOT=1
+                    FAKEROOT_LIVE=1
                     break
                     ;;
             esac
         done < /proc/self/maps
     else
         case "${LD_PRELOAD:-}" in
-            *libfakeroot*) NESTED_FAKEROOT=1 ;;
+            *libfakeroot*) FAKEROOT_LIVE=1 ;;
         esac
     fi
 fi
-if [ "$NESTED_FAKEROOT" = 1 ]; then
+if [ "$FAKEROOT_LIVE" = 1 ]; then
     exec "$@"
 fi
 
@@ -148,8 +147,8 @@ fi
 # fresh short-lived fakeroot instance.  PATH, CUDA_VISIBLE_DEVICES and a valid
 # LD_LIBRARY_PATH stay untouched.
 unset LD_PRELOAD FAKEROOTKEY FAKEROOTUID FAKEROOTGID FAKEROOTEUID \
-    FAKEROOTEGID FAKEROOTDONTTRYCHOWN FAKEROOTNOCHOWN \
-    COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+    FAKEROOTEGID FAKEROOTDONTTRYCHOWN FAKEROOTNOCHOWN FAKEROOT_FD_BASE \
+    FAKED_MODE COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
 
 FAKEROOT_BIN="${COMPUTEMCP_SUDO_FAKEROOT:-/usr/bin/fakeroot}"
 if [ ! -x "$FAKEROOT_BIN" ]; then
