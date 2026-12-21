@@ -343,6 +343,62 @@ def test_v2_canonical_target_rejects_legacy_sibling_stage_maps(legacy_key):
         parse_config(raw)
 
 
+@pytest.mark.parametrize("other_mem", ["mem", "mem-per-cpu"])
+@pytest.mark.parametrize("where", ["target", "queue"])
+def test_v2_managed_stages_reject_conflicting_memory_option_families(other_mem, where):
+    raw = _v2_raw()
+    options = {other_mem: "8G", "mem-per-gpu": "4G"}
+    if where == "target":
+        raw["targets"]["site"]["slurm"]["sbatch"].update(options)
+    else:
+        raw["targets"]["site"]["queues"]["q1"]["stages"] = {
+            "sbatch": {
+                "ntasks-per-node": 1,
+                **options,
+                "mapping": {
+                    "nodes": "nodes",
+                    "gpus-per-node": "gres",
+                    "cpus-per-node": "cpus-per-task",
+                    "memory-per-node": "mem",
+                    "exclusive": "exclusive",
+                },
+            },
+            "srun": {
+                "ntasks-per-node": 1,
+                "mapping": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+            },
+        }
+    with pytest.raises(ConfigError, match="duplicate option alias"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize("where", ["target", "queue"])
+def test_v2_managed_stages_reject_mem_per_gpu_with_mapped_memory_per_node(where):
+    raw = _v2_raw()
+    if where == "target":
+        raw["targets"]["site"]["slurm"]["sbatch"]["mem-per-gpu"] = "4G"
+    else:
+        raw["targets"]["site"]["queues"]["q1"]["stages"] = {
+            "sbatch": {
+                "ntasks-per-node": 1,
+                "mem-per-gpu": "4G",
+                "mapping": {
+                    "nodes": "nodes",
+                    "gpus-per-node": "gres",
+                    "cpus-per-node": "cpus-per-task",
+                    "memory-per-node": "mem",
+                    "exclusive": "exclusive",
+                },
+            },
+            "srun": {
+                "ntasks-per-node": 1,
+                "mapping": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+            },
+        }
+    with pytest.raises(ConfigError, match="mem-per-gpu"):
+        parse_config(raw)
+
+
 # -- Examples A-D fixture loading and target precedence ----------------
 
 
