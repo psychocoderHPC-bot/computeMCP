@@ -18,6 +18,7 @@ from compute_mcp.allocation import (
     validate_managed_stages,
 )
 from compute_mcp.config import (
+    MAX_POLICY_MEMORY_MIB,
     AllocationConfig,
     ConfigError,
     NodeConfig,
@@ -88,6 +89,25 @@ def test_parse_memory_mib_rejects_wrong_type():
     for bad in (True, 1.5, None, ["1G"]):
         with pytest.raises(ConfigError):
             parse_memory_mib(bad)
+
+
+@pytest.mark.parametrize("value", ("1.1M", "0.3G", "1024.5K", "1.001G"))
+def test_parse_memory_mib_rejects_non_integral_mib_without_rounding(value):
+    with pytest.raises(ConfigError, match="without rounding"):
+        parse_memory_mib(value)
+
+
+def test_parse_memory_mib_exact_fractional_and_overflow():
+    assert parse_memory_mib("1.5G") == 1536
+    assert parse_memory_mib("0.25G") == 256
+    assert parse_memory_mib("1024K") == 1
+    for value in (
+        MAX_POLICY_MEMORY_MIB + 1,
+        f"{MAX_POLICY_MEMORY_MIB + 1}M",
+        "9" * 200 + "M",
+    ):
+        with pytest.raises(ConfigError):
+            parse_memory_mib(value)
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +452,9 @@ def test_mode_override_allowed_for_single_node():
         ("gpus-per-node", "gpus", "1"),
         ("gpus-per-node", "gpus-per-task", "1"),
         ("gpus-per-node", "gpus-per-node", "1"),
+        ("cpus-per-node", "cpus-per-task", "6"),
+        ("cpus-per-node", "cpus-per-node", "6"),
+        ("cpus-per-node", "cpus-per-gpu", "6"),
         ("memory-per-node", "mem", "64G"),
         ("memory-per-node", "mem-per-cpu", "100M"),
         ("exclusive", "exclusive", True),
@@ -485,6 +508,40 @@ def test_cpus_mapping_satisfied_by_ntasks_one():
         "--gpus-per-node=1",
         "--mem=94500M",
     )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"cpus-per-task": 6, "cpus-per-node": 6},
+        {"cpus-per-task": 6, "cpus-per-gpu": 6},
+        {"cpus-per-node": 6, "cpus-per-gpu": 6},
+    ],
+)
+def test_conflicting_manual_cpu_spellings_rejected(options):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options=options),
+            srun=SlurmStageConfig(),
+        )
+    )
+    with pytest.raises(ConfigError, match="duplicate CPU option alias"):
+        validate_conflicts(target)
+
+
+@pytest.mark.parametrize("bad_nodes", ("\u00b2", "\u2460", "\u0663"))
+def test_unicode_digit_manual_nodes_is_config_error(bad_nodes):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options={"nodes": bad_nodes},
+                mapping={"cpus-per-node": "cpus-per-task"},
+            ),
+            srun=SlurmStageConfig(),
+        )
+    )
+    with pytest.raises(ConfigError, match="positive ASCII integer"):
+        validate_conflicts(target)
 
 
 def test_stages_checked_independently():
