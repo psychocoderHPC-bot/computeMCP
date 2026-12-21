@@ -336,7 +336,7 @@ min-interval-seconds = 15
 # means no runnable environment (never an implicit default). No wildcards.
 [clients.alpaka]
 label = "Alpaka development"
-# token_hash = "sha256:REPLACE_WITH_64_HEX"  # hashed token instead of token_file entry
+# token_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # hashed token instead of token_file entry
 
 [clients.alpaka.access.rosi]
 max-jobs = 2
