@@ -1021,7 +1021,7 @@ Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
 Dropbear login/setuid/account switching in the root-mapped user namespace
 without subuid mappings.  The configured login shell, SFTP subsystem wrapper
 and headless commands strip Apptainer/fakeroot-injected `LD_PRELOAD`,
-`FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker variables and run in
+`FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale sudo-fakeroot marker variables and run in
 the root-mapped namespace without a global libfakeroot preload, so background
 builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`, `FAKEROOTKEY`
 or `faked` daemon.  They preserve `PATH`, `CUDA_VISIBLE_DEVICES` and a valid

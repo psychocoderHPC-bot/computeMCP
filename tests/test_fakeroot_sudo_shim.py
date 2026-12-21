@@ -137,6 +137,10 @@ def test_sudo_shim_strips_stale_fakeroot_environment(tmp_path):
             "FAKEROOTGID": "456",
             "FAKEROOTEUID": "123",
             "FAKEROOTEGID": "456",
+            "FAKEROOTFUID": "123",
+            "FAKEROOTFGID": "456",
+            "FAKEROOTSUID": "123",
+            "FAKEROOTSGID": "456",
             "FAKEROOTDONTTRYCHOWN": "1",
             "FAKEROOTNOCHOWN": "1",
             "FAKEROOT_FD_BASE": "9",
@@ -161,12 +165,16 @@ def test_sudo_shim_strips_stale_fakeroot_environment(tmp_path):
         "FAKEROOTGID",
         "FAKEROOTEUID",
         "FAKEROOTEGID",
-        "FAKEROOTDONTTRYCHOWN",
+        "FAKEROOTFUID",
+        "FAKEROOTFGID",
+        "FAKEROOTSUID",
+        "FAKEROOTSGID",
         "FAKEROOTNOCHOWN",
         "FAKEROOT_FD_BASE",
         "FAKED_MODE",
     ):
         assert key not in values, key
+    assert values["FAKEROOTDONTTRYCHOWN"] == "1"
     assert values["LD_LIBRARY_PATH"] == "/valid/lib"
     assert values["CUDA_VISIBLE_DEVICES"] == "7"
 
@@ -179,6 +187,10 @@ def test_sudo_shim_stale_marker_starts_fresh_fakeroot(tmp_path):
             "FAKEROOTKEY": "stale-key",
             "LD_PRELOAD": "libfakeroot-sysv.so",
             "FAKEROOTUID": "1",
+            "FAKEROOTFUID": "1",
+            "FAKEROOTFGID": "1",
+            "FAKEROOTSUID": "1",
+            "FAKEROOTSGID": "1",
             "FAKEROOT_FD_BASE": "9",
             "FAKED_MODE": "stale-mode",
         },
@@ -201,10 +213,15 @@ def test_sudo_shim_stale_marker_starts_fresh_fakeroot(tmp_path):
             "LD_PRELOAD",
             "FAKEROOTKEY",
             "FAKEROOTUID",
+            "FAKEROOTFUID",
+            "FAKEROOTFGID",
+            "FAKEROOTSUID",
+            "FAKEROOTSGID",
             "FAKEROOT_FD_BASE",
             "FAKED_MODE",
         ):
             assert key not in values, (stale, key)
+        assert values["FAKEROOTDONTTRYCHOWN"] == "1"
         assert values["COMPUTEMCP_SUDO_FAKEROOT_ACTIVE"] == "1"
 
 
@@ -267,6 +284,10 @@ def test_sudo_shim_real_fakeroot_fresh_path(tmp_path):
             "FAKEROOTGID": "456",
             "FAKEROOTEUID": "123",
             "FAKEROOTEGID": "456",
+            "FAKEROOTFUID": "123",
+            "FAKEROOTFGID": "456",
+            "FAKEROOTSUID": "123",
+            "FAKEROOTSGID": "456",
             "FAKEROOTDONTTRYCHOWN": "1",
             "FAKEROOTNOCHOWN": "1",
             "FAKEROOT_FD_BASE": "9",
@@ -302,6 +323,7 @@ def test_sudo_shim_real_fakeroot_fresh_path(tmp_path):
     assert values["LD_PRELOAD"] == "libfakeroot-sysv.so"
     assert values["FAKEROOTKEY"] != "stale-key"
     assert values["FAKED_MODE"] == "unknown-is-root"
+    assert values["FAKEROOTDONTTRYCHOWN"] == "1"
     assert values["LD_LIBRARY_PATH"].endswith("/valid/lib")
     assert values["CUDA_VISIBLE_DEVICES"] == "3"
     for key in (
@@ -309,7 +331,10 @@ def test_sudo_shim_real_fakeroot_fresh_path(tmp_path):
         "FAKEROOTGID",
         "FAKEROOTEUID",
         "FAKEROOTEGID",
-        "FAKEROOTDONTTRYCHOWN",
+        "FAKEROOTFUID",
+        "FAKEROOTFGID",
+        "FAKEROOTSUID",
+        "FAKEROOTSGID",
         "FAKEROOTNOCHOWN",
         "FAKEROOT_FD_BASE",
     ):
@@ -328,7 +353,7 @@ def test_sudo_shim_real_fakeroot_fresh_path(tmp_path):
             "gpg --dearmor -o /etc/apt/keyrings/key.gpg",
         ),
         ("tee", ["/etc/apt/test.list"], "tee /etc/apt/test.list"),
-        ("chown", ["123:456", "/etc/test"], "chown 123:456 /etc/test"),
+        ("chown", ["root:adm", "/tmp/chowntest"], "chown root:adm /tmp/chowntest"),
     ],
 )
 def test_sudo_shim_commands_run_through_fakeroot_environment(
@@ -358,6 +383,7 @@ def test_sudo_shim_commands_run_through_fakeroot_environment(
     values = _parse_env(env_log)
     assert "LD_PRELOAD" not in values
     assert "FAKEROOTKEY" not in values
+    assert values["FAKEROOTDONTTRYCHOWN"] == "1"
 
 
 def test_sudo_shim_template_is_non_setuid_executable():

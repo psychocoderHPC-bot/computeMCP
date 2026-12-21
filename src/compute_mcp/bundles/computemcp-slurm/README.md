@@ -524,7 +524,7 @@ opaque error:
   (`apptainer-suid`).
 * **Plain root-mapped user namespace.**  For fakeroot sandboxes the helper
   probes `apptainer exec --fakeroot <sandbox> /bin/sh -c ...` with
-  `LD_PRELOAD`/`FAKEROOT*`/`FAKED_MODE` and the sudo marker cleared and
+  `LD_PRELOAD`/`FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`)/`FAKED_MODE` and the sudo marker cleared and
   requires `id -u` to be `0`.  This fails closed before start/run when the
   image is absent or the site has only a fakeroot preload over a non-root
   namespace; only the dedicated `COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE`
@@ -756,7 +756,7 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   `configure` replaces `/usr/lib/sftp-server` and `/usr/libexec/sftp-server`
   with clean wrappers around `/usr/lib/openssh/sftp-server`.  The configured
   login shell, SFTP subsystem wrapper and headless commands strip
-  `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker
+  `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale sudo-fakeroot marker
   variables and run without a global libfakeroot preload while preserving
   `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
   `LD_LIBRARY_PATH`.  `configure` installs a non-setuid `/usr/local/bin/sudo`

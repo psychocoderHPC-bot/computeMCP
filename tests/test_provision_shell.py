@@ -2293,6 +2293,10 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     assert "-u FAKED_MODE" in shell_text
     assert "-u FAKEROOTNOCHOWN" in shell_text
     assert "-u FAKEROOT_FD_BASE" in shell_text
+    assert "-u FAKEROOTFUID" in shell_text
+    assert "-u FAKEROOTFGID" in shell_text
+    assert "-u FAKEROOTSUID" in shell_text
+    assert "-u FAKEROOTSGID" in shell_text
     assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in shell_text
     assert '/bin/bash "$@"' in shell_text
     assert (
@@ -2313,6 +2317,10 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     assert "-u FAKED_MODE" in startscript
     assert "-u FAKEROOTNOCHOWN" in startscript
     assert "-u FAKEROOT_FD_BASE" in startscript
+    assert "-u FAKEROOTFUID" in startscript
+    assert "-u FAKEROOTFGID" in startscript
+    assert "-u FAKEROOTSUID" in startscript
+    assert "-u FAKEROOTSGID" in startscript
     assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in startscript
     for relative in ("usr/lib/sftp-server", "usr/libexec/sftp-server"):
         wrapper = sandbox / relative
@@ -2324,6 +2332,10 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
         assert "/usr/bin/fakeroot" not in wrapper_text
         assert "-u LD_PRELOAD" in wrapper_text
         assert "-u FAKEROOTKEY" in wrapper_text
+        assert "-u FAKEROOTFUID" in wrapper_text
+        assert "-u FAKEROOTFGID" in wrapper_text
+        assert "-u FAKEROOTSUID" in wrapper_text
+        assert "-u FAKEROOTSGID" in wrapper_text
         assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in wrapper_text
 
     shim_path = sandbox / "usr/local/bin/sudo"
@@ -2392,6 +2404,10 @@ def test_login_shell_strips_fakeroot_preload_and_keeps_runtime_env(tmp_path):
             "FAKEROOTGID": "1",
             "FAKEROOTEUID": "1",
             "FAKEROOTEGID": "1",
+            "FAKEROOTFUID": "1",
+            "FAKEROOTFGID": "1",
+            "FAKEROOTSUID": "1",
+            "FAKEROOTSGID": "1",
             "FAKEROOTNOCHOWN": "1",
             "FAKEROOT_FD_BASE": "9",
             "FAKED_MODE": "stale-mode",
@@ -2427,6 +2443,10 @@ def test_login_shell_strips_fakeroot_preload_and_keeps_runtime_env(tmp_path):
             "FAKEROOTGID",
             "FAKEROOTEUID",
             "FAKEROOTEGID",
+            "FAKEROOTFUID",
+            "FAKEROOTFGID",
+            "FAKEROOTSUID",
+            "FAKEROOTSGID",
             "FAKEROOTDONTTRYCHOWN",
             "FAKEROOTNOCHOWN",
             "FAKEROOT_FD_BASE",
@@ -2499,6 +2519,10 @@ def test_startscript_wraps_dropbear_in_fakeroot_and_cleans_stale_env(tmp_path):
             "FAKEROOTGID": "456",
             "FAKEROOTEUID": "123",
             "FAKEROOTEGID": "456",
+            "FAKEROOTFUID": "123",
+            "FAKEROOTFGID": "456",
+            "FAKEROOTSUID": "123",
+            "FAKEROOTSGID": "456",
             "FAKEROOTDONTTRYCHOWN": "1",
             "FAKEROOTNOCHOWN": "1",
             "FAKEROOT_FD_BASE": "9",
@@ -2527,6 +2551,10 @@ def test_startscript_wraps_dropbear_in_fakeroot_and_cleans_stale_env(tmp_path):
         "FAKEROOTGID",
         "FAKEROOTEUID",
         "FAKEROOTEGID",
+        "FAKEROOTFUID",
+        "FAKEROOTFGID",
+        "FAKEROOTSUID",
+        "FAKEROOTSGID",
         "FAKEROOTNOCHOWN",
         "FAKEROOT_FD_BASE",
         "FAKED_MODE",
@@ -2575,6 +2603,10 @@ def test_sftp_wrapper_unsets_fakeroot_env_and_preserves_arguments(tmp_path):
             "FAKEROOTGID": "1",
             "FAKEROOTEUID": "1",
             "FAKEROOTEGID": "1",
+            "FAKEROOTFUID": "1",
+            "FAKEROOTFGID": "1",
+            "FAKEROOTSUID": "1",
+            "FAKEROOTSGID": "1",
             "FAKEROOTDONTTRYCHOWN": "1",
             "FAKEROOTNOCHOWN": "1",
             "FAKEROOT_FD_BASE": "9",
@@ -2603,6 +2635,10 @@ def test_sftp_wrapper_unsets_fakeroot_env_and_preserves_arguments(tmp_path):
         "FAKEROOTGID",
         "FAKEROOTEUID",
         "FAKEROOTEGID",
+        "FAKEROOTFUID",
+        "FAKEROOTFGID",
+        "FAKEROOTSUID",
+        "FAKEROOTSGID",
         "FAKEROOTDONTTRYCHOWN",
         "FAKEROOTNOCHOWN",
         "FAKEROOT_FD_BASE",

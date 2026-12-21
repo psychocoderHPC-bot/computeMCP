@@ -32,7 +32,7 @@ semantic versioning.
 - Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
   Dropbear login/setuid/account switching in the root-mapped user namespace
   without subuid mappings; the configured login shell, SFTP subsystem wrapper
-  and headless commands strip `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale
+  and headless commands strip `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables and run without a global libfakeroot preload
   while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
   `LD_LIBRARY_PATH`. `configure` installs a

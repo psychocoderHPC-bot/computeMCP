@@ -1646,7 +1646,7 @@ The additive request fields are available on private managed
   variables and apply them only after dropping to the container user.
   Apptainer fakeroot headless runs execute as UID 0 inside the fakeroot user
   namespace and apply the environment directly to that process, stripping any
-  Apptainer-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale
+  Apptainer-injected `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables while preserving `PATH`,
   `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`; writes under the
   container root persist in the writable sandbox, so use clean root mode when
