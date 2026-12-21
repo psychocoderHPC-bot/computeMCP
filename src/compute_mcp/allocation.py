@@ -1041,7 +1041,9 @@ def merge_preset_locks_into_request(
                 continue
             result[key] = normalized
         else:
-            result[key] = _normalize_plan_value(key, value, where="--set")
+            result[key] = _normalize_plan_value(
+                key, value, where="--set", allow_zero_gpus=True
+            )
 
     for key in OVERRIDE_KEYS:
         if key not in normalized_locks:
@@ -1196,7 +1198,9 @@ def compute_plan(
     )
     if capacity_gpus is not None and capacity_gpus == 0:
         capacity_gpus = None
-    if gpus == 0 and capacity_gpus is not None and capacity_gpus > 0:
+    if gpus == 0 and (
+        node is None or (node.gpus is not None and node.gpus > 0)
+    ):
         raise ConfigError(
             f"target {target.name!r}: requested 0 GPUs per node is only "
             "valid for a CPU-only allocation"

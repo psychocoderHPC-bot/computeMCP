@@ -2300,8 +2300,17 @@ async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
             allocation.mode = "cpu-proportional"
             allocation.gpus-per-node = 0
             slurm.sbatch.time = "00:30:00"
+
+            [presets.cpu-unlocked]
+            target = "rosi"
+            queue = "q-v100"
+            environment = "development"
+            allocation.mode = "cpu-proportional"
+            slurm.sbatch.time = "00:30:00"
         """,
-        grants={"restricted": (("cpu-only", 1),)},
+        grants={
+            "restricted": (("cpu-only", 1), ("cpu-unlocked", 1)),
+        },
     )
     gw = Gateway(
         cfg, state_root=tmp_path / "state", slurm_transport=FakeTransport()
@@ -2347,6 +2356,42 @@ async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
         assert cli_zero == mcp_zero == http_zero
         assert cli_zero["preset"] == "cpu-only"
         assert cli_zero["preset_locks"]["allocation.gpus-per-node"] == 0
+
+        # Unlocked CPU-only preset alias: zero is accepted across all surfaces
+        # and the planner proves the CPU-only plan.
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "--json", "target-sbatch", "cpu-unlocked",
+                "--set", "gpus-per-node=0", "--dry-run",
+            ],
+            cfg=cfg,
+            token="tok-restricted",
+        )
+        cli_unlocked = json.loads(capsys.readouterr().out)
+        mcp_unlocked = await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "cpu-unlocked",
+                "kind": "private",
+                "overrides": {"gpus-per-node": 0},
+            },
+            token="tok-restricted",
+        )
+        status, http_unlocked = await _raw_post(
+            base,
+            "/v1/targets/cpu-unlocked/preview",
+            {"set": {"gpus-per-node": 0}},
+            token="tok-restricted",
+        )
+        assert status == 200, http_unlocked
+        assert cli_unlocked == mcp_unlocked == http_unlocked
+        assert cli_unlocked["preset"] == "cpu-unlocked"
+        assert "allocation.gpus-per-node" not in cli_unlocked["preset_locks"]
+        assert cli_unlocked["resources"]["gpus"] == 0
 
         # Direct CPU-only queue requests also accept zero across CLI/MCP/HTTP.
         capsys.readouterr()
