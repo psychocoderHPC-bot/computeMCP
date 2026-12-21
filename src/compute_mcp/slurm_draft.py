@@ -1638,7 +1638,9 @@ def _clean_stage_options(
             continue
         if name == "mapping":
             continue
-        if any(ch.isspace() or ord(ch) < 0x20 for ch in name):
+        if any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name
+        ):
             continue
         if name.startswith(("-", ",", "\\", '"', "'")):
             continue
@@ -2017,7 +2019,9 @@ cat <<'{delimiter}' >"$tmp"
 if [ "$mode" = "preview" ]; then
     "$PYTHON" -m compute_mcp.slurm_draft installer-preview \\
         "$config" --fragment "$tmp" --target {_shell_quote(target_name)} \\
-        --include-entry {_shell_quote(include_entry)} --redacted
+        --include-entry {_shell_quote(include_entry)} --redacted \\
+        --expected-revision {_shell_quote(expected_revision)} \\
+        --expected-digest {_shell_quote(fragment_digest)}
     exit $?
 fi
 if [ "${{COMPUTEMCP_INSTALL_CONFIRM:-}}" != {_shell_quote(fragment_digest)} ]; then
@@ -3864,6 +3868,24 @@ def _sanitize_diagnostics(
     return tuple(unique), estimated_start, estimate_status
 
 
+_PARSERLESS_TRANSPORT_STATUSES = frozenset(
+    {"timeout", "unavailable", "unsupported", "truncated"}
+)
+#: Bundle-local rejection sentinel used for outcomes produced before a helper
+#: parser ran (route failures, malformed responses, rejected payloads).
+_TRANSPORT_PARSER_VERSION = "transport"
+
+
+def _is_transport_local_outcome(*, status: str, parser_version: object) -> bool:
+    """Non-ok transport outcomes carry no sbatch parser output to attest."""
+    if parser_version == _TRANSPORT_PARSER_VERSION and status != "ok":
+        return True
+    return (
+        parser_version in (None, "")
+        and status in _PARSERLESS_TRANSPORT_STATUSES
+    )
+
+
 def _map_remote_result(
     result: object,
     *,
@@ -3872,9 +3894,15 @@ def _map_remote_result(
     expected_parser_version: str | None = None,
     resources: Mapping[str, object] | None = None,
 ) -> SchedulerTestResult:
+    status_raw = _json_attr(result, "status", None)
+    status = status_raw if isinstance(status_raw, str) else "inconclusive"
     if expected_parser_version is not None:
         parser_version = _json_attr(result, "parser_version", None)
-        if parser_version != expected_parser_version:
+        if parser_version != expected_parser_version and not (
+            _is_transport_local_outcome(
+                status=status, parser_version=parser_version
+            )
+        ):
             return _test_result_from_code(
                 status="unsupported",
                 plan_digest=plan_digest,
@@ -3882,8 +3910,6 @@ def _map_remote_result(
                 code="unsupported_capability",
                 resources=resources,
             )
-    status_raw = _json_attr(result, "status", None)
-    status = status_raw if isinstance(status_raw, str) else "inconclusive"
     diagnostics, estimated_start, estimate_status = _sanitize_diagnostics(
         result, plan_digest=plan_digest
     )
@@ -3988,18 +4014,18 @@ async def _capability_allows_test_async(
         except TypeError:
             return False, None
         ops_ok = "TEST_ONLY" in values or "test" in values
-        return ops_ok, None
-    for attr in ("operations", "capabilities"):
-        candidate = _json_attr(caps, attr, None)
-        if candidate is None:
-            continue
-        try:
-            values = set(candidate)
-        except TypeError:
-            continue
-        if "TEST_ONLY" in values or "test" in values:
-            ops_ok = True
-            break
+    else:
+        for attr in ("operations", "capabilities"):
+            candidate = _json_attr(caps, attr, None)
+            if candidate is None:
+                continue
+            try:
+                values = set(candidate)
+            except TypeError:
+                continue
+            if "TEST_ONLY" in values or "test" in values:
+                ops_ok = True
+                break
     if not ops_ok:
         return False, None
     # Typed TEST_ONLY depends on stdout/stderr separation and the documented
@@ -4055,7 +4081,7 @@ def validate_sbatch_test_request(body: object) -> dict[str, object]:
             raise _invalid("draft test request has unsupported fields")
         draft_id = body.get("draft_id")
         revision = body.get("revision")
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _invalid("invalid draft_id")
         if (
             isinstance(revision, bool)
@@ -4075,7 +4101,10 @@ def validate_sbatch_test_request(body: object) -> dict[str, object]:
         raise _invalid("invalid queue alias") from exc
     environment = _validate_environment_selector(body.get("environment"))
     walltime, _minutes = _parse_walltime(body.get("walltime"))
-    overrides = _normalize_overrides(body.get("overrides"))
+    try:
+        overrides = _normalize_overrides(body.get("overrides"))
+    except PlanInvalid as exc:
+        raise _invalid(str(exc)) from exc
     result: dict[str, object] = {
         "mode": "queue",
         "queue": queue,
@@ -4115,9 +4144,9 @@ def _atomic_write_json_file(path: Path, payload: Mapping[str, object], *, mode: 
     _fsync_dir(path.parent)
 
 
-def _attempt_key(principal: str, partition: str) -> str:
+def _attempt_key(principal: str, target: str, partition: str) -> str:
     return hashlib.sha256(
-        f"{principal}\x1f{partition}".encode("utf-8")
+        f"{principal}\x1f{target}\x1f{partition}".encode("utf-8")
     ).hexdigest()
 
 
@@ -4775,7 +4804,7 @@ class SlurmDraftService:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not isinstance(principal, str) or not principal.strip():
             raise _invalid("principal must be a non-empty string")
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _draft_not_found()
         record = self._store.load(draft_id)
         if record is None or record.get("principal") != principal:
@@ -5164,16 +5193,28 @@ class SlurmDraftService:
                 else:
                     outcome = test_only(target_config, request)
             else:
-                return {"status": "unsupported", "code": "unsupported_operation"}
+                return {
+                    "status": "unsupported",
+                    "code": "unsupported_operation",
+                    "parser_version": _TRANSPORT_PARSER_VERSION,
+                }
             if inspectlib.isawaitable(outcome):
                 outcome = await asyncio.wait_for(
                     outcome, timeout=float(timeout_s) + float(grace)
                 )
             return outcome
         except asyncio.TimeoutError:
-            return {"status": "timeout", "code": "timeout"}
+            return {
+                "status": "timeout",
+                "code": "timeout",
+                "parser_version": _TRANSPORT_PARSER_VERSION,
+            }
         except Exception:
-            return {"status": "unavailable", "code": "transport_unavailable"}
+            return {
+                "status": "unavailable",
+                "code": "transport_unavailable",
+                "parser_version": _TRANSPORT_PARSER_VERSION,
+            }
 
     # -- public service operations ----------------------------------------
 
@@ -5274,7 +5315,7 @@ class SlurmDraftService:
                     previous_revision = prev_rev_raw
             else:
                 raise _invalid("previous must be a draft id or reference object")
-            if not _DRAFT_ID_RE.match(previous_id):
+            if not _DRAFT_ID_RE.fullmatch(previous_id):
                 raise _draft_not_found()
             with self._store.locked():
                 prev_record = self._store.load(previous_id)
@@ -5837,7 +5878,7 @@ class SlurmDraftService:
         distinguish hidden drafts.
         """
         self._now(now)
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise _draft_not_found()
         try:
             with self._store.locked():
@@ -6259,7 +6300,7 @@ class SlurmDraftService:
                     "test_attempts_exhausted",
                     "draft scheduler test attempt budget exhausted",
                 )
-            last_key = _attempt_key(principal, partition)
+            last_key = _attempt_key(principal, target, partition)
             last = ledger["last"].get(last_key)
             if last is not None and when - last < min_interval:
                 retry = math.ceil(min_interval - (when - last))
@@ -6483,7 +6524,7 @@ class SlurmDraftService:
         pool_id = target_policy.resource_pool
         with self._store.locked():
             ledger = self._store.load_attempts()
-            last_key = _attempt_key(principal, plan.partition)
+            last_key = _attempt_key(principal, target, plan.partition)
             last = ledger["last"].get(last_key)
             if last is not None and when - last < min_interval:
                 retry = math.ceil(min_interval - (when - last))

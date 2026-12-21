@@ -49,6 +49,27 @@ def public_identity(path: str) -> asyncssh.SSHKey | None:
     return None
 
 
+def _is_public_only_key(path: str) -> bool:
+    """Whether *path* holds a public key file, not a private key."""
+    try:
+        data = Path(path).expanduser().read_bytes()
+    except OSError:
+        return False
+    if b"PRIVATE KEY" in data:
+        return False
+    try:
+        asyncssh.import_public_key(data)
+    except (asyncssh.KeyImportError, ValueError):
+        return False
+    return True
+
+
+def _local_identity_files(paths) -> list[str] | None:
+    """Drop public-key selectors that asyncssh would try to load as private keys."""
+    local = [path for path in paths if not _is_public_only_key(path)]
+    return local or None
+
+
 @asynccontextmanager
 async def authentication_keys(
     identity_files: list[str] | tuple[str, ...],
@@ -58,10 +79,21 @@ async def authentication_keys(
     passphrase: str | None = None,
     timeout: float = 10.0,
     interactive: bool = False,
+    ambient_agent: bool = True,
 ):
     """Use legacy key arguments unless an agent is explicitly selected."""
     if agent_path is None:
-        yield list(identity_files) or None
+        paths = [os.path.expanduser(path) for path in identity_files]
+        local = _local_identity_files(paths)
+        if local:
+            yield local
+        elif ambient_agent:
+            # An explicit empty list keeps AsyncSSH ambient/default identity
+            # loading enabled instead of disabling public-key authentication.
+            yield []
+        else:
+            # None makes AsyncSSH skip default key files and the ambient agent.
+            yield None
         return
     paths = [os.path.expanduser(path) for path in identity_files]
     socket_path = agent_socket(agent_path)
@@ -72,7 +104,7 @@ async def authentication_keys(
                 "set SSH_AUTH_SOCK in the gateway's environment or configure an explicit "
                 "agent_path. A systemd service does not read your shell startup files"
             )
-        yield paths or None
+        yield _local_identity_files(paths)
         return
 
     async with AsyncExitStack() as stack:

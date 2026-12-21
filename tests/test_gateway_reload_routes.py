@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import time
 
 import pytest
 
 from compute_mcp import jobs as jobcore
 from compute_mcp.gateway import Gateway
 from compute_mcp.config import parse_config
+from compute_mcp.sessions import SessionLimitError
 
 import test_gateway_v2 as v2
 
@@ -606,5 +608,102 @@ async def test_explicit_environment_change_on_inactive_env_reconciles_without_st
         await asyncio.sleep(0.05)
         assert runtime.recovery_task is None
         assert dials == []
+    finally:
+        await gw.stop()
+
+
+class _FakeSessionProcess:
+    def __init__(self) -> None:
+        self.stdout = self
+        self.stdin = self
+        self.channel = self
+        self.exit_status = None
+        self._closed = asyncio.Event()
+        self.terminated = 0
+
+    async def read(self, size=-1):
+        await self._closed.wait()
+        return b""
+
+    def write(self, data):
+        return None
+
+    def change_terminal_size(self, columns, rows):
+        return None
+
+    def terminate(self):
+        self.terminated += 1
+        self._closed.set()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+
+async def test_reload_applies_session_limits_to_live_manager(tmp_path):
+    raw = v2.gateway_raw()
+    raw["sessions"] = {"max_per_client": 3, "output_buffer_bytes": 1024}
+    gw = Gateway(
+        parse_config(copy.deepcopy(raw)),
+        state_root=tmp_path / "state",
+        slurm_transport=v2.FakeTransport(),
+    )
+
+    async def fake_create_session(conn, cwd, columns, rows):
+        return _FakeSessionProcess()
+
+    async def fake_provider(name):
+        return gw.config.targets[name], _FakeConn()
+
+    gw.backend.create_session = fake_create_session
+    gw.sessions.provider = fake_provider
+    target = gw.config.targets["rosi"]
+    try:
+        first = await gw.sessions.create("alpaka", target, None, 80, 24)
+        second = await gw.sessions.create("alpaka", target, None, 80, 24)
+        assert gw.sessions.count_for_client("alpaka") == 2
+
+        lowered = copy.deepcopy(raw)
+        lowered["sessions"] = {
+            "max_per_client": 1,
+            "output_buffer_bytes": 2048,
+        }
+        await gw.apply_config(parse_config(lowered))
+        assert gw.sessions.config == gw.config.sessions
+        assert gw.sessions.config.max_per_client == 1
+        assert gw.sessions.config.output_buffer_bytes == 2048
+        assert gw.sessions.count_for_client("alpaka") == 2
+        assert first.id in gw.sessions._sessions
+        assert second.id in gw.sessions._sessions
+        assert first.closed is False
+        with pytest.raises(SessionLimitError):
+            await gw.sessions.create("alpaka", target, None, 80, 24)
+
+        raised = copy.deepcopy(raw)
+        raised["sessions"] = {"max_per_client": 4}
+        await gw.apply_config(parse_config(raised))
+        assert gw.sessions.config.max_per_client == 4
+        await gw.sessions.create("alpaka", target, None, 80, 24)
+        await gw.sessions.create("alpaka", target, None, 80, 24)
+        assert gw.sessions.count_for_client("alpaka") == 4
+        with pytest.raises(SessionLimitError):
+            await gw.sessions.create("alpaka", target, None, 80, 24)
+
+        now = time.time()
+        for session in gw.sessions._sessions.values():
+            session.last_activity = now - 10.0
+        assert await gw.sessions._reap_idle_once(now=now) == 0
+        assert gw.sessions.count_for_client("alpaka") == 4
+
+        idle = copy.deepcopy(raw)
+        idle["sessions"] = {
+            "max_per_client": 5,
+            "idle_timeout": 0.001,
+            "output_buffer_bytes": 4096,
+        }
+        await gw.apply_config(parse_config(idle))
+        assert gw.sessions.config.idle_timeout == 0.001
+        assert gw.sessions.config.output_buffer_bytes == 4096
+        assert await gw.sessions._reap_idle_once(now=now) == 4
+        assert gw.sessions.count_for_client("alpaka") == 0
     finally:
         await gw.stop()

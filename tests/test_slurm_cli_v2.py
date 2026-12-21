@@ -1615,13 +1615,22 @@ async def test_shim_environment_filter_for_sinfo_squeue_sacct(monkeypatch, capsy
 
     # Native commands are still rejected; an environment value equal to a
     # native command name is parsed as a value, not as a forbidden command.
-    assert slurm_cli._forbidden_command(
-        ["--target", "rosi", "sinfo", "--environment", "sbatch"]
-    ) is None
+    for flag in ("--environment", "--env"):
+        assert slurm_cli._forbidden_command(
+            ["--target", "rosi", "sinfo", flag, "sbatch"]
+        ) is None
+        assert slurm_cli._forbidden_command(
+            ["--target", "rosi", flag, "development", "sbatch"]
+        ) == "sbatch"
+        assert slurm_cli._forbidden_command(
+            ["--target", "rosi", flag, "sbatch", "sinfo"]
+        ) is None
     for argv in (
         ["--target", "rosi", "sbatch", "--environment", "development"],
         ["--target", "rosi", "srun", "--environment", "development"],
         ["--target", "rosi", "salloc", "--environment", "development"],
+        ["--target", "rosi", "sbatch", "--env", "development"],
+        ["--target", "rosi", "--env", "development", "sbatch"],
     ):
         assert slurm_cli.main(argv) == 2
         err = capsys.readouterr()
@@ -1644,6 +1653,15 @@ def test_shim_argv0_inference_preserves_environment_filter(monkeypatch):
     assert seen[0].view == "sinfo"
     assert seen[0].target == "rosi"
     assert seen[0].environment == "development"
+
+    monkeypatch.setattr("sys.argv", [
+        "sinfo", "--env", "development", "--target", "rosi",
+    ])
+    assert slurm_cli.main() == 0
+    assert len(seen) == 2
+    assert seen[1].view == "sinfo"
+    assert seen[1].target == "rosi"
+    assert seen[1].environment == "development"
 
 
 def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):

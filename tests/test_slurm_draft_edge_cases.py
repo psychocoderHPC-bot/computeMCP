@@ -22,6 +22,7 @@ from compute_mcp.slurm_draft import (
     PolicyError,
     _atomic_write_json_file,
     installer_preview,
+    validate_sbatch_test_request,
 )
 
 
@@ -693,6 +694,22 @@ async def test_validate_offline_distinguishes_syntax_load_and_plan_errors(
     assert semantic_validation["syntax_ok"] is True
     assert semantic_validation["plan_valid"] is False
     assert semantic_validation["issues"] == ["plan_invalid"]
+
+
+def test_validate_sbatch_test_request_rejects_trailing_newline_draft_id():
+    with pytest.raises(PolicyError) as invalid:
+        validate_sbatch_test_request(
+            {"draft_id": "draft-" + "a" * 24 + "\n", "revision": 1}
+        )
+    assert invalid.value.code == "invalid_request"
+
+
+def test_validate_sbatch_test_request_rejects_bad_memory_override():
+    with pytest.raises(PolicyError) as invalid:
+        validate_sbatch_test_request(
+            {"queue": "next", "overrides": {"mem-per-node": "1.5M"}}
+        )
+    assert invalid.value.code == "invalid_request"
 
 
 def test_toml_quote_escapes_delete_character():

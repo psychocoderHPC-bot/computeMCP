@@ -46,10 +46,13 @@ from .config import (
     CONTAINER_USER_RE,
     DISCOVERY_FIELDS,
     INSPECT_OPERATIONS,
+    MAX_INSPECTION_OUTPUT_BYTES,
+    MAX_INSPECTION_TIMEOUT_SECONDS,
     MULTI_NODE_MODES,
     OPERATOR_TOKEN_NAME,
     ROOT_MODES,
     ROUTE_CONTROLS,
+    SITE_DEFAULT_SENTINEL,
     ConfigError,
     _atomic_write,
     _ensure_include_trailing_comma,
@@ -62,6 +65,7 @@ from .config import (
     _validate_safe_absolute_path_text,
     _validate_v2_build_revision,
     default_token_path,
+    format_duration_minutes,
     load_config,
     parse_duration_minutes_exact,
     parse_limit_memory_mib,
@@ -1472,23 +1476,80 @@ _POOL_PARTITION_KEYS = (
 )
 
 
-def _render_pairs(pairs: Sequence[object]) -> str:
-    rendered = []
-    for pair in pairs:
-        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-            raise ConfigError("test policy pairs must be (account, qos) pairs")
-        account, qos = pair
-        rendered.append(
-            f"{{ account = {_toml_str(_literal(account, 'account name'))}, "
-            f"qos = {_toml_str(_literal(qos, 'qos name'))} }}"
-        )
-    return "[" + ", ".join(rendered) + "]"
+def _canonical_memory_text(value: object, *, where: str) -> str:
+    """Validate a memory quantity and return its canonical whole-MiB spelling."""
+    return f"{parse_memory_mib_exact(value, where=where)}M"
+
+
+def _render_duration(value: object, *, where: str) -> str:
+    """Validate a duration and render it in canonical quoted ``HH:MM:SS`` form.
+
+    Validating the stripped text is not enough: emitting the original string
+    would carry trailing newlines or surrounding whitespace into TOML.  Always
+    render the parsed canonical duration so the emitted literal reloads.
+    """
+    minutes = parse_duration_minutes_exact(value, where=where)
+    return _toml_str(format_duration_minutes(minutes))
 
 
 def _literal(value: object, what: str) -> str:
     if not isinstance(value, str):
         raise ConfigError(f"{what} must be a string")
     return validate_literal_name(value, what=what)
+
+
+def _test_policy_literal(
+    value: object, what: str, *, allow_site_default: bool
+) -> str:
+    if (
+        allow_site_default
+        and isinstance(value, str)
+        and value == SITE_DEFAULT_SENTINEL
+    ):
+        return value
+    try:
+        return _literal(value, what)
+    except ConfigError:
+        if isinstance(value, str) and value == SITE_DEFAULT_SENTINEL:
+            raise ConfigError(
+                f"{what}: the site-default sentinel {SITE_DEFAULT_SENTINEL!r} "
+                "is not valid for this test policy"
+            ) from None
+        raise
+
+
+def _normalize_test_policy_pairs(
+    pairs: Sequence[object], *, allow_site_default: bool
+) -> tuple[tuple[str, str], ...]:
+    normalized: list[tuple[str, str]] = []
+    for pair in pairs:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ConfigError("test policy pairs must be (account, qos) pairs")
+        account, qos = pair
+        normalized.append(
+            (
+                _test_policy_literal(
+                    account, "account name", allow_site_default=allow_site_default
+                ),
+                _test_policy_literal(
+                    qos, "qos name", allow_site_default=allow_site_default
+                ),
+            )
+        )
+    return tuple(normalized)
+
+
+def _render_pairs(
+    pairs: Sequence[object], *, allow_site_default: bool = True
+) -> str:
+    normalized = _normalize_test_policy_pairs(
+        pairs, allow_site_default=allow_site_default
+    )
+    rendered = [
+        f"{{ account = {_toml_str(account)}, qos = {_toml_str(qos)} }}"
+        for account, qos in normalized
+    ]
+    return "[" + ", ".join(rendered) + "]"
 
 
 def _v2_queue_scalar_lines(
@@ -1528,20 +1589,60 @@ def _v2_queue_scalar_lines(
         )
     else:
         raise ConfigError(f"queue {alias!r} requires qos or use-site-qos = true")
-    parse_duration_minutes_exact(
-        profile.default_time, where=f"queue {alias!r} default-time"
+    lines.append(
+        "default-time = "
+        + _render_duration(
+            profile.default_time, where=f"queue {alias!r} default-time"
+        )
     )
-    lines.append(f"default-time = {_toml_str(profile.default_time)}")
     return lines
 
 
 def _v2_queue_limits_lines(
-    alias: str, profile: QueueProfileAnswers
+    alias: str,
+    profile: QueueProfileAnswers,
+    *,
+    node_gpus_limit: int | None = None,
+    node_cpus_limit: int | None = None,
+    node_memory_mib_limit: int | None = None,
 ) -> list[str]:
-    """Validate and render the mandatory v2 ``limits`` child table body."""
+    """Validate and render the mandatory v2 ``limits`` child table body.
+
+    Explicit per-node ceilings are checked against the effective node shape
+    (complete queue node override when present, otherwise the base target
+    node), matching the loader invariant in ``_parse_queue_limits_v2``.
+    """
     nodes = _validate_positive_int(
         profile.max_nodes, f"queue {alias!r} limits.nodes"
     )
+    node_values = (
+        profile.node_cpus,
+        profile.node_gpus,
+        profile.node_memory,
+    )
+    if (
+        node_gpus_limit is None
+        and node_cpus_limit is None
+        and node_memory_mib_limit is None
+        and any(value is not None for value in node_values)
+    ):
+        if any(value is None for value in node_values):
+            raise ConfigError(
+                f"queue {alias!r} node override requires node_cpus, "
+                "node_gpus and node_memory together"
+            )
+        node_cpus_limit = _validate_positive_int(
+            profile.node_cpus, f"queue {alias!r} node.cpus"
+        )
+        node_gpus_limit = _validate_positive_int(
+            profile.node_gpus,
+            f"queue {alias!r} node.gpus",
+            allow_zero=True,
+        )
+        node_memory_mib_limit = parse_memory_mib_exact(
+            profile.node_memory,
+            where=f"queue {alias!r} node.memory",
+        )
     max_time = parse_duration_minutes_exact(
         profile.max_time, where=f"queue {alias!r} limits.time"
     )
@@ -1555,7 +1656,7 @@ def _v2_queue_limits_lines(
         )
     lines = [
         f"nodes = {nodes}",
-        f"time = {_toml_str(profile.max_time)}",
+        f"time = {_toml_str(format_duration_minutes(max_time))}",
     ]
     active: set[str] = set()
     if profile.limits_gpus_per_node is not None:
@@ -1564,6 +1665,11 @@ def _v2_queue_limits_lines(
             f"queue {alias!r} limits.gpus-per-node",
             allow_zero=True,
         )
+        if node_gpus_limit is not None and gpus > node_gpus_limit:
+            raise ConfigError(
+                f"queue {alias!r} limits.gpus-per-node must not exceed the "
+                f"resolved node shape gpus {node_gpus_limit}"
+            )
         lines.append(f"gpus-per-node = {gpus}")
         active.add("gpus-per-node")
     if profile.limits_cpus_per_node is not None:
@@ -1571,16 +1677,24 @@ def _v2_queue_limits_lines(
             profile.limits_cpus_per_node,
             f"queue {alias!r} limits.cpus-per-node",
         )
+        if node_cpus_limit is not None and cpus > node_cpus_limit:
+            raise ConfigError(
+                f"queue {alias!r} limits.cpus-per-node must not exceed the "
+                f"resolved node shape cpus {node_cpus_limit}"
+            )
         lines.append(f"cpus-per-node = {cpus}")
         active.add("cpus-per-node")
     if profile.limits_mem_per_node is not None:
-        lines.append(
-            "mem-per-node = "
-            + _render_memory_quantity(
-                profile.limits_mem_per_node,
-                where=f"queue {alias!r} limits.mem-per-node",
-            )
+        memory_mib = parse_memory_mib_exact(
+            profile.limits_mem_per_node,
+            where=f"queue {alias!r} limits.mem-per-node",
         )
+        if node_memory_mib_limit is not None and memory_mib > node_memory_mib_limit:
+            raise ConfigError(
+                f"queue {alias!r} limits.mem-per-node must not exceed the "
+                f"resolved node shape memory {node_memory_mib_limit} MiB"
+            )
+        lines.append(f"mem-per-node = {_toml_str(f'{memory_mib}M')}")
         active.add("mem-per-node")
     # Commented optional per-node ceilings: omitting them tracks the resolved
     # node shape on reload, while an explicit value (including zero GPUs or an
@@ -1602,6 +1716,14 @@ def _v2_queue_limits_lines(
         if profile.node_memory is not None
         else profile.max_mem_per_node
     )
+    default_memory_text = (
+        _canonical_memory_text(
+            default_memory,
+            where=f"queue {alias!r} limits.mem-per-node default",
+        )
+        if "mem-per-node" not in active
+        else default_memory
+    )
     lines += _commented_defaults(
         [
             (
@@ -1616,7 +1738,7 @@ def _v2_queue_limits_lines(
             ),
             (
                 "mem-per-node",
-                default_memory,
+                default_memory_text,
                 "optional; omitted derives from the resolved node",
             ),
         ],
@@ -1661,14 +1783,22 @@ def render_inspect_block(
         lines.append(f"fields = {_toml_array(tuple(field_list))}")
         inspect_active.add("fields")
     if timeout_seconds is not None:
-        lines.append(
-            f"timeout-seconds = {_validate_positive_int(timeout_seconds, 'inspect timeout-seconds')}"
-        )
+        timeout = _validate_positive_int(timeout_seconds, "inspect timeout-seconds")
+        if timeout > MAX_INSPECTION_TIMEOUT_SECONDS:
+            raise ConfigError(
+                f"inspect timeout-seconds must be <= {MAX_INSPECTION_TIMEOUT_SECONDS}"
+            )
+        lines.append(f"timeout-seconds = {timeout}")
         inspect_active.add("timeout-seconds")
     if max_output_bytes is not None:
-        lines.append(
-            f"max-output-bytes = {_validate_positive_int(max_output_bytes, 'inspect max-output-bytes')}"
+        max_output = _validate_positive_int(
+            max_output_bytes, "inspect max-output-bytes"
         )
+        if max_output > MAX_INSPECTION_OUTPUT_BYTES:
+            raise ConfigError(
+                f"inspect max-output-bytes must be <= {MAX_INSPECTION_OUTPUT_BYTES}"
+            )
+        lines.append(f"max-output-bytes = {max_output}")
         inspect_active.add("max-output-bytes")
     if cache_seconds is not None:
         lines.append(
@@ -1707,24 +1837,39 @@ def _render_active_mapping_lines(
     return lines
 
 
-def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
+def _test_policy_field_lines(
+    policy: TestPolicyAnswers, *, allow_site_default: bool = True
+) -> list[str]:
     if policy.pairs and (policy.accounts or policy.qos):
         raise ConfigError(
             "test policy must use either pairs or accounts with qos, never both"
         )
     if policy.pairs:
-        if len(policy.pairs) != len(set(policy.pairs)):
+        normalized_pairs = _normalize_test_policy_pairs(
+            policy.pairs, allow_site_default=allow_site_default
+        )
+        if len(normalized_pairs) != len(set(normalized_pairs)):
             raise ConfigError("test policy pairs contains duplicates")
-        association_lines = [f"pairs = {_render_pairs(policy.pairs)}"]
+        association_lines = [
+            f"pairs = {_render_pairs(normalized_pairs, allow_site_default=allow_site_default)}"
+        ]
     else:
         if not policy.accounts or not policy.qos:
             raise ConfigError(
                 "test policy requires either pairs or both accounts and qos"
             )
         accounts = [
-            _literal(item, "account name") for item in policy.accounts
+            _test_policy_literal(
+                item, "account name", allow_site_default=allow_site_default
+            )
+            for item in policy.accounts
         ]
-        qos = [_literal(item, "qos name") for item in policy.qos]
+        qos = [
+            _test_policy_literal(
+                item, "qos name", allow_site_default=allow_site_default
+            )
+            for item in policy.qos
+        ]
         if len(accounts) != len(set(accounts)) or len(qos) != len(set(qos)):
             raise ConfigError("test policy accounts/qos contains duplicates")
         association_lines = [
@@ -1738,7 +1883,6 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
     max_cpus = _validate_positive_int(
         policy.max_cpus_per_node, "test max-cpus-per-node"
     )
-    parse_duration_minutes_exact(policy.max_time, where="test max-time")
     attempts = _validate_positive_int(
         policy.max_attempts_per_draft, "test max-attempts-per-draft"
     )
@@ -1756,7 +1900,8 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
         + _render_memory_quantity(
             policy.max_mem_per_node, where="test max-mem-per-node"
         ),
-        f"max-time = {_toml_str(policy.max_time)}",
+        "max-time = "
+        + _render_duration(policy.max_time, where="test max-time"),
         f"max-attempts-per-draft = {attempts}",
         f"min-interval-seconds = {interval}",
     ]
@@ -1765,16 +1910,35 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
 def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
     """Render one operator-approved config v2 ``[resource_pools.<name>]``."""
     name = _literal(pool.name, "resource pool name")
+    active_jobs = _validate_positive_int(
+        pool.max_active_jobs, "pool max-active-jobs"
+    )
+    total_nodes = _validate_positive_int(
+        pool.max_total_nodes, "pool max-total-nodes"
+    )
+    total_gpus = _validate_positive_int(
+        pool.max_total_gpus, "pool max-total-gpus", allow_zero=True
+    )
+    total_cpus = _validate_positive_int(
+        pool.max_total_cpus, "pool max-total-cpus"
+    )
+    total_memory_mib = parse_memory_mib_exact(
+        pool.max_total_memory, where="pool max-total-memory"
+    )
+    pool_maxima = {
+        "max-active-jobs": active_jobs,
+        "max-total-nodes": total_nodes,
+        "max-total-gpus": total_gpus,
+        "max-total-cpus": total_cpus,
+        "max-total-memory": total_memory_mib,
+    }
     lines = [
         f"[{_toml_key_path(('resource_pools', name))}]",
-        f"max-active-jobs = {_validate_positive_int(pool.max_active_jobs, 'pool max-active-jobs')}",
-        f"max-total-nodes = {_validate_positive_int(pool.max_total_nodes, 'pool max-total-nodes')}",
-        f"max-total-gpus = {_validate_positive_int(pool.max_total_gpus, 'pool max-total-gpus', allow_zero=True)}",
-        f"max-total-cpus = {_validate_positive_int(pool.max_total_cpus, 'pool max-total-cpus')}",
-        "max-total-memory = "
-        + _render_memory_quantity(
-            pool.max_total_memory, where="pool max-total-memory"
-        ),
+        f"max-active-jobs = {active_jobs}",
+        f"max-total-nodes = {total_nodes}",
+        f"max-total-gpus = {total_gpus}",
+        f"max-total-cpus = {total_cpus}",
+        f"max-total-memory = {_toml_str(f'{total_memory_mib}M')}",
         f"max-submissions-per-minute = {_validate_positive_int(pool.max_submissions_per_minute, 'pool max-submissions-per-minute')}",
         f"max-inspections-per-minute = {_validate_positive_int(pool.max_inspections_per_minute, 'pool max-inspections-per-minute')}",
         f"max-tests-per-minute = {_validate_positive_int(pool.max_tests_per_minute, 'pool max-tests-per-minute')}",
@@ -1803,21 +1967,23 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
         for key, raw_value in limits.items():
             if key not in _POOL_PARTITION_KEYS:
                 raise ConfigError(f"unsupported resource pool partition key {key!r}")
+            where = f"resource_pools.{name}.partitions.{part}.{key}"
             if key == "max-total-memory":
-                lines.append(
-                    f"{key} = "
-                    + _render_limit_memory_quantity(
-                        raw_value,
-                        where=f"resource_pools.{name}.partitions.{part}.{key}",
-                    )
-                )
+                parsed = parse_limit_memory_mib(raw_value, where=where)
+                rendered = _toml_str("0" if parsed == 0 else f"{parsed}M")
             else:
-                value = _validate_positive_int(
+                parsed = _validate_positive_int(
                     raw_value,
-                    f"resource_pools.{name}.partitions.{part}.{key}",
+                    where,
                     allow_zero=True,
                 )
-                lines.append(f"{key} = {value}")
+                rendered = str(parsed)
+            if parsed > pool_maxima[key]:
+                raise ConfigError(
+                    f"{where} must not exceed the pool maximum "
+                    f"{pool_maxima[key]}"
+                )
+            lines.append(f"{key} = {rendered}")
             partition_active.add(key)
         lines += _commented_defaults(
             RESOURCE_POOL_PARTITION_OPTIONALS, skip=tuple(partition_active)
@@ -1999,8 +2165,10 @@ def _v2_environment_lines(
         )
         active.add("mem-per-node")
     if env.walltime is not None:
-        parse_duration_minutes_exact(env.walltime, where=f"{where}: walltime")
-        lines.append(f"walltime = {_toml_str(env.walltime)}")
+        lines.append(
+            "walltime = "
+            + _render_duration(env.walltime, where=f"{where}: walltime")
+        )
         active.add("walltime")
     lines += _commented_defaults(
         TARGET_ENV_LOCAL_OPTIONALS, skip=tuple(active)
@@ -2047,7 +2215,12 @@ def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
 
 
 def render_v2_queue_block(
-    target_name: str, profile: QueueProfileAnswers
+    target_name: str,
+    profile: QueueProfileAnswers,
+    *,
+    base_node_cpus: int | None = None,
+    base_node_gpus: int | None = None,
+    base_node_memory: object | None = None,
 ) -> str:
     """Render one operator-approved config v2 queue profile.
 
@@ -2055,6 +2228,8 @@ def render_v2_queue_block(
     environments, optional ``default-environment``, ``provision-env`` and
     ``Q.test``.  ``stub=True`` renders a discovery-only stub (empty table or
     only ``partition`` and ``test``); other runnable fields are rejected.
+    Optional base target node arguments let the caller validate explicit queue
+    per-node limits against the inherited node shape.
     """
     target = validate_target_name(target_name)
     alias = validate_target_name(profile.name)
@@ -2102,7 +2277,9 @@ def render_v2_queue_block(
             lines.append(
                 f"[{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]"
             )
-            lines += _test_policy_field_lines(profile.test)
+            lines += _test_policy_field_lines(
+                profile.test, allow_site_default=False
+            )
         return "\n".join(lines) + "\n"
     environments = tuple(profile.environments)
     if not environments:
@@ -2119,6 +2296,81 @@ def render_v2_queue_block(
                 f"queue {alias!r} contains duplicate environment {env_name!r}"
             )
         env_names.append(env_name)
+    node_values = (
+        profile.node_cpus,
+        profile.node_gpus,
+        profile.node_memory,
+    )
+    node_present = any(value is not None for value in node_values)
+    q_cpus = q_gpus = q_mem_mib = None
+    node_cpus_limit = node_gpus_limit = node_memory_mib_limit = None
+    if node_present:
+        if any(value is None for value in node_values):
+            raise ConfigError(
+                f"queue {alias!r} node override requires node_cpus, "
+                "node_gpus and node_memory together"
+            )
+        q_cpus = _validate_positive_int(
+            profile.node_cpus, f"queue {alias!r} node.cpus"
+        )
+        q_gpus = _validate_positive_int(
+            profile.node_gpus,
+            f"queue {alias!r} node.gpus",
+            allow_zero=True,
+        )
+        q_mem_mib = parse_memory_mib_exact(
+            profile.node_memory,
+            where=f"queue {alias!r} node.memory",
+        )
+        if base_node_cpus is not None:
+            base_cpus = _validate_positive_int(
+                base_node_cpus, f"target {target!r} node.cpus"
+            )
+            if q_cpus > base_cpus:
+                raise ConfigError(
+                    f"queue {alias!r} node.cpus must not exceed the base node "
+                    f"capacity {base_cpus}"
+                )
+        if base_node_gpus is not None:
+            base_gpus = _validate_positive_int(
+                base_node_gpus,
+                f"target {target!r} node.gpus",
+                allow_zero=True,
+            )
+            if q_gpus > base_gpus:
+                raise ConfigError(
+                    f"queue {alias!r} node.gpus must not exceed the base node "
+                    f"capacity {base_gpus}"
+                )
+        if base_node_memory not in (None, ""):
+            base_mem_mib = parse_memory_mib_exact(
+                base_node_memory, where=f"target {target!r} node.memory"
+            )
+            if q_mem_mib > base_mem_mib:
+                raise ConfigError(
+                    f"queue {alias!r} node.memory must not exceed the base node "
+                    f"capacity {base_mem_mib} MiB"
+                )
+        node_cpus_limit = q_cpus
+        node_gpus_limit = q_gpus
+        node_memory_mib_limit = q_mem_mib
+    else:
+        if base_node_cpus is not None:
+            node_cpus_limit = _validate_positive_int(
+                base_node_cpus, f"target {target!r} node.cpus"
+            )
+        if base_node_gpus is not None:
+            node_gpus_limit = _validate_positive_int(
+                base_node_gpus,
+                f"target {target!r} node.gpus",
+                allow_zero=True,
+            )
+        elif base_node_cpus is not None or base_node_memory not in (None, ""):
+            node_gpus_limit = 0
+        if base_node_memory not in (None, ""):
+            node_memory_mib_limit = parse_memory_mib_exact(
+                base_node_memory, where=f"target {target!r} node.memory"
+            )
     lines += _v2_queue_scalar_lines(alias, profile)
     if profile.default_environment is not None:
         default_env = validate_target_name(profile.default_environment)
@@ -2139,39 +2391,21 @@ def render_v2_queue_block(
         )
     lines.append("")
     lines.append(f"[{_toml_key_path(('targets', target, 'queues', alias, 'limits'))}]")
-    lines += _v2_queue_limits_lines(alias, profile)
-    node_values = (
-        profile.node_cpus,
-        profile.node_gpus,
-        profile.node_memory,
+    lines += _v2_queue_limits_lines(
+        alias,
+        profile,
+        node_gpus_limit=node_gpus_limit,
+        node_cpus_limit=node_cpus_limit,
+        node_memory_mib_limit=node_memory_mib_limit,
     )
-    node_present = any(value is not None for value in node_values)
     if node_present:
-        if any(value is None for value in node_values):
-            raise ConfigError(
-                f"queue {alias!r} node override requires node_cpus, "
-                "node_gpus and node_memory together"
-            )
-        q_cpus = _validate_positive_int(
-            profile.node_cpus, f"queue {alias!r} node.cpus"
-        )
-        q_gpus = _validate_positive_int(
-            profile.node_gpus,
-            f"queue {alias!r} node.gpus",
-            allow_zero=True,
-        )
         lines.append("")
         lines.append(
             f"[{_toml_key_path(('targets', target, 'queues', alias, 'node'))}]"
         )
         lines.append(f"cpus = {q_cpus}")
         lines.append(f"gpus = {q_gpus}")
-        lines.append(
-            "memory = "
-            + _render_memory_quantity(
-                profile.node_memory, where=f"queue {alias!r} node.memory"
-            )
-        )
+        lines.append("memory = " + _toml_str(f"{q_mem_mib}M"))
     else:
         node_gpus_hint = (
             profile.max_gpus_per_node if profile.max_gpus_per_node is not None else 0
@@ -2339,7 +2573,9 @@ def render_v2_queue_block(
         lines.append(
             f"[{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]"
         )
-        lines += _test_policy_field_lines(profile.test)
+        lines += _test_policy_field_lines(
+            profile.test, allow_site_default=True
+        )
     else:
         lines += [
             "",
@@ -3397,7 +3633,13 @@ def render_target_block(
         for profile in answers.queue_profiles:
             lines.append("")
             lines.extend(
-                render_v2_queue_block(answers.name, profile)
+                render_v2_queue_block(
+                    answers.name,
+                    profile,
+                    base_node_cpus=answers.node_cpus,
+                    base_node_gpus=answers.node_gpus,
+                    base_node_memory=answers.node_memory,
+                )
                 .rstrip("\n")
                 .splitlines()
             )

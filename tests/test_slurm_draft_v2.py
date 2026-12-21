@@ -30,7 +30,7 @@ import pytest
 
 from compute_mcp import jobs as jobs_module
 from compute_mcp import slurm_draft as draft_module
-from compute_mcp.config import load_config, parse_config
+from compute_mcp.config import ConfigError, load_config, parse_config
 from compute_mcp.jobs import JobStore, RateLimiter
 from compute_mcp.slurm_draft import (
     InstallerError,
@@ -1030,13 +1030,11 @@ async def test_stub_test_grant_only_authorized_test_probe_no_submission(tmp_path
     assert invalid_pair.value.code == "operation_denied"
     assert env.helper.test_only_requests == calls_before
 
-    # Missing test policy pairs fail closed at probe time, no RPC.
-    empty_pairs_snap = replace_next_stub_test(env.snapshot, pairs=())
-    with pytest.raises(PolicyError) as missing_pair:
-        await env.service.test_queue(
-            empty_pairs_snap, "alpaka", "rosi", "next", now=env.clock.now() + 20
-        )
-    assert missing_pair.value.code in ("operation_denied", "invalid_request", "plan_invalid")
+    # Missing test policy pairs are rejected at construction, before any RPC.
+    from compute_mcp.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        replace_next_stub_test(env.snapshot, pairs=())
     assert env.helper.test_only_requests == calls_before
 
     # A narrowed association invalidates a prior draft and denies the probe.
@@ -1421,6 +1419,23 @@ async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tm
     assert payload["trust_status"] == "pending"
     assert script_config.read_bytes() == script_before
     assert not (script_root / "systems").exists()
+    stale_root = tmp_path / "script-stale"
+    stale_root.mkdir()
+    stale_config = stale_root / "config.toml"
+    changed_raw = copy.deepcopy(raw)
+    changed_raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 7
+    stale_config.write_text(_render_generic_toml(changed_raw), encoding="utf-8")
+    stale_config.chmod(0o600)
+    stale_run = subprocess.run(
+        ["sh", str(script), str(stale_config)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert stale_run.returncode != 0
+    stale_error = json.loads(stale_run.stderr)
+    assert stale_error["error"]["code"] == "stale_revision"
     refused = subprocess.run(
         ["sh", str(script), str(script_config), "--apply"],
         env=sub_env,
@@ -2313,6 +2328,7 @@ async def test_client_proposed_association_requires_operator_confirmation(tmp_pa
 
 
 async def test_site_default_pairs_require_explicit_sentinel_authorization(tmp_path):
+    from compute_mcp.config import ConfigError
     from compute_mcp.slurm_policy import Association
 
     env = make_v2_env(tmp_path, raw=raw_without_hooks())
@@ -2340,13 +2356,17 @@ async def test_site_default_pairs_require_explicit_sentinel_authorization(tmp_pa
     )
     assert draft_module._association_allowed_by_test_policy(sentinel_both, both_site)
 
-    # The draft matcher delegates to the policy matcher: legacy aliases no
-    # longer authorize anything, sentinel lists match only explicit defaults,
-    # and candidate enumeration skips every sentinel entry.
+    # The draft matcher delegates to the policy matcher: legacy aliases are
+    # rejected by the policy contract and never authorize anything, sentinel
+    # lists match only explicit defaults, and candidate enumeration skips every
+    # sentinel entry.
     for legacy_alias in ("@site-account", "@site-qos"):
+        with pytest.raises(ConfigError):
+            dataclasses.replace(policy, pairs=((legacy_alias, "normal"),))
         legacy = dataclasses.replace(
-            policy, pairs=((legacy_alias, "normal"),)
+            policy, pairs=(("@site-default", "normal"),)
         )
+        object.__setattr__(legacy, "pairs", ((legacy_alias, "normal"),))
         assert not draft_module._association_allowed_by_test_policy(
             legacy, site_account
         )
@@ -2877,6 +2897,96 @@ async def test_test_only_route_concurrency_is_realized(tmp_path):
         assert transport.max_active == max_expected
 
 
+async def test_parser_advertising_capabilities_keep_transport_failures_inconclusive(
+    tmp_path,
+):
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["timeout-seconds"] = 1
+    raw["drafts"] = {"process-kill-grace-seconds": 0}
+    env = make_v2_env(tmp_path / "slow", raw=raw)
+    parser_caps = SimpleNamespace(
+        operations=frozenset({"INSPECT", "TEST_ONLY"}),
+        capabilities=frozenset({"INSPECT", "TEST_ONLY"}),
+        inspect_operations=frozenset({"partitions"}),
+        available=True,
+        environment_support=True,
+        stdout_stderr_separated=True,
+        test_only_estimate=True,
+        build_manifest_v2=True,
+        parser_versions=MappingProxyType({"sbatch": "sbatch-delimited-v1"}),
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-transport-timeout",
+        now=env.clock.now(),
+    )
+    record = env.service._store.load(draft.draft_id)
+    assert record["revisions"]["1"]["status"] == "complete"
+    assert not record["revisions"]["1"].get("site_unsupported")
+
+    class SlowTestTransport(StubTransport):
+        async def test_only(self, target, request):
+            await asyncio.sleep(5)
+            raise AssertionError("slow transport must be cancelled")
+
+    env.service._transport = SlowTestTransport(capabilities=parser_caps)
+    timed_out = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 1,
+    )
+    assert timed_out.status == "inconclusive"
+    assert [dict(entry) for entry in timed_out.diagnostics] == [
+        {"code": "timeout"}
+    ]
+    record = env.service._store.load(draft.draft_id)
+    assert record["revisions"]["1"]["status"] == "complete"
+    assert not record["revisions"]["1"].get("site_unsupported")
+
+    class FailingTestTransport(StubTransport):
+        async def test_only(self, target, request):
+            raise ConnectionError("transport down")
+
+    env.service._transport = FailingTestTransport(capabilities=parser_caps)
+    unavailable = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 20,
+    )
+    assert unavailable.status == "inconclusive"
+    assert [dict(entry) for entry in unavailable.diagnostics] == [
+        {"code": "transport_unavailable"}
+    ]
+    record = env.service._store.load(draft.draft_id)
+    assert record["revisions"]["1"]["status"] == "complete"
+    assert not record["revisions"]["1"].get("site_unsupported")
+
+    env.service._transport = SimpleNamespace(
+        capabilities=lambda target: parser_caps
+    )
+    unsupported = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now() + 40,
+    )
+    assert unsupported.status == "unsupported"
+    assert [dict(entry) for entry in unsupported.diagnostics] == [
+        {"code": "unsupported_operation"}
+    ]
+
+
 async def test_queue_probe_history_supports_allowance_above_fifty(tmp_path):
     raw = copy.deepcopy(raw_without_hooks())
     raw["resource_pools"]["rosi-site"]["max-tests-per-minute"] = 1000
@@ -3056,6 +3166,24 @@ def test_toml_key_emitter_rejects_trailing_newline():
     assert draft_module._toml_table_component("queue") == "queue"
     assert draft_module._toml_key("gpu\n") == '"gpu\\n"'
     assert draft_module._toml_table_component("gpu\n") == '"gpu\\n"'
+
+
+def test_del_stage_option_key_rejected_and_toml_escaped():
+    key = "x\x7fy"
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["sbatch"][key] = "1"
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+    assert draft_module._clean_stage_options({key: 1, "ok": 2}) == {"ok": 2}
+    assert draft_module._toml_quote(key) == '"x\\u007fy"'
+    assert draft_module._toml_key(key) == '"x\\u007fy"'
+    assert draft_module._toml_table_component(key) == '"x\\u007fy"'
+    rendered = draft_module._render_generic_toml(
+        {"targets": {"rosi": {"slurm": {"sbatch": {key: "v", "ok": 1}}}}}
+    )
+    parsed = tomllib.loads(rendered)
+    assert parsed["targets"]["rosi"]["slurm"]["sbatch"] == {key: "v", "ok": 1}
 
 
 async def test_path_collision_omits_foreign_target_name_and_detects_nesting(
@@ -3320,3 +3448,45 @@ async def test_confirm_association_rejects_stale_policy_and_source_revision(
     )
     assert revision_obj.digest == confirmed.digest
     assert artifacts.installer is not None
+
+
+async def test_container_capabilities_still_require_test_only_gates(tmp_path):
+    env = make_v2_env(tmp_path, capabilities=frozenset({"TEST_ONLY"}))
+    result = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now(),
+    )
+    assert result.status == "unsupported"
+    assert [dict(entry) for entry in result.diagnostics] == [
+        {"code": "unsupported_capability"}
+    ]
+    assert env.helper.test_only_requests == 0
+
+
+async def test_min_interval_attempt_key_is_scoped_per_target(tmp_path):
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["test"]["min-interval-seconds"] = 15
+    second = copy.deepcopy(raw["targets"]["rosi"])
+    second["ssh_targets"] = ["rosi-two"]
+    raw["targets"]["rosi-two"] = second
+    raw["clients"]["alpaka"]["access"]["rosi-two"] = copy.deepcopy(
+        raw["clients"]["alpaka"]["access"]["rosi"]
+    )
+    env = make_v2_env(tmp_path, raw=raw)
+    first = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "q-v100", now=env.clock.now() + 1
+    )
+    assert first.status == "passed"
+    with pytest.raises(PolicyError) as throttled:
+        await env.service.test_queue(
+            env.snapshot, "alpaka", "rosi", "q-v100", now=env.clock.now() + 2
+        )
+    assert throttled.value.code == "rate_limited"
+    other = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi-two", "q-v100", now=env.clock.now() + 2
+    )
+    assert other.status == "passed"
