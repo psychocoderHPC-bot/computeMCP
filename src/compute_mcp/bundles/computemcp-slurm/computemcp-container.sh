@@ -846,16 +846,16 @@ check_sandbox_arch() {
 # Apptainer runtime
 # ---------------------------------------------------------------------------
 apptainer_build() {
-    command -v apptainer >/dev/null
+    command -v apptainer >/dev/null || return 1
     # IMAGE was normalized above: a bare registry ref was prefixed with
     # docker:// and repeated prefixes were collapsed to one.  What remains
     # here is either a docker:// ref or an unsupported scheme/local path that
     # must be rejected rather than silently rewritten.
-    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a sandbox.' >&2; exit 1; }
-    [ "${IMAGE#docker://}" != "$IMAGE" ] || { echo 'Apptainer IMAGE must use docker://.' >&2; exit 2; }
+    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a sandbox.' >&2; return 1; }
+    [ "${IMAGE#docker://}" != "$IMAGE" ] || { echo 'Apptainer IMAGE must use docker://.' >&2; return 2; }
     if [ -e "$SANDBOX" ]; then
         echo "Sandbox exists; use configure/start, not build." >&2
-        exit 1
+        return 1
     fi
     local DEF
     DEF="$(mktemp)"
@@ -1785,6 +1785,7 @@ docker_update_limits() {
 }
 
 docker_ensure_started() {
+    if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
     local EXISTED=false STARTED_NOW=false
     if docker_exists; then
         docker_check_owner
@@ -3124,6 +3125,7 @@ case "$RUNTIME" in
                 echo "Configured SSH public key in $HOST_HOME." >&2
                 ;;
             update)
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
                 docker_exists || { echo 'No container to update; use build first.' >&2; exit 1; }
                 docker_check_owner
                 docker_install_entrypoint

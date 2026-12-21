@@ -737,6 +737,39 @@ def test_fakeroot_build_failure_is_not_promoted(tmp_path):
     assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
 
 
+def test_fakeroot_build_unsupported_image_scheme_leaves_no_staging(tmp_path):
+    """An unsupported image scheme must fail without leaking ``.staging-*``.
+
+    ``v2_fakeroot_prepare`` invokes ``apptainer_build`` inside ``if !`` and
+    cleans up STAGE only when the function returns non-zero.  An early
+    ``exit`` terminates the script before that cleanup.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _ = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="unsupported-image",
+        extra={"COMPUTEMCP_IMAGE": "oras://registry.local/example/image:latest"},
+    )
+    prepared = _prepare(env, tmp_path, "unsupported-image")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "Apptainer IMAGE must use docker://" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
+
+
 def test_fakeroot_configure_failure_is_not_promoted(tmp_path):
     """A failed apptainer configure in staging removes STAGE and publishes nothing.
 
@@ -1092,6 +1125,51 @@ def test_v2_docker_build_and_configure_validate_manifest_before_mutation(tmp_pat
         "configure wrote authorized_keys before manifest validation"
     )
     assert json.loads(Path(layout.manifest_path).read_text()) == tampered
+
+
+def test_v2_docker_start_and_update_validate_manifest_before_mutation(tmp_path):
+    """A mismatched v2 Docker manifest must block start/update before Docker runs."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="docker-manifest-start"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout, payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    tampered = dict(payload)
+    tampered["container_user"] = "wrong-user"
+    Path(layout.manifest_path).write_text(
+        json.dumps(tampered, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    log = tmp_path / "docker.log"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        f"printf 'docker %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+    )
+    for action in ("start", "update"):
+        log.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), action],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode != 0, (action, result.returncode, result.stderr)
+        assert "manifest" in result.stderr.lower(), result.stderr
+        commands = log.read_text().splitlines() if log.exists() else []
+        assert commands == ["docker info"], (action, commands)
 
 
 @pytest.mark.parametrize(
