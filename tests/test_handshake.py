@@ -74,6 +74,48 @@ def test_update_bashrc_preserves_backslashes_and_backrefs(tmp_path: Path):
     assert text.count(END_MARK) == 1
 
 
+def test_update_bashrc_wraps_oserror_for_absent_parent(tmp_path: Path):
+    rc = tmp_path / "absent" / ".bashrc"
+    with pytest.raises(HandshakeError, match="cannot update shell file"):
+        _update_bashrc(rc, source_file=None, url="http://gw:2223", token="tok")
+
+
+def test_update_bashrc_wraps_oserror_for_unwritable_parent(tmp_path: Path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory write permissions")
+    parent = tmp_path / "locked"
+    parent.mkdir()
+    parent.chmod(0o500)
+    try:
+        rc = parent / ".bashrc"
+        with pytest.raises(HandshakeError, match="cannot update shell file"):
+            _update_bashrc(
+                rc, source_file=None, url="http://gw:2223", token="tok"
+            )
+    finally:
+        parent.chmod(0o700)
+
+
+def test_main_reports_unwritable_bashrc_without_traceback(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    rc = tmp_path / "absent" / ".bashrc"
+    assert handshake_mod.main(["ci", "--bashrc", str(rc)]) == 1
+    captured = capsys.readouterr()
+    assert "error: cannot update shell file" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_mcp_snippet_is_valid_json_fragment():
     snippet = "{" + _mcp_snippet("http://gw:2223", "tok") + "}"
     parsed = json.loads(snippet)

@@ -202,17 +202,22 @@ def _update_bashrc(bashrc: Path, *, source_file: Path | None, url: str, token: s
             f"export COMPUTEMCP_TOKEN={json.dumps(token)}"
         )
     block = f"{BEGIN_MARK}\n{body}\n{END_MARK}"
-    text = bashrc.read_text() if bashrc.exists() else ""
-    pattern = re.compile(
-        re.escape(BEGIN_MARK) + r".*?" + re.escape(END_MARK), re.DOTALL
-    )
-    if pattern.search(text):
-        text = pattern.sub(lambda _match: block, text)
-    else:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += block + "\n"
-    bashrc.write_text(text)
+    try:
+        text = bashrc.read_text() if bashrc.exists() else ""
+        pattern = re.compile(
+            re.escape(BEGIN_MARK) + r".*?" + re.escape(END_MARK), re.DOTALL
+        )
+        if pattern.search(text):
+            text = pattern.sub(lambda _match: block, text)
+        else:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += block + "\n"
+        bashrc.write_text(text)
+    except OSError as exc:
+        raise HandshakeError(
+            f"cannot update shell file {bashrc}: {exc}"
+        ) from exc
 
 
 def _mcp_snippet(url: str, token: str) -> str:
