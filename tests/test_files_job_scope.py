@@ -276,6 +276,29 @@ async def test_resolver_lookup_race_uses_the_same_public_error():
     assert harness.resolve_calls == ["ghost"]
 
 
+async def test_resolver_lookup_failure_leaves_job_count_unchanged():
+    harness = _harness("shared")
+    before = harness.service.job_count()
+
+    with pytest.raises(JobAccessError):
+        await harness.service.stat("ghost", "/f")
+
+    assert harness.service.job_count() == before == 0
+    assert harness.service._states == {}
+
+
+async def test_repeated_resolver_failures_do_not_accumulate_state():
+    harness = _harness("shared")
+    harness.authorized = lambda job_id: True
+
+    for index in range(5):
+        with pytest.raises(JobAccessError):
+            await harness.service.stat(f"ghost-{index}", "/f")
+
+    assert harness.service.job_count() == 0
+    assert harness.service._states == {}
+
+
 async def test_missing_job_id_never_defaults_to_a_private_job():
     harness = _harness("private")
 

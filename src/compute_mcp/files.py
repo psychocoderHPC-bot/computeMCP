@@ -509,10 +509,12 @@ class FileService:
         job_id = self._require_job_id(job_id)
         # Authorization strictly precedes resolution and any network I/O.
         await self._authorize(job_id)
+        conn = await self._resolve(job_id)
+        # Publish per-job state only after resolution succeeds so lookup
+        # failures cannot leave orphaned entries behind.
         state = self._state(job_id)
         state.active += 1
         try:
-            conn = await self._resolve(job_id)
             async with state.sem:
                 async with contextlib.AsyncExitStack() as stack:
                     # The lock only guards opening the channel.  It is never
