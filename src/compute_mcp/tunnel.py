@@ -35,6 +35,7 @@ import pwd
 import re
 import shlex
 import socket
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -757,6 +758,11 @@ _PROBE_DRAIN_TIMEOUT = 2.0
 # event loop.  Require a short channel-free window so a channel that is still
 # being created is not missed by an immediate check.
 _PROBE_QUIET_SECONDS = 0.05
+# An accepted local connection normally opens its direct-tcpip channel within
+# milliseconds.  Keep an origin pending only for this grace so a short-lived
+# connection that closed before any drain was observed cannot stall a later
+# shutdown until the full drain timeout.
+_PENDING_ORIGIN_GRACE = 0.5
 
 
 def _forwarded_tcp_channels(connection) -> list:
@@ -924,6 +930,9 @@ class RouteTunnel:
     # with the same peer cannot be mistaken for this one.
     _owned_origins: dict = field(default_factory=dict, init=False, repr=False)
     _pending_origins: set = field(default_factory=set, init=False, repr=False)
+    _pending_origin_times: dict = field(
+        default_factory=dict, init=False, repr=False
+    )
     _tracks_origins: bool = field(default=False, init=False, repr=False)
 
     def _accept_forward(self, orig_host, orig_port) -> bool:
@@ -932,7 +941,20 @@ class RouteTunnel:
             return False
         origin = (orig_host, orig_port)
         self._pending_origins.add(origin)
+        self._pending_origin_times[origin] = time.monotonic()
         return True
+
+    def _prune_pending_origins(self) -> None:
+        """Drop accepted origins whose channel never appeared in time."""
+        now = time.monotonic()
+        stale = [
+            origin
+            for origin, accepted in self._pending_origin_times.items()
+            if now - accepted >= _PENDING_ORIGIN_GRACE
+        ]
+        for origin in stale:
+            self._pending_origins.discard(origin)
+            self._pending_origin_times.pop(origin, None)
 
     @property
     def is_direct(self) -> bool:
@@ -962,6 +984,7 @@ class RouteTunnel:
             # drop them so the destination fallback handles the channels and
             # a pending origin cannot keep drain busy until its deadline.
             self._pending_origins.clear()
+            self._pending_origin_times.clear()
             self._owned_origins.clear()
             return None
         present_ids = {id(channel) for channel in channels}
@@ -981,6 +1004,7 @@ class RouteTunnel:
                 continue
             if peer in self._pending_origins:
                 self._pending_origins.discard(peer)
+                self._pending_origin_times.pop(peer, None)
                 self._owned_origins[peer] = channel_id
                 owned.append(channel)
         # Keep bindings for channels still present; once the bound channel is
@@ -1092,6 +1116,8 @@ class RouteTunnel:
         drained = False
         while True:
             channels = self._forwarded_channels()
+            if not channels:
+                self._prune_pending_origins()
             pending = bool(self._pending_origins)
             if not channels:
                 if pending:
@@ -1160,6 +1186,8 @@ class RouteTunnel:
         quiet_since: float | None = None
         while True:
             channels = self._forwarded_channels()
+            if not channels:
+                self._prune_pending_origins()
             pending = bool(self._pending_origins)
             now = loop.time()
             if channels:
