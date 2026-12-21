@@ -132,6 +132,7 @@ _MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _JOB_SCRIPT_MARKER = (
     'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"'
 )
+_SCRIPT_DIRECTIVES = ("#SBATCH", "#PBS", "#BSUB")
 _SETTINGS_PATH_SUFFIX = ".settings"
 #: Fields a queue-local environment (and the reusable recipe it may inherit)
 #: may set.  Nothing that owns scheduler authority, host hooks or trust policy
@@ -6453,7 +6454,7 @@ def _validate_script(script: bytes | None) -> None:
     for line in text.splitlines():
         stripped = line.lstrip()
         upper = stripped[:8].upper()
-        if upper.startswith(("#SBATCH", "#PBS", "#BSUB")):
+        if upper.startswith(_SCRIPT_DIRECTIVES):
             raise PlanInvalid(
                 "sbatch script must not contain scheduler directives "
                 "(#SBATCH/#PBS/#BSUB)"
@@ -6764,6 +6765,69 @@ def _parse_int_option(value: str | None, *, what: str) -> int:
     return parsed
 
 
+def _effective_stage_cpus(
+    items: list[tuple[str, str, str | None]],
+    *,
+    cpu_canon: str,
+    cpu_value: int,
+    nodes: int,
+    gpus_per_node: int,
+) -> int:
+    """Return effective per-node CPUs implied by a stage's resource options.
+
+    Mirrors the provisioning helper: task layouts multiply ``--cpus-per-task``,
+    ``--cpus-per-gpu`` multiplies by the requested GPUs per node, and
+    ``--mincpus`` raises the request to a floor.
+    """
+    tpn_matches = _matches(items, "ntasks-per-node")
+    ntasks_matches = _matches(items, "ntasks")
+    if len(tpn_matches) > 1 or len(ntasks_matches) > 1:
+        raise PlanInvalid("stage argv repeats a task layout option")
+    tpn = (
+        _parse_int_option(tpn_matches[0][1], what="ntasks-per-node")
+        if tpn_matches
+        else None
+    )
+    ntasks = (
+        _parse_int_option(ntasks_matches[0][1], what="ntasks")
+        if ntasks_matches
+        else None
+    )
+    if tpn is not None and ntasks is not None:
+        if ntasks != tpn * nodes:
+            raise PlanInvalid("stage argv task layout does not match nodes")
+        tasks_per_node = tpn
+    elif tpn is not None:
+        tasks_per_node = tpn
+    elif ntasks is not None:
+        if ntasks % nodes != 0:
+            raise PlanInvalid("stage argv task layout does not match nodes")
+        tasks_per_node = ntasks // nodes
+    else:
+        tasks_per_node = 1
+    if tasks_per_node < 1:
+        raise PlanInvalid("stage argv task layout must be positive")
+    if cpu_canon == "cpus-per-task":
+        effective = cpu_value * tasks_per_node
+    elif cpu_canon == "cpus-per-node":
+        effective = cpu_value
+    elif cpu_canon == "cpus-per-gpu":
+        if gpus_per_node < 1:
+            raise PlanInvalid(
+                "stage argv requests CPUs per GPU for a zero-GPU plan"
+            )
+        effective = cpu_value * gpus_per_node
+    else:
+        raise PlanInvalid("stage argv has an unsupported CPU option")
+    mincpus_matches = _matches(items, "mincpus")
+    if len(mincpus_matches) > 1:
+        raise PlanInvalid("stage argv repeats the mincpus option")
+    if mincpus_matches:
+        mincpus = _parse_int_option(mincpus_matches[0][1], what="mincpus")
+        effective = max(effective, mincpus)
+    return effective
+
+
 def _parse_gpu_option(canonical: str, value: str | None) -> int:
     if value is None:
         raise PlanInvalid("GPU option is not a valid request")
@@ -6800,6 +6864,7 @@ _SCRIPT_OPTION_TO_LOCK_PATH = {
     "cpus-per-task": "allocation.cpus-per-node",
     "cpus-per-node": "allocation.cpus-per-node",
     "cpus-per-gpu": "allocation.cpus-per-node",
+    "mincpus": "allocation.cpus-per-node",
     "mem": "allocation.mem-per-node",
     "mem-per-cpu": "allocation.mem-per-node",
     "mem-per-gpu": "allocation.mem-per-node",
@@ -7112,6 +7177,25 @@ def verify_preset_locks(
         for _name, canon, value in srun_items
         if canon in cpu_names
     ]
+
+    def preset_stage_cpus(
+        items: list[tuple[str, str, str | None]],
+        cpu_canon: str,
+        cpu_value: int,
+    ) -> int:
+        try:
+            return _effective_stage_cpus(
+                items,
+                cpu_canon=cpu_canon,
+                cpu_value=cpu_value,
+                nodes=nodes,
+                gpus_per_node=per_gpus,
+            )
+        except PlanInvalid as exc:
+            raise PresetLocked(
+                "allocation.cpus-per-node", "planner_mismatch"
+            ) from exc
+
     if cpus_lock is not None or per_cpus > 0:
         if len(sbatch_cpus) != 1:
             mismatch("allocation.cpus-per-node")
@@ -7119,8 +7203,9 @@ def verify_preset_locks(
         if canon != "cpus-per-task":
             mismatch("allocation.cpus-per-node")
         parsed_cpu = parse_int(value, "CPU", "allocation.cpus-per-node")
-        if parsed_cpu != per_cpus or (
-            cpus_lock is not None and parsed_cpu != int(cpus_lock)
+        sbatch_effective = preset_stage_cpus(sbatch_items, canon, parsed_cpu)
+        if sbatch_effective != per_cpus or (
+            cpus_lock is not None and sbatch_effective != int(cpus_lock)
         ):
             mismatch("allocation.cpus-per-node")
         if srun_cpus:
@@ -7132,11 +7217,31 @@ def verify_preset_locks(
             srun_parsed_cpu = parse_int(
                 srun_value, "CPU", "allocation.cpus-per-node"
             )
-            if srun_parsed_cpu != per_cpus or (
-                cpus_lock is not None and srun_parsed_cpu != int(cpus_lock)
+            srun_effective = preset_stage_cpus(
+                srun_items, srun_canon, srun_parsed_cpu
+            )
+            if srun_effective != per_cpus or (
+                cpus_lock is not None and srun_effective != int(cpus_lock)
             ):
                 mismatch("allocation.cpus-per-node")
-    elif sbatch_cpus or srun_cpus:
+        else:
+            srun_mincpus = _matches(srun_items, "mincpus")
+            if srun_mincpus and (
+                len(srun_mincpus) != 1
+                or parse_int(
+                    srun_mincpus[0][1],
+                    "mincpus",
+                    "allocation.cpus-per-node",
+                )
+                > per_cpus
+            ):
+                mismatch("allocation.cpus-per-node")
+    elif (
+        sbatch_cpus
+        or srun_cpus
+        or _matches(sbatch_items, "mincpus")
+        or _matches(srun_items, "mincpus")
+    ):
         mismatch("allocation.cpus-per-node")
 
     # Memory per-node.
@@ -7239,7 +7344,7 @@ def verify_preset_locks(
     if _matches(srun_items, "partition"):
         mismatch("queue" if queue_lock is not None else "target")
     if _matches(srun_items, "qos"):
-        mismatch("target")
+        mismatch(queue_path)
     srun_account_matches = _matches(srun_items, "account")
     if srun_account_matches:
         if (
@@ -7262,11 +7367,13 @@ def verify_preset_locks(
             raise PresetLocked("target", "planner_mismatch") from exc
         for line in script_text.splitlines():
             stripped = line.lstrip()
-            if stripped.startswith("#SBATCH"):
-                tokens = stripped[len("#SBATCH"):].split()
-                raise PresetLocked(
-                    _script_lock_path(tokens, locks), "planner_mismatch"
-                )
+            upper = stripped[:8].upper()
+            for directive in _SCRIPT_DIRECTIVES:
+                if upper.startswith(directive):
+                    tokens = stripped[len(directive):].split()
+                    raise PresetLocked(
+                        _script_lock_path(tokens, locks), "planner_mismatch"
+                    )
     return None
 
 
@@ -7401,7 +7508,7 @@ def _verify_rendered_against_plan(
     ]
     if "cpus-per-node" not in sbatch_owners:
         if per_cpus <= 0:
-            if cpu_matches:
+            if cpu_matches or _matches(sbatch_items, "mincpus"):
                 raise PlanInvalid(
                     "sbatch argv contains a CPU option for a zero-CPU plan"
                 )
@@ -7411,7 +7518,20 @@ def _verify_rendered_against_plan(
                     "sbatch argv is missing or repeats CPU options"
                 )
             canon, value = cpu_matches[0]
-            if _parse_int_option(value, what="CPU") != per_cpus:
+            parsed_cpu = _parse_int_option(value, what="CPU")
+            try:
+                effective_cpus = _effective_stage_cpus(
+                    sbatch_items,
+                    cpu_canon=canon,
+                    cpu_value=parsed_cpu,
+                    nodes=nodes,
+                    gpus_per_node=per_gpus,
+                )
+            except PlanInvalid as exc:
+                raise PlanInvalid(
+                    "sbatch argv CPU request does not match the effective plan"
+                ) from exc
+            if effective_cpus != per_cpus:
                 raise PlanInvalid(
                     "sbatch argv CPU request does not match the effective plan"
                 )
@@ -7564,7 +7684,7 @@ def _verify_rendered_against_plan(
     ]
     if "cpus-per-node" not in srun_owners:
         if per_cpus <= 0:
-            if cpu_matches:
+            if cpu_matches or _matches(srun_items, "mincpus"):
                 raise PlanInvalid(
                     "srun argv contains a CPU option for a zero-CPU plan"
                 )
@@ -7572,10 +7692,40 @@ def _verify_rendered_against_plan(
             if len(cpu_matches) != 1:
                 raise PlanInvalid("srun argv repeats CPU options")
             canon, value = cpu_matches[0]
-            if _parse_int_option(value, what="CPU") != per_cpus:
+            parsed_cpu = _parse_int_option(value, what="CPU")
+            try:
+                effective_cpus = _effective_stage_cpus(
+                    srun_items,
+                    cpu_canon=canon,
+                    cpu_value=parsed_cpu,
+                    nodes=nodes,
+                    gpus_per_node=per_gpus,
+                )
+            except PlanInvalid as exc:
+                raise PlanInvalid(
+                    "srun argv CPU request does not match the effective plan"
+                ) from exc
+            if effective_cpus != per_cpus:
                 raise PlanInvalid(
                     "srun argv CPU request does not match the effective plan"
                 )
+        else:
+            srun_mincpus = _matches(srun_items, "mincpus")
+            if srun_mincpus:
+                if len(srun_mincpus) != 1:
+                    raise PlanInvalid("srun argv repeats CPU options")
+                try:
+                    mincpus = _parse_int_option(
+                        srun_mincpus[0][1], what="mincpus"
+                    )
+                except PlanInvalid as exc:
+                    raise PlanInvalid(
+                        "srun argv CPU request does not match the effective plan"
+                    ) from exc
+                if mincpus > per_cpus:
+                    raise PlanInvalid(
+                        "srun argv CPU request does not match the effective plan"
+                    )
     mem_matches = [
         (canon, value)
         for _name, canon, value in srun_items

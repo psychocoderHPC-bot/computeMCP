@@ -35,6 +35,7 @@ import pwd
 import re
 import shlex
 import socket
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -810,6 +811,11 @@ _PROBE_DRAIN_TIMEOUT = 2.0
 # event loop.  Require a short channel-free window so a channel that is still
 # being created is not missed by an immediate check.
 _PROBE_QUIET_SECONDS = 0.05
+# An accepted local connection normally opens its direct-tcpip channel within
+# milliseconds.  Keep an origin pending only for this grace so a short-lived
+# connection that closed before any drain was observed cannot stall a later
+# shutdown until the full drain timeout.
+_PENDING_ORIGIN_GRACE = 0.5
 
 
 def _forwarded_tcp_channels(connection) -> list:
@@ -844,6 +850,20 @@ def _forwarded_tcp_channels(connection) -> list:
         )
         return []
     return [channel for channel in live if isinstance(channel, tcp_cls)]
+
+
+_MISSING = object()
+
+
+def _channel_extra_info(channel, name: str):
+    """Read one extra-info key from a channel without trusting its shape."""
+    getter = getattr(channel, "get_extra_info", None)
+    if not callable(getter):
+        return _MISSING
+    try:
+        return getter(name)
+    except Exception:  # noqa: BLE001 - test doubles and asyncssh versions vary
+        return _MISSING
 
 
 class _Shared:
@@ -951,13 +971,82 @@ class RouteTunnel:
     # forwarded connection is accepted, while the outer connection stays up.
     _draining: bool = field(default=False, repr=False)
     # The destination this forward was installed for.  A shared outer route
-    # carries several per-job forwards; draining one must only close the
-    # direct-tcpip channels addressed to this destination.
+    # carries several per-job forwards; draining one falls back to this
+    # destination when channel-origin tracking is unavailable.
     channel_endpoint: tuple[str, int] | None = None
+    # Local TCP peers accepted by this tunnel's listener.  asyncssh reports
+    # them as the direct-tcpip channel's ``local_peername`` (the listener port
+    # itself is not stored on the channel), which attributes each channel to
+    # the listener that accepted it instead of only to the shared remote
+    # endpoint.  Since client ports are ephemeral and reused, an observed
+    # channel is bound by object identity so a sibling tunnel's later channel
+    # with the same peer cannot be mistaken for this one.
+    _owned_origins: dict = field(default_factory=dict, init=False, repr=False)
+    _pending_origins: set = field(default_factory=set, init=False, repr=False)
+    _pending_origin_times: dict = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _pending_origin_timers: dict = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _tracks_origins: bool = field(default=False, init=False, repr=False)
 
     def _accept_forward(self, orig_host, orig_port) -> bool:
         """Listener accept handler: deny every new connection while draining."""
-        return not self._draining
+        if self._draining:
+            return False
+        origin = (orig_host, orig_port)
+        self._pending_origins.add(origin)
+        self._pending_origin_times[origin] = time.monotonic()
+        self._schedule_pending_origin(origin)
+        return True
+
+    def _schedule_pending_origin(self, origin, delay: float = 0.0) -> None:
+        """Reconcile an accepted origin with its channel once it appears."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        previous = self._pending_origin_timers.pop(origin, None)
+        if previous is not None:
+            previous.cancel()
+        self._pending_origin_timers[origin] = loop.call_later(
+            delay, self._reconcile_pending_origin, origin
+        )
+
+    def _reconcile_pending_origin(self, origin) -> None:
+        """Bind or expire a pending origin without waiting for a drain call."""
+        self._pending_origin_timers.pop(origin, None)
+        if origin not in self._pending_origins:
+            return
+        self._forwarded_channels()
+        if origin not in self._pending_origins or origin in self._owned_origins:
+            return
+        accepted = self._pending_origin_times.get(origin)
+        if accepted is None:
+            self._pending_origins.discard(origin)
+            return
+        remaining = accepted + _PENDING_ORIGIN_GRACE - time.monotonic()
+        if remaining <= 0:
+            self._prune_pending_origins()
+            return
+        self._schedule_pending_origin(origin, min(0.01, remaining))
+
+    def _prune_pending_origins(self, now: float | None = None) -> None:
+        """Drop accepted origins whose channel never appeared in time."""
+        if now is None:
+            now = time.monotonic()
+        stale = [
+            origin
+            for origin, accepted in self._pending_origin_times.items()
+            if now - accepted >= _PENDING_ORIGIN_GRACE
+        ]
+        for origin in stale:
+            self._pending_origins.discard(origin)
+            self._pending_origin_times.pop(origin, None)
+        for origin in list(self._pending_origins):
+            if origin not in self._pending_origin_times:
+                self._pending_origins.discard(origin)
 
     @property
     def is_direct(self) -> bool:
@@ -968,22 +1057,98 @@ class RouteTunnel:
         conn = self.connection
         return conn is not None and not conn.is_closed()
 
+    def _owned_forwarded_channels(self, channels: list) -> list | None:
+        """Channels whose local TCP origin was accepted by this listener.
+
+        Returns ``None`` when the channel table exposes no origin information
+        (test stand-ins or a stripped asyncssh build), so the caller can use
+        the destination fallback instead of reporting no channels.
+        """
+        self._prune_pending_origins()
+        local_peers = [
+            _channel_extra_info(channel, "local_peername")
+            for channel in channels
+        ]
+        has_peer_info = any(
+            peer is not _MISSING and peer is not None for peer in local_peers
+        )
+        if not has_peer_info:
+            # Without local peer information origins can never be matched;
+            # drop them so the destination fallback handles the channels and
+            # a pending origin cannot keep drain busy until its deadline.
+            self._pending_origins.clear()
+            self._pending_origin_times.clear()
+            self._owned_origins.clear()
+            return None
+        present_ids = {id(channel) for channel in channels}
+        owned: list = []
+        now = time.monotonic()
+        for channel, peer in zip(channels, local_peers):
+            if peer is _MISSING or peer is None:
+                continue
+            try:
+                hash(peer)
+            except TypeError:
+                continue
+            channel_id = id(channel)
+            bound_id = self._owned_origins.get(peer)
+            if bound_id is not None:
+                if bound_id == channel_id:
+                    owned.append(channel)
+                continue
+            accepted = self._pending_origin_times.get(peer)
+            if (
+                peer in self._pending_origins
+                and accepted is not None
+                and now - accepted < _PENDING_ORIGIN_GRACE
+            ):
+                self._pending_origins.discard(peer)
+                self._pending_origin_times.pop(peer, None)
+                self._owned_origins[peer] = channel_id
+                owned.append(channel)
+        # Keep bindings for channels still present; once the bound channel is
+        # gone its origin is free for a sibling tunnel to reuse.
+        self._owned_origins = {
+            peer: channel_id
+            for peer, channel_id in self._owned_origins.items()
+            if channel_id in present_ids
+        }
+        return owned
+
     def _forwarded_channels(self) -> list:
         """The forwarded channels of this tunnel, not those of other holders."""
+        self._prune_pending_origins()
         channels = _forwarded_tcp_channels(self.connection)
+        if not channels:
+            return []
+        if self._tracks_origins or self._pending_origins or self._owned_origins:
+            owned = self._owned_forwarded_channels(channels)
+            if owned is not None:
+                return owned
         if self.channel_endpoint is not None:
-            return [
-                channel
-                for channel in channels
-                if channel.get_extra_info("remote_peername")
-                == self.channel_endpoint
-            ]
-        if not isinstance(self.connection, LoginLease):
+            endpoint = self.channel_endpoint
+        elif isinstance(self.connection, LoginLease):
+            endpoint = self.provisioned_endpoint
+            if endpoint is None:
+                # A shared login without a provisioned endpoint cannot be
+                # filtered by destination.  Drain every accepted channel
+                # rather than leaving MaxSessions slots occupied; real
+                # asyncssh forwards are attributed by origin tracking above.
+                return channels
+        else:
+            return channels
+        remote_peers = [
+            _channel_extra_info(channel, "remote_peername")
+            for channel in channels
+        ]
+        if all(
+            peer is _MISSING or peer is None for peer in remote_peers
+        ):
             return channels
         return [
             channel
-            for channel in channels
-            if channel.get_extra_info("remote_peername") == self.provisioned_endpoint
+            for channel, peer in zip(channels, remote_peers)
+            if peer == endpoint
         ]
 
     async def fence_forward(self) -> None:
@@ -1001,36 +1166,81 @@ class RouteTunnel:
         with contextlib.suppress(Exception):
             listener.close()
 
-    async def _wait_forward_listener(self) -> None:
+    async def _wait_forward_listener(self, timeout: float | None = None) -> None:
         listener = self.forward_listener
         if listener is None:
             return
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(
-                listener.wait_closed(), _FORWARD_DRAIN_TIMEOUT
-            )
-        self.forward_listener = None
+        limit = (
+            _FORWARD_DRAIN_TIMEOUT
+            if timeout is None
+            else max(0.0, timeout)
+        )
+        try:
+            if limit <= 0:
+                return
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(listener.wait_closed(), limit)
+        finally:
+            self.forward_listener = None
+
+    @staticmethod
+    def _listener_closed(listener: object | None) -> bool:
+        """Whether a listener was already closed and may be awaited safely."""
+        if listener is None:
+            return False
+        closed = getattr(listener, "closed", None)
+        if isinstance(closed, bool):
+            return closed
+        is_serving = getattr(listener, "is_serving", None)
+        if callable(is_serving):
+            with contextlib.suppress(Exception):
+                return not is_serving()
+        return False
 
     async def drain_forwarded_channels(
         self, timeout: float = _FORWARD_DRAIN_TIMEOUT, *, close: bool = True
     ) -> None:
         """Close/abort accepted direct-tcpip channels and await each close.
 
-        Loops until no forwarded channel remains, bounded by ``timeout``.  The
-        outer connection is retained.  With ``close=False`` the channels are
-        only awaited (used after the readiness probe); at the deadline they are
-        aborted so a stuck probe cannot consume the last channel slot.
+        Loops until no forwarded channel remains, bounded by ``timeout`` for
+        both the channels and the listener close.  The outer connection is
+        retained.  With ``close=False`` the channels are only awaited (used
+        after the readiness probe); at the deadline they are aborted so a
+        stuck probe cannot consume the last channel slot.
         """
         connection = self.connection
         if connection is None:
             return
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
+        drained = False
         while True:
             channels = self._forwarded_channels()
+            pending = bool(self._pending_origins)
             if not channels:
-                await self._wait_forward_listener()
+                if pending:
+                    # A connection was accepted but its direct-tcpip channel is
+                    # still opening; wait until it appears and is drained.
+                    drained = True
+                    remaining = max(0.0, deadline - loop.time())
+                    if remaining <= 0:
+                        await self._wait_forward_listener(0.0)
+                        return
+                    await asyncio.sleep(min(0.01, remaining))
+                    continue
+                if drained:
+                    remaining = max(0.0, deadline - loop.time())
+                    await self._wait_forward_listener(
+                        remaining if remaining > 0 else _CANCEL_DRAIN_TIMEOUT
+                    )
+                elif self._listener_closed(self.forward_listener):
+                    # A fenced listener with no accepted channel is still
+                    # awaited so its local port is fully released.
+                    remaining = max(0.0, deadline - loop.time())
+                    if remaining > 0:
+                        await self._wait_forward_listener(remaining)
                 return
+            drained = True
             if close:
                 for channel in channels:
                     with contextlib.suppress(Exception):
@@ -1043,7 +1253,7 @@ class RouteTunnel:
                 for channel in channels:
                     with contextlib.suppress(Exception):
                         channel.abort()
-                await self._wait_forward_listener()
+                await self._wait_forward_listener(_CANCEL_DRAIN_TIMEOUT)
                 return
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
@@ -1074,6 +1284,7 @@ class RouteTunnel:
         quiet_since: float | None = None
         while True:
             channels = self._forwarded_channels()
+            pending = bool(self._pending_origins)
             now = loop.time()
             if channels:
                 quiet_since = None
@@ -1092,6 +1303,13 @@ class RouteTunnel:
                         remaining,
                     )
                 await asyncio.sleep(0)
+                continue
+            if pending:
+                quiet_since = None
+                remaining = max(0.0, deadline - now)
+                if remaining <= 0:
+                    return
+                await asyncio.sleep(min(0.01, remaining))
                 continue
             if quiet_since is None:
                 quiet_since = now
@@ -1171,6 +1389,11 @@ class JobRouteTunnel:
     deploy_dir: str | None = None
     deployed_manifest: object | None = None
     _forwards: dict[tuple[str, int], RouteTunnel] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # Highest generation ever requested per job; a late older request is stale
+    # and must not retire the newer forward.
+    _forward_generations: dict[str, int] = field(
         default_factory=dict, init=False, repr=False
     )
     _forward_lock: asyncio.Lock = field(
@@ -1254,7 +1477,9 @@ class JobRouteTunnel:
 
         The returned loopback endpoint is stable for the same job/generation
         and destination.  A newer generation or changed endpoint retires the
-        old forward first, closing only this job's direct-tcpip channels.
+        old forward first, closing only this job's direct-tcpip channels.  A
+        request older than the highest generation seen for this job is refused
+        before it can retire the newer forward.
         """
         if self.mux is not None:
             raise TunnelError(
@@ -1266,6 +1491,15 @@ class JobRouteTunnel:
         key = (job_id, generation)
         dest = (host, int(port))
         async with self._forward_lock:
+            highest = self._forward_generations.get(job_id)
+            if highest is not None and generation < highest:
+                raise TunnelError(
+                    f"route {self.route!r}: job {job_id!r}: generation "
+                    f"{generation} is stale (current {highest}); refusing to "
+                    "retire a newer forward"
+                )
+            if highest is None or generation > highest:
+                self._forward_generations[job_id] = generation
             existing = self._forwards.get(key)
             if (
                 existing is not None
@@ -1278,9 +1512,24 @@ class JobRouteTunnel:
                 (old_key, old)
                 for old_key, old in list(self._forwards.items())
                 if old_key[0] == job_id
+                and (old_key[1] < generation or old_key == key)
             ]
-            for old_key, old in stale:
-                await self._retire_forward(old_key, old)
+            try:
+                for old_key, old in stale:
+                    await self._retire_forward(old_key, old)
+            except BaseException:
+                # A cancelled or failed retirement must still clean up the
+                # remaining stale forwards. Failed retirements stay tracked so
+                # their port reservation cannot be stolen by a reused port.
+                for rem_key, rem in list(self._forwards.items()):
+                    if rem_key[0] == job_id and (
+                        rem_key[1] < generation or rem_key == key
+                    ):
+                        try:
+                            await self._retire_forward(rem_key, rem)
+                        except BaseException:
+                            pass
+                raise
             if not self.is_alive():
                 raise TunnelError(
                     f"target {self.target.name!r}: route connection is not alive"
@@ -1306,6 +1555,7 @@ class JobRouteTunnel:
                 kwargs = {}
                 if _supports_accept_handler(self.connection.forward_local_port):
                     kwargs["accept_handler"] = forward._accept_forward
+                    forward._tracks_origins = True
                 listener = await self.connection.forward_local_port(
                     "127.0.0.1",
                     local_port,
@@ -1314,11 +1564,13 @@ class JobRouteTunnel:
                     **kwargs,
                 )
                 installed = True
-            except (OSError, asyncssh.Error) as exc:
-                raise ForwardError(
-                    f"route {self.route!r} could not forward job {job_id!r} "
-                    f"to {host}:{port}: {exc}"
-                ) from exc
+            except BaseException as exc:
+                if isinstance(exc, (OSError, asyncssh.Error)):
+                    raise ForwardError(
+                        f"route {self.route!r} could not forward job {job_id!r} "
+                        f"to {host}:{port}: {exc}"
+                    ) from exc
+                raise
             finally:
                 if not installed:
                     self._release_forward_port(forward)
@@ -1337,11 +1589,16 @@ class JobRouteTunnel:
         """Fence, drain and release this job's forward(s), sparing other jobs."""
         job_id = str(job_id)
         async with self._forward_lock:
+            if generation is not None:
+                generation = int(generation)
+                highest = self._forward_generations.get(job_id)
+                if highest is None or generation > highest:
+                    self._forward_generations[job_id] = generation
             stale = [
                 (key, forward)
                 for key, forward in list(self._forwards.items())
                 if key[0] == job_id
-                and (generation is None or key[1] == int(generation))
+                and (generation is None or key[1] == generation)
             ]
             for key, forward in stale:
                 await self._retire_forward(key, forward)
@@ -2019,12 +2276,14 @@ class TunnelManager:
             local_port=local_port,
             connection=connection,
             provisioned_endpoint=provisioned,
+            channel_endpoint=(dest_host, dest_port),
         )
         try:
             try:
                 kwargs = {}
                 if _supports_accept_handler(connection.forward_local_port):
                     kwargs["accept_handler"] = tunnel._accept_forward
+                    tunnel._tracks_origins = True
                 listener = await connection.forward_local_port(
                     "127.0.0.1", local_port, dest_host, dest_port, **kwargs
                 )

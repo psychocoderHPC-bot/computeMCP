@@ -696,16 +696,16 @@ install_authorized_key() {
         return 1
     }
     local KEY="$COMPUTEMCP_SSH_PUBLIC_KEY"
-    python3 - "$HOST_HOME" "$KEY" <<'PYKEY' || return 1
+    python3 - "$HOST_HOME" "$KEY" <<'PYKEY' || return $?
 import os
 import secrets
 import stat
 import sys
 
 
-def fail(message):
+def fail(message, code=1):
     sys.stderr.write("cannot install authorized_keys: %s\n" % message)
-    raise SystemExit(1)
+    raise SystemExit(code)
 
 
 def write_all(fd, data):
@@ -747,9 +747,25 @@ home_fd = -1
 ssh_fd = -1
 try:
     try:
-        os.makedirs(home, mode=0o700, exist_ok=True)
-        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        if not home.startswith("/") or os.path.normpath(home) != home:
+            fail("invalid home path: %s" % home, 2)
+        current = "/"
+        for part in home.split("/")[1:]:
+            current = os.path.join(current, part)
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                os.mkdir(current, 0o700)
+                os.chmod(current, 0o700)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                fail("refusing symlink in path: %s" % current, 2)
+            if not stat.S_ISDIR(st.st_mode):
+                fail("path component is not a directory: %s" % current, 2)
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         os.fchmod(home_fd, 0o700)
+    except SystemExit:
+        raise
     except OSError as exc:
         fail("host home: %s" % exc)
     try:
@@ -2780,12 +2796,15 @@ v2_fakeroot_prepare() {
     # configure/update and build) against a live job using the same private or
     # shared sandbox.  Take the writable lock BEFORE creating or chmodding the
     # environment or host home so a refused prepare leaves a fresh home/clean
-    # home tree untouched.  A job that already owns the lock exports
-    # COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited descriptor open.
+    # home tree untouched.  Also take the shared generation lock before
+    # creating the host home: distinct clients have distinct writable locks
+    # but share the generation, so generation contention must not leave a
+    # fresh home behind either.  A job that already owns the writable lock
+    # exports COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited
+    # descriptor open.
     v2_lock_writable
-    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     v2_lock_generation
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"
     if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
@@ -2914,9 +2933,10 @@ v2_clean_configure() {
         exit 1
     }
     v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
-    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    # Take the shared generation lock before creating the host home so a
+    # refused clean configure leaves a fresh home/clean_home tree untouched.
     v2_lock_generation
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     local EXPECTED SOURCE_DIGEST BASE GENERATION
     EXPECTED="${IMAGE_DIGEST#sha256:}"
     SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")"

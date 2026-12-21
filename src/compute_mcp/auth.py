@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Mapping
 
 from .config import CONFIG_VERSION_V2, ClientConfig, ConfigError
 from .slurm_policy import (
@@ -25,7 +27,11 @@ from .slurm_policy import (
     shared_use_granted as _shared_use_granted,
 )
 
+if TYPE_CHECKING:
+    from .presets import PresetGrant
+
 TOKEN_PREFIX = "sha256:"
+_CANONICAL_TOKEN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _default_client_slurm_policy() -> "ClientSlurmPolicy":
@@ -73,10 +79,20 @@ class Client:
     # this principal's policy without changing ``allow_all``.  Enrollment
     # never sets this flag, and wildcard target access never implies it.
     admin: bool = False
+    # Frozen per-client preset grants keyed by preset alias.  Missing/empty
+    # grants deny every preset; this mirrors ``ClientConfig.preset_grants``.
+    preset_grants: Mapping[str, "PresetGrant"] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def __post_init__(self) -> None:
         if type(self.config_version) is not int or self.config_version != CONFIG_VERSION_V2:
             raise ConfigError("Client config_version must be 2")
+        if not isinstance(self.preset_grants, Mapping):
+            raise ConfigError("Client preset_grants must be a mapping")
+        object.__setattr__(
+            self, "preset_grants", MappingProxyType(dict(self.preset_grants))
+        )
 
     @property
     def is_admin(self) -> bool:
@@ -252,6 +268,15 @@ class Authenticator:
         if not clients:
             raise ConfigError("authenticator requires at least one client")
         new_clients = dict(clients)
+        for client_id, client in new_clients.items():
+            configured = client.token_sha256
+            if not (
+                isinstance(configured, str)
+                and _CANONICAL_TOKEN_HASH_RE.fullmatch(configured)
+            ):
+                raise ConfigError(
+                    f"client {client_id!r} has an invalid configured token hash"
+                )
         new_hashes = {cid: c.token_sha256 for cid, c in new_clients.items()}
         # Build both maps first, then publish them with single assignments.
         self._clients = new_clients
@@ -271,7 +296,16 @@ class Authenticator:
         candidate = hash_token(token)
         match: ClientConfig | None = None
         for client in self._clients.values():
-            if hmac.compare_digest(candidate, client.token_sha256):
+            configured = client.token_sha256
+            if not (
+                isinstance(configured, str)
+                and _CANONICAL_TOKEN_HASH_RE.fullmatch(configured)
+            ):
+                # Directly built Authenticators can bypass loader validation.
+                # Reject non-canonical (e.g. non-ASCII) hashes fail-closed:
+                # hmac.compare_digest raises TypeError on non-ASCII str.
+                raise AuthError("invalid configured token hash")
+            if hmac.compare_digest(candidate, configured):
                 if match is not None:
                     raise AuthError("multiple clients share the same token")
                 match = client
@@ -299,6 +333,7 @@ class Authenticator:
             slurm_policy=client.slurm_policy,
             config_version=CONFIG_VERSION_V2,
             admin=bool(getattr(client, "admin", False)),
+            preset_grants=client.preset_grants,
         )
 
     def known_client(self, token: str) -> Client | None:
@@ -313,4 +348,5 @@ class Authenticator:
             slurm_policy=client.slurm_policy,
             config_version=CONFIG_VERSION_V2,
             admin=bool(getattr(client, "admin", False)),
+            preset_grants=client.preset_grants,
         )

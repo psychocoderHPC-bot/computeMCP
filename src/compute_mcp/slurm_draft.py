@@ -149,6 +149,12 @@ DRAFT_PRUNE_GRACE_SECONDS = 3600.0
 _RATE_RETRY_MAX = 60
 _SOURCE_REVISION_PREFIX = "sha256:"
 _DRAFT_ID_RE = re.compile(r"^draft-[A-Za-z0-9_-]{16,96}$")
+
+
+class _CandidateSyntaxInvalid(PlanInvalid):
+    """Internal candidate TOML/load failure distinct from semantic plan errors."""
+
+
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _RESERVED_STAGE_OPTIONS = frozenset({"partition", "account", "qos", "time"})
@@ -2150,33 +2156,33 @@ def _candidate_config_raw_v2(
     try:
         parsed = tomllib.loads(fragment_text)
     except tomllib.TOMLDecodeError as exc:
-        raise PolicyError("plan_invalid", "generated candidate is not valid TOML") from exc
+        raise _CandidateSyntaxInvalid("generated candidate is not valid TOML") from exc
     if "config-version" in parsed:
-        raise PolicyError(
-            "plan_invalid", "include fragment must not carry config-version"
+        raise _CandidateSyntaxInvalid(
+            "include fragment must not carry config-version"
         )
     if "presets" in parsed:
-        raise PlanInvalid("draft fragment must not carry preset tables")
+        raise _CandidateSyntaxInvalid("draft fragment must not carry preset tables")
     fragment_targets = parsed.get("targets")
     if not isinstance(fragment_targets, Mapping):
-        raise PolicyError("plan_invalid", "generated candidate has no target")
+        raise _CandidateSyntaxInvalid("generated candidate has no target")
     target_raw = fragment_targets.get(target_name)
     if not isinstance(target_raw, Mapping):
-        raise PolicyError("plan_invalid", "generated candidate target is missing")
+        raise _CandidateSyntaxInvalid("generated candidate target is missing")
     if any(
         marker in target_raw
         for marker in ("preset", "presets", "default-preset", "bindings")
     ):
-        raise PlanInvalid("draft fragment must not carry preset tables")
+        raise _CandidateSyntaxInvalid("draft fragment must not carry preset tables")
     target = copy.deepcopy(dict(target_raw))
     queues = target.get("queues")
     if not isinstance(queues, Mapping) or queue_alias not in queues:
-        raise PolicyError(
-            "plan_invalid", "generated candidate has no canonical queue table"
+        raise _CandidateSyntaxInvalid(
+            "generated candidate has no canonical queue table"
         )
     queue_table = queues[queue_alias]
     if not isinstance(queue_table, Mapping):
-        raise PolicyError("plan_invalid", "generated candidate queue is invalid")
+        raise _CandidateSyntaxInvalid("generated candidate queue is invalid")
     pools: dict[str, Any] = {}
     fragment_pools = parsed.get("resource_pools")
     if isinstance(fragment_pools, Mapping):
@@ -2243,7 +2249,7 @@ def _load_candidate_config(
         try:
             return load_config(path)
         except (ConfigError, tomllib.TOMLDecodeError) as exc:
-            raise PlanInvalid(
+            raise _CandidateSyntaxInvalid(
                 "generated candidate does not pass the configuration loader"
             ) from exc
     finally:
@@ -2295,6 +2301,80 @@ def _resolve_candidate_plan(
         overrides=dict(overrides),
     )
     return resolve_effective_plan(snapshot, request, mode=mode)  # type: ignore[arg-type]
+
+
+def _validate_candidate_render_plan(
+    render: Mapping[str, object],
+    *,
+    principal: str,
+    blocking: Sequence[str],
+) -> tuple[PolicyError | None, EffectivePlan | None]:
+    report_data = render["report_data"]
+    assert isinstance(report_data, dict)
+    validation_lines = list(report_data.get("validation_lines") or ())
+    test_ctx = render["test_context"]
+    assert isinstance(test_ctx, Mapping)
+    spec = render["spec"]
+    assert isinstance(spec, Mapping)
+    plan_kwargs = _candidate_plan_kwargs(render)
+    preview_plan: EffectivePlan | None = None
+    default_plan: EffectivePlan | None = None
+    error: PolicyError | None = None
+    try:
+        preview_plan = _resolve_candidate_plan(
+            fragment_text=str(render["fragment_public"]),
+            target_name=str(render["target_name"]),
+            queue_alias=str(render["queue_alias"]),
+            principal=principal,
+            pool_name=test_ctx.get("pool_name"),
+            pool_raw=test_ctx.get("pool_raw"),
+            overrides=spec["overrides"],
+            walltime=spec["walltime"],
+            mode="preview",
+            **plan_kwargs,
+        )
+        if spec["overrides"] or spec["walltime"] is not None:
+            default_plan = _resolve_candidate_plan(
+                fragment_text=str(render["fragment_public"]),
+                target_name=str(render["target_name"]),
+                queue_alias=str(render["queue_alias"]),
+                principal=principal,
+                pool_name=test_ctx.get("pool_name"),
+                pool_raw=test_ctx.get("pool_raw"),
+                overrides={},
+                walltime=None,
+                mode="preview",
+                **plan_kwargs,
+            )
+        else:
+            default_plan = preview_plan
+        validation_lines.append(
+            "syntax=ok (isolated candidate config accepted by real loader)"
+        )
+        validation_lines.append(
+            f"plan_preview=ok (overrides={dict(sorted(spec['overrides'].items()))}, "
+            f"walltime={spec['walltime']}) digest={preview_plan.plan_digest}"
+        )
+        validation_lines.append(
+            f"default_plan=ok digest="
+            f"{default_plan.plan_digest if default_plan else 'unavailable'}"
+        )
+    except PolicyError as exc:
+        error = exc
+        if not blocking:
+            raise
+        validation_lines.append(
+            f"offline_validation=incomplete ({exc.code}: {exc.safe_message})"
+        )
+    report_data["validation_lines"] = validation_lines
+    untested: list[str] = []
+    if preview_plan is not None and default_plan is not None:
+        tested_label = _shape_label(preview_plan)
+        default_label = _shape_label(default_plan)
+        if default_label != tested_label:
+            untested.append(default_label)
+    report_data["untested_shapes"] = untested
+    return error, preview_plan
 
 
 def _shape_label(plan: EffectivePlan) -> str:
@@ -2535,6 +2615,21 @@ def _v2_candidate_render_context(
     effective_shape_cpus = max_cpus
     effective_shape_gpus = max_gpus
     effective_shape_mem = max_mem
+
+    override_limits = {
+        "nodes": max_nodes,
+        "gpus-per-node": max_gpus,
+        "cpus-per-node": max_cpus,
+        "mem-per-node": max_mem,
+    }
+    for key, limit in override_limits.items():
+        value = overrides.get(key)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > limit
+        ):
+            raise PlanInvalid(f"override {key!r} is out of range")
 
     observed_limit = _shape_int(
         inventory_row.get("time_limit_minutes"), minimum=1
@@ -5515,66 +5610,13 @@ class SlurmDraftService:
                 previous_mapping=prev_mapping,
                 previous_evidence=prev_evidence,
             )
-        test_ctx = context["test_context"]
-        spec = context["spec"]
         blocking = list(context["blocking_unresolved"])
         operator_resolved = list(context["operator_unresolved"])
-        validation_lines = list(context["report_data"].get("validation_lines") or [])
-        preview_plan: EffectivePlan | None = None
-        default_plan: EffectivePlan | None = None
-        preview_error: PolicyError | None = None
-        plan_kwargs = _candidate_plan_kwargs(context)
-        try:
-            preview_plan = _resolve_candidate_plan(
-                fragment_text=str(context["fragment_public"]),
-                target_name=name_v,
-                queue_alias=str(context["queue_alias"]),
-                principal=principal,
-                pool_name=test_ctx.get("pool_name"),
-                pool_raw=test_ctx.get("pool_raw"),
-                overrides=spec["overrides"],
-                walltime=spec["walltime"],
-                mode="preview",
-                **plan_kwargs,
-            )
-            if spec["overrides"] or spec["walltime"] is not None:
-                default_plan = _resolve_candidate_plan(
-                    fragment_text=str(context["fragment_public"]),
-                    target_name=name_v,
-                    queue_alias=str(context["queue_alias"]),
-                    principal=principal,
-                    pool_name=test_ctx.get("pool_name"),
-                    pool_raw=test_ctx.get("pool_raw"),
-                    overrides={},
-                    walltime=None,
-                    mode="preview",
-                    **plan_kwargs,
-                )
-            else:
-                default_plan = preview_plan
-            validation_lines.append("syntax=ok (isolated candidate config accepted by real loader)")
-            validation_lines.append(
-                f"plan_preview=ok (overrides={dict(sorted(spec['overrides'].items()))}, walltime={spec['walltime']}) digest={preview_plan.plan_digest}"
-            )
-            validation_lines.append(
-                f"default_plan=ok digest={default_plan.plan_digest if default_plan else 'unavailable'}"
-            )
-        except PolicyError as exc:
-            preview_error = exc
-            if not blocking:
-                raise
-            validation_lines.append(
-                f"offline_validation=incomplete ({exc.code}: {exc.safe_message})"
-            )
-        context["report_data"]["validation_lines"] = validation_lines
-        untested: list[str] = []
-        if preview_plan is not None:
-            tested_label = _shape_label(preview_plan)
-            if default_plan is not None:
-                default_label = _shape_label(default_plan)
-                if default_label != tested_label:
-                    untested.append(default_label)
-        context["report_data"]["untested_shapes"] = untested
+        _preview_error, preview_plan = _validate_candidate_render_plan(
+            context,
+            principal=principal,
+            blocking=blocking,
+        )
 
         status_base = (
             "incomplete" if (blocking or operator_resolved) else "complete"
@@ -5783,6 +5825,12 @@ class SlurmDraftService:
                     "stale_draft", "draft revision is not current"
                 )
             render = rev["render"]
+            if snapshot is not None:
+                if str(snapshot.revision) != str(record.get("policy_revision")):
+                    raise StalePolicy("draft policy revision is stale")
+                _require_current_source_revision(
+                    snapshot, str(record["source_target"]), render
+                )
             if render.get("association_confirmed") is True:
                 return self._view_revision(
                     record,
@@ -5808,13 +5856,18 @@ class SlurmDraftService:
             probe["digest"] = confirmed.get("digest")
             probe["digest_payload"] = confirmed.get("digest_payload")
             self._verify_revision_integrity(record, probe)
-            rev["render"] = confirmed
-            rev["digest"] = confirmed["digest"]
-            rev["digest_payload"] = confirmed["digest_payload"]
             blocking = list(confirmed.get("blocking_unresolved") or ())
             operator_resolved = list(
                 confirmed.get("operator_unresolved") or ()
             )
+            _validate_candidate_render_plan(
+                confirmed,
+                principal=str(record["principal"]),
+                blocking=blocking,
+            )
+            rev["render"] = confirmed
+            rev["digest"] = confirmed["digest"]
+            rev["digest_payload"] = confirmed["digest_payload"]
             rev["blocking_unresolved"] = blocking
             rev["operator_unresolved"] = operator_resolved
             rev["status"] = (
@@ -5997,7 +6050,9 @@ class SlurmDraftService:
                     default_plan = plan
             except PolicyError as exc:
                 issues.append(exc.code)
-                if exc.code == "plan_invalid":
+                if isinstance(exc, _CandidateSyntaxInvalid):
+                    syntax_ok = False
+                elif exc.code == "plan_invalid":
                     syntax_ok = True
                 else:
                     syntax_ok = False

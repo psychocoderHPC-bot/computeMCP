@@ -147,6 +147,37 @@ def test_lookup_single_match_ok():
     assert client.client_id == "alpaka"
 
 
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:" + "\u00e9" * 64,
+        "sha256:" + "A" * 64,
+        "sha256:abc",
+        "sha256:" + "0" * 65,
+        "plain-token",
+        "",
+        None,
+    ],
+)
+def test_lookup_rejects_noncanonical_token_hash_fail_closed(bad_hash):
+    # Direct Authenticator construction bypasses loader validation.  A
+    # non-ASCII or non-canonical hash must fail closed with AuthError, never
+    # leak TypeError (HTTP 500).
+    auth = Authenticator(
+        {
+            "bad": ClientConfig(
+                client_id="bad",
+                token_sha256=bad_hash,  # type: ignore[arg-type]
+                targets=("hal",),
+            )
+        }
+    )
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer("Bearer any-token")
+    with pytest.raises(AuthError):
+        auth.known_client("any-token")
+
+
 def test_v2_client_job_limit_defaults_zero_without_access_grant():
     auth = make_auth()
     client = auth.authenticate_bearer("Bearer alpaka-token")
@@ -360,6 +391,42 @@ def test_p05_replace_clients_invalid_input_keeps_old_credentials_active():
     # The rejected swap did not disturb the active table.
     client = auth.authenticate_bearer("Bearer alpaka-old")
     assert client.allowed_queues("rosi") == frozenset({"short", "long"})
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:" + "\u00e9" * 64,
+        "sha256:" + "A" * 64,
+        "sha256:abc",
+        "sha256:" + "0" * 64 + "garbage",
+        "sha256:" + "g" * 64,
+        "plain-token",
+        "",
+    ],
+)
+def test_replace_clients_rejects_noncanonical_token_hash_and_keeps_old(bad_hash):
+    auth = make_auth()
+    with pytest.raises(ConfigError):
+        auth.replace_clients(
+            {
+                "bad": ClientConfig(
+                    client_id="bad",
+                    token_sha256=bad_hash,  # type: ignore[arg-type]
+                    targets=("hal",),
+                ),
+                "alpaka": ClientConfig(
+                    client_id="alpaka",
+                    token_sha256=hash_token("alpaka-new"),
+                    targets=("hal",),
+                ),
+            }
+        )
+    # The rejected swap did not disturb the active table.
+    client = auth.authenticate_bearer("Bearer alpaka-token")
+    assert client.client_id == "alpaka"
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer("Bearer alpaka-new")
 
 
 def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
@@ -799,6 +866,62 @@ def test_non_admin_operator_client_id_is_not_an_admin_principal():
     assert client.is_admin is False
     with pytest.raises(ForbiddenTarget):
         client.require_admin()
+
+
+def test_f38_authenticated_and_known_client_preset_grants_and_rights_parity():
+    from compute_mcp.presets import PresetGrant
+
+    grant = PresetGrant(
+        client_id="alpaka",
+        alias="rosi-short",
+        max_jobs=1,
+        source_path="clients.alpaka.presets.rosi-short",
+    )
+    source_grants = {"rosi-short": grant}
+    auth = Authenticator(
+        {
+            "alpaka": ClientConfig(
+                client_id="alpaka",
+                token_sha256=hash_token("alpaka-v2"),
+                targets=("rosi",),
+                allow_all=False,
+                label="Alpaka",
+                slurm_policy=_v2_client_policy(),
+                preset_grants=source_grants,
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer alpaka-v2")
+    known = auth.known_client("alpaka-v2")
+    assert known is not None
+    # Mutating the ClientConfig source mapping after authentication cannot
+    # widen the frozen principal or its rights summary.
+    source_grants["late"] = PresetGrant(
+        client_id="alpaka",
+        alias="late",
+        max_jobs=2,
+        source_path="clients.alpaka.presets.late",
+    )
+    for principal in (client, known):
+        assert principal.preset_grants == {"rosi-short": grant}
+        assert isinstance(principal.preset_grants, MappingProxyType)
+        assert "late" not in principal.preset_grants
+        with pytest.raises(TypeError):
+            principal.preset_grants["other"] = grant  # type: ignore[index]
+    assert client.effective_rights_summary() == known.effective_rights_summary()
+    assert client.effective_rights_summary()["rosi"]["queues"]["gpu-v100"][
+        "effective_max_jobs"
+    ] == 2
+
+
+def test_f38_default_client_preset_grants_is_empty_and_immutable():
+    client = Client(
+        client_id="alpaka", allow_all=False, targets=frozenset({"rosi"})
+    )
+    assert client.preset_grants == {}
+    assert isinstance(client.preset_grants, MappingProxyType)
+    with pytest.raises(TypeError):
+        client.preset_grants["short"] = object()  # type: ignore[index]
 
 
 def test_hash_token_rejects_surrogates():
