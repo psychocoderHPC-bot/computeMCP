@@ -2514,6 +2514,33 @@ def test_managed_submission_only_sbatch_option_rejected_at_preview(option):
         assert "managed renderer" in excinfo.value.safe_message
 
 
+def test_deployment_identity_freezes_target_off_policy_and_default_omits_it():
+    _cfg, snapshot, target = _fixture()
+    profile = snapshot.targets["rosi"].queues["gpu-v100"]
+    base_identity = deployment_identity_for(target, profile, "development")
+    base_digest = deployment_digest_for(target, profile, "development")
+    assert "host_key_check" not in base_identity
+
+    off_target = _with_target_field(_make_target(), host_key_check="off")
+    off_identity = deployment_identity_for(off_target, profile, "development")
+    off_digest = deployment_digest_for(off_target, profile, "development")
+    assert off_identity["host_key_check"] == "off"
+    assert off_identity["host_key_sha256"] == base_identity["host_key_sha256"]
+    assert off_digest != base_digest
+
+    # The process default is off: a target built without host_key_check freezes
+    # the opt-out just like an explicit off value.
+    default_value = TargetConfig.__dataclass_fields__["host_key_check"].default
+    assert default_value == "off"
+    default_target = dataclasses.replace(target, host_key_check=default_value)
+    assert (
+        deployment_identity_for(
+            default_target, profile, "development"
+        )["host_key_check"]
+        == "off"
+    )
+
+
 def test_host_home_and_clean_home_rotate_policy_revision_and_deployment_digest():
     _cfg, snapshot, target = _fixture()
     profile = snapshot.targets["rosi"].queues["gpu-v100"]
@@ -2956,3 +2983,46 @@ def test_inspection_policy_validates_normalizes_and_isolates_inputs():
     for changes in malformed:
         with pytest.raises(ConfigError):
             dataclasses.replace(base, **changes)
+def test_short_option_aliases_canonicalize_attached_forms():
+    from compute_mcp import slurm_policy as policy_module
+
+    for short, canonical in (
+        ("G", "gpus"),
+        ("c", "cpus-per-task"),
+        ("D", "chdir"),
+        ("M", "clusters"),
+    ):
+        assert policy_module._canonical_opt_name(short) == canonical
+    assert policy_module._option_name("-G1") == ("G", "1")
+    assert policy_module._option_name("-G=1") == ("G", "1")
+    assert policy_module._option_name("-c8") == ("c", "8")
+    assert policy_module._option_name("-D/tmp") == ("D", "/tmp")
+    assert policy_module._option_name("-D=/tmp") == ("D", "/tmp")
+    assert policy_module._option_name("-Mcluster") == ("M", "cluster")
+    assert policy_module._argv_items(("-G1", "-D=/tmp", "-Mx")) == [
+        ("G", "gpus", "1"),
+        ("D", "chdir", "/tmp"),
+        ("M", "clusters", "x"),
+    ]
+
+
+def test_short_option_prohibitions_and_managed_helper_rejection():
+    from compute_mcp import slurm_policy as policy_module
+
+    for token in ("-D/tmp", "-D=/tmp", "-Mcluster"):
+        with pytest.raises(PlanInvalid):
+            policy_module._validate_argv(
+                (token,), stage="sbatch", mode="submit"
+            )
+    with pytest.raises(PlanInvalid):
+        policy_module._validate_argv(
+            ("-Z1",), stage="sbatch", mode="submit"
+        )
+    for token in ("-G1", "-c8", "-D=/tmp", "-n2"):
+        with pytest.raises(PlanInvalid):
+            policy_module._validate_argv(
+                (token, "--parsable"),
+                stage="sbatch",
+                mode="submit",
+                managed=True,
+            )
