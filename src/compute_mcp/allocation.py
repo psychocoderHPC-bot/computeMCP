@@ -1209,6 +1209,12 @@ def compute_plan(
             )
         if gpus is None:
             gpus = capacity_gpus or 0
+            defaults_used = True
+        elif capacity_gpus is not None and gpus > capacity_gpus:
+            raise ConfigError(
+                f"target {target.name!r}: requested {gpus} GPUs per node "
+                f"exceed the node capacity of {capacity_gpus}"
+            )
         if memory is None:
             if capacity_mib is None:
                 memory = 0
@@ -1291,14 +1297,13 @@ def _validate_option_name(key: str, stage_name: str, target: TargetConfig | None
 
 
 def _check_value_text(value: Any, key: str, stage_name: str, target: TargetConfig | None) -> str:
-    """String form of an option value, rejecting \\n, \\r and NUL."""
+    """String form of an option value, rejecting C0 control characters and DEL."""
     text = str(value)
-    for marker in ("\n", "\r", "\x00"):
-        if marker in text:
-            raise ConfigError(
-                f"{_ctx(target, stage_name)}: value for option {key!r} "
-                "must not contain newlines, carriage returns or NUL"
-            )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ConfigError(
+            f"{_ctx(target, stage_name)}: value for option {key!r} "
+            "must not contain control characters"
+        )
     return text
 
 

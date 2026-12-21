@@ -206,6 +206,26 @@ def test_cpu_proportional_memory_scales_with_cpus():
     assert plan.memory_per_node_mib == 32768
 
 
+def test_cpu_proportional_rejects_gpus_above_node_capacity():
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(single_node="cpu-proportional"),
+    )
+    with pytest.raises(ConfigError, match="exceed the node capacity"):
+        compute_plan(target, {"gpus-per-node": 5})
+
+
+def test_cpu_proportional_default_gpu_derivation_sets_defaults_used():
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(single_node="cpu-proportional"),
+    )
+    plan = compute_plan(target)
+    assert plan.mode == "cpu-proportional"
+    assert plan.gpus_per_node == 4
+    assert plan.defaults_used is True
+
+
 def test_cpu_proportional_uses_default_cpus_without_capacity():
     target = make_target(
         alloc=AllocationConfig(single_node="cpu-proportional", default_cpus=4)
@@ -825,6 +845,19 @@ def test_render_rejects_value_injections():
     )
     plan = compute_plan(target)
     with pytest.raises(ConfigError, match="must not contain"):
+        render_args(target, plan)
+
+
+@pytest.mark.parametrize("bad", ("x\ty", "x\x7fy"))
+def test_render_rejects_control_chars_and_del_in_option_values(bad):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options={"comment": bad}),
+            srun=SlurmStageConfig(),
+        )
+    )
+    plan = compute_plan(target)
+    with pytest.raises(ConfigError, match="control characters"):
         render_args(target, plan)
 
 
