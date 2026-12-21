@@ -716,10 +716,40 @@ async def test_naturally_closed_session_does_not_consume_quota():
     assert first.exit_status == 9
     # The closed session remains readable, but its slot is reusable.
     assert first.id in harness.manager._sessions
+    assert harness.manager.count_for_client("c") == 0
 
     second = await harness.create()
     assert second.id != first.id
     assert second.id in harness.manager._sessions
+    await _cleanup(harness)
+
+
+async def test_naturally_closed_sessions_have_bounded_retention():
+    harness = Harness()
+    harness.manager.config = SessionConfig(max_per_client=2)
+    iterations = 10
+    processes = [_ExitedProcess() for _ in range(iterations)]
+
+    async def create_session(conn, cwd, columns, rows):
+        process = processes.pop(0)
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        return process
+
+    harness.backend.create_session = create_session
+    created_ids = []
+    for _ in range(iterations):
+        session = await harness.create()
+        created_ids.append(session.id)
+        for _ in range(100):
+            if session.closed:
+                break
+            await asyncio.sleep(0.01)
+        assert session.closed is True
+        # Retained active plus closed sessions stay bounded by max_per_client.
+        assert len(harness.manager._sessions) <= 2
+
+    assert set(harness.manager._sessions) == set(created_ids[-2:])
+    assert harness.manager.count_for_client("c") == 0
     await _cleanup(harness)
 
 

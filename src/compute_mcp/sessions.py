@@ -385,6 +385,40 @@ class SessionManager:
         else:
             self._reservations[client_id] = pending - 1
 
+    async def _trim_closed_sessions(self, client_id: str) -> None:
+        """Evict oldest naturally closed sessions beyond the retained bound.
+
+        Closed sessions stay readable until the client drains their final
+        output, but they must not accumulate unbounded entries or buffers.
+        Keep total retained sessions (active plus closed, counting pending
+        creates) within ``max_per_client`` by detaching the oldest closed
+        sessions and completing their teardown before publishing a new one.
+        """
+        detached: list[tuple[ManagedSession, asyncio.Task | None]] = []
+        async with self._reservation_lock:
+            active = len(self._client_sessions(client_id))
+            pending = self._reservations.get(client_id, 0)
+            allowed_closed = max(
+                self.config.max_per_client - active - pending, 0
+            )
+            closed = [
+                s
+                for s in self._sessions.values()
+                if s.client_id == client_id and s.closed
+            ]
+            excess = len(closed) - allowed_closed
+            if excess > 0:
+                closed.sort(key=lambda s: s.created_at)
+                for session in closed[:excess]:
+                    try:
+                        detached.append(self._detach_session(session.id))
+                    except SessionNotFound:
+                        continue
+        if detached:
+            await self.finish_detached(
+                detached, reason="closed session retention limit"
+            )
+
     async def _authorize_job(self, target: str, job_id: str) -> None:
         if self.job_authorizer is None:
             return
@@ -457,6 +491,11 @@ class SessionManager:
                 else:
                     _, conn = await self.provider(target.name)
                 process = await self.backend.create_session(conn, cwd, columns, rows)
+                # Bound retained closed-but-readable sessions before publishing
+                # the new one.  This runs before the final rechecks so no await
+                # separates authorization revalidation from the synchronous
+                # session insert below.
+                await self._trim_closed_sessions(client_id)
                 # Revalidate target and job/queue authorization after the awaits
                 # and before publishing the session.  A config reload may revoke
                 # the client while the backend is creating the PTY.  Run the job
@@ -681,7 +720,7 @@ class SessionManager:
         ]
 
     def count_for_client(self, client_id: str) -> int:
-        return sum(1 for s in self._sessions.values() if s.client_id == client_id)
+        return len(self._client_sessions(client_id))
 
     def count_for_target(self, target: str) -> int:
         return sum(1 for s in self._sessions.values() if s.target == target)
