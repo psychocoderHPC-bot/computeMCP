@@ -6067,6 +6067,79 @@ async def test_gateway_lifecycle_submit_payload_carries_partition_constraints(
         await env.gw.stop()
 
 
+def test_managed_submit_constraints_keeps_node_shape_for_partial_multi_node():
+    plan = SimpleNamespace(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-v100-int",
+        walltime_minutes=120,
+        resources=SimpleNamespace(nodes=2, gpus=2),
+        node_shape=SimpleNamespace(gpus=4, cpus=48, memory_mib=300000),
+    )
+    constraints = Gateway._managed_submit_constraints(plan)
+    assert constraints is not None
+    assert (
+        constraints["nodes"],
+        constraints["gpus_per_node"],
+        constraints["cpus_per_node"],
+        constraints["mem_mib_per_node"],
+    ) == (2, 1, 48, 300000)
+    assert Gateway._managed_submit_constraints(SimpleNamespace()) is None
+
+
+def test_managed_submit_constraints_rejects_malformed_plan_fields():
+    def _plan(partial: bool = False):
+        resources = SimpleNamespace(nodes=2)
+        if not partial:
+            resources.gpus = 2
+            resources.cpus = 24
+            resources.memory_mib = 150000
+        return SimpleNamespace(
+            association=SimpleNamespace(
+                account="proj",
+                qos="normal",
+                use_site_account=False,
+                use_site_qos=False,
+            ),
+            partition="gpu-v100-int",
+            walltime_minutes=120,
+            resources=resources,
+            node_shape=SimpleNamespace(gpus=1, cpus=12, memory_mib=75000),
+        )
+
+    plans = []
+    for bad in (True, 10.0, "10", None):
+        plan = _plan()
+        plan.walltime_minutes = bad
+        plans.append(plan)
+        plan = _plan()
+        plan.resources.nodes = bad
+        plans.append(plan)
+        if bad is not None:
+            # A missing total resource intentionally falls back to node_shape.
+            for attr in ("gpus", "cpus", "memory_mib"):
+                plan = _plan()
+                setattr(plan.resources, attr, bad)
+                plans.append(plan)
+        for attr in ("gpus", "cpus", "memory_mib"):
+            plan = _plan(partial=True)
+            setattr(plan.node_shape, attr, bad)
+            plans.append(plan)
+    missing_nodes = _plan()
+    del missing_nodes.resources.nodes
+    plans.append(missing_nodes)
+    missing_walltime = _plan()
+    del missing_walltime.walltime_minutes
+    plans.append(missing_walltime)
+
+    for plan in plans:
+        assert Gateway._managed_submit_constraints(plan) is None
+
+
 # ---------------------------------------------------------------------------
 # managed locked-preset alias admission fail-closed regressions
 # ---------------------------------------------------------------------------
