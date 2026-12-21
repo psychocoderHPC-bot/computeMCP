@@ -1056,6 +1056,48 @@ async def test_upload_falls_back_on_unsupported_posix_rename_errno(errno_name):
     assert sftp.files == {"/uploaded": b"new"}
 
 
+async def test_upload_failure_reports_backup_when_restore_fails():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old-payload"
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+    original_rename = sftp.rename
+
+    async def failing_rename(source, destination):
+        if destination == "/uploaded" and ".computeMCP-upload-" in source:
+            sftp.calls.append(("rename", source, destination))
+            raise asyncssh.SFTPFailure("source rename failed")
+        if (
+            destination == "/uploaded"
+            and ".computeMCP-replace-" in source
+        ):
+            sftp.calls.append(("rename", source, destination))
+            raise asyncssh.SFTPFailure("restore failed")
+        await original_rename(source, destination)
+
+    sftp.rename = failing_rename
+
+    with pytest.raises(SSHError) as info:
+        await harness.service.upload("A", "/uploaded", [b"new"])
+
+    message = str(info.value)
+    backups = [
+        path for path in sftp.files if ".computeMCP-replace-" in path
+    ]
+    assert len(backups) == 1
+    assert backups[0] in message
+    assert "restore failed" in message
+    assert "manually" in message
+    assert sftp.files[backups[0]] == b"old-payload"
+    assert "/uploaded" not in sftp.files
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+
+
 async def test_upload_reraises_unrelated_posix_rename_oserror():
     harness = _harness("A")
     sftp = harness.jobs["A"].sftp

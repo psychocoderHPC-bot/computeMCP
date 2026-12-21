@@ -155,8 +155,10 @@ async def _remove_quietly(sftp: Any, path: str) -> None:
     remove = getattr(sftp, "remove", None)
     if remove is None:
         return
-    with contextlib.suppress(Exception):
+    try:
         await remove(path)
+    except Exception as exc:
+        log.warning("failed to remove temporary remote path %s: %s", path, exc)
 
 
 # ``posix_rename`` exists on every AsyncSSH client object even when the peer
@@ -205,9 +207,18 @@ async def _plain_rename_overwriting(
     await sftp.rename(destination, backup)
     try:
         await sftp.rename(source, destination)
-    except BaseException:
-        with contextlib.suppress(Exception):
+    except BaseException as rename_error:
+        try:
             await sftp.rename(backup, destination)
+        except Exception as restore_error:
+            message = (
+                f"failed to replace {destination} and could not restore "
+                f"backup {backup}: replace failed with {rename_error}; "
+                f"restore failed with {restore_error}; restore the original "
+                f"file manually from {backup}"
+            )
+            log.error("%s", message)
+            raise SSHError(message) from rename_error
         raise
     await _remove_quietly(sftp, backup)
 

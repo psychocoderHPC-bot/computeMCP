@@ -1893,7 +1893,14 @@ POST   /v1/enroll-requests/{request}/deny    # admin
 
 `GET /v1/files/read?encoding=stream` streams raw bytes; `PUT
 /v1/files/upload` streams the request body into SFTP without buffering; both
-support large files. A missing remote file or directory on `/v1/files/*`
+support large files. `read` and `download` reject non-regular files before
+opening them; SFTP attributes with missing or zero permissions classify as
+`unknown` and fail closed as not regular files. Uploads replace the
+destination through a sibling temporary file. On SFTPv3 servers without POSIX
+rename, an existing destination moves to a hidden `.computeMCP-replace-*.bak`
+sibling and is restored if the replacement rename fails. If that restore also
+fails, the error reports the backup path for manual recovery. A missing remote
+file or directory on `/v1/files/*`
 returns HTTP 404 with bounded structured JSON `not_found` (`"message":
 "remote path not found"`) and no path echo; genuine SSH/SFTP transport
 failures remain HTTP 502 `transport_error`. The MCP file tools surface the
