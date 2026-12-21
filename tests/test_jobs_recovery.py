@@ -2299,6 +2299,111 @@ async def test_terminal_late_ack_crash_before_record_save_recovers_charge(
 
 
 @pytest.mark.asyncio
+async def test_late_ack_reopen_clears_stale_ready_artifacts_and_bumps_generation(
+    tmp_path,
+):
+    store = JobStore(tmp_path / "late-ack-ready")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="late-ack-ready",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.TERMINAL,
+        slurm_job_id="4242",
+        cluster="cluster-1",
+        scheduler_state="COMPLETED",
+        node="old-node",
+        container_endpoint="10.0.0.7:2222",
+        relay_endpoint="127.0.0.1:31001",
+        relay_host="127.0.0.1",
+        relay_port=31001,
+        relay_pid=4242,
+        generation=7,
+        terminal_reason="scheduler_completed",
+        terminal_at=12.0,
+        ready_at=10.5,
+        auth_verified=True,
+        auth_verified_at=10.6,
+        scheduler_running_at=10.4,
+        charged=False,
+    )
+    store.save_record(record)
+    store.save_ready(
+        job_id,
+        {
+            "node": "old-node",
+            "container_endpoint": "10.0.0.7:2222",
+            "relay_endpoint": "127.0.0.1:31001",
+            "generation": 7,
+        },
+    )
+    store.save_relay(
+        job_id,
+        {
+            "endpoint": "127.0.0.1:31001",
+            "host": "127.0.0.1",
+            "port": 31001,
+            "pid": 4242,
+            "generation": 7,
+        },
+    )
+    store.save_scheduler(
+        job_id,
+        {
+            "slurm_job_id": "8888",
+            "cluster": "cluster-1",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    store.save_submission(
+        job_id,
+        {
+            "status": "unknown",
+            "dispatch_state": "late_ack",
+            "slurm_job_id": "8888",
+            "late_ack": True,
+            "previous_slurm_job_id": "4242",
+        },
+    )
+    store.save_terminal(
+        job_id,
+        {
+            "superseded": True,
+            "late_slurm_job_id": "8888",
+            "slurm_job_id": "4242",
+        },
+    )
+
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["8888"] = "PENDING"
+    quota = QuotaManager({}, default_limit=10)
+    manager = JobManager(store, scheduler, quota)
+    await manager.reconcile_job(job_id)
+
+    reopened = store.load_record(job_id)
+    assert reopened.state == jobs.PENDING
+    assert reopened.slurm_job_id == "8888"
+    assert reopened.charged is True
+    assert reopened.generation == 8
+    assert reopened.node is None
+    assert reopened.container_endpoint is None
+    assert reopened.relay_endpoint is None
+    assert reopened.relay_host is None
+    assert reopened.relay_port is None
+    assert reopened.relay_pid is None
+    assert reopened.ready_at is None
+    assert reopened.auth_verified is False
+    assert reopened.auth_verified_at is None
+    assert reopened.scheduler_running_at is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+
+@pytest.mark.asyncio
 async def test_terminal_conflicting_ack_crash_before_record_save_recovers_both_ids(
     tmp_path, monkeypatch
 ):

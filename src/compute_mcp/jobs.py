@@ -3719,6 +3719,18 @@ class JobStore:
     def load_ready(self, job_id: str) -> dict[str, Any] | None:
         return self._read_json(job_id, "ready.json")
 
+    def clear_ready(self, job_id: str) -> None:
+        """Remove persisted readiness endpoint artifacts for *job_id*."""
+        removed = False
+        for name in ("ready.json", "relay.json"):
+            try:
+                self._file(job_id, name).unlink()
+            except FileNotFoundError:
+                continue
+            removed = True
+        if removed:
+            _fsync_dir(self.job_dir(job_id))
+
     def save_relay(self, job_id: str, payload: Mapping[str, Any]) -> None:
         self._write_json(job_id, "relay.json", payload)
 
@@ -8421,7 +8433,11 @@ class JobManager:
                 if isinstance(raw_ids, (list, tuple)):
                     accepted_candidates.extend(raw_ids)
             scheduler = self.store.load_scheduler(current.job_id)
+            scheduler_cluster: str | None = None
             if isinstance(scheduler, Mapping):
+                raw_cluster = scheduler.get("cluster")
+                if isinstance(raw_cluster, str) and raw_cluster.strip():
+                    scheduler_cluster = raw_cluster.strip()
                 if scheduler.get("late_ack") is True or scheduler.get(
                     "conflicting_ack"
                 ):
@@ -8466,6 +8482,11 @@ class JobManager:
                 old_resolved.add(current_id)
             new_primary = new_ids[0]
             current.slurm_job_id = new_primary
+            if (
+                scheduler_cluster is not None
+                and scheduler_cluster != current.cluster
+            ):
+                current.cluster = scheduler_cluster
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in all_ids if sid != new_primary
             )
@@ -8479,6 +8500,18 @@ class JobManager:
             current.scheduler_state = None
             current.scheduler_status = None
             current.scheduler_code = None
+            current.node = None
+            current.container_endpoint = None
+            current.relay_endpoint = None
+            current.relay_host = None
+            current.relay_port = None
+            current.relay_pid = None
+            current.ready_at = None
+            current.auth_verified = False
+            current.auth_verified_at = None
+            current.scheduler_running_at = None
+            current.generation += 1
+            self.store.clear_ready(current.job_id)
             current.uncertainty_code = (
                 "accepted_after_terminal"
                 if current_id is None
