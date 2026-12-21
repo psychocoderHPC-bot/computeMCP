@@ -493,6 +493,15 @@ semantic versioning.
 
 ### Fixed
 
+- Live-stack test fixtures exclude plaintext bearer tokens from dataclass
+  reprs, `run.sh` recursively redacts configured token values from
+  `pytest.log`, `pytest.xml` and all collected diagnostics before upload, and
+  the gateway process environment no longer receives plaintext token
+  variables. Docker protected host identity handling now fails closed on broad
+  or foreign identity directories, symlinks and writable-layer overlap, with
+  hermetic generation, permission, regeneration, concurrency and mount/env
+  wiring tests; live-stack port allocation is globally unique and cleanup
+  remains best-effort with `set +e`.
 - MCP job tools (`computeMCP_job_status`, `computeMCP_job_wait`,
   `computeMCP_job_stop`) now translate the CLI-oriented
   `RuntimeError("job not found")` from `GatewayClient.job_request` into a
@@ -894,9 +903,12 @@ semantic versioning.
 - Scheduler checks use fixed helper argv/templates and a clean environment;
   there is no fallback from a failed or unsupported test to live submission and
   no native binary fallback in the shim.
-- All scheduler, parser and site-default validation in this repository uses
-  fake Slurm fixtures and temporary state. Site-dependent checks are
-  fake-tested only and require the operator checklist before enablement.
+- In the hermetic repository suite, all scheduler, parser and site-default
+  validation uses fake Slurm fixtures and temporary state. Site-dependent
+  checks are fake-tested only in that suite and require the operator checklist
+  before enablement; the GitHub-hosted live-stack workflow adds real
+  single-host localhost coverage (see
+  [docs/live-stack-testing.md](docs/live-stack-testing.md)).
 
 ### Rollback
 

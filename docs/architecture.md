@@ -932,8 +932,11 @@ layout/manifest/account/root/home isolation, queue-limit preview and writer
 behavior, schema-3/schema-4 replay and recovery, job-release and unsent-intent
 semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
-stdout/stderr separation and build manifest v2/protected host identity. All
-scheduler and Apptainer checks use fake executables, synthetic keys and
-temporary state; site-dependent checks are fake-tested only. See
+stdout/stderr separation and build manifest v2/protected host identity. The
+hermetic offline suite uses fake executables, synthetic keys and temporary
+state; in that suite site-dependent checks are fake-tested only. The
+GitHub-hosted live-stack workflow adds real single-host Slurm,
+MariaDB/`slurmdbd`, Munge, Docker/Apptainer and localhost SSH route coverage
+(see [live-stack-testing.md](live-stack-testing.md)). See
 [slurm-managed-queues.md](slurm-managed-queues.md) and
 [config-v2.md](config-v2.md).

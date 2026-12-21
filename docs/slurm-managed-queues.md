@@ -13,9 +13,13 @@ key-by-key reference is in [configuration.md](configuration.md). Operator
 procedures are in [operations.md](operations.md).
 
 All examples are synthetic. Do not copy placeholder paths, tokens or
-fingerprints into production. No test in this repository contacts a real
-scheduler: **site-dependent checks are fake-tested only** and must be verified
-by the site operator before any grant or queue is enabled. See
+fingerprints into production. The hermetic offline suite contacts no real
+scheduler: **site-dependent checks are fake-tested only** in that suite. The
+GitHub-hosted live-stack workflow exercises a real single-host Slurm,
+MariaDB/`slurmdbd`, Munge, Docker/Apptainer and localhost SSH stack
+([live-stack-testing.md](live-stack-testing.md)), but site-dependent behavior
+must still be verified by the site operator before any grant or queue is
+enabled. See
 [Site checklist and unsupported cases](#site-checklist-and-unsupported-cases).
 
 ## 1. Modes and clean-start schema
@@ -2865,13 +2869,16 @@ Operator-only site checklist, separate from automated tests:
   with accounting, cleanup and cancellation verification. Sites unable to
   enforce isolation remain disabled.
 
-Explicit limitation: **site-dependent checks are fake-tested only**. The
-repository's tests use fake Slurm executables, synthetic fixtures and temporary
-state. They do not contact a live cluster, validate a real Slurm version or
-plugin, verify real accounting visibility, prove site-default syntax, check real
-host-key pins or verify filesystem durability on the production gateway host.
-Those checks remain the site operator's responsibility before enabling any
-queue or grant.
+Explicit limitation of the hermetic offline suite: **site-dependent checks are fake-tested only**. The
+repository's hermetic tests use fake Slurm executables, synthetic fixtures and
+temporary state. They do not contact a live cluster, validate a real Slurm
+version or plugin, verify real accounting visibility, prove site-default
+syntax, check real host-key pins or verify filesystem durability on the
+production gateway host. The GitHub-hosted live-stack workflow provides real
+single-host localhost coverage for Slurm, MariaDB/`slurmdbd`, Munge,
+Docker/Apptainer, SSH routes and config v2
+(see [live-stack-testing.md](live-stack-testing.md)); site-specific checks
+remain the site operator's responsibility before enabling any queue or grant.
 
 Failure modes and unsupported cases:
 
@@ -3062,7 +3069,9 @@ automatic first-key exchange during managed job attach, clean or fakeroot
 downgrade, relaxed host-key checking, native access on Slurm targets, fakeroot
 provisioning on sites without protected identity storage/read-only bind, and
 any raw scheduler/host shell input. Multi-node admission charges all requested
-nodes while container/relay launch remain first-node only. Site-dependent checks
-remain fake-tested only; the site checklist in
+nodes while container/relay launch remain first-node only. In the hermetic
+offline suite site-dependent checks remain fake-tested only; the live-stack
+workflow covers a real single-host localhost stack
+([live-stack-testing.md](live-stack-testing.md)), and the site checklist in
 [config-v2.md](config-v2.md#13-site-checklist-and-limitations) supplements the
 checklist above.

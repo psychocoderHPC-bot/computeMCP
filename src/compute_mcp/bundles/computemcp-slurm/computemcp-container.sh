@@ -2575,10 +2575,10 @@ docker_ensure_host_key() {
     local IDENTITY_DIR KEY_FILE PUBLIC_FILE
     IDENTITY_DIR="$(docker_host_identity_dir)" || return 1
     ensure_safe_dir "$IMAGE_DIR" 700 || return 2
-    ensure_safe_dir "$IDENTITY_DIR" 700 || return 2
     KEY_FILE="$IDENTITY_DIR/ssh_host_ed25519_key"
     PUBLIC_FILE="$KEY_FILE.pub"
-    python3 - "$IDENTITY_DIR" "$KEY_FILE" "$PUBLIC_FILE" <<'PYDOCKERKEY'
+    python3 - "$IMAGE_DIR" "$IDENTITY_DIR" "$KEY_FILE" "$PUBLIC_FILE" \
+        "${WRITABLE_SANDBOX:-}" <<'PYDOCKERKEY'
 import fcntl
 import os
 import stat
@@ -2586,7 +2586,7 @@ import subprocess
 import sys
 import tempfile
 
-identity_dir, key_path, pub_path = sys.argv[1:4]
+image_dir, identity_dir, key_path, pub_path, writable = sys.argv[1:6]
 lock_path = os.path.join(identity_dir, ".ssh_host_key.lock")
 
 
@@ -2608,11 +2608,63 @@ def check(path, mode, label):
         fail("%s has unsafe permissions (expected %s): %s" % (label, oct(mode), path))
 
 
-fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def inside(child, parent):
+    if not parent:
+        return False
+    try:
+        child_real = os.path.realpath(child)
+        parent_real = os.path.realpath(parent)
+        return os.path.commonpath([child_real, parent_real]) == parent_real
+    except ValueError:
+        return False
+
+
+# The protected identity directory must already be private or be created 0700;
+# existing broad/symlinked/foreign directories fail closed instead of chmod.
+try:
+    id_info = os.lstat(identity_dir)
+except FileNotFoundError:
+    try:
+        os.mkdir(identity_dir, 0o700)
+    except FileExistsError:
+        pass
+    try:
+        id_info = os.lstat(identity_dir)
+    except OSError as exc:
+        fail("protected host identity directory is unavailable: %s" % exc)
+except OSError as exc:
+    fail("cannot inspect protected host identity directory: %s" % exc)
+if stat.S_ISLNK(id_info.st_mode):
+    fail("protected host identity directory is a symlink: %s" % identity_dir)
+if not stat.S_ISDIR(id_info.st_mode):
+    fail("protected host identity directory is not a directory: %s" % identity_dir)
+if id_info.st_uid != os.getuid():
+    fail("protected host identity directory is not owned by the current account: %s" % identity_dir)
+if stat.S_IMODE(id_info.st_mode) != 0o700:
+    fail(
+        "protected host identity directory has unsafe permissions "
+        "(expected 0o700): %s" % identity_dir
+    )
+if writable and (inside(identity_dir, writable) or inside(writable, identity_dir)):
+    fail("protected host identity directory overlaps a writable layer: %s" % identity_dir)
+
+try:
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    fail("cannot open Docker host key lock: %s" % exc)
+lock_info = os.fstat(fd)
+if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid():
+    os.close(fd)
+    fail("Docker host key lock is not an owned regular file: %s" % lock_path)
+if stat.S_IMODE(lock_info.st_mode) & 0o077:
+    os.close(fd)
+    fail("Docker host key lock permissions are too broad: %s" % lock_path)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
-    if not os.path.lexists(key_path):
-        stage = tempfile.mkdtemp(prefix=".docker-host-key-", dir=os.path.dirname(identity_dir))
+    if os.path.lexists(key_path):
+        check(key_path, 0o600, "protected Docker host key")
+    else:
+        stage = tempfile.mkdtemp(prefix=".docker-host-key-", dir=image_dir)
         try:
             os.chmod(stage, 0o700)
             staged_key = os.path.join(stage, "ssh_host_ed25519_key")
@@ -2632,7 +2684,7 @@ try:
             for name in os.listdir(stage):
                 os.unlink(os.path.join(stage, name))
             os.rmdir(stage)
-    elif not os.path.lexists(pub_path):
+    if not os.path.lexists(pub_path):
         result = subprocess.run(
             ["ssh-keygen", "-y", "-f", key_path],
             check=True,
@@ -2650,7 +2702,6 @@ try:
                 os.unlink(tmp_name)
     check(key_path, 0o600, "protected Docker host key")
     check(pub_path, 0o644, "protected Docker host public key")
-    os.chmod(pub_path, 0o644)
 finally:
     os.close(fd)
 PYDOCKERKEY

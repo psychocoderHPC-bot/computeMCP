@@ -11,6 +11,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/ci/live_stack/common.sh
 source "${SCRIPT_DIR}/common.sh"
+# common.sh enables errexit; cleanup is best-effort teardown and must continue
+# through individual failures.
+set +e
 
 if [ -f "$LIVE_ENV_FILE" ]; then
     # shellcheck disable=SC1090

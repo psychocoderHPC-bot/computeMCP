@@ -23,6 +23,44 @@ import tempfile
 from pathlib import Path
 
 
+def _ensure_safe_dir(path: Path, mode: int) -> None:
+    raw = str(path)
+    if (
+        not raw.startswith("/")
+        or "\x00" in raw
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+    ):
+        raise SystemExit(f"invalid protected path: {path}")
+    current = Path("/")
+    for part in path.parts[1:]:
+        if part in ("", ".", ".."):
+            raise SystemExit(f"invalid protected path: {path}")
+        current = current / part
+        if os.path.islink(current):
+            raise SystemExit(f"refusing symlink in protected path: {current}")
+        try:
+            os.mkdir(current, mode)
+        except FileExistsError:
+            if os.path.islink(current) or not current.is_dir():
+                raise SystemExit(
+                    f"protected path component is not a directory: {current}"
+                )
+        except OSError as exc:
+            raise SystemExit(f"cannot create protected path {current}: {exc}") from exc
+    os.chmod(path, mode)
+
+
+def _inside(child: Path, parent: Path | None) -> bool:
+    if parent is None:
+        return False
+    try:
+        child_real = os.path.realpath(child)
+        parent_real = os.path.realpath(parent)
+        return os.path.commonpath([child_real, parent_real]) == parent_real
+    except ValueError:
+        return False
+
+
 def _check_regular(path: Path, mode: int, label: str) -> None:
     try:
         info = os.lstat(path)
@@ -53,23 +91,78 @@ def _fingerprint_file(path: Path) -> str:
     return fields[1]
 
 
-def _ensure_docker_host_key(image_dir: Path) -> str:
+def _ensure_docker_host_key(
+    image_dir: Path, writable_sandbox: Path | None = None
+) -> str:
+    _ensure_safe_dir(image_dir, 0o700)
     identity_dir = image_dir / "identity"
-    if os.path.islink(image_dir):
-        raise SystemExit(f"refusing symlinked image directory: {image_dir}")
-    identity_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.islink(identity_dir) or not identity_dir.is_dir():
-        raise SystemExit(f"invalid protected identity directory: {identity_dir}")
-    os.chmod(image_dir, 0o700)
-    os.chmod(identity_dir, 0o700)
+    try:
+        id_info = os.lstat(identity_dir)
+    except FileNotFoundError:
+        try:
+            os.mkdir(identity_dir, 0o700)
+        except FileExistsError:
+            pass
+        try:
+            id_info = os.lstat(identity_dir)
+        except OSError as exc:
+            raise SystemExit(
+                f"protected host identity directory is unavailable: {identity_dir}: {exc}"
+            ) from exc
+    except OSError as exc:
+        raise SystemExit(
+            f"cannot inspect protected host identity directory {identity_dir}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(id_info.st_mode):
+        raise SystemExit(
+            f"protected host identity directory is a symlink: {identity_dir}"
+        )
+    if not stat.S_ISDIR(id_info.st_mode):
+        raise SystemExit(
+            f"protected host identity directory is not a directory: {identity_dir}"
+        )
+    if id_info.st_uid != os.getuid():
+        raise SystemExit(
+            f"protected host identity directory is not owned by the current operator: {identity_dir}"
+        )
+    if stat.S_IMODE(id_info.st_mode) != 0o700:
+        raise SystemExit(
+            "protected host identity directory has unsafe permissions "
+            f"(expected 0700): {identity_dir}"
+        )
+    if writable_sandbox is not None and (
+        _inside(identity_dir, writable_sandbox)
+        or _inside(writable_sandbox, identity_dir)
+    ):
+        raise SystemExit(
+            f"protected host identity directory overlaps a writable layer: {identity_dir}"
+        )
     key_path = identity_dir / "ssh_host_ed25519_key"
     pub_path = identity_dir / "ssh_host_ed25519_key.pub"
     lock_path = identity_dir / ".ssh_host_key.lock"
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        lock_fd = os.open(
+            lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+        )
+    except OSError as exc:
+        raise SystemExit(f"cannot open Docker host key lock {lock_path}: {exc}") from exc
+    try:
+        lock_info = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(lock_info.st_mode)
+            or lock_info.st_uid != os.getuid()
+            or stat.S_IMODE(lock_info.st_mode) & 0o077
+        ):
+            raise SystemExit(
+                f"Docker host key lock is not an owned 0600 regular file: {lock_path}"
+            )
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        if not os.path.lexists(key_path):
-            stage = Path(tempfile.mkdtemp(prefix=".docker-host-key-", dir=image_dir))
+        if os.path.lexists(key_path):
+            _check_regular(key_path, 0o600, "protected Docker host key")
+        else:
+            stage = Path(
+                tempfile.mkdtemp(prefix=".docker-host-key-", dir=image_dir)
+            )
             try:
                 os.chmod(stage, 0o700)
                 staged_key = stage / "ssh_host_ed25519_key"
@@ -101,7 +194,7 @@ def _ensure_docker_host_key(image_dir: Path) -> str:
                 for leftover in stage.iterdir():
                     leftover.unlink()
                 stage.rmdir()
-        elif not os.path.lexists(pub_path):
+        if not os.path.lexists(pub_path):
             result = subprocess.run(
                 ["ssh-keygen", "-y", "-f", str(key_path)],
                 check=True,
@@ -122,7 +215,6 @@ def _ensure_docker_host_key(image_dir: Path) -> str:
         return _fingerprint_file(pub_path)
     finally:
         os.close(lock_fd)
-
 
 def _fingerprint_dropbear(key_path: Path) -> str:
     _check_regular(key_path, 0o600, "protected Apptainer host key")
@@ -229,7 +321,12 @@ def main() -> int:
         return 0
 
     if runtime == "docker":
-        print(_ensure_docker_host_key(image_dir))
+        writable = settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR")
+        print(
+            _ensure_docker_host_key(
+                image_dir, Path(writable) if writable else None
+            )
+        )
         return 0
 
     script = args.bundle_source / "computemcp-container.sh"

@@ -232,21 +232,30 @@ case "$ROUTE_PIN" in
 esac
 log "route host key fingerprint: ${ROUTE_PIN}"
 
-ROUTE_PORT="$(free_tcp_port)"
-GATEWAY_PORT="$(free_tcp_port)"
-while [ "$GATEWAY_PORT" = "$ROUTE_PORT" ]; do
-    GATEWAY_PORT="$(free_tcp_port)"
-done
-SLURMCTLD_PORT="$(free_tcp_port)"
-SLURMD_PORT="$(free_tcp_port)"
-while [ "$SLURMD_PORT" = "$SLURMCTLD_PORT" ] || [ "$SLURMD_PORT" = "$ROUTE_PORT" ] || [ "$SLURMD_PORT" = "$GATEWAY_PORT" ]; do
-    SLURMD_PORT="$(free_tcp_port)"
-done
-SLURMDBD_PORT="$(free_tcp_port)"
-MARIADB_PORT="$(free_tcp_port)"
-while [ "$MARIADB_PORT" = "$SLURMDBD_PORT" ] || [ "$MARIADB_PORT" = "$ROUTE_PORT" ] || [ "$MARIADB_PORT" = "$GATEWAY_PORT" ] || [ "$MARIADB_PORT" = "$SLURMCTLD_PORT" ] || [ "$MARIADB_PORT" = "$SLURMD_PORT" ]; do
-    MARIADB_PORT="$(free_tcp_port)"
-done
+allocate_unique_port() {
+    local candidate used conflict
+    while :; do
+        candidate="$(free_tcp_port)"
+        conflict=0
+        for used in "$@"; do
+            if [ -n "$used" ] && [ "$candidate" = "$used" ]; then
+                conflict=1
+                break
+            fi
+        done
+        if [ "$conflict" -eq 0 ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+}
+
+ROUTE_PORT="$(allocate_unique_port)"
+GATEWAY_PORT="$(allocate_unique_port "$ROUTE_PORT")"
+SLURMCTLD_PORT="$(allocate_unique_port "$ROUTE_PORT" "$GATEWAY_PORT")"
+SLURMD_PORT="$(allocate_unique_port "$ROUTE_PORT" "$GATEWAY_PORT" "$SLURMCTLD_PORT")"
+SLURMDBD_PORT="$(allocate_unique_port "$ROUTE_PORT" "$GATEWAY_PORT" "$SLURMCTLD_PORT" "$SLURMD_PORT")"
+MARIADB_PORT="$(allocate_unique_port "$ROUTE_PORT" "$GATEWAY_PORT" "$SLURMCTLD_PORT" "$SLURMD_PORT" "$SLURMDBD_PORT")"
 
 log "rendering route sshd config and client ssh config"
 sed \
@@ -664,6 +673,9 @@ log "starting computeMCP-gateway on 127.0.0.1:${GATEWAY_PORT}"
 (
     cd "$LIVE_ROOT"
     export COMPUTEMCP_SLURM_CONF="$SLURM_CONF"
+    # The gateway authenticates through the hashed token file; never expose
+    # plaintext bearer tokens in its process environment.
+    unset_live_tokens
     exec nohup "$GATEWAY_BIN" \
         --config "${LIVE_GATEWAY}/config.toml" \
         --state-dir "$LIVE_STATE" \

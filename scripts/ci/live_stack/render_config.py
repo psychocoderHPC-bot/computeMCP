@@ -29,6 +29,35 @@ def token_hash(token: str) -> str:
     return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def atomic_write_private(path: Path, content: str, mode: int = 0o600) -> None:
+    """Create a same-directory temp file with mode 0600 and replace atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    )
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.fchmod(fd, mode)
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def render_config(args: argparse.Namespace) -> str:
     runtime = args.runtime
     if runtime not in ("docker", "apptainer"):
@@ -366,9 +395,7 @@ def main() -> int:
         )
 
     config_text = render_config(args)
-    args.config_file.parent.mkdir(parents=True, exist_ok=True)
-    args.config_file.write_text(config_text, encoding="utf-8")
-    os.chmod(args.config_file, 0o600)
+    atomic_write_private(args.config_file, config_text, 0o600)
 
     tokens: dict[str, str] = {}
     token_lines = [
@@ -381,9 +408,9 @@ def main() -> int:
         token = secrets.token_urlsafe(32)
         tokens[client_id] = token
         token_lines.append(f"{toml_str(client_id)} = {toml_str(token_hash(token))}")
-    args.tokens_file.parent.mkdir(parents=True, exist_ok=True)
-    args.tokens_file.write_text("\n".join(token_lines) + "\n", encoding="utf-8")
-    os.chmod(args.tokens_file, 0o600)
+    atomic_write_private(
+        args.tokens_file, "\n".join(token_lines) + "\n", 0o600
+    )
 
     env_values = {
         "COMPUTEMCP_LIVE_CI": "1",
@@ -415,9 +442,7 @@ def main() -> int:
     ]
     for key in sorted(env_values):
         env_lines.append(f"export {key}={shlex.quote(env_values[key])}")
-    args.env_file.parent.mkdir(parents=True, exist_ok=True)
-    args.env_file.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
-    os.chmod(args.env_file, 0o600)
+    atomic_write_private(args.env_file, "\n".join(env_lines) + "\n", 0o600)
     return 0
 
 

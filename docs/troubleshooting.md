@@ -196,9 +196,12 @@ helper bundle. Full reference: [slurm-managed-queues.md](slurm-managed-queues.md
 | `max-nodes` load fails above 100000, a multi-node request is rejected, or `build-location = "compute"` does not build on compute | `allocation.max-nodes` and request node counts are bounded to 100000 at load and request time and by any configured/queue bound; plan validation without any max-nodes bound retains the 100000 absolute ceiling. On the provisioner path `COMPUTEMCP_MAX_NODES` is the canonical v2 effective queue bound, or explicit `allocation.max-nodes`; with no explicit bound the gateway/helper currently default it to 1, so a multi-node generic-path request can be rejected by the helper. `build-location = "compute"` requires Slurm; without it the helper warns and falls back to building on the login/route node | Lower the configured/requested node count. On a canonical v2 queue set `limits.nodes`; on the generic path set `allocation.max-nodes` explicitly to export a higher ceiling. For a Slurm compute-node build ensure Slurm tools are available on the route; otherwise expect the warned login/route fallback. |
 | Direct container start reports a locked writable sandbox, or a stopped container still holds the lock | A direct v2 start holds the writable lock through a detached lock holder that inherits the open descriptor until the container exits or `stop` runs; login prepare/configure acquire the same lock before any mutation | Run the explicit `stop`/`target-stop` path so the holder exits, or wait for the instance to disappear. Do not delete the lock file while the instance may still be mutating the sandbox. |
 
-All scheduler, parser, site-default and isolation checks in this repository use
-fake Slurm fixtures and temporary state. **Site-dependent checks are
-fake-tested only**. The operator checklist in
+The hermetic repository test suite uses fake Slurm fixtures and temporary
+state. In that hermetic suite **site-dependent checks are fake-tested only**.
+The GitHub-hosted live-stack workflow adds real single-host Slurm,
+MariaDB/`slurmdbd`, Munge, Docker/Apptainer and localhost SSH route coverage
+(see [live-stack-testing.md](live-stack-testing.md)), but does not replace
+site-specific verification. The operator checklist in
 [slurm-managed-queues.md](slurm-managed-queues.md#13-site-checklist-and-unsupported-cases)
 and the config v2 checks in
 [config-v2.md](config-v2.md#13-site-checklist-and-limitations)

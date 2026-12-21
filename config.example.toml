@@ -684,9 +684,11 @@ max-jobs = 1
 #     restore compatible binaries/config only when surviving records are
 #     compatible. Never delete job state or restore a stale quota snapshot over
 #     live jobs; deploy the gateway before installing nested limits or presets.
-#   * Site checklist and unsupported/deferred scope: all site-dependent checks
-#     are fake-tested only; complete the operator site checklist before enabling
-#     any queue or grant. Deferred: arbitrary batch payloads, interactive
+#   * Site checklist and unsupported/deferred scope: in the hermetic offline
+#     suite all site-dependent checks are fake-tested only; the GitHub-hosted
+#     live-stack workflow adds real single-host localhost coverage
+#     (docs/live-stack-testing.md). Complete the operator site checklist before
+#     enabling any queue or grant. Deferred: arbitrary batch payloads, interactive
 #     allocations, containerized job steps, broad configuration inspection and
 #     raw host shell access on managed Slurm targets.
 #

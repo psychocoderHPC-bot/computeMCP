@@ -168,6 +168,16 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 [ -n "$PYTHON_BIN" ] || die "no python interpreter found"
 
+redact_live_tokens() {
+    local root="$LIVE_LOGS"
+    [ -d "$root" ] || return 0
+    if ! "$PYTHON_BIN" "${SCRIPT_DIR}/redact_tokens.py" "$root"; then
+        log "ERROR: token redaction failed; deleting log artifacts to prevent secret leakage"
+        find "$root" -type f -delete 2>/dev/null || true
+        return 1
+    fi
+}
+
 export COMPUTEMCP_LIVE_CI=1
 export COMPUTEMCP_LIVE_RUNTIME="$RUNTIME"
 export COMPUTEMCP_LIVE_HOST_KEY_MODE="$HOST_KEY_MODE"
@@ -184,5 +194,11 @@ rc="${PIPESTATUS[0]}"
 set -e
 
 log "pytest exit code: ${rc}"
+if ! redact_live_tokens; then
+    rc=1
+fi
 collect_diagnostics || true
+if ! redact_live_tokens; then
+    rc=1
+fi
 exit "$rc"

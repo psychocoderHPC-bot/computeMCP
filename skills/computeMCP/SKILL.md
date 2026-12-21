@@ -514,9 +514,11 @@ Safety rules for managed Slurm:
   queue aliases are the only authority.
 - For full permissions, configuration schema, worked examples, rollback and
   site limitations, read
-  [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md). All
-  site-dependent checks are fake-tested only; the operator must complete the
-  site checklist before enabling queues or grants.
+  [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md). In the
+  hermetic offline suite all site-dependent checks are fake-tested only; the
+  GitHub-hosted live-stack workflow adds real single-host localhost coverage
+  ([docs/live-stack-testing.md](../../docs/live-stack-testing.md)). The
+  operator must complete the site checklist before enabling queues or grants.
 
 ### 1.3 Config v2 queue-local environments and access trees
 
@@ -696,7 +698,9 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
 - Config v2 is the only schema; there is no migration tool. Read
   [docs/config-v2.md](../../docs/config-v2.md) for the full v2 schema, clean
   start, rollback, security boundaries, limits and site checklist. All site
-  checks are fake-tested only.
+  checks are fake-tested only in the hermetic offline suite; the live-stack
+  workflow adds real single-host localhost coverage
+  ([docs/live-stack-testing.md](../../docs/live-stack-testing.md)).
 
 ### 1.4 Locked presets, queue limits and native host targets
 
@@ -1268,4 +1272,6 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   environments, access trees, nested queue limits, locked presets, deployment
   paths, build manifest v2 and `build-revision`, protected host identity,
   pending-trust adoption, rollback, security boundaries, limits and site
-  checklist. Site-dependent checks are fake-tested only.
+  checklist. Site-dependent checks are fake-tested only in the hermetic
+  offline suite; the live-stack workflow adds real single-host localhost
+  coverage ([docs/live-stack-testing.md](../../docs/live-stack-testing.md)).

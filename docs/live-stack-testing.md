@@ -31,11 +31,15 @@ concurrency group per pull request/ref, runtime and host-key mode. Each job:
 
 Only the runner-local synthetic state under `/tmp/cmcp-live-*` is used. Tokens
 are generated per run as SHA-256 hashes in a runtime `tokens.toml`; the
-plaintext bearer values are written only to a mode-0600 environment file and
-are never logged or committed. The configured clients include read-only
-`viewer`, quota/concurrency clients, shared-use clients, and an explicit
-`admin = true` `operator` client used only for authorized operator job cleanup
-and shared-job cancellation in live tests.
+plaintext bearer values are written atomically with mode 0600 to an environment
+file and are never logged or committed. The `LiveStack` fixture excludes tokens
+from its dataclass repr, `run.sh` recursively redacts every configured plaintext
+token value from `pytest.log`, `pytest.xml` and all collected diagnostics before
+upload (deleting artifacts instead if redaction fails), and `provision.sh`
+removes token variables from the gateway process environment. The configured
+clients include read-only `viewer`, quota/concurrency clients, shared-use
+clients, and an explicit `admin = true` `operator` client used only for
+authorized operator job cleanup and shared-job cancellation in live tests.
 
 ## Host-key modes
 

@@ -875,9 +875,12 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   cancellation active, drains new-format intents and restores compatible
   binaries/config only when surviving records are compatible. Never delete job
   state or restore a stale quota snapshot over live jobs.
-- All repository tests use fake Slurm fixtures and temporary state.
-  **Site-dependent checks are fake-tested only**; complete the operator site
-  checklist before enabling any queue or grant.
+- The hermetic repository test suite uses fake Slurm fixtures and temporary
+  state. In that suite **site-dependent checks are fake-tested only**; the
+  GitHub-hosted live-stack workflow adds real single-host Docker/Apptainer,
+  Slurm, MariaDB/`slurmdbd`, host-key and MCP coverage
+  ([docs/live-stack-testing.md](docs/live-stack-testing.md)). Complete the
+  operator site checklist before enabling any queue or grant.
 
 ## Config v2: queue-local environments
 
@@ -1375,9 +1378,11 @@ partition.
   migration, so drain the old shared job before rotating them.
   Queue-local environments cannot add permissions, quota, host code, scheduler
   parameters, credentials or a more permissive root mode; native access is an
-  explicit unsandboxed opt-in; drafts never apply themselves. All repository
-  tests are fake-tested only; complete the config v2 site checklist before
-  enabling.
+  explicit unsandboxed opt-in; drafts never apply themselves. Hermetic
+  repository tests are fake-tested only; the live-stack workflow adds real
+  single-host localhost coverage
+  ([docs/live-stack-testing.md](docs/live-stack-testing.md)); complete the
+  config v2 site checklist before enabling.
 
 ## Host-key verification
 

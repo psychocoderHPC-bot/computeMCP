@@ -19,9 +19,14 @@ example is [examples/config-v2.example.toml](../examples/config-v2.example.toml)
 see [slurm-managed-queues.md](slurm-managed-queues.md) for the managed Slurm
 behavior and [configuration.md](configuration.md) for the key reference.
 
-All examples are synthetic. No test contacts a live cluster or scheduler:
-**site-dependent checks are fake-tested only**. The operator must complete the
-site checklist below before enabling v2 queues or grants.
+All examples are synthetic. The hermetic offline test suite contacts no live
+cluster or scheduler: **site-dependent checks are fake-tested only** in that
+suite. The GitHub-hosted live-stack workflow (see
+[live-stack-testing.md](live-stack-testing.md)) additionally exercises a real
+single-host localhost stack with Slurm, MariaDB/`slurmdbd`, Munge, Docker or
+Apptainer, config v2 and MCP workflows, but does not replace the site-specific
+checklist. The operator must complete the site checklist below before enabling
+v2 queues or grants.
 
 ## 1. Version dispatch, includes and ownership
 
@@ -2508,11 +2513,16 @@ Operator-only site validation, separate from repository tests:
   accounting, cleanup and cancellation checks. Sites unable to enforce
   isolation remain disabled.
 
-Explicit limitation: **site-dependent checks are fake-tested only**. Tests use
+Explicit limitation of the hermetic offline suite: **site-dependent checks are fake-tested only**. Tests use
 fake Slurm/Apptainer executables, synthetic keys, temporary roots and isolated
 routes. They do not contact a live cluster, validate a real Slurm/Apptainer
 version or plugin, prove accounting visibility, verify site-default syntax,
-check real host-key pins or prove production filesystem durability.
+check real host-key pins or prove production filesystem durability. The
+separate GitHub-hosted live-stack workflow (`tests_live/`, documented in
+[live-stack-testing.md](live-stack-testing.md)) adds real single-host
+Slurm/MariaDB/`slurmdbd`/Munge/Docker/Apptainer coverage on localhost, but
+site-specific policy, storage and scheduler checks remain the operator's
+responsibility.
 
 Unsupported/deferred at this revision:
 
@@ -2552,9 +2562,11 @@ Unsupported/deferred at this revision:
 
 ## 14. Behavior coverage guidance
 
-Repository tests exercise these behaviors offline with fake schedulers,
-temporary stores, synthetic tokens and deterministic barriers rather than a
-live cluster:
+The hermetic repository tests exercise these behaviors offline with fake
+schedulers, temporary stores, synthetic tokens and deterministic barriers
+rather than a live cluster; the GitHub-hosted live-stack workflow additionally
+covers a real single-host localhost stack (see
+[live-stack-testing.md](live-stack-testing.md)):
 
 - Config v2 loading, includes, recipe precedence, access trees and stubs.
 - Queue-local environment selection, defaults, proportional resources, full and

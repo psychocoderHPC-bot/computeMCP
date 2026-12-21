@@ -12,7 +12,7 @@ import json
 import os
 import tarfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,7 @@ class LiveStack:
     direct_homes: Path
     direct_bundle: Path
     direct_bin: Path
-    tokens: dict[str, str]
+    tokens: dict[str, str] = field(repr=False)
 
     @classmethod
     def from_env(cls) -> "LiveStack":

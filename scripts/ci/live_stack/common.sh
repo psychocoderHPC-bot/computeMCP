@@ -56,6 +56,16 @@ as_route_user() {
         "$@"
 }
 
+unset_live_tokens() {
+    # Remove every plaintext bearer token variable from the current shell
+    # environment without printing or logging any token value.
+    local token_var
+    for token_var in $(compgen -v COMPUTEMCP_LIVE_TOKEN_ 2>/dev/null || true); do
+        [ -n "$token_var" ] || continue
+        unset "$token_var"
+    done
+}
+
 free_tcp_port() {
     python3 - <<'PY'
 import socket
