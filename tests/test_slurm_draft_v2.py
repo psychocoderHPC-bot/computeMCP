@@ -1284,10 +1284,10 @@ async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tm
     rollback_revision = str(load_config(rollback_config).policy_snapshot.revision)
     real_atomic = draft_module._atomic_write_text
 
-    def failing_atomic(path, text, *, mode=0o600):
+    def failing_atomic(path, text, *, mode=0o600, on_replace=None):
         if Path(path) == rollback_config:
             raise OSError("injected write failure")
-        return real_atomic(path, text, mode=mode)
+        return real_atomic(path, text, mode=mode, on_replace=on_replace)
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(draft_module, "_atomic_write_text", failing_atomic)

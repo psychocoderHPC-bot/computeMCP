@@ -432,10 +432,10 @@ def test_d05_installer_recovers_interrupted_stage_and_rolls_back(tmp_path):
 
     real_atomic = draft_module._atomic_write_text
 
-    def failing_atomic(path, text, *, mode=0o600):
+    def failing_atomic(path, text, *, mode=0o600, on_replace=None):
         if Path(path) == config_b:
             raise OSError(errno.EIO, "injected write failure")
-        return real_atomic(path, text, mode=mode)
+        return real_atomic(path, text, mode=mode, on_replace=on_replace)
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(draft_module, "_atomic_write_text", failing_atomic)
@@ -1090,6 +1090,45 @@ def test_installer_apply_fsync_failure_during_restore_removes_fragment(
     )
     assert retry.status == "installed"
     assert "rosi-long" in load_config(config).targets
+
+
+def test_installer_apply_replace_failure_preserves_concurrent_root_edit(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "concurrent-replace"
+    root.mkdir()
+    config = write_config(root)
+    revision = current_revision(config)
+    digest = _sha256_text(FRAGMENT)
+    real_replace = draft_module.os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst) == config:
+            # A concurrent writer applies the expected updated content before
+            # this operation replaces the root; the replace then fails.
+            concurrent = Path(src).read_text(encoding="utf-8")
+            config.write_text(concurrent, encoding="utf-8")
+            raise OSError(errno.EIO, "injected replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module.os, "replace", failing_replace)
+    with pytest.raises(InstallerError) as failed:
+        installer_apply(
+            config,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+            confirm_digest=digest,
+        )
+    assert failed.value.code == "apply_failed"
+    root_text = config.read_text(encoding="utf-8")
+    assert "systems/rosi-long.toml" in root_text
+    assert "rosi-long" in load_config(config).targets
+    notes = failed.value.recovery_notes
+    assert not any("restored from backup" in note for note in notes)
+    assert any("configuration changed concurrently" in note for note in notes)
 
 
 def test_installer_rejects_dangling_symlink_config(tmp_path):

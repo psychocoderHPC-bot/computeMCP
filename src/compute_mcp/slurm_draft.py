@@ -6496,6 +6496,7 @@ def _atomic_write_text_impl(
     *,
     mode: int,
     owner: tuple[int, int] | None,
+    on_replace: Callable[[], None] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     desired_owner = owner
@@ -6532,6 +6533,8 @@ def _atomic_write_text_impl(
             os.chmod(tmp, mode)
         os.replace(tmp, path)
         replaced = True
+        if on_replace is not None:
+            on_replace()
     finally:
         if not replaced:
             with contextlib.suppress(OSError):
@@ -6539,9 +6542,17 @@ def _atomic_write_text_impl(
     _fsync_dir(path.parent)
 
 
-def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    mode: int = 0o600,
+    on_replace: Callable[[], None] | None = None,
+) -> None:
     """Atomically replace ``path``, preserving an existing file's owner."""
-    _atomic_write_text_impl(path, text, mode=mode, owner=None)
+    _atomic_write_text_impl(
+        path, text, mode=mode, owner=None, on_replace=on_replace
+    )
 
 
 def _atomic_write_text_owned(
@@ -6550,8 +6561,11 @@ def _atomic_write_text_owned(
     *,
     mode: int,
     owner: tuple[int, int],
+    on_replace: Callable[[], None] | None = None,
 ) -> None:
-    _atomic_write_text_impl(path, text, mode=mode, owner=owner)
+    _atomic_write_text_impl(
+        path, text, mode=mode, owner=owner, on_replace=on_replace
+    )
 
 
 def _validate_install_paths(
@@ -7498,6 +7512,10 @@ def installer_apply(
         updated_text = str(state["updated_text"])
         destination_existed_before = bool(state["destination_exists"])
         root_replaced = False
+
+        def _mark_root_replaced() -> None:
+            nonlocal root_replaced
+            root_replaced = True
         backup_path = config_path_p.with_name(
             f".{config_path_p.name}.computemcp-backup-{uuid.uuid4().hex[:8]}"
         )
@@ -7530,8 +7548,12 @@ def installer_apply(
                     raise InstallerError(
                         "conflict", "configuration changed concurrently"
                     )
-                _atomic_write_text(config_path_p, updated_text, mode=original_mode)
-                root_replaced = True
+                _atomic_write_text(
+                    config_path_p,
+                    updated_text,
+                    mode=original_mode,
+                    on_replace=_mark_root_replaced,
+                )
                 if config_path_p.read_text(encoding="utf-8") != updated_text:
                     raise InstallerError(
                         "conflict", "configuration changed concurrently"
@@ -7605,7 +7627,7 @@ def installer_apply(
             else:
                 if current_now == original_text:
                     notes.append("configuration was not modified")
-                elif current_now == updated_text:
+                elif root_replaced and current_now == updated_text:
                     try:
                         _atomic_write_text(
                             config_path_p, original_text, mode=original_mode

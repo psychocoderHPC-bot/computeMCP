@@ -991,10 +991,10 @@ async def test_d05_installer_preview_apply_redaction_invalid_include_symlink_con
             original_bytes = int_cfg.read_bytes()
             real_atomic = draft_module._atomic_write_text
 
-            def failing_atomic(path, text, *, mode=0o600):
+            def failing_atomic(path, text, *, mode=0o600, on_replace=None):
                 if Path(path) == int_cfg:
                     raise OSError(struct.error("injected write failure"))
-                return real_atomic(path, text, mode=mode)
+                return real_atomic(path, text, mode=mode, on_replace=on_replace)
 
             monkeypatch.setattr(
                 draft_module, "_atomic_write_text", failing_atomic
