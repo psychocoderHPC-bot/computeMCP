@@ -1108,6 +1108,21 @@ class Multiplexer:
                 f"{self._outgoing_version()}"
             )
             return
+        if (
+            frame.type in (
+                FrameType.OPEN,
+                FrameType.OPEN_OK,
+                FrameType.OPEN_ERR,
+                FrameType.CREDIT,
+                FrameType.PING,
+                FrameType.PONG,
+            )
+            and frame.stream_id != CONTROL_STREAM_ID
+        ):
+            await self._fail_connection(
+                f"{frame.type.name} on a non-control stream"
+            )
+            return
         limit = (
             self._max_data_frame
             if frame.type is FrameType.DATA

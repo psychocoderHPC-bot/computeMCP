@@ -1459,6 +1459,122 @@ async def test_slm2_all_node_state_suffixes_projection_and_capacity_parity(
     assert page.zero_capacity is False
 
 
+async def test_job_scoped_cache_invalidates_when_record_terminalizes(
+    tmp_path,
+):
+    now = _epoch("2026-12-17T12:20:00Z")
+    created = _epoch("2026-12-17T11:58:00Z")
+    terminal_at = _epoch("2026-12-17T12:15:00Z")
+    holder: list[dict] = []
+    env = make_service(
+        tmp_path / "job-cache-mutable",
+        snapshot=_snapshot(),
+        transport=StubTransport(lambda t, r: result(list(holder))),
+    )
+    active_rec = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="712",
+        partition="gpu",
+        queue="long",
+        state="ready",
+        created_at=created,
+        terminal_at=None,
+        request_id="inspect-cache-mutable",
+    )
+    holder[:] = [
+        _parsed_sacct_row(active_rec, state="RUNNING", end="Unknown")
+    ]
+    first = await env.service.inspect(
+        env.snapshot,
+        "A",
+        "rosi",
+        "accounting",
+        job_id=active_rec.job_id,
+        now=now,
+    )
+    assert first.unavailable is False
+    assert first.stale is False
+    assert first.rows[0]["state"] == "RUNNING"
+    calls = len(env.transport.calls)
+
+    terminal_rec = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="712",
+        partition="gpu",
+        queue="long",
+        state="terminal",
+        created_at=created,
+        terminal_at=terminal_at,
+        scheduler_state="COMPLETED",
+        request_id="inspect-cache-mutable",
+    )
+    holder[:] = [
+        _parsed_sacct_row(
+            terminal_rec,
+            state="COMPLETED",
+            submit="2026-12-17T11:59:00",
+            start="2026-12-17T12:00:00",
+            end="2026-12-17T12:15:00",
+        )
+    ]
+    second = await env.service.inspect(
+        env.snapshot,
+        "A",
+        "rosi",
+        "accounting",
+        job_id=terminal_rec.job_id,
+        now=now,
+    )
+    assert len(env.transport.calls) == calls + 1
+    assert second.unavailable is False
+    assert second.stale is False
+    assert second.rows[0]["state"] == "COMPLETED"
+    assert second.rows[0]["end"] == "2026-12-17T12:15:00Z"
+
+    # Diagnose uses the same mutable record fingerprint.
+    diag_active = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="713",
+        partition="gpu",
+        queue="long",
+        state="ready",
+        created_at=created,
+        terminal_at=None,
+        request_id="inspect-cache-diag",
+    )
+    holder[:] = [
+        managed_job(diag_active, state="RUNNING", reason="None")
+    ]
+    diag_first = await env.service.diagnose(
+        env.snapshot, diag_active, now=now
+    )
+    assert diag_first["state"] == "RUNNING"
+    assert diag_first["stale"] is False
+    calls = len(env.transport.calls)
+    diag_terminal = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="713",
+        partition="gpu",
+        queue="long",
+        state="terminal",
+        created_at=created,
+        terminal_at=terminal_at,
+        scheduler_state="COMPLETED",
+        request_id="inspect-cache-diag",
+    )
+    holder[:] = []
+    diag_second = await env.service.diagnose(
+        env.snapshot, diag_terminal, now=now
+    )
+    assert diag_second["state"] == "COMPLETED", diag_second
+    assert diag_second["stale"] is False
+    assert len(env.transport.calls) == calls + 1, diag_second
+
+
 async def test_slm2_allocated_plus_and_planned_nodes_keep_capacity(
     tmp_path,
 ):

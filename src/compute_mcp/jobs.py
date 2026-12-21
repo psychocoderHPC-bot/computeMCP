@@ -1676,8 +1676,11 @@ def parse_scheduler_timestamp(value: object) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-        return number if math.isfinite(number) else None
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return number if math.isfinite(number) and number >= 0.0 else None
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -1688,9 +1691,9 @@ def parse_scheduler_timestamp(value: object) -> float | None:
     if re.match(r"^[+-]?[0-9]+(?:\.[0-9]+)?$", text):
         try:
             number = float(text)
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
-        return number if math.isfinite(number) else None
+        return number if math.isfinite(number) and number >= 0.0 else None
     iso = text
     if iso.endswith(("Z", "z")):
         iso = iso[:-1] + "+00:00"
@@ -1704,7 +1707,7 @@ def parse_scheduler_timestamp(value: object) -> float | None:
         timestamp = parsed.timestamp()
     except (OverflowError, OSError, ValueError):
         return None
-    return timestamp if math.isfinite(timestamp) else None
+    return timestamp if math.isfinite(timestamp) and timestamp >= 0.0 else None
 
 
 def accounting_cancelled_before_start(state: object) -> bool:
@@ -1739,7 +1742,11 @@ def _record_timestamp(record: JobRecord, name: str) -> float | None:
     value = getattr(record, name, None)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0.0 else None
 
 
 def accounting_interval_matches(
@@ -2190,7 +2197,7 @@ def _owner_bucket_for(snapshot: Any, principal: str, kind: str) -> str:
     return principal
 
 
-def _resource_values(resources: Any) -> dict[str, int] | None:
+def _resource_totals(resources: Any) -> dict[str, int] | None:
     if resources is None:
         return None
     values: dict[str, int] = {}
@@ -2199,7 +2206,12 @@ def _resource_values(resources: Any) -> dict[str, int] | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         values[name] = value
-    if values["nodes"] < 1:
+    return values
+
+
+def _resource_values(resources: Any) -> dict[str, int] | None:
+    values = _resource_totals(resources)
+    if values is None or values["nodes"] < 1:
         return None
     return values
 
@@ -2698,10 +2710,12 @@ def _usage_of(records: Iterable[JobRecord]) -> dict[str, int]:
         "memory_mib": 0,
     }
     for record in records:
-        values = _resource_values(record.resources)
+        # Every active pool record occupies an active-job slot even when its
+        # schema-valid resource vector charges zero nodes, matching preview.
+        usage["active_jobs"] += 1
+        values = _resource_totals(record.resources)
         if values is None:
             continue
-        usage["active_jobs"] += 1
         for name in ("nodes", "gpus", "cpus", "memory_mib"):
             usage[name] += values[name]
     return usage
@@ -4746,7 +4760,7 @@ class JobStore:
                     if record.target in pool_members:
                         if (
                             record.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
-                            or record.resources is None
+                            or _resource_totals(record.resources) is None
                             or record.pool_id != pool_id
                             or record.environment is None
                         ):
@@ -4757,7 +4771,7 @@ class JobStore:
                     elif record.pool_id == pool_id:
                         if (
                             record.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
-                            or record.resources is None
+                            or _resource_totals(record.resources) is None
                             or record.environment is None
                         ):
                             return Admission(
@@ -5581,14 +5595,20 @@ class JobStore:
                 record.resolved_slurm_job_ids = tuple(
                     item for item in all_ids if item in resolved
                 )
-                record.state = SUBMISSION_UNKNOWN
+                if record.state == STOPPING:
+                    # A conflicting ack must not clobber an explicit stop:
+                    # keep STOPPING/CANCELLING so reconciliation can only
+                    # release it through authoritative terminal evidence.
+                    record.scheduler_state = "CANCELLING"
+                else:
+                    record.state = SUBMISSION_UNKNOWN
+                    record.scheduler_state = None
+                    record.scheduler_status = None
+                    record.scheduler_code = None
                 record.charged = True
                 record.uncertainty_code = "scheduler_id_conflict"
                 record.terminal_reason = None
                 record.terminal_at = None
-                record.scheduler_state = None
-                record.scheduler_status = None
-                record.scheduler_code = None
                 record.updated_at = when
                 record.revision += 1
                 scheduler_payload = {

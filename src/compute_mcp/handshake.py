@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -51,7 +52,17 @@ def _build_gateway_url(args: argparse.Namespace) -> str:
 def _parse_system(value: str | None) -> list[str]:
     if not value:
         return []
-    return [item.strip() for item in value.replace(" ", "").split(",") if item.strip()]
+    targets: list[str] = []
+    for raw in value.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if any(ch.isspace() for ch in item):
+            raise HandshakeError(
+                f"invalid --system value {item!r}: target names must not contain whitespace"
+            )
+        targets.append(item)
+    return targets
 
 
 def _validate_system_targets(targets: list[str]) -> list[str]:
@@ -98,6 +109,8 @@ async def _request_enrollment(
                         f"{body[:300]}"
                     )
                 return json.loads(body)
+    except asyncio.TimeoutError as exc:
+        raise HandshakeError(f"timed out contacting gateway at {base}: {exc}") from exc
     except aiohttp.ClientError as exc:
         raise HandshakeError(f"cannot reach gateway at {base}: {exc}") from exc
 
@@ -105,15 +118,19 @@ async def _request_enrollment(
 async def _poll(
     base: str, request_id: str, secret: str, timeout: float, interval: float
 ) -> dict:
-    deadline = asyncio.get_event_loop().time() + timeout
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     headers = {"X-Enroll-Secret": secret}
     while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise HandshakeError("timed out waiting for approval")
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(
                     f"{base}/v1/enroll/{request_id}",
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=30),
+                    timeout=aiohttp.ClientTimeout(total=min(30.0, remaining)),
                 ) as response:
                     body = await response.text()
                     if response.status == 404:
@@ -123,16 +140,17 @@ async def _poll(
                             f"gateway poll failed ({response.status}): {body[:200]}"
                         )
                     data = json.loads(body)
-        except aiohttp.ClientError:
-            # Transient network hiccup while waiting; keep polling.
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            # Transient network hiccup/timeout while waiting; keep polling.
             data = {"status": "pending"}
         status = data.get("status")
         if status != "pending":
             return data
-        if asyncio.get_event_loop().time() >= deadline:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
             raise HandshakeError("timed out waiting for approval")
-        print(".", end="", flush=True)
-        await asyncio.sleep(interval)
+        print(".", end="", flush=True, file=sys.stderr)
+        await asyncio.sleep(min(interval, remaining))
 
 
 def _render_env_file(url: str, token: str) -> str:
@@ -153,6 +171,14 @@ def _write_env_file(path: Path, content: str) -> None:
     """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and stat.S_ISLNK(existing.st_mode):
+            raise HandshakeError(
+                f"refusing to write env file through symlink {path}"
+            )
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
         )
@@ -181,24 +207,31 @@ def _write_env_file(path: Path, content: str) -> None:
 def _update_bashrc(bashrc: Path, *, source_file: Path | None, url: str, token: str) -> None:
     """Idempotently write the exports (or a source line) between markers."""
     if source_file is not None:
-        body = f'[ -r "{source_file}" ] && . "{source_file}"'
+        source_file = source_file.expanduser().resolve()
+        quoted = shlex.quote(str(source_file))
+        body = f"[ -r {quoted} ] && . {quoted}"
     else:
         body = (
             f"export COMPUTEMCP_GATEWAY={json.dumps(url)}\n"
             f"export COMPUTEMCP_TOKEN={json.dumps(token)}"
         )
     block = f"{BEGIN_MARK}\n{body}\n{END_MARK}"
-    text = bashrc.read_text() if bashrc.exists() else ""
-    pattern = re.compile(
-        re.escape(BEGIN_MARK) + r".*?" + re.escape(END_MARK), re.DOTALL
-    )
-    if pattern.search(text):
-        text = pattern.sub(block, text)
-    else:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += block + "\n"
-    bashrc.write_text(text)
+    try:
+        text = bashrc.read_text() if bashrc.exists() else ""
+        pattern = re.compile(
+            re.escape(BEGIN_MARK) + r".*?" + re.escape(END_MARK), re.DOTALL
+        )
+        if pattern.search(text):
+            text = pattern.sub(lambda _match: block, text)
+        else:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += block + "\n"
+        bashrc.write_text(text)
+    except OSError as exc:
+        raise HandshakeError(
+            f"cannot update shell file {bashrc}: {exc}"
+        ) from exc
 
 
 def _mcp_snippet(url: str, token: str) -> str:
@@ -255,8 +288,8 @@ async def _run(args: argparse.Namespace) -> int:
     base = _build_gateway_url(args)
     targets = _validate_system_targets(_parse_system(args.system))
 
-    print(f"Requesting access to {base} as client {args.client_id!r}")
-    print(f"targets: {', '.join(targets) or '(empty - no systems)'}")
+    print(f"Requesting access to {base} as client {args.client_id!r}", file=sys.stderr)
+    print(f"targets: {', '.join(targets) or '(empty - no systems)'}", file=sys.stderr)
     created = await _request_enrollment(base, args.client_id, targets, args.label, 30.0)
     request_id = created["request_id"]
     secret = created["poll_secret"]
@@ -280,31 +313,37 @@ async def _run(args: argparse.Namespace) -> int:
         "\nWaiting for approval ",
         end="",
         flush=True,
+        file=sys.stderr,
     )
     result = await _poll(base, request_id, secret, args.timeout, args.poll_interval)
 
     status = result.get("status")
     if status == "denied":
-        print("\nrequest denied by the operator.")
+        print("\nrequest denied by the operator.", file=sys.stderr)
         return 2
     if status != "approved":
-        print(f"\nunexpected status: {status}")
+        print(f"\nunexpected status: {status}", file=sys.stderr)
         return 1
 
     token = result.get("token")
     if not token:
-        print("\napproval returned no token (already collected?).")
+        print("\napproval returned no token (already collected?).", file=sys.stderr)
         return 1
     client_id = result.get("client_id", args.client_id)
-    print(f"\nApproved. Token for client {client_id!r} received.")
+    print(f"\nApproved. Token for client {client_id!r} received.", file=sys.stderr)
 
     source_file = None
     if not args.no_write:
         if args.env_file is not None:
-            source_file = args.env_file
-            _write_env_file(source_file, _render_env_file(base, token))
+            env_path = Path(os.path.abspath(args.env_file.expanduser()))
+            _write_env_file(env_path, _render_env_file(base, token))
+            source_file = env_path.resolve()
         _update_bashrc(args.bashrc, source_file=source_file, url=base, token=token)
-        print(f"Updated {args.bashrc}" + (f" (sourcing {source_file})" if source_file else ""))
+        print(
+            f"Updated {args.bashrc}"
+            + (f" (sourcing {source_file})" if source_file else ""),
+            file=sys.stderr,
+        )
 
     if args.json:
         print(json.dumps({"status": "approved", "client_id": client_id,
