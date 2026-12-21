@@ -8286,18 +8286,17 @@ class Gateway:
                     )
                 except (ConfigError, ValueError, OSError) as exc:
                     if pin_file is not None:
-                        current = (
-                            pin_file.read_bytes()
-                            if pin_file.exists()
-                            else None
-                        )
                         with contextlib.suppress(Exception):
+                            # The pin writer failed before committing (or while
+                            # validating) and holds no post-write snapshot.
+                            # Passing None makes restore preserve concurrent
+                            # edits instead of reverting to stale bytes.
                             self._restore_queue_environment_pin_file(
                                 pin_file,
                                 pin_keys,
                                 normalized,
                                 original_pin_bytes,
-                                current,
+                                None,
                                 config_path=(
                                     Path(self.config.config_path)
                                     if self.config.config_path
@@ -8349,6 +8348,11 @@ class Gateway:
                                 normalized,
                                 original_pin_bytes,
                                 post_pin_bytes,
+                                config_path=(
+                                    Path(self.config.config_path)
+                                    if self.config.config_path
+                                    else None
+                                ),
                             )
                     await self._restore_host_key_rollback_config(
                         name, previous_config
