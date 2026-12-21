@@ -939,3 +939,102 @@ def test_installer_preserves_ownership_and_rejects_foreign_owner(tmp_path, monke
     assert foreign.value.code == "unsafe_permissions"
     assert "owned" in foreign.value.safe_message
     assert foreign_config.read_bytes() == before
+
+
+def test_installer_existing_destination_rejects_gid_owner_mismatch(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "gid-owner"
+    root.mkdir()
+    config_path = write_config(root)
+    revision = current_revision(config_path)
+    digest = _sha256_text(FRAGMENT)
+    applied = installer_apply(
+        config_path,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=digest,
+    )
+    assert applied.status == "installed"
+    destination = root / "systems" / "rosi-long.toml"
+    before_config = config_path.read_bytes()
+    before_destination = destination.read_bytes()
+    real_stat = Path.stat
+
+    def altered_stat(self, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self == destination:
+            values = list(st)
+            values[5] = st.st_gid + 1
+            return os.stat_result(values)
+        return st
+
+    monkeypatch.setattr(Path, "stat", altered_stat)
+    with pytest.raises(InstallerError) as preview_mismatch:
+        installer_preview(
+            config_path,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=applied.config_revision_after,
+        )
+    assert preview_mismatch.value.code == "unsafe_permissions"
+    assert "owned" in preview_mismatch.value.safe_message
+    with pytest.raises(InstallerError) as apply_mismatch:
+        installer_apply(
+            config_path,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=applied.config_revision_after,
+            confirm_digest=digest,
+        )
+    assert apply_mismatch.value.code == "unsafe_permissions"
+    assert config_path.read_bytes() == before_config
+    assert destination.read_bytes() == before_destination
+
+
+def test_atomic_write_text_cleans_temp_on_replace_failure(tmp_path, monkeypatch):
+    import compute_mcp.slurm_draft as draft_module
+
+    target = tmp_path / "config.toml"
+    target.write_text("old\n", encoding="utf-8")
+    target.chmod(0o600)
+    real_replace = draft_module.os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst) == target:
+            raise OSError(errno.EIO, "injected replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(draft_module.os, "replace", failing_replace)
+    with pytest.raises(OSError):
+        draft_module._atomic_write_text(target, "new\n")
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert list(tmp_path.glob(".config.toml.tmp-*")) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml"]
+
+
+def test_atomic_write_text_cleans_temp_on_close_failure(tmp_path, monkeypatch):
+    import compute_mcp.slurm_draft as draft_module
+
+    target = tmp_path / "config.toml"
+    target.write_text("old\n", encoding="utf-8")
+    target.chmod(0o600)
+    real_close = os.close
+    failed = {"done": False}
+
+    def failing_close(fd):
+        if not failed["done"]:
+            failed["done"] = True
+            real_close(fd)
+            raise OSError(errno.EIO, "injected close failure")
+        return real_close(fd)
+
+    monkeypatch.setattr(draft_module.os, "close", failing_close)
+    with pytest.raises(OSError):
+        draft_module._atomic_write_text(target, "new\n")
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert list(tmp_path.glob(".config.toml.tmp-*")) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml"]

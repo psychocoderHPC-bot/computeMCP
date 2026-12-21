@@ -6504,27 +6504,33 @@ def _atomic_write_text_impl(
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
     data = text.encode("utf-8")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    replaced = False
     try:
-        if desired_owner is not None:
-            try:
-                os.fchown(fd, desired_owner[0], desired_owner[1])
-            except OSError:
-                st = os.fstat(fd)
-                if (st.st_uid, st.st_gid) != desired_owner:
-                    raise
-            os.fchmod(fd, mode)
-        _write_all(fd, data)
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
+        try:
+            if desired_owner is not None:
+                try:
+                    os.fchown(fd, desired_owner[0], desired_owner[1])
+                except OSError:
+                    st = os.fstat(fd)
+                    if (st.st_uid, st.st_gid) != desired_owner:
+                        raise
+                os.fchmod(fd, mode)
+            _write_all(fd, data)
+            os.fsync(fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        else:
+            os.close(fd)
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    else:
-        os.close(fd)
-    with contextlib.suppress(OSError):
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
     _fsync_dir(path.parent)
 
 
@@ -6572,6 +6578,7 @@ def _validate_install_paths(
                 "configuration file must be owned by the current user",
             )
         config_owner_uid = config_stat.st_uid
+        config_owner_gid = config_stat.st_gid
     except OSError as exc:
         raise InstallerError("invalid_config", "configuration file is unreadable") from exc
     try:
@@ -6661,7 +6668,10 @@ def _validate_install_paths(
                         "unsafe_permissions",
                         "destination file must not be group- or world-writable",
                     )
-                if dest_stat.st_uid != config_owner_uid:
+                if (dest_stat.st_uid, dest_stat.st_gid) != (
+                    config_owner_uid,
+                    config_owner_gid,
+                ):
                     raise InstallerError(
                         "unsafe_permissions",
                         "destination file must be owned by the configuration owner",
@@ -7206,12 +7216,21 @@ def _prepare_install_state(
                 "invalid_include_path", "destination is not a regular file"
             )
         try:
-            mode = destination.stat().st_mode
+            dest_stat = destination.stat()
+            config_stat = config_path.stat()
         except OSError as exc:
             raise InstallerError(
                 "invalid_include_path", "destination is unreadable"
             ) from exc
-        if mode & 0o022:
+        if (dest_stat.st_uid, dest_stat.st_gid) != (
+            config_stat.st_uid,
+            config_stat.st_gid,
+        ):
+            raise InstallerError(
+                "unsafe_permissions",
+                "destination file must be owned by the configuration owner",
+            )
+        if dest_stat.st_mode & 0o022:
             raise InstallerError(
                 "unsafe_permissions",
                 "destination file must not be group- or world-writable",
