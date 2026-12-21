@@ -169,6 +169,48 @@ _POSIX_RENAME_UNSUPPORTED_ERRNOS = frozenset(
 )
 
 
+async def _path_exists(sftp: Any, path: str) -> bool:
+    lstat_fn = getattr(sftp, "lstat", None) or getattr(sftp, "stat", None)
+    if lstat_fn is None:
+        return False
+    try:
+        await lstat_fn(path)
+    except _MISSING_PATH_ERRORS:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        raise
+    return True
+
+
+async def _plain_rename_overwriting(
+    sftp: Any, source: str, destination: str
+) -> None:
+    """Rename with SFTPv3 semantics, which reject an existing destination.
+
+    Move an existing destination aside first, then rename the source into
+    place.  If the source rename fails the original destination is restored,
+    and the backup is removed only after the replacement succeeded.
+    """
+    if not await _path_exists(sftp, destination):
+        await sftp.rename(source, destination)
+        return
+    directory, base = posixpath.split(destination)
+    backup = posixpath.join(
+        directory,
+        f".{base or 'file'}.computeMCP-replace-{secrets.token_hex(8)}.bak",
+    )
+    await sftp.rename(destination, backup)
+    try:
+        await sftp.rename(source, destination)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await sftp.rename(backup, destination)
+        raise
+    await _remove_quietly(sftp, backup)
+
+
 async def _replace_file(sftp: Any, source: str, destination: str) -> None:
     posix_rename = getattr(sftp, "posix_rename", None)
     if posix_rename is not None:
@@ -180,7 +222,7 @@ async def _replace_file(sftp: Any, source: str, destination: str) -> None:
         except OSError as exc:
             if exc.errno not in _POSIX_RENAME_UNSUPPORTED_ERRNOS:
                 raise
-    await sftp.rename(source, destination)
+    await _plain_rename_overwriting(sftp, source, destination)
 
 
 async def upload(

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import stat as stat_module
 
@@ -165,9 +166,18 @@ class FakeSFTP:
         self.calls.append(("rmtree", path))
 
     async def rename(self, source, destination):
+        # SFTPv3 standard rename (flags=0) refuses an existing destination.
         self.calls.append(("rename", source, destination))
+        if (
+            destination in self.files
+            or destination in self.entries
+            or destination in self.symlinks
+        ):
+            raise asyncssh.SFTPFailure("File exists")
         if source in self.files:
             self.files[destination] = self.files.pop(source)
+        elif source in self.symlinks:
+            self.symlinks[destination] = self.symlinks.pop(source)
         else:
             raise asyncssh.SFTPNoSuchFile(source)
 
@@ -946,3 +956,66 @@ async def test_sftpv3_upload_falls_back_to_plain_rename():
         for call in sftp.calls
     )
     assert not any(".computeMCP-upload-" in path for path in sftp.files)
+
+
+async def test_sftpv3_upload_replaces_existing_destination():
+    """Plain SFTPv3 rename cannot overwrite, so fallback moves dest aside."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old-payload"
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    result = await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert result["written"] == 3
+    assert sftp.files == {"/uploaded": b"new"}
+    backup_renames = [
+        call for call in sftp.calls
+        if call[0] == "rename" and call[1] == "/uploaded"
+    ]
+    assert len(backup_renames) == 1
+    assert backup_renames[0][2].endswith(".bak")
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+    assert not any(".computeMCP-replace-" in path for path in sftp.files)
+
+
+@pytest.mark.parametrize("errno_name", ["ENOSYS", "EOPNOTSUPP", "ENOTSUP"])
+async def test_upload_falls_back_on_unsupported_posix_rename_errno(errno_name):
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old"
+    code = getattr(errno, errno_name)
+
+    async def unsupported_posix_rename(source, destination):
+        raise OSError(code, "unsupported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    result = await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert result["written"] == 3
+    assert sftp.files == {"/uploaded": b"new"}
+
+
+async def test_upload_reraises_unrelated_posix_rename_oserror():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old"
+
+    async def denied_posix_rename(source, destination):
+        raise OSError(errno.EACCES, "denied")
+
+    sftp.posix_rename = denied_posix_rename
+
+    with pytest.raises(SSHError) as info:
+        await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert "denied" in str(info.value)
+    assert sftp.files == {"/uploaded": b"old"}
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+    assert not any(call[0] == "rename" for call in sftp.calls)
