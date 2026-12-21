@@ -691,21 +691,21 @@ PY
 install_authorized_key() {
     [ -n "${COMPUTEMCP_SSH_PUBLIC_KEY:-}" ] || {
         echo 'COMPUTEMCP_SSH_PUBLIC_KEY is required to install the SSH key.' >&2
-        exit 1
+        return 1
     }
     local AUTH="$HOST_HOME/.ssh/authorized_keys" KEY="$COMPUTEMCP_SSH_PUBLIC_KEY"
-    mkdir -p "$HOST_HOME"
-    chmod 700 "$HOST_HOME"
-    install -d -m 700 "$HOST_HOME/.ssh"
+    mkdir -p "$HOST_HOME" || return $?
+    chmod 700 "$HOST_HOME" || return $?
+    install -d -m 700 "$HOST_HOME/.ssh" || return $?
     if [ -e "$AUTH" ] && ! cmp -s "$AUTH" <(printf '%s\n' "$KEY"); then
         local BACKUP
-        BACKUP="$(mktemp "$HOST_HOME/.ssh/authorized_keys.backup.XXXXXX")"
-        cp -- "$AUTH" "$BACKUP"
-        chmod 600 "$BACKUP"
+        BACKUP="$(mktemp "$HOST_HOME/.ssh/authorized_keys.backup.XXXXXX")" || return $?
+        cp -- "$AUTH" "$BACKUP" || return $?
+        chmod 600 "$BACKUP" || return $?
         echo "Previous authorized_keys backed up to $BACKUP" >&2
     fi
-    printf '%s\n' "$KEY" > "$AUTH"
-    chmod 600 "$AUTH"
+    printf '%s\n' "$KEY" > "$AUTH" || return $?
+    chmod 600 "$AUTH" || return $?
 }
 
 # ---------------------------------------------------------------------------
@@ -939,9 +939,10 @@ DEF
 }
 
 apptainer_configure() {
-    command -v apptainer >/dev/null
-    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
-    command -v python3 >/dev/null
+    command -v apptainer >/dev/null || return 1
+    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; return 1; }
+    command -v python3 >/dev/null || return 1
+    local CONFIGURE_STATUS=0
     # Edit the actual sandbox files, not Apptainer's runtime /etc/passwd mount.
     # No host account files are changed. Existing Ubuntu UID/GID are retained.
     # The pre-existing ``ubuntu`` account is renamed to the gateway's login
@@ -951,7 +952,7 @@ apptainer_configure() {
     # every downstream reference (home, shell, authorized_keys, startscript)
     # follows the renamed account.  The emitted account line goes to stderr so
     # the helper keeps stdout clean for the gateway's ENDPOINT parse.
-    python3 - "$SANDBOX" "$CONTAINER_PORT" "$SSH_USER" >&2 <<'CONFIGURE'
+    python3 - "$SANDBOX" "$CONTAINER_PORT" "$SSH_USER" >&2 <<'CONFIGURE' || CONFIGURE_STATUS=$?
 import os
 import re
 import shutil
@@ -1191,8 +1192,10 @@ exec env -u LD_PRELOAD -u FAKEROOTKEY FAKEROOTDONTTRYCHOWN=1 \\
 ''' % (home,), 0o755)
 print(":".join(account))
 CONFIGURE
-
-    install_authorized_key
+    if [ "$CONFIGURE_STATUS" -ne 0 ]; then
+        return "$CONFIGURE_STATUS"
+    fi
+    install_authorized_key || return $?
     echo "Configured sandbox $SSH_USER account and authorized_keys." >&2
 }
 
@@ -2543,9 +2546,14 @@ try:
             listed = _instance_listed()
             if listed is True:
                 alive = True
-            else:
+            elif listed is False:
                 alive = False
                 runtime_dead = True
+            else:
+                # Runtime pid is gone but the instance list could not be
+                # observed (timeout or non-zero status).  Fail closed and keep
+                # the lock holder alive until stop resolves the state.
+                alive = None
         else:
             listed = _instance_listed()
             if listed is True:
@@ -2749,15 +2757,15 @@ v2_clean_verify_account() {
         fi
     fi
     BIN="$(command -v apptainer || true)"
-    [ -n "$BIN" ] || { echo 'apptainer not found.' >&2; exit 1; }
+    [ -n "$BIN" ] || { echo 'apptainer not found.' >&2; return 1; }
     if ! UID_OUT="$(run_bounded "$BIN" exec --fakeroot --containall "$BASE" /bin/sh -c 'exec id -u "$1"' sh "$SSH_USER" 2>/dev/null)"; then
         echo "Prepared clean image does not support container account '$SSH_USER'." >&2
-        exit 1
+        return 1
     fi
     UID_OUT="$(printf '%s\n' "$UID_OUT" | sed -n '$p' | tr -d '[:space:]')"
     if ! [[ "$UID_OUT" =~ ^[0-9]+$ ]] || [ "$UID_OUT" = 0 ]; then
         echo "Prepared clean image account '$SSH_USER' is not a non-root account." >&2
-        exit 1
+        return 1
     fi
 }
 
@@ -2808,7 +2816,7 @@ v2_clean_configure() {
             echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
             exit 1
         }
-        v2_clean_verify_account "$BASE"
+        v2_clean_verify_account "$BASE" || exit 1
     else
         local STAGE
         STAGE="$(mktemp -d "$ENVIRONMENT_DIR/images/.staging-$GENERATION.XXXXXX")"
@@ -2865,7 +2873,7 @@ v2_clean_start() {
         echo "Clean base digest mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
         exit 1
     fi
-    v2_clean_verify_account "$BASE"
+    v2_clean_verify_account "$BASE" || exit 1
     test -s "$HOST_HOME/.ssh/authorized_keys" || {
         echo "Missing authorized_keys; run configure first." >&2
         exit 1

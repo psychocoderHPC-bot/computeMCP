@@ -114,7 +114,14 @@ def _write_tool(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _make_tools(tmp_path: Path, *, exec_fail: bool = False, build_fail: bool = False):
+def _make_tools(
+    tmp_path: Path,
+    *,
+    exec_fail: bool = False,
+    build_fail: bool = False,
+    configure_fail: bool = False,
+    instance_list_fail: bool = False,
+):
     bindir = tmp_path / "fakebin"
     bindir.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "apptainer.log"
@@ -152,6 +159,9 @@ def _make_tools(tmp_path: Path, *, exec_fail: bool = False, build_fail: bool = F
                 printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
                 printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
                 printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                if [ "{1 if configure_fail else 0}" = 1 ]; then
+                  rm -f "$SANDBOX_DIR/usr/bin/fakeroot"
+                fi
                 if [ "{1 if build_fail else 0}" = 1 ]; then exit 3; fi
                 exit 0 ;;
               exec)
@@ -160,7 +170,7 @@ def _make_tools(tmp_path: Path, *, exec_fail: bool = False, build_fail: bool = F
                 exit 0 ;;
               instance)
                 case "$2" in
-                  list) exit 0 ;;
+                  list) exit {1 if instance_list_fail else 0} ;;
                   start)
                     PORT="$(cat "$COMPUTEMCP_STATE_DIR/runtime/container.port")"
                     nohup python3 "{banner}" "$PORT" >"$COMPUTEMCP_STATE_DIR/runtime/banner.out" 2>&1 </dev/null 9>&- &
@@ -727,6 +737,35 @@ def test_fakeroot_build_failure_is_not_promoted(tmp_path):
     assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
 
 
+def test_fakeroot_configure_failure_is_not_promoted(tmp_path):
+    """A failed apptainer configure in staging removes STAGE and publishes nothing.
+
+    ``v2_fakeroot_prepare`` calls ``apptainer_configure`` inside ``if !``,
+    where bash suppresses errexit for the function body.  A Python config
+    failure must still return non-zero so the caller removes STAGE and never
+    publishes IMAGE_DIR.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path, configure_fail=True)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="configure-fail"
+    )
+    prepared = _prepare(env, tmp_path, "configure-fail")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "Missing executable" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
+
+
 def test_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
     """prepare/configure must take <writable>.lock before touching sandbox/home."""
     path, config, target = _load(tmp_path)
@@ -893,6 +932,63 @@ def test_writable_lock_holder_ignores_container_namespace_pid_file(tmp_path):
         assert released, "holder kept the lock via container-namespace dropbear.pid"
     finally:
         _kill_banner(state)
+
+
+def test_writable_lock_holder_keeps_lock_when_instance_list_unobservable(
+    tmp_path,
+):
+    """A dead runtime pid plus an unobservable instance list must fail closed."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path, instance_list_fail=True)
+    env, _settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="unobservable-lock"
+    )
+    prepared = _prepare(env, tmp_path, "unobservable-lock")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        runtime = state / "runtime"
+        banner_pid = int((runtime / "banner.pid").read_text().strip())
+        with contextlib.suppress(OSError):
+            os.kill(banner_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(banner_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        # Let the holder run several poll intervals with runtime=False and
+        # list=None; it must retain both the lock and the holder pid file.
+        time.sleep(2.5)
+        holder = state / "writable-lock.holder.pid"
+        assert holder.is_file(), "holder exited on an unobservable instance list"
+        os.kill(int(holder.read_text().strip()), 0)
+        with lock_path.open("a+") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        _kill_banner(state)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with lock_path.open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.05)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                break
+    else:
+        raise AssertionError("writable lock was not released after holder stop")
 
 
 def test_apptainer_endpoint_reports_published_ephemeral_port(tmp_path):
@@ -1294,6 +1390,32 @@ def test_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrad
             settings_path=f"{no_digest['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
             managed_job_id="clean-1",
         )
+
+
+def test_clean_account_verify_failure_removes_staging_and_publishes_nothing(
+    tmp_path,
+):
+    """A clean-account verify failure must return so STAGE cleanup still runs."""
+    path, config, target = _load(tmp_path)
+    clean_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path, exec_fail=True)
+    env, _settings, _ = _env_for(
+        target, clean_plan, tmp_path, tools, job_id="clean-verify-fail"
+    )
+    prepared = _prepare(env, tmp_path, "clean-verify-fail")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "does not support container account" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    assert not Path(layout.clean_image_target).exists()
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
 
 
 # -- helper SUBMIT/ATTACH manifest binding & account mismatch -------------

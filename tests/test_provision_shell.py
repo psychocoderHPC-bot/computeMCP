@@ -47,6 +47,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -5138,6 +5139,63 @@ def test_apptainer_configure_creates_missing_account(tmp_path):
     assert (host_home / ".ssh/authorized_keys").is_file()
 
 
+@pytest.mark.parametrize("failure", ["python", "install"])
+def test_apptainer_configure_propagates_failure_in_conditional_context(
+    tmp_path, failure
+):
+    """A configure failure inside ``if !`` must return non-zero.
+
+    Bash disables errexit for a function called in a conditional context, so
+    the trailing success echo used to mask Python or authorized-key install
+    failures.  Exercise the real functions in that exact calling context.
+    """
+    script = CONTAINER.read_text(encoding="utf-8")
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    if failure == "python":
+        (sandbox / "usr/bin/fakeroot").unlink()
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    apptainer_stub = bin_dir / "apptainer"
+    apptainer_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    apptainer_stub.chmod(0o755)
+    if failure == "install":
+        install_stub = bin_dir / "install"
+        install_stub.write_text(
+            "#!/bin/sh\necho 'fake install failure' >&2\nexit 7\n",
+            encoding="utf-8",
+        )
+        install_stub.chmod(0o755)
+    host_home = root / "hosthome"
+    code = (
+        "set -euo pipefail\n"
+        "umask 077\n"
+        + _shell_function(script, "install_authorized_key")
+        + _shell_function(script, "apptainer_configure")
+        + f"SANDBOX={shlex.quote(str(sandbox))}\n"
+        + "CONTAINER_PORT=2222\nSSH_USER=ubuntu\n"
+        + f"HOST_HOME={shlex.quote(str(host_home))}\n"
+        + "export COMPUTEMCP_SSH_PUBLIC_KEY='ssh-ed25519 AAAATEST fixture@test'\n"
+        + "if ! apptainer_configure; then exit 42; fi\n"
+        + "exit 0\n"
+    )
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 42, (
+        result.returncode,
+        result.stdout,
+        result.stderr,
+    )
+    assert "Configured sandbox" not in result.stderr, result.stderr
+
+
 def test_clean_image_digest_pin_mismatch_fails(tmp_path, stubs):
     """An operator-pinned digest aborts on a different clean base."""
     env, _sandbox, _host_home, _log = _apptainer_base_env(
@@ -7159,7 +7217,29 @@ def test_v2_provision_rejects_explicit_state_dir_and_host_home_overlaps(
 
 def _shell_function(script: str, name: str) -> str:
     start = script.index(f"{name}() {{\n")
-    return script[start : script.index("\n}\n", start) + 3]
+    pos = start
+    while True:
+        end = script.index("\n}\n", pos) + 3
+        segment = script[start:end]
+        skip_to = None
+        search_from = 0
+        while True:
+            match = re.search(r"<<'([A-Za-z_][A-Za-z0-9_]*)'", segment[search_from:])
+            if match is None:
+                break
+            tag = match.group(1)
+            opener_end = start + search_from + match.end()
+            line_end = script.find("\n", opener_end)
+            close = script.find("\n" + tag + "\n", line_end)
+            if close == -1:
+                break
+            if close + len(tag) + 2 > end:
+                skip_to = close
+                break
+            search_from = close + len(tag) + 2 - start
+        if skip_to is None:
+            return segment
+        pos = skip_to
 
 
 @pytest.mark.parametrize("value", ["$HOME/store", "~/store"])
