@@ -728,7 +728,12 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 
 * **fakeroot** keeps one persistent writable Apptainer sandbox per target.
   Running fakeroot jobs on one node see packages installed by another, and
-  changes survive job termination.
+  changes survive job termination.  Apptainer `--fakeroot` exports
+  `LD_PRELOAD=libfakeroot-sysv.so` and `FAKEROOT*`; keep them for `apt-get`,
+  `dpkg`, `chown` and other fake-root ownership operations.  Non-root build
+  commands such as parallel `nvcc` or `make -j` can hit a libfakeroot SysV
+  semaphore error (`semop(1)`); clear `LD_PRELOAD` and the `FAKEROOT*`
+  variables for that build command only.
 * **clean** starts an operator-prepared immutable SIF named by
   `COMPUTEMCP_CLEAN_IMAGE`.  The helper records its SHA-256 in
   `state/jobs/<job_id>/image.digest` and prints the digest; the base is never

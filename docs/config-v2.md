@@ -1109,6 +1109,11 @@ explicit local/recipe mode rejects conflicting request overrides.
   guarantee protected storage and the read-only bind must disable fakeroot
   container provisioning; never restore a shared key in a writable layer. The
   The identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
+  Apptainer `--fakeroot` exports `LD_PRELOAD=libfakeroot-sysv.so` and
+  `FAKEROOT*` into the container. The preload is required for fake-root
+  ownership operations. Non-root build commands such as parallel `nvcc` or
+  `make -j` can hit a libfakeroot SysV semaphore error (`semop(1)`); clear
+  `LD_PRELOAD` and the `FAKEROOT*` variables for that build command only.
 - **`clean`** requires an operator-approved prepared SIF (`clean-image`) and its
   expected SHA-256 (`image-digest`, `sha256:<64 hex>`). The gateway verifies the
   regular non-symlink source and digest, materializes an immutable 0444

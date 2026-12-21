@@ -6,6 +6,15 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Documentation for Apptainer fakeroot containers: non-root build commands
+  such as parallel `nvcc` or `make -j` can fail with a libfakeroot SysV
+  semaphore error (`semop(1): encountered an error: Invalid argument`). The
+  skill, troubleshooting guide and root-mode documentation explain how to
+  clear `LD_PRELOAD` and `FAKEROOT*` for the build command while keeping
+  fakeroot for package and ownership operations.
+
 ### Changed
 
 - The Docker runtime entrypoint now adjusts an existing image account

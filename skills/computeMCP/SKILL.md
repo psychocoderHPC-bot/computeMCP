@@ -830,6 +830,24 @@ computeMCP_exec(target="myTargetHost", command="make -j", cwd="/work/proj",
 computeMCP_exec(target="myTargetHost", command="wc -l", stdin="a\nb\nc\n")
 ```
 
+### Fakeroot containers: clear libfakeroot preload for parallel builds
+
+Apptainer fakeroot containers export `LD_PRELOAD=libfakeroot-sysv.so` and
+`FAKEROOT*` variables. Parallel build tools such as `nvcc` and `make -j` can
+fail with `semop(1): encountered an error: Invalid argument` from
+libfakeroot.
+
+Clear the preload for non-root build commands, for example:
+
+```bash
+unset LD_PRELOAD FAKEROOTKEY FAKEROOTUID FAKEROOTGID FAKEROOTEUID FAKEROOTEGID
+cmake --build build -j
+```
+
+Keep the fakeroot preload for `apt-get`, `dpkg`, `chown`, and other operations
+that depend on fake-root ownership. Do not pass `LD_PRELOAD` through a job
+`env` field. The policy rejects it.
+
 ### Non-TTY stdin can block stdin-reading CLIs
 
 `opencode run ...` launched through `computeMCP_exec` can hang right after
