@@ -46,6 +46,8 @@ from .slurm_policy import PolicyError
 
 DEFAULT_TIMEOUT = 60.0
 EXEC_TIMEOUT_PADDING = 30.0
+# Gateway default for POST /v1/exec when the body omits ``timeout``.
+EXEC_DEFAULT_TIMEOUT = 900.0
 # Extra slack on top of a job-wait deadline so the MCP client does not time out
 # before the gateway's bounded wait returns.
 JOB_WAIT_MARGIN = 15.0
@@ -216,9 +218,13 @@ def _quote_target_segment(value: object, field: str = "target") -> str:
 
 
 def _reject_shared_selector(
-    field: str, value: object, supplied: frozenset[str]
+    field: str,
+    value: object,
+    supplied: frozenset[str],
+    *,
+    reject_present_null: bool = True,
 ) -> None:
-    if value is not None or field in supplied:
+    if value is not None or (reject_present_null and field in supplied):
         raise InterfaceError(
             "invalid_request",
             f"'{field}' is not accepted for kind='shared'; shared jobs use "
@@ -862,7 +868,11 @@ def build_server(client: GatewayClient) -> MCPServer:
             "POST",
             "/v1/exec",
             json=payload,
-            timeout=(timeout + EXEC_TIMEOUT_PADDING) if timeout else DEFAULT_TIMEOUT * 10,
+            timeout=(
+                timeout + EXEC_TIMEOUT_PADDING
+                if timeout
+                else EXEC_DEFAULT_TIMEOUT + EXEC_TIMEOUT_PADDING
+            ),
         )
 
     @mcp.tool()
@@ -935,13 +945,28 @@ def build_server(client: GatewayClient) -> MCPServer:
             raise ValueError("kind must be 'private' or 'shared'")
         supplied = supplied - {"target", "kind"}
         if kind == "shared":
+            for field, value in (
+                ("queue", queue),
+                ("walltime", walltime),
+                ("root_mode", root_mode),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied
+                    )
+                )
+            for field, value in (
+                ("clean_home", clean_home),
+                ("request_id", request_id),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied, reject_present_null=False
+                    )
+                )
+            # An explicit JSON null is equivalent to omission here; the
+            # closed /shared schema never carries clean_home or request_id.
             supplied = supplied - {"clean_home", "request_id"}
-            _local_validate(
-                lambda: _reject_shared_selector("queue", queue, supplied)
-            )
-            _local_validate(
-                lambda: _reject_shared_selector("walltime", walltime, supplied)
-            )
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,
@@ -1035,6 +1060,26 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
+        supplied = supplied - {"target", "kind"}
+        if kind == "shared":
+            for field, value in (
+                ("queue", queue),
+                ("walltime", walltime),
+                ("root_mode", root_mode),
+            ):
+                _local_validate(
+                    lambda field=field, value=value: _reject_shared_selector(
+                        field, value, supplied
+                    )
+                )
+            _local_validate(
+                lambda: _reject_shared_selector(
+                    "clean_home",
+                    clean_home,
+                    supplied,
+                    reject_present_null=False,
+                )
+            )
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,

@@ -356,6 +356,27 @@ async def test_exec_forwards_job_id():
     assert body["job_id"] == "J7"
 
 
+async def test_exec_default_timeout_covers_gateway_default():
+    from compute_mcp.mcp_server import (
+        EXEC_TIMEOUT_PADDING,
+        build_server,
+    )
+
+    client = RecordingClient({"exit_status": 0})
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_exec",
+        {"target": "hal", "command": "true"},
+    )
+    assert client.calls[-1][4] >= 900.0 + EXEC_TIMEOUT_PADDING
+
+    await server.call_tool(
+        "computeMCP_exec",
+        {"target": "hal", "command": "true", "timeout": 120},
+    )
+    assert client.calls[-1][4] == 120.0 + EXEC_TIMEOUT_PADDING
+
+
 async def test_session_create_and_file_tools_forward_job_id():
     from compute_mcp.mcp_server import build_server
 
@@ -532,12 +553,34 @@ async def test_job_start_forwards_queue_walltime_and_preserves_legacy_body():
         {"target": "rosi", "kind": "shared", "walltime": "01:00:00"},
         {"target": "rosi", "kind": "shared", "queue": None},
         {"target": "rosi", "kind": "shared", "walltime": None},
+        {"target": "rosi", "kind": "shared", "root_mode": "clean"},
+        {"target": "rosi", "kind": "shared", "root_mode": None},
+        {"target": "rosi", "kind": "shared", "clean_home": "bench"},
+        {"target": "rosi", "kind": "shared", "request_id": "r1"},
     ):
         with pytest.raises(Exception) as excinfo:
             await server.call_tool("computeMCP_job_start", rejected)
         assert "invalid_request" in str(excinfo.value)
         assert "shared" in str(excinfo.value)
     assert client.calls == []
+
+    # Explicit JSON null is equivalent to omission for shared clean_home and
+    # request_id, which the closed /shared schema does not carry.
+    await server.call_tool(
+        "computeMCP_job_start",
+        {
+            "target": "rosi",
+            "kind": "shared",
+            "clean_home": None,
+            "request_id": None,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/shared",
+        None,
+    )
+    client.calls.clear()
 
     # The minimal shared call stays body-less; environment is still accepted.
     await server.call_tool(
@@ -591,11 +634,36 @@ async def test_job_preview_forwards_closed_body_and_rejects_unknown_kind():
         "walltime": "01:00:00",
     }
     client.calls.clear()
+    for rejected in (
+        {"target": "rosi", "kind": "shared", "queue": "short"},
+        {"target": "rosi", "kind": "shared", "queue": None},
+        {"target": "rosi", "kind": "shared", "walltime": "01:00:00"},
+        {"target": "rosi", "kind": "shared", "walltime": None},
+        {"target": "rosi", "kind": "shared", "root_mode": "clean"},
+        {"target": "rosi", "kind": "shared", "root_mode": None},
+        {"target": "rosi", "kind": "shared", "clean_home": "bench"},
+    ):
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool("computeMCP_job_preview", rejected)
+        assert "invalid_request" in str(excinfo.value)
+        assert "shared" in str(excinfo.value)
+    assert client.calls == []
+    await server.call_tool(
+        "computeMCP_job_preview", {"target": "rosi", "kind": "shared"}
+    )
+    assert client.calls[-1][:3] == (
+        "POST", "/v1/targets/rosi/preview", {"kind": "shared"},
+    )
+    client.calls.clear()
     await server.call_tool(
         "computeMCP_job_preview",
-        {"target": "rosi", "kind": "shared", "queue": "short"},
+        {"target": "rosi", "kind": "shared", "clean_home": None},
     )
-    assert client.calls[-1][2] == {"queue": "short", "kind": "shared"}
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/preview",
+        {"clean_home": None, "kind": "shared"},
+    )
     with pytest.raises(Exception):
         await server.call_tool(
             "computeMCP_job_preview", {"target": "rosi", "kind": "batch"}

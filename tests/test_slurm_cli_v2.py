@@ -2107,12 +2107,16 @@ async def test_mcp_presence_forwards_explicit_null_and_override_values():
         None,
     )
     client.calls.clear()
-    with pytest.raises(Exception) as excinfo:
-        await server.call_tool(
-            "computeMCP_job_start",
-            {"target": "rosi", "kind": "shared", "queue": None},
-        )
-    assert "invalid_request" in str(excinfo.value)
+    for rejected in (
+        {"target": "rosi", "kind": "shared", "queue": None},
+        {"target": "rosi", "kind": "shared", "walltime": None},
+        {"target": "rosi", "kind": "shared", "root_mode": None},
+        {"target": "rosi", "kind": "shared", "clean_home": "bench"},
+        {"target": "rosi", "kind": "shared", "request_id": "r1"},
+    ):
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool("computeMCP_job_start", rejected)
+        assert "invalid_request" in str(excinfo.value)
     assert client.calls == []
 
     # Explicit null override arguments and known-key null/boolean/float/
