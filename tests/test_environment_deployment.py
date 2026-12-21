@@ -850,6 +850,154 @@ def test_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
         raise AssertionError("writable lock was not released after container exit")
 
 
+def test_writable_lock_holder_ignores_container_namespace_pid_file(tmp_path):
+    """dropbear.pid is a container PID and must not keep the host lock alive."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="pidns-lock"
+    )
+    prepared = _prepare(env, tmp_path, "pidns-lock")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        runtime = state / "runtime"
+        # Simulate a container-namespace PID that collides with this live host
+        # process; the holder must not treat that number as a host PID.
+        (runtime / "dropbear.pid").write_text(
+            f"{os.getpid()}\n", encoding="utf-8"
+        )
+        banner_pid = int((runtime / "banner.pid").read_text().strip())
+        with contextlib.suppress(OSError):
+            os.kill(banner_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        released = False
+        while time.monotonic() < deadline:
+            with lock_path.open("a+") as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    released = True
+                    break
+        assert released, "holder kept the lock via container-namespace dropbear.pid"
+    finally:
+        _kill_banner(state)
+
+
+def test_apptainer_endpoint_reports_published_ephemeral_port(tmp_path):
+    """Endpoint action must emit the actual nonzero port published by start."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="endpoint-port"
+    )
+    prepared = _prepare(env, tmp_path, "endpoint-port")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        published = int((state / "container.port").read_text().strip())
+        assert published > 0
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                (
+                    f"source {shlex.quote(str(settings_file))}; "
+                    "export COMPUTEMCP_CONTAINER_PORT=0; "
+                    f"exec bash {shlex.quote(str(CONTAINER))} endpoint"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == f"ENDPOINT 127.0.0.1:{published}"
+        assert ":0" not in result.stdout, result.stdout
+    finally:
+        _kill_banner(state)
+
+
+def test_v2_docker_build_and_configure_validate_manifest_before_mutation(tmp_path):
+    """A mismatched v2 Docker manifest must block before build/configure writes."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="docker-manifest"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout, payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    tampered = dict(payload)
+    tampered["container_user"] = "wrong-user"
+    Path(layout.manifest_path).write_text(
+        json.dumps(tampered, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    build_marker = tmp_path / "docker-build-called"
+    create_marker = tmp_path / "docker-create-called"
+    log = tmp_path / "docker.log"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        f"printf 'docker %s\\n' \"$*\" >> {log}\n"
+        'if [ "$1" = build ]; then touch '
+        f"{build_marker}; exit 0; fi\n"
+        'if [ "$1" = create ]; then touch '
+        f"{create_marker}; exit 0; fi\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    built = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert built.returncode != 0, built.stderr
+    assert "manifest" in built.stderr.lower(), built.stderr
+    assert not build_marker.exists(), "docker build ran before manifest validation"
+    assert not create_marker.exists(), "docker create ran before manifest validation"
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode != 0, configured.stderr
+    assert "manifest" in configured.stderr.lower(), configured.stderr
+    assert not (host_home / ".ssh").exists(), (
+        "configure wrote authorized_keys before manifest validation"
+    )
+    assert json.loads(Path(layout.manifest_path).read_text()) == tampered
+
+
 def test_prepare_takes_writable_lock_before_home_mutations(tmp_path):
     """A refused prepare must not create or chmod a fresh host-home/clean-home."""
     path, config, target = _load(tmp_path)

@@ -1732,12 +1732,20 @@ docker_create_container() {
 }
 
 docker_endpoint() {
-    local MAPPING
-    MAPPING="$("${DOCKER_CMD[@]}" container port "$NAME" "$CONTAINER_PORT/tcp")"
-    [[ "$MAPPING" =~ ^127\.0\.0\.1:([0-9]+)$ ]] || {
-        echo "Unexpected SSH mapping for $NAME: $MAPPING" >&2
-        exit 1
+    local MAPPING PORT
+    MAPPING="$("${DOCKER_CMD[@]}" container port "$NAME" "$CONTAINER_PORT/tcp")" || {
+        echo "Could not resolve SSH port for $NAME." >&2
+        return 1
     }
+    [[ "$MAPPING" =~ ^127\.0\.0\.1:([1-9][0-9]*)$ ]] || {
+        echo "Unexpected SSH mapping for $NAME: $MAPPING" >&2
+        return 1
+    }
+    PORT="${BASH_REMATCH[1]}"
+    if (( 10#$PORT > 65535 )); then
+        echo "Unexpected SSH mapping for $NAME: $MAPPING" >&2
+        return 1
+    fi
     printf '%s\n' "$MAPPING"
 }
 
@@ -2473,6 +2481,11 @@ def _runtime_pid_state():
     for entry in entries:
         if not entry.endswith(".pid"):
             continue
+        # dropbear.pid is written inside the container PID namespace; its
+        # numeric PID does not identify a host process and must not be probed
+        # with kill(0) on the host.
+        if entry == "dropbear.pid":
+            continue
         path = os.path.join(runtime, entry)
         if os.path.islink(path) or not os.path.isfile(path):
             continue
@@ -2971,10 +2984,39 @@ v2_fakeroot_start() {
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }
 
+v2_validate_docker_manifest() {
+    if [ -e "$IMAGE_DIR/manifest.json" ] || [ -L "$IMAGE_DIR/manifest.json" ]; then
+        v2_verify_manifest || {
+            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+            exit 1
+        }
+    fi
+}
+
 v2_ensure_docker_manifest() {
     ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
     ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
     v2_ensure_manifest
+}
+
+published_container_port() {
+    local PORT_VALUE=""
+    if [ -s "$STATE/container.port" ]; then
+        PORT_VALUE="$(head -n 1 "$STATE/container.port" 2>/dev/null || true)"
+    fi
+    if ! { [[ "$PORT_VALUE" =~ ^[0-9]+$ ]] &&
+           (( PORT_VALUE >= 1 && PORT_VALUE <= 65535 )); }; then
+        if [ -s "$STATE/container.endpoint" ]; then
+            local ENDPOINT_VALUE
+            ENDPOINT_VALUE="$(head -n 1 "$STATE/container.endpoint" 2>/dev/null || true)"
+            PORT_VALUE="${ENDPOINT_VALUE##*:}"
+        fi
+    fi
+    if ! { [[ "$PORT_VALUE" =~ ^[0-9]+$ ]] &&
+           (( PORT_VALUE >= 1 && PORT_VALUE <= 65535 )); }; then
+        return 1
+    fi
+    printf '%s\n' "$PORT_VALUE"
 }
 
 # ---------------------------------------------------------------------------
@@ -3031,7 +3073,16 @@ case "$RUNTIME" in
                 else
                     [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
                 fi
-                printf 'ENDPOINT 127.0.0.1:%s\n' "$CONTAINER_PORT"
+                if ! ACTUAL_PORT="$(published_container_port)"; then
+                    if [[ "$CONTAINER_PORT" =~ ^[0-9]+$ ]] &&
+                       (( CONTAINER_PORT >= 1 && CONTAINER_PORT <= 65535 )); then
+                        ACTUAL_PORT="$CONTAINER_PORT"
+                    else
+                        echo "Container port was not published in $STATE/container.port (or $STATE/container.endpoint)." >&2
+                        exit 1
+                    fi
+                fi
+                printf 'ENDPOINT 127.0.0.1:%s\n' "$ACTUAL_PORT"
                 ;;
         esac
         ;;
@@ -3040,16 +3091,18 @@ case "$RUNTIME" in
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in
             build)
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
                 docker_exists && { docker_check_owner; echo "STOP: $NAME already exists; use update." >&2; exit 1; }
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 docker_build_image
                 docker_create_container
-                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 echo "Created $NAME. Run start to launch it." >&2
                 ;;
             configure)
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 if docker_exists; then docker_check_owner; fi
                 install_authorized_key
-                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 echo "Configured SSH public key in $HOST_HOME." >&2
                 ;;
             update)
@@ -3066,8 +3119,15 @@ case "$RUNTIME" in
             shell)      docker_ensure_started; exec "${DOCKER_CMD[@]}" exec -it --user "$SSH_USER" --workdir "/home/$SSH_USER" "$NAME" /usr/local/bin/computemcp-shell -l ;;
             fingerprint) docker_ensure_started; exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub ;;
             endpoint)
-                docker_exists && docker_check_owner
-                printf 'ENDPOINT %s\n' "$(docker_endpoint)"
+                docker_exists || {
+                    echo "No container to query for $NAME; use build/start first." >&2
+                    exit 1
+                }
+                docker_check_owner
+                if ! ENDPOINT_VALUE="$(docker_endpoint)"; then
+                    exit 1
+                fi
+                printf 'ENDPOINT %s\n' "$ENDPOINT_VALUE"
                 ;;
         esac
         ;;

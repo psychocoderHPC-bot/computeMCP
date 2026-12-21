@@ -5974,6 +5974,47 @@ def test_job_sh_banner_wait_enforces_wall_clock_deadline(tmp_path):
     assert not (state / "ready").exists()
 
 
+def test_docker_endpoint_fails_for_absent_or_unqueryable_container(tmp_path, stubs):
+    """Docker endpoint must propagate absent-container and port-query failure."""
+    container_port = _free_port()
+    workdir = tmp_path / "dockerendpoint"
+    workdir.mkdir()
+    env = _base_env("dockendpoint", workdir / "storage", container_port)
+    env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
+    env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
+    env["PATH"] = stubs.direct.shell_path
+
+    absent = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=workdir,
+    )
+    assert absent.returncode != 0, (absent.returncode, absent.stdout, absent.stderr)
+    assert "ENDPOINT" not in absent.stdout, absent.stdout
+
+    ctr = workdir / "dockerstate" / "ctr-computemcp-dockendpoint"
+    ctr.mkdir(parents=True)
+    (ctr / "owner").write_text(str(os.getuid()), encoding="utf-8")
+    (ctr / "system").write_text("dockendpoint", encoding="utf-8")
+    unqueryable = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=workdir,
+    )
+    assert unqueryable.returncode != 0, (
+        unqueryable.returncode,
+        unqueryable.stdout,
+        unqueryable.stderr,
+    )
+    assert "ENDPOINT" not in unqueryable.stdout, unqueryable.stdout
+
+
 def test_container_start_stops_docker_after_banner_failure(tmp_path, stubs):
     container_port = _free_port()
     workdir = tmp_path / "dockpostfail"
