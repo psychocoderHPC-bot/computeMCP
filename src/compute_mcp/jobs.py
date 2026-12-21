@@ -8660,6 +8660,7 @@ class JobManager:
             previous_primary = current.slurm_job_id
             if new_primary != previous_primary:
                 self._clear_record_readiness(current)
+                self.store.clear_ready(current.job_id)
             current.slurm_job_id = new_primary
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in current_known if sid != new_primary
@@ -8722,6 +8723,7 @@ class JobManager:
                             current.auth_verified_at = None
                         else:
                             self._clear_record_readiness(current)
+                            self.store.clear_ready(current.job_id)
             if conflict_persists:
                 current.uncertainty_code = "scheduler_id_conflict"
             elif state is not None and (
@@ -8944,6 +8946,7 @@ class JobManager:
                         current.auth_verified_at = None
                     else:
                         self._clear_record_readiness(current)
+                        self.store.clear_ready(current.job_id)
                 self.store.save_scheduler(
                     current.job_id,
                     self._scheduler_payload(current, state, now=when),
@@ -8981,7 +8984,7 @@ class JobManager:
         if (
             not isinstance(ready_generation, int)
             or isinstance(ready_generation, bool)
-            or ready_generation != record.generation
+            or ready_generation < record.generation
         ):
             return False
         ready_scheduler_id = payload.get("slurm_job_id")

@@ -2264,6 +2264,39 @@ async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
     assert switched.relay_host is None
     assert switched.relay_port is None
     assert switched.ready_at is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+    # Even a ready artifact whose generation is ahead of the record must be
+    # rejected when it belongs to the old primary scheduler id.
+    store.save_ready(
+        job_id,
+        {
+            "node": "old-node-again",
+            "container_endpoint": "10.0.0.9:2222",
+            "relay_endpoint": "127.0.0.1:31009",
+            "generation": 8,
+            "slurm_job_id": "4242",
+        },
+    )
+    store.save_relay(
+        job_id,
+        {
+            "endpoint": "127.0.0.1:31009",
+            "host": "127.0.0.1",
+            "port": 31009,
+            "pid": 4242,
+            "generation": 8,
+        },
+    )
+    await manager.reconcile_job(job_id)
+    still_starting = store.load_record(job_id)
+    assert still_starting.state == jobs.STARTING
+    assert still_starting.generation == 7
+    assert still_starting.container_endpoint is None
+    assert still_starting.relay_endpoint is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
 
     re_ready = await manager.mark_ready(
         job_id,
@@ -2276,6 +2309,67 @@ async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
     assert re_ready.node == "new-node"
     assert re_ready.container_endpoint == "10.0.0.8:2222"
     assert re_ready.relay_endpoint == "127.0.0.1:31002"
+
+
+@pytest.mark.asyncio
+async def test_ready_ahead_of_record_generation_recovers_after_crash(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "ready-ahead-crash")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="ready-ahead-crash",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    starting = await manager.poll(job_id)
+    assert starting.state == jobs.STARTING
+    assert starting.generation == 0
+
+    def crash_record_save(record, *, now=None):
+        raise SimulatedCrash("ready_ahead_record_save")
+
+    monkeypatch.setattr(store, "save_record", crash_record_save)
+    with pytest.raises(SimulatedCrash):
+        await manager.mark_ready(
+            job_id,
+            node="ready-ahead-node",
+            container_endpoint="10.0.0.7:2222",
+            relay_endpoint="127.0.0.1:31001",
+            generation=7,
+        )
+    monkeypatch.undo()
+
+    # ready.json was persisted before the crashing record save, so its
+    # generation is ahead of the still-persisted STARTING record.
+    crashed = store.load_record(job_id)
+    assert crashed.state == jobs.STARTING
+    assert crashed.generation == 0
+    ready_payload = store.load_ready(job_id)
+    assert ready_payload["generation"] == 7
+    assert ready_payload["slurm_job_id"] == "4242"
+
+    await manager.reconcile_job(job_id)
+    recovered = store.load_record(job_id)
+    assert recovered.state == jobs.READY
+    assert recovered.generation == 7
+    assert recovered.node == "ready-ahead-node"
+    assert recovered.container_endpoint == "10.0.0.7:2222"
+    assert recovered.relay_endpoint == "127.0.0.1:31001"
 
 
 @pytest.mark.asyncio
