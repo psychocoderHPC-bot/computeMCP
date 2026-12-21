@@ -2737,6 +2737,46 @@ def test_short_option_n_maps_to_ntasks():
     assert policy_module._canonical_opt_name("N") == "nodes"
 
 
+@pytest.mark.parametrize("stage", ("sbatch", "srun"))
+def test_nonpreset_mincpus_above_plan_cpus_is_rejected_in_preview(stage):
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    assert isinstance(v100, QueueProfile)
+    stages = dict(v100.stages)
+    stages[stage] = dataclasses.replace(
+        stages[stage],
+        options={**stages[stage].options, "mincpus": 48},
+    )
+    policy = _replace_queue(
+        policy,
+        "gpu-v100",
+        dataclasses.replace(v100, stages=MappingProxyType(stages)),
+    )
+    _cfg, snapshot, _ = _fixture(policy=policy)
+    with pytest.raises(PlanInvalid, match="CPU request does not match"):
+        _plan(snapshot, queue="gpu-v100", environment="development")
+
+
+def test_nonpreset_mincpus_within_plan_cpus_is_accepted_in_preview():
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    assert isinstance(v100, QueueProfile)
+    stages = dict(v100.stages)
+    stages["sbatch"] = dataclasses.replace(
+        stages["sbatch"],
+        options={**stages["sbatch"].options, "mincpus": 8},
+    )
+    policy = _replace_queue(
+        policy,
+        "gpu-v100",
+        dataclasses.replace(v100, stages=MappingProxyType(stages)),
+    )
+    _cfg, snapshot, _ = _fixture(policy=policy)
+    plan = _plan(snapshot, queue="gpu-v100", environment="development")
+    assert "--mincpus=8" in plan.rendered.sbatch_argv
+    verify_rendered_plan(plan, plan.rendered)
+
+
 def test_verify_preset_locks_cpu_lock_accounts_for_mincpus_and_tasks():
     plan = _locked_cpu_mem_plan()
     verify_preset_locks(plan, plan.rendered, plan)
