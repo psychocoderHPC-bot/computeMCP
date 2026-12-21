@@ -8142,6 +8142,7 @@ class JobManager:
                 "container_endpoint": container_endpoint,
                 "relay_endpoint": relay_endpoint,
                 "generation": target_generation,
+                "slurm_job_id": current.slurm_job_id,
                 "published_at": when,
             }
             # Ready/relay payloads are written under the same guard before the
@@ -8239,6 +8240,7 @@ class JobManager:
                 "container_endpoint": current.container_endpoint,
                 "relay_endpoint": current.relay_endpoint,
                 "generation": current.generation,
+                "slurm_job_id": current.slurm_job_id,
                 "published_at": published_at,
             }
             self.store.save_ready(job_id, payload)
@@ -8655,6 +8657,9 @@ class JobManager:
                     (sid for sid in unresolved if sid in active_unresolved),
                     unresolved[0],
                 )
+            previous_primary = current.slurm_job_id
+            if new_primary != previous_primary:
+                self._clear_record_readiness(current)
             current.slurm_job_id = new_primary
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in current_known if sid != new_primary
@@ -8705,13 +8710,7 @@ class JobManager:
                         current.scheduler_running_at = when
                     ready = self.store.load_ready(current.job_id)
                     if current.state == STARTING and ready is not None:
-                        ready_generation = ready.get("generation")
-                        stale_ready = (
-                            isinstance(ready_generation, int)
-                            and not isinstance(ready_generation, bool)
-                            and ready_generation < current.generation
-                        )
-                        if not stale_ready:
+                        if self._ready_matches_primary(current, ready):
                             self._apply_ready_payload(current, ready)
                             transition(
                                 current,
@@ -8721,6 +8720,8 @@ class JobManager:
                             )
                             current.auth_verified = False
                             current.auth_verified_at = None
+                        else:
+                            self._clear_record_readiness(current)
             if conflict_persists:
                 current.uncertainty_code = "scheduler_id_conflict"
             elif state is not None and (
@@ -8931,13 +8932,7 @@ class JobManager:
                     current.scheduler_running_at = when
                 ready = self.store.load_ready(current.job_id)
                 if current.state == STARTING and ready is not None:
-                    ready_generation = ready.get("generation")
-                    stale_ready = (
-                        isinstance(ready_generation, int)
-                        and not isinstance(ready_generation, bool)
-                        and ready_generation < current.generation
-                    )
-                    if not stale_ready:
+                    if self._ready_matches_primary(current, ready):
                         self._apply_ready_payload(current, ready)
                         transition(
                             current,
@@ -8947,6 +8942,8 @@ class JobManager:
                         )
                         current.auth_verified = False
                         current.auth_verified_at = None
+                    else:
+                        self._clear_record_readiness(current)
                 self.store.save_scheduler(
                     current.job_id,
                     self._scheduler_payload(current, state, now=when),
@@ -8972,6 +8969,38 @@ class JobManager:
             else:
                 await self.quota.mark(update.record.job_id, update.record.state)
         return update.record
+
+    @staticmethod
+    def _ready_matches_primary(
+        record: JobRecord, payload: Mapping[str, Any] | None
+    ) -> bool:
+        """Reject readiness published for another scheduler id or generation."""
+        if not isinstance(payload, Mapping):
+            return False
+        ready_generation = payload.get("generation")
+        if (
+            not isinstance(ready_generation, int)
+            or isinstance(ready_generation, bool)
+            or ready_generation != record.generation
+        ):
+            return False
+        ready_scheduler_id = payload.get("slurm_job_id")
+        return (
+            record.slurm_job_id is not None
+            and ready_scheduler_id == record.slurm_job_id
+        )
+
+    @staticmethod
+    def _clear_record_readiness(record: JobRecord) -> None:
+        record.node = None
+        record.container_endpoint = None
+        record.relay_endpoint = None
+        record.relay_host = None
+        record.relay_port = None
+        record.relay_pid = None
+        record.ready_at = None
+        record.auth_verified = False
+        record.auth_verified_at = None
 
     @staticmethod
     def _apply_ready_payload(record: JobRecord, payload: Mapping[str, Any]) -> None:

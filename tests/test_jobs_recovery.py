@@ -2206,6 +2206,79 @@ async def test_active_conflict_tracks_both_ids_and_retains_charge_until_both_ter
 
 
 @pytest.mark.asyncio
+async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "conflict-ready-switch")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="conflict-ready-switch",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    starting = await manager.poll(job_id)
+    assert starting.state == jobs.STARTING
+    ready = await manager.mark_ready(
+        job_id,
+        node="old-node",
+        container_endpoint="10.0.0.7:2222",
+        relay_endpoint="127.0.0.1:31001",
+        generation=7,
+    )
+    assert ready.state == jobs.READY
+    assert ready.container_endpoint == "10.0.0.7:2222"
+
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=103.0)
+    assert conflict.state == jobs.SUBMISSION_UNKNOWN
+    assert conflict.slurm_job_id == "4242"
+    assert conflict.generation == 7
+
+    # 4242 is terminal, so reconciliation switches the primary to never-ready
+    # RUNNING 9999.  The old ready.json has the same generation but belongs to
+    # 4242 and must not be copied onto the new primary.
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["9999"] = "RUNNING"
+    await manager.reconcile_job(job_id)
+    switched = store.load_record(job_id)
+    assert switched.slurm_job_id == "9999"
+    assert switched.state == jobs.STARTING
+    assert switched.state != jobs.READY
+    assert switched.generation == 7
+    assert switched.node is None
+    assert switched.container_endpoint is None
+    assert switched.relay_endpoint is None
+    assert switched.relay_host is None
+    assert switched.relay_port is None
+    assert switched.ready_at is None
+
+    re_ready = await manager.mark_ready(
+        job_id,
+        node="new-node",
+        container_endpoint="10.0.0.8:2222",
+        relay_endpoint="127.0.0.1:31002",
+        generation=7,
+    )
+    assert re_ready.state == jobs.READY
+    assert re_ready.node == "new-node"
+    assert re_ready.container_endpoint == "10.0.0.8:2222"
+    assert re_ready.relay_endpoint == "127.0.0.1:31002"
+
+
+@pytest.mark.asyncio
 async def test_active_conflict_unverifiable_second_id_requires_operator_resolution(
     tmp_path,
 ):
