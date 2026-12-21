@@ -29,6 +29,7 @@ import math
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import stat as stat_module
 import subprocess
@@ -2083,33 +2084,69 @@ async def _marker_present(conn, deploy_dir: str, marker: str, run) -> bool:
     return getattr(result, "exit_status", 1) == 0
 
 
+async def _sftp_lstat_or_none(sftp, path: str):
+    try:
+        return await sftp.lstat(path)
+    except (
+        FileNotFoundError,
+        asyncssh.SFTPNoSuchFile,
+        asyncssh.SFTPNoSuchPath,
+    ):
+        return None
+
+
+def _reject_unsafe_sftp_target(path: str, info) -> None:
+    if info is None:
+        return
+    permissions = info.permissions or 0
+    if stat_module.S_ISLNK(permissions):
+        raise BundleError(f"refusing to deploy through symlink: {path}")
+    if stat_module.S_ISDIR(permissions):
+        raise BundleError(f"refusing to deploy over directory: {path}")
+
+
+async def _sftp_rename(sftp, oldpath: str, newpath: str) -> None:
+    posix_rename = getattr(sftp, "posix_rename", None)
+    if posix_rename is not None:
+        try:
+            await posix_rename(oldpath, newpath)
+            return
+        except asyncssh.SFTPOpUnsupported:
+            pass
+    await sftp.rename(oldpath, newpath)
+
+
 async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, marker: str) -> None:
     async with factory(conn) as sftp:
         await sftp.makedirs(deploy_dir, exist_ok=True)
         for name, data in contents.files:
             path = posixpath.join(deploy_dir, name)
-            try:
-                info = await sftp.lstat(path)
-            except (
-                FileNotFoundError,
-                asyncssh.SFTPNoSuchFile,
-                asyncssh.SFTPNoSuchPath,
-            ):
-                info = None
-            if info is not None and stat_module.S_ISLNK(info.permissions or 0):
-                raise BundleError(f"refusing to deploy through symlink: {path}")
+            _reject_unsafe_sftp_target(path, await _sftp_lstat_or_none(sftp, path))
             async with sftp.open(path, "wb") as handle:
                 await handle.write(data)
             await sftp.chmod(path, 0o700 if name in _EXECUTABLE else 0o600)
+        marker_path = posixpath.join(deploy_dir, marker)
+        _reject_unsafe_sftp_target(
+            marker_path, await _sftp_lstat_or_none(sftp, marker_path)
+        )
+        tmp_path = posixpath.join(
+            deploy_dir, f".computemcp-tmp.{secrets.token_hex(8)}"
+        )
+        try:
+            async with sftp.open(tmp_path, "wb") as handle:
+                await handle.write(contents.digest.encode("ascii"))
+            await sftp.chmod(tmp_path, 0o600)
+            await _sftp_rename(sftp, tmp_path, marker_path)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await sftp.remove(tmp_path)
+            raise
         # Remove stale markers only after the new files and marker are in place.
         for entry in await sftp.readdir(deploy_dir):
             name = entry.filename
             if name.startswith(MARKER_PREFIX) and name != marker:
                 with contextlib.suppress(Exception):
                     await sftp.remove(posixpath.join(deploy_dir, name))
-        async with sftp.open(posixpath.join(deploy_dir, marker), "wb") as handle:
-            await handle.write(contents.digest.encode("ascii"))
-        await sftp.chmod(posixpath.join(deploy_dir, marker), 0o600)
 
 
 def _result_stderr_text(result, *, limit: int = 512) -> str:
@@ -2122,6 +2159,35 @@ def _result_stderr_text(result, *, limit: int = 512) -> str:
     return stderr
 
 
+def _shell_safe_write_command(target: str, mode: str, body: str) -> str:
+    """Build a shell command that writes ``target`` via temp file and rename.
+
+    The target must not be a symlink or directory: a redirect or an ``mv -f``
+    onto a directory would otherwise follow the link or move the temp file
+    inside the directory and still exit zero.
+    """
+    path = shlex.quote(target)
+    tmp_template = shlex.quote(
+        posixpath.join(posixpath.dirname(target), ".computemcp-tmp.XXXXXX")
+    )
+    reject = (
+        f'if [ -L {path} ] || [ -d {path} ]; then '
+        f'echo "refusing symlink or directory: " {path} >&2; exit 1; fi'
+    )
+    return (
+        f"{reject}; "
+        f"tmp=$(mktemp {tmp_template}) || exit 1; "
+        f'trap \'rm -f "$tmp"\' 0 1 2 15; '
+        f"{body} || exit 1; "
+        f'chmod {mode} "$tmp" || exit 1; '
+        f'mv -f "$tmp" {path} || exit 1; '
+        f'if [ -L {path} ] || [ -d {path} ] || [ ! -f {path} ]; then '
+        f'echo "refusing symlink or directory: " {path} >&2; '
+        f'rm -f "$tmp"; exit 1; fi; '
+        f"trap - 0 1 2 15"
+    )
+
+
 async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker: str, run) -> None:
     quoted_dir = shlex.quote(deploy_dir)
     result = await run(conn, f"mkdir -p {quoted_dir}")
@@ -2130,26 +2196,14 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
     for name, data in contents.files:
         # Stream the base64 payload over stdin instead of embedding it in the
         # command line: a shipped helper exceeds Linux MAX_ARG_STRLEN
-        # (131072 bytes) once base64-encoded.  decode into a same-directory
+        # (131072 bytes) once base64-encoded.  Decode into a same-directory
         # temp file and publish with an atomic rename; the trap removes the
         # temp file if any step fails or is interrupted.
         payload = base64.b64encode(data) + b"\n"
         target = posixpath.join(deploy_dir, name)
-        path = shlex.quote(target)
-        tmp_template = shlex.quote(
-            posixpath.join(deploy_dir, ".computemcp-tmp.XXXXXX")
-        )
         mode = "700" if name in _EXECUTABLE else "600"
-        # Refuse a planted symlink before writing, matching the SFTP path.
-        # `> path` would otherwise follow it outside the deploy directory.
-        command = (
-            f'[ -L {path} ] && {{ echo "refusing symlink: " {path} >&2; exit 1; }}; '
-            f"tmp=$(mktemp {tmp_template}) || exit 1; "
-            f'trap \'rm -f "$tmp"\' 0 1 2 15; '
-            f'base64 -d > "$tmp" || exit 1; '
-            f'chmod {mode} "$tmp" || exit 1; '
-            f'mv -f "$tmp" {path} || exit 1; '
-            f"trap - 0 1 2 15"
+        command = _shell_safe_write_command(
+            target, mode, 'base64 -d > "$tmp"'
         )
         result = await run(conn, command, stdin=payload)
         if getattr(result, "exit_status", 1) != 0:
@@ -2158,31 +2212,37 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
             if detail:
                 message += f": {detail}"
             raise BundleError(message)
-    marker_path = shlex.quote(posixpath.join(deploy_dir, marker))
+    marker_target = posixpath.join(deploy_dir, marker)
+    marker_path = shlex.quote(marker_target)
+    marker_command = _shell_safe_write_command(
+        marker_target,
+        "600",
+        f"printf %s {shlex.quote(contents.digest)} > \"$tmp\"",
+    )
+    result = await run(conn, marker_command)
+    if getattr(result, "exit_status", 1) != 0:
+        detail = _result_stderr_text(result)
+        message = f"could not write bundle marker in {deploy_dir}"
+        if detail:
+            message += f": {detail}"
+        raise BundleError(message)
     cleanup = (
         f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "
         f'[ -e "$f" ] && [ "$f" != {marker_path} ] && rm -f "$f"; done; true'
     )
     await run(conn, cleanup)
-    result = await run(
-        conn,
-        f"printf %s {shlex.quote(contents.digest)} > {marker_path} && "
-        f"chmod 600 {marker_path}",
-    )
-    if getattr(result, "exit_status", 1) != 0:
-        raise BundleError(f"could not write bundle marker in {deploy_dir}")
 
 
 # ---------------------------------------------------------------------------
 # Frozen typed transport contract (helper protocol 1)
 # ---------------------------------------------------------------------------
 
-_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
-_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
-_PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\Z")
+_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}\Z")
+_PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}\Z")
 INSPECT_KINDS = frozenset(
     {
         "partitions",

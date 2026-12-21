@@ -63,13 +63,16 @@ class _FakeSFTP:
         store: dict[str, bytes],
         fail: bool = False,
         lstat_error: Exception | None = None,
+        lstat_modes: dict[str, int] | None = None,
     ):
         self.store = store
         self.fail = fail
         self.lstat_error = lstat_error
+        self.lstat_modes = dict(lstat_modes or {})
         self.mkdirs = []
         self.written: list[str] = []
         self.modes: dict[str, int] = {}
+        self.renames: list[tuple[str, str]] = []
 
     async def makedirs(self, path, exist_ok=False):
         if self.fail:
@@ -80,6 +83,8 @@ class _FakeSFTP:
     async def lstat(self, path):
         if self.lstat_error is not None:
             raise self.lstat_error
+        if path in self.lstat_modes:
+            return SimpleNamespace(permissions=self.lstat_modes[path])
         raise asyncssh.SFTPNoSuchFile(path)
 
     @contextlib.asynccontextmanager
@@ -123,17 +128,35 @@ class _FakeSFTP:
     async def remove(self, path):
         self.store.pop(path, None)
 
+    async def rename(self, oldpath, newpath):
+        if self.fail:
+            raise OSError("sftp refused")
+        if oldpath in self.store:
+            self.store[newpath] = self.store.pop(oldpath)
+        if oldpath in self.written:
+            self.written = [
+                newpath if entry == oldpath else entry for entry in self.written
+            ]
+        if oldpath in self.modes:
+            self.modes[newpath] = self.modes.pop(oldpath)
+        self.renames.append((oldpath, newpath))
+
 
 class _Entry:
     def __init__(self, filename):
         self.filename = filename
 
 
-def _sftp_factory(store, fail=False, lstat_error=None):
+def _sftp_factory(store, fail=False, lstat_error=None, lstat_modes=None):
     def factory(conn):
         @contextlib.asynccontextmanager
         async def manager():
-            yield _FakeSFTP(store, fail=fail, lstat_error=lstat_error)
+            yield _FakeSFTP(
+                store,
+                fail=fail,
+                lstat_error=lstat_error,
+                lstat_modes=lstat_modes,
+            )
 
         return manager()
 
@@ -478,6 +501,195 @@ async def test_shell_fallback_real_shell_refuses_symlink(tmp_path):
     assert victim.read_bytes() == b"untouched"
     assert target_path.is_symlink()
     assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_real_shell_refuses_directory_target(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    target_path = deploy_dir / "computemcp-job.sh"
+    target_path.mkdir()
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _LocalShellConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "directory" in str(excinfo.value)
+    assert target_path.is_dir()
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_real_shell_refuses_marker_symlink(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"untouched")
+    marker_path = deploy_dir / "marker"
+    marker_path.symlink_to(victim)
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _LocalShellConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "refusing symlink" in str(excinfo.value)
+    assert victim.read_bytes() == b"untouched"
+    assert marker_path.is_symlink()
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_real_shell_refuses_marker_directory(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    marker_path = deploy_dir / "marker"
+    marker_path.mkdir()
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _LocalShellConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "directory" in str(excinfo.value)
+    assert marker_path.is_dir()
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+async def test_sftp_deploy_refuses_unsafe_file_target(tmp_path, kind):
+    deploy_dir = "/remote/bundle"
+    target = posixpath.join(deploy_dir, "computemcp-job.sh")
+    mode = (
+        stat_module.S_IFLNK | 0o777
+        if kind == "symlink"
+        else stat_module.S_IFDIR | 0o755
+    )
+    store: dict[str, bytes] = {}
+    factory = _sftp_factory(store, lstat_modes={target: mode})
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_sftp(
+            factory, None, deploy_dir, contents, "marker"
+        )
+    assert kind in str(excinfo.value)
+    assert target not in store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+async def test_sftp_deploy_refuses_unsafe_marker_target(tmp_path, kind):
+    deploy_dir = "/remote/bundle"
+    marker_path = posixpath.join(deploy_dir, "marker")
+    mode = (
+        stat_module.S_IFLNK | 0o777
+        if kind == "symlink"
+        else stat_module.S_IFDIR | 0o755
+    )
+    store: dict[str, bytes] = {}
+    factory = _sftp_factory(store, lstat_modes={marker_path: mode})
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_sftp(
+            factory, None, deploy_dir, contents, "marker"
+        )
+    assert kind in str(excinfo.value)
+    assert marker_path not in store
+
+
+@pytest.mark.asyncio
+async def test_sftp_deploy_publishes_marker_atomically():
+    deploy_dir = "/remote/bundle"
+    marker_path = posixpath.join(deploy_dir, "marker")
+    store: dict[str, bytes] = {}
+    sftps: list[_FakeSFTP] = []
+
+    def factory(_conn):
+        @contextlib.asynccontextmanager
+        async def manager():
+            sftp = _FakeSFTP(store)
+            sftps.append(sftp)
+            yield sftp
+
+        return manager()
+
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+    await bundle_module._deploy_sftp(
+        factory, None, deploy_dir, contents, "marker"
+    )
+    assert store[marker_path] == b"deadbeef"
+    assert len(sftps[0].renames) == 1
+    oldpath, newpath = sftps[0].renames[0]
+    assert ".computemcp-tmp." in oldpath
+    assert newpath == marker_path
+    assert sftps[0].modes[marker_path] == 0o600
+    assert not any(".computemcp-tmp." in path for path in store)
+
+
+@pytest.mark.parametrize(
+    ("pattern_name", "valid", "invalid"),
+    [
+        ("_REQUEST_ID_RE", "req-1", "req-1\n"),
+        ("_IDENT_RE", "part-1", "part-1\n"),
+        ("_JOB_ID_RE", "job-1", "job-1\n"),
+        ("_USER_RE", "site-u", "site-u\n"),
+        ("_SCHEDULER_ID_RE", "12345", "12345\n"),
+        (
+            "_PLAN_DIGEST_RE",
+            "sha256:" + "a" * 64,
+            "sha256:" + "a" * 64 + "\n",
+        ),
+    ],
+)
+def test_identifier_patterns_reject_trailing_newline(
+    pattern_name, valid, invalid
+):
+    pattern = getattr(bundle_module, pattern_name)
+    assert pattern.match(valid)
+    assert pattern.fullmatch(valid)
+    assert pattern.match(invalid) is None
+    assert pattern.fullmatch(invalid) is None
+
+
+def test_ident_and_plan_digest_validators_reject_trailing_newline():
+    with pytest.raises(bundle_module._RequestRejected) as excinfo:
+        bundle_module._validate_optional_ident(
+            "part-1\n", bundle_module._IDENT_RE, "invalid_partition"
+        )
+    assert excinfo.value.code == "invalid_partition"
+    with pytest.raises(bundle_module._RequestRejected) as excinfo:
+        bundle_module._validate_plan_digest(
+            "sha256:" + "a" * 64 + "\n", required=True
+        )
+    assert excinfo.value.code == "invalid_plan_digest"
 
 
 def test_public_key_for_reads_pub_file(tmp_path):
