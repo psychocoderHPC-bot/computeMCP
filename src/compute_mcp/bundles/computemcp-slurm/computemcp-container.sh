@@ -659,9 +659,8 @@ install_authorized_key() {
         exit 1
     }
     local AUTH="$HOST_HOME/.ssh/authorized_keys" KEY="$COMPUTEMCP_SSH_PUBLIC_KEY"
-    mkdir -p "$HOST_HOME"
-    chmod 700 "$HOST_HOME"
-    install -d -m 700 "$HOST_HOME/.ssh"
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    ensure_safe_dir "$HOST_HOME/.ssh" 700 || exit 2
     if [ -e "$AUTH" ] && ! cmp -s "$AUTH" <(printf '%s\n' "$KEY"); then
         local BACKUP
         BACKUP="$(mktemp "$HOST_HOME/.ssh/authorized_keys.backup.XXXXXX")"

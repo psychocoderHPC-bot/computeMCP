@@ -1982,6 +1982,7 @@ def _run_apptainer_configure(
     port: int,
     *,
     sandbox: Path | None = None,
+    host_home: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
     """Run the real ``apptainer_configure`` against a fake sandbox.
 
@@ -2009,7 +2010,8 @@ def _run_apptainer_configure(
     sandbox_key = sandbox / "etc/dropbear/dropbear_ed25519_host_key"
     if sandbox_key.exists():
         sandbox_key.unlink()
-    host_home = root / "hosthome"
+    if host_home is None:
+        host_home = root / "hosthome"
     env = dict(os.environ)
     env.update(
         {
@@ -2126,6 +2128,122 @@ def test_apptainer_configure_rejects_invalid_ssh_user(tmp_path):
     result, _, _ = _run_apptainer_configure(tmp_path, "root", _free_port())
     assert result.returncode == 2, result
     assert "Invalid COMPUTEMCP_SSH_USER" in result.stderr, result.stderr
+
+
+def _run_configure_with_home(
+    base: Path, runtime: str, host_home: Path
+) -> subprocess.CompletedProcess:
+    """Run a legacy/direct ``configure`` for ``runtime`` with ``host_home``."""
+    if runtime == "apptainer":
+        result, _sandbox, _host_home = _run_apptainer_configure(
+            base, "agent", _free_port(), host_home=host_home
+        )
+        return result
+    root = base / "docker"
+    root.mkdir(parents=True, exist_ok=True)
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    _write_stub(
+        bin_dir / "docker",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'case "${1:-}" in\n'
+        "  info) exit 0 ;;\n"
+        "  container) exit 1 ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n",
+    )
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith("COMPUTEMCP_") or key == "SLURM_JOB_ID":
+            env.pop(key, None)
+    env.update(
+        {
+            "HOME": str(root / "home"),
+            "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+            "COMPUTEMCP_SYSTEM": "safehome",
+            "COMPUTEMCP_STORAGE_ROOT": str(root / "storage"),
+            "COMPUTEMCP_HOST_HOME": str(host_home),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
+        }
+    )
+    return subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "docker"])
+def test_configure_creates_private_home_components_and_rejects_symlinks(
+    tmp_path, runtime
+):
+    """Legacy/direct configure creates 0700 components and refuses symlinks."""
+    fresh_root = tmp_path / "fresh-homes"
+    host_home = fresh_root / "agents" / "agent-x" / "benchmarks" / "run-42"
+    result = _run_configure_with_home(tmp_path / f"{runtime}-ok", runtime, host_home)
+    assert result.returncode == 0, (
+        result.returncode,
+        result.stdout,
+        result.stderr,
+    )
+    auth = host_home / ".ssh" / "authorized_keys"
+    assert auth.read_text(encoding="utf-8") == "ssh-ed25519 AAAATEST fixture@test\n"
+    assert (auth.stat().st_mode & 0o777) == 0o600
+    for component in (
+        fresh_root,
+        fresh_root / "agents",
+        fresh_root / "agents" / "agent-x",
+        fresh_root / "agents" / "agent-x" / "benchmarks",
+        host_home,
+        host_home / ".ssh",
+    ):
+        assert component.is_dir() and not component.is_symlink(), component
+        assert (component.stat().st_mode & 0o777) == 0o700, (
+            component,
+            oct(component.stat().st_mode & 0o777),
+        )
+
+    outside = tmp_path / f"{runtime}-outside"
+    outside.mkdir(mode=0o700)
+    for label, setup in (
+        (
+            "intermediate",
+            lambda root: (root / "agents").symlink_to(
+                outside, target_is_directory=True
+            ),
+        ),
+        (
+            "final",
+            lambda root: (root / "run-42").symlink_to(
+                outside, target_is_directory=True
+            ),
+        ),
+    ):
+        link_root = tmp_path / f"{runtime}-{label}-homes"
+        link_root.mkdir(mode=0o700)
+        setup(link_root)
+        rejected_home = (
+            link_root / "agents" / "agent-x" / "run-42"
+            if label == "intermediate"
+            else link_root / "run-42"
+        )
+        rejected = _run_configure_with_home(
+            tmp_path / f"{runtime}-{label}-reject", runtime, rejected_home
+        )
+        assert rejected.returncode == 2, (
+            label,
+            rejected.returncode,
+            rejected.stdout,
+            rejected.stderr,
+        )
+        assert "symlink" in rejected.stderr, (label, rejected.stderr)
+        assert list(outside.iterdir()) == [], label
 
 
 def test_apptainer_configure_is_idempotent(tmp_path):
