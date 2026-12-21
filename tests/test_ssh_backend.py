@@ -1761,7 +1761,9 @@ async def test_mux_dial_host_key_error_closes_both_socketpair_fds(monkeypatch):
     import compute_mcp.ssh_backend as ssh_backend
     from compute_mcp.ssh_backend import HostKeyError, SSHBackend
 
-    target = dataclasses.replace(_tunnel_target_for_cache(), host_key_check="on")
+    target = dataclasses.replace(
+        _tunnel_target_for_cache(), host_key_check="on"
+    )
     stream = _FakeMuxStream()
     transport = _FakeMuxTransport(stream)
     sockets = []
