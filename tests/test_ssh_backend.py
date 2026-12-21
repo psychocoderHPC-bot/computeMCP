@@ -1788,3 +1788,165 @@ def test_validate_slurm_conf_rejects_control_characters():
     ):
         with pytest.raises(ssh_backend.HelperUnavailable):
             ssh_backend._validate_slurm_conf(bad)
+
+
+async def test_route_mux_transport_close_during_blocked_create_process():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Process:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    process = _Process()
+
+    class _BlockedConn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def create_process(self, command, **kwargs):
+            entered.set()
+            await release.wait()
+            return process
+
+    transport = RouteMuxTransport(_BlockedConn(), ("python3", "/bundle/mux.py"))
+    start_task = asyncio.create_task(transport.start())
+    await asyncio.wait_for(entered.wait(), 1.0)
+    await asyncio.wait_for(transport.close(), 1.0)
+    assert transport.started is False
+    assert transport.process is None
+    assert transport.mux is None
+    release.set()
+    with pytest.raises(MuxTransportError):
+        await asyncio.wait_for(start_task, 1.0)
+    assert process.closed is True
+    assert transport.started is False
+    assert transport.process is None
+    assert transport.mux is None
+
+
+async def test_route_mux_transport_close_during_handshake_discards_mux(
+    monkeypatch,
+):
+    import compute_mcp.ssh_backend as ssh_backend
+
+    handshake_started = asyncio.Event()
+    handshake_release = asyncio.Event()
+    muxes = []
+
+    class _Process:
+        def __init__(self) -> None:
+            self.closed = False
+            self.stdin = SimpleNamespace()
+            self.stdout = SimpleNamespace()
+
+            async def hold() -> bytes:
+                await asyncio.Event().wait()
+                return b""
+
+            self.stderr = SimpleNamespace(read=hold)
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    process = _Process()
+
+    class _Conn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def create_process(self, command, **kwargs):
+            return process
+
+    class _Mux:
+        def __init__(self, *args, **kwargs) -> None:
+            self.closed = False
+            muxes.append(self)
+
+        async def start(self) -> int:
+            handshake_started.set()
+            await handshake_release.wait()
+            return 3
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        ssh_backend.mux_module, "Multiplexer", _Mux
+    )
+    transport = RouteMuxTransport(_Conn(), ("python3", "/bundle/mux.py"))
+    start_task = asyncio.create_task(transport.start())
+    await asyncio.wait_for(handshake_started.wait(), 1.0)
+    await asyncio.wait_for(transport.close(), 1.0)
+    assert process.closed is True
+    handshake_release.set()
+    with pytest.raises(MuxTransportError):
+        await asyncio.wait_for(start_task, 1.0)
+    assert muxes and muxes[0].closed is True
+    assert transport.started is False
+    assert transport.process is None
+    assert transport.mux is None
+
+
+async def test_route_mux_transport_open_stream_bounded_default_timeout(
+    monkeypatch,
+):
+    import compute_mcp.ssh_backend as ssh_backend
+
+    class _Conn:
+        def is_closed(self) -> bool:
+            return False
+
+    class _Mux:
+        def __init__(self) -> None:
+            self.closed = False
+            self.timeouts = []
+
+        async def open_stream(self, job_id, *, endpoint, timeout):
+            self.timeouts.append(timeout)
+            return (job_id, endpoint, timeout)
+
+    fake_mux = _Mux()
+    transport = RouteMuxTransport(_Conn(), ("python3", "/bundle/mux.py"))
+    transport._started = True
+    transport.mux = fake_mux
+    result = await transport.open_stream("job", "127.0.0.1:2222")
+    assert result[2] == ssh_backend.mux_module.DEFAULT_OPEN_TIMEOUT
+    assert result[2] is not None and result[2] > 0
+    await transport.open_stream("job", "127.0.0.1:2222", timeout=None)
+    assert fake_mux.timeouts[-1] == ssh_backend.mux_module.DEFAULT_OPEN_TIMEOUT
+    await transport.open_stream("job", "127.0.0.1:2222", timeout=0.25)
+    assert fake_mux.timeouts[-1] == 0.25
+
+    monkeypatch.setattr(ssh_backend.mux_module, "DEFAULT_OPEN_TIMEOUT", 0.05)
+
+    class _SilentMux:
+        def __init__(self) -> None:
+            self.closed = False
+            self.seen = None
+
+        async def open_stream(self, job_id, *, endpoint, timeout):
+            self.seen = timeout
+            await asyncio.wait_for(asyncio.sleep(10.0), timeout)
+
+    silent = _SilentMux()
+    transport.mux = silent
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            transport.open_stream("job", "127.0.0.1:2222"), 1.0
+        )
+    assert silent.seen == 0.05
+    for bad in (0, -1, float("nan"), float("inf"), True, "1"):
+        with pytest.raises(MuxTransportError):
+            await transport.open_stream(
+                "job", "127.0.0.1:2222", timeout=bad
+            )

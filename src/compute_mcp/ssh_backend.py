@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import errno
 import logging
+import math
 import os
 import re
 import shlex
@@ -907,6 +908,27 @@ class RouteMuxTransport:
             and not self.connection.is_closed()
         )
 
+    async def _cleanup_failed_start(
+        self, process, mux, drain_task
+    ) -> None:
+        """Discard a start that failed or raced with close without publishing."""
+        if mux is not None:
+            with contextlib.suppress(Exception):
+                await mux.close()
+        if process is not None:
+            with contextlib.suppress(Exception):
+                process.close()
+        if drain_task is not None and not drain_task.done():
+            drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await drain_task
+        if self.process is process:
+            self.process = None
+        if self.mux is mux:
+            self.mux = None
+        if self._stderr_task is drain_task:
+            self._stderr_task = None
+
     async def start(self) -> int:
         """Open the single helper channel and complete the mux handshake."""
         async with self._start_lock:
@@ -919,6 +941,8 @@ class RouteMuxTransport:
             if self.connection.is_closed():
                 raise MuxTransportError("route connection is closed")
             await _wait_for_no_session_channels(self.connection)
+            if self._closed:
+                raise MuxTransportError("mux transport is closed")
             if self._env is None:
                 command = shlex.join(self.helper_argv)
             else:
@@ -945,8 +969,13 @@ class RouteMuxTransport:
                 raise MuxTransportError(
                     f"could not start the route mux helper: {exc}"
                 ) from exc
+            if self._closed:
+                with contextlib.suppress(Exception):
+                    process.close()
+                raise MuxTransportError("mux transport is closed")
             self.process = process
-            self._stderr_task = asyncio.create_task(self._drain_stderr(process))
+            drain_task = asyncio.create_task(self._drain_stderr(process))
+            self._stderr_task = drain_task
             mux = mux_module.Multiplexer(
                 process.stdout,
                 process.stdin,
@@ -960,8 +989,7 @@ class RouteMuxTransport:
             try:
                 version = await mux.start()
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    process.close()
+                await self._cleanup_failed_start(process, mux, drain_task)
                 raise
             except Exception as exc:
                 with contextlib.suppress(Exception):
@@ -969,16 +997,21 @@ class RouteMuxTransport:
                 # Give the drain a moment to collect what the helper printed
                 # before it exited (a missing file, an old Python, a usage
                 # error); without it the cause never reaches the caller.
-                if self._stderr_task is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(
-                            asyncio.shield(self._stderr_task), 1.0
-                        )
+                with contextlib.suppress(
+                    asyncio.CancelledError, Exception
+                ):
+                    await asyncio.wait_for(
+                        asyncio.shield(drain_task), 1.0
+                    )
                 detail = _stderr_detail(self.stderr_tail)
+                await self._cleanup_failed_start(process, mux, drain_task)
                 raise MuxTransportError(
                     "route mux helper did not complete its version handshake"
                     + (f": {detail}" if detail else "")
                 ) from exc
+            if self._closed:
+                await self._cleanup_failed_start(process, mux, drain_task)
+                raise MuxTransportError("mux transport is closed")
             self.mux = mux
             self._started = True
             return version
@@ -993,12 +1026,24 @@ class RouteMuxTransport:
         """Open one inner stream to *job_id*'s loopback relay *endpoint*.
 
         The endpoint travels in the ``OPEN`` frame, so the helper needs no
-        registry file shared with the gateway host.
+        registry file shared with the gateway host.  An omitted or ``None``
+        timeout uses the bounded mux default instead of waiting forever.
         """
         if not self._started or self.mux is None:
             raise MuxTransportError("mux transport not started")
         if self.mux.closed:
             raise MuxTransportError("mux transport closed")
+        if timeout is None:
+            timeout = mux_module.DEFAULT_OPEN_TIMEOUT
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise MuxTransportError(
+                "mux stream open timeout must be positive and finite"
+            )
         return await self.mux.open_stream(
             job_id, endpoint=endpoint, timeout=timeout
         )
@@ -1024,29 +1069,33 @@ class RouteMuxTransport:
             return
 
     async def close(self) -> None:
-        """Close the mux, the helper channel and its pump, in that order."""
-        if self._closed:
-            return
+        """Close the mux, the helper channel and its pump, in that order.
+
+        The closed flag is set before any await so an in-flight ``start`` that
+        returns from ``create_process`` or the handshake observes it and fails
+        without publishing the helper or mux.  Cleanup can run without waiting
+        for that blocked start; the start path discards its own local process.
+        """
         self._closed = True
         mux = self.mux
+        self.mux = None
+        process = self.process
+        self.process = None
+        task = self._stderr_task
+        self._stderr_task = None
+        self._started = False
         if mux is not None:
             with contextlib.suppress(Exception):
                 await mux.close()
-        process = self.process
         if process is not None:
             with contextlib.suppress(Exception):
                 process.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(process.wait_closed(), 5.0)
-        task = self._stderr_task
-        self._stderr_task = None
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-        self.mux = None
-        self.process = None
-        self._started = False
 
     def __repr__(self) -> str:  # pragma: no cover - debug aid
         return (
