@@ -1912,6 +1912,49 @@ def test_append_include_multiline_without_trailing_comma(tmp_path, include_text)
     assert reparsed["include"] == ["systems/a.toml", "systems/b.toml"]
 
 
+def test_append_include_preserves_file_mode(tmp_path):
+    import stat
+
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(tmp_path, 'include = ["systems/a.toml"]\n\n')
+    path.chmod(0o640)
+    append_include(path, "systems/b.toml")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
+def test_append_include_preserves_file_mode_on_rollback(tmp_path):
+    import stat
+
+    from compute_mcp.config import ConfigError, append_include
+
+    path = _include_base(tmp_path)
+    path.chmod(0o640)
+    with pytest.raises(ConfigError):
+        append_include(path, "systems/missing.toml")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_append_include_multiline_string_with_trailing_quote(tmp_path):
+    from compute_mcp.config import append_include, load_config
+
+    # A valid multiline basic string whose content ends in a quote:
+    # ``"""systems/a""""`` parses to ``systems/a"``.
+    (tmp_path / "systems").mkdir()
+    (tmp_path / "systems" / 'a"').write_text(
+        '[targets.a]\nssh_targets = ["a"]\nuser = "agent"\n'
+        "native_access = true\n"
+    )
+    path = _include_base(
+        tmp_path, 'include = [\n    """systems/a""""\n]\n\n'
+    )
+    append_include(path, "systems/b.toml")
+    reparsed = tomllib.loads(path.read_text())
+    assert reparsed["include"] == ['systems/a"', "systems/b.toml"]
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
 def test_append_include_standalone_comment_after_unterminated_last_element(tmp_path):
     from compute_mcp.config import append_include, load_config
 

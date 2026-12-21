@@ -6016,19 +6016,28 @@ def _find_include_array_close(
         while cursor < len(line):
             char = line[cursor]
             if basic3:
-                if line.startswith('"""', cursor):
-                    basic3 = False
-                    cursor += 3
-                    continue
                 if char == "\\":
                     cursor += 2
+                    continue
+                if line.startswith('"""', cursor):
+                    # Up to two quotes before the closing delimiter belong to
+                    # the string content; consume the whole trailing run so
+                    # a quote from ``"""a""""`` cannot open a new string.
+                    run = cursor + 3
+                    while run < len(line) and line[run] == '"':
+                        run += 1
+                    basic3 = False
+                    cursor = run
                     continue
                 cursor += 1
                 continue
             if literal3:
                 if line.startswith("'''", cursor):
+                    run = cursor + 3
+                    while run < len(line) and line[run] == "'":
+                        run += 1
                     literal3 = False
-                    cursor += 3
+                    cursor = run
                     continue
                 cursor += 1
                 continue
@@ -6097,23 +6106,29 @@ def _ensure_include_trailing_comma(text: str, path: Path) -> str:
     while cursor < end:
         char = text[cursor]
         if basic3:
-            if text.startswith('"""', cursor):
-                basic3 = False
-                cursor += 3
-                last_index, last_char = cursor - 1, '"'
-                continue
             if char == "\\":
                 cursor += 2
                 last_index, last_char = cursor - 1, text[cursor - 1]
+                continue
+            if text.startswith('"""', cursor):
+                run = cursor + 3
+                while run < end and text[run] == '"':
+                    run += 1
+                basic3 = False
+                last_index, last_char = run - 1, '"'
+                cursor = run
                 continue
             last_index, last_char = cursor, char
             cursor += 1
             continue
         if literal3:
             if text.startswith("'''", cursor):
+                run = cursor + 3
+                while run < end and text[run] == "'":
+                    run += 1
                 literal3 = False
-                cursor += 3
-                last_index, last_char = cursor - 1, "'"
+                last_index, last_char = run - 1, "'"
+                cursor = run
                 continue
             last_index, last_char = cursor, char
             cursor += 1
@@ -6223,11 +6238,12 @@ def append_include(config_path: str | Path, include_entry: str) -> None:
         if path.read_text() != original:
             raise ConfigError(f"{path}: configuration changed while appending include")
 
-        _atomic_write(path, updated)
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
         try:
             load_config(path, token_file=None)
         except Exception:
-            _atomic_write(path, original)
+            _atomic_write(path, original, mode=mode)
             raise
 
 
