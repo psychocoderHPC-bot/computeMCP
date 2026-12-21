@@ -234,6 +234,15 @@ class FakeTransport:
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
             "build_manifest_v2": True,
+            "parser_versions": {
+                "sinfo": "fake-v2",
+                "squeue": "fake-v2",
+                "sacct": "fake-v2",
+                "sacctmgr": "fake-v2",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "fake-v2",
+            },
         }
 
     async def inspect(self, target, request, *, timeout=None):
@@ -338,7 +347,12 @@ class FakeTransport:
                 },
             )
         )
-        return SimpleNamespace(status="ok", code="ok", records=records)
+        return SimpleNamespace(
+            status="ok",
+            code="ok",
+            records=records,
+            parser_version="squeue-binding-v4",
+        )
 
     async def cancel_job(self, target, **kwargs):
         self.cancel_calls.append(kwargs)
@@ -6016,6 +6030,143 @@ async def test_managed_locked_alias_admission_preserved(tmp_path):
         }
         assert record.preset_binding_digest == expected_binding.binding_digest
         assert record.preset_lock_digest == expected_binding.lock_digest
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_managed_submit_type_error_after_invocation_is_ambiguous_not_retried(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    calls = []
+
+    async def post_submit_type_error(target, plan, **kwargs):
+        calls.append(kwargs)
+        raise TypeError("response decode failed after successful submission")
+
+    transport.submit_plan = post_submit_type_error
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "type-error-no-retry",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        assert len(calls) == 1
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.state == jobcore.SUBMISSION_UNKNOWN
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_managed_submit_legacy_signature_selected_before_invocation(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    calls = []
+
+    async def legacy_submit(target, plan, *, managed_job_id, request_id):
+        calls.append((managed_job_id, request_id))
+        return SimpleNamespace(
+            status="ok",
+            code="accepted",
+            records=[
+                {"scheduler_id": "88888", "cluster": "testcluster"}
+            ],
+        )
+
+    transport.submit_plan = legacy_submit
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "legacy-submit-signature",
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(calls) == 1
+        record = env.gw.job_store.load_record((await resp.json())["job_id"])
+        assert record.slurm_job_id == "88888"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.parametrize("proof_sid", [None, "99999"])
+async def test_helper_inconclusive_cluster_mismatch_cancel_proof_bound_to_scheduler_id(
+    tmp_path, proof_sid
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        proof = {
+            "cancel_requested": True,
+            "cancel_status": "ok",
+            "cancel_code": "cancel_requested",
+            "cancel_unproven": False,
+        }
+        if proof_sid is not None:
+            proof["scheduler_id"] = proof_sid
+        return SimpleNamespace(
+            status="inconclusive",
+            code="cluster_mismatch",
+            records=[
+                {"scheduler_id": "77780", "cluster": "othercluster"},
+                proof,
+            ],
+        )
+
+    async def unavailable_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="unavailable", code="scancel_unavailable", records=()
+        )
+
+    transport.submit_plan = inconclusive_submit
+    transport.cancel_job = unavailable_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": f"cancel-proof-unbound-{proof_sid}",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        assert len(transport.cancel_calls) == 1
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "77780"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
     finally:
         await client.close()
         await env.gw.stop()

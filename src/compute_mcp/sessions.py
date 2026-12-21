@@ -39,6 +39,8 @@ AccessRecheck = Callable[[], Awaitable[None]]
 # Bounded graceful-close and abort-confirmation windows for a PTY session.
 SESSION_CLOSE_TIMEOUT = 3.0
 SESSION_CLOSE_ABORT_TIMEOUT = 2.0
+# How often the janitor scans for idle or naturally closed sessions.
+SESSION_REAP_INTERVAL = 30.0
 
 
 class SessionError(RuntimeError):
@@ -166,6 +168,11 @@ class SessionManager:
         self._sessions: dict[str, ManagedSession] = {}
         self._readers: dict[str, asyncio.Task] = {}
         self._janitor: asyncio.Task | None = None
+        # Slots reserved by creates that are still awaiting connection/PTY
+        # setup.  Accounting for them under a lock prevents concurrent creates
+        # from all observing the same free quota before any session is inserted.
+        self._reservations: dict[str, int] = {}
+        self._reservation_lock = asyncio.Lock()
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -243,9 +250,14 @@ class SessionManager:
         *,
         reason: str = "closed",
     ) -> None:
+        cancelled = False
         for session, reader in list(detached):
             try:
                 await self._finish_session_close(session, reader, reason)
+            except asyncio.CancelledError:
+                # Keep tearing down every detached session; cancellation is
+                # re-raised once all remote closes have completed.
+                cancelled = True
             except Exception as exc:  # noqa: BLE001 - bulk cleanup continues
                 log.warning(
                     "session %s close failed (%s): %s",
@@ -253,6 +265,8 @@ class SessionManager:
                     reason,
                     exc,
                 )
+        if cancelled:
+            raise asyncio.CancelledError()
 
     async def revoke_clients(
         self, client_ids: Iterable[str], reason: str = "access changed"
@@ -262,6 +276,49 @@ class SessionManager:
         return len(detached)
 
     async def _finish_session_close(
+        self,
+        session: ManagedSession,
+        reader: asyncio.Task | None,
+        reason: str,
+    ) -> None:
+        """Complete remote close even if the caller is cancelled.
+
+        Cancelling a janitor tick or a bulk finish must not abort the remote
+        PTY teardown midway.  The close runs in its own task; cancellation is
+        re-raised only after that task has finished.
+        """
+        task = asyncio.create_task(
+            self._finish_session_close_inner(session, reader, reason)
+        )
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                if task.done():
+                    break
+            except Exception:
+                break
+        error: Exception | None = None
+        if not task.cancelled():
+            error = task.exception()
+        if cancelled:
+            if error is not None:
+                log.warning(
+                    "session %s close failed (%s): %s",
+                    session.id,
+                    reason,
+                    error,
+                )
+            raise asyncio.CancelledError()
+        if task.cancelled():
+            raise asyncio.CancelledError()
+        if error is not None:
+            raise error
+
+    async def _finish_session_close_inner(
         self,
         session: ManagedSession,
         reader: asyncio.Task | None,
@@ -306,7 +363,61 @@ class SessionManager:
 
     # -- operations --------------------------------------------------------
     def _client_sessions(self, client_id: str) -> list[ManagedSession]:
-        return [s for s in self._sessions.values() if s.client_id == client_id]
+        """Active (not naturally closed) sessions owned by *client_id*."""
+        return [
+            s
+            for s in self._sessions.values()
+            if s.client_id == client_id and not s.closed
+        ]
+
+    async def _reserve_session_slot(self, client_id: str) -> None:
+        async with self._reservation_lock:
+            active = len(self._client_sessions(client_id))
+            pending = self._reservations.get(client_id, 0)
+            if active + pending >= self.config.max_per_client:
+                raise SessionLimitError("per-client session limit reached")
+            self._reservations[client_id] = pending + 1
+
+    def _release_session_slot(self, client_id: str) -> None:
+        pending = self._reservations.get(client_id, 0)
+        if pending <= 1:
+            self._reservations.pop(client_id, None)
+        else:
+            self._reservations[client_id] = pending - 1
+
+    async def _trim_closed_sessions(self, client_id: str) -> None:
+        """Evict oldest naturally closed sessions beyond the retained bound.
+
+        Closed sessions stay readable until the client drains their final
+        output, but they must not accumulate unbounded entries or buffers.
+        Keep total retained sessions (active plus closed, counting pending
+        creates) within ``max_per_client`` by detaching the oldest closed
+        sessions and completing their teardown before publishing a new one.
+        """
+        detached: list[tuple[ManagedSession, asyncio.Task | None]] = []
+        async with self._reservation_lock:
+            active = len(self._client_sessions(client_id))
+            pending = self._reservations.get(client_id, 0)
+            allowed_closed = max(
+                self.config.max_per_client - active - pending, 0
+            )
+            closed = [
+                s
+                for s in self._sessions.values()
+                if s.client_id == client_id and s.closed
+            ]
+            excess = len(closed) - allowed_closed
+            if excess > 0:
+                closed.sort(key=lambda s: s.created_at)
+                for session in closed[:excess]:
+                    try:
+                        detached.append(self._detach_session(session.id))
+                    except SessionNotFound:
+                        continue
+        if detached:
+            await self.finish_detached(
+                detached, reason="closed session retention limit"
+            )
 
     async def _authorize_job(self, target: str, job_id: str) -> None:
         if self.job_authorizer is None:
@@ -349,82 +460,89 @@ class SessionManager:
         job_id: str | None = None,
         recheck: AccessRecheck | None = None,
     ) -> ManagedSession:
-        if len(self._client_sessions(client_id)) >= self.config.max_per_client:
-            raise SessionLimitError("per-client session limit reached")
-        if not (1 <= columns <= 1000) or not (1 <= rows <= 1000):
-            raise SessionError("invalid terminal size")
-
-        if job_id is not None:
-            job_id = str(job_id)
-            if not job_id:
-                raise SessionError("job_id must be a non-empty string")
-            # An explicit id is never silently replaced by a shared or private
-            # default.  Refuse it before any connection work when this manager
-            # has no job-scoped provider to resolve it.
-            if self.job_provider is None:
-                raise SessionError(
-                    "job-scoped session requested but no job provider is configured"
-                )
-            await self._authorize_job(target.name, job_id)
-        if recheck is not None:
-            await recheck()
-
-        dedicated_conn = None
-        process = None
+        await self._reserve_session_slot(client_id)
         try:
+            if not (1 <= columns <= 1000) or not (1 <= rows <= 1000):
+                raise SessionError("invalid terminal size")
+
             if job_id is not None:
-                _, conn = await self.job_provider(target.name, job_id)
-            elif target.connect_mode == "dedicated" and self.dedicated_provider is not None:
-                _, conn = await self.dedicated_provider(target.name)
-                dedicated_conn = conn
-            else:
-                _, conn = await self.provider(target.name)
-            process = await self.backend.create_session(conn, cwd, columns, rows)
-            # Revalidate target and job/queue authorization after the awaits
-            # and before publishing the session.  A config reload may revoke
-            # the client while the backend is creating the PTY.  Run the job
-            # check first and the caller's live-state recheck LAST: recheck
-            # resolves the current live client/config atomically, and there is
-            # no await between its return and the synchronous session insert,
-            # so a reload's synchronous detach/publication cannot interleave.
+                job_id = str(job_id)
+                if not job_id:
+                    raise SessionError("job_id must be a non-empty string")
+                # An explicit id is never silently replaced by a shared or private
+                # default.  Refuse it before any connection work when this manager
+                # has no job-scoped provider to resolve it.
+                if self.job_provider is None:
+                    raise SessionError(
+                        "job-scoped session requested but no job provider is configured"
+                    )
+                await self._authorize_job(target.name, job_id)
+            if recheck is not None:
+                await recheck()
+
+            dedicated_conn = None
+            process = None
             try:
                 if job_id is not None:
-                    await self._authorize_job(target.name, job_id)
-                if recheck is not None:
-                    await recheck()
+                    _, conn = await self.job_provider(target.name, job_id)
+                elif target.connect_mode == "dedicated" and self.dedicated_provider is not None:
+                    _, conn = await self.dedicated_provider(target.name)
+                    dedicated_conn = conn
+                else:
+                    _, conn = await self.provider(target.name)
+                process = await self.backend.create_session(conn, cwd, columns, rows)
+                # Bound retained closed-but-readable sessions before publishing
+                # the new one.  This runs before the final rechecks so no await
+                # separates authorization revalidation from the synchronous
+                # session insert below.
+                await self._trim_closed_sessions(client_id)
+                # Revalidate target and job/queue authorization after the awaits
+                # and before publishing the session.  A config reload may revoke
+                # the client while the backend is creating the PTY.  Run the job
+                # check first and the caller's live-state recheck LAST: recheck
+                # resolves the current live client/config atomically, and there is
+                # no await between its return and the synchronous session insert,
+                # so a reload's synchronous detach/publication cannot interleave.
+                try:
+                    if job_id is not None:
+                        await self._authorize_job(target.name, job_id)
+                    if recheck is not None:
+                        await recheck()
+                except BaseException:
+                    await self._discard_process(process)
+                    process = None
+                    raise
             except BaseException:
-                await self._discard_process(process)
-                process = None
+                if dedicated_conn is not None:
+                    conn = dedicated_conn
+                    dedicated_conn = None
+                    with contextlib.suppress(BaseException):
+                        await self.backend.close_connection(conn)
                 raise
-        except BaseException:
-            if dedicated_conn is not None:
-                conn = dedicated_conn
-                dedicated_conn = None
-                with contextlib.suppress(BaseException):
-                    await self.backend.close_connection(conn)
-            raise
-        now = time.time()
-        session_id = secrets.token_urlsafe(18)
-        session = ManagedSession(
-            id=session_id,
-            client_id=client_id,
-            target=target.name,
-            process=process,
-            created_at=now,
-            last_activity=now,
-            dedicated_conn=dedicated_conn,
-            job_id=job_id,
-        )
-        self._sessions[session_id] = session
-        self._readers[session_id] = asyncio.create_task(self._drain(session))
-        log.info(
-            "session %s created for client %s on %s (%s)",
-            session_id,
-            client_id,
-            target.name,
-            "dedicated" if dedicated_conn is not None else "shared",
-        )
-        return session
+            now = time.time()
+            session_id = secrets.token_urlsafe(18)
+            session = ManagedSession(
+                id=session_id,
+                client_id=client_id,
+                target=target.name,
+                process=process,
+                created_at=now,
+                last_activity=now,
+                dedicated_conn=dedicated_conn,
+                job_id=job_id,
+            )
+            self._sessions[session_id] = session
+            self._readers[session_id] = asyncio.create_task(self._drain(session))
+            log.info(
+                "session %s created for client %s on %s (%s)",
+                session_id,
+                client_id,
+                target.name,
+                "dedicated" if dedicated_conn is not None else "shared",
+            )
+            return session
+        finally:
+            self._release_session_slot(client_id)
 
     def _get(
         self, session_id: str, client_id: str, *, admin: bool = False
@@ -490,7 +608,11 @@ class SessionManager:
                 and not session.closed
                 and time.monotonic() < deadline
             ):
+                # A waiting reader is active use; keep the janitor from
+                # reaping the session while it is blocked in this wait.
+                session.last_activity = time.time()
                 await asyncio.sleep(0.1)
+                session.last_activity = time.time()
         # Revalidate after any wait before returning/draining buffered output:
         # a revocation during the wait detaches the session and must not leak
         # already-buffered data.
@@ -598,7 +720,7 @@ class SessionManager:
         ]
 
     def count_for_client(self, client_id: str) -> int:
-        return sum(1 for s in self._sessions.values() if s.client_id == client_id)
+        return len(self._client_sessions(client_id))
 
     def count_for_target(self, target: str) -> int:
         return sum(1 for s in self._sessions.values() if s.target == target)
@@ -633,7 +755,7 @@ class SessionManager:
     async def _reap_idle(self) -> None:
         try:
             while True:
-                await asyncio.sleep(30)
+                await asyncio.sleep(SESSION_REAP_INTERVAL)
                 now = time.time()
                 for session_id, session in list(self._sessions.items()):
                     if now - session.last_activity > self.config.idle_timeout:
