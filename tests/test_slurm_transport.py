@@ -1459,6 +1459,73 @@ async def test_i04_malformed_truncated_oversize_fail_closed_without_cache():
     assert fresh is not malformed
 
 
+async def test_i04_malformed_runner_result_returns_remote_result():
+    results = [
+        object(),
+        {"value": object()},
+        {"value": float("nan")},
+        {"nested": {1: "non-string key", "bad": object()}},
+    ]
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        return results.pop(0)
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    for index in range(4):
+        result = await client.inspect(target, _inspect(f"i04-bad-result-{index}"))
+        assert result.status in ("inconclusive", "unavailable"), (index, result)
+        assert result.code in ("malformed_response", "transport_error"), (
+            index,
+            result,
+        )
+        assert result.remote_cost == 0
+    assert results == []
+
+
+async def test_i04_missing_helper_stderr_detected_with_stdout_banner():
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        return SimpleNamespace(
+            exit_status=2,
+            stdout=b"Welcome to the login node\n",
+            stderr=(
+                b"python3: can't open file '/bundle/computemcp-slurm-ops.py': "
+                b"[Errno 2] No such file or directory\n"
+            ),
+        )
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    result = await client.inspect(target, _inspect("i04-missing-helper-banner"))
+    assert result.status == "unavailable", result
+    assert result.code == "operator_action_required", result
+    assert result.remote_cost == 0
+
+
 async def test_i04_timeout_cancel_and_oversize_process_cleanup():
     # Timeout and cancellation terminate the helper process.
     class _HangingReader:
@@ -1939,6 +2006,171 @@ async def test_site_default_plan_constraints_reject_inconsistent_association_bef
         )
         assert result.status == "rejected", (index, result)
         assert result.code == code, (index, result)
+        assert result.remote_cost == 0
+    assert called == []
+
+
+async def test_managed_plan_rendered_digest_must_be_string_and_match():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("invalid rendered plan reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    cases = [
+        (None, PLAN_DIGEST),
+        (123, PLAN_DIGEST),
+        (PLAN_DIGEST, None),
+        (PLAN_DIGEST, 456),
+        (PLAN_DIGEST, "sha256:" + "b" * 64),
+    ]
+    for index, (plan_digest, rendered_digest) in enumerate(cases):
+        plan = _managed_plan()
+        plan.plan_digest = plan_digest
+        plan.rendered.plan_digest = rendered_digest
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-rendered-digest-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_rendered_plan", (index, result)
+        assert result.remote_cost == 0
+    submit_plan = _managed_plan(mode="submit", argv=SUBMIT_ARGV)
+    submit_plan.rendered.plan_digest = None
+    submitted = await client.submit_plan(
+        target,
+        submit_plan,
+        managed_job_id="job-1",
+        request_id="bad-rendered-submit-digest",
+        settings=MANAGED_SETTINGS,
+        settings_path=SETTINGS_PATH,
+    )
+    assert submitted.status == "rejected"
+    assert submitted.code == "invalid_rendered_plan"
+    assert called == []
+
+
+async def test_managed_plan_constraints_require_strict_integers():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("invalid constraints reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+
+    def _set(owner: str, attr: str, value):
+        def mutate(plan):
+            container = plan if owner == "__plan__" else getattr(plan, owner)
+            setattr(container, attr, value)
+
+        return mutate
+
+    mutations = []
+    for bad in (True, 10.0, "10", None):
+        mutations.append(_set("__plan__", "walltime_minutes", bad))
+        mutations.append(_set("resources", "nodes", bad))
+        mutations.append(_set("node_shape", "gpus", bad))
+        mutations.append(_set("node_shape", "cpus", bad))
+        mutations.append(_set("node_shape", "memory_mib", bad))
+    mutations.append(_set("resources", "gpus", "24"))
+    mutations.append(lambda plan: setattr(plan.resources, "cpus", 25.0))
+    for index, mutate in enumerate(mutations):
+        plan = _managed_plan()
+        mutate(plan)
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-constraints-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_constraints", (index, result)
+        assert result.remote_cost == 0
+    assert called == []
+
+
+async def test_managed_plan_rejects_malformed_sbatch_argv_before_helper():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("malformed sbatch_argv reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+
+    def _set_argv(argv):
+        return lambda plan: setattr(plan.rendered, "sbatch_argv", argv)
+
+    def _delete_argv(plan):
+        del plan.rendered.sbatch_argv
+
+    mutations = [
+        _set_argv(None),
+        _set_argv("--account=proj"),
+        _set_argv(("--account=proj", None)),
+        _set_argv(("--account=proj", 123)),
+        _set_argv(()),
+        _delete_argv,
+    ]
+    for index, mutate in enumerate(mutations):
+        plan = _managed_plan()
+        mutate(plan)
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-test-argv-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_sbatch_argv", (index, result)
+        assert result.remote_cost == 0
+    for index, mutate in enumerate(mutations):
+        plan = _managed_plan(mode="submit", argv=SUBMIT_ARGV)
+        mutate(plan)
+        result = await client.submit_plan(
+            target,
+            plan,
+            managed_job_id="job-1",
+            request_id=f"bad-submit-argv-{index}",
+            settings=MANAGED_SETTINGS,
+            settings_path=SETTINGS_PATH,
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == "invalid_sbatch_argv", (index, result)
         assert result.remote_cost == 0
     assert called == []
 

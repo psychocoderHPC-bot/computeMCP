@@ -3,7 +3,6 @@
 #
 # SPDX-License-Identifier: ISC
 import asyncio
-import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -1758,6 +1757,8 @@ class _FakeMuxTransport:
 
 
 async def test_mux_dial_host_key_error_closes_both_socketpair_fds(monkeypatch):
+    import dataclasses
+
     import compute_mcp.ssh_backend as ssh_backend
     from compute_mcp.ssh_backend import HostKeyError, SSHBackend
 
