@@ -1000,12 +1000,17 @@ optional `code:` (for example `cursor_max_offset_exceeded`) and `next_cursor:`
   (binding digest/adoption marker/auth reset), invalidates only its cached
   forward/connection/sessions/files without `scancel`, and is idempotent only
   for the same fingerprint. Stale/conflicting/terminal/stopping jobs and
-  `cluster_mismatch` fail closed. Missing pins fail closed (`pending_trust`);
-  never relax host-key checks. Sites unable to handle operator pins must
-  require pins before admission and disable pending trust.
+  `cluster_mismatch` fail closed. Pinless jobs under explicit `"on"` or
+  `"accept-new"` fail closed (`pending_trust`); the default target
+  `host_key_check = "off"` freezes an opt-out for newly admitted local
+  environments without a pin, and a later policy reload does not retroactively
+  relax an already admitted pending-trust job. Sites unable to handle operator
+  pins must require pins before admission and disable pending trust.
 - Per-job dial and readiness on config v2: each job dials its frozen
-  `container_user` and pin for direct and mux with verification on, never a
-  current target default; `pending_trust`/`identity_mismatch`/`incomplete_binding`
+  `container_user` and container host-key trust for direct and mux (explicit
+  pin verifies; frozen `host_key_check = "off"` with no pin disables
+  verification), never a current target default;
+  `pending_trust`/`identity_mismatch`/`incomplete_binding`
   and a configured route policy `cluster_id` differing from the record's
   non-None `cluster` (`cluster_mismatch`; HTTP 409 dial, managed attach refused
   without transport; unset route cluster or null record cluster allowed) fail
@@ -1893,7 +1898,14 @@ POST   /v1/enroll-requests/{request}/deny    # admin
 
 `GET /v1/files/read?encoding=stream` streams raw bytes; `PUT
 /v1/files/upload` streams the request body into SFTP without buffering; both
-support large files. A missing remote file or directory on `/v1/files/*`
+support large files. `read` and `download` reject non-regular files before
+opening them; SFTP attributes with missing or zero permissions classify as
+`unknown` and fail closed as not regular files. Uploads replace the
+destination through a sibling temporary file. On SFTPv3 servers without POSIX
+rename, an existing destination moves to a hidden `.computeMCP-replace-*.bak`
+sibling and is restored if the replacement rename fails. If that restore also
+fails, the error reports the backup path for manual recovery. A missing remote
+file or directory on `/v1/files/*`
 returns HTTP 404 with bounded structured JSON `not_found` (`"message":
 "remote path not found"`) and no path echo; genuine SSH/SFTP transport
 failures remain HTTP 502 `transport_error`. The MCP file tools surface the

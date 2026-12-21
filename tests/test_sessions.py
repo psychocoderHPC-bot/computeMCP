@@ -18,6 +18,8 @@ needed.  They pin the SessionManager contract:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import time
 
 import asyncssh
 import pytest
@@ -25,7 +27,12 @@ import pytest
 from compute_mcp import sessions as sessions_module
 from compute_mcp.config import SessionConfig, TargetConfig, TransportConfig
 from compute_mcp.files import JOB_ACCESS_DENIED_MESSAGE, JobAccessError
-from compute_mcp.sessions import SessionError, SessionManager, SessionNotFound
+from compute_mcp.sessions import (
+    SessionError,
+    SessionLimitError,
+    SessionManager,
+    SessionNotFound,
+)
 from compute_mcp.ssh_backend import SSHBackend, SSHError
 
 pytestmark = pytest.mark.asyncio
@@ -579,6 +586,261 @@ async def test_bulk_close_continues_after_one_session_close_fails(
     assert bad.alive is True
     assert good.alive is False
     assert harness.manager._sessions == {}
+
+
+class _EofStdout:
+    async def read(self, size=-1):
+        return b""
+
+
+class _ExitedProcess:
+    """A local process stand-in whose shell has exited on its own."""
+
+    def __init__(self):
+        self.stdout = _EofStdout()
+        self.stdin = _Stdin()
+        self.channel = _Channel()
+        self.exit_status = 9
+        self.terminated = 0
+        self.close_calls = 0
+        self.abort_calls = 0
+        self.alive = False
+
+    def terminate(self):
+        self.terminated += 1
+
+    def close(self):
+        self.close_calls += 1
+
+    def abort(self):
+        self.abort_calls += 1
+
+    async def wait_closed(self):
+        return None
+
+
+class _GatedCloseProcess:
+    """PTY process whose channel close waits for the test to release it."""
+
+    def __init__(self):
+        self.stdout = _BlockingStdout()
+        self.stdin = _Stdin()
+        self.channel = _Channel()
+        self.exit_status = None
+        self.terminated = 0
+        self.close_calls = 0
+        self.abort_calls = 0
+        self.alive = True
+        self.close_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.wait_cancelled = False
+
+    def terminate(self):
+        self.terminated += 1
+
+    def close(self):
+        self.close_calls += 1
+        self.close_started.set()
+
+    def abort(self):
+        self.abort_calls += 1
+
+    async def wait_closed(self):
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.wait_cancelled = True
+            raise
+        self.alive = False
+
+
+async def test_concurrent_create_reserves_slot_before_any_await():
+    harness = Harness()
+    harness.manager.config = SessionConfig(max_per_client=1)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_create = harness.backend.create_session
+
+    async def paused_create(conn, cwd, columns, rows):
+        entered.set()
+        await release.wait()
+        return await original_create(conn, cwd, columns, rows)
+
+    harness.backend.create_session = paused_create
+    first = asyncio.create_task(harness.create())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    with pytest.raises(SessionLimitError):
+        await asyncio.wait_for(harness.create(), timeout=5)
+    assert harness.manager._sessions == {}
+
+    release.set()
+    session = await asyncio.wait_for(first, timeout=5)
+    assert session.id in harness.manager._sessions
+    assert harness.manager._reservations == {}
+    await _cleanup(harness)
+
+
+async def test_failed_create_releases_reserved_slot():
+    harness = Harness(authorized=lambda target, job_id: job_id == "allowed")
+    harness.manager.config = SessionConfig(max_per_client=1)
+
+    with pytest.raises(JobAccessError):
+        await harness.create(job_id="denied")
+    assert harness.manager._reservations == {}
+
+    session = await harness.create(job_id="allowed")
+    assert session.job_id == "allowed"
+    assert harness.manager._reservations == {}
+    await _cleanup(harness)
+
+
+async def test_naturally_closed_session_does_not_consume_quota():
+    harness = Harness()
+    harness.manager.config = SessionConfig(max_per_client=1)
+    processes = [_ExitedProcess(), FakeProcess()]
+
+    async def create_session(conn, cwd, columns, rows):
+        process = processes.pop(0)
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        return process
+
+    harness.backend.create_session = create_session
+    first = await harness.create()
+    for _ in range(100):
+        if first.closed:
+            break
+        await asyncio.sleep(0.01)
+
+    assert first.closed is True
+    assert first.exit_status == 9
+    # The closed session remains readable, but its slot is reusable.
+    assert first.id in harness.manager._sessions
+    assert harness.manager.count_for_client("c") == 0
+
+    second = await harness.create()
+    assert second.id != first.id
+    assert second.id in harness.manager._sessions
+    await _cleanup(harness)
+
+
+async def test_naturally_closed_sessions_have_bounded_retention():
+    harness = Harness()
+    harness.manager.config = SessionConfig(max_per_client=2)
+    iterations = 10
+    processes = [_ExitedProcess() for _ in range(iterations)]
+
+    async def create_session(conn, cwd, columns, rows):
+        process = processes.pop(0)
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        return process
+
+    harness.backend.create_session = create_session
+    created_ids = []
+    for _ in range(iterations):
+        session = await harness.create()
+        created_ids.append(session.id)
+        for _ in range(100):
+            if session.closed:
+                break
+            await asyncio.sleep(0.01)
+        assert session.closed is True
+        # Retained active plus closed sessions stay bounded by max_per_client.
+        assert len(harness.manager._sessions) <= 2
+
+    assert set(harness.manager._sessions) == set(created_ids[-2:])
+    assert harness.manager.count_for_client("c") == 0
+    await _cleanup(harness)
+
+
+async def test_stop_completes_janitor_close_under_cancellation(monkeypatch):
+    monkeypatch.setattr(sessions_module, "SESSION_REAP_INTERVAL", 0.01)
+    harness = Harness()
+    harness.manager.config = SessionConfig(idle_timeout=0.0)
+    process = _GatedCloseProcess()
+    _use_process(harness, process)
+    await harness.create()
+    harness.manager.start()
+    try:
+        await asyncio.wait_for(
+            process.close_started.wait(), timeout=5
+        )
+        stop_task = asyncio.create_task(harness.manager.stop())
+        await asyncio.sleep(0.05)
+        assert not stop_task.done()
+        assert process.wait_cancelled is False
+        process.release.set()
+        await asyncio.wait_for(stop_task, timeout=5)
+    finally:
+        if harness.manager._janitor is not None:
+            harness.manager._janitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await harness.manager._janitor
+            harness.manager._janitor = None
+
+    assert process.alive is False
+    assert process.wait_cancelled is False
+    assert harness.manager._sessions == {}
+
+
+async def test_finish_detached_completes_all_closes_when_cancelled():
+    harness = Harness()
+    processes = [_GatedCloseProcess(), _GatedCloseProcess()]
+
+    async def create_session(conn, cwd, columns, rows):
+        process = processes.pop(0)
+        harness.backend.created.append((conn, cwd, columns, rows, process))
+        return process
+
+    harness.backend.create_session = create_session
+    await harness.create()
+    await harness.create()
+    detached = harness.manager.detach_clients(["c"])
+    assert len(detached) == 2
+
+    task = asyncio.create_task(
+        harness.manager.finish_detached(detached, reason="test")
+    )
+    first_process = detached[0][0].process
+    await asyncio.wait_for(first_process.close_started.wait(), timeout=5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert first_process.wait_cancelled is False
+
+    for session, _reader in detached:
+        session.process.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    for session, _reader in detached:
+        assert session.process.alive is False
+        assert session.process.wait_cancelled is False
+    assert harness.manager._sessions == {}
+
+
+async def test_blocking_read_refreshes_activity_and_is_not_reaped(monkeypatch):
+    monkeypatch.setattr(sessions_module, "SESSION_REAP_INTERVAL", 0.02)
+    harness = Harness()
+    harness.manager.config = SessionConfig(idle_timeout=0.3)
+    session = await harness.create()
+    harness.manager.start()
+    try:
+        started = time.time()
+        read_task = asyncio.create_task(
+            harness.manager.read(session.id, "c", 0, wait=0.7)
+        )
+        await asyncio.sleep(0.45)
+        assert session.id in harness.manager._sessions
+        assert session.closed is False
+        assert session.last_activity > started + 0.1
+        assert not read_task.done()
+
+        result = await asyncio.wait_for(read_task, timeout=5)
+        assert result["closed"] is False
+        assert result["data"] == ""
+        assert session.id in harness.manager._sessions
+    finally:
+        await harness.manager.stop()
 
 
 class _ServerShell(asyncssh.SSHServerSession):
