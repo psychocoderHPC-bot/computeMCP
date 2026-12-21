@@ -879,6 +879,95 @@ async def test_ensure_deployed_expands_home_for_sftp(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_ensure_deployed_accepts_symbolic_direct_roots(tmp_path):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path, deploy_dir="$HOME/computemcp/bundle")
+    target = replace(
+        target,
+        home_base="$HOME/computemcp-homes",
+        container=replace(
+            target.container,
+            storage_root="$HOME/computemcp",
+            host_home="$HOME/host-home",
+        ),
+    )
+    store: dict[str, bytes] = {}
+    conn = _HomeConn("/home/remote")
+    resolved = await ensure_deployed(
+        conn, target, sftp_factory=_sftp_factory(store)
+    )
+    assert resolved == "/home/remote/computemcp/bundle"
+    assert conn.commands.count(bundle_module.HOME_COMMAND) == 1
+    digest = load_bundle("computemcp-container").digest
+    assert f"/home/remote/computemcp/bundle/{marker_name(digest)}" in store
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_derives_default_deploy_and_home_from_symbolic_root(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path)
+    target = replace(
+        target,
+        container=replace(target.container, storage_root="$HOME/computemcp"),
+    )
+    store: dict[str, bytes] = {}
+    conn = _HomeConn("/home/remote")
+    resolved = await ensure_deployed(
+        conn, target, sftp_factory=_sftp_factory(store)
+    )
+    assert resolved == "/home/remote/computemcp/bundle"
+    digest = load_bundle("computemcp-container").digest
+    assert f"/home/remote/computemcp/bundle/{marker_name(digest)}" in store
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_resolved_symbolic_storage_root_overlap(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path, deploy_dir="/scratch/foo/bar")
+    target = replace(
+        target,
+        container=replace(target.container, storage_root="$HOME/x"),
+    )
+    conn = _HomeConn("/scratch/foo/bar")
+
+    def exploding_factory(_conn):
+        raise AssertionError("resolved storage-root overlap must reject before SFTP")
+
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == [bundle_module.HOME_COMMAND]
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_resolved_symbolic_home_base_overlap(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path, deploy_dir="/scratch/foo")
+    target = replace(
+        target,
+        home_base="$HOME/a",
+        container=replace(target.container, storage_root="/scratch/u"),
+    )
+    conn = _HomeConn("/scratch/foo")
+
+    def exploding_factory(_conn):
+        raise AssertionError("resolved home_base overlap must reject before SFTP")
+
+    with pytest.raises(BundleError, match="overlaps the home_base path"):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == [bundle_module.HOME_COMMAND]
+
+
+@pytest.mark.asyncio
 async def test_ensure_deployed_rejects_resolved_home_deploy_into_state_before_remote_ops(
     tmp_path,
 ):

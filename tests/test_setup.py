@@ -1533,11 +1533,26 @@ def test_validate_remote_path_accepts_home_prefix_and_safe_absolute():
     assert _validate_bundle_deploy_path("~") is None
     assert _validate_bundle_deploy_path("~/computemcp/bundle") is None
     assert _validate_bundle_deploy_path("/scratch/x/bundle") is None
-    assert _validate_bundle_deploy_path("relative/bundle") is not None
-    assert _validate_bundle_deploy_path("$HOMEfoo/bundle") is not None
-    assert _validate_bundle_deploy_path("~other/bundle") is not None
-    assert _validate_bundle_deploy_path("$HOME/\nbundle") is not None
-    assert _validate_bundle_deploy_path("$HOME/../bundle") is None
+    for bad in (
+        "relative/bundle",
+        "$HOMEfoo/bundle",
+        "~other/bundle",
+        "$HOME/\nbundle",
+        "/",
+        "/scratch/x/bundle/",
+        "$HOME/",
+        "~/",
+        "$HOME/../bundle",
+        "~/../bundle",
+        "$HOME/computemcp/../bundle",
+        "$HOME/./bundle",
+        "$HOME//bundle",
+        "~/computemcp//bundle",
+        "$HOME/computemcp/bundle/",
+        "~/computemcp/bundle/",
+        "$HOME/computemcp/bundle//",
+    ):
+        assert _validate_bundle_deploy_path(bad) is not None, bad
 
 
 def test_render_target_block_allows_home_root_for_direct_docker(tmp_path):

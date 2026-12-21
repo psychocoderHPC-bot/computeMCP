@@ -810,21 +810,38 @@ def _validate_bundle_deploy_path(value: str) -> str | None:
     """Accept an absolute path or a leading ``$HOME``/``~`` reference.
 
     The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.
+    Symbolic prefixes follow the same canonical path policy as deployment
+    roots: no control characters, traversal/dot components, repeated slashes
+    or trailing slash, and the filesystem root is rejected.
     """
     if not isinstance(value, str) or not value:
         return "enter an absolute path or a $HOME/... reference"
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         return "path contains a control character"
     if value.startswith("/"):
-        return _validate_absolute_path(value)
-    if (
+        message = _validate_absolute_path(value)
+        if message:
+            return message
+        if value == "/":
+            return (
+                "deploy directory must not be the filesystem root '/'; "
+                "choose a dedicated directory"
+            )
+        return None
+    if not (
         value == "$HOME"
         or value.startswith("$HOME/")
         or value == "~"
         or value.startswith("~/")
     ):
-        return None
-    return "enter an absolute path or a $HOME/... reference"
+        return "enter an absolute path or a $HOME/... reference"
+    if value.endswith("/"):
+        return "path must not end with a trailing slash"
+    try:
+        _validate_canonical_host_home(value, "path")
+    except ConfigError as exc:
+        return str(exc)
+    return None
 
 
 def _validate_memory_quantity(value: str) -> str | None:

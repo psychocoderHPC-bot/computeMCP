@@ -2063,24 +2063,28 @@ def _validate_resolved_deploy_layout(
     deploy_dir: str,
     *,
     resolved_host_home: str | None = None,
+    resolved_storage_root: str | None = None,
+    resolved_home_base: str | None = None,
 ) -> None:
     """Fail closed on a resolved deploy dir overlapping runtime protected paths.
 
-    ``bundle.deploy-dir`` may use ``$HOME``/``~`` and the remote home is only
-    known after connecting.  The lexical config check cannot prove separation
-    from absolute state/storage/home/environment trees, so revalidate the
-    absolute resolved directory against those runtime paths before any marker
-    probe, remote mkdir or SFTP transfer.
+    ``bundle.deploy-dir`` and direct/non-Slurm ``storage-root``,
+    ``home_base`` and ``host_home`` may use ``$HOME``/``~`` and the remote
+    home is only known after connecting.  The lexical config check cannot
+    prove separation from absolute trees, so revalidate the resolved roots
+    against each other and those runtime paths before any marker probe,
+    remote mkdir or SFTP transfer.  Unresolved symbolic values still compare
+    fail closed.
     """
     from .config import (
         ConfigError,
         _derived_default_home_base,
-        _layout_paths_overlap,
-        _validate_canonical_deployment_path,
+        _layout_paths_overlap_fail_closed,
+        _validate_canonical_host_home,
     )
 
     try:
-        deploy_dir = _validate_canonical_deployment_path(
+        deploy_dir = _validate_canonical_host_home(
             deploy_dir, "resolved bundle deploy-dir"
         )
     except ConfigError as exc:
@@ -2091,18 +2095,20 @@ def _validate_resolved_deploy_layout(
         )
 
     container = target.container
-    storage_root = container.storage_root if container is not None else None
+    storage_root = resolved_storage_root
+    if storage_root is None and container is not None:
+        storage_root = container.storage_root
     state_path: str | None = None
     if storage_root is not None:
         try:
-            storage_root = _validate_canonical_deployment_path(
-                storage_root, "container storage-root"
+            storage_root = _validate_canonical_host_home(
+                storage_root, "resolved container storage-root"
             )
         except ConfigError as exc:
             raise DeploymentLayoutError(str(exc)) from exc
         root_prefix = "" if storage_root == "/" else storage_root
         state_path = f"{root_prefix}/{target.name}/state"
-        if _layout_paths_overlap(deploy_dir, state_path):
+        if _layout_paths_overlap_fail_closed(deploy_dir, state_path):
             raise DeploymentLayoutError(
                 f"resolved deploy path {deploy_dir!r} overlaps the state path "
                 f"{state_path!r}; keep job state and the deploy directory separate"
@@ -2118,24 +2124,24 @@ def _validate_resolved_deploy_layout(
                 )
             resolved_host_home = raw_host_home
         try:
-            resolved_host_home = _validate_canonical_deployment_path(
+            resolved_host_home = _validate_canonical_host_home(
                 resolved_host_home, "resolved container host_home"
             )
         except ConfigError as exc:
             raise DeploymentLayoutError(str(exc)) from exc
-        if _layout_paths_overlap(deploy_dir, resolved_host_home):
+        if _layout_paths_overlap_fail_closed(deploy_dir, resolved_host_home):
             raise DeploymentLayoutError(
                 f"resolved deploy path {deploy_dir!r} overlaps the container "
                 f"host_home path {resolved_host_home!r}"
             )
-        if state_path is not None and _layout_paths_overlap(
+        if state_path is not None and _layout_paths_overlap_fail_closed(
             resolved_host_home, state_path
         ):
             raise DeploymentLayoutError(
                 f"resolved container host_home {resolved_host_home!r} overlaps "
                 f"the state path {state_path!r}"
             )
-        if storage_root is not None and _layout_paths_overlap(
+        if storage_root is not None and _layout_paths_overlap_fail_closed(
             resolved_host_home, storage_root
         ):
             raise DeploymentLayoutError(
@@ -2143,11 +2149,13 @@ def _validate_resolved_deploy_layout(
                 f"the storage-root path {storage_root!r}"
             )
 
-    home_base = target.home_base
+    home_base = resolved_home_base
+    if home_base is None:
+        home_base = target.home_base
     if home_base is not None:
         try:
-            home_base = _validate_canonical_deployment_path(
-                home_base, "target home_base"
+            home_base = _validate_canonical_host_home(
+                home_base, "resolved target home_base"
             )
         except ConfigError as exc:
             raise DeploymentLayoutError(str(exc)) from exc
@@ -2158,7 +2166,9 @@ def _validate_resolved_deploy_layout(
             )
         except ConfigError:
             home_base = None
-    if home_base is not None and _layout_paths_overlap(deploy_dir, home_base):
+    if home_base is not None and _layout_paths_overlap_fail_closed(
+        deploy_dir, home_base
+    ):
         raise DeploymentLayoutError(
             f"resolved deploy path {deploy_dir!r} overlaps the home_base path "
             f"{home_base!r}"
@@ -2181,7 +2191,7 @@ def _validate_resolved_deploy_layout(
                     "environments",
                     environment_name,
                 )
-                if _layout_paths_overlap(deploy_dir, environment_dir):
+                if _layout_paths_overlap_fail_closed(deploy_dir, environment_dir):
                     raise DeploymentLayoutError(
                         f"resolved deploy path {deploy_dir!r} overlaps the "
                         f"environment path {environment_dir!r}"
@@ -2195,7 +2205,7 @@ def _validate_resolved_deploy_layout(
                     "environments",
                     environment_name,
                 )
-                if _layout_paths_overlap(deploy_dir, environment_home):
+                if _layout_paths_overlap_fail_closed(deploy_dir, environment_home):
                     raise DeploymentLayoutError(
                         f"resolved deploy path {deploy_dir!r} overlaps the "
                         f"environment home path {environment_home!r}"
@@ -2222,36 +2232,40 @@ async def ensure_deployed(
     run = run or _run
     configured_deploy = resolve_deploy_dir(target)
     remote_home: str | None = None
-    if configured_deploy.startswith("/"):
-        deploy_dir = configured_deploy
-    else:
-        if not _is_home_rooted_remote_path(configured_deploy):
+
+    async def _resolve_root(value: str | None, label: str) -> str | None:
+        nonlocal remote_home
+        if value is None:
+            return None
+        if value.startswith("/"):
+            return value
+        if not _is_home_rooted_remote_path(value):
             raise BundleError(
-                "deploy directory must be absolute or start with "
-                f"$HOME/~: {configured_deploy!r}"
+                f"{label} must be absolute or start with $HOME/~: {value!r}"
             )
-        remote_home = await _read_remote_home(conn, run)
-        deploy_dir = _expand_remote_home_path(configured_deploy, remote_home)
-    resolved_host_home: str | None = None
-    raw_host_home = (
-        target.container.host_home if target.container is not None else None
+        if remote_home is None:
+            remote_home = await _read_remote_home(conn, run)
+        return _expand_remote_home_path(value, remote_home)
+
+    deploy_dir = await _resolve_root(configured_deploy, "deploy directory")
+    container = target.container
+    resolved_host_home = await _resolve_root(
+        container.host_home if container is not None else None,
+        "container host_home",
     )
-    if raw_host_home is not None:
-        if raw_host_home.startswith("/"):
-            resolved_host_home = raw_host_home
-        else:
-            if not _is_home_rooted_remote_path(raw_host_home):
-                raise BundleError(
-                    "container host_home must be absolute or start with "
-                    f"$HOME/~: {raw_host_home!r}"
-                )
-            if remote_home is None:
-                remote_home = await _read_remote_home(conn, run)
-            resolved_host_home = _expand_remote_home_path(
-                raw_host_home, remote_home
-            )
+    resolved_storage_root = await _resolve_root(
+        container.storage_root if container is not None else None,
+        "container storage-root",
+    )
+    resolved_home_base = await _resolve_root(
+        target.home_base, "target home_base"
+    )
     _validate_resolved_deploy_layout(
-        target, deploy_dir, resolved_host_home=resolved_host_home
+        target,
+        deploy_dir,
+        resolved_host_home=resolved_host_home,
+        resolved_storage_root=resolved_storage_root,
+        resolved_home_base=resolved_home_base,
     )
     marker = marker_name(contents.digest)
 
