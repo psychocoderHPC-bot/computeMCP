@@ -40,7 +40,7 @@ from typing import Any, Mapping
 
 import asyncssh
 
-from .config import TargetConfig
+from .config import TargetConfig, strict_int
 from .ssh_backend import (
     HELPER_DEFAULT_MAX_OUTPUT,
     HelperTimeout,
@@ -3855,10 +3855,10 @@ class TransportClient:
                     mux_protocol=negotiated,
                 )
             negotiated_caps = getattr(
-                multiplexer,
-                "negotiated_capabilities",
-                frozenset(manifest.operations),
+                multiplexer, "negotiated_capabilities", None
             )
+            if negotiated_caps is None:
+                negotiated_caps = manifest.operations
             operations = frozenset(manifest.operations) & frozenset(
                 negotiated_caps
             )
@@ -4404,6 +4404,7 @@ class TransportClient:
         mux = self._resolve_mux(target)
         if mux is not None:
             return await self._dispatch_mux(
+                target,
                 mux,
                 op,
                 request_id,
@@ -4527,6 +4528,7 @@ class TransportClient:
 
     async def _dispatch_mux(
         self,
+        target,
         mux,
         op: str,
         request_id: str,
@@ -4543,9 +4545,12 @@ class TransportClient:
             return _reject("route_not_connected", status="unavailable")
         if negotiated < 3:
             return _reject("unsupported_protocol", status="unsupported")
-        caps = getattr(
-            multiplexer, "negotiated_capabilities", frozenset()
-        )
+        caps = getattr(multiplexer, "negotiated_capabilities", None)
+        if caps is None:
+            try:
+                caps = self._get_manifest(target).operations
+            except BundleError:
+                caps = frozenset()
         if op not in frozenset(caps):
             return _reject("unsupported_capability", status="unsupported")
         sem = self._semaphores(id(multiplexer), bucket)
@@ -4757,19 +4762,25 @@ class TransportClient:
                         "operator_action_required", status="unavailable"
                     )
                 return _reject("transport_error", status="unavailable")
-            exit_status, stdout, stderr = self._coerce_helper_result(result)
-            if not stdout:
-                if exit_status not in (None, 0):
-                    detail = stderr.decode("utf-8", errors="replace")
-                    if (
-                        "No such file" in detail
-                        or "can't open file" in detail
-                        or "not found" in detail
-                    ):
-                        return _reject(
-                            "operator_action_required", status="unavailable"
-                        )
+            try:
+                exit_status, stdout, stderr = self._coerce_helper_result(result)
+            except (TypeError, ValueError, UnicodeError):
+                return _reject("malformed_response", status="inconclusive")
+            except Exception:  # noqa: BLE001 - runner result contract failure
+                return _reject("transport_error", status="unavailable")
+            if exit_status not in (None, 0):
+                detail = stderr.decode("utf-8", errors="replace")
+                if (
+                    "No such file" in detail
+                    or "can't open file" in detail
+                    or "not found" in detail
+                ):
+                    return _reject(
+                        "operator_action_required", status="unavailable"
+                    )
+                if not stdout:
                     return _reject("helper_failed", status="unavailable")
+            if not stdout:
                 return _reject("malformed_response", status="inconclusive")
             parsed = _parse_remote_response(
                 stdout,
@@ -4783,24 +4794,24 @@ class TransportClient:
 
 
 def _validate_binding_argv(
-    argv: tuple[str, ...], managed_job_id: str
-) -> None:
+    argv: object, managed_job_id: str
+) -> tuple[str, ...]:
     if not isinstance(managed_job_id, str) or not _JOB_ID_RE.fullmatch(
         managed_job_id
     ):
         raise _RequestRejected("invalid_managed_job_id")
-    if not argv:
-        raise _RequestRejected("invalid_sbatch_argv")
-    if not _argv_option_values(list(argv), "parsable"):
+    argv_list = _argv_list(argv)
+    if not _argv_option_values(argv_list, "parsable"):
         raise _RequestRejected("parsable_required")
-    if _argv_option_values(list(argv), "comment"):
+    if _argv_option_values(argv_list, "comment"):
         raise _RequestRejected("constraint_mismatch")
     from .slurm_policy import managed_job_name
 
     expected = managed_job_name(managed_job_id)
-    names = _argv_option_values(list(argv), "job-name")
+    names = _argv_option_values(argv_list, "job-name")
     if len(names) != 1 or names[0] != expected:
         raise _RequestRejected("constraint_mismatch")
+    return tuple(argv_list)
 
 
 class SlurmOpsTransport(TransportClient):
@@ -4840,26 +4851,33 @@ class SlurmOpsTransport(TransportClient):
         if not isinstance(partition, str) or not partition:
             raise _RequestRejected("invalid_partition")
         resources = getattr(plan, "resources", None)
-        nodes = int(getattr(resources, "nodes", 0) or 0)
-        if nodes <= 0:
+        nodes = strict_int(getattr(resources, "nodes", None))
+        if nodes is None or nodes <= 0:
             raise _RequestRejected("invalid_constraints")
 
         def _per_node(attr: str, shape_attr: str) -> int:
             total = getattr(resources, attr, None)
             if total is None:
-                total = getattr(node, shape_attr, None)
-            if total is None:
+                # node_shape is already a per-node resource vector.
+                per_node = strict_int(getattr(node, shape_attr, None))
+                if per_node is None or per_node < 0:
+                    raise _RequestRejected("invalid_constraints")
+                return per_node
+            value = strict_int(total)
+            if value is None or value < 0:
                 raise _RequestRejected("invalid_constraints")
-            value = int(total)
             if attr != "nodes" and value % nodes != 0:
                 raise _RequestRejected("invalid_constraints")
             return value if attr == "nodes" else value // nodes
 
+        time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
+        if time_minutes is None:
+            raise _RequestRejected("invalid_constraints")
         return TestConstraints(
             account=account,
             partition=partition,
             qos=qos,
-            time_minutes=int(getattr(plan, "walltime_minutes")),
+            time_minutes=time_minutes,
             nodes=nodes,
             gpus_per_node=_per_node("gpus", "gpus"),
             cpus_per_node=_per_node("cpus", "cpus"),
@@ -4873,27 +4891,31 @@ class SlurmOpsTransport(TransportClient):
         candidate = rendered if rendered is not None else getattr(plan, "rendered", None)
         if candidate is None:
             raise _RequestRejected("missing_rendered_plan")
+        candidate_argv = _argv_list(
+            getattr(candidate, "sbatch_argv", None)
+        )
         if mode == "test_only":
-            has_flag = "--test-only" in tuple(
-                getattr(candidate, "sbatch_argv", ())
-            )
-            if not has_flag:
+            if "--test-only" not in candidate_argv:
                 try:
                     from .slurm_policy import render_plan as _render_plan
                 except Exception:  # noqa: BLE001
                     raise _RequestRejected("renderer_unavailable") from None
-                candidate = _render_plan(plan, mode="test_only")
+                try:
+                    candidate = _render_plan(plan, mode="test_only")
+                except Exception:  # noqa: BLE001
+                    raise _RequestRejected("invalid_rendered_plan") from None
+                candidate_argv = _argv_list(
+                    getattr(candidate, "sbatch_argv", None)
+                )
         else:
-            if getattr(candidate, "mode", None) == "test_only" or "--test-only" in tuple(
-                getattr(candidate, "sbatch_argv", ())
-            ):
+            if getattr(candidate, "mode", None) == "test_only" or "--test-only" in candidate_argv:
                 raise _RequestRejected("test_only_not_allowed")
         plan_digest = getattr(plan, "plan_digest", None)
         rendered_digest = getattr(candidate, "plan_digest", None)
         if (
-            isinstance(plan_digest, str)
-            and isinstance(rendered_digest, str)
-            and rendered_digest != plan_digest
+            not isinstance(plan_digest, str)
+            or not isinstance(rendered_digest, str)
+            or rendered_digest != plan_digest
         ):
             raise _RequestRejected("invalid_rendered_plan")
         renderer_revision = getattr(candidate, "renderer_revision", None)
@@ -4916,13 +4938,16 @@ class SlurmOpsTransport(TransportClient):
             script = getattr(candidate, "sbatch_script", None)
             if not script:
                 raise _RequestRejected("invalid_sbatch_script")
+            argv = tuple(
+                _argv_list(getattr(candidate, "sbatch_argv", None))
+            )
             request = TestOnlyRequest(
                 request_id=request_id,
                 plan_digest=str(getattr(plan, "plan_digest")),
                 renderer_revision=str(
                     getattr(candidate, "renderer_revision")
                 ),
-                sbatch_argv=tuple(getattr(candidate, "sbatch_argv")),
+                sbatch_argv=argv,
                 sbatch_script=script,
                 constraints=constraints,
             )
@@ -4951,8 +4976,9 @@ class SlurmOpsTransport(TransportClient):
                 raise _RequestRejected("invalid_sbatch_script")
             if not settings or not settings_path:
                 raise _RequestRejected("managed_settings_required")
-            argv = tuple(getattr(candidate, "sbatch_argv"))
-            _validate_binding_argv(argv, managed_job_id)
+            argv = _validate_binding_argv(
+                getattr(candidate, "sbatch_argv", None), managed_job_id
+            )
             constraints = self._constraints_from_plan(plan)
             request = LifecycleRequest(
                 request_id=request_id,

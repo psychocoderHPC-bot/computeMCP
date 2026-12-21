@@ -76,6 +76,7 @@ from .config import (
     load_config,
     parse_duration_minutes_exact,
     parse_memory_mib_exact,
+    strict_int,
     validate_literal_name,
     validate_target_name,
 )
@@ -5043,17 +5044,26 @@ class SlurmDraftService:
         association = plan.association
         resources = getattr(plan, "resources", None)
         node = getattr(plan, "node_shape", None)
-        nodes = int(getattr(resources, "nodes", 0) or 0)
+        nodes = strict_int(getattr(resources, "nodes", None))
+        if nodes is None:
+            raise ValueError("plan has invalid nodes")
         if nodes <= 0:
             raise ValueError("plan has no nodes")
 
         def _per_node(attr: str, shape_attr: str) -> int:
             total = getattr(resources, attr, None)
             if total is None:
-                total = getattr(node, shape_attr, None)
-            if total is None:
-                raise ValueError("plan resource is missing")
-            value = int(total)
+                # node_shape is already a per-node resource vector.
+                per_node = getattr(node, shape_attr, None)
+                value = strict_int(per_node)
+                if value is None:
+                    raise ValueError("plan node resource is invalid")
+                if value < 0:
+                    raise ValueError("plan node resource is negative")
+                return value
+            value = strict_int(total)
+            if value is None:
+                raise ValueError("plan resource is invalid")
             if value < 0 or value % nodes != 0:
                 raise ValueError("plan resource total is not divisible by nodes")
             return value // nodes
@@ -5063,11 +5073,14 @@ class SlurmDraftService:
         mem_mib_per_node = _per_node("memory_mib", "memory_mib")
         if cpus_per_node < 1 or mem_mib_per_node < 1:
             raise ValueError("plan per-node resources are below safe floors")
+        time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
+        if time_minutes is None:
+            raise ValueError("plan walltime is invalid")
         constraints = TestConstraints(
             account=None if association.use_site_account else association.account,
             partition=plan.partition,
             qos=None if association.use_site_qos else association.qos,
-            time_minutes=int(plan.walltime_minutes),
+            time_minutes=time_minutes,
             nodes=nodes,
             gpus_per_node=gpus_per_node,
             cpus_per_node=cpus_per_node,
