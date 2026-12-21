@@ -23,6 +23,7 @@ import re
 import shlex
 import signal
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -13117,9 +13118,7 @@ class Gateway:
         try:
             while True:
                 try:
-                    line = await asyncio.get_running_loop().run_in_executor(
-                        None, input, "gateway> "
-                    )
+                    line = await self._read_console_line()
                 except (EOFError, KeyboardInterrupt):
                     print()
                     break
@@ -13133,6 +13132,50 @@ class Gateway:
                     print(f"error: {exc}")
         finally:
             self._interactive = False
+
+    async def _console_blocking(
+        self, func: Callable[..., Any], *args: Any, thread_name: str
+    ) -> Any:
+        """Run a blocking callable on an abandonable daemon worker thread.
+
+        A blocked call in a default-executor worker keeps ``asyncio.run``'s
+        executor shutdown waiting until the call returns.  A daemon worker
+        thread hands its result back to the event loop and can be abandoned
+        when the awaiting task is cancelled.
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+
+        def _deliver(result: Any, error: BaseException | None) -> None:
+            if future.done():
+                return
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+        def _worker() -> None:
+            try:
+                value = func(*args)
+            except BaseException as exc:  # noqa: BLE001
+                result, error = None, exc
+            else:
+                result, error = value, None
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_deliver, result, error)
+
+        threading.Thread(
+            target=_worker,
+            name=thread_name,
+            daemon=True,
+        ).start()
+        return await future
+
+    async def _read_console_line(self) -> str:
+        """Read one console line without occupying the default executor."""
+        return await self._console_blocking(
+            input, "gateway> ", thread_name="computeMCP-console-input"
+        )
 
     @staticmethod
     def _parse_2fa_flag(args: list[str]) -> tuple[bool, list[str]]:
@@ -13178,7 +13221,9 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = prompt_factor()
+                    factor = await self._console_blocking(
+                        prompt_factor, thread_name="computeMCP-console-2fa"
+                    )
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -13196,7 +13241,9 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = prompt_factor()
+                    factor = await self._console_blocking(
+                        prompt_factor, thread_name="computeMCP-console-2fa"
+                    )
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -14057,18 +14104,29 @@ async def _amain(args: argparse.Namespace) -> int:
                 signal.SIGHUP, lambda: asyncio.create_task(_reload_signal())
             )
 
-    if args.no_console or not sys.stdin.isatty():
-        await stop_event.wait()
-    else:
-        console = asyncio.create_task(gateway.run_console())
-        done, _pending = await asyncio.wait(
-            {console, asyncio.create_task(stop_event.wait())},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if console in done:
-            stop_event.set()
-
-    await runner.cleanup()
+    try:
+        if args.no_console or not sys.stdin.isatty():
+            await stop_event.wait()
+        else:
+            console = asyncio.create_task(gateway.run_console())
+            stop_wait = asyncio.create_task(stop_event.wait())
+            try:
+                done, _pending = await asyncio.wait(
+                    {console, stop_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if console in done:
+                    stop_event.set()
+            finally:
+                stop_wait.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stop_wait
+                if not console.done():
+                    console.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await console
+    finally:
+        await runner.cleanup()
     return 0
 
 
