@@ -2724,6 +2724,47 @@ def test_pool_admission_fails_closed_on_canonical_nonmember_unpriced_record(
     admitted = store.reserve_intent(snapshot, new_req, new_plan, now=12.0)
     assert admitted.status == "reserved"
 
+def test_pool_admission_counts_zero_node_active_record_as_active_job(tmp_path):
+    for label, resources in (
+        ("zero", ResourceVector(nodes=0, gpus=0, cpus=0, memory_mib=0)),
+        ("nonzero", ResourceVector(nodes=1, gpus=1, cpus=12, memory_mib=75000)),
+    ):
+        raw = v2_raw()
+        raw["resource_pools"]["pool"]["max-active-jobs"] = 1
+        _, snapshot = snapshot_for(raw)
+        store = JobStore(tmp_path / f"pool-active-{label}")
+        # Another principal's pending record occupies the single pool slot.
+        # The zero-node vector is schema-valid and still consumes active_jobs.
+        record = JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id=f"active-{label}",
+            owner_client_id="B",
+            target="site",
+            kind="private",
+            schema_version=3,
+            state=jobs.PENDING,
+            charged=True,
+            pool_id="pool",
+            partition="p1",
+            queue="q1",
+            environment="dev",
+            resources=resources,
+            walltime_minutes=120,
+        )
+        store.save_record(record)
+        new_req = request(
+            "A", queue="q1", environment="dev", request_id=f"after-{label}"
+        )
+        new_plan = resolve_effective_plan(snapshot, new_req, mode="submit")
+        denied = store.reserve_intent(snapshot, new_req, new_plan, now=10.0)
+        assert denied.status == "denied"
+        assert denied.code == "pool_quota_exceeded"
+        # Draining the record restores pool admission for both vectors.
+        store.record_terminal(record.job_id, "operator_cleanup", now=11.0)
+        admitted = store.reserve_intent(snapshot, new_req, new_plan, now=12.0)
+        assert admitted.status == "reserved"
+
+
 # ---------------------------------------------------------------------------
 # Regression coverage: rate clock, fair share, scoped corruption, submit
 # ---------------------------------------------------------------------------
