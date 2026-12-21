@@ -220,10 +220,15 @@ def test_cpu_proportional_default_gpu_derivation_sets_defaults_used():
         node=ROSI_NODE,
         alloc=AllocationConfig(single_node="cpu-proportional"),
     )
-    plan = compute_plan(target)
+    explicit = {"nodes": 1, "cpus-per-node": 8, "mem-per-node": "1G"}
+    plan = compute_plan(target, explicit)
     assert plan.mode == "cpu-proportional"
     assert plan.gpus_per_node == 4
     assert plan.defaults_used is True
+
+    plan = compute_plan(target, {**explicit, "gpus-per-node": 2})
+    assert plan.gpus_per_node == 2
+    assert plan.defaults_used is False
 
 
 def test_cpu_proportional_uses_default_cpus_without_capacity():
