@@ -1099,6 +1099,97 @@ def test_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == PIN_A
 
 
+def test_v2_layout_fails_closed_on_symbolic_host_home_overlap():
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/site/state"
+    with pytest.raises(ConfigError, match="host_home.*overlaps the state path"):
+        parse_config(raw)
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "~/u"
+    with pytest.raises(ConfigError, match="host_home.*overlaps"):
+        parse_config(raw)
+
+    # A trailing absolute suffix matching the symbolic prefix fails closed even
+    # when the symbolic path has extra trailing components.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/u/x/y"
+    with pytest.raises(ConfigError, match="host_home.*overlaps"):
+        parse_config(raw)
+
+    # Clearly disjoint mixed host_home still loads; runtime resolves it.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["container"]["host-home"] = "$HOME/computemcp/home"
+    cfg = parse_config(raw)
+    assert (
+        cfg.targets["site"].container.host_home == "$HOME/computemcp/home"
+    )
+
+
+def test_v2_layout_rejects_home_base_ancestor_with_runnable_environments():
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator"
+    raw["targets"]["site"]["container"]["storage-root"] = (
+        "/scratch/operator/computemcp"
+    )
+    with pytest.raises(ConfigError, match="home_base.*overlaps"):
+        parse_config(raw)
+
+    # A base home containing an explicit deploy-dir rejects at the deploy path
+    # too, even when state and queue environments stay disjoint from it.
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator/homes"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = (
+        "/scratch/operator/homes/deploy"
+    )
+    with pytest.raises(
+        ConfigError, match="home_base.*overlaps the deploy path"
+    ):
+        parse_config(raw)
+
+    # A sibling base whose name shares a prefix stays disjoint and loads.
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = "/scratch/operator"
+    raw["targets"]["site"]["container"]["storage-root"] = (
+        "/scratch/operator2/computemcp"
+    )
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].home_base == "/scratch/operator"
+
+
+def test_v2_layout_fails_closed_on_unresolved_symbolic_deploy_state_overlap():
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/site/state"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/site/state/bundle"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    # Clearly disjoint absolute paths still load and keep the explicit layout.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/u/bundle"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].bundle.deploy_dir == "/scratch/u/bundle"
+
+    # A symbolic deploy suffix that does not meet the absolute state segments
+    # remains valid at load; the runtime revalidates the resolved path.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/scratch/u"
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "$HOME/computemcp/bundle"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].bundle.deploy_dir == "$HOME/computemcp/bundle"
+
+
 def test_v2_non_slurm_layout_rejects_deploy_state_and_home_overlaps():
     def fixture():
         return {
@@ -3315,7 +3406,9 @@ def test_v2_canonical_host_home_normalized_into_revision_and_digest(spelling):
 
 
 def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
+    storage_root = "/scratch/operator/store"
     baseline = _v2_raw()
+    baseline["targets"]["site"]["container"]["storage-root"] = storage_root
     baseline["targets"]["site"]["container"]["host-home"] = (
         "$HOME/computemcp/rosi/home"
     )
@@ -3327,6 +3420,7 @@ def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
     base_revision, base_identity, base_digest = _canonical_identity(base_config)
 
     raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = storage_root
     raw["targets"]["site"]["container"]["host-home"] = (
         "$HOME/computemcp/rosi/home/"
     )
@@ -3341,6 +3435,7 @@ def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
     assert digest == base_digest
 
     tilde = _v2_raw()
+    tilde["targets"]["site"]["container"]["storage-root"] = storage_root
     tilde["targets"]["site"]["container"]["host-home"] = (
         "~/computemcp/rosi/home/"
     )

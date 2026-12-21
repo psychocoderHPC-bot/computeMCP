@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: ISC
 import asyncio
 import dataclasses
+import os
 import shlex
 import socket
 
@@ -59,6 +60,11 @@ class _FakeConn:
 
     async def run(self, command, **kwargs):
         return _FakeRunResult(0, b"", b"")
+
+
+def _g_output(**fields) -> str:
+    """Build a minimal ``ssh -G`` stdout string from key/value pairs."""
+    return "\n".join(f"{key} {value}" for key, value in fields.items()) + "\n"
 
 
 def make_target(name, ssh_targets, host_key="SHA256:abcdefghijklmnopqrstuvwxyz0123456789"):
@@ -180,6 +186,470 @@ async def test_ssh_g_passes_jump_user_and_port_overrides(monkeypatch):
     assert argv[argv.index("-l") + 1] == "bob"
     assert argv[argv.index("-p") + 1] == "2200"
     assert argv[-2:] == ["-G", "jump"]
+
+
+async def test_resolve_route_default_os_user_defers_to_target_fallback(
+    tmp_path, monkeypatch
+):
+    """An implicit ``ssh -G`` user must fall back to the configured target user."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway", port="22")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["user"] is None
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "alice"
+
+
+async def test_resolve_route_explicit_alias_user_wins_over_fallback(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n  HostName login.example\n  User bob\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="bob", port="22")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["user"] == "bob"
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "bob"
+
+
+async def test_resolve_route_implicit_user_with_config_uses_fallback(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] is None
+
+
+async def test_resolve_route_explicit_local_user_is_preserved(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n  HostName login.example\n  User gateway\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway", port="22")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "gateway"
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=SSHConfig(config=str(config)),
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "gateway"
+
+
+async def test_proxy_jump_explicit_local_user_is_preserved(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host route\n"
+        "  HostName route.example\n"
+        "  ProxyJump h1\n"
+        "Host h1\n"
+        "  HostName h1.example\n"
+        "  User gateway\n"
+        "  Port 2222\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        if alias == "route":
+            return _g_output(
+                hostname="route.example", user="gateway", proxyjump="h1"
+            )
+        return _g_output(hostname="h1.example", user="gateway", port="2222")
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+    ssh = SSHConfig(config=str(config))
+    info = await tunnel_module._resolve_route("route", ssh)
+    assert info["user"] is None
+    jump = info["jumps"][0]
+    assert jump["user"] == "gateway"
+    assert jump["port"] == 2222
+    await tunnel_module._dial_hop(
+        jump,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="route",
+        fallback_user="alice",
+    )
+    assert seen["username"] == "gateway"
+
+
+async def test_resolve_route_match_user_with_inline_comment(
+    tmp_path, monkeypatch
+):
+    """An inline comment on ``Match`` must not hide an explicit ``User``."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Match user gateway # local account\n"
+        "  User alice # explicit override\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="alice", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "alice"
+
+
+def test_default_ssh_user_ignores_environment(monkeypatch):
+    """OpenSSH uses the passwd entry, not ``USER``/``LOGNAME``."""
+    import pwd as pwd_module
+
+    from compute_mcp.tunnel import _default_ssh_user
+
+    expected = pwd_module.getpwuid(os.geteuid()).pw_name
+    monkeypatch.setenv("USER", "not-the-local-user")
+    monkeypatch.setenv("LOGNAME", "also-not-the-local-user")
+    assert _default_ssh_user() == expected
+
+
+async def test_resolve_route_gateway_user_with_altered_env_uses_fallback(
+    tmp_path, monkeypatch
+):
+    """Environment overrides must not make the implicit user look explicit."""
+    import pwd as pwd_module
+
+    from compute_mcp import tunnel as tunnel_module
+
+    local_user = pwd_module.getpwuid(os.geteuid()).pw_name
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+    monkeypatch.setenv("USER", "not-the-local-user")
+    monkeypatch.setenv("LOGNAME", "also-not-the-local-user")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user=local_user, port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] is None
+
+
+async def test_resolve_route_match_user_uses_initial_local_account(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Match user gateway\n"
+        "  User alice\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="alice", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "alice"
+
+
+@pytest.mark.parametrize(
+    ("criteria", "expected"),
+    [
+        ("Match localuser gateway", "alice"),
+        ("Match localuser GATEWAY", None),
+        ("Match user gateway", "alice"),
+        ("Match user GATEWAY", None),
+    ],
+)
+async def test_resolve_route_match_user_and_localuser_are_case_sensitive(
+    tmp_path, monkeypatch, criteria, expected
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(f"{criteria}\n  User alice\n")
+
+    async def fake_ssh_g(alias, ssh):
+        user = "alice" if expected else "gateway"
+        return _g_output(hostname="login.example", user=user, port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == expected
+
+
+async def test_resolve_route_include_and_wildcard_user_directive(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    include_dir = tmp_path / "included"
+    include_dir.mkdir()
+    (include_dir / "10-login.conf").write_text(
+        "Host *.example.com !bad.example.com\n"
+        "  User gateway\n"
+    )
+    config = tmp_path / "ssh_config"
+    config.write_text(f"Include {include_dir}/*.conf\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname=f"{alias}.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    ssh = SSHConfig(config=str(config))
+    good = await tunnel_module._resolve_route("login.example.com", ssh)
+    bad = await tunnel_module._resolve_route("bad.example.com", ssh)
+    assert good["user"] == "gateway"
+    assert bad["user"] is None
+
+
+@pytest.mark.parametrize("directive", ["Match exec true", "Match exec false"])
+async def test_resolve_route_match_exec_preserves_explicit_user(
+    tmp_path, monkeypatch, directive
+):
+    """Match exec is conservatively active: never re-run it or clear User."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(f"{directive}\n  User gateway\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == "gateway"
+
+
+async def test_resolve_route_nested_include_and_cycle(tmp_path, monkeypatch):
+    from compute_mcp import tunnel as tunnel_module
+
+    first = tmp_path / "first.conf"
+    second = tmp_path / "second.conf"
+    main = tmp_path / "ssh_config"
+    main.write_text(f"Include {first}\n")
+    first.write_text(f"Include {second}\n")
+    second.write_text(
+        f"Include {first}\n"
+        "Host login\n"
+        "  HostName login.example\n"
+        "  User gateway\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(main))
+    )
+    assert info["user"] == "gateway"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("CanonicalizeHostname yes\n", "gateway"),
+        ("", None),
+    ],
+)
+async def test_resolve_route_match_canonical_user_directive(
+    tmp_path, monkeypatch, prefix, expected
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        f"{prefix}Match canonical\n  User gateway\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "login", SSHConfig(config=str(config))
+    )
+    assert info["user"] == expected
+
+
+async def test_resolve_route_default_config_paths_are_injected_hermetically(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    user_config = tmp_path / "user_config"
+    system_config = tmp_path / "system_config"
+    user_config.write_text("Host other\n  User bob\n")
+    system_config.write_text("Host login\n  User gateway\n")
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user="gateway")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(
+        tunnel_module,
+        "_ssh_config_paths",
+        lambda ssh: [str(user_config), str(system_config)],
+    )
+    info = await tunnel_module._resolve_route("login", SSHConfig())
+    assert info["user"] == "gateway"
+
+
+def test_split_jump_parses_ssh_uri_user_host_and_port():
+    from compute_mcp.tunnel import _split_jump
+
+    assert _split_jump("ssh://u@h1:2222") == ("u", "h1", 2222)
+    assert _split_jump("ssh://u@[2001:db8::1]:2222") == ("u", "2001:db8::1", 2222)
+    assert _split_jump("ssh://h1") == (None, "h1", None)
+
+
+async def test_proxy_jump_ssh_uri_hop_keeps_user_and_port(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host route\n"
+        "  HostName route.example\n"
+        "  ProxyJump ssh://u@h1:2222\n"
+        "Host h1\n"
+        "  HostName h1.example\n"
+    )
+
+    async def fake_ssh_g(alias, ssh):
+        if alias == "route":
+            return _g_output(
+                hostname="route.example",
+                user="gateway",
+                proxyjump="ssh://u@h1:2222",
+            )
+        assert alias == "h1"
+        return _g_output(hostname="h1.example", user="gateway", port="22")
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    info = await tunnel_module._resolve_route(
+        "route", SSHConfig(config=str(config))
+    )
+    assert info["jumps"][0]["alias"] == "h1"
+    assert info["jumps"][0]["hostname"] == "h1.example"
+    assert info["jumps"][0]["user"] == "u"
+    assert info["jumps"][0]["port"] == 2222
 
 
 def test_allocate_loopback_port_avoids_reserved():

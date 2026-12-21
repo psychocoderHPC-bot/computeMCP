@@ -6,8 +6,8 @@ from contextlib import nullcontext
 
 import asyncssh
 import pytest
-from compute_mcp.config import SSHConfig
-from compute_mcp.ssh_backend import SSHError
+from compute_mcp.config import SSHConfig, TargetConfig, TransportConfig
+from compute_mcp.ssh_backend import SSHBackend, SSHError
 from compute_mcp.tunnel import _dial_hop
 
 LOCALHOST = "127.0.0.1"
@@ -53,3 +53,37 @@ async def test_default_known_hosts(tmp_path, through_jump, trusted):
             else:
                 with pytest.raises(SSHError, match="Host key is not trusted"):
                     await dial(tunnel=jump)
+
+
+async def test_off_policy_still_honors_known_hosts(tmp_path):
+    """An explicit known_hosts file must not be bypassed by host_key_check='off'."""
+    server_key = asyncssh.generate_private_key("ssh-ed25519")
+    wrong_key = asyncssh.generate_private_key("ssh-ed25519")
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RouteServer, server_host_keys=[server_key],
+    ) as server:
+        port = server.get_port()
+        trusted = tmp_path / "known_hosts"
+        trusted.write_bytes(
+            f"[{LOCALHOST}]:{port} ".encode() + server_key.export_public_key()
+        )
+        wrong = tmp_path / "wrong_known_hosts"
+        wrong.write_bytes(
+            f"[{LOCALHOST}]:{port} ".encode() + wrong_key.export_public_key()
+        )
+        for known_hosts, should_pass in ((trusted, True), (wrong, False)):
+            target = TargetConfig(
+                name="test",
+                user="tester",
+                transport=TransportConfig(
+                    kind="direct", remote_host=LOCALHOST, remote_port=port
+                ),
+                known_hosts=str(known_hosts),
+                host_key_check="off",
+            )
+            if should_pass:
+                conn = await SSHBackend()._dial(target, LOCALHOST, port)
+                conn.close()
+            else:
+                with pytest.raises(SSHError, match="Host key is not trusted"):
+                    await SSHBackend()._dial(target, LOCALHOST, port)

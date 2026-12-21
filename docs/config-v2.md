@@ -1063,21 +1063,26 @@ the frozen deployment identity and attach/dial rules: rotation forces a new
 shared plan and old identities lacking those fields fail closed.
 
 Each canonical managed job builds one job-specific dial target from its
-verified frozen deployment identity: the frozen `container_user` and
-`host_key_sha256` are used for both direct and mux container dials with
-`host_key_check = "on"`, protected settings are cross-checked against the
-frozen identity and record, and the route login user, route pin and all other
-route fields stay untouched. There is no fallback to the current target or
-global account/pin. A missing frozen pin fails closed with `pending_trust`; a
-mismatched frozen identity fails closed with `identity_mismatch`; an
+verified frozen deployment identity: the frozen `container_user` and container
+host-key trust are used for both direct and mux container dials, protected
+settings are cross-checked against the frozen identity and record, and the
+route login user, route pin and all other route fields stay untouched. An
+explicit frozen `host_key_sha256` is always verified (`host_key_check = "on"`).
+When the target policy `host_key_check = "off"` is frozen in the identity and
+the environment has no pin, the job dials with verification disabled; this
+opt-out is fixed at admission and a later target policy reload cannot make an
+old pinless job bypass verification or make an admitted off job verify.
+There is no fallback to the current target or global account/pin. A missing
+frozen pin without the frozen `off` opt-out fails closed with `pending_trust`;
+a mismatched frozen identity fails closed with `identity_mismatch`; an
 incomplete managed binding fails with `incomplete_binding`; a configured route
 policy `cluster_id` that differs from the record's non-None `cluster` fails
 closed with `cluster_mismatch` (HTTP 409 `job ... is not ready (state
 cluster_mismatch)`, and managed attach is refused without a transport call).
 An unset route cluster or a null record cluster remains allowed. Reload, cache
 eviction, reconnect and restart rebuild the dial target from the persisted
-identity, so old jobs keep their original account/pin and newly submitted jobs
-use the new configuration.
+identity, so old jobs keep their original account/pin/policy and newly
+submitted jobs use the new configuration.
 
 Root mode resolves local environment, then recipe, then target default. An
 explicit local/recipe mode rejects conflicting request overrides.
@@ -1562,6 +1567,15 @@ Route trust (`route_host_key_sha256`, `known_hosts`) and container/deployment
 trust are separate. A canonical queue-local environment owns its own
 `host_key_sha256`; target-level pins and target recipes are never inherited.
 
+- The target `host_key_check` policy defaults to `"off"`: a pinless container
+  host key is accepted when no queue-local environment pin is configured. A
+  newly admitted managed job freezes `"host_key_check": "off"` in its
+  deployment identity so verification stays disabled for that job without
+  falling back to later target policy changes. `host_key_algorithms` still
+  restricts SSH negotiation (for example `["ssh-ed25519"]` for the bundle's
+  Dropbear sshd).
+- An explicit queue-local environment `host_key_sha256` always wins over the
+  `"off"` policy and forces verification on.
 - `host_key_check = "on"` requires an already verified local environment pin (or
   applicable route/known-hosts configuration). Missing pins fail closed.
 - With `host_key_check = "accept-new"`, if the target has no pin and no
@@ -1588,10 +1602,12 @@ trust are separate. A canonical queue-local environment owns its own
   helpers). No HTTP route or `gatewayctl` subcommand is exposed for it at this
   revision; operators enroll through the gateway API or edit the reviewed local
   environment table and reload.
-- A canonical environment/job with no pin (pending trust) fails closed at
-  connection/attach (`pending_trust`) until a pin is verified; automatic
-  first-key exchange over a live job stream is not implemented. Do not relax to
-  `"off"` as a workaround.
+- A canonical environment/job with no pin under `"on"` or `"accept-new"`
+  (pending trust) fails closed at connection/attach (`pending_trust`) until a
+  pin is verified; automatic first-key exchange over a live job stream is not
+  implemented. A later target policy change to `"off"` does not retroactively
+  relax an already admitted pinless job that froze no opt-out; stop and
+  resubmit or use the operator adoption flow below.
 - **Pending-trust bootstrap for an existing allocation:** config pin
   enrollment alone does not make an already-submitted pinless job dialable,
   because that job froze `host_key_sha256 = null` in its deployment identity at
@@ -1624,7 +1640,8 @@ trust are separate. A canonical queue-local environment owns its own
   resubmission, including after restart, and its readiness still exposes the
   separate scheduler/endpoint/authenticated phases. Sites that cannot
   guarantee operator pin handling must require verified pins before admission
-  (disable pending trust); never relax host-key verification.
+  (disable pending trust) or explicitly configure the target
+  `host_key_check = "off"` before submission.
 - Rotating/recreating a container changes its key: verify the new fingerprint
   and replace only that local environment's pin, then reattach/refresh. Old
   jobs reattach to their stored deployment identity and pin; stale generations
