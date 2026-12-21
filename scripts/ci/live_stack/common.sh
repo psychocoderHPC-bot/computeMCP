@@ -99,6 +99,20 @@ wait_for_socket() {
     done
 }
 
+wait_for_socket_sudo() {
+    local path="$1"
+    local timeout="${2:-30}"
+    local deadline=$((SECONDS + timeout))
+    # Sockets inside daemon-private 0700 directories (for example MariaDB's
+    # datadir owned by mysql:mysql) are not stat-able by the route user.
+    while ! sudo test -S "$path"; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
 wait_for_pid() {
     local pidfile="$1"
     local timeout="${2:-20}"
@@ -188,7 +202,7 @@ stop_pidfile() {
 
 stop_pidfile_sudo() {
     local pidfile="$1"
-    if [ -s "$pidfile" ]; then
+    if sudo test -s "$pidfile"; then
         local pid
         pid="$(sudo head -n 1 "$pidfile" 2>/dev/null || true)"
         if [ -n "$pid" ] && sudo kill -0 "$pid" 2>/dev/null; then

@@ -361,7 +361,8 @@ sudo -u mysql bash -c "nohup /usr/sbin/mariadbd --no-defaults \
     --port='${MARIADB_PORT}' \
     --skip-name-resolve \
     >'${LIVE_LOGS}/mariadb.stdout.log' 2>&1 &"
-wait_for_socket "$MARIADB_SOCKET" 30 || {
+wait_for_socket_sudo "$MARIADB_SOCKET" 30 || {
+    sudo ls -la "$MARIADB_DIR" 2>&1 || true
     sudo tail -n 80 "${LIVE_LOGS}/mariadb.log" "${LIVE_LOGS}/mariadb.stdout.log" || true
     die "MariaDB socket did not appear"
 }
