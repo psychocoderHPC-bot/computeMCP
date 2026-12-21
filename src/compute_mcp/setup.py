@@ -60,6 +60,7 @@ from .config import (
     _toml_inline,
     _toml_key_path,
     _toml_quote,
+    _validate_canonical_host_home,
     _validate_positive_int,
     _validate_safe_absolute_path_text,
     _validate_v2_build_revision,
@@ -600,9 +601,13 @@ class Wizard:
             if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
                 self._print("  no control characters or newlines")
                 continue
-            if choices and value not in choices:
-                self._print(f"  choose one of: {', '.join(choices)}")
-                continue
+            if choices:
+                canonical = {choice.lower(): choice for choice in choices}
+                matched = canonical.get(value.lower())
+                if matched is None:
+                    self._print(f"  choose one of: {', '.join(choices)}")
+                    continue
+                value = matched
             if validator is not None:
                 message = validator(value)
                 if message:
@@ -635,10 +640,14 @@ class Wizard:
             return ""
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
             raise WizardAbort(f"{where}: no control characters or newlines")
-        if choices and value not in choices:
-            raise WizardAbort(
-                f"{where}: choose one of: {', '.join(choices)} (got {value!r})"
-            )
+        if choices:
+            canonical = {choice.lower(): choice for choice in choices}
+            matched = canonical.get(value.lower())
+            if matched is None:
+                raise WizardAbort(
+                    f"{where}: choose one of: {', '.join(choices)} (got {value!r})"
+                )
+            value = matched
         if validator is not None:
             message = validator(value)
             if message:
@@ -774,22 +783,30 @@ def _validate_remote_path(value: str) -> str | None:
 def _validate_bundle_deploy_path(value: str) -> str | None:
     """Accept an absolute path or a leading ``$HOME``/``~`` reference.
 
-    The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.
+    The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.  Use
+    the loader's canonical host-home rules so repeated slashes, dot/traversal
+    components and the filesystem root fail during the wizard instead of after
+    the generated config is loaded.
     """
     if not isinstance(value, str) or not value:
         return "enter an absolute path or a $HOME/... reference"
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         return "path contains a control character"
-    if value.startswith("/"):
-        return _validate_absolute_path(value)
-    if (
-        value == "$HOME"
+    if not (
+        value.startswith("/")
+        or value == "$HOME"
         or value.startswith("$HOME/")
         or value == "~"
         or value.startswith("~/")
     ):
-        return None
-    return "enter an absolute path or a $HOME/... reference"
+        return "enter an absolute path or a $HOME/... reference"
+    try:
+        normalized = _validate_canonical_host_home(value, "bundle.deploy_dir")
+    except ConfigError as exc:
+        return str(exc)
+    if normalized == "/":
+        return "bundle deploy_dir must not be the filesystem root"
+    return None
 
 
 def _validate_memory_quantity(value: str) -> str | None:
@@ -883,33 +900,28 @@ def _parse_shell_lines_answer(raw: str) -> tuple[str, ...]:
     if text.startswith("["):
         try:
             data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ConfigError(
-                "invalid JSON array of pre-provision shell lines"
-            ) from exc
-        if not isinstance(data, list):
-            raise ConfigError(
-                "pre-provision JSON input must be an array of shell lines"
-            )
-        parsed: list[str] = []
-        for index, item in enumerate(data):
-            if not isinstance(item, str):
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, list):
+            parsed: list[str] = []
+            for index, item in enumerate(data):
+                if not isinstance(item, str):
+                    raise ConfigError(
+                        f"pre-provision line {index + 1} must be a string"
+                    )
+                line = item.strip()
+                if not line:
+                    raise ConfigError(
+                        f"pre-provision line {index + 1} must not be empty"
+                    )
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+                    raise ConfigError("no control characters or newlines")
+                parsed.append(line)
+            if not parsed:
                 raise ConfigError(
-                    f"pre-provision line {index + 1} must be a string"
+                    "pre-provision JSON array must contain at least one shell line"
                 )
-            line = item.strip()
-            if not line:
-                raise ConfigError(
-                    f"pre-provision line {index + 1} must not be empty"
-                )
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-                raise ConfigError("no control characters or newlines")
-            parsed.append(line)
-        if not parsed:
-            raise ConfigError(
-                "pre-provision JSON array must contain at least one shell line"
-            )
-        return tuple(parsed)
+            return tuple(parsed)
     parsed = []
     for item in text.split(","):
         line = item.strip()

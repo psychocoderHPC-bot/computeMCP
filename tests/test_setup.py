@@ -88,6 +88,13 @@ def test_confirm_defaults():
     assert _wizard([""]).confirm("q", default=False) is False
     assert _wizard(["n"]).confirm("q", default=True) is False
     assert _wizard(["yes"]).confirm("q", default=False) is True
+    assert _wizard(["Y"]).confirm("q", default=False) is True
+    assert _wizard(["YES"]).confirm("q", default=False) is True
+    assert _wizard(["No"]).confirm("q", default=True) is False
+    assert _wizard(["maybe", "Y"]).confirm("q", default=False) is True
+    assert Wizard(answers=["YES"], terminal=False).confirm(
+        "q", default=False
+    ) is True
 
 
 def test_non_terminal_aborts():
@@ -1530,7 +1537,22 @@ def test_validate_remote_path_requires_absolute_safe_path():
     assert _validate_bundle_deploy_path("$HOMEfoo/bundle") is not None
     assert _validate_bundle_deploy_path("~other/bundle") is not None
     assert _validate_bundle_deploy_path("$HOME/\nbundle") is not None
-    assert _validate_bundle_deploy_path("$HOME/../bundle") is None
+    for bad in (
+        "$HOME/../bundle",
+        "$HOME//bundle",
+        "$HOME/./bundle",
+        "~/../bundle",
+        "/",
+    ):
+        assert _validate_bundle_deploy_path(bad) is not None, bad
+    assert _validate_bundle_deploy_path("/scratch/x/bundle/") is None
+
+
+def test_valid_bundle_deploy_path_renders_loadable_config(tmp_path):
+    answers = _full_target()
+    answers.bundle_deploy_dir = "$HOME/computemcp/bundle"
+    cfg, _ = _write_and_load(tmp_path, answers)
+    assert cfg.targets["rosi"].bundle.deploy_dir == "$HOME/computemcp/bundle"
 
 
 def test_collect_target_blank_fingerprint_disables_verification():

@@ -157,6 +157,10 @@ def test_parse_shell_lines_answer_accepts_documented_forms():
         "source /etc/profile.d/lmod.sh",
         "module load apptainer/1.5.0",
     )
+    bracket_line = "[ -f /etc/profile ] && source /etc/profile"
+    assert _parse_shell_lines_answer(bracket_line) == (bracket_line,)
+    assert _validate_shell_lines_answer(bracket_line) is None
+    assert _parse_shell_lines_answer("[not json") == ("[not json",)
 
 
 @pytest.mark.parametrize(
@@ -166,7 +170,6 @@ def test_parse_shell_lines_answer_accepts_documented_forms():
         '[""]',
         '["ok", 1]',
         '["ok", null]',
-        "[not json",
         json.dumps(["source /etc/profile.d/lmod.sh", "module\nload x"]),
         "source /etc/profile.d/lmod.sh\tmodule load x",
     ],
