@@ -299,6 +299,36 @@ async def test_repeated_resolver_failures_do_not_accumulate_state():
     assert harness.service._states == {}
 
 
+async def test_close_job_racing_first_resolve_denies_and_leaves_no_state():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/f"] = b"a"
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_resolve(job_id):
+        harness.resolve_calls.append(job_id)
+        started.set()
+        await release.wait()
+        return harness.jobs[job_id]
+
+    harness.service.resolve_job = gated_resolve
+
+    task = asyncio.create_task(harness.service.stat("A", "/f"))
+    await asyncio.wait_for(started.wait(), 2)
+
+    assert await harness.service.close_job("A") is True
+    assert harness.service._states["A"].closing is True
+
+    release.set()
+    with pytest.raises(JobAccessError):
+        await asyncio.wait_for(task, 2)
+
+    assert harness.service.job_count() == 0
+    assert harness.service._states == {}
+    assert sftp.calls == []
+
+
 async def test_missing_job_id_never_defaults_to_a_private_job():
     harness = _harness("private")
 

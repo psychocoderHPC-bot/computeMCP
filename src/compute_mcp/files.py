@@ -388,13 +388,16 @@ SftpSessionFactory = Callable[
 class _JobState:
     """Per-job SFTP bookkeeping, never shared between jobs."""
 
-    __slots__ = ("lock", "sem", "active", "closing")
+    __slots__ = ("lock", "sem", "active", "closing", "established")
 
     def __init__(self, max_sessions: int) -> None:
         self.lock = asyncio.Lock()
         self.sem = asyncio.Semaphore(max_sessions)
         self.active = 0
         self.closing = False
+        # False until connection resolution succeeds.  A state that never
+        # reached an operation must be dropped when its last caller leaves.
+        self.established = False
 
 
 class FileService:
@@ -453,7 +456,7 @@ class FileService:
 
     def _release(self, job_id: str, state: _JobState) -> None:
         state.active -= 1
-        if state.closing and state.active <= 0:
+        if state.active <= 0 and (state.closing or not state.established):
             if self._states.get(job_id) is state:
                 self._states.pop(job_id, None)
 
@@ -509,13 +512,21 @@ class FileService:
         job_id = self._require_job_id(job_id)
         # Authorization strictly precedes resolution and any network I/O.
         await self._authorize(job_id)
-        conn = await self._resolve(job_id)
-        # Publish per-job state only after resolution succeeds so lookup
-        # failures cannot leave orphaned entries behind.
+        # Publish per-job state before awaiting resolution so close_job() can
+        # retire this job while the first lookup is still in flight.  _release
+        # discards unestablished state when resolution fails.
         state = self._state(job_id)
         state.active += 1
         try:
+            if state.closing:
+                raise JobAccessError()
+            conn = await self._resolve(job_id)
+            if state.closing:
+                raise JobAccessError()
+            state.established = True
             async with state.sem:
+                if state.closing:
+                    raise JobAccessError()
                 async with contextlib.AsyncExitStack() as stack:
                     # The lock only guards opening the channel.  It is never
                     # held across a transfer, so a slow read on this job does
