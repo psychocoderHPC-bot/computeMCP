@@ -1109,11 +1109,13 @@ explicit local/recipe mode rejects conflicting request overrides.
   guarantee protected storage and the read-only bind must disable fakeroot
   container provisioning; never restore a shared key in a writable layer. The
   identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
-  Runtime processes (Dropbear, the login shell and headless commands) run in
-  the root-mapped user namespace without a global libfakeroot preload; the
-  runtime strips Apptainer-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE`
-  and stale sudo-fakeroot marker variables while preserving `PATH`,
-  `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`.
+  Dropbear starts under a minimal `/usr/bin/fakeroot` wrapper for
+  login/setuid/account switching in the root-mapped user namespace without
+  subuid mappings; the configured login shell, SFTP subsystem wrapper and
+  headless commands strip `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale
+  sudo-fakeroot marker variables and run without a global libfakeroot preload
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`.
   `configure` installs a non-setuid `/usr/local/bin/sudo` shim for normal
   package and ownership commands (`sudo apt-get`, `sudo dpkg`, `sudo gpg`,
   `sudo tee /etc/...`, `sudo chown ...`), which run under a short-lived
@@ -1130,7 +1132,7 @@ explicit local/recipe mode rejects conflicting request overrides.
   Keep the outer sudo command alive until background children finish or start
   background builds from the normal login/headless environment.
   Sandboxes carry a runtime contract marker; v2 templates and writable copies
-  with the old global fakeroot wrappers fail closed and must be rejected by
+  with an old runtime contract fail closed and must be rejected by
   removing/rebuilding the generation (a bundle update changes the build helper
   revision and thus the deployment generation).  Non-v2 legacy sandboxes are
   upgraded in place by `configure`.

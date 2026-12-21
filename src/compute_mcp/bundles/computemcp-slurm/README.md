@@ -750,11 +750,14 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
 
 * **fakeroot** keeps one persistent writable Apptainer sandbox per target.
   Running fakeroot jobs on one node see packages installed by another, and
-  changes survive job termination.  Dropbear, the login shell and headless
-  commands run in Apptainer's root-mapped user namespace without a global
-  libfakeroot preload (`LD_PRELOAD=libfakeroot-sysv.so`, `FAKEROOTKEY`/`faked`);
-  the runtime strips Apptainer-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE`
-  and stale sudo-fakeroot marker variables from user processes while preserving
+  changes survive job termination.  Dropbear starts under a minimal
+  `/usr/bin/fakeroot` wrapper for login/setuid/account switching in
+  Apptainer's root-mapped user namespace without subuid mappings;
+  `configure` replaces `/usr/lib/sftp-server` and `/usr/libexec/sftp-server`
+  with clean wrappers around `/usr/lib/openssh/sftp-server`.  The configured
+  login shell, SFTP subsystem wrapper and headless commands strip
+  `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker
+  variables and run without a global libfakeroot preload while preserving
   `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
   `LD_LIBRARY_PATH`.  `configure` installs a non-setuid `/usr/local/bin/sudo`
   shim into the sandbox.  Normal commands such as `sudo apt-get ...`,
@@ -774,12 +777,11 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   semop error.  Keep the outer sudo command alive until background children
   finish or start background builds from the normal login/headless environment.
   Sandboxes carry a runtime contract marker; v2 templates or writable copies
-  that still wrap the login
-  shell, Dropbear or headless command in `/usr/bin/fakeroot` are rejected and
-  must be rebuilt by removing the stale generation; a bundle update changes the
-  build helper revision and thus the deployment generation, so old fakeroot
-  generations are not reused.  Non-v2 legacy sandboxes are upgraded in place by
-  `configure`.
+  with a stale or missing runtime contract (including the previous global
+  fakeroot wrapper layout) are rejected and must be rebuilt by removing the
+  stale generation; a bundle update changes the build helper revision and thus
+  the deployment generation, so old fakeroot generations are not reused.
+  Non-v2 legacy sandboxes are upgraded in place by `configure`.
 * **clean** starts an operator-prepared immutable SIF named by
   `COMPUTEMCP_CLEAN_IMAGE`.  The helper records its SHA-256 in
   `state/jobs/<job_id>/image.digest` and prints the digest; the base is never

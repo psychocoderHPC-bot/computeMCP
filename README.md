@@ -1215,11 +1215,13 @@ partition.
   prepare/configure acquiring the writable-sandbox lock before generation,
   build, configure and home writes; direct starts spawn a detached lock holder
   that retains the writable-sandbox lock until the instance ends or stop
-  releases it, failing closed when the runtime is not observable); Dropbear,
-  the login shell and headless commands run in the root-mapped user namespace
-  without a global libfakeroot preload and strip Apptainer-injected
-  `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker
-  variables while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  releases it, failing closed when the runtime is not observable). Dropbear
+  starts under a minimal `/usr/bin/fakeroot` wrapper for login/setuid/account
+  switching in the root-mapped user namespace without subuid mappings; the
+  configured login shell, SFTP subsystem wrapper and headless commands strip
+  Apptainer/fakeroot-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale
+  sudo-fakeroot marker variables and run without a global libfakeroot preload
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
   `LD_LIBRARY_PATH`. A non-setuid `/usr/local/bin/sudo` shim installed by
   `configure` runs normal `sudo apt-get`, `sudo dpkg`, `sudo gpg`,
   `sudo tee /etc/...` and `sudo chown` commands under a short-lived

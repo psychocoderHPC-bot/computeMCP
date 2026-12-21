@@ -1017,12 +1017,14 @@ target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 
 ### Fakeroot sandboxes: normal `sudo` workflow
 
-Apptainer fakeroot sandboxes run Dropbear, the login shell and headless commands
-in the root-mapped user namespace without a global libfakeroot preload, so
-background builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`,
-`FAKEROOTKEY` or `faked` daemon.  The runtime strips Apptainer-injected
-`LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker
-variables while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
+Dropbear login/setuid/account switching in the root-mapped user namespace
+without subuid mappings.  The configured login shell, SFTP subsystem wrapper
+and headless commands strip Apptainer/fakeroot-injected `LD_PRELOAD`,
+`FAKEROOT*`, `FAKED_MODE` and stale sudo-fakeroot marker variables and run in
+the root-mapped namespace without a global libfakeroot preload, so background
+builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`, `FAKEROOTKEY`
+or `faked` daemon.  They preserve `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
 `LD_LIBRARY_PATH`.
 
 Use normal `sudo` for root operations; a non-setuid `/usr/local/bin/sudo` shim

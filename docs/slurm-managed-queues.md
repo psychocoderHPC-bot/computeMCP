@@ -1650,12 +1650,15 @@ The additive request fields are available on private managed
   sudo-fakeroot marker variables while preserving `PATH`,
   `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`; writes under the
   container root persist in the writable sandbox, so use clean root mode when
-  disposable container writes are required.  Normal fakeroot sandboxes install
-  a non-setuid `/usr/local/bin/sudo` shim for `sudo apt-get`, `sudo dpkg`,
-  `sudo gpg`, `sudo tee /etc/...` and `sudo chown` under a short-lived
-  `/usr/bin/fakeroot` environment without a global libfakeroot preload;
-  `sudo -i`/`sudo -s` are rejected, so use the existing session or
-  `sudo <command>`.  Normal login/headless background processes are clean, but
+  disposable container writes are required.  Dropbear starts under a minimal
+  `/usr/bin/fakeroot` wrapper for login/setuid/account switching in the
+  root-mapped user namespace without subuid mappings; the configured login
+  shell and SFTP subsystem wrapper strip fakeroot variables and run clean.
+  Normal fakeroot sandboxes install a non-setuid `/usr/local/bin/sudo` shim for
+  `sudo apt-get`, `sudo dpkg`, `sudo gpg`, `sudo tee /etc/...` and `sudo chown`
+  under a short-lived `/usr/bin/fakeroot` environment without a global
+  libfakeroot preload; `sudo -i`/`sudo -s` are rejected, so use the existing
+  session or `sudo <command>`.  Normal login/headless background processes are clean, but
   do not background long-lived work inside a `sudo`/fakeroot command: its
   descendants inherit the short-lived fakeroot environment and marker, and a
   nested `sudo` after the outer fakeroot exits may hit a dead `faked` daemon;

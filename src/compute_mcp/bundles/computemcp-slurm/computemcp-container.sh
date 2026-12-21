@@ -1410,11 +1410,20 @@ if shell not in content.splitlines():
     write("etc/shells", content.rstrip("\n") + "\n" + shell + "\n")
 write("etc/apt/apt.conf.d/99-root-mapped", 'APT::Sandbox::User "root";\n')
 
+sftp_wrapper = '''#!/bin/sh
+exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
+    -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \\
+    -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE \\
+    -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE \\
+    /usr/lib/openssh/sftp-server "$@"
+'''
 for relative in ("usr/lib/sftp-server", "usr/libexec/sftp-server"):
     path = root / relative
-    # Absolute symlinks point into the container when it is running.
-    if not path.exists() and not path.is_symlink():
-        path.symlink_to("/usr/lib/openssh/sftp-server")
+    if path.is_dir() and not path.is_symlink():
+        raise SystemExit(f"Refusing SFTP wrapper over directory: {path}")
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    write(relative, sftp_wrapper, 0o755)
 
 # The Dropbear port is a RUNTIME setting: baking it into the shared sandbox
 # startscript makes two co-located jobs collide.  The start reads the port and
@@ -1430,14 +1439,16 @@ RUNTIME_DIR=/computemcp-runtime
     exit 1
 }
 PORT="$(cat "$RUNTIME_DIR/container.port")"
-# Run Dropbear directly in the root-mapped user namespace; strip any
-# Apptainer-injected fakeroot preload so login sessions and their background
-# descendants do not inherit a global libfakeroot/libfaked environment.
+# Dropbear needs a minimal fakeroot environment for login/setuid/account
+# switching in the root-mapped userns without subuid mappings.  Strip stale
+# fakeroot state first; the login shell and SFTP wrappers unset the fakeroot
+# environment again for user-visible processes and their descendants.
 exec env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID \\
     -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTDONTTRYCHOWN \\
     -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE \\
     -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE \\
-    /usr/sbin/dropbear -F -E -e -s -j -k \\
+    FAKEROOTDONTTRYCHOWN=1 \\
+    /usr/bin/fakeroot /usr/sbin/dropbear -F -E -e -s -j -k \\
     -p 127.0.0.1:$PORT -P "$RUNTIME_DIR/dropbear.pid" \\
     -r /computemcp-identity/dropbear_ed25519_host_key
 ''' % (home,), 0o755)
@@ -1452,7 +1463,8 @@ CONFIGURE
 
 # Reject sandboxes created by an older runtime generation.  Old login/start
 # wrappers ran every user process under a global libfakeroot preload; the
-# current contract removes that preload and installs the sudo shim instead.
+# current contract keeps only Dropbear's minimal fakeroot wrapper, cleans the
+# login shell/SFTP/headless user paths and installs the sudo shim instead.
 check_sandbox_runtime_contract() {
     local ROOT_PATH="$1" CONTRACT_FILE VALUE="" GUIDANCE=""
     CONTRACT_FILE="$ROOT_PATH/etc/computemcp/runtime-contract"

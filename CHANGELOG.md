@@ -29,11 +29,13 @@ semantic versioning.
 
 ### Added
 
-- Apptainer fakeroot sandboxes now run Dropbear, the login shell and headless
-  commands in the root-mapped user namespace without a global libfakeroot
-  preload, stripping Apptainer-injected `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE`
-  and stale sudo-fakeroot marker variables while preserving `PATH`,
-  `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`. `configure` installs a
+- Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
+  Dropbear login/setuid/account switching in the root-mapped user namespace
+  without subuid mappings; the configured login shell, SFTP subsystem wrapper
+  and headless commands strip `LD_PRELOAD`, `FAKEROOT*`, `FAKED_MODE` and stale
+  sudo-fakeroot marker variables and run without a global libfakeroot preload
+  while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
+  `LD_LIBRARY_PATH`. `configure` installs a
   non-setuid `/usr/local/bin/sudo` shim for normal `sudo apt-get`, `sudo dpkg`,
   `sudo gpg`, `sudo tee /etc/...` and `sudo chown` workflows under a short-lived
   `/usr/bin/fakeroot` environment; it accepts `-E`, `-H`, `-n`, `--` and
