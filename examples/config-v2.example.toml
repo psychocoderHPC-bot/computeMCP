@@ -127,7 +127,7 @@ storage-root = "/scratch/operator/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
 build-location = "login"
-# host-home = "$HOME/computemcp/rosi/home"  # host home trusted by the container
+# host-home = "$HOME/computemcp-homes/rosi/home"  # host home trusted by the container
 # sandbox = false  # informational sandbox flag
 
 [targets.rosi.allocation]
@@ -336,7 +336,7 @@ min-interval-seconds = 15
 # means no runnable environment (never an implicit default). No wildcards.
 [clients.alpaka]
 label = "Alpaka development"
-# token_hash = "sha256:REPLACE_WITH_64_HEX"  # hashed token instead of token_file entry
+# token_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # hashed token instead of token_file entry
 
 [clients.alpaka.access.rosi]
 max-jobs = 2
