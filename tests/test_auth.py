@@ -830,3 +830,59 @@ def test_non_admin_operator_client_id_is_not_an_admin_principal():
     assert client.is_admin is False
     with pytest.raises(ForbiddenTarget):
         client.require_admin()
+
+
+def test_f38_authenticated_and_known_client_preset_grants_and_rights_parity():
+    from compute_mcp.presets import PresetGrant
+
+    grant = PresetGrant(
+        client_id="alpaka",
+        alias="rosi-short",
+        max_jobs=1,
+        source_path="clients.alpaka.presets.rosi-short",
+    )
+    source_grants = {"rosi-short": grant}
+    auth = Authenticator(
+        {
+            "alpaka": ClientConfig(
+                client_id="alpaka",
+                token_sha256=hash_token("alpaka-v2"),
+                targets=("rosi",),
+                allow_all=False,
+                label="Alpaka",
+                slurm_policy=_v2_client_policy(),
+                preset_grants=source_grants,
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer alpaka-v2")
+    known = auth.known_client("alpaka-v2")
+    assert known is not None
+    # Mutating the ClientConfig source mapping after authentication cannot
+    # widen the frozen principal or its rights summary.
+    source_grants["late"] = PresetGrant(
+        client_id="alpaka",
+        alias="late",
+        max_jobs=2,
+        source_path="clients.alpaka.presets.late",
+    )
+    for principal in (client, known):
+        assert principal.preset_grants == {"rosi-short": grant}
+        assert isinstance(principal.preset_grants, MappingProxyType)
+        assert "late" not in principal.preset_grants
+        with pytest.raises(TypeError):
+            principal.preset_grants["other"] = grant  # type: ignore[index]
+    assert client.effective_rights_summary() == known.effective_rights_summary()
+    assert client.effective_rights_summary()["rosi"]["queues"]["gpu-v100"][
+        "effective_max_jobs"
+    ] == 2
+
+
+def test_f38_default_client_preset_grants_is_empty_and_immutable():
+    client = Client(
+        client_id="alpaka", allow_all=False, targets=frozenset({"rosi"})
+    )
+    assert client.preset_grants == {}
+    assert isinstance(client.preset_grants, MappingProxyType)
+    with pytest.raises(TypeError):
+        client.preset_grants["short"] = object()  # type: ignore[index]
