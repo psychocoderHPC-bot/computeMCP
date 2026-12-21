@@ -27,6 +27,19 @@ from compute_mcp.tunnel import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_ssh_config(monkeypatch, tmp_path):
+    """Keep default-config inspection away from real user/system files."""
+    monkeypatch.setattr(
+        "compute_mcp.tunnel._ssh_config_paths",
+        lambda ssh: [str(tmp_path / "missing_ssh_config")],
+    )
+    monkeypatch.setattr(
+        "compute_mcp.tunnel._default_ssh_user",
+        lambda: "__test_local_user__",
+    )
+
+
 def _g_output(**fields) -> str:
     """Build a minimal ``ssh -G`` stdout string from key/value pairs."""
     return "\n".join(f"{key} {value}" for key, value in fields.items()) + "\n"
