@@ -4460,6 +4460,8 @@ def test_native_wizard_targets_use_host_sshd_port_22(tmp_path):
     assert tunnel_target.transport.remote_port == 22
     assert tunnel_target.container is None and tunnel_target.bundle is None
 
+    # An explicitly entered port is preserved even when it matches the
+    # container default; a host sshd on 2222 must not be rewritten to 22.
     direct_answers = collect_target(
         _wizard(
             [
@@ -4471,19 +4473,60 @@ def test_native_wizard_targets_use_host_sshd_port_22(tmp_path):
     )
     assert direct_answers.native_access is True
     assert direct_answers.container_user == "agent"
-    assert direct_answers.direct_port == 22
+    assert direct_answers.direct_port == 2222
     direct_block = render_target_block(direct_answers)
     direct_active = [
         line for line in direct_block.splitlines() if not line.startswith("#")
     ]
-    assert "remote_port = 22" in direct_active
+    assert "remote_port = 2222" in direct_active
     direct_dir = tmp_path / "direct"
     direct_dir.mkdir()
     cfg, _ = _write_and_load(direct_dir, direct_answers)
     direct_target = cfg.targets["hostdirect"]
     assert direct_target.native_access is True
     assert direct_target.transport.kind == "direct"
-    assert direct_target.transport.remote_port == 22
+    assert direct_target.transport.remote_port == 2222
+
+    # Accepting the default port for a native direct target selects the host
+    # sshd port 22, since the 2222 default only describes container sshd.
+    default_port_answers = collect_target(
+        _wizard(
+            [
+                "hostdefault", "direct", "10.0.0.5", "", "agent",
+                "", "n", "n", "client", "n",
+            ]
+        ),
+        set(),
+    )
+    assert default_port_answers.native_access is True
+    assert default_port_answers.direct_port == 22
+    default_block = render_target_block(default_port_answers)
+    default_active = [
+        line for line in default_block.splitlines() if not line.startswith("#")
+    ]
+    assert "remote_port = 22" in default_active
+    default_dir = tmp_path / "direct-default"
+    default_dir.mkdir()
+    cfg, _ = _write_and_load(default_dir, default_port_answers)
+    default_target = cfg.targets["hostdefault"]
+    assert default_target.native_access is True
+    assert default_target.transport.kind == "direct"
+    assert default_target.transport.remote_port == 22
+
+    # The renderer never rewrites an explicitly supplied port on its own.
+    explicit = TargetAnswers(
+        name="explicit",
+        transport="direct",
+        direct_host="10.0.0.5",
+        direct_port=2222,
+        native_access=True,
+        container_user="agent",
+    )
+    explicit_active = [
+        line for line in render_target_block(explicit).splitlines()
+        if not line.startswith("#")
+    ]
+    assert "remote_port = 2222" in explicit_active
 
 
 def test_wizard_rejects_filesystem_root_storage_root(tmp_path):

@@ -534,6 +534,10 @@ class Wizard:
             _coerce_answer_source(answers) if answers is not None else None
         )
         self._answer_index = 0
+        # True when the most recent ask() accepted its default instead of a
+        # non-blank operator answer.  Lets callers distinguish an explicit
+        # value equal to the default from pressing Enter.
+        self.last_answer_used_default = False
 
     @property
     def remaining_answers(self) -> int | None:
@@ -590,6 +594,7 @@ class Wizard:
                 raise WizardAbort("input closed; aborting setup") from exc
             except KeyboardInterrupt as exc:
                 raise WizardAbort("setup aborted") from exc
+            self.last_answer_used_default = not raw
             value = raw or (default or "")
             if not value:
                 if required:
@@ -628,6 +633,7 @@ class Wizard:
             )
         raw = self._answers[self._answer_index]
         self._answer_index += 1
+        self.last_answer_used_default = not raw.strip()
         value = raw.strip() or (str(default) if default is not None else "")
         where = f"answers[{number}] for {question!r}"
         if not value:
@@ -2974,10 +2980,7 @@ def render_target_block(
     if answers.transport == "direct":
         lines.append('transport = "direct"')
         lines.append(f"remote_host = {_toml_str(answers.direct_host or '127.0.0.1')}")
-        direct_port = answers.direct_port
-        if native_access and direct_port == 2222:
-            direct_port = 22
-        lines.append(f"remote_port = {direct_port}")
+        lines.append(f"remote_port = {answers.direct_port}")
     else:
         if answers.ssh_targets:
             lines.append(f"ssh_targets = {_toml_array(answers.ssh_targets)}")
@@ -4060,6 +4063,7 @@ def collect_target(
 
     answers = TargetAnswers(name=name, transport=transport)
     session_user = os.environ.get("USER") or ""
+    direct_port_used_default = False
     if transport == "tunnel":
         alias = wizard.ask(
             "SSH alias",
@@ -4110,6 +4114,7 @@ def collect_target(
         )
         answers.ssh_targets = ()
         answers.direct_host = host
+        direct_port_used_default = wizard.last_answer_used_default
         answers.direct_port = port or 2222
         default_endpoint_user = (
             session_user
@@ -4260,7 +4265,9 @@ def collect_target(
                 validator=_validate_container_user,
             )
         if answers.transport == "direct":
-            if answers.direct_port == 2222:
+            # Only the accepted port default tracks the container sshd 2222.
+            # An explicit 2222 is an operator-chosen host sshd port and stays.
+            if direct_port_used_default and answers.direct_port == 2222:
                 answers.direct_port = 22
         else:
             answers.native_tunnel_port = 22
