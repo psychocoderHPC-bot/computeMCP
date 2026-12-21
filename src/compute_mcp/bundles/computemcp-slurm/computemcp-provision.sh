@@ -378,12 +378,12 @@ def fail(message):
     host_home_explicit,
 ) = sys.argv[1:27]
 
-COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
-ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
-REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
-DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\Z")
+REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}\Z")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 
 
 def component(value, what):
@@ -540,7 +540,7 @@ if runtime not in ("apptainer", "docker"):
     fail("invalid container runtime")
 if root_mode == "clean" and runtime == "docker":
     fail("clean root mode requires Apptainer")
-BUILD_REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+BUILD_REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 build_fields = (build_revision, build_setup_digest, build_helper_revision)
 if any(build_fields) and not all(build_fields):
     fail("incomplete build manifest identity")

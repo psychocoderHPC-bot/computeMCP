@@ -998,6 +998,112 @@ def test_v2_docker_build_and_configure_validate_manifest_before_mutation(tmp_pat
     assert json.loads(Path(layout.manifest_path).read_text()) == tampered
 
 
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("COMPUTEMCP_BUILD_REVISION", "invalid COMPUTEMCP_BUILD_REVISION"),
+        (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "invalid COMPUTEMCP_BUILD_SETUP_DIGEST",
+        ),
+        (
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+            "invalid COMPUTEMCP_BUILD_HELPER_REVISION",
+        ),
+    ],
+)
+def test_v2_docker_manifest_write_rejects_trailing_newline_build_identity(
+    tmp_path, field, message
+):
+    """v2_write_manifest must reject trailing-newline build identity fields."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="manifest-write-nl"
+    )
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    env[field] = env[field] + "\n"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode != 0, configured.stderr
+    assert message in configured.stderr, configured.stderr
+    assert not Path(layout.manifest_path).exists()
+    assert not (host_home / ".ssh").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("COMPUTEMCP_BUILD_REVISION", "invalid COMPUTEMCP_BUILD_REVISION"),
+        (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "invalid COMPUTEMCP_BUILD_SETUP_DIGEST",
+        ),
+        (
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+            "invalid COMPUTEMCP_BUILD_HELPER_REVISION",
+        ),
+    ],
+)
+def test_v2_docker_manifest_verify_rejects_trailing_newline_build_identity(
+    tmp_path, field, message
+):
+    """v2_verify_manifest must not accept a crafted newline build identity."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="manifest-verify-nl"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    settings[field] = settings[field] + "\n"
+    env[field] = settings[field]
+    layout, _payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode != 0, configured.stderr
+    assert message in configured.stderr, configured.stderr
+    assert not (host_home / ".ssh").exists()
+
+
 def test_prepare_takes_writable_lock_before_home_mutations(tmp_path):
     """A refused prepare must not create or chmod a fresh host-home/clean-home."""
     path, config, target = _load(tmp_path)

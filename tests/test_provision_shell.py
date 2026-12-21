@@ -6930,6 +6930,65 @@ def test_container_rejects_explicit_state_dir_overlapping_protected_paths(
         assert "overlap" in result.stderr, (label, result.stderr)
 
 
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("COMPUTEMCP_RECIPE_BUILD_REVISION", "invalid recipe build revision"),
+        ("COMPUTEMCP_BUILD_REVISION", "invalid build revision"),
+        ("COMPUTEMCP_BUILD_SETUP_DIGEST", "invalid build setup digest"),
+        ("COMPUTEMCP_BUILD_HELPER_REVISION", "invalid build helper revision"),
+    ],
+)
+def test_v2_provision_rejects_trailing_newline_build_identity_before_mutation(
+    tmp_path, stubs, fake_slurm_env, field, message
+):
+    """Provision layout rejects trailing-newline build identity before writes."""
+    system = "v2nl"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2nl"
+    )
+    generation = "f" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable_root = environment_dir / "writable" / generation
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                writable_root / "shared" / "sandbox"
+            ),
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_LOCATION": "compute",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+        }
+    )
+    env.pop("COMPUTEMCP_HOME_BASE", None)
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+    env[field] = env[field] + "\n"
+    rejected = _run_provision(env, workdir, "prepare", "v2nl")
+    assert rejected.returncode == 2, (
+        field,
+        rejected.returncode,
+        rejected.stdout,
+        rejected.stderr,
+    )
+    assert message in rejected.stderr, rejected.stderr
+    assert not Path(f"{storage}-homes").exists()
+    job_state = _job_dir(storage, system, "v2nl")
+    assert not (job_state / f"srun-{system}.settings").exists()
+    assert not (job_state / "home").exists()
+
+
 def test_direct_v2_fallback_rejects_state_inside_derived_home_base(tmp_path):
     """Derived <storage-root>-homes home_base is validated against STATE_DIR."""
     storage = tmp_path / "storage"

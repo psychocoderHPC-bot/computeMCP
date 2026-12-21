@@ -2141,13 +2141,13 @@ if not all(new_fields):
         "build manifest v2 requires COMPUTEMCP_BUILD_REVISION, "
         "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION"
     )
-if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", build_revision):
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", build_revision):
     raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
 for label, value in (
     ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
     ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
 ):
-    if not re.match(r"^sha256:[0-9a-f]{8,128}$", value):
+    if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", value):
         raise SystemExit("invalid %s" % label)
 
 
@@ -2155,7 +2155,7 @@ def source_identity():
     if root_mode == "clean":
         ref = clean_image or ""
         digest = image_digest or None
-        verified = bool(digest and re.match(r"^sha256:[0-9a-f]{64}$", digest))
+        verified = bool(digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
         return {
             "kind": "clean-sif",
             "ref": ref,
@@ -2163,7 +2163,7 @@ def source_identity():
             "verified": verified,
         }
     ref = image or ""
-    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    match = re.search(r"@sha256:([0-9a-f]{64})\Z", ref)
     if match:
         return {
             "kind": "oci-digest",
@@ -2278,6 +2278,14 @@ if not all(new_fields):
         "build manifest v2 requires COMPUTEMCP_BUILD_REVISION, "
         "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION"
     )
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", build_revision):
+    raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
+for label, value in (
+    ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
+    ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
+):
+    if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", value):
+        raise SystemExit("invalid %s" % label)
 if os.path.islink(path):
     raise SystemExit("deployment manifest is a symlink: %s" % path)
 try:
@@ -2322,7 +2330,7 @@ def source_identity():
         ref = clean_image or ""
         digest = image_digest or None
         verified = bool(
-            digest and re.match(r"^sha256:[0-9a-f]{64}$", digest)
+            digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
         )
         return {
             "kind": "clean-sif",
@@ -2331,7 +2339,7 @@ def source_identity():
             "verified": verified,
         }
     ref = image or ""
-    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    match = re.search(r"@sha256:([0-9a-f]{64})\Z", ref)
     if match:
         return {
             "kind": "oci-digest",
