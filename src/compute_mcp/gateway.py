@@ -2067,6 +2067,134 @@ class Gateway:
             extra["raw_supplied"] = dict(raw_supplied)
         return extra
 
+    @staticmethod
+    def _preset_digest_valid(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and value.startswith("sha256:")
+            and len(value) == 71
+            and all(ch in "0123456789abcdef" for ch in value[7:])
+        )
+
+    @staticmethod
+    def _resolution_has_preset_fields(resolution) -> bool:
+        return any(
+            getattr(resolution, attr, None) is not None
+            for attr in ("preset_alias", "resolved_preset", "binding")
+        )
+
+    def _locked_preset_resolution_problem(
+        self, snapshot, resolution, selector: str | None = None
+    ) -> str | None:
+        """Return why *resolution* lacks a frozen locked preset binding."""
+        if resolution is None:
+            return "missing"
+        res_selector = getattr(resolution, "selector", None)
+        alias = getattr(resolution, "preset_alias", None)
+        physical_target = getattr(resolution, "physical_target", None)
+        resolved = getattr(resolution, "resolved_preset", None)
+        binding = getattr(resolution, "binding", None)
+        if not all(
+            isinstance(value, str) and value
+            for value in (res_selector, alias, physical_target)
+        ):
+            return "invalid"
+        if selector is not None and res_selector != selector:
+            return "mismatch"
+        if alias != res_selector or alias == physical_target:
+            return "mismatch"
+        if resolved is None or binding is None:
+            return "missing"
+        snapshot_resolved = self._preset_resolved(snapshot, alias)
+        if snapshot_resolved is None:
+            return "missing"
+        if getattr(snapshot_resolved, "target", None) != physical_target:
+            return "mismatch"
+        if getattr(resolved, "alias", None) != alias:
+            return "mismatch"
+        if getattr(resolved, "target", None) != physical_target:
+            return "mismatch"
+        if resolved != snapshot_resolved:
+            return "mismatch"
+        from .presets import make_preset_binding
+
+        try:
+            expected_binding = make_preset_binding(snapshot_resolved)
+        except Exception:  # noqa: BLE001 - fail closed on malformed preset
+            return "invalid"
+        if binding != expected_binding:
+            return "mismatch"
+        if not self._preset_digest_valid(
+            getattr(binding, "binding_digest", None)
+        ) or not self._preset_digest_valid(
+            getattr(binding, "lock_digest", None)
+        ):
+            return "invalid"
+        chain = tuple(getattr(binding, "parent_chain", ()) or ())
+        if (
+            not chain
+            or chain[-1] != alias
+            or len(set(chain)) != len(chain)
+            or any(not isinstance(item, str) or not item for item in chain)
+        ):
+            return "invalid"
+        locks = getattr(binding, "locks", None)
+        if not isinstance(locks, Mapping):
+            return "invalid"
+        return None
+
+    def _require_locked_preset_resolution(
+        self, snapshot, resolution, selector: str | None = None
+    ) -> str:
+        """Fail closed unless *resolution* proves a frozen locked preset."""
+        problem = self._locked_preset_resolution_problem(
+            snapshot, resolution, selector
+        )
+        if problem is None:
+            return str(resolution.preset_alias)
+        if problem in ("missing", "mismatch"):
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
+        raise PolicyError(
+            "plan_invalid",
+            "managed alias selector did not resolve to a locked preset",
+        )
+
+    def _require_locked_preset_plan(
+        self, snapshot, plan, resolution, alias: str
+    ) -> None:
+        """Require the resolved plan to carry *resolution*'s frozen binding."""
+        binding = getattr(resolution, "binding", None)
+        chain = tuple(getattr(binding, "parent_chain", ()) or ())
+        locks = getattr(binding, "locks", None)
+        plan_chain = tuple(getattr(plan, "preset_parent_chain", ()) or ())
+        plan_locks = getattr(plan, "preset_locks", None)
+        if (
+            getattr(plan, "target", None)
+            != getattr(resolution, "physical_target", None)
+            or getattr(plan, "selector", None) != alias
+            or getattr(plan, "preset_alias", None) != alias
+            or getattr(plan, "preset_binding_digest", None)
+            != getattr(binding, "binding_digest", None)
+            or getattr(plan, "preset_lock_digest", None)
+            != getattr(binding, "lock_digest", None)
+            or plan_chain != chain
+            or not self._preset_digest_valid(
+                getattr(plan, "preset_binding_digest", None)
+            )
+            or not self._preset_digest_valid(
+                getattr(plan, "preset_lock_digest", None)
+            )
+            or not isinstance(plan_locks, Mapping)
+            or not isinstance(locks, Mapping)
+            or dict(plan_locks) != dict(locks)
+        ):
+            raise PolicyError(
+                "plan_invalid",
+                "managed alias plan lacks a frozen preset lock binding",
+            )
+
     def _resolve_plan_for_selector(
         self,
         snapshot,
@@ -2079,7 +2207,91 @@ class Gateway:
     ):
         # The integrated policy resolver owns alias selector resolution, lock
         # injection and lock verification for both physical and alias targets.
-        return resolve_effective_plan(snapshot, request, mode=mode), request
+        # Managed admission must nevertheless prove that an alias selector
+        # agrees with a frozen locked preset resolution; a lookup miss must
+        # never fall back to treating the selector as a raw physical target.
+        requested_alias: str | None = None
+        if (
+            isinstance(getattr(request, "target", None), str)
+            and self._selector_is_alias(snapshot, request.target)
+        ):
+            requested_alias = request.target
+        if resolution is not None:
+            if requested_alias is None and self._resolution_has_preset_fields(
+                resolution
+            ):
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+            if requested_alias is not None and self._resolution_has_preset_fields(
+                resolution
+            ):
+                alias = self._require_locked_preset_resolution(
+                    snapshot, resolution, requested_alias
+                )
+                if alias != requested_alias:
+                    raise PolicyError(
+                        "not_found", "the requested object is not available"
+                    )
+            elif requested_alias is not None:
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+            else:
+                res_selector = getattr(resolution, "selector", None)
+                res_physical = getattr(resolution, "physical_target", None)
+                if (
+                    res_selector != request.target
+                    or res_physical != request.target
+                ):
+                    raise PolicyError(
+                        "invalid_request", "selector resolution mismatch"
+                    )
+        elif requested_alias is not None:
+            operation = (
+                "submit" if mode in ("submit", "shared_create") else "preview"
+            )
+            resolution = self._resolve_alias_selector(
+                snapshot,
+                None,
+                requested_alias,
+                kind=request.kind,
+                mode=mode,
+                operation=operation,
+                principal=request.principal,
+            )
+            self._require_locked_preset_resolution(
+                snapshot, resolution, requested_alias
+            )
+        plan = resolve_effective_plan(snapshot, request, mode=mode)
+        if requested_alias is not None:
+            if resolution is not None and self._resolution_has_preset_fields(
+                resolution
+            ):
+                self._require_locked_preset_plan(
+                    snapshot, plan, resolution, requested_alias
+                )
+            elif getattr(plan, "preset_alias", None) is not None:
+                raise PolicyError(
+                    "plan_invalid",
+                    "managed alias plan lacks a frozen preset lock binding",
+                )
+            else:
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+        elif (
+            getattr(plan, "selector", None) is not None
+            or getattr(plan, "preset_alias", None) is not None
+            or getattr(plan, "preset_binding_digest", None) is not None
+            or getattr(plan, "preset_lock_digest", None) is not None
+            or tuple(getattr(plan, "preset_parent_chain", ()) or ())
+        ):
+            raise PolicyError(
+                "plan_invalid",
+                "direct managed plan unexpectedly carries preset identity",
+            )
+        return plan, request
 
     def _client_may_access_target(self, client: Client | None, name: str) -> bool:
         """Target-level authorization; admins may access all targets."""
@@ -2277,6 +2489,18 @@ class Gateway:
                 operation="preview" if kind == "private" else "shared",
             )
         if resolution is not None:
+            if getattr(resolution, "selector", None) != name:
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+            if self._resolution_has_preset_fields(resolution):
+                self._require_locked_preset_resolution(
+                    snapshot, resolution, name
+                )
+            elif getattr(resolution, "physical_target", None) != name:
+                raise PolicyError(
+                    "invalid_request", "selector resolution mismatch"
+                )
             physical_name = resolution.physical_target
             target = self._require_known_target(physical_name)
         else:
@@ -8962,6 +9186,7 @@ class Gateway:
             # block: no request can observe new config with an old live route,
             # and no in-flight dial can publish after the generation bump.
             self.config = prepared
+            self.sessions.set_config(prepared.sessions)
             self.policy_snapshot = snapshot
             self.auth.replace_clients(self.config.clients)
             for revoked_client in revoked_clients:

@@ -46,6 +46,7 @@ from .config import (
     CONTAINER_USER_RE,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     DISCOVERY_FIELDS,
+    INSPECT_OPERATIONS,
     MAPPING_VOCABULARY,
     MAX_ACCOUNTING_LOOKBACK_SECONDS,
     MAX_CHARGED_RESOURCE,
@@ -545,6 +546,18 @@ class InspectionPolicy:
     accounting_lookback_seconds: int = DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
 
     def __post_init__(self) -> None:
+        operations = _normalize_inspection_names(
+            self.operations,
+            field_name="operations",
+            allowed=INSPECT_OPERATIONS,
+        )
+        fields = _normalize_inspection_names(
+            self.fields,
+            field_name="fields",
+            allowed=DISCOVERY_FIELDS,
+        )
+        object.__setattr__(self, "operations", operations)
+        object.__setattr__(self, "fields", fields)
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, int)
@@ -566,6 +579,15 @@ class InspectionPolicy:
                 f"1..{MAX_INSPECTION_OUTPUT_BYTES} bytes"
             )
         if (
+            isinstance(self.cache_seconds, bool)
+            or not isinstance(self.cache_seconds, int)
+            or not 0 <= self.cache_seconds <= MAX_POLICY_COUNT
+        ):
+            raise ConfigError(
+                "inspection cache_seconds must be a non-negative integer in "
+                f"0..{MAX_POLICY_COUNT} seconds"
+            )
+        if (
             isinstance(self.accounting_lookback_seconds, bool)
             or not isinstance(self.accounting_lookback_seconds, int)
             or not 1
@@ -576,6 +598,50 @@ class InspectionPolicy:
                 "inspection accounting lookback must be an integer in "
                 f"1..{MAX_ACCOUNTING_LOOKBACK_SECONDS} seconds"
             )
+
+
+def _normalize_inspection_names(
+    value: object, *, field_name: str, allowed: frozenset[str]
+) -> frozenset[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (list, tuple, set, frozenset)
+    ):
+        raise ConfigError(
+            f"inspection {field_name} must be a collection of names"
+        )
+    normalized: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, str) or entry not in allowed:
+            raise ConfigError(
+                f"inspection {field_name} contains unsupported entry {entry!r}"
+            )
+        normalized.add(entry)
+    return frozenset(normalized)
+
+
+_TEST_POLICY_ACCEPTED_TOKENS = frozenset({SITE_DEFAULT_SENTINEL})
+
+
+def _validate_test_policy_name(value: object, *, what: str) -> str:
+    if isinstance(value, str) and value in _TEST_POLICY_ACCEPTED_TOKENS:
+        return value
+    return validate_literal_name(value, what=what)
+
+
+def _validate_test_policy_int(
+    value: object, *, field_name: str, allow_zero: bool = False
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"test policy {field_name} must be an integer")
+    minimum = 0 if allow_zero else 1
+    if value < minimum:
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise ConfigError(
+            f"test policy {field_name} must be a {qualifier} integer"
+        )
+    if value > MAX_POLICY_COUNT:
+        raise ConfigError(f"test policy {field_name} is out of range")
+    return value
 
 
 @dataclass(frozen=True)
@@ -589,8 +655,136 @@ class TestPolicy:
     max_cpus_per_node: int
     max_mem_mib_per_node: int
     max_time_minutes: int
-    max_attempts_per_draft: int
-    min_interval_seconds: int
+    max_attempts_per_draft: int | None
+    min_interval_seconds: int | None
+
+    def __post_init__(self) -> None:
+        validate_literal_name(self.partition, what="partition name")
+        accounts = self._normalize_names(self.accounts, field_name="accounts", what="account name")
+        qos = self._normalize_names(self.qos, field_name="qos", what="qos name")
+        pairs = self._normalize_pairs(self.pairs)
+        if pairs is not None:
+            if not pairs:
+                raise ConfigError("test policy pairs must not be empty")
+            if accounts is not None or qos is not None:
+                raise ConfigError(
+                    "test policy must use either pairs or accounts with qos, "
+                    "never a mixed form"
+                )
+        elif not accounts or not qos:
+            raise ConfigError(
+                "test policy requires non-empty pairs or both non-empty "
+                "accounts and qos"
+            )
+        object.__setattr__(self, "accounts", accounts)
+        object.__setattr__(self, "qos", qos)
+        object.__setattr__(self, "pairs", pairs)
+        object.__setattr__(
+            self,
+            "max_nodes",
+            _validate_test_policy_int(self.max_nodes, field_name="max_nodes"),
+        )
+        object.__setattr__(
+            self,
+            "max_gpus_per_node",
+            _validate_test_policy_int(
+                self.max_gpus_per_node,
+                field_name="max_gpus_per_node",
+                allow_zero=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_cpus_per_node",
+            _validate_test_policy_int(
+                self.max_cpus_per_node, field_name="max_cpus_per_node"
+            ),
+        )
+        if (
+            isinstance(self.max_mem_mib_per_node, bool)
+            or not isinstance(self.max_mem_mib_per_node, int)
+            or not 1 <= self.max_mem_mib_per_node <= MAX_POLICY_MEMORY_MIB
+        ):
+            raise ConfigError(
+                "test policy max_mem_mib_per_node must be an integer in "
+                f"1..{MAX_POLICY_MEMORY_MIB} MiB"
+            )
+        if (
+            isinstance(self.max_time_minutes, bool)
+            or not isinstance(self.max_time_minutes, int)
+            or not 1 <= self.max_time_minutes <= MAX_POLICY_MINUTES
+        ):
+            raise ConfigError(
+                "test policy max_time_minutes must be an integer in "
+                f"1..{MAX_POLICY_MINUTES} minutes"
+            )
+        if self.max_attempts_per_draft is not None:
+            object.__setattr__(
+                self,
+                "max_attempts_per_draft",
+                _validate_test_policy_int(
+                    self.max_attempts_per_draft,
+                    field_name="max_attempts_per_draft",
+                ),
+            )
+        if self.min_interval_seconds is not None:
+            object.__setattr__(
+                self,
+                "min_interval_seconds",
+                _validate_test_policy_int(
+                    self.min_interval_seconds,
+                    field_name="min_interval_seconds",
+                    allow_zero=True,
+                ),
+            )
+
+    @staticmethod
+    def _normalize_names(
+        value: object, *, field_name: str, what: str
+    ) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ConfigError(
+                f"test policy {field_name} must be an array of {what}s"
+            )
+        normalized: list[str] = []
+        for entry in value:
+            name = _validate_test_policy_name(entry, what=what)
+            if name in normalized:
+                raise ConfigError(
+                    f"test policy {field_name} contains duplicate {name!r}"
+                )
+            normalized.append(name)
+        return tuple(normalized)
+
+    @staticmethod
+    def _normalize_pairs(
+        value: object,
+    ) -> tuple[tuple[str, str], ...] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ConfigError("test policy pairs must be an array of account/qos pairs")
+        normalized: list[tuple[str, str]] = []
+        for index, pair in enumerate(value):
+            if (
+                isinstance(pair, (str, bytes))
+                or not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+            ):
+                raise ConfigError(
+                    f"test policy pairs[{index}] must contain account and qos"
+                )
+            account = _validate_test_policy_name(pair[0], what="account name")
+            qos = _validate_test_policy_name(pair[1], what="qos name")
+            item = (account, qos)
+            if item in normalized:
+                raise ConfigError(
+                    f"test policy pairs contains duplicate ({account!r}, {qos!r})"
+                )
+            normalized.append(item)
+        return tuple(normalized)
 
 
 @dataclass(frozen=True)
@@ -917,9 +1111,54 @@ def _freeze_queue_environment(environment: QueueEnvironment) -> QueueEnvironment
     )
 
 
+def _freeze_test_policy(test: TestPolicy | None) -> TestPolicy | None:
+    if test is None:
+        return None
+    return replace(
+        test,
+        accounts=tuple(test.accounts) if test.accounts is not None else None,
+        qos=tuple(test.qos) if test.qos is not None else None,
+        pairs=(
+            tuple(tuple(pair) for pair in test.pairs)
+            if test.pairs is not None
+            else None
+        ),
+    )
+
+
+def _freeze_inspection_policy(policy: InspectionPolicy) -> InspectionPolicy:
+    return replace(
+        policy,
+        operations=frozenset(policy.operations),
+        fields=frozenset(policy.fields),
+    )
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
+
+
+def _freeze_stage(stage: SlurmStageConfig) -> SlurmStageConfig:
+    if not isinstance(stage, SlurmStageConfig):
+        return stage
+    return replace(
+        stage,
+        options=_freeze_value(stage.options),
+        mapping=_freeze_value(stage.mapping),
+    )
+
+
 def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
     if isinstance(value, StubQueue):
-        return value
+        return replace(value, test=_freeze_test_policy(value.test))
     if not isinstance(value, QueueProfile):
         return value
     environments = MappingProxyType(
@@ -928,7 +1167,9 @@ def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
             for name, environment in value.environments.items()
         }
     )
-    stages = MappingProxyType(dict(value.stages))
+    stages = MappingProxyType(
+        {name: _freeze_stage(stage) for name, stage in value.stages.items()}
+    )
     provision_env = value.provision_env
     if not isinstance(provision_env, QueueProvisionEnv):
         provision_env = QueueProvisionEnv()
@@ -937,6 +1178,7 @@ def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
         stages=stages,
         environments=environments,
         provision_env=provision_env,
+        test=_freeze_test_policy(value.test),
     )
 
 
@@ -946,11 +1188,7 @@ def _freeze_target_policy(policy: TargetSlurmPolicy) -> TargetSlurmPolicy:
     )
     inspect = policy.inspect
     if inspect is not None:
-        inspect = replace(
-            inspect,
-            operations=frozenset(inspect.operations),
-            fields=frozenset(inspect.fields),
-        )
+        inspect = _freeze_inspection_policy(inspect)
     return replace(policy, queues=queues, inspect=inspect)
 
 
@@ -6121,6 +6359,7 @@ def _validate_argv(
             "cpus-per-gpu",
             "mem",
             "mem-per-cpu",
+            "mem-per-gpu",
             "exclusive",
             "test-only",
             "parsable",
@@ -6152,7 +6391,8 @@ def _validate_argv(
     if cpu_family > 1:
         raise PlanInvalid(f"{stage} argv contains duplicate CPU option aliases")
     mem_family = sum(
-        family_counts.get(k, 0) for k in ("mem", "mem-per-cpu")
+        family_counts.get(k, 0)
+        for k in ("mem", "mem-per-cpu", "mem-per-gpu")
     )
     if mem_family > 1:
         raise PlanInvalid(f"{stage} argv contains duplicate memory option aliases")
@@ -6562,6 +6802,7 @@ _SCRIPT_OPTION_TO_LOCK_PATH = {
     "cpus-per-gpu": "allocation.cpus-per-node",
     "mem": "allocation.mem-per-node",
     "mem-per-cpu": "allocation.mem-per-node",
+    "mem-per-gpu": "allocation.mem-per-node",
     "exclusive": "allocation.mode",
     "partition": "queue",
     "account": "queue",
@@ -6899,7 +7140,7 @@ def verify_preset_locks(
         mismatch("allocation.cpus-per-node")
 
     # Memory per-node.
-    mem_names = ("mem", "mem-per-cpu")
+    mem_names = ("mem", "mem-per-cpu", "mem-per-gpu")
     sbatch_mem = [
         (canon, value)
         for _name, canon, value in sbatch_items
@@ -7174,7 +7415,7 @@ def _verify_rendered_against_plan(
                 raise PlanInvalid(
                     "sbatch argv CPU request does not match the effective plan"
                 )
-    mem_names = ("mem", "mem-per-cpu")
+    mem_names = ("mem", "mem-per-cpu", "mem-per-gpu")
     mem_matches = [
         (canon, value)
         for _name, canon, value in sbatch_items
