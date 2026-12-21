@@ -190,6 +190,34 @@ trap cleanup EXIT
 trap 'exit 0' TERM INT
 rm -f "$READY" 2>/dev/null || true
 
+# True when this node already has the runtime artifact a compute-node build
+# would create.  Apptainer tracks its sandbox template directory; Docker
+# containers live in the daemon and never create COMPUTEMCP_SANDBOX_DIR, so
+# probe the daemon by the same derived name container.sh uses.
+docker_container_exists() {
+    local NAME JOB_ID SYSTEM SUFFIX REMOTE_UID
+    JOB_ID="${COMPUTEMCP_JOB_ID:-default}"
+    SYSTEM="${COMPUTEMCP_SYSTEM:-computemcp}"
+    if [ -n "${COMPUTEMCP_CONTAINER_NAME:-}" ]; then
+        NAME="$COMPUTEMCP_CONTAINER_NAME"
+    else
+        SUFFIX=""
+        if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
+            SUFFIX="$(python3 -c 'import hashlib, sys
+print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COMPUTEMCP_DEPLOYMENT_ID")"
+        fi
+        REMOTE_UID="$(id -u 2>/dev/null || true)"
+        if [ -n "$REMOTE_UID" ]; then
+            NAME="computemcp-$REMOTE_UID-$SYSTEM$SUFFIX"
+        else
+            NAME="computemcp-$SYSTEM$SUFFIX"
+        fi
+        [ "$JOB_ID" = default ] || NAME="$NAME-$JOB_ID"
+    fi
+    command -v docker >/dev/null 2>&1 || return 1
+    docker container inspect "$NAME" >/dev/null 2>&1
+}
+
 # Compute-node build.  When the gateway configures ``build-location = compute``
 # (an architecture-mismatched partition, e.g. an ARM partition whose login nodes
 # are x86-64), the login node skipped the build and this batch script -- which
@@ -200,19 +228,26 @@ rm -f "$READY" 2>/dev/null || true
 # helper's resolve_ssh_key fallback ran on the login node), so configure installs
 # the key.  The sandbox path falls back the same way as the other scripts.
 if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
-    BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
-    if [ -z "$BUILD_SANDBOX" ]; then
-        BUILD_SANDBOX="${COMPUTEMCP_STORAGE_ROOT:?COMPUTEMCP_SANDBOX_DIR or COMPUTEMCP_STORAGE_ROOT is required}/${COMPUTEMCP_SYSTEM:?COMPUTEMCP_SYSTEM is required}/sandbox"
-    fi
-    if [ ! -d "$BUILD_SANDBOX" ]; then
-        echo "Sandbox missing; building and configuring it on the compute node (build-location = compute)." >&2
-        # ``build`` runs the runtime build and the immediate configure (the
-        # container script's build action ends in configure for both runtimes),
-        # so the SSH key from the settings file is installed here too.
-        bash "$CONTAINER_SCRIPT" build
-    elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
-        echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
-        bash "$CONTAINER_SCRIPT" configure
+    if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+        if ! docker_container_exists; then
+            echo "Docker container missing; building and creating it on the compute node (build-location = compute)." >&2
+            bash "$CONTAINER_SCRIPT" build
+        fi
+    else
+        BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
+        if [ -z "$BUILD_SANDBOX" ]; then
+            BUILD_SANDBOX="${COMPUTEMCP_STORAGE_ROOT:?COMPUTEMCP_SANDBOX_DIR or COMPUTEMCP_STORAGE_ROOT is required}/${COMPUTEMCP_SYSTEM:?COMPUTEMCP_SYSTEM is required}/sandbox"
+        fi
+        if [ ! -d "$BUILD_SANDBOX" ]; then
+            echo "Sandbox missing; building and configuring it on the compute node (build-location = compute)." >&2
+            # ``build`` runs the runtime build and the immediate configure (the
+            # container script's build action ends in configure for both runtimes),
+            # so the SSH key from the settings file is installed here too.
+            bash "$CONTAINER_SCRIPT" build
+        elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
+            echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
+            bash "$CONTAINER_SCRIPT" configure
+        fi
     fi
 fi
 

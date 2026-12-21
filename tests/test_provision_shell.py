@@ -1793,6 +1793,118 @@ def test_job_sh_builds_sandbox_on_compute_node(tmp_path, stubs):
     assert "build" in calls, (calls, result.stderr, result.stdout)
 
 
+def test_job_sh_compute_build_docker_reuses_existing_and_builds_missing(
+    tmp_path, stubs
+):
+    """Docker compute-location gate checks the daemon, not sandbox-dir existence."""
+    for label, existing in (("existing", True), ("missing", False)):
+        scenario = tmp_path / label
+        scenario.mkdir()
+        state = scenario / "state"
+        state.mkdir()
+        host_home = scenario / "home"
+        host_home.mkdir()
+        container_port = _free_port()
+        published_port = _published_port(container_port)
+        job_id = "job-1"
+        name = f"computemcp-{os.getuid()}-jdocker-{job_id}"
+        docker_log = scenario / "docker.log"
+        docker_state = scenario / "dockerstate"
+        if existing:
+            ctr = docker_state / f"ctr-{name}"
+            ctr.mkdir(parents=True)
+            (ctr / "owner").write_text(str(os.getuid()), encoding="utf-8")
+            (ctr / "system").write_text("jdocker", encoding="utf-8")
+        settings = scenario / "settings"
+        settings.write_text(
+            "\n".join(
+                [
+                    "export COMPUTEMCP_SYSTEM=jdocker",
+                    f"export COMPUTEMCP_STATE_DIR={state}",
+                    f"export COMPUTEMCP_STORAGE_ROOT={scenario / 'storage'}",
+                    f"export COMPUTEMCP_HOST_HOME={host_home}",
+                    "export COMPUTEMCP_CONTAINER_RUNTIME=docker",
+                    "export COMPUTEMCP_IMAGE=docker://ubuntu:24.04",
+                    "export COMPUTEMCP_BUILD_LOCATION=compute",
+                    f"export COMPUTEMCP_SANDBOX_DIR={scenario / 'absent-sandbox'}",
+                    "export COMPUTEMCP_ROOT_MODE=fakeroot",
+                    "export COMPUTEMCP_SSH_PUBLIC_KEY='ssh-ed25519 AAAATEST fixture@test'",
+                    "export COMPUTEMCP_SSH_USER=ubuntu",
+                    "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+                    f"export COMPUTEMCP_CONTAINER_PORT={container_port}",
+                    f"export COMPUTEMCP_JOB_ID={job_id}",
+                    f"export COMPUTEMCP_BUNDLE_DIR={BUNDLE_DIR}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.update(
+            {
+                "SLURM_JOB_ID": "9981" if existing else "9982",
+                "PATH": stubs.direct.shell_path,
+                "BANNER_SERVER": str(stubs_banner_path()),
+                "DOCKER_STUB_LOG": str(docker_log),
+                "DOCKER_STUB_STATE": str(docker_state),
+                "DOCKER_STUB_PUBLISHED_PORT": str(published_port),
+            }
+        )
+        stdout_path = scenario / "stdout"
+        stderr_path = scenario / "stderr"
+        with stdout_path.open("w", encoding="utf-8") as out_stream, (
+            stderr_path.open("w", encoding="utf-8")
+        ) as err_stream:
+            proc = subprocess.Popen(
+                ["/bin/bash", str(JOB), str(settings)],
+                stdin=subprocess.DEVNULL,
+                stdout=out_stream,
+                stderr=err_stream,
+                text=True,
+                env=env,
+                cwd=scenario,
+                start_new_session=True,
+            )
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if (state / "ready").is_file():
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            ready = (state / "ready").is_file()
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+            stdout = stdout_path.read_text(encoding="utf-8")
+            stderr = stderr_path.read_text(encoding="utf-8")
+            assert ready, (label, proc.returncode, stdout, stderr)
+            assert "already exists; use update" not in stderr, stderr
+            text = (
+                docker_log.read_text(encoding="utf-8")
+                if docker_log.exists()
+                else ""
+            )
+            assert f"docker start {name}" in text, (label, text)
+            if existing:
+                assert "docker build" not in text, (label, text)
+                assert "docker create" not in text, (label, text)
+            else:
+                assert "docker build" in text, (label, text)
+                assert "docker create" in text, (label, text)
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+            else:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+        _cleanup()
+
+
 def test_job_sh_login_build_location_does_not_build(tmp_path, stubs):
     """build-location = login: job.sh never builds on the compute node.
 
