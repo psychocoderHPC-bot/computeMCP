@@ -23,6 +23,7 @@ import re
 import shlex
 import signal
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -3710,6 +3711,25 @@ class Gateway:
             "use_site_qos": use_site_qos,
         }
 
+    @staticmethod
+    def _bind_transport_call(
+        func: Any,
+        args: tuple[Any, ...],
+        candidate_kwargs: tuple[Mapping[str, Any], ...],
+    ) -> dict[str, Any] | None:
+        """Select the first keyword candidate that binds without invoking it."""
+        try:
+            signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            return None
+        for kwargs in candidate_kwargs:
+            try:
+                signature.bind(*args, **kwargs)
+            except TypeError:
+                continue
+            return dict(kwargs)
+        return None
+
     async def _dispatch_managed_submit_plan(
         self, record: "jobcore.JobRecord", plan
     ) -> str:
@@ -3765,39 +3785,39 @@ class Gateway:
         try:
             submit_plan = getattr(transport, "submit_plan", None)
             if callable(submit_plan):
-                try:
-                    outcome = submit_plan(
-                        target_cfg,
-                        plan,
-                        managed_job_id=record.job_id,
-                        request_id=request_id,
-                        rendered=rendered,
-                        settings=record.settings,
-                        settings_path=record.settings_path,
-                        timeout_s=timeout_s,
-                        cluster=expected_cluster,
-                        timeout=float(timeout_s) + 10.0,
-                    )
-                except TypeError:
-                    try:
-                        outcome = submit_plan(
-                            target_cfg,
-                            plan,
-                            managed_job_id=record.job_id,
-                            request_id=request_id,
-                            rendered=rendered,
-                            settings=record.settings,
-                            settings_path=record.settings_path,
-                            timeout_s=timeout_s,
-                            timeout=float(timeout_s) + 10.0,
-                        )
-                    except TypeError:
-                        outcome = submit_plan(
-                            target_cfg,
-                            plan,
-                            managed_job_id=record.job_id,
-                            request_id=request_id,
-                        )
+                common = {
+                    "managed_job_id": record.job_id,
+                    "request_id": request_id,
+                }
+                call_kwargs = self._bind_transport_call(
+                    submit_plan,
+                    (target_cfg, plan),
+                    (
+                        {
+                            **common,
+                            "rendered": rendered,
+                            "settings": record.settings,
+                            "settings_path": record.settings_path,
+                            "timeout_s": timeout_s,
+                            "cluster": expected_cluster,
+                            "timeout": float(timeout_s) + 10.0,
+                        },
+                        {
+                            **common,
+                            "rendered": rendered,
+                            "settings": record.settings,
+                            "settings_path": record.settings_path,
+                            "timeout_s": timeout_s,
+                            "timeout": float(timeout_s) + 10.0,
+                        },
+                        common,
+                    ),
+                )
+                if call_kwargs is None:
+                    raise jobcore.SchedulerRejected("unsupported")
+                outcome = submit_plan(
+                    target_cfg, plan, **call_kwargs
+                )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -3875,7 +3895,7 @@ class Gateway:
                 outcome
             )
             if sid is not None and returned_cluster is not None:
-                cancel_proven = self._submit_outcome_cancel_proven(outcome)
+                cancel_proven = self._submit_outcome_cancel_proven(outcome, sid)
                 if not cancel_proven:
                     cancel_proven = await self._cancel_mismatched_submission(
                         target_cfg,
@@ -3977,8 +3997,11 @@ class Gateway:
         Generic ``status=ok`` / ``code=cancel_requested`` / a helper CANCEL
         row with ``cancel_requested=True`` only means scancel was accepted; it
         is not terminal proof and never releases the charge.  An explicit
-        ``cancel_unproven is False`` together with proof fields is required.
+        ``cancel_unproven is False`` together with proof fields bound to the
+        accepted scheduler id is required.
         """
+        if not isinstance(scheduler_id, str) or not scheduler_id.strip():
+            return False
         for warning in getattr(outcome, "warnings", ()) or ():
             lowered_warning = str(warning).lower()
             if "cancel" in lowered_warning and any(
@@ -4009,9 +4032,9 @@ class Gateway:
             if record_sid is None:
                 record_sid = record.get("slurm_job_id")
             if (
-                scheduler_id is not None
-                and record_sid is not None
-                and str(record_sid).strip() != str(scheduler_id).strip()
+                record_sid is None
+                or isinstance(record_sid, bool)
+                or str(record_sid).strip() != scheduler_id.strip()
             ):
                 continue
             status = record.get("cancel_status")
@@ -4225,6 +4248,7 @@ class Gateway:
             "node": node,
             "relay_endpoint": endpoint,
             "generation": record.generation + 1,
+            "slurm_job_id": record.slurm_job_id,
         }
         container_endpoint = first.get("container_endpoint")
         if isinstance(container_endpoint, str) and re.match(
@@ -4301,26 +4325,33 @@ class Gateway:
         """Require an available helper explicitly advertising *key* as True."""
         return helper.get("available") is True and helper.get(key) is True
 
+    @classmethod
+    def _managed_binding_helper_supported(
+        cls, helper: Mapping[str, Any]
+    ) -> bool:
+        """Whether a helper snapshot advertises the binding scheme and parsers."""
+        return cls._helper_supports(helper, "job_name_binding_v1") and bool(
+            cls._binding_parser_versions(helper)
+        )
+
     async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
         """Whether the deployed helper advertises the job-name binding scheme."""
         helper = await self._transport_capability_dict(target_cfg)
-        return self._helper_supports(helper, "job_name_binding_v1")
+        return self._managed_binding_helper_supported(helper)
 
     @staticmethod
-    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str] | None:
+    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str]:
+        """Advertised binding parser versions; malformed/missing yields empty."""
         parser_versions = helper.get("parser_versions")
         if not isinstance(parser_versions, Mapping) or not parser_versions:
-            return None
-        squeue = parser_versions.get("squeue_binding")
-        sacct = parser_versions.get("sacct_binding")
-        if (
-            not isinstance(squeue, str)
-            or not squeue
-            or not isinstance(sacct, str)
-            or not sacct
-        ):
             return frozenset()
-        return frozenset({squeue, sacct})
+        versions: list[str] = []
+        for key in ("squeue_binding", "sacct_binding"):
+            value = parser_versions.get(key)
+            if not isinstance(value, str) or not value.strip():
+                return frozenset()
+            versions.append(value)
+        return frozenset(versions)
 
     def _managed_expectation(
         self,
@@ -4479,8 +4510,10 @@ class Gateway:
             expectation = self._managed_expectation(record, target_cfg)
         except jobcore.ManagedBindingError:
             return None
-        if not await self._managed_binding_capability(target_cfg):
+        helper = await self._transport_capability_dict(target_cfg)
+        if not self._managed_binding_helper_supported(helper):
             return None
+        expected_parsers = self._binding_parser_versions(helper)
         transport = self._slurm_transport()
         request_id = "observe-binding-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
@@ -4534,14 +4567,11 @@ class Gateway:
             return None
         if str(getattr(outcome, "status", "")) != "ok":
             return None
-        helper = await self._transport_capability_dict(target_cfg)
-        expected_parsers = self._binding_parser_versions(helper)
-        if expected_parsers is not None:
-            parser_version = str(
-                getattr(outcome, "parser_version", "") or ""
-            )
-            if parser_version not in expected_parsers:
-                return None
+        parser_version = str(
+            getattr(outcome, "parser_version", "") or ""
+        )
+        if parser_version not in expected_parsers:
+            return None
         if not record.slurm_job_id:
             # Recovery binds a previously unknown scheduler id; accounting
             # bounds still apply to a terminal sacct row.
@@ -4575,10 +4605,16 @@ class Gateway:
             return jobcore.SchedulerObservation(
                 status="inconclusive", code="invalid_scheduler_id"
             )
-        if not await self._managed_binding_capability(target_cfg):
+        helper = await self._transport_capability_dict(target_cfg)
+        if not self._managed_binding_helper_supported(helper):
             return jobcore.SchedulerObservation(
                 status="unavailable", code="unsupported_capability"
             )
+        if not self._managed_record_complete(record):
+            return jobcore.SchedulerObservation(
+                state=None, status="inconclusive", code="incomplete_binding"
+            )
+        expected_parsers = self._binding_parser_versions(helper)
         transport = self._slurm_transport()
         request_id = "observe-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
@@ -4657,18 +4693,15 @@ class Gateway:
                 status=status or "unavailable",
                 code=code or status or "unavailable",
             )
-        helper = await self._transport_capability_dict(target_cfg)
-        expected_parsers = self._binding_parser_versions(helper)
-        if expected_parsers is not None:
-            parser_version = str(
-                getattr(outcome, "parser_version", "") or ""
+        parser_version = str(
+            getattr(outcome, "parser_version", "") or ""
+        )
+        if parser_version not in expected_parsers:
+            return jobcore.SchedulerObservation(
+                state=None,
+                status="unavailable",
+                code="unsupported_capability",
             )
-            if parser_version not in expected_parsers:
-                return jobcore.SchedulerObservation(
-                    state=None,
-                    status="unavailable",
-                    code="unsupported_capability",
-                )
         records = getattr(outcome, "records", ()) or ()
         evidence, failure_code = self._verify_managed_observe_rows(
             record, expectation, records
@@ -5323,12 +5356,16 @@ class Gateway:
 
         The route target is never mutated: ``user`` (the login account),
         ``route_host_key_sha256`` and every route field stay untouched.  Only
-        the container account and container host-key pin come from this job's
-        verified frozen deployment identity.  A pending-trust job (no frozen
-        pin yet) fails closed with ``pending_trust``; a record cluster that
-        conflicts with a configured route policy cluster fails closed with
-        ``cluster_mismatch``; it never falls back to a target-level current
-        pin/``host_key_check='off'`` or another job's credentials.
+        the container account and container host-key trust come from this
+        job's verified frozen deployment identity.  A frozen
+        ``host_key_check = "off"`` with no environment pin disables container
+        host-key verification for that job; an explicit frozen pin still wins
+        and forces verification on.  A pending-trust job (no frozen pin and no
+        frozen opt-out) fails closed with ``pending_trust``; a record cluster
+        that conflicts with a configured route policy cluster fails closed with
+        ``cluster_mismatch``.  It never falls back to a target-level current
+        pin, ``known_hosts``, or a later ``host_key_check='off'`` change, or to
+        another job's credentials.
         """
         base = self._target(record.target)
         if not self._is_canonical_v2_target(record.target):
@@ -5351,8 +5388,19 @@ class Gateway:
             or container_user == "root"
         ):
             raise JobNotReady(record.job_id, "identity_mismatch")
+        policy = identity.get("host_key_check", "on")
+        if policy not in ("on", "off", "accept-new"):
+            raise JobNotReady(record.job_id, "identity_mismatch")
         pin = identity.get("host_key_sha256")
         if pin is None or pin == "":
+            if policy == "off":
+                return dataclasses.replace(
+                    base,
+                    container_user=container_user,
+                    host_key_sha256=None,
+                    host_key_check="off",
+                    known_hosts=None,
+                )
             raise JobNotReady(record.job_id, "pending_trust")
         if not isinstance(pin, str) or not re.match(
             r"^SHA256:[A-Za-z0-9+/=_-]{8,}$", pin
@@ -5485,6 +5533,7 @@ class Gateway:
                     relay_endpoint=payload.get("relay_endpoint"),
                     relay_pid=payload.get("relay_pid"),
                     generation=payload.get("generation"),
+                    slurm_job_id=payload.get("slurm_job_id"),
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
@@ -5563,6 +5612,7 @@ class Gateway:
                         relay_endpoint=payload.get("relay_endpoint"),
                         relay_pid=payload.get("relay_pid"),
                         generation=payload.get("generation"),
+                        slurm_job_id=payload.get("slurm_job_id"),
                     )
                 except Exception as exc:  # noqa: BLE001 - keep other jobs going
                     log.warning(
@@ -6244,6 +6294,7 @@ class Gateway:
                             relay_endpoint=payload.get("relay_endpoint"),
                             relay_pid=payload.get("relay_pid"),
                             generation=payload.get("generation"),
+                            slurm_job_id=payload.get("slurm_job_id"),
                         )
                     except jobcore.JobError as exc:
                         log.debug(
@@ -8833,18 +8884,28 @@ class Gateway:
         preliminary_removed = [
             name for name in self.runtimes if name not in prepared.targets
         ]
+        # Lock every target whose config may need cleanup regardless of its
+        # current live state: an idle inherited environment can become
+        # connected while lock acquisition awaits, and the post-lock
+        # reclassification must already hold its lock before teardown.
         preliminary_changed = [
             name
             for name, target in prepared.targets.items()
             if name in self.runtimes
-            and self._reload_change_kind(
-                name,
-                target,
-                previous_config,
-                prepared,
-                self.runtimes[name],
-            )[0]
-            == "changed"
+            and (
+                self._target_config_changed(
+                    self.runtimes[name],
+                    target,
+                    previous_targets.get(name),
+                )
+                or (
+                    name in previous_targets
+                    and self._target_connection_signature(
+                        previous_targets[name]
+                    )
+                    != self._target_connection_signature(target)
+                )
+            )
         ]
         locks_needed = sorted(
             set(preliminary_removed) | set(preliminary_changed)
@@ -8949,6 +9010,7 @@ class Gateway:
                 self.backend.invalidate_target(name)
                 old_tunnel = runtime.tunnel
                 tunnel_to_close = old_tunnel
+                route_disconnected = False
                 if target.transport.kind == "direct":
                     # Direct targets have no route login to re-provision: drop
                     # the old container cache/jobs/SFTP/PTY state and keep a
@@ -8960,6 +9022,7 @@ class Gateway:
                     self._clear_runtime_route(runtime)
                     runtime.state = "disconnected"
                     runtime.route_invalidated_by_reload = True
+                    route_disconnected = True
                 else:
                     # Only container/deployment settings changed: the login
                     # route remains valid, while cached container/job state is
@@ -8970,8 +9033,12 @@ class Gateway:
                     # A container-only change inherited from the declaring
                     # target reconciles an active environment but must not arm
                     # recovery/refresh for it.  Only an already pending
-                    # reconnect keeps its marker.
-                    arm_recovery = was_recovering
+                    # reconnect keeps its marker, unless this deployment change
+                    # altered the route signature and disconnected a live
+                    # environment, in which case recovery is required.
+                    arm_recovery = was_recovering or (
+                        was_connected and route_disconnected
+                    )
                 else:
                     # Never arm recovery for a target that was never connected;
                     # lazy targets, stopped targets and idle-stopped
@@ -10417,7 +10484,7 @@ class Gateway:
             )
         parser_versions = raw.get("parser_versions")
         raw["parser_versions"] = (
-            {str(k): str(v) for k, v in parser_versions.items()}
+            dict(parser_versions)
             if isinstance(parser_versions, Mapping)
             else {}
         )
@@ -13071,9 +13138,7 @@ class Gateway:
         try:
             while True:
                 try:
-                    line = await asyncio.get_running_loop().run_in_executor(
-                        None, input, "gateway> "
-                    )
+                    line = await self._read_console_line()
                 except (EOFError, KeyboardInterrupt):
                     print()
                     break
@@ -13087,6 +13152,50 @@ class Gateway:
                     print(f"error: {exc}")
         finally:
             self._interactive = False
+
+    async def _console_blocking(
+        self, func: Callable[..., Any], *args: Any, thread_name: str
+    ) -> Any:
+        """Run a blocking callable on an abandonable daemon worker thread.
+
+        A blocked call in a default-executor worker keeps ``asyncio.run``'s
+        executor shutdown waiting until the call returns.  A daemon worker
+        thread hands its result back to the event loop and can be abandoned
+        when the awaiting task is cancelled.
+        """
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+
+        def _deliver(result: Any, error: BaseException | None) -> None:
+            if future.done():
+                return
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+        def _worker() -> None:
+            try:
+                value = func(*args)
+            except BaseException as exc:  # noqa: BLE001
+                result, error = None, exc
+            else:
+                result, error = value, None
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_deliver, result, error)
+
+        threading.Thread(
+            target=_worker,
+            name=thread_name,
+            daemon=True,
+        ).start()
+        return await future
+
+    async def _read_console_line(self) -> str:
+        """Read one console line without occupying the default executor."""
+        return await self._console_blocking(
+            input, "gateway> ", thread_name="computeMCP-console-input"
+        )
 
     @staticmethod
     def _parse_2fa_flag(args: list[str]) -> tuple[bool, list[str]]:
@@ -13132,7 +13241,9 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = prompt_factor()
+                    factor = await self._console_blocking(
+                        prompt_factor, thread_name="computeMCP-console-2fa"
+                    )
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -13150,7 +13261,9 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = prompt_factor()
+                    factor = await self._console_blocking(
+                        prompt_factor, thread_name="computeMCP-console-2fa"
+                    )
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -14011,18 +14124,29 @@ async def _amain(args: argparse.Namespace) -> int:
                 signal.SIGHUP, lambda: asyncio.create_task(_reload_signal())
             )
 
-    if args.no_console or not sys.stdin.isatty():
-        await stop_event.wait()
-    else:
-        console = asyncio.create_task(gateway.run_console())
-        done, _pending = await asyncio.wait(
-            {console, asyncio.create_task(stop_event.wait())},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if console in done:
-            stop_event.set()
-
-    await runner.cleanup()
+    try:
+        if args.no_console or not sys.stdin.isatty():
+            await stop_event.wait()
+        else:
+            console = asyncio.create_task(gateway.run_console())
+            stop_wait = asyncio.create_task(stop_event.wait())
+            try:
+                done, _pending = await asyncio.wait(
+                    {console, stop_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if console in done:
+                    stop_event.set()
+            finally:
+                stop_wait.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stop_wait
+                if not console.done():
+                    console.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await console
+    finally:
+        await runner.cleanup()
     return 0
 
 

@@ -385,6 +385,7 @@ def test_minimal_target_block_commented_root_defaults_when_unset():
             client_key="/k",
             bundle=True,
             bundle_deploy_dir="$HOME/computemcp/bundle",
+            host_key_check="on",
             minimal=True,
             use_slurm=True,
             auto_connect=False,
@@ -889,7 +890,7 @@ def test_commented_default_values_are_valid():
     assert '# container_user = "ubuntu"' in block
     assert '# build-location = "login"' in block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in block
-    assert '# host-home = "$HOME/computemcp/rosi/home"' in block
+    assert '# host-home = "$HOME/computemcp-homes/rosi/home"' in block
     assert '# home_base = "/scratch/USER/computemcp-homes"' in block
     assert '# storage-root = "/scratch/USER/computemcp"' in block
     # Runtime-appropriate image per target: docker:// for Apptainer (which
@@ -916,8 +917,8 @@ def test_commented_default_values_are_valid():
     assert '# image = "ubuntu:24.04"' in docker_block
     # host-home substitutes the target name and is non-empty; it also shows
     # for the docker target above.
-    assert f'# host-home = "$HOME/computemcp/hal/home"' in docker_block
-    assert f'# host-home = "$HOME/computemcp/hal/home"' in apptainer_block
+    assert f'# host-home = "$HOME/computemcp-homes/hal/home"' in docker_block
+    assert f'# host-home = "$HOME/computemcp-homes/hal/home"' in apptainer_block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in docker_block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in apptainer_block
     assert '# container_user = "ubuntu"' in docker_block
@@ -1541,7 +1542,7 @@ def test_validate_remote_path_requires_absolute_safe_path():
     )
 
     assert _validate_remote_path("/scratch/x") is None
-    assert _validate_remote_path("/") is None
+    assert _validate_remote_path("/") is not None
     for bad in (
         "$HOME/computemcp",
         "~/computemcp",
@@ -4914,6 +4915,159 @@ def test_native_direct_wizard_generates_usable_target_fields(tmp_path):
     assert target.transport.kind == "direct"
     assert target.transport.remote_port == 22222
     assert target.container is None and target.bundle is None
+
+
+def test_direct_container_wizard_stores_validated_container_user(tmp_path):
+    from compute_mcp.config import container_login_user
+
+    answers = collect_target(
+        _wizard(
+            [
+                "devbox", "direct", "10.0.0.5", "2222",
+                "root", "alice",  # invalid root is rejected and re-asked
+                "", "n", "n", "client",
+                "y", "apptainer", "/scratch/u/computemcp",
+                "docker://ubuntu:24.04", "",
+            ]
+        ),
+        set(),
+    )
+    assert answers.user == ""
+    assert answers.container_user == "alice"
+    assert answers.direct_port == 2222
+    block = render_target_block(answers)
+    active = [line for line in block.splitlines() if not line.startswith("#")]
+    assert 'container_user = "alice"' in active
+    assert not any(line.startswith("user = ") for line in active)
+    cfg, _ = _write_and_load(tmp_path, answers)
+    target = cfg.targets["devbox"]
+    assert target.container is not None
+    assert target.container_user == "alice"
+    assert container_login_user(target) == "alice"
+    assert target.transport.kind == "direct"
+    assert target.transport.remote_port == 2222
+
+
+def test_native_wizard_targets_use_host_sshd_port_22(tmp_path):
+    tunnel_answers = collect_target(
+        _wizard(
+            [
+                "hostnative", "tunnel", "hostnative", "agent", "/k",
+                "", "n", "n", "client", "n",
+            ]
+        ),
+        set(),
+    )
+    assert tunnel_answers.native_access is True
+    tunnel_block = render_target_block(tunnel_answers)
+    tunnel_active = [
+        line for line in tunnel_block.splitlines() if not line.startswith("#")
+    ]
+    assert "native_access = true" in tunnel_active
+    assert "remote_port = 22" in tunnel_active
+    tunnel_dir = tmp_path / "tunnel"
+    tunnel_dir.mkdir()
+    cfg, _ = _write_and_load(tunnel_dir, tunnel_answers)
+    tunnel_target = cfg.targets["hostnative"]
+    assert tunnel_target.native_access is True
+    assert tunnel_target.transport.kind == "tunnel"
+    assert tunnel_target.transport.remote_port == 22
+    assert tunnel_target.container is None and tunnel_target.bundle is None
+
+    # An explicitly entered port is preserved even when it matches the
+    # container default; a host sshd on 2222 must not be rewritten to 22.
+    direct_answers = collect_target(
+        _wizard(
+            [
+                "hostdirect", "direct", "10.0.0.5", "2222", "agent",
+                "", "n", "n", "client", "n",
+            ]
+        ),
+        set(),
+    )
+    assert direct_answers.native_access is True
+    assert direct_answers.container_user == "agent"
+    assert direct_answers.direct_port == 2222
+    direct_block = render_target_block(direct_answers)
+    direct_active = [
+        line for line in direct_block.splitlines() if not line.startswith("#")
+    ]
+    assert "remote_port = 2222" in direct_active
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    cfg, _ = _write_and_load(direct_dir, direct_answers)
+    direct_target = cfg.targets["hostdirect"]
+    assert direct_target.native_access is True
+    assert direct_target.transport.kind == "direct"
+    assert direct_target.transport.remote_port == 2222
+
+    # Accepting the default port for a native direct target selects the host
+    # sshd port 22, since the 2222 default only describes container sshd.
+    default_port_answers = collect_target(
+        _wizard(
+            [
+                "hostdefault", "direct", "10.0.0.5", "", "agent",
+                "", "n", "n", "client", "n",
+            ]
+        ),
+        set(),
+    )
+    assert default_port_answers.native_access is True
+    assert default_port_answers.direct_port == 22
+    default_block = render_target_block(default_port_answers)
+    default_active = [
+        line for line in default_block.splitlines() if not line.startswith("#")
+    ]
+    assert "remote_port = 22" in default_active
+    default_dir = tmp_path / "direct-default"
+    default_dir.mkdir()
+    cfg, _ = _write_and_load(default_dir, default_port_answers)
+    default_target = cfg.targets["hostdefault"]
+    assert default_target.native_access is True
+    assert default_target.transport.kind == "direct"
+    assert default_target.transport.remote_port == 22
+
+    # The renderer never rewrites an explicitly supplied port on its own.
+    explicit = TargetAnswers(
+        name="explicit",
+        transport="direct",
+        direct_host="10.0.0.5",
+        direct_port=2222,
+        native_access=True,
+        container_user="agent",
+    )
+    explicit_active = [
+        line for line in render_target_block(explicit).splitlines()
+        if not line.startswith("#")
+    ]
+    assert "remote_port = 2222" in explicit_active
+
+
+def test_wizard_rejects_filesystem_root_storage_root(tmp_path):
+    answers = collect_target(
+        _wizard(
+            [
+                "devbox", "direct", "10.0.0.5", "2222", "alice",
+                "", "n", "n", "client",
+                "y", "apptainer", "/", "/scratch/u/computemcp",
+                "docker://ubuntu:24.04", "",
+            ]
+        ),
+        set(),
+    )
+    assert answers.container_storage_root == "/scratch/u/computemcp"
+    cfg, _ = _write_and_load(tmp_path, answers)
+    assert cfg.targets["devbox"].container.storage_root == "/scratch/u/computemcp"
+    with pytest.raises(ConfigError, match="filesystem root"):
+        render_target_block(
+            TargetAnswers(
+                name="bad",
+                transport="direct",
+                direct_host="10.0.0.5",
+                container_runtime="apptainer",
+                container_storage_root="/",
+            )
+        )
 
 
 def test_v2_active_queue_and_client_comment_coverage(tmp_path):
