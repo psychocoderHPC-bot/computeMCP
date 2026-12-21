@@ -22,6 +22,8 @@ import pytest
 from live_helpers import (
     LiveHttp,
     LiveStack,
+    cancel_all_active_jobs,
+    cancel_job,
     ensure_route,
     exec_in_job,
     file_download,
@@ -37,6 +39,7 @@ from live_helpers import (
     slurm_inspect,
     submit_private_body,
     upload_tar,
+    wait_for_slurm_idle,
     wait_job_ready,
 )
 
@@ -242,8 +245,17 @@ async def test_private_job_preview_lifecycle_exec_files_pty_detach_cancel(
     )
     assert identity["exit_status"] == 0, identity
     stdout = identity["stdout"]
-    assert "user=ubuntu" in stdout
-    assert "user=root" not in stdout
+    if ctx.runtime == "apptainer":
+        # Root-mapped fakeroot logs in/executes as UID 0 (root).
+        assert "user=root" in stdout
+        assert "uid=0" in stdout
+        assert "user=ubuntu" not in stdout
+    else:
+        assert "user=ubuntu" in stdout
+        assert "user=root" not in stdout
+        uid_line = [line for line in stdout.splitlines() if line.startswith("user=")]
+        assert uid_line, stdout
+        assert "uid=0 " not in uid_line[0] + " "
     assert "ID=ubuntu" in stdout
     assert 'VERSION_ID="24.04"' in stdout
     assert "apt-ok" in stdout
@@ -504,6 +516,11 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
     await ensure_route(ctx, http, "live2")
     live2 = ctx.token("live2")
     live = ctx.token("live")
+    operator = ctx.token("operator")
+
+    # Remove any leftover allocation from earlier tests before measuring the
+    # 2-CPU node capacity, then let Slurm finish releasing it.
+    await cancel_all_active_jobs(http, operator)
 
     shared_response = await http.request(
         "POST", "/v1/targets/live/shared", token=live2, json_body={}, timeout=540.0
@@ -527,16 +544,35 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
         "shared reuse",
     )
     assert _job_id(reused) == shared_id
-    shared_probe = await exec_in_job(http, live, shared_id, "id -un; echo shared-ok")
+    shared_probe = await exec_in_job(
+        http,
+        live,
+        shared_id,
+        "printf 'user=%s uid=%s\\n' \"$(id -un)\" \"$(id -u)\"; echo shared-ok",
+    )
     assert shared_probe["exit_status"] == 0
-    assert "ubuntu" in shared_probe["stdout"]
     assert "shared-ok" in shared_probe["stdout"]
+    if ctx.runtime == "apptainer":
+        assert "user=root uid=0" in shared_probe["stdout"]
+    else:
+        assert "user=ubuntu" in shared_probe["stdout"]
+        assert "user=root" not in shared_probe["stdout"]
 
-    # Shared job cancellation is operator-only.
+    # Shared job cancel and detach are operator-only for non-admin clients.
     shared_cancel = await http.request(
         "POST", f"/v1/jobs/{shared_id}/cancel", token=live, json_body={}
     )
     assert shared_cancel.status == 403, shared_cancel.text
+    shared_detach = await http.request(
+        "POST", f"/v1/jobs/{shared_id}/detach", token=live2, json_body={}
+    )
+    assert shared_detach.status == 403, shared_detach.text
+
+    # The configured admin/operator client can cancel the shared job; release
+    # the 2-CPU node before starting the concurrent private jobs.
+    cancelled_shared = await cancel_job(http, operator, shared_id)
+    assert cancelled_shared["state"] in {"stopping", "terminal"}
+    await wait_for_slurm_idle(http, operator)
 
     # Two different clients start one 1-CPU job each concurrently on the
     # 2-CPU node; distinct writable sandboxes allow both to become ready.
@@ -561,6 +597,13 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
         wait_job_ready(http, ctx.token(name1), first_id, timeout=540.0),
         wait_job_ready(http, ctx.token(name2), second_id, timeout=540.0),
     )
+    running_page = await slurm_inspect(
+        http, operator, {"operation": "jobs", "queue": "cpu"}
+    )
+    running_ids = {
+        row.get("managed_job_id") for row in (running_page.get("rows") or [])
+    }
+    assert {first_id, second_id} <= running_ids, running_page
     for name, job in zip((name1, name2), jobs):
         assert job["state"] == "ready", job
         assert job["resources"]["cpus"] == 1
@@ -575,18 +618,11 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
     assert jobs[0]["slurm_job_id"] != jobs[1]["slurm_job_id"]
 
     for name, job in zip((name1, name2), jobs):
-        cancelled = require_ok(
-            await http.request(
-                "POST",
-                f"/v1/jobs/{job['job_id']}/cancel",
-                token=ctx.token(name),
-                json_body={},
-            ),
-            f"cancel {name}",
-        )
+        cancelled = await cancel_job(http, ctx.token(name), job["job_id"])
         assert cancelled["state"] in {"stopping", "terminal"}
+    await wait_for_slurm_idle(http, operator)
 
-    # Full 2-CPU allocation works after the 1-CPU jobs are cancelled, and a
+    # Full 2-CPU allocation works after the 1-CPU jobs are released, and a
     # third CPU is rejected by the configured queue/node ceiling (CPUs=2).
     two_cpu = require_ok(
         await http.request(
@@ -618,12 +654,9 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
     )
     assert over.status == 422
     assert over.json()["code"] == "plan_invalid"
-    require_ok(
-        await http.request(
-            "POST", f"/v1/jobs/{two_cpu_id}/cancel", token=live2, json_body={}
-        ),
-        "cancel two CPU",
-    )
+    cancelled_two = await cancel_job(http, operator, two_cpu_id)
+    assert cancelled_two["state"] in {"stopping", "terminal"}
+    await wait_for_slurm_idle(http, operator)
 
     # Quota: the quota client has max-jobs=1; a second private submission is
     # rejected before creating another job record.
@@ -665,11 +698,7 @@ async def test_shared_job_concurrency_cpu_limits_and_quota(
         ),
         "quota cancel",
     )
-    # Shared detach is operator-only as well; leave cleanup to job teardown.
-    shared_detach = await http.request(
-        "POST", f"/v1/jobs/{shared_id}/detach", token=live2, json_body={}
-    )
-    assert shared_detach.status == 403, shared_detach.text
+    await cancel_all_active_jobs(http, operator)
 
 
 def _audit_records(log_path: Path) -> list[dict]:
@@ -726,14 +755,20 @@ async def test_audit_log_records_and_no_secret_leak(
         await asyncio.sleep(0.2)
     operations = {record.get("operation") for record in records}
     assert {"preview", "slurm", "sbatch-test"} <= operations, records
+    target_records = [record for record in records if record.get("target") == "live"]
+    assert target_records, records
     for record in records:
         assert record.get("event") == "slurm_audit"
-        assert record.get("target") == "live"
-        assert record.get("principal") in ctx.tokens
-        assert "http_status" in record
+        # Global pre-resolution denials (for example a cancel authorization
+        # denial) legitimately carry target=null; target-bound records must
+        # still name the live target and a configured principal.
+        if record.get("target") is not None:
+            assert record.get("target") == "live"
+            assert record.get("principal") in ctx.tokens
+            assert "http_status" in record
     success_ops = {
         record.get("operation")
-        for record in records
+        for record in target_records
         if record.get("outcome") == "success"
     }
     assert {"preview", "slurm"} <= success_ops

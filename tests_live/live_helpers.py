@@ -31,6 +31,7 @@ REQUIRED_ENV = (
     "COMPUTEMCP_LIVE_TOKEN_CONC1",
     "COMPUTEMCP_LIVE_TOKEN_CONC2",
     "COMPUTEMCP_LIVE_TOKEN_VIEWER",
+    "COMPUTEMCP_LIVE_TOKEN_OPERATOR",
 )
 
 
@@ -53,7 +54,15 @@ class LiveStack:
             )
         tokens = {
             name: os.environ[f"COMPUTEMCP_LIVE_TOKEN_{name.upper()}"]
-            for name in ("live", "live2", "quota", "conc1", "conc2", "viewer")
+            for name in (
+                "live",
+                "live2",
+                "quota",
+                "conc1",
+                "conc2",
+                "viewer",
+                "operator",
+            )
         }
         return cls(
             runtime=os.environ["COMPUTEMCP_LIVE_RUNTIME"],
@@ -66,6 +75,15 @@ class LiveStack:
 
     def token(self, client: str) -> str:
         return self.tokens[client]
+
+    @property
+    def container_user(self) -> str:
+        """Login identity inside the container for this runtime.
+
+        Apptainer root-mapped fakeroot runs login/exec as UID 0 (root); Docker
+        runs as the configured non-root container_user (ubuntu).
+        """
+        return "root" if self.runtime == "apptainer" else "ubuntu"
 
     @property
     def all_tokens(self) -> list[str]:
@@ -460,3 +478,75 @@ async def slurm_inspect(
         "POST", "/v1/targets/live/slurm", token=token, json_body=body, timeout=60.0
     )
     return require_ok(response, f"slurm inspect {body.get('operation')}")
+
+
+async def cancel_job(http: LiveHttp, token: str, job_id: str) -> dict[str, Any]:
+    response = await http.request(
+        "POST", f"/v1/jobs/{job_id}/cancel", token=token, json_body={}
+    )
+    return require_ok(response, f"cancel {job_id}")
+
+
+async def wait_for_slurm_idle(
+    http: LiveHttp, token: str, *, timeout: float = 150.0
+) -> None:
+    """Wait until no managed Slurm job row remains and the CPU node is idle."""
+    deadline = time.monotonic() + timeout
+    last: Any = None
+    while True:
+        jobs_page = await slurm_inspect(
+            http, token, {"operation": "jobs", "queue": "cpu"}
+        )
+        partitions = await slurm_inspect(
+            http, token, {"operation": "partitions", "queue": "cpu"}
+        )
+        job_rows = jobs_page.get("rows") or []
+        cpu_rows = [
+            row
+            for row in (partitions.get("rows") or [])
+            if row.get("partition") == "cpu"
+        ]
+        cpu = cpu_rows[0] if cpu_rows else {}
+        last = {
+            "jobs_unavailable": jobs_page.get("unavailable"),
+            "partitions_unavailable": partitions.get("unavailable"),
+            "job_rows": job_rows,
+            "cpu": cpu,
+        }
+        idle = bool(
+            cpu
+            and cpu.get("allocated_nodes", 0) == 0
+            and cpu.get("mixed_nodes", 0) == 0
+            and cpu.get("idle_nodes", 0) >= 1
+        )
+        if (
+            jobs_page.get("unavailable") is False
+            and partitions.get("unavailable") is False
+            and not job_rows
+            and idle
+        ):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Slurm node did not return to idle within {timeout:.0f}s: {last!r}"
+            )
+        await asyncio.sleep(1.0)
+
+
+async def cancel_all_active_jobs(
+    http: LiveHttp, token: str, *, timeout: float = 150.0
+) -> None:
+    listed = require_ok(
+        await http.request("GET", "/v1/jobs", token=token), "admin job list"
+    )
+    for job in listed.get("jobs") or []:
+        state = str(job.get("state") or "")
+        if state in {"terminal", "stopping"}:
+            continue
+        await http.request(
+            "POST",
+            f"/v1/jobs/{job['job_id']}/cancel",
+            token=token,
+            json_body={},
+        )
+    await wait_for_slurm_idle(http, token, timeout=timeout)

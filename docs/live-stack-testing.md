@@ -29,7 +29,10 @@ per pull request/ref and runtime. Each job:
 Only the runner-local synthetic state under `/tmp/cmcp-live-*` is used. Tokens
 are generated per run as SHA-256 hashes in a runtime `tokens.toml`; the
 plaintext bearer values are written only to a mode-0600 environment file and
-are never logged or committed.
+are never logged or committed. The configured clients include read-only
+`viewer`, quota/concurrency clients, shared-use clients, and an explicit
+`admin = true` `operator` client used only for authorized operator job cleanup
+and shared-job cancellation in live tests.
 
 ## Provisioned layout
 
@@ -84,18 +87,24 @@ drives the public HTTP API and asserts:
   `environment_support`;
 - private job preview (1/2 CPU valid, 3 CPU and GPU rejected), submit, replay
   and request-id conflict, wait/status, idempotent and frozen settings;
-- real container identity/runtime from exec (`ubuntu`, Ubuntu 24.04,
-  Docker entrypoint or Apptainer runtime contract), env/cwd/stdin handling;
+- real runtime-specific container identity/runtime from exec: Apptainer
+  root-mapped fakeroot logs in and executes as root/UID 0 with the Apptainer
+  runtime contract; Docker runs as non-root `ubuntu` with the Docker entrypoint;
+  both are Ubuntu 24.04, plus env/cwd/stdin handling;
 - file mkdir/write/read/stat/list/chmod/rename/remove/upload/upload-tar and
   streaming download;
 - PTY session create/write/read/resize/close;
 - detach and automatic reattach via the next exec with the same scheduler id;
 - Slurm inspection `partitions`/`jobs`/`diagnose`/`accounting`, owned-job
   diagnose, and real `sbatch --test-only` validation;
-- shared job creation/reuse/cross-client use and operator-only shared stop;
-- two concurrent one-CPU private jobs from distinct clients, a two-CPU job, the
-  three-CPU rejection and the per-client private job quota;
-- structured `slurm_audit` log records and absence of bearer tokens in logs;
+- shared job creation/reuse/cross-client use and non-admin shared stop denial;
+  the admin `operator` client cancels the shared job and tests wait for the
+  2-CPU Slurm node to become idle before scheduling capacity-sensitive jobs;
+- two concurrent one-CPU private jobs from distinct clients running
+  simultaneously on the 2-CPU node, a two-CPU job, the three-CPU rejection and
+  the per-client private job quota, with admin cleanup between stages;
+- structured `slurm_audit` log records (allowing global target-null
+  pre-resolution denial records) and absence of bearer tokens in logs;
 - private job cancellation/stop semantics.
 
 `tests_live/test_mcp_surface.py` runs the real MCP server (`build_server` with

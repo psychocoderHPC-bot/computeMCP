@@ -18,7 +18,7 @@ import secrets
 import shlex
 from pathlib import Path
 
-CLIENTS = ("live", "live2", "quota", "conc1", "conc2", "viewer")
+CLIENTS = ("live", "live2", "quota", "conc1", "conc2", "viewer", "operator")
 
 
 def toml_str(value: object) -> str:
@@ -246,11 +246,22 @@ def render_config(args: argparse.Namespace) -> str:
             "max-jobs": 0,
             "queue": {},
         },
+        "operator": {
+            "label": "Live CI operator (admin)",
+            "admin": True,
+            "max-jobs": 1,
+            "queue": {
+                "environments": ["ubuntu"],
+                "max-jobs": 1,
+            },
+        },
     }
     for client_id in CLIENTS:
         spec = client_blocks[client_id]
         add(f"[clients.{client_id}]")
         add(f"label = {toml_str(spec['label'])}")
+        if spec.get("admin"):
+            add("admin = true")
         add("")
         add(f"[clients.{client_id}.access.live]")
         add(f"max-jobs = {spec['max-jobs']}")

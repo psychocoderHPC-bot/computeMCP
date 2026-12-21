@@ -18,7 +18,13 @@ import pytest
 
 from compute_mcp.mcp_server import GatewayClient, MCP_TOOL_NAMES, build_server
 
-from live_helpers import LiveHttp, LiveStack, ensure_route
+from live_helpers import (
+    LiveHttp,
+    LiveStack,
+    cancel_job,
+    ensure_route,
+    wait_for_slurm_idle,
+)
 
 pytestmark = pytest.mark.live
 
@@ -53,6 +59,7 @@ async def test_mcp_tool_surface_and_real_workflow(
     token = ctx.token("live2")
     client = GatewayClient(ctx.base_url, token)
     server = build_server(client)
+    shared_id: str | None = None
     try:
         tools = {tool.name: tool for tool in await server.list_tools()}
         for name in MCP_TOOL_NAMES:
@@ -151,6 +158,7 @@ async def test_mcp_tool_surface_and_real_workflow(
             {"target": "live", "kind": "shared"},
         )
         job_id = shared.get("job_id") or shared["job"]["job_id"]
+        shared_id = job_id
         assert shared.get("route") == "open"
         waited = await _call(
             server,
@@ -189,12 +197,19 @@ async def test_mcp_tool_surface_and_real_workflow(
             {
                 "target": "live",
                 "job_id": job_id,
-                "command": "printf 'mcp-exec-%s\\n' ok; id -un",
+                "command": (
+                    "printf 'mcp-exec-%s\\n' ok; "
+                    "printf 'user=%s uid=%s\\n' \"$(id -un)\" \"$(id -u)\""
+                ),
             },
         )
         assert executed["exit_status"] == 0, executed
         assert "mcp-exec-ok" in executed["stdout"]
-        assert "ubuntu" in executed["stdout"]
+        if ctx.runtime == "apptainer":
+            assert "user=root uid=0" in executed["stdout"]
+        else:
+            assert "user=ubuntu" in executed["stdout"]
+            assert "user=root" not in executed["stdout"]
 
         base_dir = "/home/ubuntu/mcp-live"
         await _call(
@@ -371,17 +386,29 @@ async def test_mcp_tool_surface_and_real_workflow(
                 },
             )
             text = str(error).lower()
-            assert "not found" in text or "denied" in text or "quota" in text
+            assert any(
+                token in text
+                for token in ("not_found", "not found", "not available", "denied", "quota")
+            ), text
             hidden = await _call_error(
                 viewer_server,
                 "computeMCP_job_status",
                 {"job_id": job_id},
             )
-            assert "job not found" in str(hidden).lower()
+            hidden_text = str(hidden).lower()
+            assert any(
+                token in hidden_text
+                for token in ("job not found", "not_found", "not found", "not available")
+            ), hidden_text
         finally:
             await viewer_client.close()
     finally:
-        await client.close()
+        try:
+            if shared_id is not None:
+                await cancel_job(http, ctx.token("operator"), shared_id)
+                await wait_for_slurm_idle(http, ctx.token("operator"))
+        finally:
+            await client.close()
 
 
 def test_mcp_cli_entrypoint_help_lists_tools() -> None:

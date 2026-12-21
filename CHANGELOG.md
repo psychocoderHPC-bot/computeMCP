@@ -40,7 +40,11 @@ semantic versioning.
   MCP tool surface; logs and pytest artifacts upload with `if: always()` and
   cleanup always tears down daemons, containers and `/tmp/cmcp-live-*` state.
   Apptainer 1.6.1 installation is checksum-verified and fails visibly when the
-  host is unsupported. Documentation: [docs/live-stack-testing.md](docs/live-stack-testing.md).
+  host is unsupported. Live identity assertions distinguish Apptainer
+  root-mapped fakeroot (root/UID 0) from Docker non-root `ubuntu`, and an
+  explicit admin `operator` client cancels shared jobs and cleans up Slurm
+  allocations between capacity-sensitive tests. Documentation:
+  [docs/live-stack-testing.md](docs/live-stack-testing.md).
 - Apptainer fakeroot sandboxes keep a minimal `/usr/bin/fakeroot` wrapper for
   Dropbear login/setuid/account switching in the root-mapped user namespace
   without subuid mappings; the configured login shell, SFTP subsystem wrapper
