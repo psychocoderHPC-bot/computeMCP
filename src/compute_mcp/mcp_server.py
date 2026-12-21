@@ -1221,12 +1221,14 @@ def build_server(client: GatewayClient) -> MCPServer:
                 previous=previous,
             )
         )
-        return await _request_structured(
+        result = await _request_structured(
             client,
             "POST",
             f"/v1/targets/{selector}/drafts",
             json=body,
         )
+        nodes = result.get("nodes") if isinstance(result, dict) else None
+        return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()
     async def computeMCP_job_test(
@@ -1267,9 +1269,17 @@ def build_server(client: GatewayClient) -> MCPServer:
                 overrides=overrides,
             )
         )
-        return await _request_structured(
+        result = await _request_structured(
             client, "POST", f"/v1/targets/{selector}/sbatch-test", json=body
         )
+        nodes = None
+        if isinstance(result, dict):
+            nodes = result.get("nodes")
+            if nodes is None:
+                resources = result.get("resources")
+                if isinstance(resources, dict):
+                    nodes = resources.get("nodes")
+        return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()
     async def computeMCP_job_diagnose(
