@@ -2111,6 +2111,11 @@ def test_fixture_roundtrip_capability_immutability_and_v1_rejection():
         env.host_key_sha256 = PIN_B  # type: ignore[misc]
     with pytest.raises(TypeError):
         env.defaults_origin["image"] = "local"  # type: ignore[index]
+    stage = profile.stages["sbatch"]
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"  # type: ignore[index]
     with pytest.raises(TypeError):
         snapshot.clients["alpaka"].access["rosi"] = None  # type: ignore[index]
     with pytest.raises(TypeError):
@@ -2150,6 +2155,77 @@ def test_fixture_roundtrip_capability_immutability_and_v1_rejection():
     }
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(legacy_raw)
+
+
+def test_snapshot_deep_freezes_stage_options_and_ignores_source_mutation():
+    base = _complete_policy()
+    v100 = base.queues["gpu-v100"]
+    source_options = {
+        "ntasks-per-node": 1,
+        "array-option": ["alpha", "beta"],
+    }
+    source_mapping = dict(v100.stages["sbatch"].mapping)
+    source_stages = {
+        "sbatch": SlurmStageConfig(
+            options=source_options,
+            mapping=source_mapping,
+        ),
+        "srun": SlurmStageConfig(
+            options=dict(v100.stages["srun"].options),
+            mapping=dict(v100.stages["srun"].mapping),
+        ),
+    }
+    modified_v100 = dataclasses.replace(v100, stages=source_stages)
+    policy = _replace_queue(base, "gpu-v100", modified_v100)
+    _config, snapshot, _target = _fixture(policy=policy)
+    stage = snapshot.targets["rosi"].queues["gpu-v100"].stages["sbatch"]
+    assert stage.options["array-option"] == ("alpha", "beta")
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError):
+        stage.options["array-option"][0] = "gamma"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"  # type: ignore[index]
+    source_options["array-option"].append("gamma")
+    source_options["ntasks-per-node"] = 9
+    source_mapping.pop("nodes")
+    assert stage.options["array-option"] == ("alpha", "beta")
+    assert stage.options["ntasks-per-node"] == 1
+    assert stage.mapping["nodes"] == "nodes"
+
+    # A live snapshot keeps rendering and its plan digest after source edits.
+    render_base = _complete_policy()
+    render_v100 = render_base.queues["gpu-v100"]
+    render_source_stages = {
+        "sbatch": SlurmStageConfig(
+            options=dict(render_v100.stages["sbatch"].options),
+            mapping=dict(render_v100.stages["sbatch"].mapping),
+        ),
+        "srun": SlurmStageConfig(
+            options=dict(render_v100.stages["srun"].options),
+            mapping=dict(render_v100.stages["srun"].mapping),
+        ),
+    }
+    render_policy = _replace_queue(
+        render_base,
+        "gpu-v100",
+        dataclasses.replace(render_v100, stages=render_source_stages),
+    )
+    _config, render_snapshot, _target = _fixture(policy=render_policy)
+    before = _plan(
+        render_snapshot, queue="gpu-v100", environment="development"
+    )
+    before_revision = render_snapshot.revision
+    render_source_stages["sbatch"].options["ntasks-per-node"] = 7
+    render_source_stages["sbatch"].mapping.clear()
+    after = _plan(
+        render_snapshot, queue="gpu-v100", environment="development"
+    )
+    assert after.rendered.sbatch_argv == before.rendered.sbatch_argv
+    assert after.plan_digest == before.plan_digest
+    assert render_snapshot.revision == before_revision
+    assert "--ntasks-per-node=1" in after.rendered.sbatch_argv
+    assert "--nodes=1" in after.rendered.sbatch_argv
 
 
 # -- Versioned build manifest / generation identity -------------------------

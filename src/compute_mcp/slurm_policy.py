@@ -1128,6 +1128,28 @@ def _freeze_inspection_policy(policy: InspectionPolicy) -> InspectionPolicy:
     )
 
 
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
+
+
+def _freeze_stage(stage: SlurmStageConfig) -> SlurmStageConfig:
+    if not isinstance(stage, SlurmStageConfig):
+        return stage
+    return replace(
+        stage,
+        options=_freeze_value(stage.options),
+        mapping=_freeze_value(stage.mapping),
+    )
+
+
 def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
     if isinstance(value, StubQueue):
         return replace(value, test=_freeze_test_policy(value.test))
@@ -1139,7 +1161,9 @@ def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
             for name, environment in value.environments.items()
         }
     )
-    stages = MappingProxyType(dict(value.stages))
+    stages = MappingProxyType(
+        {name: _freeze_stage(stage) for name, stage in value.stages.items()}
+    )
     provision_env = value.provision_env
     if not isinstance(provision_env, QueueProvisionEnv):
         provision_env = QueueProvisionEnv()
