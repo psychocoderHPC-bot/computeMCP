@@ -1392,13 +1392,21 @@ def _record_authorized_for_job_inspect(
             ):
                 return False
         return True
+    operator = operator_request or operator_principal_allowed(
+        snapshot, principal
+    )
+    if (
+        getattr(record, "kind", None) != "shared"
+        and not operator
+        and record.owner_client_id != principal
+    ):
+        return False
     return environment_matches and _record_visible(
         target_policy,
         client_policy,
         target,
         record,
-        operator=operator_request
-        or operator_principal_allowed(snapshot, principal),
+        operator=operator,
         snapshot=snapshot,
         principal=principal,
         environment_filter=environment_filter,
@@ -4842,6 +4850,13 @@ class SlurmInspectionService:
         operator_request = bool(admin) or operator_principal_allowed(
             snapshot, caller_principal
         )
+        if (
+            not _record_has_preset_identity(authoritative)
+            and getattr(authoritative, "kind", None) != "shared"
+            and not operator_request
+            and authoritative.owner_client_id != caller_principal
+        ):
+            raise _not_found()
         try:
             prepared = self._prepare_diagnose_record(
                 snapshot,

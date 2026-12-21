@@ -1293,6 +1293,79 @@ async def test_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosu
     )
 
 
+async def test_public_diagnose_requires_private_owner_keeps_shared_and_admin(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec_dev = make_job_record(
+        "alpaka",
+        request_id="f85-private",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="750",
+    )
+    rec_shared = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="f85-shared",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="development",
+            sid="751",
+        ),
+        kind="shared",
+    )
+    assert rec_shared.kind == "shared" and rec_shared.shared is True
+    store = MemoryStore([rec_dev, rec_shared])
+    by_sid = {"750": rec_dev, "751": rec_shared}
+
+    def handler(target, request):
+        sid = request.filters.scheduler_id
+        return result(
+            [managed_job(by_sid[sid], scheduler_id=sid, state="RUNNING")]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    owner_diag = await env.service.diagnose(
+        env.snapshot, rec_dev, principal="alpaka", now=clock.now()
+    )
+    assert owner_diag["state"] == "RUNNING"
+    assert owner_diag["stale"] is False
+
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as foreign:
+        await env.service.diagnose(
+            env.snapshot,
+            rec_dev,
+            principal="restricted",
+            now=clock.now(),
+        )
+    assert foreign.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+    shared_diag = await env.service.diagnose(
+        env.snapshot, rec_shared, principal="restricted", now=clock.now()
+    )
+    assert shared_diag["state"] == "RUNNING"
+    assert shared_diag["stale"] is False
+
+    admin_diag = await env.service.diagnose(
+        env.snapshot,
+        rec_dev,
+        principal="restricted",
+        admin=True,
+        now=clock.now(),
+    )
+    assert admin_diag["state"] == "RUNNING"
+    assert admin_diag["stale"] is False
+
+
 async def test_job_scoped_env_allows_preset_owner_and_admin_filters(
     tmp_path,
 ):
