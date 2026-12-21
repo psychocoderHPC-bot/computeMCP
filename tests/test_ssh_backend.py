@@ -1577,6 +1577,55 @@ async def test_inflight_job_dial_racing_disconnect_job_cannot_cache_stale(
     assert backend.known_jobs() == [("A", 1)]
 
 
+async def test_queued_job_connection_behind_inflight_dial_rejected_on_disconnect(
+    monkeypatch,
+):
+    from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
+
+    target = _tunnel_target_for_cache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    conns = []
+
+    async def fake_dial(
+        self, tgt, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeSessionConn()
+        conns.append(conn)
+        if len(conns) == 1:
+            started.set()
+            await release.wait()
+        return conn
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    backend = SSHBackend()
+    dial_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await started.wait()
+    # Second caller queues on the job lock and captures the current fence.
+    queued_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await asyncio.sleep(0)
+    # Fence the job while the first dial is still in flight.
+    await asyncio.wait_for(backend.disconnect_job("A"), 1.0)
+    release.set()
+    with pytest.raises(StaleConnectionError, match="stale"):
+        await dial_task
+    with pytest.raises(StaleConnectionError, match="stale"):
+        await queued_task
+    # The queued waiter is rejected on fence before it can reuse or redial.
+    assert len(conns) == 1
+    assert conns[0].is_closed() is True
+    assert backend.known_jobs() == []
+
+
 async def test_concurrent_job_generations_keep_only_newest(monkeypatch):
     from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
 

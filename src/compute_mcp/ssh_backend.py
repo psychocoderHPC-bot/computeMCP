@@ -1674,6 +1674,14 @@ class SSHBackend:
         key = (job_id, generation)
         fence = self._job_fence_token(job_id, generation)
         async with self._job_lock(key):
+            # Re-check the fence before any cache reuse or dial: a disconnect
+            # that bumped it while we waited on the lock must reject this
+            # caller instead of returning a connection about to be closed.
+            if self._job_fence_token(job_id, generation) != fence:
+                raise StaleConnectionError(
+                    f"job {job_id!r}: generation {generation} is stale "
+                    "(job disconnected while waiting for job SSH dial)"
+                )
             target_epoch = self.target_generation(target.name)
             target_signature = _target_dial_signature(target)
             highest = self._job_generations.get(job_id)
