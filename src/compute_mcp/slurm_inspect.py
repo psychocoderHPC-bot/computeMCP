@@ -1229,11 +1229,7 @@ def _v2_record_visible(
 ) -> bool:
     env = _record_environment(record)
     if operator:
-        if (
-            environment_filter is not None
-            and env is not None
-            and env != environment_filter
-        ):
+        if environment_filter is not None and env != environment_filter:
             return False
         return True
     visible = _v2_visible_queue_names(
@@ -1248,20 +1244,12 @@ def _v2_record_visible(
         profile = target_policy.queues.get(alias)
         if not isinstance(profile, QueueProfile):
             return False
+        if environment_filter is not None and env != environment_filter:
+            return False
         if env is not None:
             if env not in profile.environments:
                 return False
             if not environment_granted(client_policy, target, alias, env):
-                return False
-        elif environment_filter is not None:
-            if environment_filter not in profile.environments:
-                return False
-            if not environment_granted(
-                client_policy, target, alias, environment_filter
-            ):
-                return False
-        if environment_filter is not None and env is not None:
-            if env != environment_filter:
                 return False
         return True
 
@@ -1335,7 +1323,7 @@ def _record_authorized_for_job_inspect(
     environment_matches = True
     if environment_filter is not None:
         record_env = _record_environment(record)
-        if record_env is not None and record_env != environment_filter:
+        if record_env != environment_filter:
             environment_matches = False
     if _record_has_preset_identity(record):
         # Schema-4 alias jobs authorize ownership from stored provenance
@@ -1348,9 +1336,9 @@ def _record_authorized_for_job_inspect(
             operation="use",
         ):
             return False
+        if not environment_matches:
+            return False
         if not operator_request:
-            if not environment_matches:
-                return False
             direct_visible = _record_visible(
                 target_policy,
                 client_policy,
@@ -3707,7 +3695,7 @@ class SlurmInspectionService:
                             continue
                     if env_filter is not None:
                         rec_env = _record_environment(record)
-                        if rec_env is not None and rec_env != env_filter:
+                        if rec_env != env_filter:
                             continue
             elif target_policy.queues and not operator:
                 if record.queue is not None:
