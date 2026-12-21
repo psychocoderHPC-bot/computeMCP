@@ -3096,3 +3096,49 @@ async def test_test_only_rate_limiter_uses_exact_request_snapshot(tmp_path):
             now=queue_env.clock.now() + 2,
         )
     assert queue_limited.value.code == "rate_limited"
+
+
+async def test_list_drafts_rejects_tampered_revision(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-tamper-list",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    rev["render"]["fragment_public"] += "\n# tampered fragment\n"
+    store.save(record)
+    with pytest.raises(PolicyError) as tampered:
+        env.service.list_drafts("alpaka", now=env.clock.now())
+    assert tampered.value.code == "stale_draft"
+
+
+async def test_revoke_rejects_tampered_revision_without_persisting(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-tamper-revoke",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    rev = record["revisions"]["1"]
+    rev["render"]["fragment_public"] += "\n# tampered fragment\n"
+    store.save(record)
+    with pytest.raises(PolicyError) as tampered:
+        env.service.revoke("alpaka", draft.draft_id, now=env.clock.now())
+    assert tampered.value.code == "stale_draft"
+    reloaded = store.load(draft.draft_id)
+    assert reloaded.get("revoked") is False

@@ -6434,6 +6434,10 @@ class SlurmDraftService:
         when = self._now(now)
         with self._store.locked():
             record, rev = self._load_owned(principal, draft_id, when=when)
+            self._verify_revision_integrity(record, rev)
+            for item in (record.get("revisions") or {}).values():
+                if isinstance(item, dict) and item is not rev:
+                    self._verify_revision_integrity(record, item)
             record["revoked"] = True
             record["revoked_reason"] = (
                 _safe_token(reason, default="revoked") if reason else "revoked"
@@ -6471,6 +6475,7 @@ class SlurmDraftService:
                 rev = (record.get("revisions") or {}).get(str(latest))
                 if not isinstance(rev, dict):
                     continue
+                self._verify_revision_integrity(record, rev)
                 out.append(
                     self._view_revision(
                         record, rev, when=when, snapshot=snapshot, redact=True
@@ -6556,13 +6561,13 @@ def _validate_install_paths(
 ) -> tuple[Path, str, Path]:
     if not isinstance(config_path, Path):
         config_path = Path(config_path)
-    if not config_path.exists():
-        raise InstallerError("config_not_found", "configuration file not found")
     try:
         if config_path.is_symlink():
             raise InstallerError(
                 "symlink_rejected", "configuration path must not be a symlink"
             )
+        if not config_path.exists():
+            raise InstallerError("config_not_found", "configuration file not found")
         if not config_path.is_file():
             raise InstallerError("invalid_config", "configuration path is not a regular file")
         config_stat = config_path.stat()
@@ -7607,10 +7612,17 @@ def installer_apply(
                         )
                         notes.append("configuration restored from backup")
                     except OSError:
-                        rollback_ok = False
-                        notes.append(
-                            "configuration rollback failed; backup copy retained for manual recovery"
-                        )
+                        try:
+                            restored_now = config_path_p.read_text(encoding="utf-8")
+                        except OSError:
+                            restored_now = None
+                        if restored_now == original_text:
+                            notes.append("configuration restored from backup")
+                        else:
+                            rollback_ok = False
+                            notes.append(
+                                "configuration rollback failed; backup copy retained for manual recovery"
+                            )
                 elif current_now is None:
                     if root_replaced:
                         rollback_ok = False

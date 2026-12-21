@@ -1038,3 +1038,83 @@ def test_atomic_write_text_cleans_temp_on_close_failure(tmp_path, monkeypatch):
     assert target.read_text(encoding="utf-8") == "old\n"
     assert list(tmp_path.glob(".config.toml.tmp-*")) == []
     assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml"]
+
+
+def test_installer_apply_fsync_failure_during_restore_removes_fragment(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.slurm_draft as draft_module
+
+    root = tmp_path / "fsync-restore"
+    root.mkdir()
+    config = write_config(root)
+    revision = current_revision(config)
+    digest = _sha256_text(FRAGMENT)
+    before = config.read_bytes()
+    real_fsync_dir = draft_module._fsync_dir
+    root_calls = {"count": 0}
+
+    def failing_fsync_dir(path):
+        if Path(path) == root:
+            root_calls["count"] += 1
+            if root_calls["count"] >= 2:
+                raise OSError(errno.EIO, "injected persistent fsync failure")
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(draft_module, "_fsync_dir", failing_fsync_dir)
+    with pytest.raises(InstallerError) as failed:
+        installer_apply(
+            config,
+            FRAGMENT,
+            target_name="rosi-long",
+            expected_revision=revision,
+            confirm_digest=digest,
+        )
+    assert failed.value.code == "apply_failed"
+    assert any("restored" in note for note in failed.value.recovery_notes)
+    assert any(
+        "staged fragment removed" in note for note in failed.value.recovery_notes
+    )
+    assert config.read_bytes() == before
+    assert not (root / "systems" / "rosi-long.toml").exists()
+    assert list(root.glob(".config.toml.computemcp-backup-*")) == []
+    assert list(root.glob(".*.tmp-*")) == []
+
+    monkeypatch.setattr(draft_module, "_fsync_dir", real_fsync_dir)
+    retry = installer_apply(
+        config,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=digest,
+    )
+    assert retry.status == "installed"
+    assert "rosi-long" in load_config(config).targets
+
+
+def test_installer_rejects_dangling_symlink_config(tmp_path):
+    root = tmp_path / "dangling"
+    root.mkdir()
+    config = root / "config.toml"
+    config.symlink_to(root / "missing.toml")
+    with pytest.raises(InstallerError) as dangling:
+        installer_preview(config, FRAGMENT, target_name="rosi-long")
+    assert dangling.value.code == "symlink_rejected"
+
+
+def test_installer_maps_config_exists_permission_error(tmp_path, monkeypatch):
+    root = tmp_path / "unreadable-parent"
+    root.mkdir()
+    config = write_config(root)
+    real_exists = Path.exists
+
+    def failing_exists(self, *args, **kwargs):
+        if self == config:
+            raise PermissionError("injected unreadable parent")
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", failing_exists)
+    with pytest.raises(InstallerError) as unreadable:
+        installer_preview(config, FRAGMENT, target_name="rosi-long")
+    assert unreadable.value.code == "invalid_config"
+    assert "unreadable" in unreadable.value.safe_message
