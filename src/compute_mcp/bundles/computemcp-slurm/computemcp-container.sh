@@ -305,7 +305,7 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def component(value, what):
-    if value in (".", "..") or not COMPONENT.match(value):
+    if value in (".", "..") or not COMPONENT.fullmatch(value):
         fail("invalid %s" % what)
     return value
 
@@ -316,7 +316,7 @@ def safe_path(value, what):
         or len(value) > 1024
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
         or not value.startswith("/")
-        or not PATH_RE.match(value)
+        or not PATH_RE.fullmatch(value)
     ):
         fail("invalid %s" % what)
     if value == "/":
@@ -346,7 +346,7 @@ prefix = "%s/images/" % environment_dir
 if not image_dir.startswith(prefix):
     fail("image dir is outside the environment")
 generation = image_dir[len(prefix):]
-if "/" in generation or generation in (".", "..") or not COMPONENT.match(generation):
+if "/" in generation or generation in (".", "..") or not COMPONENT.fullmatch(generation):
     fail("invalid generation")
 safe_path(sandbox_dir, "sandbox dir")
 if sandbox_dir != "%s/sandbox" % image_dir:
@@ -368,19 +368,21 @@ else:
     fail("invalid job kind")
 if writable != expected_writable:
     fail("writable sandbox path mismatch")
-if not REV_RE.match(revision):
+if not REV_RE.fullmatch(revision):
     fail("invalid recipe build revision")
+if revision.split(":", 1)[-1] != generation:
+    fail("recipe build revision does not match generation")
 if root_mode not in ("fakeroot", "clean"):
     fail("invalid root mode")
-if container_user == "root" or not USER_RE.match(container_user):
+if container_user == "root" or not USER_RE.fullmatch(container_user):
     fail("invalid container_user")
-if architecture and not ARCH_RE.match(architecture):
+if architecture and not ARCH_RE.fullmatch(architecture):
     fail("invalid architecture")
 if root_mode == "clean":
     if not clean_image:
         fail("clean root mode requires clean-image")
     safe_path(clean_image, "clean image")
-    if not DIGEST_RE.match(image_digest):
+    if not DIGEST_RE.fullmatch(image_digest):
         fail("clean root mode requires a valid image-digest")
 elif clean_image or image_digest:
     fail("clean-image/image-digest require root mode clean")
@@ -658,18 +660,169 @@ install_authorized_key() {
         echo 'COMPUTEMCP_SSH_PUBLIC_KEY is required to install the SSH key.' >&2
         exit 1
     }
-    local AUTH="$HOST_HOME/.ssh/authorized_keys" KEY="$COMPUTEMCP_SSH_PUBLIC_KEY"
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
-    ensure_safe_dir "$HOST_HOME/.ssh" 700 || exit 2
-    if [ -e "$AUTH" ] && ! cmp -s "$AUTH" <(printf '%s\n' "$KEY"); then
-        local BACKUP
-        BACKUP="$(mktemp "$HOST_HOME/.ssh/authorized_keys.backup.XXXXXX")"
-        cp -- "$AUTH" "$BACKUP"
-        chmod 600 "$BACKUP"
-        echo "Previous authorized_keys backed up to $BACKUP" >&2
-    fi
-    printf '%s\n' "$KEY" > "$AUTH"
-    chmod 600 "$AUTH"
+    local KEY="$COMPUTEMCP_SSH_PUBLIC_KEY"
+    python3 - "$HOST_HOME" "$KEY" <<'PYKEY' || exit $?
+import os
+import secrets
+import stat
+import sys
+
+
+def fail(message, code=1):
+    sys.stderr.write("cannot install authorized_keys: %s\n" % message)
+    raise SystemExit(code)
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def create_temp(dir_fd, prefix):
+    for _ in range(100):
+        name = prefix + secrets.token_hex(8)
+        try:
+            fd = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dir_fd,
+            )
+        except FileExistsError:
+            continue
+        os.fchmod(fd, 0o600)
+        return name, fd
+    fail("could not create a temporary file")
+
+
+def remove_temp(dir_fd, name):
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+home, key = sys.argv[1], sys.argv[2]
+new_content = (key + "\n").encode("utf-8")
+home_fd = -1
+ssh_fd = -1
+try:
+    try:
+        if not home.startswith("/") or os.path.normpath(home) != home:
+            fail("invalid home path: %s" % home, 2)
+        current = "/"
+        for part in home.split("/")[1:]:
+            current = os.path.join(current, part)
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                os.mkdir(current, 0o700)
+                os.chmod(current, 0o700)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                fail("refusing symlink in path: %s" % current, 2)
+            if not stat.S_ISDIR(st.st_mode):
+                fail("path component is not a directory: %s" % current, 2)
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fchmod(home_fd, 0o700)
+    except SystemExit:
+        raise
+    except OSError as exc:
+        fail("host home: %s" % exc)
+    try:
+        os.mkdir(".ssh", 0o700, dir_fd=home_fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        fail(".ssh: %s" % exc)
+    try:
+        ssh_fd = os.open(
+            ".ssh",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=home_fd,
+        )
+    except OSError as exc:
+        fail(".ssh is not a real directory: %s" % exc)
+    try:
+        os.fchmod(ssh_fd, 0o700)
+    except OSError as exc:
+        fail(".ssh: %s" % exc)
+    auth_stat = None
+    try:
+        auth_stat = os.lstat("authorized_keys", dir_fd=ssh_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        fail("authorized_keys: %s" % exc)
+    if auth_stat is not None:
+        if stat.S_ISLNK(auth_stat.st_mode):
+            fail("authorized_keys is a symlink")
+        if not stat.S_ISREG(auth_stat.st_mode):
+            fail("authorized_keys is not a regular file")
+    old_content = None
+    if auth_stat is not None:
+        auth_fd = -1
+        try:
+            auth_fd = os.open(
+                "authorized_keys",
+                os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=ssh_fd,
+            )
+            if not stat.S_ISREG(os.fstat(auth_fd).st_mode):
+                fail("authorized_keys is not a regular file")
+            with os.fdopen(auth_fd, "rb") as stream:
+                auth_fd = -1
+                old_content = stream.read()
+        except SystemExit:
+            raise
+        except OSError as exc:
+            fail("authorized_keys: %s" % exc)
+        finally:
+            if auth_fd >= 0:
+                os.close(auth_fd)
+    if old_content is not None and old_content != new_content:
+        backup_name, backup_fd = create_temp(ssh_fd, "authorized_keys.backup.")
+        try:
+            try:
+                write_all(backup_fd, old_content)
+                os.fsync(backup_fd)
+            finally:
+                os.close(backup_fd)
+        except BaseException:
+            remove_temp(ssh_fd, backup_name)
+            raise
+        sys.stderr.write(
+            "Previous authorized_keys backed up to %s\n"
+            % os.path.join(home, ".ssh", backup_name)
+        )
+    temp_name, temp_fd = create_temp(ssh_fd, ".authorized_keys.")
+    try:
+        try:
+            write_all(temp_fd, new_content)
+            os.fsync(temp_fd)
+        finally:
+            os.close(temp_fd)
+        os.replace(
+            temp_name,
+            "authorized_keys",
+            src_dir_fd=ssh_fd,
+            dst_dir_fd=ssh_fd,
+        )
+    except BaseException:
+        remove_temp(ssh_fd, temp_name)
+        raise
+except OSError as exc:
+    fail(str(exc))
+finally:
+    if ssh_fd >= 0:
+        os.close(ssh_fd)
+    if home_fd >= 0:
+        os.close(home_fd)
+PYKEY
 }
 
 # ---------------------------------------------------------------------------

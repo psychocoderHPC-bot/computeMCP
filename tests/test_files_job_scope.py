@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import stat as stat_module
 
@@ -32,6 +33,10 @@ from compute_mcp.files import (
     JobAccessError,
     RemotePathNotFound,
     UploadTooLarge,
+    _iter_source,
+    _type_of,
+    parse_mode,
+    upload as files_upload,
 )
 from compute_mcp.ssh_backend import SSHError
 
@@ -93,6 +98,7 @@ class FakeSFTP:
     def __init__(self, files=None, entries=None):
         self.files = dict(files or {})
         self.entries = entries or {}
+        self.symlinks: dict[str, str | None] = {}
         self.calls = []
         self.exited = 0
         self.closed = 0
@@ -105,6 +111,24 @@ class FakeSFTP:
 
     async def stat(self, path):
         self.calls.append(("stat", path))
+        if path in self.symlinks:
+            target = self.symlinks[path]
+            if (
+                target is None
+                or (target not in self.files and target not in self.entries)
+            ):
+                raise self.missing_error_cls(self.missing_reason)
+            path = target
+        if path in self.entries:
+            return _Attrs(0, stat_module.S_IFDIR | 0o755)
+        if path not in self.files:
+            raise self.missing_error_cls(self.missing_reason)
+        return _Attrs(len(self.files[path]))
+
+    async def lstat(self, path):
+        self.calls.append(("lstat", path))
+        if path in self.symlinks:
+            return _Attrs(0, stat_module.S_IFLNK | 0o777)
         if path in self.entries:
             return _Attrs(0, stat_module.S_IFDIR | 0o755)
         if path not in self.files:
@@ -135,15 +159,25 @@ class FakeSFTP:
 
     async def remove(self, path):
         self.calls.append(("remove", path))
+        self.symlinks.pop(path, None)
         self.files.pop(path, None)
 
     async def rmtree(self, path):
         self.calls.append(("rmtree", path))
 
     async def rename(self, source, destination):
+        # SFTPv3 standard rename (flags=0) refuses an existing destination.
         self.calls.append(("rename", source, destination))
+        if (
+            destination in self.files
+            or destination in self.entries
+            or destination in self.symlinks
+        ):
+            raise asyncssh.SFTPFailure("File exists")
         if source in self.files:
             self.files[destination] = self.files.pop(source)
+        elif source in self.symlinks:
+            self.symlinks[destination] = self.symlinks.pop(source)
         else:
             raise asyncssh.SFTPNoSuchFile(source)
 
@@ -250,6 +284,113 @@ async def test_resolver_lookup_race_uses_the_same_public_error():
     # Authorization succeeded, then the lookup failed; the caller still sees
     # exactly the same error as an unauthorized id.
     assert harness.resolve_calls == ["ghost"]
+
+
+async def test_resolver_http_not_found_uses_the_same_public_error():
+    from aiohttp import web
+
+    harness = _harness("shared")
+
+    async def vanished(job_id):
+        harness.resolve_calls.append(job_id)
+        raise web.HTTPNotFound(text="resolver-specific detail")
+
+    harness.service.resolve_job = vanished
+
+    with pytest.raises(JobAccessError) as info:
+        await harness.service.stat("shared", "/f")
+
+    assert str(info.value) == JOB_ACCESS_DENIED_MESSAGE
+    assert "resolver-specific" not in str(info.value)
+    assert isinstance(info.value.__cause__, web.HTTPNotFound)
+    assert harness.resolve_calls == ["shared"]
+    assert harness.service.job_count() == 0
+
+
+async def test_gateway_resolver_http_not_found_response_matches_job_miss():
+    from aiohttp import web
+
+    gw = _legacy_gateway_for_sftp()
+
+    async def authorize(job_id):
+        return job_id == "vanished"
+
+    async def resolve(job_id):
+        raise web.HTTPNotFound(text="resolver-specific detail")
+
+    gw.files.authorize_job = authorize
+    gw.files.resolve_job = resolve
+
+    with pytest.raises(web.HTTPNotFound) as vanished:
+        await gw._run_file_op(
+            object(),
+            "vanished",
+            lambda job_id: gw.files.stat(job_id, "/f"),
+        )
+    with pytest.raises(web.HTTPNotFound) as missed:
+        await gw._run_file_op(
+            object(),
+            "missing",
+            lambda job_id: gw.files.stat(job_id, "/f"),
+        )
+
+    assert vanished.value.status == missed.value.status == 404
+    assert vanished.value.text == missed.value.text == JOB_ACCESS_DENIED_MESSAGE
+    assert "resolver-specific" not in vanished.value.text
+    assert gw.files.job_count() == 0
+
+
+async def test_resolver_lookup_failure_leaves_job_count_unchanged():
+    harness = _harness("shared")
+    before = harness.service.job_count()
+
+    with pytest.raises(JobAccessError):
+        await harness.service.stat("ghost", "/f")
+
+    assert harness.service.job_count() == before == 0
+    assert harness.service._states == {}
+
+
+async def test_repeated_resolver_failures_do_not_accumulate_state():
+    harness = _harness("shared")
+    harness.authorized = lambda job_id: True
+
+    for index in range(5):
+        with pytest.raises(JobAccessError):
+            await harness.service.stat(f"ghost-{index}", "/f")
+
+    assert harness.service.job_count() == 0
+    assert harness.service._states == {}
+
+
+async def test_close_job_racing_first_resolve_denies_and_leaves_no_state():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/f"] = b"a"
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_resolve(job_id):
+        harness.resolve_calls.append(job_id)
+        started.set()
+        await release.wait()
+        return harness.jobs[job_id]
+
+    harness.service.resolve_job = gated_resolve
+
+    task = asyncio.create_task(harness.service.stat("A", "/f"))
+    await asyncio.wait_for(started.wait(), 2)
+
+    assert await harness.service.close_job("A") is True
+    assert harness.service._states["A"].closing is True
+
+    release.set()
+    with pytest.raises(JobAccessError):
+        await asyncio.wait_for(task, 2)
+
+    assert harness.service.job_count() == 0
+    assert harness.service._states == {}
+    assert sftp.calls == []
 
 
 async def test_missing_job_id_never_defaults_to_a_private_job():
@@ -525,6 +666,10 @@ class _RecordingSftp:
         self.calls.append(("stat", path))
         raise self.stat_error(self.reason)
 
+    async def lstat(self, path):
+        self.calls.append(("lstat", path))
+        raise self.stat_error(self.reason)
+
     async def readdir(self, path):
         self.calls.append(("readdir", path))
         raise self.readdir_error(self.reason)
@@ -632,7 +777,7 @@ async def test_gateway_missing_path_file_operations_return_bounded_404_not_found
             ("stat", "/missing-file"),
             ("stat", "/missing-file"),
             ("readdir", "/missing-dir"),
-            ("stat", "/missing-file"),
+            ("lstat", "/missing-file"),
         ]
         assert sftp.opened == 0
         assert sftp.mutations == []
@@ -680,3 +825,293 @@ async def test_gateway_sftp_transport_failure_remains_bounded_502(monkeypatch):
     finally:
         await client.close()
         await gw.stop()
+
+
+
+@pytest.mark.parametrize("reported_size", [0, None])
+async def test_inline_read_bounds_bytes_actually_read(reported_size):
+    """Stat size is only a hint; zero-size/growing streams still stay bounded."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/stream"] = b"0123456789"
+
+    async def lying_stat(path):
+        sftp.calls.append(("stat", path))
+        return _Attrs(reported_size, stat_module.S_IFREG | 0o644)
+
+    sftp.stat = lying_stat
+    with pytest.raises(SSHError):
+        await harness.service.read("A", "/stream", max_bytes=4)
+    assert any(call[0] == "open" for call in sftp.calls)
+
+
+async def test_inline_read_stops_on_unbounded_growing_stream():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/grow"] = b""
+
+    class GrowingHandle:
+        def __init__(self):
+            self.reads = 0
+
+        async def __aenter__(self):
+            sftp.calls.append(("open", "/grow", "rb"))
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def read(self, size=-1):
+            self.reads += 1
+            return b"xx"
+
+    handle = GrowingHandle()
+
+    async def lying_stat(path):
+        sftp.calls.append(("stat", path))
+        return _Attrs(0, stat_module.S_IFREG | 0o644)
+
+    sftp.stat = lying_stat
+    sftp.open = lambda path, mode="rb": handle
+    with pytest.raises(SSHError):
+        await harness.service.read("A", "/grow", max_bytes=5)
+    assert handle.reads <= 4
+
+
+
+@pytest.mark.parametrize(
+    ("permissions", "expected"),
+    [
+        (stat_module.S_IFREG | 0o644, "file"),
+        (stat_module.S_IFDIR | 0o755, "directory"),
+        (stat_module.S_IFLNK | 0o777, "symlink"),
+        (stat_module.S_IFIFO | 0o600, "fifo"),
+        (stat_module.S_IFCHR | 0o600, "character-device"),
+        (stat_module.S_IFBLK | 0o600, "block-device"),
+        (stat_module.S_IFSOCK | 0o600, "socket"),
+        (0, "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_type_of_distinguishes_special_files(permissions, expected):
+    assert _type_of(_Attrs(0, permissions)) == expected
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        stat_module.S_IFIFO | 0o600,
+        stat_module.S_IFCHR | 0o600,
+        stat_module.S_IFBLK | 0o600,
+        stat_module.S_IFSOCK | 0o600,
+        None,
+    ],
+)
+async def test_special_files_are_rejected_before_open(permissions):
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/special"] = b"x"
+
+    async def special_stat(path):
+        sftp.calls.append(("stat", path))
+        return _Attrs(0, permissions)
+
+    sftp.stat = special_stat
+    with pytest.raises(SSHError, match="not a regular file"):
+        await harness.service.read("A", "/special")
+
+    async def consume():
+        return [chunk async for chunk in harness.service.download("A", "/special")]
+
+    with pytest.raises(SSHError, match="not a regular file"):
+        await consume()
+    assert not any(call[0] == "open" for call in sftp.calls)
+
+
+
+def test_parse_mode_rejects_bool_and_out_of_range_ints():
+    for bad in (True, False, -1, 0o10000, 1 << 40):
+        with pytest.raises(SSHError):
+            parse_mode(bad)
+    assert parse_mode(0) == 0
+    assert parse_mode(0o7777) == 0o7777
+
+
+
+@pytest.mark.parametrize("bad_chunk", [0, -1])
+async def test_nonpositive_chunk_size_rejected_without_modifying_destination(
+    bad_chunk,
+):
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/existing"] = b"keep"
+
+    with pytest.raises(ValueError):
+        await harness.service.upload(
+            "A", "/existing", [b"new"], chunk_size=bad_chunk
+        )
+    with pytest.raises(ValueError):
+        harness.service.download("A", "/existing", chunk_size=bad_chunk)
+    with pytest.raises(ValueError):
+        await files_upload(
+            sftp, "/direct", [b"new"], chunk_size=bad_chunk
+        )
+    with pytest.raises(ValueError):
+        _iter_source([b"new"], bad_chunk)
+
+    assert sftp.files == {"/existing": b"keep"}
+    assert not any(
+        call[0] in {"open", "remove", "rmtree", "makedirs", "rename"}
+        for call in sftp.calls
+    )
+
+
+
+async def test_remove_unlinks_symlinks_without_touching_target_directory():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.entries["/target"] = []
+    sftp.symlinks["/link-to-dir"] = "/target"
+    sftp.symlinks["/dangling"] = None
+
+    await harness.service.remove("A", "/link-to-dir")
+    await harness.service.remove("A", "/dangling")
+
+    assert ("remove", "/link-to-dir") in sftp.calls
+    assert ("remove", "/dangling") in sftp.calls
+    assert not any(call[0] == "rmtree" for call in sftp.calls)
+    assert "/target" in sftp.entries
+    assert sftp.symlinks == {}
+
+    await harness.service.remove("A", "/target")
+    assert ("rmtree", "/target") in sftp.calls
+
+async def test_sftpv3_upload_falls_back_to_plain_rename():
+    """AsyncSSH defines posix_rename even for SFTPv3 servers without it."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    result = await harness.service.upload("A", "/uploaded", [b"payload"])
+
+    assert result["written"] == 7
+    assert sftp.files["/uploaded"] == b"payload"
+    assert any(
+        call[0] == "posix_rename" and call[2] == "/uploaded"
+        for call in sftp.calls
+    )
+    assert any(
+        call[0] == "rename" and call[2] == "/uploaded"
+        for call in sftp.calls
+    )
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+
+
+async def test_sftpv3_upload_replaces_existing_destination():
+    """Plain SFTPv3 rename cannot overwrite, so fallback moves dest aside."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old-payload"
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    result = await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert result["written"] == 3
+    assert sftp.files == {"/uploaded": b"new"}
+    backup_renames = [
+        call for call in sftp.calls
+        if call[0] == "rename" and call[1] == "/uploaded"
+    ]
+    assert len(backup_renames) == 1
+    assert backup_renames[0][2].endswith(".bak")
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+    assert not any(".computeMCP-replace-" in path for path in sftp.files)
+
+
+@pytest.mark.parametrize("errno_name", ["ENOSYS", "EOPNOTSUPP", "ENOTSUP"])
+async def test_upload_falls_back_on_unsupported_posix_rename_errno(errno_name):
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old"
+    code = getattr(errno, errno_name)
+
+    async def unsupported_posix_rename(source, destination):
+        raise OSError(code, "unsupported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    result = await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert result["written"] == 3
+    assert sftp.files == {"/uploaded": b"new"}
+
+
+async def test_upload_failure_reports_backup_when_restore_fails():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old-payload"
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+    original_rename = sftp.rename
+
+    async def failing_rename(source, destination):
+        if destination == "/uploaded" and ".computeMCP-upload-" in source:
+            sftp.calls.append(("rename", source, destination))
+            raise asyncssh.SFTPFailure("source rename failed")
+        if (
+            destination == "/uploaded"
+            and ".computeMCP-replace-" in source
+        ):
+            sftp.calls.append(("rename", source, destination))
+            raise asyncssh.SFTPFailure("restore failed")
+        await original_rename(source, destination)
+
+    sftp.rename = failing_rename
+
+    with pytest.raises(SSHError) as info:
+        await harness.service.upload("A", "/uploaded", [b"new"])
+
+    message = str(info.value)
+    backups = [
+        path for path in sftp.files if ".computeMCP-replace-" in path
+    ]
+    assert len(backups) == 1
+    assert backups[0] in message
+    assert "restore failed" in message
+    assert "manually" in message
+    assert sftp.files[backups[0]] == b"old-payload"
+    assert "/uploaded" not in sftp.files
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+
+
+async def test_upload_reraises_unrelated_posix_rename_oserror():
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.files["/uploaded"] = b"old"
+
+    async def denied_posix_rename(source, destination):
+        raise OSError(errno.EACCES, "denied")
+
+    sftp.posix_rename = denied_posix_rename
+
+    with pytest.raises(SSHError) as info:
+        await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert "denied" in str(info.value)
+    assert sftp.files == {"/uploaded": b"old"}
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+    assert not any(call[0] == "rename" for call in sftp.calls)
