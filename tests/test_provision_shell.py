@@ -5159,14 +5159,10 @@ def test_apptainer_configure_propagates_failure_in_conditional_context(
     apptainer_stub = bin_dir / "apptainer"
     apptainer_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     apptainer_stub.chmod(0o755)
-    if failure == "install":
-        install_stub = bin_dir / "install"
-        install_stub.write_text(
-            "#!/bin/sh\necho 'fake install failure' >&2\nexit 7\n",
-            encoding="utf-8",
-        )
-        install_stub.chmod(0o755)
     host_home = root / "hosthome"
+    if failure == "install":
+        host_home.mkdir(parents=True, exist_ok=True)
+        (host_home / ".ssh").write_text("not a directory\n", encoding="utf-8")
     code = (
         "set -euo pipefail\n"
         "umask 077\n"
@@ -5194,6 +5190,8 @@ def test_apptainer_configure_propagates_failure_in_conditional_context(
         result.stderr,
     )
     assert "Configured sandbox" not in result.stderr, result.stderr
+    if failure == "install":
+        assert "cannot install authorized_keys" in result.stderr, result.stderr
 
 
 def test_clean_image_digest_pin_mismatch_fails(tmp_path, stubs):
