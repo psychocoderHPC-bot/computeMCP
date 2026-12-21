@@ -285,6 +285,54 @@ def _v2_raw() -> dict:
     )
 
 
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        "sha256:abc",
+        "sha256:" + "A" * 64,
+        "sha256:" + "g" * 64,
+        "sha256:" + "0" * 64 + "garbage",
+        "sha256:" + "\u00e9" * 64,
+        "plain-token",
+    ],
+)
+def test_v2_config_load_rejects_noncanonical_token_hash(tmp_path, bad_hash):
+    import tomlkit
+
+    raw = _v2_raw()
+    client = raw["clients"]["ci"]
+    client.pop("token")
+    client["token_hash"] = bad_hash
+    path = tmp_path / "config.toml"
+    path.write_text(tomlkit.dumps(raw), encoding="utf-8")
+    with pytest.raises(ConfigError, match="token_hash"):
+        parse_config(raw)
+    with pytest.raises(ConfigError, match="token_hash"):
+        load_config(path)
+
+
+def test_v2_config_accepts_canonical_token_hash():
+    raw = _v2_raw()
+    client = raw["clients"]["ci"]
+    client.pop("token")
+    client["token_hash"] = "sha256:" + "a" * 64
+    config = parse_config(raw)
+    assert config.clients["ci"].token_sha256 == "sha256:" + "a" * 64
+
+
+def test_v2_config_load_rejects_noncanonical_token_hash_from_token_file(tmp_path):
+    import tomlkit
+
+    raw = _v2_raw()
+    raw["clients"]["ci"].pop("token")
+    path = tmp_path / "config.toml"
+    path.write_text(tomlkit.dumps(raw), encoding="utf-8")
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\nci = "sha256:abc"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="token hash for 'ci'"):
+        load_config(path, token_file=str(tokens))
+
+
 @pytest.mark.parametrize("legacy_key", ["sbatch-map", "srun-map"])
 def test_v2_canonical_target_rejects_legacy_sibling_stage_maps(legacy_key):
     raw = _v2_raw()

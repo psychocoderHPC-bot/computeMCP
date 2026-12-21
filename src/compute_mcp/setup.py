@@ -46,6 +46,7 @@ from .config import (
     CONTAINER_USER_RE,
     DISCOVERY_FIELDS,
     INSPECT_OPERATIONS,
+    MAX_ALLOCATION_NODES,
     MAX_INSPECTION_OUTPUT_BYTES,
     MAX_INSPECTION_TIMEOUT_SECONDS,
     MULTI_NODE_MODES,
@@ -611,9 +612,13 @@ class Wizard:
             if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
                 self._print("  no control characters or newlines")
                 continue
-            if choices and value not in choices:
-                self._print(f"  choose one of: {', '.join(choices)}")
-                continue
+            if choices:
+                canonical = {choice.lower(): choice for choice in choices}
+                matched = canonical.get(value.lower())
+                if matched is None:
+                    self._print(f"  choose one of: {', '.join(choices)}")
+                    continue
+                value = matched
             if validator is not None:
                 message = validator(value)
                 if message:
@@ -647,10 +652,14 @@ class Wizard:
             return ""
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
             raise WizardAbort(f"{where}: no control characters or newlines")
-        if choices and value not in choices:
-            raise WizardAbort(
-                f"{where}: choose one of: {', '.join(choices)} (got {value!r})"
-            )
+        if choices:
+            canonical = {choice.lower(): choice for choice in choices}
+            matched = canonical.get(value.lower())
+            if matched is None:
+                raise WizardAbort(
+                    f"{where}: choose one of: {', '.join(choices)} (got {value!r})"
+                )
+            value = matched
         if validator is not None:
             message = validator(value)
             if message:
@@ -813,38 +822,29 @@ def _validate_remote_path(value: str) -> str | None:
 def _validate_bundle_deploy_path(value: str) -> str | None:
     """Accept an absolute path or a leading ``$HOME``/``~`` reference.
 
-    The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.
-    Symbolic prefixes follow the same canonical path policy as deployment
-    roots: no control characters, traversal/dot components, repeated slashes
-    or trailing slash, and the filesystem root is rejected.
+    The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.  Use
+    the loader's canonical host-home rules so repeated slashes, dot/traversal
+    components and the filesystem root fail during the wizard instead of after
+    the generated config is loaded.
     """
     if not isinstance(value, str) or not value:
         return "enter an absolute path or a $HOME/... reference"
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         return "path contains a control character"
-    if value.startswith("/"):
-        message = _validate_absolute_path(value)
-        if message:
-            return message
-        if value == "/":
-            return (
-                "deploy directory must not be the filesystem root '/'; "
-                "choose a dedicated directory"
-            )
-        return None
     if not (
-        value == "$HOME"
+        value.startswith("/")
+        or value == "$HOME"
         or value.startswith("$HOME/")
         or value == "~"
         or value.startswith("~/")
     ):
         return "enter an absolute path or a $HOME/... reference"
-    if value.endswith("/"):
-        return "path must not end with a trailing slash"
     try:
-        _validate_canonical_host_home(value, "path")
+        normalized = _validate_canonical_host_home(value, "bundle.deploy_dir")
     except ConfigError as exc:
         return str(exc)
+    if normalized == "/":
+        return "bundle deploy_dir must not be the filesystem root"
     return None
 
 
@@ -946,33 +946,28 @@ def _parse_shell_lines_answer(raw: str) -> tuple[str, ...]:
     if text.startswith("["):
         try:
             data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ConfigError(
-                "invalid JSON array of pre-provision shell lines"
-            ) from exc
-        if not isinstance(data, list):
-            raise ConfigError(
-                "pre-provision JSON input must be an array of shell lines"
-            )
-        parsed: list[str] = []
-        for index, item in enumerate(data):
-            if not isinstance(item, str):
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, list):
+            parsed: list[str] = []
+            for index, item in enumerate(data):
+                if not isinstance(item, str):
+                    raise ConfigError(
+                        f"pre-provision line {index + 1} must be a string"
+                    )
+                line = item.strip()
+                if not line:
+                    raise ConfigError(
+                        f"pre-provision line {index + 1} must not be empty"
+                    )
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+                    raise ConfigError("no control characters or newlines")
+                parsed.append(line)
+            if not parsed:
                 raise ConfigError(
-                    f"pre-provision line {index + 1} must be a string"
+                    "pre-provision JSON array must contain at least one shell line"
                 )
-            line = item.strip()
-            if not line:
-                raise ConfigError(
-                    f"pre-provision line {index + 1} must not be empty"
-                )
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-                raise ConfigError("no control characters or newlines")
-            parsed.append(line)
-        if not parsed:
-            raise ConfigError(
-                "pre-provision JSON array must contain at least one shell line"
-            )
-        return tuple(parsed)
+            return tuple(parsed)
     parsed = []
     for item in text.split(","):
         line = item.strip()
@@ -1085,8 +1080,28 @@ def _expand_local_home(value: str) -> str:
 # Rendering
 # ---------------------------------------------------------------------------
 def _toml_str(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    out = ['"']
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def _toml_array(values: tuple[str, ...]) -> str:
@@ -2237,16 +2252,132 @@ def render_v2_queue_environment_block(
 
 
 def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(
+        values, Sequence
+    ):
+        raise ConfigError(
+            f"{what} must be a sequence of non-empty single-line strings"
+        )
     rendered: list[str] = []
     for value in values:
         if (
             not isinstance(value, str)
             or not value
-            or any(ch in value for ch in ("\x00", "\r", "\n"))
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
         ):
+            raise ConfigError(f"{what} entries must be non-empty single-line strings")
+        if not value.strip():
             raise ConfigError(f"{what} entries must be non-empty single-line strings")
         rendered.append(value)
     return rendered
+
+
+def _v2_queue_node_shape_hints(profile: QueueProfileAnswers) -> tuple[int, int]:
+    """Return effective node CPU/GPU hints for a queue profile."""
+    node_cpus = (
+        profile.node_cpus
+        if profile.node_cpus is not None
+        else profile.max_cpus_per_node
+    )
+    node_gpus = (
+        profile.node_gpus
+        if profile.node_gpus is not None
+        else profile.max_gpus_per_node
+    )
+    if node_cpus is None:
+        node_cpus = 24
+    if node_gpus is None:
+        node_gpus = 0
+    if profile.limits_cpus_per_node is not None:
+        node_cpus = min(node_cpus, profile.limits_cpus_per_node)
+    if profile.limits_gpus_per_node is not None:
+        node_gpus = min(node_gpus, profile.limits_gpus_per_node)
+    return node_cpus, node_gpus
+
+
+def _v2_queue_effective_memory_mib(
+    alias: str, profile: QueueProfileAnswers
+) -> int:
+    """Return the effective queue memory ceiling hint in MiB."""
+    node_memory = (
+        profile.node_memory
+        if profile.node_memory is not None
+        else profile.max_mem_per_node
+    )
+    memory_mib = parse_memory_mib_exact(
+        node_memory if node_memory is not None else "64000M",
+        where=f"queue {alias!r} test max-mem-per-node hint",
+    )
+    if profile.limits_mem_per_node is not None:
+        limit_mib = parse_memory_mib_exact(
+            profile.limits_mem_per_node,
+            where=f"queue {alias!r} limits.mem-per-node",
+        )
+        memory_mib = min(memory_mib, limit_mib)
+    return memory_mib
+
+
+def _v2_queue_test_policy_comments(
+    target: str, alias: str, profile: QueueProfileAnswers
+) -> list[str]:
+    """Commented test policy derived from the queue association and limits."""
+    account = (
+        SITE_DEFAULT_SENTINEL
+        if profile.use_site_account
+        else profile.account
+    )
+    qos = (
+        SITE_DEFAULT_SENTINEL
+        if profile.use_site_qos
+        else profile.qos
+    )
+    if account is None or qos is None:
+        raise ConfigError(
+            f"queue {alias!r} requires account or use-site-account and "
+            "qos or use-site-qos"
+        )
+    node_cpus, node_gpus = _v2_queue_node_shape_hints(profile)
+    memory_mib = _v2_queue_effective_memory_mib(alias, profile)
+    max_nodes = _validate_positive_int(
+        profile.max_nodes, f"queue {alias!r} test max-nodes hint"
+    )
+    pair = (
+        f"pairs = [{{ account = {_toml_str(account)}, "
+        f"qos = {_toml_str(qos)} }}]"
+    )
+    return [
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]",
+        f"# accounts = {_toml_array((account,))}  # or {pair}",
+        f"# qos = {_toml_array((qos,))}  # required with accounts; never mix accounts/qos with pairs",
+        f"# max-nodes = {max_nodes}",
+        f"# max-gpus-per-node = {node_gpus}",
+        f"# max-cpus-per-node = {node_cpus}",
+        f"# max-mem-per-node = {_toml_str(f'{memory_mib}M')}",
+        f"# max-time = {_toml_str(profile.max_time)}",
+        "# max-attempts-per-draft = 5",
+        "# min-interval-seconds = 15",
+    ]
+
+
+def _v2_queue_allocation_optionals(
+    profile: QueueProfileAnswers,
+) -> list[tuple[str, object, str]]:
+    """Node-shaped commented allocation defaults for one queue profile."""
+    node_cpus, node_gpus = _v2_queue_node_shape_hints(profile)
+    entries: list[tuple[str, object, str]] = []
+    for key, value, hint in TARGET_ALLOCATION_OPTIONALS:
+        if key == "default-gpus":
+            if node_gpus <= 0:
+                continue
+            value = min(1, node_gpus)
+        elif key == "default-cpus":
+            if node_cpus <= 0:
+                continue
+            value = min(4, node_cpus)
+        elif key == "single-node":
+            value = "gpu-proportional" if node_gpus > 0 else "cpu-proportional"
+        entries.append((key, value, hint))
+    return entries
 
 
 def render_v2_queue_block(
@@ -2291,7 +2422,12 @@ def render_v2_queue_block(
                 f"stub queue {alias!r} cannot define environments, "
                 "default-environment, provision-env, node or allocation"
             )
-        if profile.account is not None or profile.qos is not None:
+        if (
+            profile.account is not None
+            or profile.qos is not None
+            or profile.use_site_account
+            or profile.use_site_qos
+        ):
             raise ConfigError(
                 f"stub queue {alias!r} cannot define account or qos"
             )
@@ -2494,15 +2630,16 @@ def render_v2_queue_block(
             )
             alloc_active.add("multi-node")
         if profile.allocation_max_nodes is not None:
-            alloc_lines.append(
-                "max-nodes = "
-                + str(
-                    _validate_positive_int(
-                        profile.allocation_max_nodes,
-                        f"queue {alias!r} allocation.max-nodes",
-                    )
-                )
+            allocation_max_nodes = _validate_positive_int(
+                profile.allocation_max_nodes,
+                f"queue {alias!r} allocation.max-nodes",
             )
+            if allocation_max_nodes > MAX_ALLOCATION_NODES:
+                raise ConfigError(
+                    f"queue {alias!r} allocation.max-nodes must not exceed "
+                    f"{MAX_ALLOCATION_NODES}"
+                )
+            alloc_lines.append(f"max-nodes = {allocation_max_nodes}")
             alloc_active.add("max-nodes")
         if profile.allocation_default_gpus is not None:
             alloc_lines.append(
@@ -2533,20 +2670,28 @@ def render_v2_queue_block(
         lines.extend(alloc_lines)
         lines.extend(
             _commented_defaults(
-                TARGET_ALLOCATION_OPTIONALS, skip=tuple(alloc_active)
+                _v2_queue_allocation_optionals(profile),
+                skip=tuple(alloc_active),
             )
         )
     else:
         alloc_max_hint = profile.max_nodes if profile.max_nodes else 1
+        allocation_comments = [
+            (
+                key,
+                alloc_max_hint if key == "max-nodes" else value,
+                hint,
+            )
+            for key, value, hint in _v2_queue_allocation_optionals(profile)
+        ]
         lines += [
             "",
             "# Optional complete queue-local allocation replacement (comments only):",
             f"# [{_toml_key_path(('targets', target, 'queues', alias, 'allocation'))}]",
-            "# default-gpus = 1",
-            "# default-cpus = 4",
-            '# single-node = "gpu-proportional"',
-            '# multi-node = "full"',
-            f"# max-nodes = {alloc_max_hint}",
+        ]
+        lines += [
+            f"# {key} = {_toml_value(value)}"
+            for key, value, _hint in allocation_comments
         ]
     lines += [
         "",
@@ -2615,16 +2760,7 @@ def render_v2_queue_block(
         lines += [
             "",
             "# Optional bounded queue-local test policy (comments only):",
-            f"# [{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]",
-            '# accounts = ["proj"]  # or pairs = [{ account = "proj", qos = "normal" }]',
-            '# qos = ["normal"]  # required with accounts; never mix accounts/qos with pairs',
-            "# max-nodes = 1",
-            "# max-gpus-per-node = 1",
-            "# max-cpus-per-node = 24",
-            '# max-mem-per-node = "64000M"',
-            '# max-time = "00:10:00"',
-            "# max-attempts-per-draft = 5",
-            "# min-interval-seconds = 15",
+            *_v2_queue_test_policy_comments(target, alias, profile),
         ]
     for env in environments:
         lines.append("")
@@ -2698,6 +2834,49 @@ def render_v2_access_block(client_id: str, access: Mapping[str, object]) -> str:
     return "\n".join(render_v2_access_lines(client_id, access)) + "\n"
 
 
+def _commented_resource_limit_hints(
+    resource_pool: ResourcePoolAnswers | None,
+) -> tuple[int, int, int, int, int]:
+    """Return budget hints capped to the anchored resource pool maxima."""
+    if resource_pool is None:
+        return 2, 2, 8, 64, 256000
+    if not isinstance(resource_pool, ResourcePoolAnswers):
+        raise ConfigError("resource_pools entries must be ResourcePoolAnswers")
+    active = min(
+        2,
+        _validate_positive_int(
+            resource_pool.max_active_jobs, "pool max-active-jobs"
+        ),
+    )
+    nodes = min(
+        2,
+        _validate_positive_int(
+            resource_pool.max_total_nodes, "pool max-total-nodes"
+        ),
+    )
+    gpus = min(
+        8,
+        _validate_positive_int(
+            resource_pool.max_total_gpus,
+            "pool max-total-gpus",
+            allow_zero=True,
+        ),
+    )
+    cpus = min(
+        64,
+        _validate_positive_int(
+            resource_pool.max_total_cpus, "pool max-total-cpus"
+        ),
+    )
+    memory_mib = min(
+        256000,
+        parse_memory_mib_exact(
+            resource_pool.max_total_memory, where="pool max-total-memory"
+        ),
+    )
+    return active, nodes, gpus, cpus, memory_mib
+
+
 def _commented_v2_client_access_snippet(
     client_id: str,
     *,
@@ -2706,6 +2885,7 @@ def _commented_v2_client_access_snippet(
     queue_name: str = "short",
     environment_name: str = "development",
     pool_name: str = "rosi-site",
+    resource_pool: ResourcePoolAnswers | None = None,
 ) -> list[str]:
     client = validate_target_name(client_id)
     target = validate_target_name(target_name)
@@ -2730,15 +2910,18 @@ def _commented_v2_client_access_snippet(
         "# shared-use = false  # attach/use the fixed shared job",
     ]
     if include_resource_limits:
+        active, nodes, gpus, cpus, memory_mib = _commented_resource_limit_hints(
+            resource_pool
+        )
         lines += [
             "#",
             "# Optional cross-target pool budget (comments only):",
             f"# [{_toml_key_path(('clients', client, 'resource_limits', pool))}]",
-            "# max-active-jobs = 2",
-            "# max-total-nodes = 2",
-            "# max-total-gpus = 8",
-            "# max-total-cpus = 64",
-            '# max-total-memory = "256000M"',
+            f"# max-active-jobs = {active}",
+            f"# max-total-nodes = {nodes}",
+            f"# max-total-gpus = {gpus}",
+            f"# max-total-cpus = {cpus}",
+            f"# max-total-memory = {_toml_str(f'{memory_mib}M')}",
         ]
     lines += [
         "#",
@@ -3049,6 +3232,11 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
             "minimal target cannot configure a container or image; add the "
             "container/image in the full target TOML before running jobs"
         )
+    if answers.container_user is not None:
+        raise ConfigError(
+            "minimal target cannot set container_user; add the container "
+            "account in the full target TOML before running jobs"
+        )
     if answers.transport != "tunnel" or not answers.ssh_targets:
         raise ConfigError("minimal target requires tunnel SSH alias transport")
     if not answers.client_key:
@@ -3107,6 +3295,8 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
     if not answers.inspect_operations:
         raise ConfigError("minimal target requires active slurm.inspect operations")
     name = validate_target_name(answers.name)
+    if answers.cluster_id:
+        _literal(answers.cluster_id, "cluster id")
     if answers.host_key_sha256:
         raise ConfigError("minimal target must not pin a container host key")
     if answers.route_host_key_sha256 is not None:
@@ -3138,18 +3328,23 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
             )
         lines.append(f"route_control = {_toml_str(answers.route_control)}")
     root_active = {
-        "user",
-        "client_key",
-        "route_host_key_sha256",
         "host_key_check",
-        "interactive_auth",
-        "auto_connect",
-        "transport",
-        "remote_host",
-        "remote_port",
+        *(
+            key
+            for key, present in (
+                ("user", bool(answers.user)),
+                ("client_key", bool(answers.client_key)),
+                ("route_host_key_sha256", bool(answers.route_host_key_sha256)),
+                ("interactive_auth", answers.interactive_auth),
+                ("auto_connect", answers.auto_connect),
+                ("route_control", answers.route_control != "client"),
+                ("transport", answers.transport == "direct"),
+                ("remote_host", answers.transport == "direct"),
+                ("remote_port", answers.transport == "direct"),
+            )
+            if present
+        ),
     }
-    if answers.route_control != "client":
-        root_active.add("route_control")
     lines += _commented_defaults(
         TARGET_ROOT_OPTIONALS, skip=tuple(sorted(root_active))
     )
@@ -3167,13 +3362,18 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
     lines.append(
         f"resource-pool = {_toml_str(_literal(answers.resource_pool, 'resource pool name'))}"
     )
+    if answers.cluster_id:
+        lines.append(
+            f"cluster_id = {_toml_str(_literal(answers.cluster_id, 'cluster id'))}"
+        )
     lines.append(
         "# Discovery-only stubs are not runnable, so default-queue and "
         "shared-queue are omitted."
     )
-    lines.append(
-        "# cluster_id = \"example-cluster\"  # optional stable cluster id for pooled targets"
-    )
+    if not answers.cluster_id:
+        lines.append(
+            "# cluster_id = \"example-cluster\"  # optional stable cluster id for pooled targets"
+        )
     lines.append("")
     lines.extend(
         render_inspect_block(
@@ -4144,11 +4344,8 @@ def render_gateway_config(
         lines.append(
             f"[{_toml_key_path(('clients', client_id, 'access'))}]"
         )
-        example_pool = (
-            resource_pools[0].name
-            if resource_pools
-            else "rosi-site"
-        )
+        example_pool = resource_pools[0] if resource_pools else None
+        pool_name = example_pool.name if example_pool is not None else "rosi-site"
         lines.extend(
             _commented_v2_client_access_snippet(
                 client_id,
@@ -4156,7 +4353,8 @@ def render_gateway_config(
                 target_name=preset_example_target or "rosi",
                 queue_name=preset_example_queue or "short",
                 environment_name=preset_example_environment or "development",
-                pool_name=example_pool,
+                pool_name=pool_name,
+                resource_pool=example_pool,
             )
         )
     else:

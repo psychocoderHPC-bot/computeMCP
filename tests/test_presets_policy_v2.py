@@ -1870,9 +1870,37 @@ def test_verify_preset_locks_structured_argv_and_script_tampering():
         (
             dataclasses.replace(
                 rendered,
+                sbatch_script=b"#!/bin/sh\n#sbatch --time=00:10:00\n",
+            ),
+            "slurm.sbatch.time",
+        ),
+        (
+            dataclasses.replace(
+                rendered,
+                sbatch_script=b"#!/bin/sh\n#PBS -l nodes=1\n",
+            ),
+            "target",
+        ),
+        (
+            dataclasses.replace(
+                rendered,
+                sbatch_script=b"#!/bin/sh\n#bsub -n 2\n",
+            ),
+            "target",
+        ),
+        (
+            dataclasses.replace(
+                rendered,
                 sbatch_script=b"#!/bin/sh\n#SBATCH --gres=gpu:2\n",
             ),
             "allocation.gpus-per-node",
+        ),
+        (
+            dataclasses.replace(
+                rendered,
+                srun_argv=rendered.srun_argv + ("--qos=normal",),
+            ),
+            "queue",
         ),
         (
             dataclasses.replace(

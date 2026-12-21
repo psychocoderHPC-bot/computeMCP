@@ -88,6 +88,13 @@ def test_confirm_defaults():
     assert _wizard([""]).confirm("q", default=False) is False
     assert _wizard(["n"]).confirm("q", default=True) is False
     assert _wizard(["yes"]).confirm("q", default=False) is True
+    assert _wizard(["Y"]).confirm("q", default=False) is True
+    assert _wizard(["YES"]).confirm("q", default=False) is True
+    assert _wizard(["No"]).confirm("q", default=True) is False
+    assert _wizard(["maybe", "Y"]).confirm("q", default=False) is True
+    assert Wizard(answers=["YES"], terminal=False).confirm(
+        "q", default=False
+    ) is True
 
 
 def test_non_terminal_aborts():
@@ -368,6 +375,34 @@ def test_target_block_commented_defaults_present():
     # commentable default (the wizard always sets the value itself now).
     assert '# host_key_algorithms = ["ssh-ed25519"]' in block
     assert "# host_key_algorithms = []" not in block
+
+
+def test_minimal_target_block_commented_root_defaults_when_unset():
+    block = render_target_block(
+        TargetAnswers(
+            name="min",
+            ssh_targets=("ex",),
+            client_key="/k",
+            bundle=True,
+            bundle_deploy_dir="$HOME/computemcp/bundle",
+            host_key_check="on",
+            minimal=True,
+            use_slurm=True,
+            auto_connect=False,
+            resource_pool="pool",
+            queue_profiles=(
+                QueueProfileAnswers(name="q", partition="q", stub=True),
+            ),
+            inspect_operations=("partitions",),
+            inspect_timeout_seconds=10,
+            inspect_max_output_bytes=262144,
+            inspect_cache_seconds=30,
+        )
+    )
+    assert '# user = ""' in block
+    assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in block
+    assert "# interactive_auth = false" in block
+    assert "# auto_connect = false" in block
 
 
 def test_docker_container_commented_resource_limits():
@@ -1533,26 +1568,34 @@ def test_validate_remote_path_accepts_home_prefix_and_safe_absolute():
     assert _validate_bundle_deploy_path("~") is None
     assert _validate_bundle_deploy_path("~/computemcp/bundle") is None
     assert _validate_bundle_deploy_path("/scratch/x/bundle") is None
+    assert _validate_bundle_deploy_path("relative/bundle") is not None
+    assert _validate_bundle_deploy_path("$HOMEfoo/bundle") is not None
+    assert _validate_bundle_deploy_path("~other/bundle") is not None
+    assert _validate_bundle_deploy_path("$HOME/\nbundle") is not None
     for bad in (
-        "relative/bundle",
-        "$HOMEfoo/bundle",
-        "~other/bundle",
-        "$HOME/\nbundle",
         "/",
-        "/scratch/x/bundle/",
-        "$HOME/",
-        "~/",
         "$HOME/../bundle",
         "~/../bundle",
         "$HOME/computemcp/../bundle",
         "$HOME/./bundle",
         "$HOME//bundle",
         "~/computemcp//bundle",
-        "$HOME/computemcp/bundle/",
-        "~/computemcp/bundle/",
         "$HOME/computemcp/bundle//",
     ):
         assert _validate_bundle_deploy_path(bad) is not None, bad
+    # Latest main normalizes canonical trailing slashes in the loader.
+    assert _validate_bundle_deploy_path("/scratch/x/bundle/") is None
+    assert _validate_bundle_deploy_path("$HOME/") is None
+    assert _validate_bundle_deploy_path("~/") is None
+    assert _validate_bundle_deploy_path("$HOME/computemcp/bundle/") is None
+    assert _validate_bundle_deploy_path("~/computemcp/bundle/") is None
+
+
+def test_valid_bundle_deploy_path_renders_loadable_config(tmp_path):
+    answers = _full_target()
+    answers.bundle_deploy_dir = "$HOME/computemcp/bundle"
+    cfg, _ = _write_and_load(tmp_path, answers)
+    assert cfg.targets["rosi"].bundle.deploy_dir == "$HOME/computemcp/bundle"
 
 
 def test_render_target_block_allows_home_root_for_direct_docker(tmp_path):
@@ -4189,6 +4232,470 @@ def test_v2_commented_blocks_and_nested_limit_overrides_load(tmp_path):
     loaded = load_config(preset_path, token_file=str(preset_tokens))
     assert set(loaded.preset_definitions) == {"short-1"}
     assert loaded.clients["alpaka"].preset_grants["short-1"].max_jobs == 1
+
+
+@pytest.mark.parametrize(
+    "queue_name,node_cpus,node_gpus,mode,container_gpus,"
+    "expected_gpus_line,expected_cpus_line,expected_mode",
+    [
+        (
+            "small-gpu",
+            2,
+            1,
+            "gpu-proportional",
+            ("nvidia",),
+            "# default-gpus = 1",
+            "# default-cpus = 2",
+            '# single-node = "gpu-proportional"',
+        ),
+        (
+            "cpu-only",
+            8,
+            0,
+            "cpu-proportional",
+            (),
+            None,
+            "# default-cpus = 4",
+            '# single-node = "cpu-proportional"',
+        ),
+    ],
+)
+def test_v2_queue_allocation_comments_follow_node_shape_and_load(
+    tmp_path,
+    queue_name,
+    node_cpus,
+    node_gpus,
+    mode,
+    container_gpus,
+    expected_gpus_line,
+    expected_cpus_line,
+    expected_mode,
+):
+    queue = QueueProfileAnswers(
+        name=queue_name,
+        partition=queue_name,
+        account="proj",
+        qos="normal",
+        max_nodes=1,
+        max_gpus_per_node=node_gpus,
+        max_cpus_per_node=node_cpus,
+        max_mem_per_node="4096M",
+        max_time="00:30:00",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+        node_cpus=node_cpus,
+        node_gpus=node_gpus,
+        node_memory="4096M",
+    )
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=container_gpus,
+        bundle=True,
+        use_slurm=True,
+        allocation_single=mode,
+        allocation_multi="full",
+        allocation_max_nodes=1,
+        sbatch_time="00:30:00",
+        resource_pool="rosi-site",
+        default_queue=queue_name,
+        queue_profiles=(queue,),
+        config_version=2,
+    )
+    target_text = render_target_file(answers)
+    alloc_marker = f"# [targets.rosi.queues.{queue_name}.allocation]"
+    alloc_start = target_text.index(alloc_marker)
+    alloc_end = target_text.index(
+        "# Optional complete queue-local stage replacement", alloc_start
+    )
+    alloc_block = target_text[alloc_start:alloc_end]
+    if expected_gpus_line is None:
+        assert "# default-gpus" not in alloc_block
+    else:
+        assert expected_gpus_line in alloc_block
+    assert expected_cpus_line in alloc_block
+    assert expected_mode in alloc_block
+
+    uncommented = target_text[:alloc_start] + "\n".join(
+        line[2:] if line.startswith("# ") else line
+        for line in alloc_block.splitlines()
+    ) + "\n" + target_text[alloc_end:]
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    write_target_file(tmp_path, answers, config_version=2)
+    target_path = tmp_path / "systems" / "rosi.toml"
+    target_path.write_text(uncommented)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path("rosi")],
+            config_version=2,
+            client_access={},
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    cfg = load_config(config_path)
+    allocation = cfg.policy_snapshot.targets["rosi"].queues[queue_name].allocation
+    assert allocation.single_node == mode
+    assert allocation.default_cpus == min(4, node_cpus)
+    assert allocation.default_gpus == (1 if node_gpus > 0 else None)
+
+
+def test_v2_commented_client_resource_limits_cap_to_tiny_pool_and_load(tmp_path):
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    pool = ResourcePoolAnswers(
+        name="tiny",
+        max_active_jobs=1,
+        max_total_nodes=1,
+        max_total_gpus=0,
+        max_total_cpus=1,
+        max_total_memory="1M",
+    )
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        config_version=2,
+        client_access={},
+        resource_pools=[pool],
+    )
+    for line in (
+        "# [clients.alpaka.resource_limits.tiny]",
+        "# max-active-jobs = 1",
+        "# max-total-nodes = 1",
+        "# max-total-gpus = 0",
+        "# max-total-cpus = 1",
+        '# max-total-memory = "1M"',
+    ):
+        assert line in main_text
+    lines = main_text.splitlines()
+    start = lines.index("# [clients.alpaka.resource_limits.tiny]")
+    end = next(
+        index
+        for index in range(start + 1, len(lines))
+        if lines[index].startswith("# max-total-memory")
+    )
+    for index in range(start, end + 1):
+        lines[index] = lines[index][2:]
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("\n".join(lines) + "\n")
+    cfg = load_config(config_path)
+    limits = cfg.clients["alpaka"].slurm_policy.resource_limits["tiny"]
+    assert dict(limits) == {
+        "max-active-jobs": 1,
+        "max-total-nodes": 1,
+        "max-total-gpus": 0,
+        "max-total-cpus": 1,
+        "max-total-memory": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_login,message",
+    [
+        ("module load apptainer", "must be a sequence"),
+        (b"module load apptainer", "must be a sequence"),
+        (["ok", 1], "entries must be"),
+        (["ok", ""], "entries must be"),
+        (["ok", "line\nbreak"], "entries must be"),
+    ],
+)
+def test_v2_provision_env_rejects_bare_strings_and_bad_entries(
+    bad_login, message
+):
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="proj",
+        qos="normal",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+        provision_env_login=bad_login,
+    )
+    with pytest.raises(ConfigError, match=message):
+        render_v2_queue_block("rosi", profile)
+    assert 'login = ["ok"]' in render_v2_queue_block(
+        "rosi",
+        QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            provision_env_login=("ok",),
+        ),
+    )
+
+
+def test_v2_provision_env_rejects_control_characters():
+    from compute_mcp.setup import render_v2_queue_block
+
+    for bad in (
+        "line\x00break",
+        "line\rbreak",
+        "line\nbreak",
+        "line\x01break",
+        "line\x1fbreak",
+        "line\x7fbreak",
+        "line\tbreak",
+    ):
+        profile = QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            provision_env_login=("ok", bad),
+        )
+        with pytest.raises(ConfigError, match="entries must be"):
+            render_v2_queue_block("rosi", profile)
+
+
+def test_setup_toml_string_escapes_control_characters():
+    from compute_mcp.setup import _toml_str
+
+    for value in ("a\x01b", "a\tb", "a\nb", "a\x7fb", 'q"\\'):
+        parsed = tomllib.loads(f"value = {_toml_str(value)}\n")
+        assert parsed["value"] == value
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"use_site_account": True},
+        {"use_site_qos": True},
+        {"use_site_account": True, "use_site_qos": True},
+    ],
+)
+def test_v2_stub_queue_rejects_site_default_flags(flags):
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="stub", partition="stub", stub=True, **flags
+    )
+    with pytest.raises(ConfigError, match="cannot define account or qos"):
+        render_v2_queue_block("rosi", profile)
+
+
+def test_v2_commented_test_policy_uses_queue_values_and_limits():
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="project123",
+        qos="normal",
+        max_nodes=3,
+        max_gpus_per_node=2,
+        max_cpus_per_node=8,
+        max_mem_per_node="12000M",
+        max_time="02:00:00",
+        default_time="00:10:00",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+        limits_gpus_per_node=1,
+        limits_cpus_per_node=6,
+        limits_mem_per_node="10000M",
+    )
+    block = render_v2_queue_block("rosi", profile)
+    for line in (
+        '# accounts = ["project123"]',
+        '# qos = ["normal"]',
+        "# max-nodes = 3",
+        "# max-gpus-per-node = 1",
+        "# max-cpus-per-node = 6",
+        '# max-mem-per-node = "10000M"',
+        '# max-time = "02:00:00"',
+    ):
+        assert line in block
+
+
+def test_v2_commented_test_policy_uses_site_defaults_and_uncomments(tmp_path):
+    queue = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        use_site_account=True,
+        use_site_qos=True,
+        max_nodes=2,
+        max_gpus_per_node=4,
+        max_cpus_per_node=16,
+        max_mem_per_node="32000M",
+        max_time="04:00:00",
+        default_time="00:30:00",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+    )
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        use_slurm=True,
+        node_cpus=16,
+        node_gpus=4,
+        node_memory="32000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=2,
+        sbatch_time="01:00:00",
+        resource_pool="rosi-site",
+        default_queue="gpu",
+        queue_profiles=(queue,),
+        config_version=2,
+    )
+    _write_and_load(tmp_path, answers)
+    target_path = tmp_path / "systems" / "rosi.toml"
+    text = target_path.read_text()
+    for line in (
+        '# accounts = ["@site-default"]',
+        '# qos = ["@site-default"]',
+        "# max-nodes = 2",
+        "# max-gpus-per-node = 4",
+        "# max-cpus-per-node = 16",
+        '# max-mem-per-node = "32000M"',
+        '# max-time = "04:00:00"',
+    ):
+        assert line in text
+
+    test_start = text.index("# [targets.rosi.queues.gpu.test]")
+    test_end = text.index(
+        "[targets.rosi.queues.gpu.environments.dev]", test_start
+    )
+    variant = text[:test_start] + "\n".join(
+        line[2:] if line.startswith("# ") else line
+        for line in text[test_start:test_end].splitlines()
+    ) + "\n\n" + text[test_end:]
+    target_path.write_text(variant)
+    cfg = load_config(tmp_path / "config.toml")
+    test_policy = cfg.policy_snapshot.targets["rosi"].queues["gpu"].test
+    assert test_policy is not None
+    assert test_policy.accounts == ("@site-default",)
+    assert test_policy.qos == ("@site-default",)
+    assert test_policy.max_nodes == 2
+    assert test_policy.max_gpus_per_node == 4
+    assert test_policy.max_cpus_per_node == 16
+    assert test_policy.max_mem_mib_per_node == 32000
+    assert test_policy.max_time_minutes == 240
+
+
+def test_v2_provision_env_rejects_whitespace_only_entries():
+    from compute_mcp.setup import render_v2_queue_block
+
+    for bad in ("   ", " \t "):
+        profile = QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            provision_env_login=("ok", bad),
+        )
+        with pytest.raises(ConfigError, match="entries must be"):
+            render_v2_queue_block("rosi", profile)
+
+
+def test_v2_queue_allocation_max_nodes_enforces_global_limit(tmp_path):
+    from compute_mcp.setup import render_v2_queue_block
+
+    def profile(max_nodes):
+        return QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            max_nodes=max_nodes,
+            max_gpus_per_node=4,
+            max_cpus_per_node=16,
+            max_mem_per_node="32000M",
+            max_time="04:00:00",
+            default_time="00:30:00",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            allocation_max_nodes=max_nodes,
+        )
+
+    with pytest.raises(
+        ConfigError, match="must not exceed 100000"
+    ):
+        render_v2_queue_block("rosi", profile(100001))
+    block = render_v2_queue_block("rosi", profile(100000))
+    assert "max-nodes = 100000" in block
+
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        use_slurm=True,
+        node_cpus=16,
+        node_gpus=4,
+        node_memory="32000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=100000,
+        sbatch_time="01:00:00",
+        resource_pool="rosi-site",
+        default_queue="gpu",
+        queue_profiles=(profile(100000),),
+        config_version=2,
+    )
+    cfg, _ = _write_and_load(tmp_path, answers)
+    queued = cfg.policy_snapshot.targets["rosi"].queues["gpu"]
+    assert queued.allocation.max_nodes == 100000
 
 
 def test_bootstrap_v2_commented_presets_and_grant_uncomment_and_load(tmp_path):
