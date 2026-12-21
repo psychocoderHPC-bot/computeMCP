@@ -1711,10 +1711,27 @@ class SSHBackend:
                 entry.target_name = target.name
                 entry.target_generation = target_epoch
                 entry.target_signature = target_signature
-            if self.target_generation(target.name) != target_epoch:
+            target_changed = self.target_generation(target.name) != target_epoch
+            current_generation = self._job_generations.get(job_id)
+            generation_superseded = (
+                current_generation is not None
+                and current_generation != generation
+            )
+            if target_changed or generation_superseded:
                 await self._dispose_job_entry(
-                    entry, reason="target config changed"
+                    entry,
+                    reason=(
+                        "target config changed"
+                        if target_changed
+                        else "job generation superseded"
+                    ),
                 )
+                if generation_superseded:
+                    raise StaleConnectionError(
+                        f"job {job_id!r}: generation {generation} is stale "
+                        f"(current {current_generation}); refusing to cache an "
+                        "old endpoint"
+                    )
                 raise StaleConnectionError(
                     f"target {target.name!r}: config changed during job SSH dial"
                 )
@@ -1776,6 +1793,8 @@ class SSHBackend:
         except BaseException:
             for task in tasks:
                 task.cancel()
+            with contextlib.suppress(Exception):
+                gateway_sock.close()
             with contextlib.suppress(Exception):
                 pump_writer.close()
             with contextlib.suppress(Exception):
