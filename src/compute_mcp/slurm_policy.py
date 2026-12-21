@@ -619,9 +619,7 @@ def _normalize_inspection_names(
     return frozenset(normalized)
 
 
-_TEST_POLICY_ACCEPTED_TOKENS = frozenset(
-    {SITE_DEFAULT_SENTINEL, "@site-account", "@site-qos"}
-)
+_TEST_POLICY_ACCEPTED_TOKENS = frozenset({SITE_DEFAULT_SENTINEL})
 
 
 def _validate_test_policy_name(value: object, *, what: str) -> str:
@@ -665,10 +663,18 @@ class TestPolicy:
         accounts = self._normalize_names(self.accounts, field_name="accounts", what="account name")
         qos = self._normalize_names(self.qos, field_name="qos", what="qos name")
         pairs = self._normalize_pairs(self.pairs)
-        if pairs is not None and (accounts is not None or qos is not None):
+        if pairs is not None:
+            if not pairs:
+                raise ConfigError("test policy pairs must not be empty")
+            if accounts is not None or qos is not None:
+                raise ConfigError(
+                    "test policy must use either pairs or accounts with qos, "
+                    "never a mixed form"
+                )
+        elif not accounts or not qos:
             raise ConfigError(
-                "test policy must use either pairs or accounts with qos, "
-                "never a mixed form"
+                "test policy requires non-empty pairs or both non-empty "
+                "accounts and qos"
             )
         object.__setattr__(self, "accounts", accounts)
         object.__setattr__(self, "qos", qos)

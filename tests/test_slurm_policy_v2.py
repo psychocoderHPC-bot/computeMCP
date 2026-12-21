@@ -1552,29 +1552,13 @@ def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
     assert caps_assoc.queue_profiles["next"]["can_test"] is False
     assert caps_assoc.queue_profiles["next"]["can_associate"] is True
 
-    # Missing/invalid test policy pair fails closed.
-    bad_stub = StubQueue(
-        name="next",
-        partition="gpu-next",
-        explicit_partition=True,
-        test=dataclasses.replace(_next_test_policy(), pairs=()),
-    )
-    policy = _replace_queue(_complete_policy(), "next", bad_stub)
-    _c3, snap3, _ = _fixture(policy=policy)
-    with pytest.raises(PolicyDenied):
-        _plan(snap3, queue="next", mode="test")
-    no_pair_stub = StubQueue(
-        name="next",
-        partition="gpu-next",
-        explicit_partition=True,
-        test=dataclasses.replace(
-            _next_test_policy(), pairs=None, accounts=None, qos=None
-        ),
-    )
-    policy = _replace_queue(_complete_policy(), "next", no_pair_stub)
-    _c4, snap4, _ = _fixture(policy=policy)
-    with pytest.raises(PolicyDenied):
-        _plan(snap4, queue="next", mode="test")
+    # Missing or partial test policy associations are rejected by the model.
+    for changes in (
+        {"pairs": ()},
+        {"pairs": None, "accounts": None, "qos": None},
+    ):
+        with pytest.raises(ConfigError):
+            dataclasses.replace(_next_test_policy(), **changes)
 
     # Hidden association: own-associations requires both field and client flag.
     policy_no_assoc = _complete_policy(
@@ -2869,6 +2853,15 @@ def test_test_policy_validates_normalizes_and_isolates_inputs():
         {"partition": 123},
         {"accounts": "project123", "qos": ("normal",), "pairs": None},
         {"accounts": [123], "qos": ("normal",), "pairs": None},
+        {"accounts": None, "qos": None, "pairs": None},
+        {"accounts": (), "qos": ("normal",), "pairs": None},
+        {"accounts": ("project123",), "qos": None, "pairs": None},
+        {"accounts": None, "qos": ("normal",), "pairs": None},
+        {"accounts": (), "qos": (), "pairs": None},
+        {"accounts": ("project123",), "qos": ("normal",), "pairs": ()},
+        {"accounts": ("project123",), "qos": (), "pairs": None},
+        {"pairs": ()},
+        {"pairs": [], "accounts": None, "qos": None},
         {"accounts": ("project123",), "qos": ("normal",), "pairs": (("project123", "normal"),)},
         {"pairs": [("project123",)]},
         {"pairs": [["project123", "normal", "extra"]]},
