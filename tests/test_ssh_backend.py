@@ -207,6 +207,29 @@ async def test_dial_route_accept_any_uses_empty_trusted_set(monkeypatch):
     assert seen["known_hosts"] is _empty_known_hosts
 
 
+async def test_dial_route_off_still_enforces_pin(monkeypatch):
+    from compute_mcp.ssh_backend import _empty_known_hosts
+
+    seen = await _capture_dial_route(
+        monkeypatch,
+        host_key_check="off",
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    assert seen["known_hosts"] is _empty_known_hosts
+    client = seen["client_factory"]()
+    assert client.validate_host_public_key("h", "1.2.3.4", 22, FakeKey()) is False
+
+
+async def test_dial_route_off_still_enforces_known_hosts(monkeypatch):
+    sentinel = lambda *a: ((), (), (), (), (), (), ())
+    seen = await _capture_dial_route(
+        monkeypatch, host_key_check="off", known_hosts=sentinel
+    )
+    assert seen["known_hosts"] is sentinel
+    client = seen["client_factory"]()
+    assert client.validate_host_public_key("h", "1.2.3.4", 22, FakeKey()) is False
+
+
 # -- make_factor_prompter ----------------------------------------------------
 
 async def test_factor_prompter_answers_only_the_first_prompt():
@@ -387,6 +410,22 @@ async def test_container_dial_without_key_or_agent_opt_in_uses_no_agent(monkeypa
     assert seen["client_keys"] is None
     assert seen["agent_path"] is None
     assert seen["agent_forwarding"] is False
+
+
+async def test_container_dial_off_still_enforces_known_hosts(monkeypatch, tmp_path):
+    """``known_hosts`` remains an active trust source under ``host_key_check='off'``."""
+    known_hosts = tmp_path / "known_hosts"
+    seen = await _capture_container_dial(
+        monkeypatch,
+        _container_target(
+            host_key_sha256=None,
+            known_hosts=str(known_hosts),
+            host_key_check="off",
+        ),
+    )
+    assert seen["known_hosts"] == str(known_hosts)
+    client = seen["client_factory"]()
+    assert client.validate_host_public_key("h", "1.2.3.4", 22, FakeKey()) is False
 
 
 # -- in-process container acceptance: the wrong account fails, the container

@@ -5,11 +5,11 @@
 """AsyncSSH backend: container SSH connections, exec, PTY sessions and SFTP.
 
 Host-key verification is controlled per target by ``host_key_check``.  The
-default (``"on"``) requires an explicit ``host_key_sha256`` pin or a
-``known_hosts`` file and refuses to connect without one, which prevents
-silently trusting whatever key appears on a local forwarded port. The gateway
-resolves ``"accept-new"`` to a saved pin before dialing. Without a pin, ``"off"``
-accepts any key and is only safe when the endpoint itself is trusted.
+default (``"off"``) accepts any unpinned key when no other trust source is
+configured, so it is only safe when the endpoint itself is trusted.  An
+explicit ``host_key_sha256`` pin or ``known_hosts`` file always stays active
+even with ``"off"``; without either, ``"on"`` refuses to connect.  The gateway
+resolves ``"accept-new"`` to a saved pin before dialing.
 """
 
 from __future__ import annotations
@@ -1223,8 +1223,10 @@ async def dial_route(
     2FA failures are wrapped in :class:`SSHError` with a message that says so
     when a prompter or passphrase was supplied.
     """
-    accept_any = host_key_check == "off"
     pin = host_key_sha256
+    accept_any = (
+        host_key_check == "off" and not pin and known_hosts is None
+    )
 
     client_factory = lambda: InteractiveSSHClient(
         pin, prompter, accept_any=accept_any
@@ -1968,7 +1970,13 @@ class SSHBackend:
         # authentication stays key/agent-only and no secret can be injected.
         active_prompter = prompter if target.interactive_auth else None
         pin = target.host_key_sha256 if target.host_key_sha256 else None
-        accept_any = target.host_key_check == "off" and not pin
+        # A host pin or known_hosts file is active trust and must still be
+        # enforced even when the policy is "off".
+        accept_any = (
+            target.host_key_check == "off"
+            and not pin
+            and not target.known_hosts
+        )
         if pin:
             known_hosts = _empty_known_hosts
         elif target.known_hosts:

@@ -282,7 +282,7 @@ A target is reached one of two ways, driven by `transport`:
   fail config load. Exec/PTY/SFTP run unsandboxed as the non-root
   `container_user`.
 
-Host-key pinning is on by default and enforced per hop:
+Host-key verification is controlled per hop:
 
 - `host_key_sha256` pins the **container's** sshd (the forwarded endpoint),
   which is what a tunnel reaches. A tunnel maps an ephemeral local port, so a
@@ -296,9 +296,10 @@ Host-key pinning is on by default and enforced per hop:
   can pick an algorithm the server cannot complete key exchange with.
 - `host_key_check = "accept-new"` saves the first container fingerprint in
   the target TOML before login. It enforces that pin without changing the policy.
-- `host_key_check = "off"` is the default and accepts any unpinned key. It is
-  only safe when the forwarded endpoint itself is trusted (e.g. a single-user
-  dev box); a warning is logged on every connect.
+- `host_key_check = "off"` is the default and accepts any key when no
+  `host_key_sha256` or `known_hosts` is configured; those remain active trust
+  sources. It is only safe when the forwarded endpoint itself is trusted
+  (e.g. a single-user dev box); a warning is logged on every connect.
 - Config v2 queue-local environments own their pin separately from route trust.
   The target policy defaults to `"off"` and a pinless managed job under that
   policy freezes `"host_key_check": "off"` in its deployment identity; an
