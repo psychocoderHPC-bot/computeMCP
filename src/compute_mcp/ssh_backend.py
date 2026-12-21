@@ -1996,7 +1996,11 @@ class SSHBackend:
 
         client_keys = [target.client_key] if target.client_key else []
         if target.client_public_key:
-            client_keys.append(target.client_public_key)
+            # ``client_public_key`` selects an agent identity. Only pass it when
+            # an agent is active; legacy/disabled mode must not hand asyncssh a
+            # public key file as if it were a private client key.
+            if target.agent_path not in (None, "none"):
+                client_keys.append(target.client_public_key)
         server_host_key_algs = target.host_key_algorithms or ()
         extra: dict[str, object] = {}
         if sock is not None:

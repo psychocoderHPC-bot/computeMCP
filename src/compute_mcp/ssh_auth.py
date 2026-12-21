@@ -37,6 +37,27 @@ def public_identity(path: str) -> asyncssh.SSHKey | None:
     return None
 
 
+def _is_public_only_key(path: str) -> bool:
+    """Whether *path* holds a public key file, not a private key."""
+    try:
+        data = Path(path).expanduser().read_bytes()
+    except OSError:
+        return False
+    if b"PRIVATE KEY" in data:
+        return False
+    try:
+        asyncssh.import_public_key(data)
+    except (asyncssh.KeyImportError, ValueError):
+        return False
+    return True
+
+
+def _local_identity_files(paths) -> list[str] | None:
+    """Drop public-key selectors that asyncssh would try to load as private keys."""
+    local = [path for path in paths if not _is_public_only_key(path)]
+    return local or None
+
+
 @asynccontextmanager
 async def authentication_keys(
     identity_files: list[str] | tuple[str, ...],
@@ -49,7 +70,7 @@ async def authentication_keys(
 ):
     """Use legacy key arguments unless an agent is explicitly selected."""
     if agent_path is None:
-        yield list(identity_files) or None
+        yield _local_identity_files(identity_files)
         return
     paths = [os.path.expanduser(path) for path in identity_files]
     socket_path = agent_socket(agent_path)
@@ -60,7 +81,7 @@ async def authentication_keys(
                 "set SSH_AUTH_SOCK in the gateway's environment or configure an explicit "
                 "agent_path. A systemd service does not read your shell startup files"
             )
-        yield paths or None
+        yield _local_identity_files(paths)
         return
 
     async with AsyncExitStack() as stack:

@@ -208,6 +208,46 @@ async def test_opted_in_agent_supplies_only_the_container_key(agent, tmp_path):
     assert offered and set(offered) == {key.public_data}
 
 
+@pytest.mark.parametrize("agent_path", [None, "none"])
+async def test_legacy_and_disabled_agent_ignore_public_selector(
+    agent, tmp_path, agent_path
+):
+    """client_key + client_public_key dials with only the private key."""
+    _, add, _ = agent
+    add("unrelated")
+    key, private = _key_file(tmp_path, "container")
+    async with offer_recording_server(key) as (port, pin, offered):
+        target = _container(
+            port,
+            pin,
+            client_key=private,
+            client_public_key=private + ".pub",
+            agent_path=agent_path,
+        )
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+
+
+async def test_active_agent_with_public_selector_offers_only_matching_identity(agent):
+    """identities_only still restricts an active agent to the public selector."""
+    _, add, _ = agent
+    key, public = add("container")
+    add("unrelated")
+    async with offer_recording_server(key) as (port, pin, offered):
+        target = _container(
+            port,
+            pin,
+            client_public_key=str(public),
+            agent_path="SSH_AUTH_SOCK",
+        )
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+
+
 async def test_container_dial_without_key_follows_agent_opt_in(agent, monkeypatch):
     """No client_key: the agent is used only with agent_path, and never forwarded."""
     _, add, _ = agent
@@ -389,6 +429,17 @@ async def test_disabled_agent_does_not_offer_loaded_keys(agent):
                 agent_path="none",
                 host_key_sha256=host_key.get_fingerprint(),
             )
+
+
+@pytest.mark.parametrize("agent_path", [None, "none"])
+async def test_legacy_and_disabled_agent_auth_keys_drop_public_selector(
+    tmp_path, agent_path
+):
+    key, private = _key_file(tmp_path, "container")
+    async with authentication_keys(
+        [private, private + ".pub"], agent_path=agent_path
+    ) as keys:
+        assert keys == [private]
 
 
 async def test_explicit_socket_works_without_environment(agent, monkeypatch):
