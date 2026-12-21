@@ -5129,3 +5129,304 @@ def test_setup_writes_preserve_existing_permissions(tmp_path):
     for path in (force_config, force_token, force_operator, force_target):
         assert (path.stat().st_mode & 0o777) == 0o640, path
     assert '"old"' in force_token.read_text()
+
+
+def test_v2_renderers_canonicalize_durations_memory_and_enforce_inspect_caps():
+    import dataclasses
+
+    from compute_mcp.setup import render_inspect_block, render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="acct",
+        qos="normal",
+        max_nodes=1,
+        max_mem_per_node=" 64000M\n",
+        max_time=" 00:30:00\n",
+        default_time="\t00:10:00 ",
+        limits_mem_per_node="2048M\n",
+        default_environment="dev",
+        environments=(QueueEnvironmentAnswers(name="dev", walltime="02:00:00\n"),),
+        test=TestPolicyAnswers(
+            partition="gpu",
+            pairs=(("acct", "normal"),),
+            max_mem_per_node="1024M\n",
+            max_time=" 00:10:00\n",
+        ),
+    )
+    text = render_v2_queue_block("rosi", profile)
+    assert 'default-time = "00:10:00"' in text
+    assert 'time = "00:30:00"' in text
+    assert '# memory = "64000M"' in text
+    assert 'mem-per-node = "2048M"' in text
+    assert 'walltime = "02:00:00"' in text
+    assert 'max-mem-per-node = "1024M"' in text
+    assert 'max-time = "00:10:00"' in text
+    parsed = tomllib.loads(text)
+    queue = parsed["targets"]["rosi"]["queues"]["gpu"]
+    assert queue["default-time"] == "00:10:00"
+    assert queue["limits"]["time"] == "00:30:00"
+    assert queue["limits"]["mem-per-node"] == "2048M"
+
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi", dataclasses.replace(profile, default_time="00:10:00\x01")
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi", dataclasses.replace(profile, limits_mem_per_node="2048M\x01")
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            dataclasses.replace(
+                profile,
+                environments=(
+                    QueueEnvironmentAnswers(name="dev", walltime="02:00:00\x01"),
+                ),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            dataclasses.replace(
+                profile,
+                test=TestPolicyAnswers(
+                    partition="gpu", pairs=(("acct", "normal"),), max_time="00:10:00\x01"
+                ),
+            ),
+        )
+
+    assert "timeout-seconds = 120" in render_inspect_block(
+        "rosi", ("partitions",), timeout_seconds=120
+    )
+    assert "max-output-bytes = 1048576" in render_inspect_block(
+        "rosi", ("partitions",), max_output_bytes=1048576
+    )
+    with pytest.raises(ConfigError):
+        render_inspect_block("rosi", ("partitions",), timeout_seconds=121)
+    with pytest.raises(ConfigError):
+        render_inspect_block("rosi", ("partitions",), max_output_bytes=1048577)
+
+
+def test_v2_test_policy_site_default_and_json_pairs_validation():
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="acct",
+        qos="normal",
+        default_environment="dev",
+        environments=(QueueEnvironmentAnswers(name="dev"),),
+        test=TestPolicyAnswers(
+            partition="gpu",
+            pairs=(("@site-default", "normal"),),
+            max_time="00:10:00",
+        ),
+    )
+    text = render_v2_queue_block("rosi", profile)
+    assert 'pairs = [{ account = "@site-default", qos = "normal" }]' in text
+    parsed = tomllib.loads(text)
+    assert parsed["targets"]["rosi"]["queues"]["gpu"]["test"]["pairs"] == [
+        {"account": "@site-default", "qos": "normal"}
+    ]
+
+    accounts_text = render_v2_queue_block(
+        "rosi",
+        QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="acct",
+            qos="normal",
+            default_environment="dev",
+            environments=(QueueEnvironmentAnswers(name="dev"),),
+            test=TestPolicyAnswers(
+                partition="gpu",
+                accounts=("@site-default",),
+                qos=("normal",),
+                max_time="00:10:00",
+            ),
+        ),
+    )
+    assert 'accounts = ["@site-default"]' in accounts_text
+
+    stub = QueueProfileAnswers(
+        name="stub",
+        partition="stub",
+        stub=True,
+        test=TestPolicyAnswers(
+            partition="stub",
+            pairs=(("@site-default", "normal"),),
+            max_time="00:10:00",
+        ),
+    )
+    with pytest.raises(ConfigError, match="@site-default"):
+        render_v2_queue_block("rosi", stub)
+    stub_accounts = QueueProfileAnswers(
+        name="stub",
+        partition="stub",
+        stub=True,
+        test=TestPolicyAnswers(
+            partition="stub",
+            accounts=("@site-default",),
+            qos=("normal",),
+            max_time="00:10:00",
+        ),
+    )
+    with pytest.raises(ConfigError, match="@site-default"):
+        render_v2_queue_block("rosi", stub_accounts)
+
+    json_pairs = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="acct",
+        qos="normal",
+        default_environment="dev",
+        environments=(QueueEnvironmentAnswers(name="dev"),),
+        test=TestPolicyAnswers(  # type: ignore[arg-type]
+            partition="gpu",
+            pairs=[["acct", "normal"]],
+            max_time="00:10:00",
+        ),
+    )
+    assert 'pairs = [{ account = "acct", qos = "normal" }]' in render_v2_queue_block(
+        "rosi", json_pairs
+    )
+    dup_pairs = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="acct",
+        qos="normal",
+        default_environment="dev",
+        environments=(QueueEnvironmentAnswers(name="dev"),),
+        test=TestPolicyAnswers(  # type: ignore[arg-type]
+            partition="gpu",
+            pairs=[["acct", "normal"], ["acct", "normal"]],
+            max_time="00:10:00",
+        ),
+    )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block("rosi", dup_pairs)
+
+
+def test_v2_resource_pool_partition_limits_never_exceed_pool_maximum():
+    import dataclasses
+
+    root = ResourcePoolAnswers(
+        name="pool",
+        max_active_jobs=4,
+        max_total_nodes=8,
+        max_total_gpus=4,
+        max_total_cpus=64,
+        max_total_memory="1024M",
+    )
+    valid = dataclasses.replace(
+        root,
+        partitions={
+            "gpu": {
+                "max-active-jobs": 4,
+                "max-total-nodes": 8,
+                "max-total-gpus": 0,
+                "max-total-cpus": 64,
+                "max-total-memory": "1024M",
+            }
+        },
+    )
+    parsed = tomllib.loads(render_resource_pool_block(valid))
+    part = parsed["resource_pools"]["pool"]["partitions"]["gpu"]
+    assert part["max-total-memory"] == "1024M"
+    assert part["max-total-gpus"] == 0
+    for limits in (
+        {"max-active-jobs": 5},
+        {"max-total-nodes": 9},
+        {"max-total-gpus": 5},
+        {"max-total-cpus": 65},
+        {"max-total-memory": "2048M"},
+    ):
+        bad = dataclasses.replace(root, partitions={"gpu": limits})
+        with pytest.raises(ConfigError):
+            render_resource_pool_block(bad)
+
+
+def test_v2_queue_explicit_node_limits_match_effective_node_shape():
+    import dataclasses
+
+    from compute_mcp.setup import render_v2_queue_block
+
+    base = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="acct",
+        qos="normal",
+        default_environment="dev",
+        environments=(QueueEnvironmentAnswers(name="dev"),),
+        node_cpus=8,
+        node_gpus=1,
+        node_memory="4096M",
+    )
+    valid = dataclasses.replace(
+        base,
+        limits_gpus_per_node=1,
+        limits_cpus_per_node=8,
+        limits_mem_per_node="4096M",
+    )
+    parsed = tomllib.loads(render_v2_queue_block("rosi", valid))
+    limits = parsed["targets"]["rosi"]["queues"]["gpu"]["limits"]
+    assert limits["gpus-per-node"] == 1
+    assert limits["cpus-per-node"] == 8
+    assert limits["mem-per-node"] == "4096M"
+    for extra in (
+        {"limits_gpus_per_node": 2},
+        {"limits_cpus_per_node": 9},
+        {"limits_mem_per_node": "8192M"},
+    ):
+        with pytest.raises(ConfigError):
+            render_v2_queue_block("rosi", dataclasses.replace(base, **extra))
+
+    answers = _v2_target_answers()
+    profile = answers.queue_profiles[0]
+    bad_profile = dataclasses.replace(
+        profile, limits_cpus_per_node=(answers.node_cpus or 0) + 1
+    )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            dataclasses.replace(answers, queue_profiles=(bad_profile,))
+        )
+    good_profile = dataclasses.replace(
+        profile, limits_cpus_per_node=answers.node_cpus
+    )
+    assert "cpus-per-node = 48" in render_target_block(
+        dataclasses.replace(answers, queue_profiles=(good_profile,))
+    )
+
+
+def test_v2_queue_node_replacement_cannot_exceed_base_node():
+    import dataclasses
+
+    answers = _v2_target_answers()
+    profile = answers.queue_profiles[0]
+    valid = dataclasses.replace(
+        profile,
+        node_cpus=answers.node_cpus,
+        node_gpus=answers.node_gpus,
+        node_memory=answers.node_memory,
+    )
+    parsed = tomllib.loads(
+        render_target_block(dataclasses.replace(answers, queue_profiles=(valid,)))
+    )
+    node = parsed["targets"]["rosi"]["queues"]["gpu-v100"]["node"]
+    assert node["cpus"] == answers.node_cpus
+    assert node["gpus"] == answers.node_gpus
+    assert node["memory"] == answers.node_memory
+    for extra in (
+        {"node_cpus": (answers.node_cpus or 0) + 1},
+        {"node_gpus": (answers.node_gpus or 0) + 1},
+        {"node_memory": "300001M"},
+    ):
+        bad = dataclasses.replace(profile, **extra)
+        with pytest.raises(ConfigError):
+            render_target_block(
+                dataclasses.replace(answers, queue_profiles=(bad,))
+            )
