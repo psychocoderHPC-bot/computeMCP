@@ -869,6 +869,61 @@ def test_prepare_takes_writable_lock_before_home_mutations(tmp_path):
         lock_file.close()
 
 
+@pytest.mark.parametrize(
+    ("environment", "client"),
+    [("dev", "restricted"), ("bench", "alpaka")],
+)
+def test_prepare_takes_generation_lock_before_home_mutations(
+    tmp_path, environment, client
+):
+    """Generation-lock contention must not leave a fresh clean_home tree."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1", environment=environment)
+    tools = _make_tools(tmp_path)
+    seed_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="gen-seed"
+    )
+    seeded = _prepare(seed_env, tmp_path, "gen-seed")
+    assert seeded.returncode == 0, seeded.stderr
+    seed_layout = environment_deployment_layout(
+        target, "q1", environment, principal="alpaka"
+    )
+    lock_path = (
+        Path(seed_layout.environment_dir)
+        / "images"
+        / f".generation-{seed_layout.generation}.lock"
+    )
+    fresh_root = tmp_path / "generation-fresh-homes"
+    fresh_home = fresh_root / "agents" / client / "fresh-clean-home"
+    blocked_env, _settings, _ = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="gen-blocked",
+        client=client,
+        clean_home="fresh-clean-home",
+        extra={
+            "COMPUTEMCP_HOME_BASE": str(fresh_root),
+            "COMPUTEMCP_LOCK_WAIT_SECONDS": "1",
+        },
+    )
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked = _prepare(blocked_env, tmp_path, "gen-blocked")
+        assert blocked.returncode == 75, (
+            blocked.returncode,
+            blocked.stderr,
+        )
+        assert "is busy" in blocked.stderr, blocked.stderr
+        assert not fresh_home.exists()
+        assert not fresh_root.exists(), list(fresh_root.rglob("*"))
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+
 def test_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrade(
     tmp_path,
 ):

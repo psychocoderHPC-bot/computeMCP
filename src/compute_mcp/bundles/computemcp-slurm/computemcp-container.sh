@@ -2562,12 +2562,15 @@ v2_fakeroot_prepare() {
     # configure/update and build) against a live job using the same private or
     # shared sandbox.  Take the writable lock BEFORE creating or chmodding the
     # environment or host home so a refused prepare leaves a fresh home/clean
-    # home tree untouched.  A job that already owns the lock exports
-    # COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited descriptor open.
+    # home tree untouched.  Also take the shared generation lock before
+    # creating the host home: distinct clients have distinct writable locks
+    # but share the generation, so generation contention must not leave a
+    # fresh home behind either.  A job that already owns the writable lock
+    # exports COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited
+    # descriptor open.
     v2_lock_writable
-    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     v2_lock_generation
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"
     if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
@@ -2696,9 +2699,10 @@ v2_clean_configure() {
         exit 1
     }
     v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
-    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    # Take the shared generation lock before creating the host home so a
+    # refused clean configure leaves a fresh home/clean_home tree untouched.
     v2_lock_generation
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     local EXPECTED SOURCE_DIGEST BASE GENERATION
     EXPECTED="${IMAGE_DIGEST#sha256:}"
     SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")"
