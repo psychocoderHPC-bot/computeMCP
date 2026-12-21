@@ -356,7 +356,7 @@ async def test_exec_forwards_job_id():
     assert body["job_id"] == "J7"
 
 
-async def test_exec_default_timeout_covers_gateway_default():
+async def test_exec_omitted_timeout_leaves_bound_to_gateway():
     from compute_mcp.mcp_server import (
         EXEC_TIMEOUT_PADDING,
         build_server,
@@ -368,12 +368,14 @@ async def test_exec_default_timeout_covers_gateway_default():
         "computeMCP_exec",
         {"target": "hal", "command": "true"},
     )
-    assert client.calls[-1][4] >= 900.0 + EXEC_TIMEOUT_PADDING
+    assert "timeout" not in client.calls[-1][2]
+    assert client.calls[-1][4] is None
 
     await server.call_tool(
         "computeMCP_exec",
         {"target": "hal", "command": "true", "timeout": 120},
     )
+    assert client.calls[-1][2]["timeout"] == 120
     assert client.calls[-1][4] == 120.0 + EXEC_TIMEOUT_PADDING
 
 

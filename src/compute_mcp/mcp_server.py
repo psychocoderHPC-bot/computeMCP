@@ -46,8 +46,6 @@ from .slurm_policy import PolicyError
 
 DEFAULT_TIMEOUT = 60.0
 EXEC_TIMEOUT_PADDING = 30.0
-# Gateway default for POST /v1/exec when the body omits ``timeout``.
-EXEC_DEFAULT_TIMEOUT = 900.0
 # Extra slack on top of a job-wait deadline so the MCP client does not time out
 # before the gateway's bounded wait returns.
 JOB_WAIT_MARGIN = 15.0
@@ -851,7 +849,9 @@ def build_server(client: GatewayClient) -> MCPServer:
           These are exported in the remote shell, so they work even when the
           container sshd does not accept env (AcceptEnv).
         - `stdin`: text piped to the command's standard input.
-        - `timeout`: seconds; use persistent sessions for long-running commands.
+        - `timeout`: seconds; omit it to use the gateway's configured
+          `server.exec_timeout` default. Use persistent sessions for
+          long-running commands.
         - `job_id`: select a specific shared or own job; omit it to use the
           target's current shared job.
         """
@@ -870,8 +870,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             json=payload,
             timeout=(
                 timeout + EXEC_TIMEOUT_PADDING
-                if timeout
-                else EXEC_DEFAULT_TIMEOUT + EXEC_TIMEOUT_PADDING
+                if timeout is not None
+                else None
             ),
         )
 
