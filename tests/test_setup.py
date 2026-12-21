@@ -4356,6 +4356,171 @@ def test_v2_provision_env_rejects_bare_strings_and_bad_entries(
     )
 
 
+def test_v2_provision_env_rejects_control_characters():
+    from compute_mcp.setup import render_v2_queue_block
+
+    for bad in (
+        "line\x00break",
+        "line\rbreak",
+        "line\nbreak",
+        "line\x01break",
+        "line\x1fbreak",
+        "line\x7fbreak",
+        "line\tbreak",
+    ):
+        profile = QueueProfileAnswers(
+            name="gpu",
+            partition="gpu",
+            account="proj",
+            qos="normal",
+            default_environment="dev",
+            environments=(
+                QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+            ),
+            provision_env_login=("ok", bad),
+        )
+        with pytest.raises(ConfigError, match="entries must be"):
+            render_v2_queue_block("rosi", profile)
+
+
+def test_setup_toml_string_escapes_control_characters():
+    from compute_mcp.setup import _toml_str
+
+    for value in ("a\x01b", "a\tb", "a\nb", "a\x7fb", 'q"\\'):
+        parsed = tomllib.loads(f"value = {_toml_str(value)}\n")
+        assert parsed["value"] == value
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"use_site_account": True},
+        {"use_site_qos": True},
+        {"use_site_account": True, "use_site_qos": True},
+    ],
+)
+def test_v2_stub_queue_rejects_site_default_flags(flags):
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="stub", partition="stub", stub=True, **flags
+    )
+    with pytest.raises(ConfigError, match="cannot define account or qos"):
+        render_v2_queue_block("rosi", profile)
+
+
+def test_v2_commented_test_policy_uses_queue_values_and_limits():
+    from compute_mcp.setup import render_v2_queue_block
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="project123",
+        qos="normal",
+        max_nodes=3,
+        max_gpus_per_node=2,
+        max_cpus_per_node=8,
+        max_mem_per_node="12000M",
+        max_time="02:00:00",
+        default_time="00:10:00",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+        limits_gpus_per_node=1,
+        limits_cpus_per_node=6,
+        limits_mem_per_node="10000M",
+    )
+    block = render_v2_queue_block("rosi", profile)
+    for line in (
+        '# accounts = ["project123"]',
+        '# qos = ["normal"]',
+        "# max-nodes = 3",
+        "# max-gpus-per-node = 1",
+        "# max-cpus-per-node = 6",
+        '# max-mem-per-node = "10000M"',
+        '# max-time = "02:00:00"',
+    ):
+        assert line in block
+
+
+def test_v2_commented_test_policy_uses_site_defaults_and_uncomments(tmp_path):
+    queue = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        use_site_account=True,
+        use_site_qos=True,
+        max_nodes=2,
+        max_gpus_per_node=4,
+        max_cpus_per_node=16,
+        max_mem_per_node="32000M",
+        max_time="04:00:00",
+        default_time="00:30:00",
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", image="docker://ubuntu:24.04"),
+        ),
+    )
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        use_slurm=True,
+        node_cpus=16,
+        node_gpus=4,
+        node_memory="32000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=2,
+        sbatch_time="01:00:00",
+        resource_pool="rosi-site",
+        default_queue="gpu",
+        queue_profiles=(queue,),
+        config_version=2,
+    )
+    _write_and_load(tmp_path, answers)
+    target_path = tmp_path / "systems" / "rosi.toml"
+    text = target_path.read_text()
+    for line in (
+        '# accounts = ["@site-default"]',
+        '# qos = ["@site-default"]',
+        "# max-nodes = 2",
+        "# max-gpus-per-node = 4",
+        "# max-cpus-per-node = 16",
+        '# max-mem-per-node = "32000M"',
+        '# max-time = "04:00:00"',
+    ):
+        assert line in text
+
+    test_start = text.index("# [targets.rosi.queues.gpu.test]")
+    test_end = text.index(
+        "[targets.rosi.queues.gpu.environments.dev]", test_start
+    )
+    variant = text[:test_start] + "\n".join(
+        line[2:] if line.startswith("# ") else line
+        for line in text[test_start:test_end].splitlines()
+    ) + "\n\n" + text[test_end:]
+    target_path.write_text(variant)
+    cfg = load_config(tmp_path / "config.toml")
+    test_policy = cfg.policy_snapshot.targets["rosi"].queues["gpu"].test
+    assert test_policy is not None
+    assert test_policy.accounts == ("@site-default",)
+    assert test_policy.qos == ("@site-default",)
+    assert test_policy.max_nodes == 2
+    assert test_policy.max_gpus_per_node == 4
+    assert test_policy.max_cpus_per_node == 16
+    assert test_policy.max_mem_mib_per_node == 32000
+    assert test_policy.max_time_minutes == 240
+
+
 def test_bootstrap_v2_commented_presets_and_grant_uncomment_and_load(tmp_path):
     quiet = lambda *args, **kwargs: None
     config_path = tmp_path / "config.toml"

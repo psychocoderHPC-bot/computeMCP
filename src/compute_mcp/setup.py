@@ -50,6 +50,7 @@ from .config import (
     OPERATOR_TOKEN_NAME,
     ROOT_MODES,
     ROUTE_CONTROLS,
+    SITE_DEFAULT_SENTINEL,
     ConfigError,
     _atomic_write,
     _ensure_include_trailing_comma,
@@ -1020,8 +1021,28 @@ def _expand_local_home(value: str) -> str:
 # Rendering
 # ---------------------------------------------------------------------------
 def _toml_str(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    out = ['"']
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def _toml_array(values: tuple[str, ...]) -> str:
@@ -2019,7 +2040,7 @@ def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
         if (
             not isinstance(value, str)
             or not value
-            or any(ch in value for ch in ("\x00", "\r", "\n"))
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
         ):
             raise ConfigError(f"{what} entries must be non-empty single-line strings")
         rendered.append(value)
@@ -2047,6 +2068,70 @@ def _v2_queue_node_shape_hints(profile: QueueProfileAnswers) -> tuple[int, int]:
     if profile.limits_gpus_per_node is not None:
         node_gpus = min(node_gpus, profile.limits_gpus_per_node)
     return node_cpus, node_gpus
+
+
+def _v2_queue_effective_memory_mib(
+    alias: str, profile: QueueProfileAnswers
+) -> int:
+    """Return the effective queue memory ceiling hint in MiB."""
+    node_memory = (
+        profile.node_memory
+        if profile.node_memory is not None
+        else profile.max_mem_per_node
+    )
+    memory_mib = parse_memory_mib_exact(
+        node_memory if node_memory is not None else "64000M",
+        where=f"queue {alias!r} test max-mem-per-node hint",
+    )
+    if profile.limits_mem_per_node is not None:
+        limit_mib = parse_memory_mib_exact(
+            profile.limits_mem_per_node,
+            where=f"queue {alias!r} limits.mem-per-node",
+        )
+        memory_mib = min(memory_mib, limit_mib)
+    return memory_mib
+
+
+def _v2_queue_test_policy_comments(
+    target: str, alias: str, profile: QueueProfileAnswers
+) -> list[str]:
+    """Commented test policy derived from the queue association and limits."""
+    account = (
+        SITE_DEFAULT_SENTINEL
+        if profile.use_site_account
+        else profile.account
+    )
+    qos = (
+        SITE_DEFAULT_SENTINEL
+        if profile.use_site_qos
+        else profile.qos
+    )
+    if account is None or qos is None:
+        raise ConfigError(
+            f"queue {alias!r} requires account or use-site-account and "
+            "qos or use-site-qos"
+        )
+    node_cpus, node_gpus = _v2_queue_node_shape_hints(profile)
+    memory_mib = _v2_queue_effective_memory_mib(alias, profile)
+    max_nodes = _validate_positive_int(
+        profile.max_nodes, f"queue {alias!r} test max-nodes hint"
+    )
+    pair = (
+        f"pairs = [{{ account = {_toml_str(account)}, "
+        f"qos = {_toml_str(qos)} }}]"
+    )
+    return [
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]",
+        f"# accounts = {_toml_array((account,))}  # or {pair}",
+        f"# qos = {_toml_array((qos,))}  # required with accounts; never mix accounts/qos with pairs",
+        f"# max-nodes = {max_nodes}",
+        f"# max-gpus-per-node = {node_gpus}",
+        f"# max-cpus-per-node = {node_cpus}",
+        f"# max-mem-per-node = {_toml_str(f'{memory_mib}M')}",
+        f"# max-time = {_toml_str(profile.max_time)}",
+        "# max-attempts-per-draft = 5",
+        "# min-interval-seconds = 15",
+    ]
 
 
 def _v2_queue_allocation_optionals(
@@ -2105,7 +2190,12 @@ def render_v2_queue_block(
                 f"stub queue {alias!r} cannot define environments, "
                 "default-environment, provision-env, node or allocation"
             )
-        if profile.account is not None or profile.qos is not None:
+        if (
+            profile.account is not None
+            or profile.qos is not None
+            or profile.use_site_account
+            or profile.use_site_qos
+        ):
             raise ConfigError(
                 f"stub queue {alias!r} cannot define account or qos"
             )
@@ -2376,16 +2466,7 @@ def render_v2_queue_block(
         lines += [
             "",
             "# Optional bounded queue-local test policy (comments only):",
-            f"# [{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]",
-            '# accounts = ["proj"]  # or pairs = [{ account = "proj", qos = "normal" }]',
-            '# qos = ["normal"]  # required with accounts; never mix accounts/qos with pairs',
-            "# max-nodes = 1",
-            "# max-gpus-per-node = 1",
-            "# max-cpus-per-node = 24",
-            '# max-mem-per-node = "64000M"',
-            '# max-time = "00:10:00"',
-            "# max-attempts-per-draft = 5",
-            "# min-interval-seconds = 15",
+            *_v2_queue_test_policy_comments(target, alias, profile),
         ]
     for env in environments:
         lines.append("")
