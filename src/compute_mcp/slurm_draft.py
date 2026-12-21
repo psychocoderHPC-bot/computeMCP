@@ -3639,6 +3639,24 @@ def _sanitize_diagnostics(
     return tuple(unique), estimated_start, estimate_status
 
 
+_PARSERLESS_TRANSPORT_STATUSES = frozenset(
+    {"timeout", "unavailable", "unsupported", "truncated"}
+)
+#: Bundle-local rejection sentinel used for outcomes produced before a helper
+#: parser ran (route failures, malformed responses, rejected payloads).
+_TRANSPORT_PARSER_VERSION = "transport"
+
+
+def _is_transport_local_outcome(*, status: str, parser_version: object) -> bool:
+    """Non-ok transport outcomes carry no sbatch parser output to attest."""
+    if parser_version == _TRANSPORT_PARSER_VERSION and status != "ok":
+        return True
+    return (
+        parser_version in (None, "")
+        and status in _PARSERLESS_TRANSPORT_STATUSES
+    )
+
+
 def _map_remote_result(
     result: object,
     *,
@@ -3646,17 +3664,21 @@ def _map_remote_result(
     now: float,
     expected_parser_version: str | None = None,
 ) -> SchedulerTestResult:
+    status_raw = _json_attr(result, "status", None)
+    status = status_raw if isinstance(status_raw, str) else "inconclusive"
     if expected_parser_version is not None:
         parser_version = _json_attr(result, "parser_version", None)
-        if parser_version != expected_parser_version:
+        if parser_version != expected_parser_version and not (
+            _is_transport_local_outcome(
+                status=status, parser_version=parser_version
+            )
+        ):
             return _test_result_from_code(
                 status="unsupported",
                 plan_digest=plan_digest,
                 now=now,
                 code="unsupported_capability",
             )
-    status_raw = _json_attr(result, "status", None)
-    status = status_raw if isinstance(status_raw, str) else "inconclusive"
     diagnostics, estimated_start, estimate_status = _sanitize_diagnostics(
         result, plan_digest=plan_digest
     )
@@ -4907,16 +4929,28 @@ class SlurmDraftService:
                 else:
                     outcome = test_only(target_config, request)
             else:
-                return {"status": "unsupported", "code": "unsupported_operation"}
+                return {
+                    "status": "unsupported",
+                    "code": "unsupported_operation",
+                    "parser_version": _TRANSPORT_PARSER_VERSION,
+                }
             if inspectlib.isawaitable(outcome):
                 outcome = await asyncio.wait_for(
                     outcome, timeout=float(timeout_s) + float(grace)
                 )
             return outcome
         except asyncio.TimeoutError:
-            return {"status": "timeout", "code": "timeout"}
+            return {
+                "status": "timeout",
+                "code": "timeout",
+                "parser_version": _TRANSPORT_PARSER_VERSION,
+            }
         except Exception:
-            return {"status": "unavailable", "code": "transport_unavailable"}
+            return {
+                "status": "unavailable",
+                "code": "transport_unavailable",
+                "parser_version": _TRANSPORT_PARSER_VERSION,
+            }
 
     # -- public service operations ----------------------------------------
 
