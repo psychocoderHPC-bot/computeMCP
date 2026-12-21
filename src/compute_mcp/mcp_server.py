@@ -1228,6 +1228,10 @@ def build_server(client: GatewayClient) -> MCPServer:
             json=body,
         )
         nodes = result.get("nodes") if isinstance(result, dict) else None
+        if isinstance(result, dict) and nodes is None:
+            resources = result.get("resources")
+            if isinstance(resources, dict):
+                nodes = resources.get("nodes")
         return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()

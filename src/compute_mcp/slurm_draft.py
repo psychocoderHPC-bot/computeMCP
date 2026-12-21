@@ -306,9 +306,11 @@ class DraftRevision:
     status: Literal["complete", "incomplete", "expired", "revoked"]
     tested_shapes: tuple[str, ...] = ()
     unresolved: tuple[str, ...] = ()
+    nodes: int | None = None
+    resources: Mapping[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "draft_id": self.draft_id,
             "revision": self.revision,
             "expires_at": self.expires_at,
@@ -324,6 +326,11 @@ class DraftRevision:
             "tested_shapes": list(self.tested_shapes),
             "unresolved": list(self.unresolved),
         }
+        if self.nodes is not None:
+            payload["nodes"] = self.nodes
+        if self.resources is not None:
+            payload["resources"] = dict(self.resources)
+        return payload
 
 
 def _normalize_estimated_start(value: object) -> int | None:
@@ -357,6 +364,8 @@ class SchedulerTestResult:
     submitted: Literal[False] = False
     resources_allocated: Literal[False] = False
     authorization_guaranteed: Literal[False] = False
+    nodes: int | None = None
+    resources: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if self.status not in (
@@ -391,7 +400,7 @@ class SchedulerTestResult:
             )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "status": self.status,
             "policy_valid": bool(self.policy_valid),
             "submitted": False,
@@ -403,6 +412,11 @@ class SchedulerTestResult:
             "plan_digest": self.plan_digest,
             "diagnostics": [dict(entry) for entry in self.diagnostics],
         }
+        if self.nodes is not None:
+            payload["nodes"] = self.nodes
+        if self.resources is not None:
+            payload["resources"] = dict(self.resources)
+        return payload
 
 
 class InstallerError(Exception):
@@ -2227,6 +2241,24 @@ def _shape_label(plan: EffectivePlan) -> str:
     )
 
 
+def _resolved_resources(plan: EffectivePlan | None) -> dict[str, int] | None:
+    """Sanitized resource vector of a resolved effective plan."""
+    if plan is None:
+        return None
+    resources = getattr(plan, "resources", None)
+    if resources is None:
+        return None
+    values: dict[str, int] = {}
+    for attr in ("nodes", "gpus", "cpus", "memory_mib"):
+        raw = getattr(resources, attr, None)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            return None
+        values[attr] = raw
+    if values["nodes"] <= 0:
+        return None
+    return values
+
+
 def _is_gpu_representation_rejection(evidence: Mapping[str, object] | None) -> bool:
     if not isinstance(evidence, Mapping):
         return False
@@ -3645,6 +3677,7 @@ def _map_remote_result(
     plan_digest: str,
     now: float,
     expected_parser_version: str | None = None,
+    resources: Mapping[str, object] | None = None,
 ) -> SchedulerTestResult:
     if expected_parser_version is not None:
         parser_version = _json_attr(result, "parser_version", None)
@@ -3654,6 +3687,7 @@ def _map_remote_result(
                 plan_digest=plan_digest,
                 now=now,
                 code="unsupported_capability",
+                resources=resources,
             )
     status_raw = _json_attr(result, "status", None)
     status = status_raw if isinstance(status_raw, str) else "inconclusive"
@@ -3680,7 +3714,18 @@ def _map_remote_result(
         diagnostics=diagnostics,
         estimated_start=estimated_start,
         estimate_status=estimate_status,
+        nodes=_resource_nodes(resources),
+        resources=resources,
     )
+
+
+def _resource_nodes(resources: Mapping[str, object] | None) -> int | None:
+    if not isinstance(resources, Mapping):
+        return None
+    nodes = resources.get("nodes")
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 0:
+        return None
+    return nodes
 
 
 def _test_result_evidence(result: SchedulerTestResult) -> dict[str, object]:
@@ -3708,6 +3753,7 @@ def _test_result_from_code(
     plan_digest: str,
     now: float,
     code: str,
+    resources: Mapping[str, object] | None = None,
 ) -> SchedulerTestResult:
     return SchedulerTestResult(
         status=status,
@@ -3715,6 +3761,8 @@ def _test_result_from_code(
         tested_at=_iso(now),
         plan_digest=plan_digest,
         diagnostics=(MappingProxyType({"code": code}),),
+        nodes=_resource_nodes(resources),
+        resources=resources,
     )
 
 
@@ -4794,6 +4842,20 @@ class SlurmDraftService:
             tested_shapes=tested,
             full_operator=full_operator and not redact,
         )
+        raw_resources = rev.get("resolved_resources")
+        resolved_resources: Mapping[str, object] | None = None
+        if isinstance(raw_resources, Mapping):
+            nodes = raw_resources.get("nodes")
+            if (
+                not isinstance(nodes, bool)
+                and isinstance(nodes, int)
+                and nodes > 0
+            ):
+                resolved_resources = {
+                    str(key): value
+                    for key, value in raw_resources.items()
+                    if isinstance(value, int) and not isinstance(value, bool)
+                }
         return DraftRevision(
             draft_id=str(record["draft_id"]),
             revision=int(rev["revision"]),
@@ -4809,6 +4871,8 @@ class SlurmDraftService:
             status=status,  # type: ignore[arg-type]
             tested_shapes=tested,
             unresolved=artifacts.unresolved,
+            nodes=_resource_nodes(resolved_resources),
+            resources=resolved_resources,
         )
 
     # -- request builders / transport -------------------------------------
@@ -5472,6 +5536,7 @@ class SlurmDraftService:
                 "digest_payload": context["digest_payload"],
                 "render": context,
                 "spec": context["spec"],
+                "resolved_resources": _resolved_resources(preview_plan),
                 "status": status_base,
                 "blocking_unresolved": blocking,
                 "operator_unresolved": operator_resolved,
@@ -5958,6 +6023,7 @@ class SlurmDraftService:
             mode="test",
             **plan_kwargs,
         )
+        plan_resources = _resolved_resources(plan)
         rendered = plan.rendered
         transport = self._transport_for()
         if transport is None:
@@ -5972,6 +6038,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="operator_action_required",
+                resources=plan_resources,
             )
         allowed, expected_parser = await _capability_allows_test_async(
             transport,
@@ -5998,6 +6065,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="unsupported_capability",
+                resources=plan_resources,
             )
 
         defaults = self._draft_defaults(snapshot)
@@ -6106,6 +6174,7 @@ class SlurmDraftService:
             plan_digest=plan.plan_digest,
             now=when,
             expected_parser_version=expected_parser,
+            resources=plan_resources,
         )
         if mapped.status == "passed":
             try:
@@ -6127,6 +6196,7 @@ class SlurmDraftService:
                         plan_digest=plan.plan_digest,
                         now=when,
                         code="round_trip_mismatch",
+                        resources=plan_resources,
                     )
             except PolicyError:
                 mapped = _test_result_from_code(
@@ -6134,6 +6204,7 @@ class SlurmDraftService:
                     plan_digest=plan.plan_digest,
                     now=when,
                     code="round_trip_failed",
+                    resources=plan_resources,
                 )
         evidence = _test_result_evidence(mapped)
         with self._store.locked():
@@ -6208,6 +6279,7 @@ class SlurmDraftService:
             ),
             mode="test",
         )
+        plan_resources = _resolved_resources(plan)
         target_policy = _target_policy_for(snapshot, target)
         profile = target_policy.queues.get(plan.queue)
         if profile is None:
@@ -6230,6 +6302,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="operator_action_required",
+                resources=plan_resources,
             )
         allowed, expected_parser = await _capability_allows_test_async(
             transport,
@@ -6242,6 +6315,7 @@ class SlurmDraftService:
                 plan_digest=plan.plan_digest,
                 now=when,
                 code="unsupported_capability",
+                resources=plan_resources,
             )
         defaults = self._draft_defaults(snapshot)
         attempt_limit, min_interval = _effective_test_limits(
@@ -6331,6 +6405,7 @@ class SlurmDraftService:
             plan_digest=plan.plan_digest,
             now=when,
             expected_parser_version=expected_parser,
+            resources=plan_resources,
         )
 
     def render_installer_artifacts(
