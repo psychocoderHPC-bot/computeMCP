@@ -40,7 +40,12 @@ def is_v2_client_config(client: ClientConfig) -> bool:
 
 
 def hash_token(token: str) -> str:
-    return TOKEN_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()
+    try:
+        encoded = token.encode("utf-8")
+    except UnicodeEncodeError:
+        # HTTP header decoding with surrogateescape can yield lone surrogates.
+        raise AuthError("invalid token") from None
+    return TOKEN_PREFIX + hashlib.sha256(encoded).hexdigest()
 
 
 def new_token(nbytes: int = 32) -> str:
@@ -278,7 +283,12 @@ class Authenticator:
         parts = header.split(None, 1)
         if len(parts) != 2 or parts[0].lower() != "bearer":
             raise AuthError("expected 'Bearer <token>'")
-        client = self._lookup(parts[1].strip())
+        token = parts[1].strip()
+        try:
+            token.encode("utf-8")
+        except UnicodeEncodeError:
+            raise AuthError("invalid token") from None
+        client = self._lookup(token)
         if client is None:
             raise AuthError("invalid token")
         return Client(
