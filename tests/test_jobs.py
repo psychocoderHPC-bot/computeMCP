@@ -335,6 +335,39 @@ def test_lock_stale_by_dead_pid_and_remote_expired_lease(tmp_path):
     acquired.release()
 
 
+def test_lock_oversized_pid_is_stale_without_overflow(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    for oversized in (2**31, 2**63, 10**100):
+        assert jobs._pid_alive(oversized) is False
+        lock_path.write_text(
+            json.dumps(_lock_payload(pid=oversized, start_ticks=None)),
+            encoding="utf-8",
+        )
+        assert store.lock_is_stale(job_id) is True
+        acquired = store.acquire_lock(job_id, timeout=0.5)
+        acquired.release()
+
+
+def test_proc_start_ticks_tolerates_non_ascii_comm(monkeypatch):
+    stat_line = (
+        b"4242 (caf\xc3\xa9\xff) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 "
+        b"12345 21 22\n"
+    )
+    target = jobs.Path("/proc/4242/stat")
+    original_read_bytes = jobs.Path.read_bytes
+
+    def fake_read_bytes(self):
+        if self == target:
+            return stat_line
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(jobs.Path, "read_bytes", fake_read_bytes)
+    assert jobs._proc_start_ticks(4242) == 12345
+
+
 def test_lock_live_local_pid_not_stale_after_lease_expiry(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()

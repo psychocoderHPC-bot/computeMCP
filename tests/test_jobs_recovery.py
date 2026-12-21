@@ -2035,6 +2035,7 @@ def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
     "branch",
     [
         "dead_pid",
+        "oversized_pid",
         "changed_start_ticks",
         "boot_id",
         "remote_lease_expired",
@@ -2076,6 +2077,8 @@ def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
         lease = dict(submission["dispatch_lease"])
         if branch == "dead_pid":
             lease["pid"] = 2_000_000_000
+        elif branch == "oversized_pid":
+            lease["pid"] = 2**63
         elif branch == "changed_start_ticks":
             assert isinstance(lease.get("start_ticks"), int)
             lease["start_ticks"] = lease["start_ticks"] + 1

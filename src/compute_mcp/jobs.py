@@ -2991,9 +2991,13 @@ def _boot_id() -> str:
 def _proc_start_ticks(pid: int) -> int | None:
     """Return field 22 (starttime) from ``/proc/<pid>/stat`` when available."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
+    # The process comm field is user-controlled and may contain non-ASCII
+    # bytes; decoding with replacement keeps numeric fields parseable without
+    # aborting lock staleness detection.
+    text = raw.decode("ascii", errors="replace")
     try:
         tail = text.rsplit(")", 1)[1].split()
         # tail[0] is field 3 (state); starttime is field 22.
@@ -3003,7 +3007,12 @@ def _proc_start_ticks(pid: int) -> int | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or pid > 2**31 - 1
+    ):
         return False
     try:
         os.kill(pid, 0)
@@ -3011,7 +3020,7 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 
