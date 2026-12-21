@@ -1801,12 +1801,12 @@ async def _run(args: argparse.Namespace) -> int:
                 config, target, command=cmd,
                 client_id=getattr(args, "client", None),
             )
-            overrides = _parse_overrides(getattr(args, "overrides", None))
             if getattr(args, "dry_run", False):
                 # A dry-run must never open the route; reuse the preview path.
+                # target-open ignores --set overrides in both preview and open.
                 body = await control.request(
                     "POST", f"/v1/targets/{_quote_path(target)}/preview",
-                    json_body=_target_body(None, overrides),
+                    json_body=_target_body(None, None),
                     timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)

@@ -1150,6 +1150,26 @@ async def test_control_target_open_dry_run_uses_preview(monkeypatch):
     assert calls == [("POST", "/v1/targets/hal/preview", None)]
 
 
+async def test_control_target_open_dry_run_ignores_set_overrides(monkeypatch):
+    preview = {"target": "hal", "connected": False, "planned": {"plan": {}}}
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-open", "hal", "--dry-run", "--set", "nodes=2"],
+        preview,
+    )
+    assert calls == [("POST", "/v1/targets/hal/preview", None)]
+
+
+async def test_control_target_open_dry_run_ignores_malformed_set(monkeypatch):
+    preview = {"target": "hal", "connected": False, "planned": {"plan": {}}}
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-open", "hal", "--dry-run", "--set", "bogus"],
+        preview,
+    )
+    assert calls == [("POST", "/v1/targets/hal/preview", None)]
+
+
 async def test_control_preview_renders_design_fields(monkeypatch, capsys):
     preview = {
         "target": "hal",
