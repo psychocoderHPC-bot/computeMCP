@@ -131,6 +131,7 @@ _MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _JOB_SCRIPT_MARKER = (
     'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"'
 )
+_SCRIPT_DIRECTIVES = ("#SBATCH", "#PBS", "#BSUB")
 _SETTINGS_PATH_SUFFIX = ".settings"
 #: Fields a queue-local environment (and the reusable recipe it may inherit)
 #: may set.  Nothing that owns scheduler authority, host hooks or trust policy
@@ -6142,7 +6143,7 @@ def _validate_script(script: bytes | None) -> None:
     for line in text.splitlines():
         stripped = line.lstrip()
         upper = stripped[:8].upper()
-        if upper.startswith(("#SBATCH", "#PBS", "#BSUB")):
+        if upper.startswith(_SCRIPT_DIRECTIVES):
             raise PlanInvalid(
                 "sbatch script must not contain scheduler directives "
                 "(#SBATCH/#PBS/#BSUB)"
@@ -6999,7 +7000,7 @@ def verify_preset_locks(
     if _matches(srun_items, "partition"):
         mismatch("queue" if queue_lock is not None else "target")
     if _matches(srun_items, "qos"):
-        mismatch("target")
+        mismatch(queue_path)
     srun_account_matches = _matches(srun_items, "account")
     if srun_account_matches:
         if (
@@ -7022,11 +7023,13 @@ def verify_preset_locks(
             raise PresetLocked("target", "planner_mismatch") from exc
         for line in script_text.splitlines():
             stripped = line.lstrip()
-            if stripped.startswith("#SBATCH"):
-                tokens = stripped[len("#SBATCH"):].split()
-                raise PresetLocked(
-                    _script_lock_path(tokens, locks), "planner_mismatch"
-                )
+            upper = stripped[:8].upper()
+            for directive in _SCRIPT_DIRECTIVES:
+                if upper.startswith(directive):
+                    tokens = stripped[len(directive):].split()
+                    raise PresetLocked(
+                        _script_lock_path(tokens, locks), "planner_mismatch"
+                    )
     return None
 
 
