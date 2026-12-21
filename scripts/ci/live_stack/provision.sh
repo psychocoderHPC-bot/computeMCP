@@ -37,7 +37,8 @@ ROUTE_HOME="$(getent passwd "$ROUTE_USER" | cut -d: -f6)"
 [ -n "$ROUTE_HOME" ] && [ -d "$ROUTE_HOME" ] || die "route user ${ROUTE_USER} has no home directory"
 log "route user: ${ROUTE_USER} (${ROUTE_HOME})"
 
-install -d -m 0755 "$LIVE_LOGS" "$LIVE_ROOT"
+install -d -m 0777 "$LIVE_LOGS"
+install -d -m 0755 "$LIVE_ROOT"
 exec > >(tee -a "${LIVE_LOGS}/provision.log") 2>&1
 
 log "installing base packages"
@@ -48,6 +49,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     openssl \
     openssh-server \
     openssh-client \
+    procps \
     munge \
     slurm-wlm \
     python3
@@ -129,8 +131,12 @@ sudo install -d -o slurm -g slurm -m 0700 "$LIVE_SLURM/slurmctld"
 sudo install -d -o root -g root -m 0755 "$LIVE_SLURM/slurmd"
 sudo install -d -o slurm -g slurm -m 0700 "$LIVE_SLURM/state-slurmctld"
 sudo install -d -o root -g root -m 0755 "$LIVE_SLURM/spool-slurmd"
-sudo install -d -m 0755 "$LIVE_LOGS"
+sudo install -d -m 0777 "$LIVE_LOGS"
 sudo chown "$ROUTE_USER:$(id -gn "$ROUTE_USER")" "$LIVE_LOGS" "$LIVE_ROOT"
+# Slurm daemons drop to slurm/root and chdir/log under LIVE_LOGS; keep the
+# ephemeral log directory traversable and writable by all daemons while
+# state/config directories remain private (0700/0600).
+sudo chmod 0777 "$LIVE_LOGS"
 
 log "generating ed25519 route and container keys"
 sudo rm -f \
@@ -200,7 +206,7 @@ chmod 600 "${LIVE_SSH}/client/ssh_config"
 sudo mkdir -p /run/sshd
 sudo /usr/sbin/sshd -t -f "$LIVE_SSH/sshd_config"
 sudo /usr/sbin/sshd -f "$LIVE_SSH/sshd_config" -E "${LIVE_LOGS}/sshd.log"
-wait_for_pid "$LIVE_SSH/sshd.pid" 20 || die "route sshd did not start"
+wait_for_pid_sudo "$LIVE_SSH/sshd.pid" 20 || die "route sshd did not start"
 route_probe="$(ssh -F "${LIVE_SSH}/client/ssh_config" \
     -o BatchMode=yes -o ConnectTimeout=10 \
     cmcp-live-route 'id -un')"
@@ -265,11 +271,45 @@ sudo chown slurm:slurm "${LIVE_LOGS}/slurmctld.log"
 sudo chown root:root "${LIVE_LOGS}/slurmd.log"
 sudo chmod 0644 "${LIVE_LOGS}/slurmctld.log" "${LIVE_LOGS}/slurmd.log"
 
-log "starting slurmctld and slurmd"
-sudo /usr/sbin/slurmctld -f "$SLURM_CONF"
-wait_for_pid "${LIVE_SLURM}/slurmctld/slurmctld.pid" 20 || die "slurmctld did not start (see ${LIVE_LOGS}/slurmctld.log)"
-sudo /usr/sbin/slurmd -f "$SLURM_CONF"
-wait_for_pid "${LIVE_SLURM}/slurmd/slurmd.pid" 20 || die "slurmd did not start (see ${LIVE_LOGS}/slurmd.log)"
+SLURMCTLD_PID="${LIVE_SLURM}/slurmctld/slurmctld.pid"
+SLURMD_PID="${LIVE_SLURM}/slurmd/slurmd.pid"
+grep -qx "SlurmctldPidFile=${SLURMCTLD_PID}" "$SLURM_CONF" \
+    || die "rendered ${SLURM_CONF} does not match SlurmctldPidFile=${SLURMCTLD_PID}"
+grep -qx "SlurmdPidFile=${SLURMD_PID}" "$SLURM_CONF" \
+    || die "rendered ${SLURM_CONF} does not match SlurmdPidFile=${SLURMD_PID}"
+log "Slurm pidfiles: slurmctld=${SLURMCTLD_PID} slurmd=${SLURMD_PID}"
+log "Slurm logs: slurmctld=${LIVE_LOGS}/slurmctld.log slurmd=${LIVE_LOGS}/slurmd.log"
+
+sudo -u "$SLURM_USER" test -w "$(dirname "$SLURMCTLD_PID")" \
+    || die "slurmctld pid directory is not writable by ${SLURM_USER}"
+sudo test -w "$(dirname "$SLURMD_PID")" \
+    || die "slurmd pid directory is not writable by root"
+sudo -u "$SLURM_USER" test -w "$LIVE_SLURM/state-slurmctld" \
+    || die "Slurm state directory is not writable by ${SLURM_USER}"
+sudo test -w "$LIVE_SLURM/spool-slurmd" \
+    || die "Slurmd spool directory is not writable by root"
+sudo -u "$SLURM_USER" test -w "${LIVE_LOGS}/slurmctld.log" \
+    || die "slurmctld log is not writable by ${SLURM_USER}"
+sudo test -w "${LIVE_LOGS}/slurmd.log" \
+    || die "slurmd log is not writable by root"
+
+log "starting slurmctld (config=${SLURM_CONF}, pidfile=${SLURMCTLD_PID})"
+if ! sudo /usr/sbin/slurmctld -f "$SLURM_CONF"; then
+    sudo tail -n 80 "${LIVE_LOGS}/slurmctld.log" 2>&1 || true
+    die "slurmctld failed to launch"
+fi
+wait_for_daemon "slurmctld" "$SLURMCTLD_PID" \
+    "/usr/sbin/slurmctld -f ${SLURM_CONF}" "${LIVE_LOGS}/slurmctld.log" 30 \
+    || die "slurmctld did not start (see ${LIVE_LOGS}/slurmctld.log)"
+
+log "starting slurmd (config=${SLURM_CONF}, pidfile=${SLURMD_PID})"
+if ! sudo /usr/sbin/slurmd -f "$SLURM_CONF"; then
+    sudo tail -n 80 "${LIVE_LOGS}/slurmd.log" 2>&1 || true
+    die "slurmd failed to launch"
+fi
+wait_for_daemon "slurmd" "$SLURMD_PID" \
+    "/usr/sbin/slurmd -f ${SLURM_CONF}" "${LIVE_LOGS}/slurmd.log" 30 \
+    || die "slurmd did not start (see ${LIVE_LOGS}/slurmd.log)"
 
 slurm_ready=0
 for _ in $(seq 1 120); do

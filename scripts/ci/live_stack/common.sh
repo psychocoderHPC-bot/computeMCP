@@ -103,6 +103,62 @@ wait_for_pid() {
     done
 }
 
+wait_for_pid_sudo() {
+    local pidfile="$1"
+    local timeout="${2:-20}"
+    local deadline=$((SECONDS + timeout))
+    while ! sudo test -s "$pidfile"; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+wait_for_daemon() {
+    local label="$1"
+    local pidfile="$2"
+    local process_pattern="$3"
+    local logfile="$4"
+    local timeout="${5:-30}"
+    local deadline=$((SECONDS + timeout))
+    local pid=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if sudo test -s "$pidfile"; then
+            pid="$(sudo head -n 1 "$pidfile" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ "$pid" =~ ^[0-9]+$ ]] && sudo kill -0 "$pid" 2>/dev/null; then
+                log "${label} started (pid ${pid}, pidfile ${pidfile})"
+                return 0
+            fi
+        fi
+        sleep 0.2
+    done
+    if sudo test -s "$pidfile"; then
+        pid="$(sudo head -n 1 "$pidfile" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$pid" =~ ^[0-9]+$ ]] && sudo kill -0 "$pid" 2>/dev/null; then
+            log "${label} started (pid ${pid}, pidfile ${pidfile})"
+            return 0
+        fi
+    fi
+    if command -v pgrep >/dev/null 2>&1 &&
+        sudo pgrep -f -- "$process_pattern" >/dev/null 2>&1; then
+        log "WARNING: ${label} process is running but pidfile ${pidfile} was not observed; continuing"
+        return 0
+    fi
+    log "ERROR: ${label} did not start; expected pidfile ${pidfile}"
+    sudo ls -la "$(dirname "$pidfile")" 2>&1 || true
+    if sudo test -s "$pidfile"; then
+        sudo head -n 3 "$pidfile" 2>&1 || true
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        sudo pgrep -af -- "$process_pattern" 2>&1 || true
+    fi
+    if [ -n "$logfile" ]; then
+        sudo tail -n 80 "$logfile" 2>&1 || true
+    fi
+    return 1
+}
+
 stop_pidfile() {
     local pidfile="$1"
     if [ -s "$pidfile" ]; then
