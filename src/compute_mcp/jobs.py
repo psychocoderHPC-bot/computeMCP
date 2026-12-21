@@ -5544,14 +5544,20 @@ class JobStore:
                 record.resolved_slurm_job_ids = tuple(
                     item for item in all_ids if item in resolved
                 )
-                record.state = SUBMISSION_UNKNOWN
+                if record.state == STOPPING:
+                    # A conflicting ack must not clobber an explicit stop:
+                    # keep STOPPING/CANCELLING so reconciliation can only
+                    # release it through authoritative terminal evidence.
+                    record.scheduler_state = "CANCELLING"
+                else:
+                    record.state = SUBMISSION_UNKNOWN
+                    record.scheduler_state = None
+                    record.scheduler_status = None
+                    record.scheduler_code = None
                 record.charged = True
                 record.uncertainty_code = "scheduler_id_conflict"
                 record.terminal_reason = None
                 record.terminal_at = None
-                record.scheduler_state = None
-                record.scheduler_status = None
-                record.scheduler_code = None
                 record.updated_at = when
                 record.revision += 1
                 scheduler_payload = {
