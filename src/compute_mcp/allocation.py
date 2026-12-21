@@ -87,28 +87,6 @@ _OVERRIDE_TO_FIELD = {
     "mem-per-node": "memory-per-node",
 }
 
-# Digit sequence followed by a unit: one of K/M/G/T (case-insensitive), with
-# an optional 'i' (binary magnification) and optional trailing 'B'.  Slurm
-# treats a bare letter equivalently to its binary form (M == MiB == 1 MiB,
-# G == GiB == 1024 MiB, etc.), so 'i' is presentational; the unit table
-# below gives the multiplier relative to MiB.
-# Unit grammar (standard Slurm memory units, case-insensitive):
-#   bare letter K/M/G/T               -> 1 KiB / 1 MiB / 1 GiB / 1 TiB
-#   letter + i                        -> same as bare (e.g. K == Ki)
-#   letter + i + B                    -> same as bare (e.g. KiB == K)
-#   bare M + B (MB)                   -> 1 MiB (= M)
-# The 'i' is a binary-interpretation marker; a bare letter is equivalent to
-# its binary form in Slurm's memory units. The multiplier table below is
-# indexed by the first character lower-cased; the unit never changes the
-# magnitude, only the label.
-_MEMORY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([KkGgTt][iI]?(?:[Bb])?|[Mm][iI]?[Bb]?)$")
-_MEMORY_MULT = {
-    "k": 1 / 1024,
-    "m": 1.0,
-    "g": 1024.0,
-    "t": 1024.0 * 1024.0,
-}
-
 #: Manual option names that conflict with an enabled ``gpus-per-node`` mapping
 #: in the same stage: the total/other GPU request forms plus the per-node
 #: spellings, which duplicate the same resource family.  (A mixed GRES value
@@ -116,8 +94,13 @@ _MEMORY_MULT = {
 #: covers it.)
 _GPU_CONFLICT_KEYS = ("gres", "gpus", "gpus-per-task", "gpus-per-node")
 
+#: Manual option names in the CPU request family.  They are alternative
+#: spellings of the same scheduler resource and must not be combined with each
+#: other or with an enabled ``cpus-per-node`` mapping.
+_CPU_CONFLICT_KEYS = ("cpus-per-task", "cpus-per-node", "cpus-per-gpu")
+
 #: Manual option names conflicting with an enabled ``memory-per-node`` mapping
-#: (the design's resource-family rule, including the alternative form).
+#: (the design's resource-family rule, including the alternative forms).
 _MEMORY_CONFLICT_KEYS = ("mem", "mem-per-cpu", "mem-per-gpu")
 
 #: Manual option names conflicting with an enabled ``nodes`` mapping.
@@ -141,7 +124,7 @@ _DEFAULT_ORDER = (
 _DEFAULT_OWNER_KEYS: dict[str, tuple[str, ...]] = {
     "nodes": _NODES_CONFLICT_KEYS,
     "gpus-per-node": _GPU_CONFLICT_KEYS,
-    "cpus-per-node": ("cpus-per-task", "cpus-per-node", "cpus-per-gpu"),
+    "cpus-per-node": _CPU_CONFLICT_KEYS,
     "memory-per-node": _MEMORY_CONFLICT_KEYS,
     "exclusive": ("exclusive",),
 }
@@ -180,54 +163,26 @@ class ResolvedPlan:
 
 
 def parse_memory_mib(value: str | int, *, where: str = "memory") -> int:
-    """Parse a memory quantity into whole MiB.
+    """Parse a memory quantity into whole MiB without rounding.
 
     See the module docstring for the unit semantics.  ``int`` inputs are taken
     as plain MiB (TOML has no unit literals, so a bare integer is MiB by
     convention); strings require an explicit unit from K/M/G/T with optional
-    ``i``.
+    ``i``/``B``.  Fractional quantities are evaluated exactly as rationals and
+    must resolve to an integral number of MiB within the policy range.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        raise ConfigError(
-            f"{where} must be a memory quantity string (e.g. '378000M')"
-        )
-    if isinstance(value, int):
-        if value <= 0:
-            raise ConfigError(f"{where} must be a positive memory quantity")
-        return value
-    match = _MEMORY_RE.match(value.strip())
-    if match is None:
-        raise ConfigError(
-            f"{where} must look like '<number><unit>' with unit K/M/G/T and "
-            f"optional i, e.g. '100G', '378000M', '200GiB' (got {value!r})"
-        )
-    number, unit = match.groups()
-    mult = _MEMORY_MULT[unit[0].lower()]
-    # Exact integer arithmetic for whole numbers (Python ints are arbitrary
-    # precision, so 378000 * 1024 ** 2 is exact for any practical value);
-    # floats only for the optional fractional part.
-    if "." in number:
-        scaled = int(round(float(number) * mult))
-    else:
-        whole = int(number)
-        if mult == 1.0:
-            scaled = whole
-        elif mult == 1024.0:
-            scaled = whole * 1024
-        elif mult == 1024.0 * 1024.0:
-            scaled = whole * (1024 * 1024)
-        else:  # 1/1024 (K)
-            scaled = whole // 1024  # truncates: no fractional MiB below 1 MiB
-    if scaled <= 0:
-        raise ConfigError(
-            f"{where} must resolve to at least 1 MiB (got {value!r} = {scaled} MiB)"
-        )
-    return scaled
+    return parse_memory_mib_exact(value, where=where)
 
 
 def _positive_int(value: Any, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ConfigError(f"{where} must be a positive integer")
+    return value
+
+
+def _non_negative_int(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"{where} must be a non-negative integer")
     return value
 
 
@@ -266,8 +221,17 @@ def _manual_nodes_count(options: Mapping[str, Any]) -> int | None:
             return raw
         if isinstance(raw, str):
             text = raw.strip()
-            if text.isdigit() and int(text) > 0:
-                return int(text)
+            if text.isdigit():
+                if not text.isascii():
+                    raise ConfigError(
+                        f"slurm {key} must be a positive ASCII integer "
+                        f"(got {raw!r})"
+                    )
+                if len(text) > 128:
+                    raise ConfigError(f"slurm {key} is out of range")
+                value = int(text)
+                if value > 0:
+                    return value
         return None
     return None
 
@@ -347,6 +311,15 @@ def manual_resource_owners(options: Mapping[str, Any]) -> dict[str, str]:
         if owner is not None:
             owners[field] = owner
     return owners
+
+
+def manual_resource_family_keys(options: Mapping[str, Any]) -> frozenset[str]:
+    """Return every manual option key in the resource families present."""
+    keys: set[str] = set()
+    for field in _DEFAULT_ORDER:
+        if _manual_owner(options, field) is not None:
+            keys.update(_DEFAULT_OWNER_KEYS[field])
+    return frozenset(keys)
 
 
 def validate_managed_stages(target: TargetConfig) -> None:
@@ -454,9 +427,20 @@ def _check_stage_conflicts(
                 allow_array=False,
             )
 
+    manual_cpu_keys = [
+        key for key in _CPU_CONFLICT_KEYS if key in options
+    ]
+    if len(manual_cpu_keys) > 1:
+        raise ConfigError(
+            f"{prefix}: duplicate CPU option alias(es) "
+            f"{', '.join(sorted(manual_cpu_keys))} request the same "
+            "scheduler setting"
+        )
+
     families = (
         ("nodes", _NODES_CONFLICT_KEYS),
         ("gpus-per-node", _GPU_CONFLICT_KEYS),
+        ("cpus-per-node", _CPU_CONFLICT_KEYS),
         ("memory-per-node", _MEMORY_CONFLICT_KEYS),
         ("exclusive", ("exclusive",)),
     )
@@ -540,8 +524,10 @@ def _parse_overrides(target: TargetConfig, overrides: Mapping[str, Any] | None) 
             )
         if key == "nodes":
             parsed[key] = _positive_int(value, "--set nodes")
-        elif key in ("gpus-per-node", "cpus-per-node"):
-            parsed[key] = _positive_int(value, f"--set {key}")
+        elif key == "gpus-per-node":
+            parsed[key] = _non_negative_int(value, "--set gpus-per-node")
+        elif key == "cpus-per-node":
+            parsed[key] = _positive_int(value, "--set cpus-per-node")
         elif key == "mem-per-node":
             parse_memory_mib(value, where="--set mem-per-node")
             parsed[key] = value
@@ -572,9 +558,21 @@ class MergedPlanInputs:
     cleared: tuple[str, ...]
 
 
-def _normalize_plan_value(key: str, value: Any, *, where: str) -> Any:
-    if key in ("nodes", "gpus-per-node", "cpus-per-node"):
-        return _positive_int(value, f"{where} {key}")
+def _normalize_plan_value(
+    key: str,
+    value: Any,
+    *,
+    where: str,
+    allow_zero_gpus: bool = False,
+) -> Any:
+    if key == "nodes":
+        return _positive_int(value, f"{where} nodes")
+    if key == "gpus-per-node":
+        if allow_zero_gpus:
+            return _non_negative_int(value, f"{where} gpus-per-node")
+        return _positive_int(value, f"{where} gpus-per-node")
+    if key == "cpus-per-node":
+        return _positive_int(value, f"{where} cpus-per-node")
     if key == "mem-per-node":
         return parse_memory_mib_exact(value, where=f"{where} {key}")
     if key == "mode":
@@ -606,6 +604,7 @@ def _normalize_plan_layer(
     layer_name: str,
     allowed_keys: tuple[str, ...],
     skip_none: bool = True,
+    allow_zero_gpus: bool = False,
 ) -> dict[str, Any]:
     if layer is None:
         return {}
@@ -621,7 +620,10 @@ def _normalize_plan_layer(
         if value is None and skip_none:
             continue
         normalized[key] = _normalize_plan_value(
-            key, value, where=layer_name
+            key,
+            value,
+            where=layer_name,
+            allow_zero_gpus=allow_zero_gpus,
         )
     return normalized
 
@@ -709,6 +711,7 @@ def merge_plan_defaults(
         layer_name="--set",
         allowed_keys=OVERRIDE_KEYS,
         skip_none=False,
+        allow_zero_gpus=True,
     )
     _validate_default_layer(queue_layer, layer_name="queue defaults")
     _validate_default_layer(
@@ -1016,7 +1019,9 @@ def merge_preset_locks_into_request(
                 continue
             result[key] = normalized
         else:
-            result[key] = _normalize_plan_value(key, value, where="--set")
+            result[key] = _normalize_plan_value(
+                key, value, where="--set", allow_zero_gpus=True
+            )
 
     for key in OVERRIDE_KEYS:
         if key not in normalized_locks:
@@ -1171,6 +1176,13 @@ def compute_plan(
     )
     if capacity_gpus is not None and capacity_gpus == 0:
         capacity_gpus = None
+    if gpus == 0 and (
+        node is None or (node.gpus is not None and node.gpus > 0)
+    ):
+        raise ConfigError(
+            f"target {target.name!r}: requested 0 GPUs per node is only "
+            "valid for a CPU-only allocation"
+        )
 
     if policy == "gpu-proportional":
         # Resolve the requested GPU count per node (default: one GPU).
@@ -1240,6 +1252,12 @@ def compute_plan(
             )
         if gpus is None:
             gpus = capacity_gpus or 0
+            defaults_used = True
+        elif capacity_gpus is not None and gpus > capacity_gpus:
+            raise ConfigError(
+                f"target {target.name!r}: requested {gpus} GPUs per node "
+                f"exceed the node capacity of {capacity_gpus}"
+            )
         if memory is None:
             if capacity_mib is None:
                 memory = 0
@@ -1322,14 +1340,13 @@ def _validate_option_name(key: str, stage_name: str, target: TargetConfig | None
 
 
 def _check_value_text(value: Any, key: str, stage_name: str, target: TargetConfig | None) -> str:
-    """String form of an option value, rejecting \\n, \\r and NUL."""
+    """String form of an option value, rejecting C0 control characters and DEL."""
     text = str(value)
-    for marker in ("\n", "\r", "\x00"):
-        if marker in text:
-            raise ConfigError(
-                f"{_ctx(target, stage_name)}: value for option {key!r} "
-                "must not contain newlines, carriage returns or NUL"
-            )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ConfigError(
+            f"{_ctx(target, stage_name)}: value for option {key!r} "
+            "must not contain control characters"
+        )
     return text
 
 

@@ -519,6 +519,7 @@ ROUTE_CONTROLS = ("client", "operator")
 _V2_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _V2_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _V2_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_TOKEN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _V2_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _V2_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _V2_GPU_VENDORS = frozenset({"nvidia", "amd", "intel"})
@@ -972,8 +973,17 @@ def _manual_layout_nodes(options: Mapping[str, Any]) -> int | None:
             return raw
         if isinstance(raw, str):
             text = raw.strip()
-            if text.isdigit() and int(text) > 0:
-                return int(text)
+            if text.isdigit():
+                if not text.isascii():
+                    raise ConfigError(
+                        f"slurm {key} must be a positive ASCII integer "
+                        f"(got {raw!r})"
+                    )
+                if len(text) > 128:
+                    raise ConfigError(f"slurm {key} is out of range")
+                value = int(text)
+                if value > 0:
+                    return value
         return None
     return None
 
@@ -1705,11 +1715,10 @@ class TargetConfig:
     # connection (gateway -> login node) before any container exists.
     route_host_key_sha256: str | None = None
     host_key_algorithms: tuple[str, ...] = ()
-    # Host-key verification policy.  "on" (default) requires host_key_sha256 or
-    # known_hosts. "accept-new" saves a pin only when both are absent.
-    # "off" disables verification without a pin; only safe when the forwarded endpoint
-    # itself is trusted (never on a host shared with others).
-    host_key_check: str = "on"
+    # Host-key verification policy.  "off" (default) disables verification
+    # without a pin; "on" requires host_key_sha256 or known_hosts;
+    # "accept-new" saves a pin only when both are absent.
+    host_key_check: str = "off"
     connect_mode: str = "shared"
     # How per-job container SSH connections reach the job's relay endpoint:
     # "direct" (default) installs one direct-tcpip forward on the shared route
@@ -2474,7 +2483,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         value, "host_key_algorithms", where
     )
     host_key_check = _field_string(
-        value, "host_key_check", where, default="on"
+        value, "host_key_check", where, default="off"
     )
     connect_mode = _field_string(
         value, "connect_mode", where, default="shared"
@@ -2984,7 +2993,15 @@ def _token_hashes_from_file_table(table: dict) -> dict[str, str]:
                 "token table must be keyed by client id; hash-as-key form is "
                 "not supported"
             )
-        result[key] = value if value.startswith("sha256:") else hash_token(value)
+        if value.lower().startswith("sha256:"):
+            if not _TOKEN_HASH_RE.fullmatch(value):
+                raise ConfigError(
+                    f"token hash for {key!r} must be 'sha256:' followed by "
+                    "64 lowercase hex characters"
+                )
+            result[key] = value
+        else:
+            result[key] = hash_token(value)
     return result
 
 
@@ -4565,6 +4582,63 @@ def _layout_paths_overlap(first: str, second: str) -> bool:
     )
 
 
+def _symbolic_layout_parts_may_overlap(
+    symbolic_parts: tuple[str, ...],
+    absolute_parts: tuple[str, ...],
+) -> bool:
+    """Whether one unknown-HOME expansion could overlap an absolute path.
+
+    A symbolic path resolves to ``<remote-home>/<symbolic_parts>`` and the
+    remote home is only known after connecting.  Exact overlap therefore fails
+    closed at runtime; at config time, reject mixed comparisons where the
+    symbolic suffix matches a contiguous segment of the absolute path (the
+    resolved path could equal or contain the absolute tree) or where a trailing
+    suffix of the absolute path starts the symbolic suffix (the resolved path
+    could extend into the absolute tree).
+    """
+    if not symbolic_parts:
+        return True
+    sym_len = len(symbolic_parts)
+    abs_len = len(absolute_parts)
+    for start in range(0, abs_len - sym_len + 1):
+        if absolute_parts[start : start + sym_len] == symbolic_parts:
+            return True
+    for start in range(0, abs_len):
+        suffix = absolute_parts[start:]
+        if suffix and len(suffix) <= sym_len and symbolic_parts[: len(suffix)] == suffix:
+            return True
+    return False
+
+
+def _layout_paths_overlap_fail_closed(first: str, second: str) -> bool:
+    """Overlap check that fails closed on unresolved mixed symbolic paths.
+
+    Two absolute or two symbolic paths can be compared lexically because they
+    share the same (possibly unknown) expansion root.  When exactly one side
+    starts with ``$HOME``/``~``, lexically disjoint paths are not proof of
+    separation: the remote home may place the symbolic path inside an absolute
+    protected path (or vice versa).  Treat potential segment overlap as
+    overlap, and let the deployment path revalidate the resolved absolute path
+    before any remote marker, mkdir or SFTP operation.
+    """
+    if _layout_paths_overlap(first, second):
+        return True
+    a = _normalize_layout_compare_path(first)
+    b = _normalize_layout_compare_path(second)
+    a_symbolic = a == "$HOME" or a.startswith("$HOME/")
+    b_symbolic = b == "$HOME" or b.startswith("$HOME/")
+    if a_symbolic == b_symbolic:
+        return False
+    symbolic, absolute = (a, b) if a_symbolic else (b, a)
+    if absolute == "/":
+        return True
+    if symbolic == "$HOME":
+        return True
+    symbolic_parts = tuple(symbolic[len("$HOME/") :].split("/"))
+    absolute_parts = tuple(absolute.split("/")[1:])
+    return _symbolic_layout_parts_may_overlap(symbolic_parts, absolute_parts)
+
+
 def _derived_default_home_base(storage_root: str, *, target: str) -> str:
     """Return the safe fallback home base used when ``home_base`` is unset.
 
@@ -4632,7 +4706,7 @@ def _validate_canonical_layout_separation(
                 raise ConfigError(
                     f"target {name!r}: bundle deploy-dir must not be the filesystem root"
                 )
-            if state_root is not None and _layout_paths_overlap(
+            if state_root is not None and _layout_paths_overlap_fail_closed(
                 state_root, deploy_dir
             ):
                 raise ConfigError(
@@ -4653,7 +4727,7 @@ def _validate_canonical_layout_separation(
             raise ConfigError(f"target {name!r}: {exc}") from exc
     if host_home is not None:
         for label, protected_path in base_protected:
-            if _layout_paths_overlap(host_home, protected_path):
+            if _layout_paths_overlap_fail_closed(host_home, protected_path):
                 raise ConfigError(
                     f"target {name!r}: container.host_home {host_home!r} overlaps "
                     f"the {label} path {protected_path!r}; keep job state, the "
@@ -4671,12 +4745,10 @@ def _validate_canonical_layout_separation(
     from .slurm_policy import QueueProfile
 
     base_prefix = "" if home_base == "/" else home_base
-    checked_environment = False
     for queue_name, queue in sorted(queues.items()):
         if not isinstance(queue, QueueProfile):
             continue
         for environment_name in sorted(queue.environments):
-            checked_environment = True
             env_home = (
                 f"{base_prefix}/{name}/queues/{queue_name}/environments/"
                 f"{environment_name}"
@@ -4694,8 +4766,28 @@ def _validate_canonical_layout_separation(
                 ("environment", environment_dir),
                 ("storage-root", storage_root),
             ]
+            deploy_paths = [
+                path for label, path in base_protected if label == "deploy"
+            ]
+            for deploy_path in deploy_paths:
+                if _layout_paths_overlap_fail_closed(
+                    environment_dir, deploy_path
+                ):
+                    raise ConfigError(
+                        f"target {name!r}: deploy path {deploy_path!r} overlaps "
+                        f"the environment path {environment_dir!r}; keep the "
+                        "deploy directory and environment trees separate"
+                    )
+            if host_home is not None and _layout_paths_overlap_fail_closed(
+                host_home, environment_dir
+            ):
+                raise ConfigError(
+                    f"target {name!r}: container.host_home {host_home!r} overlaps "
+                    f"the environment path {environment_dir!r}; keep mounted "
+                    "homes and the environment tree separate"
+                )
             for label, protected_path in protected:
-                if _layout_paths_overlap(env_home, protected_path):
+                if _layout_paths_overlap_fail_closed(env_home, protected_path):
                     raise ConfigError(
                         f"target {name!r}: queue {queue_name!r} environment "
                         f"{environment_name!r} resolved home_base {env_home!r} "
@@ -4703,17 +4795,16 @@ def _validate_canonical_layout_separation(
                         "state, the environment and the deploy directory "
                         "outside mounted homes"
                     )
-    if not checked_environment:
-        # Non-Slurm v2 container/bundle targets (and Slurm targets without
-        # runnable queue-local environments) still protect the resolved base
-        # home from the state, deploy and storage trees.
-        for label, protected_path in base_protected:
-            if _layout_paths_overlap(home_base, protected_path):
-                raise ConfigError(
-                    f"target {name!r}: resolved home_base {home_base!r} overlaps "
-                    f"the {label} path {protected_path!r}; keep job state, the "
-                    "storage root and the deploy directory outside mounted homes"
-                )
+    # Protect the configured/derived base home itself even when runnable
+    # queue environments exist; otherwise a base ancestor of storage/deploy
+    # passes config load but fails bundle runtime validation.
+    for label, protected_path in base_protected:
+        if _layout_paths_overlap_fail_closed(home_base, protected_path):
+            raise ConfigError(
+                f"target {name!r}: resolved home_base {home_base!r} overlaps "
+                f"the {label} path {protected_path!r}; keep job state, the "
+                "storage root and the deploy directory outside mounted homes"
+            )
 
 
 _STRICT_V2_TARGET_KEYS = frozenset(set(_STRICT_TARGET_KEYS) | {"queues"})
@@ -5442,9 +5533,12 @@ def _load_clients_v2(
             raise ConfigError(
                 f"[clients.{client_id}] needs token_hash, token, or an entry in the tokens file"
             )
-        if not isinstance(token_hash, str) or not token_hash.startswith("sha256:"):
+        if not isinstance(token_hash, str) or not _TOKEN_HASH_RE.fullmatch(
+            token_hash
+        ):
             raise ConfigError(
-                f"[clients.{client_id}] token_hash must look like 'sha256:...'"
+                f"[clients.{client_id}] token_hash must be 'sha256:' followed "
+                "by 64 lowercase hex characters"
             )
         if "access" not in value:
             raise ConfigError(
@@ -5680,11 +5774,10 @@ def load_tokens(path: str | Path) -> dict[str, str]:
     try:
         with path.open("rb") as handle:
             raw = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"{path}: malformed token file: {exc}") from exc
-    table = raw.get("tokens", raw)
-    if not isinstance(table, dict):
-        raise ConfigError(f"{path}: token file must contain a [tokens] table")
+    wrapped = raw.get("tokens")
+    table = wrapped if isinstance(wrapped, dict) else raw
     return {str(k): str(v) for k, v in table.items()}
 
 
@@ -5934,6 +6027,14 @@ _ROOT_INCLUDE_KEY_RE = re.compile(
 )
 
 
+def _quote_run_end(text: str, cursor: int, quote: str, limit: int | None = None) -> int:
+    """Return the end index of a run of ``quote`` characters at ``cursor``."""
+    bound = len(text) if limit is None else limit
+    while cursor < bound and text[cursor] == quote:
+        cursor += 1
+    return cursor
+
+
 def _find_root_include_line(lines: list[str]) -> int | None:
     """Locate a root-level ``include`` key before the first table header.
 
@@ -5943,60 +6044,68 @@ def _find_root_include_line(lines: list[str]) -> int | None:
     """
     multiline: str | None = None
     for index, line in enumerate(lines):
-        if multiline is not None:
-            if multiline == "basic":
-                cursor = 0
-                while cursor < len(line):
-                    if line[cursor] == "\\":
-                        cursor += 2
-                        continue
-                    if line.startswith('"""', cursor):
-                        multiline = None
-                        break
-                    cursor += 1
-            elif "'''" in line:
-                multiline = None
-            continue
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("["):
-            return None
-        if _ROOT_INCLUDE_KEY_RE.match(line):
-            return index
+        if multiline is None:
+            stripped = line.lstrip()
+            if stripped and not stripped.startswith("#"):
+                if stripped.startswith("["):
+                    return None
+                if _ROOT_INCLUDE_KEY_RE.match(line):
+                    return index
         cursor = 0
+        basic = literal = False
         while cursor < len(line):
             char = line[cursor]
+            if multiline == "basic":
+                if char == "\\":
+                    cursor += 2
+                    continue
+                if char == '"':
+                    run_end = _quote_run_end(line, cursor, '"')
+                    if run_end - cursor >= 3:
+                        multiline = None
+                    cursor = run_end
+                    continue
+                cursor += 1
+                continue
+            if multiline == "literal":
+                if char == "'":
+                    run_end = _quote_run_end(line, cursor, "'")
+                    if run_end - cursor >= 3:
+                        multiline = None
+                    cursor = run_end
+                    continue
+                cursor += 1
+                continue
+            if basic:
+                if char == "\\":
+                    cursor += 2
+                    continue
+                if char == '"':
+                    basic = False
+                cursor += 1
+                continue
+            if literal:
+                if char == "'":
+                    literal = False
+                cursor += 1
+                continue
             if char == "#":
                 break
-            if line.startswith('"""', cursor):
-                end = line.find('"""', cursor + 3)
-                if end == -1:
-                    multiline = "basic"
-                    break
-                cursor = end + 3
-                continue
-            if line.startswith("'''", cursor):
-                end = line.find("'''", cursor + 3)
-                if end == -1:
-                    multiline = "literal"
-                    break
-                cursor = end + 3
-                continue
             if char == '"':
+                if line.startswith('"""', cursor):
+                    multiline = "basic"
+                    cursor += 3
+                    continue
+                basic = True
                 cursor += 1
-                while cursor < len(line):
-                    if line[cursor] == "\\":
-                        cursor += 2
-                        continue
-                    if line[cursor] == '"':
-                        cursor += 1
-                        break
-                    cursor += 1
                 continue
             if char == "'":
-                end = line.find("'", cursor + 1)
-                cursor = len(line) if end == -1 else end + 1
+                if line.startswith("'''", cursor):
+                    multiline = "literal"
+                    cursor += 3
+                    continue
+                literal = True
+                cursor += 1
                 continue
             cursor += 1
     return None
@@ -6016,19 +6125,23 @@ def _find_include_array_close(
         while cursor < len(line):
             char = line[cursor]
             if basic3:
-                if line.startswith('"""', cursor):
-                    basic3 = False
-                    cursor += 3
-                    continue
                 if char == "\\":
                     cursor += 2
+                    continue
+                if char == '"':
+                    run_end = _quote_run_end(line, cursor, '"')
+                    if run_end - cursor >= 3:
+                        basic3 = False
+                    cursor = run_end
                     continue
                 cursor += 1
                 continue
             if literal3:
-                if line.startswith("'''", cursor):
-                    literal3 = False
-                    cursor += 3
+                if char == "'":
+                    run_end = _quote_run_end(line, cursor, "'")
+                    if run_end - cursor >= 3:
+                        literal3 = False
+                    cursor = run_end
                     continue
                 cursor += 1
                 continue
@@ -6097,23 +6210,27 @@ def _ensure_include_trailing_comma(text: str, path: Path) -> str:
     while cursor < end:
         char = text[cursor]
         if basic3:
-            if text.startswith('"""', cursor):
-                basic3 = False
-                cursor += 3
-                last_index, last_char = cursor - 1, '"'
-                continue
             if char == "\\":
                 cursor += 2
                 last_index, last_char = cursor - 1, text[cursor - 1]
+                continue
+            if char == '"':
+                run_end = _quote_run_end(text, cursor, '"', end)
+                if run_end - cursor >= 3:
+                    basic3 = False
+                last_index, last_char = run_end - 1, '"'
+                cursor = run_end
                 continue
             last_index, last_char = cursor, char
             cursor += 1
             continue
         if literal3:
-            if text.startswith("'''", cursor):
-                literal3 = False
-                cursor += 3
-                last_index, last_char = cursor - 1, "'"
+            if char == "'":
+                run_end = _quote_run_end(text, cursor, "'", end)
+                if run_end - cursor >= 3:
+                    literal3 = False
+                last_index, last_char = run_end - 1, "'"
+                cursor = run_end
                 continue
             last_index, last_char = cursor, char
             cursor += 1
@@ -6223,11 +6340,12 @@ def append_include(config_path: str | Path, include_entry: str) -> None:
         if path.read_text() != original:
             raise ConfigError(f"{path}: configuration changed while appending include")
 
-        _atomic_write(path, updated)
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
         try:
             load_config(path, token_file=None)
         except Exception:
-            _atomic_write(path, original)
+            _atomic_write(path, original, mode=mode)
             raise
 
 
@@ -6626,19 +6744,15 @@ def append_token_hash(
             _atomic_write(path, text, mode=0o600)
             return
 
-        original = path.read_text()
         try:
+            original = path.read_text()
             raw = tomllib.loads(original)
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             raise ConfigError(f"{path}: malformed token file: {exc}") from exc
-        if "tokens" in raw:
-            if not isinstance(raw["tokens"], dict):
-                raise ConfigError(f"{path}: token file must contain a [tokens] table")
+        if isinstance(raw.get("tokens"), dict):
             has_tokens_table = True
             target_raw = raw["tokens"]
         else:
-            if not isinstance(raw, dict):
-                raise ConfigError(f"{path}: token file must contain a [tokens] table")
             has_tokens_table = False
             target_raw = raw
 

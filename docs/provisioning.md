@@ -973,8 +973,12 @@ D/writable/<generation>/shared/sandbox/                shared job root
   `COMPUTEMCP_BUILD_*` keys fail closed as mixed/partial sets.
 - Host-key trust: route trust is separate from container deployment trust.
   Queue-local environments own `host_key_sha256` (never inherited from target
-  or recipe). `host_key_check = "accept-new"` with no target pin/known_hosts
-  may write an accepted pin only to the declaring
+  or recipe). The target `host_key_check` policy defaults to `"off"`, so a
+  pinless managed job freezes `"host_key_check": "off"` in its deployment
+  identity and dials with verification disabled; an explicit environment pin
+  always wins and verifies. Explicit `"on"`/`"accept-new"` with no pin remains
+  fail-closed (`pending_trust`). `host_key_check = "accept-new"` with no target
+  pin/known_hosts may write an accepted pin only to the declaring
   `[targets.T.queues.Q.environments.E]` table under lock while preserving
   comments/mode and reloading atomically. Operator enrollment uses
   `Gateway.enroll_environment_host_key`/`config.pin_queue_environment_host_key`;
@@ -996,9 +1000,10 @@ D/writable/<generation>/shared/sandbox/                shared job root
   same-fingerprint retry is idempotent. Per-job dial and managed attach also
   refuse configured route-cluster drift with `cluster_mismatch` (HTTP 409
   `job ... is not ready (state cluster_mismatch)`; attach refused without
-  transport). Missing pins fail closed (`pending_trust`); never use
-  `host_key_check = "off"` or relax verification. Sites unable to handle
-  operator pins must require pins before admission and disable pending trust.
+  transport). Pinless jobs under explicit `"on"`/`"accept-new"` fail closed
+  (`pending_trust`); a later policy reload does not retroactively relax them.
+  Sites unable to handle operator pins must require pins before admission and
+  disable pending trust.
 - Public job responses expose three readiness phases: `scheduler_running`,
   `endpoint_published` and `authenticated_ready` (also under `readiness` with
   `state`). `authenticated_ready` requires a published endpoint plus

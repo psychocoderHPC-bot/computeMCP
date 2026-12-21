@@ -9,6 +9,8 @@ from compute_mcp.allocation import (
     MERGED_DEFAULT_KEYS,
     PROTOCOL_OPTIONS,
     compute_plan,
+    manual_resource_family_keys,
+    manual_resource_owners,
     merge_plan_defaults,
     parse_memory_mib,
     plan_summary,
@@ -18,6 +20,7 @@ from compute_mcp.allocation import (
     validate_managed_stages,
 )
 from compute_mcp.config import (
+    MAX_POLICY_MEMORY_MIB,
     AllocationConfig,
     ConfigError,
     NodeConfig,
@@ -88,6 +91,25 @@ def test_parse_memory_mib_rejects_wrong_type():
     for bad in (True, 1.5, None, ["1G"]):
         with pytest.raises(ConfigError):
             parse_memory_mib(bad)
+
+
+@pytest.mark.parametrize("value", ("1.1M", "0.3G", "1024.5K", "1.001G"))
+def test_parse_memory_mib_rejects_non_integral_mib_without_rounding(value):
+    with pytest.raises(ConfigError, match="without rounding"):
+        parse_memory_mib(value)
+
+
+def test_parse_memory_mib_exact_fractional_and_overflow():
+    assert parse_memory_mib("1.5G") == 1536
+    assert parse_memory_mib("0.25G") == 256
+    assert parse_memory_mib("1024K") == 1
+    for value in (
+        MAX_POLICY_MEMORY_MIB + 1,
+        f"{MAX_POLICY_MEMORY_MIB + 1}M",
+        "9" * 5000 + "M",
+    ):
+        with pytest.raises(ConfigError):
+            parse_memory_mib(value)
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +206,31 @@ def test_cpu_proportional_memory_scales_with_cpus():
     plan = compute_plan(target, {"cpus-per-node": 8})
     assert plan.cpus_per_node == 8
     assert plan.memory_per_node_mib == 32768
+
+
+def test_cpu_proportional_rejects_gpus_above_node_capacity():
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(single_node="cpu-proportional"),
+    )
+    with pytest.raises(ConfigError, match="exceed the node capacity"):
+        compute_plan(target, {"gpus-per-node": 5})
+
+
+def test_cpu_proportional_default_gpu_derivation_sets_defaults_used():
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(single_node="cpu-proportional"),
+    )
+    explicit = {"nodes": 1, "cpus-per-node": 8, "mem-per-node": "1G"}
+    plan = compute_plan(target, explicit)
+    assert plan.mode == "cpu-proportional"
+    assert plan.gpus_per_node == 4
+    assert plan.defaults_used is True
+
+    plan = compute_plan(target, {**explicit, "gpus-per-node": 2})
+    assert plan.gpus_per_node == 2
+    assert plan.defaults_used is False
 
 
 def test_cpu_proportional_uses_default_cpus_without_capacity():
@@ -432,6 +479,9 @@ def test_mode_override_allowed_for_single_node():
         ("gpus-per-node", "gpus", "1"),
         ("gpus-per-node", "gpus-per-task", "1"),
         ("gpus-per-node", "gpus-per-node", "1"),
+        ("cpus-per-node", "cpus-per-task", "6"),
+        ("cpus-per-node", "cpus-per-node", "6"),
+        ("cpus-per-node", "cpus-per-gpu", "6"),
         ("memory-per-node", "mem", "64G"),
         ("memory-per-node", "mem-per-cpu", "100M"),
         ("memory-per-node", "mem-per-gpu", "4G"),
@@ -503,6 +553,54 @@ def test_cpus_mapping_satisfied_by_ntasks_one():
     )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"cpus-per-task": 6, "cpus-per-node": 6},
+        {"cpus-per-task": 6, "cpus-per-gpu": 6},
+        {"cpus-per-node": 6, "cpus-per-gpu": 6},
+    ],
+)
+def test_conflicting_manual_cpu_spellings_rejected(options):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options=options),
+            srun=SlurmStageConfig(),
+        )
+    )
+    with pytest.raises(ConfigError, match="duplicate CPU option alias"):
+        validate_conflicts(target)
+
+
+@pytest.mark.parametrize("bad_nodes", ("\u00b2", "\u2460", "\u0663"))
+def test_unicode_digit_manual_nodes_is_config_error(bad_nodes):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options={"nodes": bad_nodes},
+                mapping={"cpus-per-node": "cpus-per-task"},
+            ),
+            srun=SlurmStageConfig(),
+        )
+    )
+    with pytest.raises(ConfigError, match="positive ASCII integer"):
+        validate_conflicts(target)
+
+
+def test_long_ascii_digit_manual_nodes_is_config_error():
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options={"nodes": "9" * 5000},
+                mapping={"cpus-per-node": "cpus-per-task"},
+            ),
+            srun=SlurmStageConfig(),
+        )
+    )
+    with pytest.raises(ConfigError, match="out of range"):
+        validate_conflicts(target)
+
+
 def test_stages_checked_independently():
     """A manual option in a different stage never conflicts."""
     target = make_target(
@@ -542,6 +640,7 @@ def test_multi_node_full_rejects_memory_override():
         ("cpus-per-gpu", 6),
         ("mem", "1G"),
         ("mem-per-cpu", "1G"),
+        ("mem-per-gpu", "1G"),
         ("exclusive", True),
     ],
 )
@@ -552,6 +651,26 @@ def test_validate_managed_stages_rejects_manual_resource_owners(key, value):
         target = make_target(node=ROSI_NODE, slurm=SlurmConfig(**kwargs))
         with pytest.raises(ConfigError, match="managed policy stage"):
             validate_managed_stages(target)
+
+
+def test_mem_per_gpu_owns_memory_family_and_suppresses_default():
+    assert manual_resource_owners({"mem-per-gpu": "8G"}) == {
+        "memory-per-node": "mem-per-gpu"
+    }
+    assert manual_resource_family_keys({"mem": "1G", "mem-per-gpu": "8G"}) == (
+        frozenset({"mem", "mem-per-cpu", "mem-per-gpu"})
+    )
+    target = make_target(
+        node=ROSI_NODE,
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options={"mem-per-gpu": "8G"}),
+            srun=SlurmStageConfig(),
+        ),
+    )
+    plan = compute_plan(target)
+    sbatch, _ = render_args(target, plan)
+    assert "--mem-per-gpu=8G" in sbatch
+    assert not any(arg.startswith("--mem=") for arg in sbatch)
 
 
 def test_validate_managed_stages_allows_mappings_and_placement_options():
@@ -773,6 +892,19 @@ def test_render_rejects_value_injections():
         render_args(target, plan)
 
 
+@pytest.mark.parametrize("bad", ("x\ty", "x\x7fy"))
+def test_render_rejects_control_chars_and_del_in_option_values(bad):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options={"comment": bad}),
+            srun=SlurmStageConfig(),
+        )
+    )
+    plan = compute_plan(target)
+    with pytest.raises(ConfigError, match="control characters"):
+        render_args(target, plan)
+
+
 def test_render_rejects_invalid_option_names():
     for key in ("bad\nkey", " lead", "trail ", "--injected", "-x", chr(39) + "q" + chr(39)):
         target = make_target(
@@ -895,6 +1027,23 @@ def test_default_nodes_emission():
     plan = compute_plan(target)
     sbatch, _ = render_args(target, plan)
     assert "--nodes=1" in sbatch
+
+
+def test_zero_gpu_override_requires_known_cpu_only_node():
+    with pytest.raises(ConfigError, match="CPU-only"):
+        compute_plan(make_target(node=None), {"gpus-per-node": 0})
+    with pytest.raises(ConfigError, match="CPU-only"):
+        compute_plan(make_slurm_target(), {"gpus-per-node": 0})
+    cpu_node = NodeConfig(cpus=16, memory="64000M")
+    plan = compute_plan(
+        make_target(
+            node=cpu_node,
+            alloc=AllocationConfig(single_node="cpu-proportional"),
+        ),
+        {"gpus-per-node": 0},
+    )
+    assert plan.gpus_per_node == 0
+    assert plan.cpus_per_node == 16
 
 
 def test_default_gpus_emission():

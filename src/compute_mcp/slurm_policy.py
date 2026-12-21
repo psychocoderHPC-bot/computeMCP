@@ -2474,7 +2474,12 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
         if key in ("nodes", "gpus-per-node", "cpus-per-node"):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise _invalid_request(f"override {key!r} must be an integer")
-            if value <= 0:
+            if key == "gpus-per-node":
+                if value < 0:
+                    raise PlanInvalid(
+                        "override 'gpus-per-node' must be a non-negative integer"
+                    )
+            elif value <= 0:
                 raise PlanInvalid(f"override {key!r} must be positive")
             if value > MAX_POLICY_COUNT:
                 raise PlanInvalid(f"override {key!r} is out of range")
@@ -2745,7 +2750,12 @@ def _prepare_alias_request_inputs(
             if key in ("nodes", "gpus-per-node", "cpus-per-node"):
                 if isinstance(primary, bool) or not isinstance(primary, int):
                     raise _invalid_request(f"override {key!r} must be an integer")
-                if primary <= 0:
+                if key == "gpus-per-node":
+                    if primary < 0:
+                        raise PlanInvalid(
+                            "override 'gpus-per-node' must be a non-negative integer"
+                        )
+                elif primary <= 0:
                     raise PlanInvalid(f"override {key!r} must be positive")
                 if primary > MAX_POLICY_COUNT:
                     raise PlanInvalid(f"override {key!r} is out of range")
@@ -3901,6 +3911,12 @@ def deployment_identity_for(
         "home_base": resolved_home,
         "recipe_build_revision": revision,
     }
+    # Freeze a target-level host-key verification opt-out so an admitted
+    # pinless job stays dialable without falling back to a later target policy
+    # change.  Explicit "on"/"accept-new" identities keep their existing shape
+    # and remain fail-closed when the queue-local environment has no pin.
+    if target_config.host_key_check == "off":
+        identity["host_key_check"] = "off"
     return MappingProxyType(identity)
 
 
@@ -5959,6 +5975,8 @@ def _option_name(arg: str) -> tuple[str, str | None]:
         if "=" in body:
             name, value = body.split("=", 1)
             return name, value
+        if len(body) >= 2 and body[0] in _SHORT_NAMES_WITH_VALUE:
+            return body[0], body[1:]
         return body, None
     return "", None
 
@@ -5975,8 +5993,21 @@ _CANONICAL_OPTION_NAMES = {
     "e": "error",
     "a": "array",
     "d": "dependency",
+    "G": "gpus",
+    "c": "cpus-per-task",
+    "D": "chdir",
+    "M": "clusters",
 }
-_SHORT_NAMES_WITH_VALUE = frozenset({"A", "p", "q", "t", "N", "n", "J", "o", "e", "a", "d"})
+_SHORT_NAMES_WITH_VALUE = frozenset(_CANONICAL_OPTION_NAMES)
+
+_HELPER_FLAG_OPTIONS = frozenset({"exclusive", "parsable", "test-only"})
+_HELPER_IDENTIFIER_OPTIONS = frozenset({"account", "partition", "qos"})
+_HELPER_OPTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_HELPER_OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@+,=%+-]{1,512}$")
+_HELPER_CONSTRAINT_VALUE_RE = re.compile(
+    r"^[A-Za-z0-9_./:@+,=%+*!~&|()\[\]-]{1,512}$"
+)
+_HELPER_IDENTIFIER_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _canonical_opt_name(name: str) -> str:
@@ -6001,16 +6032,57 @@ def _validate_argv(
     for arg in argv:
         if not isinstance(arg, str) or not arg:
             raise PlanInvalid(f"{stage} argv contains an invalid argument")
-        if any(ch in arg for ch in ("\n", "\r", "\x00")):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
             raise PlanInvalid(f"{stage} argv contains a control character")
+        is_long = arg.startswith("--")
+        if not is_long and managed:
+            raise PlanInvalid(
+                f"{stage} argv contains an unsupported short option"
+            )
         name, value = _option_name(arg)
         if not name:
             raise PlanInvalid(f"{stage} argv contains an unexpected positional argument")
+        if not is_long and name not in _SHORT_NAMES_WITH_VALUE:
+            raise PlanInvalid(
+                f"{stage} argv contains an unsupported short option"
+            )
         canonical = _canonical_opt_name(name)
+        helper_name = name if is_long else canonical
+        if not _HELPER_OPTION_NAME_RE.match(helper_name):
+            raise PlanInvalid(f"{stage} argv contains an invalid option name")
         if canonical in PROHIBITED_RENDER_OPTIONS:
             raise PlanInvalid(
                 f"{stage} argv contains a prohibited scheduler option {canonical!r}"
             )
+        if "plugin" in canonical or canonical.startswith("spank"):
+            raise PlanInvalid(
+                f"{stage} argv contains a prohibited scheduler option {canonical!r}"
+            )
+        if canonical in _HELPER_FLAG_OPTIONS:
+            if value is not None:
+                raise PlanInvalid(
+                    f"{stage} argv option {canonical!r} does not accept a value"
+                )
+        else:
+            if value is None:
+                raise PlanInvalid(
+                    f"{stage} argv option {canonical!r} requires a value"
+                )
+            if canonical == "constraint":
+                valid_value = _HELPER_CONSTRAINT_VALUE_RE.match(value)
+            else:
+                valid_value = _HELPER_OPTION_VALUE_RE.match(value)
+            if not valid_value:
+                raise PlanInvalid(
+                    f"{stage} argv option {canonical!r} has an invalid value"
+                )
+            if (
+                canonical in _HELPER_IDENTIFIER_OPTIONS
+                and not _HELPER_IDENTIFIER_VALUE_RE.match(value)
+            ):
+                raise PlanInvalid(
+                    f"{stage} argv option {canonical!r} has an invalid value"
+                )
         if managed and stage == "sbatch" and (
             canonical not in SUPPORTED_SBATCH_OPTIONS
             and canonical not in ("parsable", "test-only")
@@ -6654,8 +6726,10 @@ def verify_preset_locks(
     except Exception as exc:
         raise PresetLocked("target", "planner_mismatch") from exc
     for items in (sbatch_items, srun_items):
-        for name, _canon, _value in items:
+        for name, canon, _value in items:
             if not name:
+                mismatch("target")
+            if canon in PROHIBITED_RENDER_OPTIONS:
                 mismatch("target")
 
     def parse_int(value: str | None, what: str, path: str) -> int:
@@ -7433,7 +7507,9 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
     _validate_argv(
         rendered.sbatch_argv, stage="sbatch", mode=mode, managed=managed
     )
-    _validate_argv(rendered.srun_argv, stage="srun", mode="submit")
+    _validate_argv(
+        rendered.srun_argv, stage="srun", mode="submit", managed=managed
+    )
     _validate_script(rendered.sbatch_script)
     has_binding = (
         rendered.managed_job_id is not None
