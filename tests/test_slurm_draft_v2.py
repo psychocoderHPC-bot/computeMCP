@@ -1030,13 +1030,11 @@ async def test_stub_test_grant_only_authorized_test_probe_no_submission(tmp_path
     assert invalid_pair.value.code == "operation_denied"
     assert env.helper.test_only_requests == calls_before
 
-    # Missing test policy pairs fail closed at probe time, no RPC.
-    empty_pairs_snap = replace_next_stub_test(env.snapshot, pairs=())
-    with pytest.raises(PolicyError) as missing_pair:
-        await env.service.test_queue(
-            empty_pairs_snap, "alpaka", "rosi", "next", now=env.clock.now() + 20
-        )
-    assert missing_pair.value.code in ("operation_denied", "invalid_request", "plan_invalid")
+    # Missing test policy pairs are rejected at construction, before any RPC.
+    from compute_mcp.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        replace_next_stub_test(env.snapshot, pairs=())
     assert env.helper.test_only_requests == calls_before
 
     # A narrowed association invalidates a prior draft and denies the probe.
@@ -2330,6 +2328,7 @@ async def test_client_proposed_association_requires_operator_confirmation(tmp_pa
 
 
 async def test_site_default_pairs_require_explicit_sentinel_authorization(tmp_path):
+    from compute_mcp.config import ConfigError
     from compute_mcp.slurm_policy import Association
 
     env = make_v2_env(tmp_path, raw=raw_without_hooks())
@@ -2357,13 +2356,17 @@ async def test_site_default_pairs_require_explicit_sentinel_authorization(tmp_pa
     )
     assert draft_module._association_allowed_by_test_policy(sentinel_both, both_site)
 
-    # The draft matcher delegates to the policy matcher: legacy aliases no
-    # longer authorize anything, sentinel lists match only explicit defaults,
-    # and candidate enumeration skips every sentinel entry.
+    # The draft matcher delegates to the policy matcher: legacy aliases are
+    # rejected by the policy contract and never authorize anything, sentinel
+    # lists match only explicit defaults, and candidate enumeration skips every
+    # sentinel entry.
     for legacy_alias in ("@site-account", "@site-qos"):
+        with pytest.raises(ConfigError):
+            dataclasses.replace(policy, pairs=((legacy_alias, "normal"),))
         legacy = dataclasses.replace(
-            policy, pairs=((legacy_alias, "normal"),)
+            policy, pairs=(("@site-default", "normal"),)
         )
+        object.__setattr__(legacy, "pairs", ((legacy_alias, "normal"),))
         assert not draft_module._association_allowed_by_test_policy(
             legacy, site_account
         )
