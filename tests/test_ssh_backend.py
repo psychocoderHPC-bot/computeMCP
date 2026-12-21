@@ -403,10 +403,29 @@ async def test_container_dial_with_client_key_skips_the_ssh_agent(monkeypatch, t
     assert seen["agent_forwarding"] is False
 
 
+@pytest.mark.parametrize("agent_path", [None, "none"])
+async def test_container_dial_with_public_selector_uses_only_private_key(
+    monkeypatch, tmp_path, agent_path
+):
+    """Legacy/disabled-agent mode must not pass a public selector as a private key."""
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "agent.sock"))
+    seen = await _capture_container_dial(
+        monkeypatch,
+        _container_target(
+            client_key="/keys/container",
+            client_public_key="/keys/container.pub",
+            agent_path=agent_path,
+        ),
+    )
+    assert seen["client_keys"] == ["/keys/container"]
+
+
 async def test_container_dial_without_key_or_agent_opt_in_uses_no_agent(monkeypatch, tmp_path):
     """Without client_key and agent_path the container gets no agent key, as before."""
     monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "agent.sock"))
     seen = await _capture_container_dial(monkeypatch, _container_target())
+    # None disables AsyncSSH default-key and ambient-agent loading, while
+    # agent_path=None keeps the ambient agent out of the untrusted container hop.
     assert seen["client_keys"] is None
     assert seen["agent_path"] is None
     assert seen["agent_forwarding"] is False
@@ -1566,6 +1585,210 @@ async def test_inflight_job_dial_racing_disconnect_cannot_cache_stale(monkeypatc
     assert fresh.is_closed() is False
     assert backend.known_jobs() == [("A", 1)]
     assert dialed == [("127.0.0.1", 2222), ("127.0.0.1", 2222)]
+
+
+async def test_inflight_job_dial_racing_disconnect_job_cannot_cache_stale(
+    monkeypatch,
+):
+    from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
+
+    target = _tunnel_target_for_cache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    conns = []
+
+    async def fake_dial(
+        self, tgt, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeSessionConn()
+        conns.append(conn)
+        if len(conns) == 1:
+            started.set()
+            await release.wait()
+        return conn
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    backend = SSHBackend()
+    dial_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await started.wait()
+    # disconnect_job must return while the dial is blocked and fence it.
+    await asyncio.wait_for(backend.disconnect_job("A"), 1.0)
+    assert backend.known_jobs() == []
+    assert conns[0].is_closed() is False
+    release.set()
+    with pytest.raises(StaleConnectionError, match="stale"):
+        await dial_task
+    assert conns[0].is_closed() is True
+    assert backend.known_jobs() == []
+    assert id(conns[0]) not in backend._conn_job_keys
+    # A dial started after the disconnect is not fenced and caches normally.
+    fresh = await backend.job_connection(
+        target, "A", "127.0.0.1", 2222, generation=1
+    )
+    assert fresh is conns[1]
+    assert fresh.is_closed() is False
+    assert backend.known_jobs() == [("A", 1)]
+
+
+async def test_queued_job_connection_behind_inflight_dial_rejected_on_disconnect(
+    monkeypatch,
+):
+    from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
+
+    target = _tunnel_target_for_cache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    conns = []
+
+    async def fake_dial(
+        self, tgt, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeSessionConn()
+        conns.append(conn)
+        if len(conns) == 1:
+            started.set()
+            await release.wait()
+        return conn
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    backend = SSHBackend()
+    dial_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await started.wait()
+    # Second caller queues on the job lock and captures the current fence.
+    queued_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await asyncio.sleep(0)
+    # Fence the job while the first dial is still in flight.
+    await asyncio.wait_for(backend.disconnect_job("A"), 1.0)
+    release.set()
+    with pytest.raises(StaleConnectionError, match="stale"):
+        await dial_task
+    with pytest.raises(StaleConnectionError, match="stale"):
+        await queued_task
+    # The queued waiter is rejected on fence before it can reuse or redial.
+    assert len(conns) == 1
+    assert conns[0].is_closed() is True
+    assert backend.known_jobs() == []
+
+
+async def test_concurrent_job_generations_keep_only_newest(monkeypatch):
+    from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
+
+    target = _tunnel_target_for_cache()
+    gen1_started = asyncio.Event()
+    gen1_release = asyncio.Event()
+    conns = []
+
+    async def fake_dial(
+        self, tgt, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeSessionConn()
+        conns.append(conn)
+        if len(conns) == 1:
+            gen1_started.set()
+            await gen1_release.wait()
+        return conn
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    backend = SSHBackend()
+    gen1_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await gen1_started.wait()
+    gen2 = await backend.job_connection(
+        target, "A", "127.0.0.1", 2222, generation=2
+    )
+    gen1_release.set()
+    with pytest.raises(StaleConnectionError, match="stale"):
+        await gen1_task
+    assert conns[0].is_closed() is True
+    assert gen2 is conns[1]
+    assert gen2.is_closed() is False
+    assert backend.known_jobs() == [("A", 2)]
+    assert (
+        await backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=2
+        )
+        is gen2
+    )
+
+
+class _FakeMuxStream:
+    def __init__(self) -> None:
+        self.reset_reasons = []
+
+    async def read(self, _n=-1):
+        await asyncio.Event().wait()
+
+    async def write(self, _data):
+        return None
+
+    async def close(self):
+        return None
+
+    async def reset(self, reason="reset"):
+        self.reset_reasons.append(reason)
+
+
+class _FakeMuxTransport:
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.opened = []
+
+    async def open_stream(self, job_id, endpoint):
+        self.opened.append((job_id, endpoint))
+        return self.stream
+
+
+async def test_mux_dial_host_key_error_closes_both_socketpair_fds(monkeypatch):
+    import compute_mcp.ssh_backend as ssh_backend
+    from compute_mcp.ssh_backend import HostKeyError, SSHBackend
+
+    target = _tunnel_target_for_cache()
+    stream = _FakeMuxStream()
+    transport = _FakeMuxTransport(stream)
+    sockets = []
+    real_socketpair = ssh_backend.socket.socketpair
+
+    def recording_socketpair(*args, **kwargs):
+        left, right = real_socketpair(*args, **kwargs)
+        sockets.extend((left, right))
+        return left, right
+
+    monkeypatch.setattr(
+        ssh_backend.socket, "socketpair", recording_socketpair
+    )
+    backend = SSHBackend()
+    with pytest.raises(HostKeyError):
+        await backend.job_connection(
+            target,
+            "A",
+            "127.0.0.1",
+            2222,
+            generation=1,
+            transport=transport,
+        )
+    assert transport.opened == [("A", "127.0.0.1:2222")]
+    assert len(sockets) == 2
+    assert [sock.fileno() for sock in sockets] == [-1, -1]
+    assert stream.reset_reasons == ["container dial failed"]
+    assert backend.known_jobs() == []
 
 
 def test_tools_dir_owner_and_write_bits_validated(tmp_path, monkeypatch):

@@ -799,3 +799,17 @@ def test_non_admin_operator_client_id_is_not_an_admin_principal():
     assert client.is_admin is False
     with pytest.raises(ForbiddenTarget):
         client.require_admin()
+
+
+def test_hash_token_rejects_surrogates():
+    with pytest.raises(AuthError):
+        hash_token("\udcff")
+
+
+def test_invalid_utf8_bearer_rejected_as_auth_error():
+    auth = make_auth()
+    # aiohttp decodes raw request headers with surrogateescape, producing lone
+    # surrogates for invalid UTF-8 bytes.
+    raw = b"Bearer \xff\xfe".decode("utf-8", "surrogateescape")
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer(raw)

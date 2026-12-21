@@ -114,7 +114,14 @@ def _write_tool(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _make_tools(tmp_path: Path, *, exec_fail: bool = False):
+def _make_tools(
+    tmp_path: Path,
+    *,
+    exec_fail: bool = False,
+    build_fail: bool = False,
+    configure_fail: bool = False,
+    instance_list_fail: bool = False,
+):
     bindir = tmp_path / "fakebin"
     bindir.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "apptainer.log"
@@ -152,6 +159,10 @@ def _make_tools(tmp_path: Path, *, exec_fail: bool = False):
                 printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
                 printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
                 printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                if [ "{1 if configure_fail else 0}" = 1 ]; then
+                  rm -f "$SANDBOX_DIR/usr/bin/fakeroot"
+                fi
+                if [ "{1 if build_fail else 0}" = 1 ]; then exit 3; fi
                 exit 0 ;;
               exec)
                 if [ "{1 if exec_fail else 0}" = 1 ]; then exit 1; fi
@@ -159,7 +170,7 @@ def _make_tools(tmp_path: Path, *, exec_fail: bool = False):
                 exit 0 ;;
               instance)
                 case "$2" in
-                  list) exit 0 ;;
+                  list) exit {1 if instance_list_fail else 0} ;;
                   start)
                     PORT="$(cat "$COMPUTEMCP_STATE_DIR/runtime/container.port")"
                     nohup python3 "{banner}" "$PORT" >"$COMPUTEMCP_STATE_DIR/runtime/banner.out" 2>&1 </dev/null 9>&- &
@@ -697,6 +708,97 @@ def test_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
     assert "architecture" in arch.stderr.lower()
 
 
+def test_fakeroot_build_failure_is_not_promoted(tmp_path):
+    """A failed apptainer build in the conditional staging path must fail.
+
+    ``v2_fakeroot_prepare`` calls ``apptainer_build`` inside ``if !``, where
+    bash suppresses errexit for the whole function body.  The build status must
+    be checked explicitly, the staged partial sandbox removed, and no image
+    generation published even when the failed stub left a complete tree.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path, build_fail=True)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="build-fail"
+    )
+    prepared = _prepare(env, tmp_path, "build-fail")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "Apptainer build failed" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
+
+
+def test_fakeroot_build_unsupported_image_scheme_leaves_no_staging(tmp_path):
+    """An unsupported image scheme must fail without leaking ``.staging-*``.
+
+    ``v2_fakeroot_prepare`` invokes ``apptainer_build`` inside ``if !`` and
+    cleans up STAGE only when the function returns non-zero.  An early
+    ``exit`` terminates the script before that cleanup.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _ = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="unsupported-image",
+        extra={"COMPUTEMCP_IMAGE": "oras://registry.local/example/image:latest"},
+    )
+    prepared = _prepare(env, tmp_path, "unsupported-image")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "Apptainer IMAGE must use docker://" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
+
+
+def test_fakeroot_configure_failure_is_not_promoted(tmp_path):
+    """A failed apptainer configure in staging removes STAGE and publishes nothing.
+
+    ``v2_fakeroot_prepare`` calls ``apptainer_configure`` inside ``if !``,
+    where bash suppresses errexit for the function body.  A Python config
+    failure must still return non-zero so the caller removes STAGE and never
+    publishes IMAGE_DIR.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path, configure_fail=True)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="configure-fail"
+    )
+    prepared = _prepare(env, tmp_path, "configure-fail")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "Missing executable" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
+
+
 def test_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
     """prepare/configure must take <writable>.lock before touching sandbox/home."""
     path, config, target = _load(tmp_path)
@@ -818,6 +920,362 @@ def test_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
                 break
     else:
         raise AssertionError("writable lock was not released after container exit")
+
+
+def test_writable_lock_holder_ignores_container_namespace_pid_file(tmp_path):
+    """dropbear.pid is a container PID and must not keep the host lock alive."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="pidns-lock"
+    )
+    prepared = _prepare(env, tmp_path, "pidns-lock")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        runtime = state / "runtime"
+        # Simulate a container-namespace PID that collides with this live host
+        # process; the holder must not treat that number as a host PID.
+        (runtime / "dropbear.pid").write_text(
+            f"{os.getpid()}\n", encoding="utf-8"
+        )
+        banner_pid = int((runtime / "banner.pid").read_text().strip())
+        with contextlib.suppress(OSError):
+            os.kill(banner_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        released = False
+        while time.monotonic() < deadline:
+            with lock_path.open("a+") as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    released = True
+                    break
+        assert released, "holder kept the lock via container-namespace dropbear.pid"
+    finally:
+        _kill_banner(state)
+
+
+def test_writable_lock_holder_keeps_lock_when_instance_list_unobservable(
+    tmp_path,
+):
+    """A dead runtime pid plus an unobservable instance list must fail closed."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path, instance_list_fail=True)
+    env, _settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="unobservable-lock"
+    )
+    prepared = _prepare(env, tmp_path, "unobservable-lock")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        runtime = state / "runtime"
+        banner_pid = int((runtime / "banner.pid").read_text().strip())
+        with contextlib.suppress(OSError):
+            os.kill(banner_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(banner_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        # Let the holder run several poll intervals with runtime=False and
+        # list=None; it must retain both the lock and the holder pid file.
+        time.sleep(2.5)
+        holder = state / "writable-lock.holder.pid"
+        assert holder.is_file(), "holder exited on an unobservable instance list"
+        os.kill(int(holder.read_text().strip()), 0)
+        with lock_path.open("a+") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        _kill_banner(state)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with lock_path.open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.05)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                break
+    else:
+        raise AssertionError("writable lock was not released after holder stop")
+
+
+def test_apptainer_endpoint_reports_published_ephemeral_port(tmp_path):
+    """Endpoint action must emit the actual nonzero port published by start."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="endpoint-port"
+    )
+    prepared = _prepare(env, tmp_path, "endpoint-port")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        published = int((state / "container.port").read_text().strip())
+        assert published > 0
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                (
+                    f"source {shlex.quote(str(settings_file))}; "
+                    "export COMPUTEMCP_CONTAINER_PORT=0; "
+                    f"exec bash {shlex.quote(str(CONTAINER))} endpoint"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == f"ENDPOINT 127.0.0.1:{published}"
+        assert ":0" not in result.stdout, result.stdout
+    finally:
+        _kill_banner(state)
+
+
+def test_v2_docker_build_and_configure_validate_manifest_before_mutation(tmp_path):
+    """A mismatched v2 Docker manifest must block before build/configure writes."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="docker-manifest"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout, payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    tampered = dict(payload)
+    tampered["container_user"] = "wrong-user"
+    Path(layout.manifest_path).write_text(
+        json.dumps(tampered, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    build_marker = tmp_path / "docker-build-called"
+    create_marker = tmp_path / "docker-create-called"
+    log = tmp_path / "docker.log"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        f"printf 'docker %s\\n' \"$*\" >> {log}\n"
+        'if [ "$1" = build ]; then touch '
+        f"{build_marker}; exit 0; fi\n"
+        'if [ "$1" = create ]; then touch '
+        f"{create_marker}; exit 0; fi\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    built = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert built.returncode != 0, built.stderr
+    assert "manifest" in built.stderr.lower(), built.stderr
+    assert not build_marker.exists(), "docker build ran before manifest validation"
+    assert not create_marker.exists(), "docker create ran before manifest validation"
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode != 0, configured.stderr
+    assert "manifest" in configured.stderr.lower(), configured.stderr
+    assert not (host_home / ".ssh").exists(), (
+        "configure wrote authorized_keys before manifest validation"
+    )
+    assert json.loads(Path(layout.manifest_path).read_text()) == tampered
+
+
+def test_v2_docker_start_and_update_validate_manifest_before_mutation(tmp_path):
+    """A mismatched v2 Docker manifest must block start/update before Docker runs."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="docker-manifest-start"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout, payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    tampered = dict(payload)
+    tampered["container_user"] = "wrong-user"
+    Path(layout.manifest_path).write_text(
+        json.dumps(tampered, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    log = tmp_path / "docker.log"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        f"printf 'docker %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+    )
+    for action in ("start", "update"):
+        log.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), action],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode != 0, (action, result.returncode, result.stderr)
+        assert "manifest" in result.stderr.lower(), result.stderr
+        commands = log.read_text().splitlines() if log.exists() else []
+        assert commands == ["docker info"], (action, commands)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("COMPUTEMCP_BUILD_REVISION", "invalid COMPUTEMCP_BUILD_REVISION"),
+        (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "invalid COMPUTEMCP_BUILD_SETUP_DIGEST",
+        ),
+        (
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+            "invalid COMPUTEMCP_BUILD_HELPER_REVISION",
+        ),
+    ],
+)
+def test_v2_docker_manifest_write_rejects_trailing_newline_build_identity(
+    tmp_path, field, message
+):
+    """v2_write_manifest must reject trailing-newline build identity fields."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="manifest-write-nl"
+    )
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    env[field] = env[field] + "\n"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode != 0, configured.stderr
+    assert message in configured.stderr, configured.stderr
+    assert not Path(layout.manifest_path).exists()
+    assert not (host_home / ".ssh").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("COMPUTEMCP_BUILD_REVISION", "invalid COMPUTEMCP_BUILD_REVISION"),
+        (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "invalid COMPUTEMCP_BUILD_SETUP_DIGEST",
+        ),
+        (
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+            "invalid COMPUTEMCP_BUILD_HELPER_REVISION",
+        ),
+    ],
+)
+def test_v2_docker_manifest_verify_rejects_trailing_newline_build_identity(
+    tmp_path, field, message
+):
+    """v2_verify_manifest must not accept a crafted newline build identity."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="manifest-verify-nl"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    settings[field] = settings[field] + "\n"
+    env[field] = settings[field]
+    layout, _payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode != 0, configured.stderr
+    assert message in configured.stderr, configured.stderr
+    assert not (host_home / ".ssh").exists()
 
 
 def test_prepare_takes_writable_lock_before_home_mutations(tmp_path):
@@ -1065,6 +1523,37 @@ def test_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrad
             settings_path=f"{no_digest['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
             managed_job_id="clean-1",
         )
+
+
+def test_clean_account_verify_failure_removes_staging_and_publishes_nothing(
+    tmp_path,
+):
+    """A clean-account verify failure must return so STAGE cleanup still runs."""
+    path, config, target = _load(tmp_path)
+    clean_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path, exec_fail=True)
+    env, _settings, _ = _env_for(
+        target,
+        clean_plan,
+        tmp_path,
+        tools,
+        job_id="clean-verify-fail",
+        extra={"COMPUTEMCP_APPTAINER_PROBE": "true"},
+    )
+    prepared = _prepare(env, tmp_path, "clean-verify-fail")
+    assert prepared.returncode != 0, (
+        prepared.returncode,
+        prepared.stdout,
+        prepared.stderr,
+    )
+    assert "does not support container account" in prepared.stderr, prepared.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka"
+    )
+    assert not Path(layout.image_dir).exists(), layout.image_dir
+    assert not Path(layout.clean_image_target).exists()
+    images_dir = Path(layout.image_dir).parent
+    assert not images_dir.exists() or not list(images_dir.glob(".staging-*"))
 
 
 # -- helper SUBMIT/ATTACH manifest binding & account mismatch -------------

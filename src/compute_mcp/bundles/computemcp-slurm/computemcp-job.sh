@@ -143,6 +143,7 @@ if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
 import os
 import re
+import stat
 import sys
 
 lock = sys.argv[1]
@@ -168,6 +169,16 @@ for part in parts[:-1]:
     except FileExistsError:
         if os.path.islink(current) or not os.path.isdir(current):
             raise SystemExit("invalid writable sandbox path component: %s" % current)
+final = os.path.join(current, parts[-1])
+try:
+    final_stat = os.lstat(final)
+except FileNotFoundError:
+    pass
+else:
+    if stat.S_ISLNK(final_stat.st_mode):
+        raise SystemExit("refusing symlink in writable sandbox path: %s" % final)
+    if not stat.S_ISREG(final_stat.st_mode):
+        raise SystemExit("invalid writable sandbox lock path component: %s" % final)
 os.chmod(parent, 0o700)
 PYLOCK
     exec 7>"$WRITABLE_LOCK"
@@ -184,7 +195,7 @@ READY="$STATE/ready"
 STARTED=0
 cleanup() {
     rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
-        "$STATE/container.endpoint"
+        "$STATE/container.endpoint" 2>/dev/null || true
     if [ "$STARTED" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop || true
     fi
@@ -193,7 +204,35 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
-rm -f "$READY"
+rm -f "$READY" 2>/dev/null || true
+
+# True when this node already has the runtime artifact a compute-node build
+# would create.  Apptainer tracks its sandbox template directory; Docker
+# containers live in the daemon and never create COMPUTEMCP_SANDBOX_DIR, so
+# probe the daemon by the same derived name container.sh uses.
+docker_container_exists() {
+    local NAME JOB_ID SYSTEM SUFFIX REMOTE_UID
+    JOB_ID="${COMPUTEMCP_JOB_ID:-default}"
+    SYSTEM="${COMPUTEMCP_SYSTEM:-computemcp}"
+    if [ -n "${COMPUTEMCP_CONTAINER_NAME:-}" ]; then
+        NAME="$COMPUTEMCP_CONTAINER_NAME"
+    else
+        SUFFIX=""
+        if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
+            SUFFIX="$(python3 -c 'import hashlib, sys
+print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COMPUTEMCP_DEPLOYMENT_ID")"
+        fi
+        REMOTE_UID="$(id -u 2>/dev/null || true)"
+        if [ -n "$REMOTE_UID" ]; then
+            NAME="computemcp-$REMOTE_UID-$SYSTEM$SUFFIX"
+        else
+            NAME="computemcp-$SYSTEM$SUFFIX"
+        fi
+        [ "$JOB_ID" = default ] || NAME="$NAME-$JOB_ID"
+    fi
+    command -v docker >/dev/null 2>&1 || return 1
+    docker container inspect "$NAME" >/dev/null 2>&1
+}
 
 # Compute-node build.  When the gateway configures ``build-location = compute``
 # (an architecture-mismatched partition, e.g. an ARM partition whose login nodes
@@ -205,19 +244,26 @@ rm -f "$READY"
 # helper's resolve_ssh_key fallback ran on the login node), so configure installs
 # the key.  The sandbox path falls back the same way as the other scripts.
 if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
-    BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
-    if [ -z "$BUILD_SANDBOX" ]; then
-        BUILD_SANDBOX="${COMPUTEMCP_STORAGE_ROOT:?COMPUTEMCP_SANDBOX_DIR or COMPUTEMCP_STORAGE_ROOT is required}/${COMPUTEMCP_SYSTEM:?COMPUTEMCP_SYSTEM is required}/sandbox"
-    fi
-    if [ ! -d "$BUILD_SANDBOX" ]; then
-        echo "Sandbox missing; building and configuring it on the compute node (build-location = compute)." >&2
-        # ``build`` runs the runtime build and the immediate configure (the
-        # container script's build action ends in configure for both runtimes),
-        # so the SSH key from the settings file is installed here too.
-        bash "$CONTAINER_SCRIPT" build
-    elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
-        echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
-        bash "$CONTAINER_SCRIPT" configure
+    if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+        if ! docker_container_exists; then
+            echo "Docker container missing; building and creating it on the compute node (build-location = compute)." >&2
+            bash "$CONTAINER_SCRIPT" build
+        fi
+    else
+        BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
+        if [ -z "$BUILD_SANDBOX" ]; then
+            BUILD_SANDBOX="${COMPUTEMCP_STORAGE_ROOT:?COMPUTEMCP_SANDBOX_DIR or COMPUTEMCP_STORAGE_ROOT is required}/${COMPUTEMCP_SYSTEM:?COMPUTEMCP_SYSTEM is required}/sandbox"
+        fi
+        if [ ! -d "$BUILD_SANDBOX" ]; then
+            echo "Sandbox missing; building and configuring it on the compute node (build-location = compute)." >&2
+            # ``build`` runs the runtime build and the immediate configure (the
+            # container script's build action ends in configure for both runtimes),
+            # so the SSH key from the settings file is installed here too.
+            bash "$CONTAINER_SCRIPT" build
+        elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
+            echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
+            bash "$CONTAINER_SCRIPT" configure
+        fi
     fi
 fi
 
@@ -274,28 +320,61 @@ if [ -z "$ACTUAL_CONTAINER_PORT" ]; then
     exit 1
 fi
 
-# Publish the node only after the container serves an SSH banner.
+# Publish the node only after the container serves an SSH banner.  One
+# wall-clock deadline bounds the whole wait, including reads: a server that
+# dribbles bytes without completing a valid banner cannot keep the read alive
+# past SSH_WAIT_SECONDS.
 python3 - "$ACTUAL_CONTAINER_PORT" "$SSH_WAIT_SECONDS" <<'PY'
 import socket
 import time
 import sys
 
+port = int(sys.argv[1])
 deadline = time.monotonic() + int(sys.argv[2])
-while time.monotonic() < deadline:
+
+
+def time_left():
+    return deadline - time.monotonic()
+
+
+while time_left() > 0:
     try:
-        with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2) as sock:
-            sock.settimeout(2)
-            with sock.makefile("rb") as stream:
-                for _ in range(20):
-                    line = stream.readline(4096)
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=max(0.05, min(2.0, time_left()))
+        ) as sock:
+            buffer = b""
+            lines = 0
+            while time_left() > 0 and lines < 20:
+                sock.settimeout(max(0.05, min(2.0, time_left())))
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    if buffer.startswith(b"SSH-"):
+                        raise SystemExit(0)
+                    break
+                buffer += chunk
+                while lines < 20:
+                    newline = buffer.find(b"\n")
+                    if newline >= 0:
+                        line = buffer[:newline]
+                        buffer = buffer[newline + 1:]
+                    elif len(buffer) >= 4096:
+                        line = buffer[:4096]
+                        buffer = buffer[4096:]
+                    else:
+                        break
+                    lines += 1
                     if line.startswith(b"SSH-"):
                         raise SystemExit(0)
-                    if not line:
-                        break
     except OSError:
         pass
-    time.sleep(1)
-raise SystemExit(f"Container SSH server did not become ready on port {sys.argv[1]}")
+    left = time_left()
+    if left <= 0:
+        break
+    time.sleep(min(1.0, left))
+raise SystemExit(f"Container SSH server did not become ready on port {port}")
 PY
 
 NODE="$(hostname -s)"
@@ -306,6 +385,6 @@ echo "Container ready on $NODE, port $ACTUAL_CONTAINER_PORT." >&2
 
 # Keep the allocation alive; the EXIT trap stops the container on termination.
 while :; do
-    sleep 10 &
+    sleep 10 7>&- 8>&- &
     wait "$!"
 done

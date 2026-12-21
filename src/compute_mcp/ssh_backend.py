@@ -163,6 +163,7 @@ async def connect_ssh(
             passphrase=passphrase,
             timeout=connect_timeout,
             interactive=interactive,
+            ambient_agent=ambient_agent,
         ) as keys:
             return await asyncssh.connect(
                 host,
@@ -1449,6 +1450,12 @@ class SSHBackend:
         # Highest generation ever requested per job.  A late request for an
         # older generation is stale and is refused instead of redialing it.
         self._job_generations: dict[str, int] = {}
+        # Publish fences bumped synchronously by disconnect_job before awaiting
+        # cleanup.  Keys are (job_id, generation) for a specific generation or
+        # (job_id, None) for the whole job.  An in-flight dial captures its
+        # fence token before connecting and refuses to cache the connection if
+        # a matching disconnect ran while it dialed.
+        self._job_disconnect_fences: dict[tuple[str, int | None], int] = {}
         # Reverse lookup so a job connection can be identified from its object.
         self._conn_job_keys: dict[int, tuple[str, int]] = {}
         # SFTP open serialization and channel budget.  Legacy/dedicated
@@ -1476,6 +1483,22 @@ class SSHBackend:
 
     def _job_lock(self, key: tuple[str, int]) -> asyncio.Lock:
         return self._job_locks.setdefault(key, asyncio.Lock())
+
+    def _job_fence_token(
+        self, job_id: str, generation: int | None = None
+    ) -> tuple[int, int]:
+        return (
+            self._job_disconnect_fences.get((job_id, None), 0),
+            self._job_disconnect_fences.get((job_id, generation), 0),
+        )
+
+    def _bump_job_fence(
+        self, job_id: str, generation: int | None = None
+    ) -> None:
+        key = (job_id, generation)
+        self._job_disconnect_fences[key] = (
+            self._job_disconnect_fences.get(key, 0) + 1
+        )
 
     def target_generation(self, target: str) -> int:
         """Return the current invalidation generation for *target*."""
@@ -1722,7 +1745,16 @@ class SSHBackend:
             raise SSHError("job-scoped connection requires a non-empty job id")
         generation = int(generation)
         key = (job_id, generation)
+        fence = self._job_fence_token(job_id, generation)
         async with self._job_lock(key):
+            # Re-check the fence before any cache reuse or dial: a disconnect
+            # that bumped it while we waited on the lock must reject this
+            # caller instead of returning a connection about to be closed.
+            if self._job_fence_token(job_id, generation) != fence:
+                raise StaleConnectionError(
+                    f"job {job_id!r}: generation {generation} is stale "
+                    "(job disconnected while waiting for job SSH dial)"
+                )
             target_epoch = self.target_generation(target.name)
             target_signature = _target_dial_signature(target)
             highest = self._job_generations.get(job_id)
@@ -1783,10 +1815,35 @@ class SSHBackend:
                 entry.target_name = target.name
                 entry.target_generation = target_epoch
                 entry.target_signature = target_signature
-            if self.target_generation(target.name) != target_epoch:
+            fence_bumped = self._job_fence_token(job_id, generation) != fence
+            target_changed = self.target_generation(target.name) != target_epoch
+            current_generation = self._job_generations.get(job_id)
+            generation_superseded = (
+                current_generation is not None
+                and current_generation != generation
+            )
+            if fence_bumped or target_changed or generation_superseded:
                 await self._dispose_job_entry(
-                    entry, reason="target config changed"
+                    entry,
+                    reason=(
+                        "job disconnected"
+                        if fence_bumped
+                        else "target config changed"
+                        if target_changed
+                        else "job generation superseded"
+                    ),
                 )
+                if fence_bumped:
+                    raise StaleConnectionError(
+                        f"job {job_id!r}: generation {generation} is stale "
+                        "(job disconnected during job SSH dial)"
+                    )
+                if generation_superseded:
+                    raise StaleConnectionError(
+                        f"job {job_id!r}: generation {generation} is stale "
+                        f"(current {current_generation}); refusing to cache an "
+                        "old endpoint"
+                    )
                 raise StaleConnectionError(
                     f"target {target.name!r}: config changed during job SSH dial"
                 )
@@ -1848,6 +1905,8 @@ class SSHBackend:
         except BaseException:
             for task in tasks:
                 task.cancel()
+            with contextlib.suppress(Exception):
+                gateway_sock.close()
             with contextlib.suppress(Exception):
                 pump_writer.close()
             with contextlib.suppress(Exception):
@@ -1978,11 +2037,20 @@ class SSHBackend:
     async def disconnect_job(
         self, job_id: str, *, generation: int | None = None
     ) -> None:
-        """Drop one job's cached connection(s); never touches other jobs."""
+        """Drop one job's cached connection(s); never touches other jobs.
+
+        The publish fence is bumped synchronously before any await so an
+        in-flight dial started before this disconnect cannot cache its
+        connection after cleanup returns.
+        """
+        job_id = str(job_id)
+        if generation is not None:
+            generation = int(generation)
+        self._bump_job_fence(job_id, generation)
         for key in list(self._job_connections):
             if key[0] != job_id:
                 continue
-            if generation is not None and key[1] != int(generation):
+            if generation is not None and key[1] != generation:
                 continue
             await self._drop_job_key(key, reason="job stopped")
 
@@ -2074,7 +2142,11 @@ class SSHBackend:
 
         client_keys = [target.client_key] if target.client_key else []
         if target.client_public_key:
-            client_keys.append(target.client_public_key)
+            # ``client_public_key`` selects an agent identity. Only pass it when
+            # an agent is active; legacy/disabled mode must not hand asyncssh a
+            # public key file as if it were a private client key.
+            if target.agent_path not in (None, "none"):
+                client_keys.append(target.client_public_key)
         server_host_key_algs = target.host_key_algorithms or ()
         extra: dict[str, object] = {}
         if sock is not None:

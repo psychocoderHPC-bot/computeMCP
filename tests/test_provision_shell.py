@@ -47,7 +47,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -192,7 +194,7 @@ def _embedded_python_blocks(script: Path) -> list[tuple[str, str]]:
     """
     text = script.read_text(encoding="utf-8")
     blocks: list[tuple[str, str]] = []
-    for match in re.finditer(r"<<'([A-Za-z_][A-Za-z0-9_]*)'\n", text):
+    for match in re.finditer(r"<<'([A-Za-z_][A-Za-z0-9_]*)'[^\n]*\n", text):
         tag = match.group(1)
         line_start = text.rfind("\n", 0, match.start()) + 1
         header = text[line_start:match.start()]
@@ -239,6 +241,35 @@ with socket.socket() as listener:
     listener.listen(16)
     sys.stderr.write("banner on %d\\n" % port)
     sys.stderr.flush()
+    while True:
+        conn, _ = listener.accept()
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
+'''
+
+DRIBBLE_BANNER_SERVER = '''#!/usr/bin/env python3
+"""TCP server that dribbles bytes forever without sending an SSH banner."""
+import socket
+import sys
+import threading
+import time
+
+port = int(sys.argv[1])
+
+
+def serve(conn):
+    try:
+        with conn:
+            while True:
+                conn.sendall(b"x")
+                time.sleep(0.1)
+    except OSError:
+        pass
+
+
+with socket.socket() as listener:
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(16)
     while True:
         conn, _ = listener.accept()
         threading.Thread(target=serve, args=(conn,), daemon=True).start()
@@ -1763,6 +1794,118 @@ def test_job_sh_builds_sandbox_on_compute_node(tmp_path, stubs):
     assert "build" in calls, (calls, result.stderr, result.stdout)
 
 
+def test_job_sh_compute_build_docker_reuses_existing_and_builds_missing(
+    tmp_path, stubs
+):
+    """Docker compute-location gate checks the daemon, not sandbox-dir existence."""
+    for label, existing in (("existing", True), ("missing", False)):
+        scenario = tmp_path / label
+        scenario.mkdir()
+        state = scenario / "state"
+        state.mkdir()
+        host_home = scenario / "home"
+        host_home.mkdir()
+        container_port = _free_port()
+        published_port = _published_port(container_port)
+        job_id = "job-1"
+        name = f"computemcp-{os.getuid()}-jdocker-{job_id}"
+        docker_log = scenario / "docker.log"
+        docker_state = scenario / "dockerstate"
+        if existing:
+            ctr = docker_state / f"ctr-{name}"
+            ctr.mkdir(parents=True)
+            (ctr / "owner").write_text(str(os.getuid()), encoding="utf-8")
+            (ctr / "system").write_text("jdocker", encoding="utf-8")
+        settings = scenario / "settings"
+        settings.write_text(
+            "\n".join(
+                [
+                    "export COMPUTEMCP_SYSTEM=jdocker",
+                    f"export COMPUTEMCP_STATE_DIR={state}",
+                    f"export COMPUTEMCP_STORAGE_ROOT={scenario / 'storage'}",
+                    f"export COMPUTEMCP_HOST_HOME={host_home}",
+                    "export COMPUTEMCP_CONTAINER_RUNTIME=docker",
+                    "export COMPUTEMCP_IMAGE=docker://ubuntu:24.04",
+                    "export COMPUTEMCP_BUILD_LOCATION=compute",
+                    f"export COMPUTEMCP_SANDBOX_DIR={scenario / 'absent-sandbox'}",
+                    "export COMPUTEMCP_ROOT_MODE=fakeroot",
+                    "export COMPUTEMCP_SSH_PUBLIC_KEY='ssh-ed25519 AAAATEST fixture@test'",
+                    "export COMPUTEMCP_SSH_USER=ubuntu",
+                    "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+                    f"export COMPUTEMCP_CONTAINER_PORT={container_port}",
+                    f"export COMPUTEMCP_JOB_ID={job_id}",
+                    f"export COMPUTEMCP_BUNDLE_DIR={BUNDLE_DIR}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.update(
+            {
+                "SLURM_JOB_ID": "9981" if existing else "9982",
+                "PATH": stubs.direct.shell_path,
+                "BANNER_SERVER": str(stubs_banner_path()),
+                "DOCKER_STUB_LOG": str(docker_log),
+                "DOCKER_STUB_STATE": str(docker_state),
+                "DOCKER_STUB_PUBLISHED_PORT": str(published_port),
+            }
+        )
+        stdout_path = scenario / "stdout"
+        stderr_path = scenario / "stderr"
+        with stdout_path.open("w", encoding="utf-8") as out_stream, (
+            stderr_path.open("w", encoding="utf-8")
+        ) as err_stream:
+            proc = subprocess.Popen(
+                ["/bin/bash", str(JOB), str(settings)],
+                stdin=subprocess.DEVNULL,
+                stdout=out_stream,
+                stderr=err_stream,
+                text=True,
+                env=env,
+                cwd=scenario,
+                start_new_session=True,
+            )
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if (state / "ready").is_file():
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            ready = (state / "ready").is_file()
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+            stdout = stdout_path.read_text(encoding="utf-8")
+            stderr = stderr_path.read_text(encoding="utf-8")
+            assert ready, (label, proc.returncode, stdout, stderr)
+            assert "already exists; use update" not in stderr, stderr
+            text = (
+                docker_log.read_text(encoding="utf-8")
+                if docker_log.exists()
+                else ""
+            )
+            assert f"docker start {name}" in text, (label, text)
+            if existing:
+                assert "docker build" not in text, (label, text)
+                assert "docker create" not in text, (label, text)
+            else:
+                assert "docker build" in text, (label, text)
+                assert "docker create" in text, (label, text)
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+            else:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+        _cleanup()
+
+
 def test_job_sh_login_build_location_does_not_build(tmp_path, stubs):
     """build-location = login: job.sh never builds on the compute node.
 
@@ -2805,6 +2948,9 @@ def _run_apptainer_start(
     node_arch: str,
     ssh_user: str = "ubuntu",
     endianness: str = "little",
+    ssh_wait_seconds: int = 2,
+    dribble_banner: bool = False,
+    timeout: int = 60,
 ) -> tuple[subprocess.CompletedProcess, Path]:
     """Configure a fake sandbox, give ``bin/sh`` an ELF machine, then ``start``.
 
@@ -2821,11 +2967,24 @@ def _run_apptainer_start(
 
     stub = root / "bin" / "apptainer"
     calls = root / "apptainer-calls.log"
-    stub.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\nexit 0\n",
-        encoding="utf-8",
-    )
+    if dribble_banner:
+        dribbler = root / "dribble_banner.py"
+        dribbler.write_text(DRIBBLE_BANNER_SERVER, encoding="utf-8")
+        stub_body = (
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> '{calls}'\n"
+            'if [ "$1" = instance ] && [ "$2" = start ]; then\n'
+            f'  PORT="$(cat "$COMPUTEMCP_STATE_DIR/runtime/container.port")"\n'
+            f'  nohup python3 "{dribbler}" "$PORT" >/dev/null 2>&1 </dev/null &\n'
+            '  echo "$!" > "$COMPUTEMCP_STATE_DIR/runtime/dribble.pid"\n'
+            'fi\n'
+            "exit 0\n"
+        )
+    else:
+        stub_body = f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\nexit 0\n"
+    stub.write_text(stub_body, encoding="utf-8")
 
+    state = root / "storage" / "archtest" / "state"
     env = dict(os.environ)
     env.update(
         {
@@ -2833,10 +2992,11 @@ def _run_apptainer_start(
             "COMPUTEMCP_SYSTEM": "archtest",
             "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
             "COMPUTEMCP_HOST_HOME": str(host_home),
+            "COMPUTEMCP_STATE_DIR": str(state),
             "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
             "COMPUTEMCP_STORAGE_ROOT": str(root / "storage"),
             "COMPUTEMCP_SSH_USER": ssh_user,
-            "COMPUTEMCP_SSH_WAIT_SECONDS": "2",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": str(ssh_wait_seconds),
             "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
             "COMPUTEMCP_NODE_ARCH": node_arch,
         }
@@ -2846,7 +3006,7 @@ def _run_apptainer_start(
         ["bash", str(CONTAINER), "start"],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout,
         env=env,
         cwd=root,
     )
@@ -2934,6 +3094,59 @@ def test_apptainer_start_rejects_big_endian_arch_mismatch(tmp_path):
     assert "exec format error" in result.stderr, result.stderr
     calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
     assert "instance start" not in calls_text, calls_text
+
+
+def test_apptainer_start_ignores_invalid_node_arch_override(tmp_path):
+    """An invalid COMPUTEMCP_NODE_ARCH is not trusted as the node identity.
+
+    The override must be validated through canonical_arch; garbage falls back to
+    the real ``uname -m`` so a mismatched sandbox is still rejected instead of
+    the architecture check being silently skipped.
+    """
+    machine = os.uname().machine.lower()
+    if machine in ("x86_64", "amd64"):
+        sandbox_machine = 0xB7
+        expected_node_arch = "x86_64"
+    elif machine in ("aarch64", "arm64"):
+        sandbox_machine = 0x3E
+        expected_node_arch = "aarch64"
+    else:
+        pytest.skip(f"no ELF stub mapping for host architecture {machine!r}")
+
+    result, calls = _run_apptainer_start(
+        tmp_path,
+        sandbox_sh_machine=sandbox_machine,
+        node_arch="not-a-real-arch",
+    )
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "does not match" in result.stderr, result.stderr
+    assert expected_node_arch in result.stderr, result.stderr
+    calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    assert "instance start" not in calls_text, calls_text
+
+
+def test_apptainer_wait_for_banner_enforces_wall_clock_deadline(tmp_path):
+    """Dribbled bytes must not extend the banner read past SSH_WAIT_SECONDS."""
+    state = tmp_path / "apptainer" / "storage" / "archtest" / "state"
+    started = time.monotonic()
+    try:
+        result, _ = _run_apptainer_start(
+            tmp_path,
+            sandbox_sh_machine=0x3E,
+            node_arch="x86_64",
+            ssh_wait_seconds=2,
+            dribble_banner=True,
+            timeout=15,
+        )
+    finally:
+        pidfile = state / "runtime" / "dribble.pid"
+        if pidfile.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pidfile.read_text(encoding="utf-8").strip()), 15)
+    elapsed = time.monotonic() - started
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "Container SSH server did not become ready" in result.stderr, result.stderr
+    assert elapsed < 10, f"banner wait ignored its wall-clock deadline: {elapsed:.1f}s"
 
 
 def test_batch_job_start_rejects_stale_login_arch_sandbox(tmp_path):
@@ -3065,7 +3278,11 @@ def test_batch_job_start_rejects_stale_login_arch_sandbox(tmp_path):
 
 
 def _run_apptainer_build(
-    tmp_path: Path, image: str
+    tmp_path: Path,
+    image: str,
+    *,
+    build_exit: int = 0,
+    partial_sandbox: bool = False,
 ) -> tuple[subprocess.CompletedProcess, Path]:
     """Run the real ``apptainer_build`` with an argv/def-capturing stub.
 
@@ -3079,12 +3296,27 @@ def _run_apptainer_build(
     def_capture = root / "definition"
     calls = root / "apptainer.log"
     stub = bin_dir / "apptainer"
+    partial = (
+        "  SANDBOX_PATH=''\n"
+        "  PREV=''\n"
+        "  for ARG in \"$@\"; do\n"
+        "    [ \"$PREV\" = '--sandbox' ] && SANDBOX_PATH=\"$ARG\"\n"
+        "    PREV=\"$ARG\"\n"
+        "  done\n"
+        "  [ -n \"$SANDBOX_PATH\" ] && mkdir -p \"$SANDBOX_PATH/partial\"\n"
+        if partial_sandbox
+        else ""
+    )
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f"printf 'apptainer %s\\n' \"$*\" >> '{calls}'\n"
-        "# The definition path is the final argv element of ``apptainer build``.\n"
-        "for LAST in \"$@\"; do :; done\n"
-        f"[ -f \"$LAST\" ] && cp -- \"$LAST\" '{def_capture}'\n"
+        "if [ \"$1\" = build ]; then\n"
+        "  # The definition path is the final argv element of ``apptainer build``.\n"
+        "  for LAST in \"$@\"; do :; done\n"
+        f"  [ -f \"$LAST\" ] && cp -- \"$LAST\" '{def_capture}'\n"
+        + partial
+        + f"  exit {build_exit}\n"
+        "fi\n"
         "exit 0\n",
         encoding="utf-8",
     )
@@ -3158,6 +3390,20 @@ def test_apptainer_build_leaves_unsupported_scheme_untouched(tmp_path):
     result, _ = _run_apptainer_build(tmp_path, "oras://ghcr.io/org/img:tag")
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "must use docker://" in result.stderr, result.stderr
+
+
+def test_apptainer_build_failure_removes_partial_sandbox(tmp_path):
+    """A failed build must exit non-zero and leave no sandbox behind."""
+    result, _ = _run_apptainer_build(
+        tmp_path,
+        "docker://ubuntu:24.04",
+        build_exit=7,
+        partial_sandbox=True,
+    )
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "Apptainer build failed" in result.stderr, result.stderr
+    sandbox = tmp_path / "appbuild" / "sandbox"
+    assert not sandbox.exists(), "failed apptainer build promoted a partial sandbox"
 
 
 def test_docker_build_collapses_doubled_docker_prefix(tmp_path, stubs):
@@ -5096,6 +5342,61 @@ def test_apptainer_configure_creates_missing_account(tmp_path):
     assert (host_home / ".ssh/authorized_keys").is_file()
 
 
+@pytest.mark.parametrize("failure", ["python", "install"])
+def test_apptainer_configure_propagates_failure_in_conditional_context(
+    tmp_path, failure
+):
+    """A configure failure inside ``if !`` must return non-zero.
+
+    Bash disables errexit for a function called in a conditional context, so
+    the trailing success echo used to mask Python or authorized-key install
+    failures.  Exercise the real functions in that exact calling context.
+    """
+    script = CONTAINER.read_text(encoding="utf-8")
+    root = tmp_path / "apptainer"
+    sandbox = _make_fake_sandbox(root)
+    if failure == "python":
+        (sandbox / "usr/bin/fakeroot").unlink()
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    apptainer_stub = bin_dir / "apptainer"
+    apptainer_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    apptainer_stub.chmod(0o755)
+    host_home = root / "hosthome"
+    if failure == "install":
+        host_home.mkdir(parents=True, exist_ok=True)
+        (host_home / ".ssh").write_text("not a directory\n", encoding="utf-8")
+    code = (
+        "set -euo pipefail\n"
+        "umask 077\n"
+        + _shell_function(script, "install_authorized_key")
+        + _shell_function(script, "apptainer_configure")
+        + f"SANDBOX={shlex.quote(str(sandbox))}\n"
+        + "CONTAINER_PORT=2222\nSSH_USER=ubuntu\n"
+        + f"HOST_HOME={shlex.quote(str(host_home))}\n"
+        + "export COMPUTEMCP_SSH_PUBLIC_KEY='ssh-ed25519 AAAATEST fixture@test'\n"
+        + "if ! apptainer_configure; then exit 42; fi\n"
+        + "exit 0\n"
+    )
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert result.returncode == 42, (
+        result.returncode,
+        result.stdout,
+        result.stderr,
+    )
+    assert "Configured sandbox" not in result.stderr, result.stderr
+    if failure == "install":
+        assert "cannot install authorized_keys" in result.stderr, result.stderr
+
+
 def test_clean_image_digest_pin_mismatch_fails(tmp_path, stubs):
     """An operator-pinned digest aborts on a different clean base."""
     env, _sandbox, _host_home, _log = _apptainer_base_env(
@@ -6148,6 +6449,217 @@ def test_batch_job_keeps_sane_path_and_recovers_home_under_minimal_export(
             proc.stderr.close()
 
 
+def test_job_sh_rejects_symlinked_writable_lock_without_truncating_target(tmp_path):
+    """The final writable lock path must not follow a symlink before exec 7>."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        "exit 0\n",
+    )
+    state = tmp_path / "state"
+    writable = tmp_path / "writable" / "sandbox"
+    writable.parent.mkdir(parents=True)
+    target = tmp_path / "lock-target"
+    target.write_text("must-survive\n", encoding="utf-8")
+    Path(str(writable) + ".lock").symlink_to(target)
+    settings = tmp_path / "symlink.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                "export COMPUTEMCP_CONTAINER_PORT=2222",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=2",
+                "export COMPUTEMCP_DEPLOYMENT_ID=symlink-dep",
+                f"export COMPUTEMCP_WRITABLE_SANDBOX_DIR={writable}",
+                "export COMPUTEMCP_ROOT_MODE=fakeroot",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={"SLURM_JOB_ID": "994", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "symlink" in result.stderr, result.stderr
+    assert target.read_text(encoding="utf-8") == "must-survive\n"
+    assert not log.exists(), "container script ran despite symlinked writable lock"
+
+
+def test_job_sh_term_releases_writable_lock_immediately(
+    tmp_path, stubs, housekeeping
+):
+    """The background sleep must not inherit the job lock descriptors."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    port = _free_port()
+    housekeeping.start_banner(port)
+    assert _wait_port(port, timeout=10)
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    lock_path = Path(str(writable) + ".lock")
+    settings = tmp_path / "lock.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+                "export COMPUTEMCP_DEPLOYMENT_ID=lock-release-dep",
+                f"export COMPUTEMCP_WRITABLE_SANDBOX_DIR={writable}",
+                "export COMPUTEMCP_ROOT_MODE=fakeroot",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["/bin/bash", str(JOB), str(settings)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"SLURM_JOB_ID": "995", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (state / "ready").is_file() and log.exists():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert (state / "ready").is_file(), (
+            proc.poll(),
+            proc.stderr.read(2000) if proc.poll() is not None else "",
+        )
+        assert lock_path.exists()
+        time.sleep(0.3)
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+        deadline = time.monotonic() + 2.5
+        released = False
+        while time.monotonic() < deadline:
+            with lock_path.open("a+") as lock:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.05)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    released = True
+                    break
+        assert released, "background sleep kept the writable lock after TERM"
+        assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        with contextlib.suppress(Exception):
+            proc.stdout.close()
+            proc.stderr.close()
+
+
+def test_job_sh_cleanup_stops_container_when_ready_removal_fails(
+    tmp_path, stubs, housekeeping
+):
+    """A failing ready cleanup must not abort the EXIT trap before stop."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    port = _free_port()
+    housekeeping.start_banner(port)
+    assert _wait_port(port, timeout=10)
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    settings = tmp_path / "cleanup.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        ["/bin/bash", str(JOB), str(settings)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"SLURM_JOB_ID": "996", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (state / "ready").is_file() and log.exists():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert (state / "ready").is_file(), (
+            proc.poll(),
+            proc.stderr.read(2000) if proc.poll() is not None else "",
+        )
+        # Make rm -f "$READY" fail in the EXIT trap.
+        (state / "ready").unlink()
+        (state / "ready").mkdir()
+        time.sleep(0.2)
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=10)
+        assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        with contextlib.suppress(Exception):
+            proc.stdout.close()
+            proc.stderr.close()
+
+
 def test_job_sh_stops_container_when_start_fails_after_launch(tmp_path):
     """A post-start start failure still triggers container stop cleanup."""
     bundle = tmp_path / "bundle"
@@ -6188,6 +6700,110 @@ def test_job_sh_stops_container_when_start_fails_after_launch(tmp_path):
     )
     assert result.returncode != 0, result.stdout
     assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+
+
+def test_job_sh_banner_wait_enforces_wall_clock_deadline(tmp_path):
+    """The batch job's second banner probe must honor one wall-clock deadline."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    log = tmp_path / "container.log"
+    port = _free_port()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "esac\n",
+    )
+    dribbler = tmp_path / "dribble_banner.py"
+    dribbler.write_text(DRIBBLE_BANNER_SERVER, encoding="utf-8")
+    server = subprocess.Popen(
+        [sys.executable, str(dribbler), str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_port(port, timeout=10)
+        state = tmp_path / "state"
+        state.mkdir()
+        settings = tmp_path / "job.settings"
+        settings.write_text(
+            "\n".join(
+                (
+                    f"export COMPUTEMCP_STATE_DIR={state}",
+                    f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                    f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                    "export COMPUTEMCP_SSH_WAIT_SECONDS=2",
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        result = subprocess.run(
+            ["/bin/bash", str(JOB), str(settings)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={"SLURM_JOB_ID": "993", "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(server.pid, 15)
+        with contextlib.suppress(Exception):
+            server.wait(timeout=5)
+    assert result.returncode != 0, (result.returncode, result.stdout, result.stderr)
+    assert "Container SSH server did not become ready" in result.stderr, result.stderr
+    assert elapsed < 10, f"job.sh banner wait ignored its deadline: {elapsed:.1f}s"
+    assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    assert not (state / "ready").exists()
+
+
+def test_docker_endpoint_fails_for_absent_or_unqueryable_container(tmp_path, stubs):
+    """Docker endpoint must propagate absent-container and port-query failure."""
+    container_port = _free_port()
+    workdir = tmp_path / "dockerendpoint"
+    workdir.mkdir()
+    env = _base_env("dockendpoint", workdir / "storage", container_port)
+    env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
+    env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
+    env["PATH"] = stubs.direct.shell_path
+
+    absent = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=workdir,
+    )
+    assert absent.returncode != 0, (absent.returncode, absent.stdout, absent.stderr)
+    assert "ENDPOINT" not in absent.stdout, absent.stdout
+
+    ctr = workdir / "dockerstate" / "ctr-computemcp-dockendpoint"
+    ctr.mkdir(parents=True)
+    (ctr / "owner").write_text(str(os.getuid()), encoding="utf-8")
+    (ctr / "system").write_text("dockendpoint", encoding="utf-8")
+    unqueryable = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=workdir,
+    )
+    assert unqueryable.returncode != 0, (
+        unqueryable.returncode,
+        unqueryable.stdout,
+        unqueryable.stderr,
+    )
+    assert "ENDPOINT" not in unqueryable.stdout, unqueryable.stdout
 
 
 def test_container_start_stops_docker_after_banner_failure(tmp_path, stubs):
@@ -6951,6 +7567,166 @@ def test_container_rejects_explicit_state_dir_overlapping_protected_paths(
         assert "overlap" in result.stderr, (label, result.stderr)
 
 
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("COMPUTEMCP_RECIPE_BUILD_REVISION", "invalid recipe build revision"),
+        ("COMPUTEMCP_BUILD_REVISION", "invalid build revision"),
+        ("COMPUTEMCP_BUILD_SETUP_DIGEST", "invalid build setup digest"),
+        ("COMPUTEMCP_BUILD_HELPER_REVISION", "invalid build helper revision"),
+    ],
+)
+def test_v2_provision_rejects_trailing_newline_build_identity_before_mutation(
+    tmp_path, stubs, fake_slurm_env, field, message
+):
+    """Provision layout rejects trailing-newline build identity before writes."""
+    system = "v2nl"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2nl"
+    )
+    generation = "f" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable_root = environment_dir / "writable" / generation
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                writable_root / "shared" / "sandbox"
+            ),
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_LOCATION": "compute",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+        }
+    )
+    env.pop("COMPUTEMCP_HOME_BASE", None)
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+    env[field] = env[field] + "\n"
+    rejected = _run_provision(env, workdir, "prepare", "v2nl")
+    assert rejected.returncode == 2, (
+        field,
+        rejected.returncode,
+        rejected.stdout,
+        rejected.stderr,
+    )
+    assert message in rejected.stderr, rejected.stderr
+    assert not Path(f"{storage}-homes").exists()
+    job_state = _job_dir(storage, system, "v2nl")
+    assert not (job_state / f"srun-{system}.settings").exists()
+    assert not (job_state / "home").exists()
+
+
+def test_direct_v2_fallback_rejects_state_inside_derived_home_base(tmp_path):
+    """Derived <storage-root>-homes home_base is validated against STATE_DIR."""
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = (
+        environment_dir / "writable" / generation / "shared" / "sandbox"
+    )
+    derived_base = Path(f"{storage}-homes") / deployment_id
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_STATE_DIR": str(derived_base / "state"),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+    }
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "overlap" in result.stderr, result.stderr
+
+
+def test_container_rejects_trailing_newline_recipe_revision(tmp_path):
+    """A revision with a trailing newline must fail layout validation (exit 2)."""
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = (
+        environment_dir / "writable" / generation / "shared" / "sandbox"
+    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation + "\n",
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_STATE_DIR": str(storage / "site" / "state" / "jobs" / "job-1"),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+        "COMPUTEMCP_HOST_HOME": str(tmp_path / "safe-home"),
+        "COMPUTEMCP_HOME_BASE": str(tmp_path / "base-homes"),
+    }
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "invalid recipe build revision" in result.stderr, result.stderr
+
+
 def test_v2_provision_rejects_explicit_state_dir_and_host_home_overlaps(
     tmp_path, stubs, fake_slurm_env
 ):
@@ -6988,6 +7764,7 @@ def test_v2_provision_rejects_explicit_state_dir_and_host_home_overlaps(
     expected_base = Path(f"{storage}-homes/{deployment_id}")
     bad_states = (
         ("home", expected_base / "shared"),
+        ("home-base-child", expected_base / "state"),
         ("storage-root", storage),
         ("deploy", storage / "bundle"),
         ("environment", environment_dir),
@@ -7019,7 +7796,29 @@ def test_v2_provision_rejects_explicit_state_dir_and_host_home_overlaps(
 
 def _shell_function(script: str, name: str) -> str:
     start = script.index(f"{name}() {{\n")
-    return script[start : script.index("\n}\n", start) + 3]
+    pos = start
+    while True:
+        end = script.index("\n}\n", pos) + 3
+        segment = script[start:end]
+        skip_to = None
+        search_from = 0
+        while True:
+            match = re.search(r"<<'([A-Za-z_][A-Za-z0-9_]*)'", segment[search_from:])
+            if match is None:
+                break
+            tag = match.group(1)
+            opener_end = start + search_from + match.end()
+            line_end = script.find("\n", opener_end)
+            close = script.find("\n" + tag + "\n", line_end)
+            if close == -1:
+                break
+            if close + len(tag) + 2 > end:
+                skip_to = close
+                break
+            search_from = close + len(tag) + 2 - start
+        if skip_to is None:
+            return segment
+        pos = skip_to
 
 
 @pytest.mark.parametrize("value", ["$HOME/store", "~/store"])

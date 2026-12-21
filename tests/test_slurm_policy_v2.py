@@ -1552,29 +1552,13 @@ def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
     assert caps_assoc.queue_profiles["next"]["can_test"] is False
     assert caps_assoc.queue_profiles["next"]["can_associate"] is True
 
-    # Missing/invalid test policy pair fails closed.
-    bad_stub = StubQueue(
-        name="next",
-        partition="gpu-next",
-        explicit_partition=True,
-        test=dataclasses.replace(_next_test_policy(), pairs=()),
-    )
-    policy = _replace_queue(_complete_policy(), "next", bad_stub)
-    _c3, snap3, _ = _fixture(policy=policy)
-    with pytest.raises(PolicyDenied):
-        _plan(snap3, queue="next", mode="test")
-    no_pair_stub = StubQueue(
-        name="next",
-        partition="gpu-next",
-        explicit_partition=True,
-        test=dataclasses.replace(
-            _next_test_policy(), pairs=None, accounts=None, qos=None
-        ),
-    )
-    policy = _replace_queue(_complete_policy(), "next", no_pair_stub)
-    _c4, snap4, _ = _fixture(policy=policy)
-    with pytest.raises(PolicyDenied):
-        _plan(snap4, queue="next", mode="test")
+    # Missing or partial test policy associations are rejected by the model.
+    for changes in (
+        {"pairs": ()},
+        {"pairs": None, "accounts": None, "qos": None},
+    ):
+        with pytest.raises(ConfigError):
+            dataclasses.replace(_next_test_policy(), **changes)
 
     # Hidden association: own-associations requires both field and client flag.
     policy_no_assoc = _complete_policy(
@@ -2111,6 +2095,11 @@ def test_fixture_roundtrip_capability_immutability_and_v1_rejection():
         env.host_key_sha256 = PIN_B  # type: ignore[misc]
     with pytest.raises(TypeError):
         env.defaults_origin["image"] = "local"  # type: ignore[index]
+    stage = profile.stages["sbatch"]
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"  # type: ignore[index]
     with pytest.raises(TypeError):
         snapshot.clients["alpaka"].access["rosi"] = None  # type: ignore[index]
     with pytest.raises(TypeError):
@@ -2150,6 +2139,77 @@ def test_fixture_roundtrip_capability_immutability_and_v1_rejection():
     }
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(legacy_raw)
+
+
+def test_snapshot_deep_freezes_stage_options_and_ignores_source_mutation():
+    base = _complete_policy()
+    v100 = base.queues["gpu-v100"]
+    source_options = {
+        "ntasks-per-node": 1,
+        "array-option": ["alpha", "beta"],
+    }
+    source_mapping = dict(v100.stages["sbatch"].mapping)
+    source_stages = {
+        "sbatch": SlurmStageConfig(
+            options=source_options,
+            mapping=source_mapping,
+        ),
+        "srun": SlurmStageConfig(
+            options=dict(v100.stages["srun"].options),
+            mapping=dict(v100.stages["srun"].mapping),
+        ),
+    }
+    modified_v100 = dataclasses.replace(v100, stages=source_stages)
+    policy = _replace_queue(base, "gpu-v100", modified_v100)
+    _config, snapshot, _target = _fixture(policy=policy)
+    stage = snapshot.targets["rosi"].queues["gpu-v100"].stages["sbatch"]
+    assert stage.options["array-option"] == ("alpha", "beta")
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError):
+        stage.options["array-option"][0] = "gamma"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"  # type: ignore[index]
+    source_options["array-option"].append("gamma")
+    source_options["ntasks-per-node"] = 9
+    source_mapping.pop("nodes")
+    assert stage.options["array-option"] == ("alpha", "beta")
+    assert stage.options["ntasks-per-node"] == 1
+    assert stage.mapping["nodes"] == "nodes"
+
+    # A live snapshot keeps rendering and its plan digest after source edits.
+    render_base = _complete_policy()
+    render_v100 = render_base.queues["gpu-v100"]
+    render_source_stages = {
+        "sbatch": SlurmStageConfig(
+            options=dict(render_v100.stages["sbatch"].options),
+            mapping=dict(render_v100.stages["sbatch"].mapping),
+        ),
+        "srun": SlurmStageConfig(
+            options=dict(render_v100.stages["srun"].options),
+            mapping=dict(render_v100.stages["srun"].mapping),
+        ),
+    }
+    render_policy = _replace_queue(
+        render_base,
+        "gpu-v100",
+        dataclasses.replace(render_v100, stages=render_source_stages),
+    )
+    _config, render_snapshot, _target = _fixture(policy=render_policy)
+    before = _plan(
+        render_snapshot, queue="gpu-v100", environment="development"
+    )
+    before_revision = render_snapshot.revision
+    render_source_stages["sbatch"].options["ntasks-per-node"] = 7
+    render_source_stages["sbatch"].mapping.clear()
+    after = _plan(
+        render_snapshot, queue="gpu-v100", environment="development"
+    )
+    assert after.rendered.sbatch_argv == before.rendered.sbatch_argv
+    assert after.plan_digest == before.plan_digest
+    assert render_snapshot.revision == before_revision
+    assert "--ntasks-per-node=1" in after.rendered.sbatch_argv
+    assert "--nodes=1" in after.rendered.sbatch_argv
 
 
 # -- Versioned build manifest / generation identity -------------------------
@@ -2735,6 +2795,194 @@ def test_short_option_n_maps_to_ntasks():
     assert policy_module._canonical_opt_name("N") == "nodes"
 
 
+def test_test_policy_validates_normalizes_and_isolates_inputs():
+    base = _next_test_policy()
+    pairs = [["project123", "normal"]]
+    list_policy = QueueTestPolicy(
+        partition=base.partition,
+        accounts=None,
+        qos=None,
+        pairs=pairs,
+        max_nodes=base.max_nodes,
+        max_gpus_per_node=base.max_gpus_per_node,
+        max_cpus_per_node=base.max_cpus_per_node,
+        max_mem_mib_per_node=base.max_mem_mib_per_node,
+        max_time_minutes=base.max_time_minutes,
+        max_attempts_per_draft=base.max_attempts_per_draft,
+        min_interval_seconds=base.min_interval_seconds,
+    )
+    assert list_policy.pairs == (("project123", "normal"),)
+    assert association_matches_test_policy(
+        list_policy,
+        Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+    pairs[0][0] = "evil"
+    pairs.append(["other", "normal"])
+    assert list_policy.pairs == (("project123", "normal"),)
+    assert association_matches_test_policy(
+        list_policy,
+        Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+    assert not association_matches_test_policy(
+        list_policy,
+        Association(account="evil", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+
+    accounts = ["project123"]
+    qos = ["normal"]
+    list_form = QueueTestPolicy(
+        partition=base.partition,
+        accounts=accounts,
+        qos=qos,
+        pairs=None,
+        max_nodes=base.max_nodes,
+        max_gpus_per_node=base.max_gpus_per_node,
+        max_cpus_per_node=base.max_cpus_per_node,
+        max_mem_mib_per_node=base.max_mem_mib_per_node,
+        max_time_minutes=base.max_time_minutes,
+        max_attempts_per_draft=base.max_attempts_per_draft,
+        min_interval_seconds=base.min_interval_seconds,
+    )
+    assert list_form.accounts == ("project123",)
+    assert list_form.qos == ("normal",)
+    accounts.append("evil")
+    qos[0] = "debug"
+    assert list_form.accounts == ("project123",)
+    assert list_form.qos == ("normal",)
+
+    # Snapshot freezing copies the test policy and preserves decisions.
+    stub = StubQueue(
+        name="next",
+        partition=base.partition,
+        explicit_partition=True,
+        test=list_policy,
+    )
+    snapshot = build_policy_snapshot(
+        _fixture(policy=_replace_queue(_complete_policy(), "next", stub))[0]
+    )
+    snapshot_test = snapshot.targets["rosi"].queues["next"].test
+    assert snapshot_test is not None
+    assert snapshot_test.pairs == (("project123", "normal"),)
+    assert snapshot_test is not list_policy
+    assert association_matches_test_policy(
+        snapshot_test,
+        Association(account="project123", use_site_account=False, qos="normal", use_site_qos=False),
+    )
+
+    inherited = dataclasses.replace(
+        base, max_attempts_per_draft=None, min_interval_seconds=None
+    )
+    assert inherited.max_attempts_per_draft is None
+    assert inherited.min_interval_seconds is None
+
+    malformed = [
+        {"partition": "bad partition"},
+        {"partition": 123},
+        {"accounts": "project123", "qos": ("normal",), "pairs": None},
+        {"accounts": [123], "qos": ("normal",), "pairs": None},
+        {"accounts": None, "qos": None, "pairs": None},
+        {"accounts": (), "qos": ("normal",), "pairs": None},
+        {"accounts": ("project123",), "qos": None, "pairs": None},
+        {"accounts": None, "qos": ("normal",), "pairs": None},
+        {"accounts": (), "qos": (), "pairs": None},
+        {"accounts": ("project123",), "qos": ("normal",), "pairs": ()},
+        {"accounts": ("project123",), "qos": (), "pairs": None},
+        {"pairs": ()},
+        {"pairs": [], "accounts": None, "qos": None},
+        {"accounts": ("project123",), "qos": ("normal",), "pairs": (("project123", "normal"),)},
+        {"pairs": [("project123",)]},
+        {"pairs": [["project123", "normal", "extra"]]},
+        {"pairs": [("", "normal")]},
+        {"pairs": [("bad account", "normal")]},
+        {"pairs": [("project123", "normal"), ("project123", "normal")]},
+        {"pairs": [("project123", "normal")], "accounts": ("project123",), "qos": ("normal",)},
+        {"pairs": [("project123", "normal")], "accounts": ("project123",), "qos": None},
+        {"max_nodes": True},
+        {"max_nodes": 0},
+        {"max_nodes": -1},
+        {"max_gpus_per_node": -1},
+        {"max_cpus_per_node": 0},
+        {"max_mem_mib_per_node": 0},
+        {"max_mem_mib_per_node": True},
+        {"max_time_minutes": 0},
+        {"max_attempts_per_draft": 0},
+        {"min_interval_seconds": -1},
+        {"min_interval_seconds": True},
+        {"max_nodes": 2**31},
+    ]
+    for changes in malformed:
+        with pytest.raises(ConfigError):
+            dataclasses.replace(base, **changes)
+
+
+def test_inspection_policy_validates_normalizes_and_isolates_inputs():
+    base = _complete_policy().inspect
+    assert base is not None
+    operations = ["partitions", "jobs"]
+    fields = ["partition-limits", "node-shapes"]
+    policy = InspectionPolicy(
+        operations=operations,
+        timeout_seconds=10,
+        max_output_bytes=262144,
+        cache_seconds=0,
+        fields=fields,
+    )
+    assert policy.operations == frozenset({"partitions", "jobs"})
+    assert policy.fields == frozenset({"partition-limits", "node-shapes"})
+    empty_policy = InspectionPolicy(
+        operations=[],
+        timeout_seconds=10,
+        max_output_bytes=262144,
+        cache_seconds=30,
+        fields=[],
+    )
+    assert empty_policy.operations == frozenset()
+    assert empty_policy.fields == frozenset()
+    operations.append("diagnose")
+    fields[0] = "own-associations"
+    assert policy.operations == frozenset({"partitions", "jobs"})
+    assert policy.fields == frozenset({"partition-limits", "node-shapes"})
+
+    # Snapshot freezing copies and freezes inspection policy collections.
+    target_policy = _replace_queue(
+        _complete_policy(),
+        "next",
+        StubQueue(
+            name="next",
+            partition="gpu-next",
+            explicit_partition=True,
+            test=_next_test_policy(),
+        ),
+    )
+    frozen_policy = dataclasses.replace(target_policy, inspect=policy)
+    snapshot = build_policy_snapshot(
+        _fixture(policy=frozen_policy)[0]
+    )
+    snapshot_inspect = snapshot.targets["rosi"].inspect
+    assert snapshot_inspect is not None
+    assert snapshot_inspect.operations == frozenset({"partitions", "jobs"})
+    assert snapshot_inspect.fields == frozenset({"partition-limits", "node-shapes"})
+    assert snapshot_inspect is not policy
+
+    malformed = [
+        {"operations": "jobs"},
+        {"operations": ["jobs", "unknown"]},
+        {"operations": ["jobs", 1]},
+        {"fields": "node-shapes"},
+        {"fields": ["node-shapes", "unknown"]},
+        {"fields": ["node-shapes", 1]},
+        {"cache_seconds": -1},
+        {"cache_seconds": True},
+        {"cache_seconds": 1.5},
+        {"cache_seconds": 2**31},
+        {"timeout_seconds": 0},
+        {"timeout_seconds": True},
+        {"max_output_bytes": 0},
+        {"accounting_lookback_seconds": 0},
+    ]
+    for changes in malformed:
+        with pytest.raises(ConfigError):
+            dataclasses.replace(base, **changes)
 def test_short_option_aliases_canonicalize_attached_forms():
     from compute_mcp import slurm_policy as policy_module
 
