@@ -2826,6 +2826,38 @@ def test_parse_duration_rejects_huge_digit_input_without_valueerror():
         parse_duration_minutes_exact("1" * 5000)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1-12", 2160),
+        ("1-12:30", 2190),
+        ("2-00", 2880),
+        ("0-01", 60),
+        ("1-12:00:00", 2160),
+    ],
+)
+def test_parse_duration_accepts_day_hour_forms(value, expected):
+    assert parse_duration_minutes_exact(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1-12.5",
+        "1-12:30.5",
+        "1-24",
+        "1-12:60",
+        "1-12:30:60",
+        "0-00",
+        "-1-12",
+        "1--12",
+    ],
+)
+def test_parse_duration_rejects_fractional_and_invalid_day_hour_forms(value):
+    with pytest.raises(ConfigError):
+        parse_duration_minutes_exact(value)
+
+
 def test_literal_and_target_names_reject_trailing_newline():
     with pytest.raises(ConfigError):
         validate_literal_name("gpu\n")

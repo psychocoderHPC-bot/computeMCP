@@ -31,6 +31,7 @@ from compute_mcp.config import (
     load_config,
     parse_config,
     parse_config_v2,
+    parse_duration_minutes_exact,
     pin_queue_environment_host_key,
 )
 from compute_mcp.slurm_policy import (
@@ -68,6 +69,38 @@ V2_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "config-v2.examp
 
 def _example_toml() -> str:
     return V2_EXAMPLE.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1-12", 2160),
+        ("1-12:30", 2190),
+        ("2-00", 2880),
+        ("0-01", 60),
+        ("1-12:00:00", 2160),
+    ],
+)
+def test_parse_duration_accepts_day_hour_forms(value, expected):
+    assert parse_duration_minutes_exact(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1-12.5",
+        "1-12:30.5",
+        "1-24",
+        "1-12:60",
+        "1-12:30:60",
+        "0-00",
+        "-1-12",
+        "1--12",
+    ],
+)
+def test_parse_duration_rejects_fractional_and_invalid_day_hour_forms(value):
+    with pytest.raises(ConfigError):
+        parse_duration_minutes_exact(value)
 
 
 def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:

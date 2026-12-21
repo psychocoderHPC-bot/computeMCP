@@ -294,6 +294,11 @@ _TIME_PATTERNS = (
     ("minutes", re.compile(r"^([0-9]+)$")),
     ("m_s", re.compile(r"^([0-9]+):([0-9]{1,2})$")),
     ("h_m_s", re.compile(r"^([0-9]+):([0-9]{1,2}):([0-9]{1,2})$")),
+    ("d_h", re.compile(r"^([0-9]+)-([0-9]{1,2})$")),
+    (
+        "d_h_m",
+        re.compile(r"^([0-9]+)-([0-9]{1,2}):([0-9]{1,2})$"),
+    ),
     (
         "d_h_m_s",
         re.compile(r"^([0-9]+)-([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$"),
@@ -302,7 +307,12 @@ _TIME_PATTERNS = (
 
 
 def parse_duration_minutes_exact(value: object, *, where: str = "time") -> int:
-    """Parse a bounded duration into exact whole minutes without rounding."""
+    """Parse a bounded duration into exact whole minutes without rounding.
+
+    Accepted forms include ``minutes``, ``MM:SS``, ``HH:MM:SS``,
+    ``D-H``, ``D-H:M`` and ``D-H:M:S``.  Every form must resolve to a
+    positive whole number of minutes.
+    """
     if not isinstance(value, str):
         raise ConfigError(f"{where} must be a duration string (e.g. '01:00:00')")
     text = value.strip()
@@ -347,6 +357,16 @@ def parse_duration_minutes_exact(value: object, *, where: str = "time") -> int:
                 f"{where} must resolve to whole minutes without rounding"
             )
         minutes = h * 60 + m
+    elif kind == "d_h":
+        d, h = groups
+        if h >= 24:
+            raise ConfigError(f"{where} has an invalid time field")
+        minutes = d * 24 * 60 + h * 60
+    elif kind == "d_h_m":
+        d, h, m = groups
+        if h >= 24 or m >= 60:
+            raise ConfigError(f"{where} has an invalid time field")
+        minutes = d * 24 * 60 + h * 60 + m
     else:
         d, h, m, s = groups
         if h >= 24 or m >= 60 or s >= 60:
