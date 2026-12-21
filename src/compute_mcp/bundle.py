@@ -3528,10 +3528,10 @@ class TransportClient:
                     mux_protocol=negotiated,
                 )
             negotiated_caps = getattr(
-                multiplexer,
-                "negotiated_capabilities",
-                frozenset(manifest.operations),
+                multiplexer, "negotiated_capabilities", None
             )
+            if negotiated_caps is None:
+                negotiated_caps = manifest.operations
             operations = frozenset(manifest.operations) & frozenset(
                 negotiated_caps
             )
@@ -4077,6 +4077,7 @@ class TransportClient:
         mux = self._resolve_mux(target)
         if mux is not None:
             return await self._dispatch_mux(
+                target,
                 mux,
                 op,
                 request_id,
@@ -4185,6 +4186,7 @@ class TransportClient:
 
     async def _dispatch_mux(
         self,
+        target,
         mux,
         op: str,
         request_id: str,
@@ -4202,9 +4204,12 @@ class TransportClient:
             return _reject("route_not_connected", status="unavailable")
         if negotiated < 3:
             return _reject("unsupported_protocol", status="unsupported")
-        caps = getattr(
-            multiplexer, "negotiated_capabilities", frozenset()
-        )
+        caps = getattr(multiplexer, "negotiated_capabilities", None)
+        if caps is None:
+            try:
+                caps = self._get_manifest(target).operations
+            except BundleError:
+                caps = frozenset()
         if op not in frozenset(caps):
             return _reject("unsupported_capability", status="unsupported")
         sem = self._semaphores(id(multiplexer), bucket)

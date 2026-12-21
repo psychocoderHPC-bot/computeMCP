@@ -384,6 +384,51 @@ def test_manifest_environment_support_required(monkeypatch):
     assert old_caps.to_dict()["environment_support"] is False
 
 
+@pytest.mark.parametrize("caps_mode", ["missing", "none"])
+def test_mux_missing_or_none_negotiated_capabilities_match_dispatch(caps_mode):
+    import asyncio
+
+    from compute_mcp.bundle import InspectRequest, SlurmOpsTransport
+
+    manifest = load_bundle_manifest("computemcp-container")
+
+    class _Mux:
+        def __init__(self):
+            self.negotiated_version = 3
+            if caps_mode == "none":
+                self.negotiated_capabilities = None
+            self.calls = []
+
+        def is_alive(self):
+            return True
+
+        async def typed_request(self, op, request_id, payload, **kwargs):
+            self.calls.append((op, request_id))
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "code": "ok",
+                    "records": [{"partition": "gpu-long"}],
+                    "observed_at": "2026-01-01T00:00:00Z",
+                    "parser_version": "sinfo-delimited-v2",
+                    "remote_cost": 1,
+                }
+            ).encode("utf-8")
+
+    mux = _Mux()
+    client = SlurmOpsTransport("site", mux=mux)
+    caps = client.capabilities("site")
+    assert caps.available is True
+    assert caps.operations == frozenset(manifest.operations)
+    assert caps.reason is None
+    request_id = f"req-caps-{caps_mode}"
+    result = asyncio.run(
+        client.inspect("site", InspectRequest(request_id=request_id))
+    )
+    assert result.status == "ok", result
+    assert mux.calls == [("INSPECT", request_id)]
+
+
 # -- paths ----------------------------------------------------------------
 
 
