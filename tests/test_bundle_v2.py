@@ -384,6 +384,51 @@ def test_manifest_environment_support_required(monkeypatch):
     assert old_caps.to_dict()["environment_support"] is False
 
 
+@pytest.mark.parametrize("caps_mode", ["missing", "none"])
+def test_mux_missing_or_none_negotiated_capabilities_match_dispatch(caps_mode):
+    import asyncio
+
+    from compute_mcp.bundle import InspectRequest, SlurmOpsTransport
+
+    manifest = load_bundle_manifest("computemcp-container")
+
+    class _Mux:
+        def __init__(self):
+            self.negotiated_version = 3
+            if caps_mode == "none":
+                self.negotiated_capabilities = None
+            self.calls = []
+
+        def is_alive(self):
+            return True
+
+        async def typed_request(self, op, request_id, payload, **kwargs):
+            self.calls.append((op, request_id))
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "code": "ok",
+                    "records": [{"partition": "gpu-long"}],
+                    "observed_at": "2026-01-01T00:00:00Z",
+                    "parser_version": "sinfo-delimited-v2",
+                    "remote_cost": 1,
+                }
+            ).encode("utf-8")
+
+    mux = _Mux()
+    client = SlurmOpsTransport("site", mux=mux)
+    caps = client.capabilities("site")
+    assert caps.available is True
+    assert caps.operations == frozenset(manifest.operations)
+    assert caps.reason is None
+    request_id = f"req-caps-{caps_mode}"
+    result = asyncio.run(
+        client.inspect("site", InspectRequest(request_id=request_id))
+    )
+    assert result.status == "ok", result
+    assert mux.calls == [("INSPECT", request_id)]
+
+
 # -- paths ----------------------------------------------------------------
 
 
@@ -1334,6 +1379,78 @@ def test_shipped_slurm_gpu_apptainer_example_layout_is_start_safe(tmp_path):
     assert settings["COMPUTEMCP_HOME_BASE"] == layout.home_base
 
 
+def test_constraints_from_plan_keeps_node_shape_for_partial_multi_node():
+    from types import SimpleNamespace
+
+    from compute_mcp.bundle import SlurmOpsTransport
+
+    plan = SimpleNamespace(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-long",
+        walltime_minutes=10,
+        resources=SimpleNamespace(nodes=2, gpus=2),
+        node_shape=SimpleNamespace(gpus=4, cpus=48, memory_mib=300000),
+    )
+    constraints = SlurmOpsTransport._constraints_from_plan(plan)
+    assert (
+        constraints.nodes,
+        constraints.gpus_per_node,
+        constraints.cpus_per_node,
+        constraints.mem_mib_per_node,
+    ) == (2, 1, 48, 300000)
+
+
+async def test_test_plan_rejects_malformed_plan_without_raising(monkeypatch):
+    from types import SimpleNamespace
+
+    from compute_mcp import slurm_policy
+    from compute_mcp.bundle import SlurmOpsTransport
+
+    client = SlurmOpsTransport("site")
+    candidate = SimpleNamespace(
+        sbatch_argv=("--parsable",),
+        sbatch_script=b"#!/bin/sh\n",
+        renderer_revision="renderer-1",
+        plan_digest=None,
+    )
+    plan = SimpleNamespace(plan_digest="sha256:" + "a" * 64, rendered=candidate)
+
+    def _raise_plan_invalid(*args, **kwargs):
+        raise slurm_policy.PlanInvalid("rendered plan is invalid")
+
+    monkeypatch.setattr(slurm_policy, "render_plan", _raise_plan_invalid)
+    result = await client.test_plan("site", plan, request_id="bad-render")
+    assert result.status == "rejected"
+    assert result.code == "invalid_rendered_plan"
+
+    digest = "sha256:" + "a" * 64
+    malformed = SimpleNamespace(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-long",
+        walltime_minutes=10,
+        plan_digest=digest,
+        rendered=SimpleNamespace(
+            sbatch_argv=("--test-only",),
+            sbatch_script=b"#!/bin/sh\n",
+            renderer_revision="renderer-1",
+            plan_digest=digest,
+        ),
+    )
+    result = await client.test_plan("site", malformed, request_id="bad-plan")
+    assert result.status == "rejected"
+    assert result.code == "invalid_constraints"
+
+
 def test_dispatch_direct_closed_connection_maps_route_not_connected(tmp_path):
     import asyncio
     from types import SimpleNamespace
@@ -1400,6 +1517,7 @@ def test_dispatch_mux_closed_raw_multiplexer_maps_route_not_connected():
 
     async def _run():
         return await client._dispatch_mux(
+            target,
             mux,
             "INSPECT",
             "closed-mux",
