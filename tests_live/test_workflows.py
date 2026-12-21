@@ -729,7 +729,7 @@ async def test_audit_log_records_and_no_secret_leak(
     for record in records:
         assert record.get("event") == "slurm_audit"
         assert record.get("target") == "live"
-        assert record.get("principal") in {"live", "live2", "quota", "conc1", "conc2"}
+        assert record.get("principal") in ctx.tokens
         assert "http_status" in record
     success_ops = {
         record.get("operation")

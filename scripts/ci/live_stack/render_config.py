@@ -88,7 +88,12 @@ def render_config(args: argparse.Namespace) -> str:
     add("auto_connect = false")
     add(f"home_base = {toml_str(args.home_base)}")
     add('root_mode = "fakeroot"')
-    add('cluster_id = "cmcp-live"')
+    # Deliberately omit cluster_id: this standalone Slurm uses
+    # AccountingStorageType=accounting_storage/none and has no slurmdbd; a
+    # route cluster_id would make managed lifecycle queries pass --clusters to
+    # squeue, which opens accounting storage and fails on a non-federated site.
+    # slurm.conf keeps ClusterName=cmcp-live; lifecycle uses unscoped local
+    # squeue and tolerates accounting being unavailable.
     add('node_info = ["GitHub-hosted Ubuntu 24.04 live CI", "single-node CPU-only Slurm", "CPUs=2"]')
     add("")
     add("[targets.live.bundle]")
@@ -153,7 +158,12 @@ def render_config(args: argparse.Namespace) -> str:
     add("")
     add("[targets.live.queues.cpu.environments.ubuntu]")
     add('architecture = "x86_64"')
-    add('root_mode = "fakeroot"')
+    if runtime == "apptainer":
+        # Queue-local root_mode is an Apptainer-only environment setting;
+        # Docker inherits the target-level root_mode (fakeroot is accepted for
+        # Docker, but setting it on a queue environment is rejected by config
+        # v2 validation for runtime != apptainer).
+        add('root_mode = "fakeroot"')
     add("gpus = []")
     add("")
     add("[targets.live.queues.cpu.test]")

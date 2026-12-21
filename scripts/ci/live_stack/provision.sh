@@ -126,6 +126,33 @@ sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
     "$LIVE_BUNDLE" \
     "$LIVE_GATEWAY" \
     "$LIVE_STATE"
+# Queue-local environment workspaces live under <home_base>/<target>/workspaces
+# and select_workspace rejects a missing target home root before any container
+# prepare can create it. Pre-create the target root/workspace parents owned by
+# the route user so the first shared-job prepare cannot fail on a missing
+# directory (a private prepare would otherwise create them only later).
+sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
+    "$LIVE_HOMES/live" \
+    "$LIVE_HOMES/live/workspaces" \
+    "$LIVE_HOMES/live/workspaces/shared" \
+    "$LIVE_HOMES/live/workspaces/agents" \
+    "$LIVE_HOMES/live/queues/cpu/environments/ubuntu"
+for dir in \
+    "$LIVE_SSH/client" \
+    "$LIVE_STORAGE" \
+    "$LIVE_HOMES/live" \
+    "$LIVE_HOMES/live/workspaces/shared" \
+    "$LIVE_HOMES/live/workspaces/agents" \
+    "$LIVE_HOMES/live/queues/cpu/environments/ubuntu" \
+    "$LIVE_HOST_HOME" \
+    "$LIVE_BUNDLE" \
+    "$LIVE_GATEWAY"; do
+    sudo -u "$ROUTE_USER" test -d "$dir" \
+        || die "required directory missing: $dir"
+    sudo -u "$ROUTE_USER" test -w "$dir" \
+        || die "route user ${ROUTE_USER} cannot write ${dir}"
+done
+log "home/workspace/storage parent directories ready for ${ROUTE_USER}"
 sudo install -d -o munge -g munge -m 0700 "$LIVE_SLURM/munge"
 sudo install -d -o slurm -g slurm -m 0700 "$LIVE_SLURM/slurmctld"
 sudo install -d -o root -g root -m 0755 "$LIVE_SLURM/slurmd"

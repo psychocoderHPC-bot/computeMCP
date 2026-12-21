@@ -46,6 +46,9 @@ are never logged or committed.
 - `/tmp/cmcp-live-storage`, `/tmp/cmcp-live-homes`, `/tmp/cmcp-live-host-home`,
   `/tmp/cmcp-live-bundle`: disjoint canonical config v2 target paths owned by
   the non-root route user (`runner` when available, with Docker group access);
+  provisioning pre-creates the target home root and workspace parents under
+  `/tmp/cmcp-live-homes/live` so the first shared-job prepare cannot fail on a
+  missing workspace root before any container prepare creates its home;
 - `/tmp/cmcp-live-gateway`: runtime-only config v2, hashed `tokens.toml`,
   durable job state and gateway pid;
 - `/tmp/cmcp-live-logs`: gateway/sshd/munge/Slurm/container logs, version
@@ -55,10 +58,14 @@ The generated target uses `job_transport = "mux"`, the real shipped bundle
 (deployed over the route connection), `root_mode = "fakeroot"`, a CPU-only
 queue `cpu` with partition `cpu`, site-default account/QoS, `CPUs=2`,
 `RealMemory=2048`, and `default-cpus = 1` so one-CPU and two-CPU requests are
-both valid while three CPUs are rejected by the node/queue ceiling. Slurm
-accounting is intentionally disabled (`accounting_storage/none`); tests never
-depend on `sacct` terminal rows and verify that accounting inspection fails
-closed as unavailable.
+both valid while three CPUs are rejected by the node/queue ceiling. Queue-local
+`root_mode` is emitted only for Apptainer because config v2 rejects that
+environment field for Docker; Docker inherits the target-level `root_mode`.
+Slurm accounting is intentionally disabled (`accounting_storage/none`) with no
+`slurmdbd`, so the target deliberately omits `cluster_id` (avoiding
+`--clusters` queries that open accounting storage) while `slurm.conf` keeps
+`ClusterName=cmcp-live`; tests never depend on `sacct` terminal rows and
+verify that accounting inspection fails closed as unavailable.
 
 The Docker runtime uses a pre-pulled `ubuntu:24.04` image. The Apptainer matrix
 installs pinned official v1.6.1 packages (`apptainer` and `apptainer-suid` for

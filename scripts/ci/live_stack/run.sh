@@ -26,6 +26,28 @@ set +a
 [ "${COMPUTEMCP_LIVE_RUNTIME:-}" = "$RUNTIME" ] \
     || die "provisioned runtime '${COMPUTEMCP_LIVE_RUNTIME:-}' does not match requested '${RUNTIME}'"
 
+copy_matching_job_logs() {
+    local label="$1"
+    local root="$2"
+    local depth="${3:-8}"
+    local dest="${log_dir}/state/job-logs/${label}"
+    [ -d "$root" ] || return 0
+    mkdir -p "$dest" 2>/dev/null || true
+    while IFS= read -r -d '' file; do
+        local rel="${file#"$root"/}"
+        local target="${dest}/${rel}"
+        mkdir -p "$(dirname "$target")" 2>/dev/null || true
+        sudo cp -f "$file" "$target" 2>/dev/null \
+            || cp -f "$file" "$target" 2>/dev/null \
+            || true
+    done < <(
+        sudo find "$root" -maxdepth "$depth" -type f \
+            \( -name 'slurm-*' -o -name 'slurm-*.out' \
+               -o -name 'slurm-*.err' -o -name 'slurm-*.log' \) \
+            -print0 2>/dev/null || true
+    )
+}
+
 collect_diagnostics() {
     local route_user="${COMPUTEMCP_LIVE_ROUTE_USER:-runner}"
     local log_dir="$LIVE_LOGS"
@@ -42,6 +64,17 @@ collect_diagnostics() {
         cp -a "${COMPUTEMCP_LIVE_STORAGE}/live/state/." \
             "${log_dir}/state/target-state" 2>/dev/null || true
     fi
+    # Capture Slurm job stdout/stderr wherever they landed (bundle cwd,
+    # target state/storage, gateway state, route home) before cleanup removes
+    # them; preserve relative paths to keep per-job files distinguishable.
+    mkdir -p "${log_dir}/state/job-logs" || true
+    copy_matching_job_logs bundle "$LIVE_BUNDLE" 4
+    copy_matching_job_logs storage "${COMPUTEMCP_LIVE_STORAGE:-/nonexistent}" 8
+    copy_matching_job_logs gateway-state "$LIVE_STATE" 8
+    route_home="$(getent passwd "$route_user" | cut -d: -f6 || true)"
+    if [ -n "$route_home" ]; then
+        copy_matching_job_logs route-home "$route_home" 2
+    fi
     if [ -f "$SLURM_CONF" ]; then
         cp -f "$SLURM_CONF" "${log_dir}/state/slurm.conf" 2>/dev/null || true
         {
@@ -49,6 +82,12 @@ collect_diagnostics() {
             as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" squeue -a || true
             as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" scontrol show node || true
             as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" scontrol show jobs || true
+            for jobid in $(as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" \
+                squeue -a -h -o '%i' 2>/dev/null || true); do
+                echo "=== scontrol show job ${jobid} ==="
+                as_route_user "$route_user" env SLURM_CONF="$SLURM_CONF" \
+                    scontrol show job "$jobid" || true
+            done
         } > "${log_dir}/state/slurm-state.txt" 2>&1 || true
     fi
 
