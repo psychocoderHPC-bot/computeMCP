@@ -2897,6 +2897,96 @@ async def test_test_only_route_concurrency_is_realized(tmp_path):
         assert transport.max_active == max_expected
 
 
+async def test_parser_advertising_capabilities_keep_transport_failures_inconclusive(
+    tmp_path,
+):
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["timeout-seconds"] = 1
+    raw["drafts"] = {"process-kill-grace-seconds": 0}
+    env = make_v2_env(tmp_path / "slow", raw=raw)
+    parser_caps = SimpleNamespace(
+        operations=frozenset({"INSPECT", "TEST_ONLY"}),
+        capabilities=frozenset({"INSPECT", "TEST_ONLY"}),
+        inspect_operations=frozenset({"partitions"}),
+        available=True,
+        environment_support=True,
+        stdout_stderr_separated=True,
+        test_only_estimate=True,
+        build_manifest_v2=True,
+        parser_versions=MappingProxyType({"sbatch": "sbatch-delimited-v1"}),
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-transport-timeout",
+        now=env.clock.now(),
+    )
+    record = env.service._store.load(draft.draft_id)
+    assert record["revisions"]["1"]["status"] == "complete"
+    assert not record["revisions"]["1"].get("site_unsupported")
+
+    class SlowTestTransport(StubTransport):
+        async def test_only(self, target, request):
+            await asyncio.sleep(5)
+            raise AssertionError("slow transport must be cancelled")
+
+    env.service._transport = SlowTestTransport(capabilities=parser_caps)
+    timed_out = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 1,
+    )
+    assert timed_out.status == "inconclusive"
+    assert [dict(entry) for entry in timed_out.diagnostics] == [
+        {"code": "timeout"}
+    ]
+    record = env.service._store.load(draft.draft_id)
+    assert record["revisions"]["1"]["status"] == "complete"
+    assert not record["revisions"]["1"].get("site_unsupported")
+
+    class FailingTestTransport(StubTransport):
+        async def test_only(self, target, request):
+            raise ConnectionError("transport down")
+
+    env.service._transport = FailingTestTransport(capabilities=parser_caps)
+    unavailable = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 20,
+    )
+    assert unavailable.status == "inconclusive"
+    assert [dict(entry) for entry in unavailable.diagnostics] == [
+        {"code": "transport_unavailable"}
+    ]
+    record = env.service._store.load(draft.draft_id)
+    assert record["revisions"]["1"]["status"] == "complete"
+    assert not record["revisions"]["1"].get("site_unsupported")
+
+    env.service._transport = SimpleNamespace(
+        capabilities=lambda target: parser_caps
+    )
+    unsupported = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now() + 40,
+    )
+    assert unsupported.status == "unsupported"
+    assert [dict(entry) for entry in unsupported.diagnostics] == [
+        {"code": "unsupported_operation"}
+    ]
+
+
 async def test_queue_probe_history_supports_allowance_above_fifty(tmp_path):
     raw = copy.deepcopy(raw_without_hooks())
     raw["resource_pools"]["rosi-site"]["max-tests-per-minute"] = 1000
@@ -3280,3 +3370,45 @@ async def test_test_only_rate_limiter_uses_exact_request_snapshot(tmp_path):
             now=queue_env.clock.now() + 2,
         )
     assert queue_limited.value.code == "rate_limited"
+
+
+async def test_container_capabilities_still_require_test_only_gates(tmp_path):
+    env = make_v2_env(tmp_path, capabilities=frozenset({"TEST_ONLY"}))
+    result = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now(),
+    )
+    assert result.status == "unsupported"
+    assert [dict(entry) for entry in result.diagnostics] == [
+        {"code": "unsupported_capability"}
+    ]
+    assert env.helper.test_only_requests == 0
+
+
+async def test_min_interval_attempt_key_is_scoped_per_target(tmp_path):
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["test"]["min-interval-seconds"] = 15
+    second = copy.deepcopy(raw["targets"]["rosi"])
+    second["ssh_targets"] = ["rosi-two"]
+    raw["targets"]["rosi-two"] = second
+    raw["clients"]["alpaka"]["access"]["rosi-two"] = copy.deepcopy(
+        raw["clients"]["alpaka"]["access"]["rosi"]
+    )
+    env = make_v2_env(tmp_path, raw=raw)
+    first = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "q-v100", now=env.clock.now() + 1
+    )
+    assert first.status == "passed"
+    with pytest.raises(PolicyError) as throttled:
+        await env.service.test_queue(
+            env.snapshot, "alpaka", "rosi", "q-v100", now=env.clock.now() + 2
+        )
+    assert throttled.value.code == "rate_limited"
+    other = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi-two", "q-v100", now=env.clock.now() + 2
+    )
+    assert other.status == "passed"
