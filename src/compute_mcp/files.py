@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import posixpath
 import secrets
@@ -30,6 +31,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import asyncssh
+from aiohttp import web
 
 from .ssh_backend import SSHError
 
@@ -96,11 +98,44 @@ def _sftp_error(exc: Exception) -> SSHError:
     return SSHError(f"file operation failed: {exc}")
 
 
-async def read(sftp: asyncssh.SFTPClient, path: str) -> tuple[bytes, dict]:
+async def _read_bounded(handle: Any, max_bytes: int) -> bytes:
+    """Read *handle* in bounded chunks, rejecting more than *max_bytes*.
+
+    The stat size is only a hint: a stream can grow after ``stat`` or report a
+    zero size.  Count the bytes actually read and stop before buffering more
+    than the configured bound.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        request = min(65536, max_bytes - total + 1)
+        chunk = await handle.read(request)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise SSHError(
+                f"file is too large for an inline read ({total} > "
+                f"{max_bytes} bytes); use download"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def read(
+    sftp: asyncssh.SFTPClient,
+    path: str,
+    *,
+    max_bytes: int = MAX_INLINE_READ,
+) -> tuple[bytes, dict]:
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
     try:
         info = await sftp.stat(path)
+        if _type_of(info) != "file":
+            raise SSHError("not a regular file")
         async with sftp.open(path, "rb") as handle:
-            data = await handle.read()
+            data = await _read_bounded(handle, max_bytes)
     except (asyncssh.Error, OSError) as exc:
         raise _sftp_error(exc) from exc
     return data, _stat_dict(path, info)
@@ -120,16 +155,86 @@ async def _remove_quietly(sftp: Any, path: str) -> None:
     remove = getattr(sftp, "remove", None)
     if remove is None:
         return
-    with contextlib.suppress(Exception):
+    try:
         await remove(path)
+    except Exception as exc:
+        log.warning("failed to remove temporary remote path %s: %s", path, exc)
+
+
+# ``posix_rename`` exists on every AsyncSSH client object even when the peer
+# only speaks SFTPv3 without the OpenSSH extension; it then raises
+# SFTPOpUnsupported.  A safe equivalent is a local ENOSYS/EOPNOTSUPP failure
+# from an older client or shim.  In either case plain rename is the fallback.
+_POSIX_RENAME_UNSUPPORTED_ERRNOS = frozenset(
+    errno_value
+    for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP")
+    if (errno_value := getattr(errno, name, None)) is not None
+)
+
+
+async def _path_exists(sftp: Any, path: str) -> bool:
+    lstat_fn = getattr(sftp, "lstat", None) or getattr(sftp, "stat", None)
+    if lstat_fn is None:
+        return False
+    try:
+        await lstat_fn(path)
+    except _MISSING_PATH_ERRORS:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        raise
+    return True
+
+
+async def _plain_rename_overwriting(
+    sftp: Any, source: str, destination: str
+) -> None:
+    """Rename with SFTPv3 semantics, which reject an existing destination.
+
+    Move an existing destination aside first, then rename the source into
+    place.  If the source rename fails the original destination is restored,
+    and the backup is removed only after the replacement succeeded.
+    """
+    if not await _path_exists(sftp, destination):
+        await sftp.rename(source, destination)
+        return
+    directory, base = posixpath.split(destination)
+    backup = posixpath.join(
+        directory,
+        f".{base or 'file'}.computeMCP-replace-{secrets.token_hex(8)}.bak",
+    )
+    await sftp.rename(destination, backup)
+    try:
+        await sftp.rename(source, destination)
+    except BaseException as rename_error:
+        try:
+            await sftp.rename(backup, destination)
+        except Exception as restore_error:
+            message = (
+                f"failed to replace {destination} and could not restore "
+                f"backup {backup}: replace failed with {rename_error}; "
+                f"restore failed with {restore_error}; restore the original "
+                f"file manually from {backup}"
+            )
+            log.error("%s", message)
+            raise SSHError(message) from rename_error
+        raise
+    await _remove_quietly(sftp, backup)
 
 
 async def _replace_file(sftp: Any, source: str, destination: str) -> None:
     posix_rename = getattr(sftp, "posix_rename", None)
     if posix_rename is not None:
-        await posix_rename(source, destination)
-    else:
-        await sftp.rename(source, destination)
+        try:
+            await posix_rename(source, destination)
+            return
+        except asyncssh.SFTPOpUnsupported:
+            pass
+        except OSError as exc:
+            if exc.errno not in _POSIX_RENAME_UNSUPPORTED_ERRNOS:
+                raise
+    await _plain_rename_overwriting(sftp, source, destination)
 
 
 async def upload(
@@ -152,6 +257,8 @@ async def upload(
     destination untouched.  Only a completely written, in-limit temporary file
     replaces the destination (or is appended to it for ``append=True``).
     """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     if (
         max_bytes is not None
         and content_length is not None
@@ -269,10 +376,13 @@ async def mkdir(sftp: asyncssh.SFTPClient, path: str) -> dict:
 
 async def remove(sftp: asyncssh.SFTPClient, path: str) -> dict:
     try:
-        info = await sftp.stat(path)
+        info = await sftp.lstat(path)
         if stat_module.S_ISDIR(info.permissions) if info.permissions else False:
             await sftp.rmtree(path)
         else:
+            # remove/unlink works for regular files, special files and
+            # symlinks (including dangling and symlink-to-directory links)
+            # without touching the link target.
             await sftp.remove(path)
     except (asyncssh.Error, OSError) as exc:
         raise _sftp_error(exc) from exc
@@ -297,7 +407,11 @@ async def chmod(sftp: asyncssh.SFTPClient, path: str, mode: int) -> dict:
 
 def parse_mode(mode: str | int) -> int:
     """Accept ``644``, ``"644"`` or ``"0o644"`` and return an int mode."""
+    if isinstance(mode, bool):
+        raise SSHError(f"invalid mode {mode!r}")
     if isinstance(mode, int):
+        if not 0 <= mode <= 0o7777:
+            raise SSHError(f"mode out of range: {mode!r}")
         return mode
     text = str(mode).strip().lower()
     if text.startswith("0o"):
@@ -346,13 +460,16 @@ SftpSessionFactory = Callable[
 class _JobState:
     """Per-job SFTP bookkeeping, never shared between jobs."""
 
-    __slots__ = ("lock", "sem", "active", "closing")
+    __slots__ = ("lock", "sem", "active", "closing", "established")
 
     def __init__(self, max_sessions: int) -> None:
         self.lock = asyncio.Lock()
         self.sem = asyncio.Semaphore(max_sessions)
         self.active = 0
         self.closing = False
+        # False until connection resolution succeeds.  A state that never
+        # reached an operation must be dropped when its last caller leaves.
+        self.established = False
 
 
 class FileService:
@@ -411,7 +528,7 @@ class FileService:
 
     def _release(self, job_id: str, state: _JobState) -> None:
         state.active -= 1
-        if state.closing and state.active <= 0:
+        if state.active <= 0 and (state.closing or not state.established):
             if self._states.get(job_id) is state:
                 self._states.pop(job_id, None)
 
@@ -455,8 +572,10 @@ class FileService:
     async def _resolve(self, job_id: str) -> asyncssh.SSHClientConnection:
         try:
             conn = await self.resolve_job(job_id)
-        except (KeyError, LookupError) as exc:
-            # A lookup race must not turn into "this id used to exist".
+        except (KeyError, LookupError, web.HTTPNotFound) as exc:
+            # A lookup race must not turn into "this id used to exist", and a
+            # resolver 404 must not leak its own message or escape the gateway
+            # error mapping.
             raise JobAccessError() from exc
         if conn is None:
             raise JobAccessError()
@@ -467,11 +586,21 @@ class FileService:
         job_id = self._require_job_id(job_id)
         # Authorization strictly precedes resolution and any network I/O.
         await self._authorize(job_id)
+        # Publish per-job state before awaiting resolution so close_job() can
+        # retire this job while the first lookup is still in flight.  _release
+        # discards unestablished state when resolution fails.
         state = self._state(job_id)
         state.active += 1
         try:
+            if state.closing:
+                raise JobAccessError()
             conn = await self._resolve(job_id)
+            if state.closing:
+                raise JobAccessError()
+            state.established = True
             async with state.sem:
+                if state.closing:
+                    raise JobAccessError()
                 async with contextlib.AsyncExitStack() as stack:
                     # The lock only guards opening the channel.  It is never
                     # held across a transfer, so a slow read on this job does
@@ -500,15 +629,19 @@ class FileService:
         *,
         max_bytes: int = MAX_INLINE_READ,
     ) -> tuple[bytes, dict]:
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
         async with self._sftp(job_id) as sftp:
             info = await _stat(sftp, path)
+            if info.get("type") != "file":
+                raise SSHError("not a regular file")
             size = info.get("size")
             if size is not None and size > max_bytes:
                 raise SSHError(
                     f"file is too large for an inline read ({size} > "
                     f"{max_bytes} bytes); use download"
                 )
-            data, info = await _read(sftp, path)
+            data, info = await _read(sftp, path, max_bytes=max_bytes)
             return data, info
 
     async def write(
@@ -537,6 +670,8 @@ class FileService:
         streamed body; an oversized transfer removes its temporary file and
         leaves the destination unchanged.
         """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         async with self._sftp(job_id) as sftp:
             return await _upload(
                 sftp,
@@ -549,7 +684,7 @@ class FileService:
                 content_length=content_length,
             )
 
-    async def download(
+    def download(
         self,
         job_id: str | None,
         path: str,
@@ -557,6 +692,17 @@ class FileService:
         chunk_size: int = 262144,
     ) -> AsyncIterator[bytes]:
         """Yield a regular file in bounded chunks."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        return self._download(job_id, path, chunk_size=chunk_size)
+
+    async def _download(
+        self,
+        job_id: str | None,
+        path: str,
+        *,
+        chunk_size: int,
+    ) -> AsyncIterator[bytes]:
         async with self._sftp(job_id) as sftp:
             try:
                 info = await _stat(sftp, path)
@@ -600,42 +746,58 @@ class FileService:
         return True
 
 
-async def _iter_source(source: Any, chunk_size: int) -> AsyncIterator[bytes]:
+def _iter_source(source: Any, chunk_size: int) -> AsyncIterator[bytes]:
     """Adapt the source shapes the gateway uses into an async byte stream."""
-    if hasattr(source, "readany"):
-        while True:
-            chunk = await source.readany()
-            if not chunk:
-                break
-            yield chunk
-        return
-    if hasattr(source, "__aiter__"):
-        async for chunk in source:
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    async def _iterate() -> AsyncIterator[bytes]:
+        if hasattr(source, "readany"):
+            while True:
+                chunk = await source.readany()
+                if not chunk:
+                    break
+                yield chunk
+            return
+        if hasattr(source, "__aiter__"):
+            async for chunk in source:
+                if chunk:
+                    yield chunk
+            return
+        read = getattr(source, "read", None)
+        if read is not None:
+            while True:
+                chunk = read(chunk_size)
+                if hasattr(chunk, "__await__"):
+                    chunk = await chunk
+                if not chunk:
+                    break
+                yield chunk
+            return
+        for chunk in source:  # type: ignore[union-attr]
             if chunk:
                 yield chunk
-        return
-    read = getattr(source, "read", None)
-    if read is not None:
-        while True:
-            chunk = read(chunk_size)
-            if hasattr(chunk, "__await__"):
-                chunk = await chunk
-            if not chunk:
-                break
-            yield chunk
-        return
-    for chunk in source:  # type: ignore[union-attr]
-        if chunk:
-            yield chunk
+
+    return _iterate()
 
 
 def _type_of(attrs) -> str:
-    perms = attrs.permissions or 0
+    perms = getattr(attrs, "permissions", None) or 0
     if stat_module.S_ISDIR(perms):
         return "directory"
     if stat_module.S_ISLNK(perms):
         return "symlink"
-    return "file"
+    if stat_module.S_ISREG(perms):
+        return "file"
+    if stat_module.S_ISFIFO(perms):
+        return "fifo"
+    if stat_module.S_ISCHR(perms):
+        return "character-device"
+    if stat_module.S_ISBLK(perms):
+        return "block-device"
+    if stat_module.S_ISSOCK(perms):
+        return "socket"
+    return "unknown"
 
 
 def _stat_dict(path: str, info) -> dict:

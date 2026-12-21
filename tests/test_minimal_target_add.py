@@ -283,7 +283,7 @@ def test_collect_minimal_target_render_and_answers(tmp_path):
     assert "native_access" not in parsed
     assert "node" not in parsed
     assert "allocation" not in parsed
-    assert "host_key_check" not in parsed
+    assert parsed["host_key_check"] == "on"
     assert "host_key_sha256" not in parsed
     assert parsed["bundle"] == {
         "source": "computemcp-container",
@@ -311,7 +311,8 @@ def test_collect_minimal_target_render_and_answers(tmp_path):
     assert parsed["queues"]["gpu-h100"] == {}
     assert "image" not in parsed["bundle"]
     assert "provision-env" not in parsed["bundle"]
-    assert "host_key_check = \"off\"" not in text
+    assert 'host_key_check = "on"' in text
+    assert '# host_key_check = "off"' not in text
     assert '# route_control = "client"' in text
     assert "route_control" not in parsed
 
@@ -357,7 +358,7 @@ def test_minimal_target_two_factor_route_pin_and_pool_prompts():
     assert rendered["interactive_auth"] is True
     assert "auto_connect" not in rendered
     assert "route_host_key_sha256" not in rendered
-    assert "host_key_check" not in rendered
+    assert rendered["host_key_check"] == "on"
     assert rendered["queues"] == {"gpu-v100-int": {}}
     assert "Resource pool" not in "\n".join(printed)
 

@@ -133,6 +133,31 @@ def normalize_lock_value(
     return spec.parse(value, where if where is not None else str(resolved))
 
 
+_PRECISION_ERROR_MESSAGES = (
+    "must resolve to whole MiB without rounding",
+    "must resolve to whole minutes without rounding",
+)
+
+
+def _is_precision_config_error(exc: Exception, where: str) -> bool:
+    """Recognize precision rejections by fixed message prefix, not value text.
+
+    Both parsers prefix errors with the caller-supplied ``where`` and may append
+    a ``(got ...)`` suffix containing arbitrary input text.  Strip only the
+    exact context prefix and match the fixed diagnostic phrase so an invalid
+    value such as ``"precision"`` cannot masquerade as a precision refusal.
+    """
+    message = str(exc)
+    prefix = f"{where} "
+    if not message.startswith(prefix):
+        return False
+    detail = message[len(prefix):]
+    for phrase in _PRECISION_ERROR_MESSAGES:
+        if detail == phrase or detail.startswith(f"{phrase} (got "):
+            return True
+    return False
+
+
 def compare_lock_value(
     path: PresetLeafPath | str,
     supplied: object,
@@ -162,13 +187,7 @@ def compare_lock_value(
     try:
         parsed = spec.parse(supplied, error_where)
     except ConfigError as exc:
-        message = str(exc).lower()
-        if (
-            "rounding" in message
-            or "whole minutes" in message
-            or "whole mib" in message
-            or "precision" in message
-        ):
+        if _is_precision_config_error(exc, error_where):
             return (False, None, "unsupported_precision")
         return (False, None, "invalid_value")
     if parsed == lock_value:
@@ -1469,10 +1488,14 @@ def _discovery_anchor_ok(
         access_entry = access_map[target]
         if access_entry is None:
             return False
-        return (
-            grant.max_jobs > 0
-            and _access_ceiling(access_entry) > 0
-        )
+        if (
+            isinstance(grant.max_jobs, bool)
+            or not isinstance(grant.max_jobs, int)
+            or grant.max_jobs <= 0
+        ):
+            return False
+        ceiling = _access_ceiling(access_entry)
+        return ceiling > 0 and grant.max_jobs <= ceiling
     except Exception:
         return False
 
