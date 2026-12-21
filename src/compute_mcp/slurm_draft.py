@@ -5576,6 +5576,12 @@ class SlurmDraftService:
                     "stale_draft", "draft revision is not current"
                 )
             render = rev["render"]
+            if snapshot is not None:
+                if str(snapshot.revision) != str(record.get("policy_revision")):
+                    raise StalePolicy("draft policy revision is stale")
+                _require_current_source_revision(
+                    snapshot, str(record["source_target"]), render
+                )
             if render.get("association_confirmed") is True:
                 return self._view_revision(
                     record,
