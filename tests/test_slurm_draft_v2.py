@@ -1829,6 +1829,20 @@ def test_build_test_only_request_preserves_full_node_and_fallback_behavior():
         fallback_request.constraints.cpus_per_node,
         fallback_request.constraints.mem_mib_per_node,
     ) == (1, 1, 24, 64000)
+    partial_multinode = SimpleNamespace(
+        **common,
+        resources=SimpleNamespace(nodes=2),
+        node_shape=SimpleNamespace(gpus=1, cpus=24, memory_mib=64000),
+    )
+    partial_request = SlurmDraftService._build_test_only_request(
+        partial_multinode, rendered, "partial-multinode"
+    )
+    assert (
+        partial_request.constraints.nodes,
+        partial_request.constraints.gpus_per_node,
+        partial_request.constraints.cpus_per_node,
+        partial_request.constraints.mem_mib_per_node,
+    ) == (2, 1, 24, 64000)
     indivisible = SimpleNamespace(
         **common,
         resources=SimpleNamespace(
@@ -1840,6 +1854,65 @@ def test_build_test_only_request_preserves_full_node_and_fallback_behavior():
         SlurmDraftService._build_test_only_request(
             indivisible, rendered, "indivisible"
         )
+
+
+def test_build_test_only_request_rejects_malformed_integer_fields():
+    rendered = SimpleNamespace(
+        renderer_revision="renderer-1",
+        sbatch_argv=("--test-only",),
+        sbatch_script=b"",
+    )
+
+    def _plan(partial: bool = False):
+        resources = SimpleNamespace(nodes=2)
+        if not partial:
+            resources.gpus = 2
+            resources.cpus = 48
+            resources.memory_mib = 128000
+        return SimpleNamespace(
+            association=SimpleNamespace(
+                account="proj",
+                qos="normal",
+                use_site_account=False,
+                use_site_qos=False,
+            ),
+            partition="gpu-long",
+            walltime_minutes=10,
+            plan_digest="sha256:" + "a" * 64,
+            resources=resources,
+            node_shape=SimpleNamespace(gpus=1, cpus=24, memory_mib=64000),
+        )
+
+    plans = []
+    for bad in (True, 10.0, "10", None):
+        plan = _plan()
+        plan.walltime_minutes = bad
+        plans.append(plan)
+        plan = _plan()
+        plan.resources.nodes = bad
+        plans.append(plan)
+        if bad is not None:
+            # A missing total resource intentionally falls back to node_shape.
+            for attr in ("gpus", "cpus", "memory_mib"):
+                plan = _plan()
+                setattr(plan.resources, attr, bad)
+                plans.append(plan)
+        for attr in ("gpus", "cpus", "memory_mib"):
+            plan = _plan(partial=True)
+            setattr(plan.node_shape, attr, bad)
+            plans.append(plan)
+    missing_nodes = _plan()
+    del missing_nodes.resources.nodes
+    plans.append(missing_nodes)
+    missing_walltime = _plan()
+    del missing_walltime.walltime_minutes
+    plans.append(missing_walltime)
+
+    for index, plan in enumerate(plans):
+        with pytest.raises(ValueError):
+            SlurmDraftService._build_test_only_request(
+                plan, rendered, f"malformed-{index}"
+            )
 
 
 # ---------------------------------------------------------------------------
