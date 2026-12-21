@@ -2230,8 +2230,7 @@ def test_snapshot_deep_freezes_stage_options_and_ignores_source_mutation():
     )
     before_revision = render_snapshot.revision
     render_source_stages["sbatch"] = SlurmStageConfig(
-        options={"ntasks-per-node": 7},
-        mapping={},
+        options={"ntasks-per-node": 7}, mapping={}
     )
     after = _plan(
         render_snapshot, queue="gpu-v100", environment="development"
