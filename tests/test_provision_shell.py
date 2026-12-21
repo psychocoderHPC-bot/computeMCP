@@ -955,6 +955,64 @@ def test_direct_mode_builds_once_starts_once_and_reuses(tmp_path, stubs):
         teardown()
 
 
+def test_direct_mode_honors_home_base_prefix_for_container_home(tmp_path, stubs):
+    """Direct submit must export the selected home, not the storage fallback.
+
+    ``COMPUTEMCP_HOME_BASE="$HOME/..."`` is resolved by ``select_home`` after
+    the top-level export; the direct branch must re-export the resolved
+    COMPUTEMCP_HOST_HOME so container.sh mounts the configured home.
+    """
+    container_port = _free_port()
+    workdir = tmp_path / "directhome"
+    workdir.mkdir()
+    storage = workdir / "storage"
+    real_home = tmp_path / "data" / "home"
+    real_home.mkdir(parents=True)
+    home_link = tmp_path / "home"
+    home_link.symlink_to(real_home)
+
+    env = _base_env("directhome", storage, container_port)
+    published_port = _published_port(container_port)
+    env["HOME"] = str(home_link)
+    env["COMPUTEMCP_HOME_BASE"] = "$HOME/direct-homes"
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+    env["DOCKER_STUB_PUBLISHED_PORT"] = str(published_port)
+    env["SLURM_STUB_LOG"] = str(workdir / "slurm.log")
+    env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
+    env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
+    env["PATH"] = stubs.direct.shell_path
+
+    result = _run_provision(env, workdir, "provision")
+
+    def teardown():
+        _cleanup()
+
+    try:
+        assert result.returncode == 0, (
+            f"provision exited {result.returncode}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+        assert (
+            result.stdout.splitlines()[-1].strip()
+            == f"ENDPOINT 127.0.0.1:{published_port}"
+        ), result.stdout
+        expected_home = f"{real_home.resolve()}/direct-homes/shared"
+        docker_log = workdir / "docker.log"
+        create_lines = [
+            line
+            for line in docker_log.read_text(encoding="utf-8").splitlines()
+            if line.startswith("docker create")
+        ]
+        assert create_lines, docker_log.read_text(encoding="utf-8")
+        assert (
+            f"--mount type=bind,src={expected_home},dst=/home/" in create_lines[-1]
+        ), create_lines[-1]
+        assert f"{storage}/directhome/home" not in create_lines[-1], create_lines[-1]
+        assert f"Container home will use {expected_home}" in result.stderr, result.stderr
+    finally:
+        teardown()
+
+
 def test_default_container_name_includes_uid(tmp_path, stubs):
     """Without an override the runtime name embeds the remote uid.
 

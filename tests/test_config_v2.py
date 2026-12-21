@@ -1184,6 +1184,17 @@ def test_v2_non_slurm_layout_rejects_deploy_state_and_home_overlaps():
     assert target.container.host_home == "$HOME/host-home"
     assert target.bundle.deploy_dir == "$HOME/computemcp/bundle"
     raw = fixture()
+    raw["targets"]["host"]["container"]["storage-root"] = "$HOME/computemcp/"
+    raw["targets"]["host"]["home_base"] = "~/computemcp-homes/"
+    raw["targets"]["host"]["container"]["host-home"] = "$HOME/host-home/"
+    raw["targets"]["host"]["bundle"]["deploy-dir"] = "$HOME/computemcp/bundle/"
+    cfg = parse_config(raw)
+    target = cfg.targets["host"]
+    assert target.container.storage_root == "$HOME/computemcp"
+    assert target.home_base == "~/computemcp-homes"
+    assert target.container.host_home == "$HOME/host-home"
+    assert target.bundle.deploy_dir == "$HOME/computemcp/bundle"
+    raw = fixture()
     raw["targets"]["host"]["container"]["storage-root"] = "$HOME/computemcp"
     raw["targets"]["host"]["home_base"] = "$HOME/computemcp/homes"
     with pytest.raises(ConfigError, match="storage-root"):

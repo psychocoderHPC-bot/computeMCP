@@ -4914,10 +4914,11 @@ def _v2_configured_names(raw: dict) -> list[str]:
     return names
 
 
-def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> None:
+def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> TargetConfig:
     """Validate v2 non-Slurm container/bundle layout separation without changing
     the legacy non-Slurm field spellings (environments keep their historical
-    expansion semantics)."""
+    expansion semantics).  Return the target with canonicalized deployment
+    paths so stored configs match the loader's accepted spelling."""
     container = target.container
     normalized_container = container
     if container is not None:
@@ -4945,6 +4946,15 @@ def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> None:
         home_base = _validate_canonical_host_home(
             home_base, f"targets.{name}.home_base"
         )
+    if (
+        normalized_container is not container
+        or home_base != target.home_base
+    ):
+        target = replace(
+            target,
+            container=normalized_container,
+            home_base=home_base,
+        )
     _validate_canonical_layout_separation(
         name,
         normalized_container,
@@ -4952,6 +4962,7 @@ def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> None:
         target.bundle,
         {},
     )
+    return target
 
 
 def _load_targets_v2(
@@ -5001,14 +5012,14 @@ def _load_targets_v2(
             if environments
             else target
         )
+        base_target = _validate_v2_non_slurm_layout(name, base_target)
         targets[name] = base_target
-        _validate_v2_non_slurm_layout(name, base_target)
         for full_name, table in environments.items():
             env_target = _load_environment(
                 full_name, table, base_target, value, ssh
             )
+            env_target = _validate_v2_non_slurm_layout(full_name, env_target)
             targets[full_name] = env_target
-            _validate_v2_non_slurm_layout(full_name, env_target)
     _validate_pool_memberships(targets)
     _validate_pool_partitions(targets, pools)
     return targets

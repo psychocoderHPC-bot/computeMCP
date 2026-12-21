@@ -1931,6 +1931,7 @@ case "$ACTION" in
         if [ "$HAVE_SLURM" != 1 ]; then
             apply_provision_env
             select_home
+            export COMPUTEMCP_HOST_HOME="$HOST_HOME"
             ensure_container
             printf '%s\n' direct > "$STATE/mode"
             direct_provision
