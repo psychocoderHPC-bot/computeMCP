@@ -1293,6 +1293,89 @@ async def test_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosu
     )
 
 
+async def test_missing_environment_record_rejected_by_explicit_job_scoped_filter(
+    tmp_path,
+):
+    raw = base_v2_raw()
+    raw["clients"]["operator"] = {
+        "token": "tok-operator",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    snap = snapshot_for(raw)
+    rec_missing = make_job_record(
+        "alpaka",
+        request_id="missing-env",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment=None,
+        sid="510",
+    )
+    store = MemoryStore([rec_missing])
+
+    def handler(target, request):
+        if request.kind == "jobs" and request.filters.scheduler_id is None:
+            return result([managed_job(rec_missing, scheduler_id="510")])
+        if request.kind == "accounting":
+            return result(
+                [managed_accounting(rec_missing, scheduler_id="510")]
+            )
+        return result([managed_job(rec_missing, scheduler_id="510")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    for principal in ("alpaka", "operator"):
+        jobs_filtered = await env.service.inspect(
+            env.snapshot,
+            principal,
+            "rosi",
+            "jobs",
+            environment="development",
+            now=clock.now(),
+        )
+        assert jobs_filtered.rows == ()
+        for operation in ("accounting", "diagnose"):
+            calls = len(transport.calls)
+            with pytest.raises(PolicyError) as exc:
+                await env.service.inspect(
+                    env.snapshot,
+                    principal,
+                    "rosi",
+                    operation,
+                    job_id=rec_missing.job_id,
+                    environment="development",
+                    now=clock.now(),
+                )
+            assert exc.value.code == "not_found"
+            assert len(transport.calls) == calls
+
+    # An unfiltered job-scoped lookup still authorizes the legacy record.
+    acct = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec_missing.job_id,
+        now=clock.now(),
+    )
+    assert acct.unavailable is False
+    assert acct.rows[0]["managed_job_id"] == rec_missing.job_id
+
+
 async def test_public_diagnose_requires_private_owner_keeps_shared_and_admin(
     tmp_path,
 ):
