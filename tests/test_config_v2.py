@@ -3564,3 +3564,20 @@ def test_v2_append_client_dotted_paths_round_trip_and_preserve_prefix(tmp_path):
     assert newci.slurm_policy.resource_limits["pool.a"]["max-active-jobs"] == 1
     assert newci.preset_grants["pre.a"].max_jobs == 1
     assert set(updated.clients["ci"].preset_grants) == set()
+
+
+def test_v2_loaded_stage_mappings_and_gpus_are_immutable_snapshots():
+    cfg = parse_config_v2(_v2_raw())
+    target = cfg.targets["site"]
+    assert target.slurm is not None
+    stage = target.slurm.sbatch
+    assert stage.options["ntasks-per-node"] == 1
+    assert stage.mapping["nodes"] == "nodes"
+    with pytest.raises(TypeError):
+        stage.options["ntasks-per-node"] = 2
+    with pytest.raises(TypeError):
+        stage.mapping["nodes"] = "gres"
+    assert target.container is not None
+    assert target.container.gpus == ("nvidia",)
+    with pytest.raises(AttributeError):
+        target.container.gpus = ("amd",)

@@ -428,11 +428,29 @@ class TransportConfig:
     proxy_jump: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ("tunnel", "direct"):
+        if not isinstance(self.kind, str) or self.kind not in ("tunnel", "direct"):
             raise ConfigError(f"invalid transport kind {self.kind!r}")
-        if not (0 < self.remote_port < 65536):
+        if not isinstance(self.remote_host, str):
+            raise ConfigError(f"invalid remote_host {self.remote_host!r}")
+        if (
+            isinstance(self.remote_port, bool)
+            or not isinstance(self.remote_port, int)
+            or not (0 < self.remote_port < 65536)
+        ):
             raise ConfigError(f"invalid remote_port {self.remote_port!r}")
-        if self.kind == "tunnel" and not self.ssh_targets:
+        if isinstance(self.ssh_targets, str) or not isinstance(
+            self.ssh_targets, (tuple, list)
+        ):
+            raise ConfigError("transport.ssh_targets must be an array of strings")
+        ssh_targets: list[str] = []
+        for entry in self.ssh_targets:
+            if not isinstance(entry, str):
+                raise ConfigError("transport.ssh_targets must be an array of strings")
+            ssh_targets.append(entry)
+        object.__setattr__(self, "ssh_targets", tuple(ssh_targets))
+        if self.proxy_jump is not None and not isinstance(self.proxy_jump, str):
+            raise ConfigError(f"invalid proxy_jump {self.proxy_jump!r}")
+        if self.kind == "tunnel" and not ssh_targets:
             raise ConfigError("tunnel transport requires at least one ssh_target")
         if self.proxy_jump is not None and self.kind != "tunnel":
             raise ConfigError("proxy_jump is only valid with tunnel transport")
@@ -619,6 +637,31 @@ class SlurmStageConfig:
     mapping: dict[str, str] = field(default_factory=dict)
     account: str | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.options, Mapping):
+            raise ConfigError("slurm stage options must be a mapping")
+        if not isinstance(self.mapping, Mapping):
+            raise ConfigError("slurm stage mapping must be a mapping")
+        options = dict(self.options)
+        mapping = dict(self.mapping)
+        if not all(isinstance(key, str) for key in options):
+            raise ConfigError("slurm stage option names must be strings")
+        if not all(isinstance(key, str) for key in mapping):
+            raise ConfigError("slurm stage mapping keys must be strings")
+        if self.account is not None:
+            if not isinstance(self.account, str):
+                raise ConfigError("slurm stage account must be a string")
+            if any(
+                ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+                for ch in self.account
+            ):
+                raise ConfigError(
+                    "slurm stage account must not contain whitespace, "
+                    "newlines, carriage returns or NUL"
+                )
+        object.__setattr__(self, "options", MappingProxyType(options))
+        object.__setattr__(self, "mapping", MappingProxyType(mapping))
+
 
 @dataclass(frozen=True)
 class SlurmConfig:
@@ -688,19 +731,23 @@ class ContainerConfig:
                 raise ConfigError(f"container.{label} must be a non-empty string")
         if type(self.sandbox) is not bool:
             raise ConfigError("container.sandbox must be true or false")
-        if self.gpus:
-            vendors = tuple(dict.fromkeys(self.gpus))
-            if not all(isinstance(v, str) for v in vendors):
+        if isinstance(self.gpus, str) or not isinstance(self.gpus, (tuple, list)):
+            raise ConfigError("container.gpus must be a list of vendor names")
+        vendors: list[str] = []
+        unknown: list[str] = []
+        for vendor in self.gpus:
+            if not isinstance(vendor, str):
                 raise ConfigError("container.gpus must be a list of vendor names")
-            unknown = sorted(set(vendors) - {"nvidia", "amd", "intel"})
-            if unknown:
-                raise ConfigError(
-                    f"container.gpus contains unknown vendor(s): {', '.join(unknown)}"
-                )
-            invalid = sorted({v for v in set(vendors) if not v or not v.strip()})
-            if invalid:
-                raise ConfigError("container.gpus entries must be non-empty strings")
-            object.__setattr__(self, "gpus", vendors)
+            if vendor not in ("nvidia", "amd", "intel"):
+                unknown.append(vendor)
+            if vendor not in vendors:
+                vendors.append(vendor)
+        if unknown:
+            raise ConfigError(
+                f"container.gpus contains unknown vendor(s): "
+                f"{', '.join(sorted(set(unknown)))}"
+            )
+        object.__setattr__(self, "gpus", tuple(vendors))
         if not isinstance(self.build_location, str):
             raise ConfigError(
                 "container.build-location must be 'login' or 'compute', "
@@ -713,6 +760,24 @@ class ContainerConfig:
                 f"got {self.build_location!r}"
             )
         object.__setattr__(self, "build_location", normalized)
+        if self.cpus is not None:
+            if self.runtime != "docker":
+                raise ConfigError("container.cpus requires runtime = 'docker'")
+            if type(self.cpus) is not int or self.cpus < 0:
+                raise ConfigError(
+                    "container.cpus must be a number of cores, or 0 for no limit"
+                )
+            if self.cpus > MAX_POLICY_COUNT:
+                raise ConfigError("container.cpus is out of range")
+        if self.memory_mib is not None:
+            if self.runtime != "docker":
+                raise ConfigError("container.memory requires runtime = 'docker'")
+            if type(self.memory_mib) is not int or self.memory_mib < 0:
+                raise ConfigError(
+                    "container.memory must be a whole number of MiB (or 0 for no limit)"
+                )
+            if self.memory_mib > MAX_POLICY_MEMORY_MIB:
+                raise ConfigError("container.memory is out of range")
 
 
 @dataclass(frozen=True)
@@ -740,6 +805,13 @@ class BundleConfig:
                 f"bundle.source must be one of {', '.join(KNOWN_BUNDLES)}, "
                 f"got {self.source!r}"
             )
+        if isinstance(self.provision_env, str) or not isinstance(
+            self.provision_env, (tuple, list)
+        ):
+            raise ConfigError(
+                "bundle.provision_env must be an array of strings"
+            )
+        provision_env: list[str] = []
         for line in self.provision_env:
             if not isinstance(line, str) or not line.strip():
                 raise ConfigError(
@@ -750,6 +822,8 @@ class BundleConfig:
                     "bundle.provision-env entries must not contain a NUL byte "
                     "or carriage return"
                 )
+            provision_env.append(line)
+        object.__setattr__(self, "provision_env", tuple(provision_env))
         if self.deploy_dir is not None:
             if not isinstance(self.deploy_dir, str) or not self.deploy_dir.strip():
                 raise ConfigError("bundle.deploy_dir must be a non-empty string")
