@@ -532,11 +532,15 @@ class SessionManager:
         recheck: AccessRecheck | None = None,
     ) -> None:
         session = self._get(session_id, client_id)
+        if session.closed:
+            raise SessionError("session is closed")
         if not (1 <= columns <= 1000) or not (1 <= rows <= 1000):
             raise SessionError("invalid terminal size")
         await self._recheck_operation(session, recheck)
         if self._sessions.get(session_id) is not session:
             raise SessionNotFound(session_id)
+        if session.closed:
+            raise SessionError("session is closed")
         session.process.channel.change_terminal_size(columns, rows)
         session.last_activity = time.time()
 

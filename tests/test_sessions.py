@@ -377,6 +377,52 @@ async def test_session_operations_recheck_authorization_before_use():
     await _cleanup(harness)
 
 
+async def test_resize_rejects_naturally_exited_session():
+    harness = Harness()
+    session = await harness.create()
+    # EOF on stdout ends the reader and marks the session closed while it
+    # remains registered in _sessions.
+    session.process.stdout._event.set()
+    session.process._closed.set()
+    for _ in range(100):
+        if session.closed:
+            break
+        await asyncio.sleep(0.01)
+    assert session.closed
+    assert session.id in harness.manager._sessions
+
+    with pytest.raises(SessionError):
+        await harness.manager.resize(session.id, "c", 100, 30)
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)
+
+
+async def test_resize_rejects_explicitly_closed_session():
+    harness = Harness()
+    session = await harness.create()
+    await harness.manager.close(session.id, owner="c")
+    assert session.closed
+
+    with pytest.raises(SessionNotFound):
+        await harness.manager.resize(session.id, "c", 100, 30)
+    assert session.process.channel.sizes == []
+
+
+async def test_resize_rejects_session_closed_during_recheck():
+    harness = Harness()
+    session = await harness.create()
+
+    async def recheck():
+        session.closed = True
+
+    with pytest.raises(SessionError):
+        await harness.manager.resize(
+            session.id, "c", 100, 30, recheck=recheck
+        )
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)
+
+
 class _CloseChannel:
     """PTY channel exposing terminal resize and channel close/abort."""
 
