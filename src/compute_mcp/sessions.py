@@ -142,12 +142,16 @@ async def _close_remote_process(process) -> None:
         ) from exc
 
 
-def _utf8_safe_read_len(buf: bytearray, max_bytes: int) -> int:
+def _utf8_safe_read_len(
+    buf: bytearray, max_bytes: int, *, closed: bool = False
+) -> int:
     """Return a byte count <= max_bytes that does not split a UTF-8 sequence.
 
     Incomplete trailing bytes stay buffered for the next read.  When the
     buffer starts with a codepoint longer than max_bytes and the whole
     codepoint is available, return it intact instead of making no progress.
+    Once the session is closed no more bytes can complete a truncated tail,
+    so the remaining bytes are consumed and decoded with replacement.
     """
     end = min(max_bytes, len(buf))
     if end <= 0:
@@ -170,6 +174,8 @@ def _utf8_safe_read_len(buf: bytearray, max_bytes: int) -> int:
         return end
     if end - index >= need:
         return end
+    if closed and len(buf) < index + need:
+        return end
     if index > 0:
         return index
     if len(buf) >= need:
@@ -177,12 +183,14 @@ def _utf8_safe_read_len(buf: bytearray, max_bytes: int) -> int:
     return 0
 
 
-def _available_read_len(buf: bytearray, max_bytes: int) -> int:
+def _available_read_len(
+    buf: bytearray, max_bytes: int, *, closed: bool = False
+) -> int:
     """Readable bytes for a request; non-positive max_bytes is unbounded."""
     if not buf:
         return 0
     limit = len(buf) if max_bytes <= 0 else max_bytes
-    return _utf8_safe_read_len(buf, limit)
+    return _utf8_safe_read_len(buf, limit, closed=closed)
 
 
 class SessionManager:
@@ -530,7 +538,9 @@ class SessionManager:
             # UTF-8 prefixes do not count as output, so wait for readable bytes.
             deadline = time.monotonic() + wait
             while (
-                _available_read_len(session.output_buffer, max_bytes) <= 0
+                _available_read_len(
+                    session.output_buffer, max_bytes, closed=session.closed
+                ) <= 0
                 and not session.closed
                 and time.monotonic() < deadline
             ):
@@ -542,7 +552,7 @@ class SessionManager:
         if self._sessions.get(session_id) is not session:
             raise SessionNotFound(session_id)
         buf = session.output_buffer
-        length = _available_read_len(buf, max_bytes)
+        length = _available_read_len(buf, max_bytes, closed=session.closed)
         chunk = bytes(buf[:length])
         del buf[:length]
         return {

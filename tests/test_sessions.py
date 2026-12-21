@@ -665,6 +665,20 @@ async def test_waiting_read_ignores_incomplete_utf8_prefix_until_progress():
     await _cleanup(harness)
 
 
+async def test_closed_session_read_replaces_truncated_utf8_tail():
+    harness = Harness()
+    session = await harness.create()
+    session.output_buffer.extend(b"a\xc3")
+    session.closed = True
+
+    result = await harness.manager.read(session.id, "c", 0)
+
+    assert result["data"] == "a\ufffd"
+    assert result["buffered_bytes"] == 0
+    assert result["closed"] is True
+    await _cleanup(harness)
+
+
 class _ServerShell(asyncssh.SSHServerSession):
     """AsyncSSH server shell that ignores TERM like interactive bash."""
 
