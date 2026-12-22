@@ -1260,12 +1260,12 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "queue": "gpu-v100",
                 "environment": "benchmark",
             },
-            "skills/computeMCP/SKILL.md:539",
+            "skills/computeMCP/SKILL.md:548",
         ),
         (
             ExecRequest,
             {"target": "hal", "command": "nvidia-smi"},
-            "skills/computeMCP/SKILL.md:836",
+            "skills/computeMCP/SKILL.md:845",
         ),
         (
             FileUploadRequest,
@@ -1274,7 +1274,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "local_path": "/tmp/run.sh",
                 "remote_path": "/work/run.sh",
             },
-            "skills/computeMCP/SKILL.md:837",
+            "skills/computeMCP/SKILL.md:846",
         ),
         (
             FileWriteRequest,
@@ -1283,7 +1283,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "path": "/work/notes.txt",
                 "content": "hello\n",
             },
-            "skills/computeMCP/SKILL.md:959",
+            "skills/computeMCP/SKILL.md:968",
         ),
         (
             FileDownloadRequest,
@@ -1292,7 +1292,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "remote_path": "/work/results.dat",
                 "local_path": "/tmp/results.dat",
             },
-            "skills/computeMCP/SKILL.md:969",
+            "skills/computeMCP/SKILL.md:978",
         ),
         (
             JobPreviewRequest,
