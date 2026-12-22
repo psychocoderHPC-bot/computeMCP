@@ -904,6 +904,43 @@ async def test_clean_terminal_text_vectors_and_chunk_boundaries():
     assert clean_terminal_text("mred\r\n") == "mred\n"
     assert clean_terminal_text("\x1bP1;2qdata\x1b\\x\x1b(Bz\x07") == "xz"
     assert clean_terminal_text("\t\\keep\ufffd") == "\t\\keep\ufffd"
+    # Standard short ESC forms: DECALN, charset designation, NEL/HTS, SS2/SS3.
+    assert clean_terminal_text("\x1b#8\x1b%G\x1bE\x1bH\x1bN\x1bOx") == "x"
+    assert clean_terminal_text("\x1b#") == "\x1b#"
+    assert clean_terminal_text("\x1b]0;unterminated") == "\x1b]0;unterminated"
+    assert clean_terminal_text("\x1bP1;2qdata") == "\x1bP1;2qdata"
+
+
+async def test_read_clean_manager_split_max_bytes_and_malformed_sequences():
+    harness = Harness()
+    session = await harness.create()
+    raw = b"ab\r\n\x1b]0;unterminated\x1bP1;2qdata"
+    session.output_buffer.extend(raw)
+    first = await harness.manager.read(session.id, "c", 3, clean=True)
+    assert first["data"] == "ab\r"
+    assert first["text"] == "ab\r"
+    assert first["buffered_bytes"] == len(raw) - 3
+    second = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert second["data"] == "\n\x1b]0;unterminated\x1bP1;2qdata"
+    assert second["text"] == "\n\x1b]0;unterminated\x1bP1;2qdata"
+    assert second["buffered_bytes"] == 0
+
+    # max_bytes can split a complete CSI across reads; neither half is removed.
+    session.output_buffer.extend(b"\x1b[31mok")
+    first = await harness.manager.read(session.id, "c", 3, clean=True)
+    assert first["data"] == "\x1b[3"
+    assert first["text"] == "\x1b[3"
+    second = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert second["data"] == "1mok"
+    assert second["text"] == "1mok"
+
+    # Malformed unterminated OSC keeps its introducer and payload; complete
+    # sequences embedded after it are still removed by later passes.
+    session.output_buffer.extend(b"\x1b]0;bad\x1b[31mtext")
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == "\x1b]0;bad\x1b[31mtext"
+    assert result["text"] == "\x1b]0;badtext"
+    await _cleanup(harness)
 
 
 class _EofStdout:

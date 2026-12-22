@@ -917,10 +917,14 @@ Rules of thumb:
   is the right way to watch a build without polling. The response carries
   `exit_status` (set once the process exits) and `closed`. Pass `clean=True`
   to add a plain-text `text` field alongside the unchanged raw `data`:
-  complete ANSI escape sequences, bracketed-paste markers and BEL are stripped
+  complete ANSI OSC/DCS/CSI and short ESC sequences, bracketed-paste markers
+  and BEL are stripped
   and `\r\n` is normalized to `\n`. Prompts and PTY echo remain, cleaning is
   per response chunk (use `max_bytes=0` for whole chunks), and default
-  (`clean=False`) output is unchanged with no `text` field.
+  (`clean=False`) output is unchanged with no `text` field. Tabs, bare `\r`,
+  backspace (`\x08`) and other C0 controls are preserved; no backspace editing
+  or screen reconstruction is attempted, so interactive line editing and
+  progress redraw can leave artifacts.
 
   ```
   computeMCP_session_read(sid, wait=30)             # wait for the next output, up to 30 s

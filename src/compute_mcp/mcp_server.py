@@ -1734,13 +1734,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         job.
 
         Set `clean=True` (strict boolean) to add a `text` field with plain
-        display text derived from the raw `data`: complete ANSI OSC/CSI and
-        other escape sequences, bracketed-paste markers and standalone BEL are
-        removed and `\\r\\n` is normalized to `\\n`. Raw `data` and its
+        display text derived from the raw `data`: complete ANSI OSC/DCS/CSI
+        and short ESC sequences, bracketed-paste markers and standalone BEL
+        are removed and `\\r\\n` is normalized to `\\n`. Raw `data` and its
         `utf-8-replace` encoding are unchanged. Cleaning is per response chunk
         and stateless, so sequences or CRLF split across reads are not joined.
-        Shell prompts and PTY-echoed input remain ordinary text; use markers,
-        `stty -echo`, or `computeMCP_exec` when exact command output is needed.
+        Shell prompts, PTY-echoed input, tabs, bare CR, backspace and other C0
+        controls (except BEL and complete sequences) remain; no screen
+        reconstruction is attempted. Use markers, `stty -echo`, or
+        `computeMCP_exec` when exact command output is needed.
         """
         request = _parse_tool_request(
             _request_models.SessionReadRequest,

@@ -54,7 +54,7 @@ semantic versioning.
   on `computeMCP_session_read` and `POST /v1/sessions/{session}/read`
   (default `false`). With `clean=true`, the response keeps the raw `data`
   field unchanged and adds `text` with plain display text from the decoded
-  chunk: complete ANSI OSC/CSI and other escape sequences, bracketed-paste
+  chunk: complete ANSI OSC/DCS/CSI and short ESC sequences, bracketed-paste
   markers and standalone BEL are removed, and `\r\n` is normalized to `\n`.
   Shell prompts and PTY echo remain, and cleaning is stateless per response
   chunk. Default reads are unchanged and include no `text` field.
