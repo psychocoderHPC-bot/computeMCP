@@ -64,6 +64,14 @@ semantic versioning.
 
 ### Added
 
+- Opt-in cleaned PTY session reads through the strict boolean `clean` field
+  on `computeMCP_session_read` and `POST /v1/sessions/{session}/read`
+  (default `false`). With `clean=true`, the response keeps the raw `data`
+  field unchanged and adds `text` with plain display text from the decoded
+  chunk: complete ANSI OSC/DCS/CSI and short ESC sequences, bracketed-paste
+  markers and standalone BEL are removed, and `\r\n` is normalized to `\n`.
+  Shell prompts and PTY echo remain, and cleaning is stateless per response
+  chunk. Default reads are unchanged and include no `text` field.
 - `computeMCP_targets(detail="minimal")` and `GET /v1/targets?detail=minimal`
   return a compact target-pick view with only `name`, `state`, `sharing`,
   `remaining_jobs` and `connected` (`state == "connected"`; `remaining_jobs`

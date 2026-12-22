@@ -129,6 +129,7 @@ VALID_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     ),
     (SessionWriteRequest, {"data": "ls\n"}),
     (SessionReadRequest, {"max_bytes": 0, "wait": 2.0}),
+    (SessionReadRequest, {"max_bytes": 0, "wait": 2.0, "clean": True}),
     (SessionResizeRequest, {"columns": 80, "rows": 24}),
     (ReloadRequest, {}),
     (
@@ -331,6 +332,9 @@ def test_missing_required_unknown_and_wrong_scalar_types() -> None:
     _invalid(EnrollCreateRequest, {"client_id": "newci", "targets": "hal"})
     _invalid(EnrollApproveRequest, {"access": []})
     _invalid(EnrollApproveRequest, {"access": {}, "admin": True})
+    _invalid(SessionReadRequest, {"clean": 1})
+    _invalid(SessionReadRequest, {"clean": "true"})
+    _invalid(SessionReadRequest, {"clean": None})
 
 
 def test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges() -> None:
@@ -474,8 +478,10 @@ def test_exec_coercions_and_session_timeout_semantics_match_handlers() -> None:
 
     read = SessionReadRequest.model_validate({"wait": None, "max_bytes": 0})
     assert read.wait == 0.0
+    assert read.clean is False
     assert SessionReadRequest.model_validate({"wait": ""}).wait == 0.0
     assert SessionReadRequest.model_validate({"wait": 2}).wait == 2.0
+    assert SessionReadRequest.model_validate({"clean": True}).clean is True
     assert SessionWriteRequest.model_validate({}).data == ""
     create = SessionCreateRequest.model_validate({"target": "hal"})
     assert create.columns == 160
@@ -843,6 +849,7 @@ def test_compatibility_fixtures_from_existing_tests_and_docs() -> None:
         (SessionWriteRequest, {"data": "x"}),
         (SessionReadRequest, {"max_bytes": 0, "wait": 0}),
         (SessionReadRequest, {"max_bytes": 0, "wait": 2.0}),
+        (SessionReadRequest, {"max_bytes": 0, "wait": 2.0, "clean": True}),
         (SessionReadRequest, {"wait": 0.2}),
         (SessionResizeRequest, {"columns": 80, "rows": 24}),
         # tests/test_gateway.py file payloads.

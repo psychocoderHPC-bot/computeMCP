@@ -625,6 +625,7 @@ class SessionReadRequest(_LegacyRequest):
 
     max_bytes: NonNegativeInt = 0
     wait: JsonNumberOrZero = 0.0
+    clean: bool = False
     job_id: NonEmptyStr | None = None
 
 

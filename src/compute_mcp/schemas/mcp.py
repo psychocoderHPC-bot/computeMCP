@@ -1456,6 +1456,10 @@ class SessionReadRequest(ClosedRequest):
         default=0.0,
         description="Finite wait deadline in seconds between 0 and 86400; 0 returns immediately.",
     )
+    clean: bool = Field(
+        default=False,
+        description="Return cleaned plain text in `text` alongside raw data.",
+    )
     job_id: NonEmptyStr | None = Field(
         default=None,
         description="Optional job identifier that must match the session's job.",

@@ -346,6 +346,7 @@ async def test_mcp_tool_surface_and_real_workflow(
             )
             assert written["written"] > 0
             collected = ""
+            collected_text = ""
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
                 chunk = await _call(
@@ -355,13 +356,19 @@ async def test_mcp_tool_surface_and_real_workflow(
                         "session_id": session_id,
                         "max_bytes": 8192,
                         "wait": 0.5,
+                        "clean": True,
                         "job_id": job_id,
                     },
                 )
                 collected += str(chunk.get("data", ""))
+                text = chunk.get("text")
+                assert isinstance(text, str), chunk
+                assert "\r\n" not in text, text
+                collected_text += text
                 if "MCP_PTY_77" in collected:
                     break
             assert "MCP_PTY_77" in collected, collected
+            assert "MCP_PTY_77" in collected_text, collected_text
         finally:
             closed = await _call(
                 server,

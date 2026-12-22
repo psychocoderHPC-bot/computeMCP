@@ -1752,7 +1752,7 @@ def build_server(client: GatewayClient) -> MCPServer:
     @mcp.tool()
     async def computeMCP_session_read(
         session_id: str, max_bytes: int = 0, wait: float = 0.0,
-        job_id: str | None = None,
+        clean: bool = False, job_id: str | None = None,
     ) -> dict:
         """Read and clear buffered output from a PTY session.
 
@@ -1761,8 +1761,20 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Set `wait` > 0 (seconds) to block until there is new output, the
         session closes, or the timeout elapses. Prefer a waiting read when
-        watching a build instead of polling in a loop. `job_id`, when supplied,
-        must match the session's job.
+        watching a build instead of polling in a loop. `wait` works the same
+        with `clean=True`. `job_id`, when supplied, must match the session's
+        job.
+
+        Set `clean=True` (strict boolean) to add a `text` field with plain
+        display text derived from the raw `data`: complete ANSI OSC/DCS/CSI
+        and short ESC sequences, bracketed-paste markers and standalone BEL
+        are removed and `\\r\\n` is normalized to `\\n`. Raw `data` and its
+        `utf-8-replace` encoding are unchanged. Cleaning is per response chunk
+        and stateless, so sequences or CRLF split across reads are not joined.
+        Shell prompts, PTY-echoed input, tabs, bare CR, backspace and other C0
+        controls (except BEL and complete sequences) remain; no screen
+        reconstruction is attempted. Use markers, `stty -echo`, or
+        `computeMCP_exec` when exact command output is needed.
         """
         request = _parse_tool_request(
             _request_models.SessionReadRequest,
@@ -1773,6 +1785,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             "max_bytes": request.max_bytes,
             "wait": request.wait,
         }
+        if request.clean:
+            body["clean"] = True
         if request.job_id is not None:
             body["job_id"] = request.job_id
         segment = urllib.parse.quote(request.session_id, safe="")
