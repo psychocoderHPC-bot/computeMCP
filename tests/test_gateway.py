@@ -77,8 +77,9 @@ def _live_shape_two_target_gateway(tmp_path):
     (connected, with resolved allocation plan bookkeeping plus usage and
     rights) and rosi (multi-job queue target with gpu-h100/gpu-v100 usage and
     rights). This fixture reconstructs the same structural fields with
-    synthetic timestamps, routes and loopback ports; the unpatched gateway
-    response is 2443 B compact full and 196 B compact minimal (~12.5x).
+    synthetic timestamps only; the route aliases and loopback ports match the
+    saved live capture. The unpatched gateway response is 2443 B compact full
+    and 196 B compact minimal (~12.5x).
     """
     from datetime import datetime, timezone
     from types import MappingProxyType
