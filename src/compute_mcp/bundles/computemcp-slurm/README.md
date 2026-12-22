@@ -441,9 +441,9 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   remains able to clean up a relay even when the manifest was removed.  Host-key
   pins live only in the declaring queue-local environment table and are written
   through the gateway's queue-local pin API, never into a target recipe.
-* **Container identity boundary** (fakeroot): the Dropbear SSH host key is
-  operator-only identity.  The build generates it inside the staging sandbox,
-  immediately moves it into the protected generation directory
+* **Container identity boundary** (fakeroot/Apptainer): the Dropbear SSH host
+  key is operator-only identity.  The build generates it inside the staging
+  sandbox, immediately moves it into the protected generation directory
   `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
   `0600`, operator-owned), and removes every copy from the template and all
   writable sandboxes.  At runtime the directory is bound read-only at
@@ -457,6 +457,16 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   falling back to a shared key inside the writable sandbox.  Clean mode uses
   the operator-prepared immutable SIF's own host identity and never copies it
   into a writable sandbox.
+* **Container identity boundary** (Docker, config v2): Docker keeps a protected
+  ed25519 OpenSSH host identity in the same per-generation protected directory
+  at `<image-dir>/identity/ssh_host_ed25519_key` (directory `0700`, private key
+  `0600`, public key `0644`, operator-owned).  Creation and missing-public-key
+  regeneration use host `ssh-keygen` under a lock and fail closed on symlinked
+  paths, foreign ownership, unsafe modes or overlap with a writable layer.
+  Docker containers bind `<image-dir>/identity` read-only at
+  `/run/computemcp-identity`, and the container entrypoint stages a root-owned
+  `0600` copy at `/etc/ssh/ssh_host_ed25519_key` for OpenSSH sshd.  The
+  protected mounted source remains outside writable container state.
 
 The gateway ships this bundle as package data and can deploy it for you: a
 `[targets.X.bundle]` block in the gateway config makes the gateway upload the
@@ -483,10 +493,13 @@ image, or path is hardcoded either way.
 ## Login-node requirements
 
 Slurm client tools (`sbatch`, `squeue`, `scancel`, `srun`), Bash, `flock`,
-`python3` (3.8 or newer), and the selected runtime (`apptainer` or `docker`).
+`python3` (3.8 or newer), `ssh-keygen` (OpenSSH client tools, required for Docker
+v2 protected container host-identity creation/regeneration), and the selected
+runtime (`apptainer` or `docker`).
 The Apptainer configure step uses `python3` on the login node, so Python 3
 remains a login node requirement even though the argument bridge itself is pure
-Bash.  Compute nodes need the same runtime and `python3`.
+Bash.  Compute nodes need the same runtime, `python3` and `ssh-keygen` (for
+Docker v2 identity preparation/start paths).
 
 `computemcp-provision.sh` applies `COMPUTEMCP_PROVISION_ENV` once at startup
 before Slurm/prerequisite tool detection, and explicitly before the `attach`
@@ -502,6 +515,18 @@ hook, while `computemcp-container.sh` keeps the caller's `HOME` behavior.
 invoking `container.sh`, and `container.sh` stops a started Apptainer instance
 or a newly started Docker container when the post-start banner/endpoint check
 fails so a failed start does not leak a runtime object.
+
+### Docker prerequisites
+
+`computemcp-container.sh` runs `docker` and `python3` on the Docker host, and
+requires host `ssh-keygen` for config v2 protected container host-identity
+creation/regeneration; a missing `ssh-keygen` fails closed before Docker
+commands run with an actionable error.  Docker v2 binds the protected
+`<image-dir>/identity` directory read-only at `/run/computemcp-identity` and
+stages a root-owned `0600` `/etc/ssh/ssh_host_ed25519_key` copy in the
+container entrypoint for sshd.  The identity directory/key/public-key modes
+(`0700`/`0600`/`0644`), ownership, symlink and writable-overlap checks are
+enforced fail-closed as described above.
 
 ### Apptainer prerequisites
 

@@ -2565,6 +2565,7 @@ docker_cpu_limit() {
     printf '%s\n' "$VALUE"
 }
 
+# BEGIN computemcp-testable-functions: docker_host_identity
 docker_host_identity_dir() {
     [ "$V2_ENV" = 1 ] || return 1
     printf '%s/identity' "$IMAGE_DIR"
@@ -2706,6 +2707,7 @@ finally:
     os.close(fd)
 PYDOCKERKEY
 }
+# END computemcp-testable-functions: docker_host_identity
 
 docker_create_container() {
     "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
@@ -2898,6 +2900,7 @@ docker_ensure_started() {
 # ---------------------------------------------------------------------------
 # Queue-local environment deployment helpers (config v2)
 # ---------------------------------------------------------------------------
+# BEGIN computemcp-testable-functions: ensure_safe_dir
 ensure_safe_dir() {
     local PATH_VALUE="$1" MODE="${2:-700}"
     python3 - "$PATH_VALUE" "$MODE" <<'PYSAFE'
@@ -2931,6 +2934,7 @@ for part in parts:
 os.chmod(path, mode)
 PYSAFE
 }
+# END computemcp-testable-functions: ensure_safe_dir
 
 # ---------------------------------------------------------------------------
 # Protected Dropbear host identity (outside every writable sandbox)
@@ -4212,6 +4216,10 @@ case "$RUNTIME" in
         ;;
     docker)
         for CMD in "${DOCKER_CMD[0]}" python3; do command -v "$CMD" >/dev/null; done
+        if ! command -v ssh-keygen >/dev/null 2>&1; then
+            echo 'ssh-keygen is required on the Docker host to create and regenerate the protected container host identity; install OpenSSH client tools and ensure ssh-keygen is on PATH.' >&2
+            exit 1
+        fi
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in
             build)

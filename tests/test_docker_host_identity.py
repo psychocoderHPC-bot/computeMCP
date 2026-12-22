@@ -128,17 +128,21 @@ def _fingerprint(key_pub: Path) -> str:
     return result.stdout.split()[1]
 
 
+def _testable_function_block(text: str, name: str) -> str:
+    begin = f"# BEGIN computemcp-testable-functions: {name}\n"
+    end = f"# END computemcp-testable-functions: {name}\n"
+    start = text.index(begin) + len(begin)
+    stop = text.index(end, start)
+    return text[start:stop]
+
+
 def _container_host_key_functions() -> str:
     text = CONTAINER.read_text(encoding="utf-8")
-    ensure_start = text.index("ensure_safe_dir() {")
-    ensure_end = text.index(
-        "# ---------------------------------------------------------------------------\n"
-        "# Protected Dropbear host identity",
-        ensure_start,
+    return (
+        _testable_function_block(text, "ensure_safe_dir")
+        + "\n"
+        + _testable_function_block(text, "docker_host_identity")
     )
-    docker_start = text.index("docker_host_identity_dir() {")
-    docker_end = text.index("docker_create_container() {", docker_start)
-    return text[ensure_start:ensure_end] + "\n" + text[docker_start:docker_end]
 
 
 def _write_container_host_key_wrapper(tmp_path: Path) -> Path:

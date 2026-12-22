@@ -38,10 +38,12 @@ Only the runner-local synthetic state under `/tmp/cmcp-live-*` is used. Tokens
 are generated per run as SHA-256 hashes in a runtime `tokens.toml`; the
 plaintext bearer values are written atomically with mode 0600 to an environment
 file and are never logged or committed. The `LiveStack` fixture excludes tokens
-from its dataclass repr, `run.sh` recursively redacts every configured plaintext
-token value from `pytest.log`, `pytest.xml` and all collected diagnostics before
-upload (deleting artifacts instead if redaction fails), and `provision.sh`
-removes token variables from the gateway process environment. The configured
+from its dataclass repr; `run.sh` captures raw pytest output in a private
+unuploaded temp directory, redacts it before writing `pytest.log` and printing
+the redacted output, recursively redacts `pytest.log`, `pytest.xml` and all
+collected diagnostics before upload (deleting artifacts instead if redaction
+fails), and `provision.sh` removes token variables from the gateway process
+environment. The configured
 clients include read-only `viewer`, quota/concurrency clients, shared-use
 clients, and an explicit `admin = true` `operator` client used only for
 authorized operator job cleanup and shared-job cancellation in live tests.
@@ -136,8 +138,9 @@ hosts fail visibly rather than skipping.
 
 ## Test coverage
 
-`tests_live/` skips collection unless `COMPUTEMCP_LIVE_CI=1`; when live CI is
-enabled a missing provisioned stack is a hard failure. `tests_live/test_workflows.py`
+`tests_live/` tests are still collected but are marked skipped by the suite
+conftest unless `COMPUTEMCP_LIVE_CI=1`; when live CI is enabled a missing
+provisioned stack is a hard failure. `tests_live/test_workflows.py`
 drives the public HTTP API and asserts:
 
 - health/auth/target open and idempotent route open, helper capabilities and

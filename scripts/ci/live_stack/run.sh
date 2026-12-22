@@ -168,6 +168,14 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 [ -n "$PYTHON_BIN" ] || die "no python interpreter found"
 
+delete_live_log_artifacts() {
+    local root="$LIVE_LOGS"
+    [ -d "$root" ] || return 0
+    sudo find "$root" -type f -delete 2>/dev/null \
+        || find "$root" -type f -delete 2>/dev/null \
+        || true
+}
+
 redact_live_tokens() {
     local root="$LIVE_LOGS"
     [ -d "$root" ] || return 0
@@ -178,12 +186,21 @@ redact_live_tokens() {
     sudo find "$root" -type f -exec chmod a+r {} + 2>/dev/null || true
     if ! "$PYTHON_BIN" "${SCRIPT_DIR}/redact_tokens.py" "$root"; then
         log "ERROR: token redaction failed; deleting log artifacts to prevent secret leakage"
-        sudo find "$root" -type f -delete 2>/dev/null \
-            || find "$root" -type f -delete 2>/dev/null \
-            || true
+        delete_live_log_artifacts
         return 1
     fi
 }
+
+RAW_PYTEST_DIR=""
+cleanup_raw_pytest() {
+    if [ -n "${RAW_PYTEST_DIR:-}" ] && [ -d "$RAW_PYTEST_DIR" ]; then
+        rm -rf -- "$RAW_PYTEST_DIR"
+    fi
+    RAW_PYTEST_DIR=""
+}
+trap cleanup_raw_pytest EXIT
+trap 'cleanup_raw_pytest; exit 130' INT
+trap 'cleanup_raw_pytest; exit 143' TERM
 
 export COMPUTEMCP_LIVE_CI=1
 export COMPUTEMCP_LIVE_RUNTIME="$RUNTIME"
@@ -191,21 +208,43 @@ export COMPUTEMCP_LIVE_HOST_KEY_MODE="$HOST_KEY_MODE"
 mkdir -p "${LIVE_LOGS}/pytest-artifacts"
 export COMPUTEMCP_LIVE_PYTEST_ARTIFACTS="${LIVE_LOGS}/pytest-artifacts"
 
+RAW_PYTEST_DIR="$(mktemp -d "${LIVE_ROOT}/pytest-raw.XXXXXX")"
+chmod 700 "$RAW_PYTEST_DIR"
+RAW_PYTEST_LOG="$(mktemp "${RAW_PYTEST_DIR}/pytest-raw.XXXXXX")"
+chmod 600 "$RAW_PYTEST_LOG"
+
 set +e
 "$PYTHON_BIN" -m pytest -q tests_live -m live \
     --junitxml="${LIVE_LOGS}/pytest.xml" \
     -o junit_family=xunit2 \
     --basetemp="${LIVE_LOGS}/pytest-artifacts/tmp" \
-    --durations=25 2>&1 | tee "${LIVE_LOGS}/pytest.log"
-rc="${PIPESTATUS[0]}"
+    --durations=25 > "$RAW_PYTEST_LOG" 2>&1
+rc=$?
 set -e
 
+if ! "$PYTHON_BIN" "${SCRIPT_DIR}/redact_tokens.py" "$RAW_PYTEST_DIR"; then
+    log "ERROR: pytest output redaction failed; suppressing raw output and deleting log artifacts"
+    cleanup_raw_pytest
+    rm -f "${LIVE_LOGS}/pytest.log" "${LIVE_LOGS}/pytest.xml"
+    delete_live_log_artifacts
+    if [ "$rc" -eq 0 ]; then
+        rc=1
+    fi
+    exit "$rc"
+fi
+mv -f -- "$RAW_PYTEST_LOG" "${LIVE_LOGS}/pytest.log"
+cleanup_raw_pytest
 log "pytest exit code: ${rc}"
+cat "${LIVE_LOGS}/pytest.log"
 if ! redact_live_tokens; then
-    rc=1
+    if [ "$rc" -eq 0 ]; then
+        rc=1
+    fi
 fi
 collect_diagnostics || true
 if ! redact_live_tokens; then
-    rc=1
+    if [ "$rc" -eq 0 ]; then
+        rc=1
+    fi
 fi
 exit "$rc"
