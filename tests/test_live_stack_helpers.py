@@ -13,9 +13,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import shlex
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -25,6 +27,7 @@ LIVE_HELPERS = REPO / "tests_live" / "live_helpers.py"
 REDACT_TOKENS = REPO / "scripts" / "ci" / "live_stack" / "redact_tokens.py"
 RENDER_CONFIG = REPO / "scripts" / "ci" / "live_stack" / "render_config.py"
 COMMON = REPO / "scripts" / "ci" / "live_stack" / "common.sh"
+PYTEST_CAPTURE = REPO / "scripts" / "ci" / "live_stack" / "pytest_capture.sh"
 CLIENTS = ("live", "live2", "quota", "conc1", "conc2", "viewer", "operator")
 
 
@@ -218,6 +221,228 @@ def test_render_config_writes_private_files_atomically(tmp_path):
         if path.is_file() and path.name.endswith(".tmp")
     ]
     assert leftovers == []
+
+
+FAKE_PYTEST_PYTHON = r"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pytest" ]; then
+    shift 2
+    printf '%s\n' "$@" > "${FAKE_PYTEST_ARGS_LOG:?}"
+    token="${FAKE_TEST_TOKEN:?}"
+    xml=""
+    base=""
+    for arg in "$@"; do
+        case "$arg" in
+            --junitxml=*) xml="${arg#--junitxml=}" ;;
+            --basetemp=*) base="${arg#--basetemp=}" ;;
+        esac
+    done
+    if [ -n "$xml" ]; then
+        mkdir -p "$(dirname "$xml")"
+        printf '<failure>%s</failure>\n' "$token" > "$xml"
+    fi
+    if [ -n "$base" ]; then
+        mkdir -p "$base"
+        printf 'artifact %s\n' "$token" > "$base/artifact.txt"
+    fi
+    if [ -n "${COMPUTEMCP_LIVE_PYTEST_ARTIFACTS:-}" ]; then
+        mkdir -p "$COMPUTEMCP_LIVE_PYTEST_ARTIFACTS"
+        printf 'env-artifact %s\n' "$token"             > "$COMPUTEMCP_LIVE_PYTEST_ARTIFACTS/env-artifact.txt"
+    fi
+    printf 'raw stdout %s\n' "$token"
+    printf 'raw stderr %s\n' "$token" >&2
+    if [ -n "${FAKE_PYTEST_READY:-}" ]; then : > "$FAKE_PYTEST_READY"; fi
+    if [ -n "${FAKE_PYTEST_SLEEP:-}" ]; then sleep "$FAKE_PYTEST_SLEEP"; fi
+    exit "${FAKE_PYTEST_RC:-0}"
+fi
+if [ "${FAKE_PYTEST_FAIL_REDACT:-0}" = 1 ]; then
+    echo 'simulated redaction failure' >&2
+    exit 1
+fi
+exec "${REAL_PYTHON:?}" "$@"
+"""
+
+
+def _pytest_capture_harness(tmp_path: Path, *, extra_env=None, path_prefix=None):
+    live_root = tmp_path / "live-root"
+    live_logs = tmp_path / "live-logs"
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(FAKE_PYTEST_PYTHON, encoding="utf-8")
+    fake_python.chmod(0o755)
+    args_log = tmp_path / "pytest-args.txt"
+    runner = tmp_path / "runner.sh"
+    runner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"source {shlex.quote(str(PYTEST_CAPTURE))}\n"
+        "set +e\n"
+        "run_pytest_capture\n"
+        "rc=$?\n"
+        "set -e\n"
+        "printf '__RC__=%s\\n' \"$rc\"\n"
+        "exit \"$rc\"\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o755)
+    token = "CAPTURE-SECRET-TOKEN-1234567890"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_LIVE_TOKEN_")
+        and not key.startswith("PYTEST_CAPTURE_")
+    }
+    env.update(
+        {
+            "LIVE_ROOT": str(live_root),
+            "LIVE_LOGS": str(live_logs),
+            "PYTHON_BIN": str(fake_python),
+            "REAL_PYTHON": sys.executable,
+            "SCRIPT_DIR": str(REPO / "scripts" / "ci" / "live_stack"),
+            "COMPUTEMCP_LIVE_TOKEN_LIVE": token,
+            "FAKE_TEST_TOKEN": token,
+            "FAKE_PYTEST_ARGS_LOG": str(args_log),
+            "FAKE_PYTEST_RC": "0",
+        }
+    )
+    if path_prefix is not None:
+        env["PATH"] = str(path_prefix) + os.pathsep + env.get("PATH", "")
+    if extra_env:
+        env.update({str(key): str(value) for key, value in extra_env.items()})
+    return runner, env, live_root, live_logs, token, args_log
+
+
+def _assert_no_token_in_tree(root: Path, token: str) -> None:
+    if not root.exists():
+        return
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert token.encode() not in path.read_bytes(), path
+
+
+def test_run_pytest_capture_success_redacts_outputs_and_preserves_rc(tmp_path):
+    runner, env, live_root, live_logs, token, args_log = _pytest_capture_harness(
+        tmp_path, extra_env={"FAKE_PYTEST_RC": "7"}
+    )
+    result = subprocess.run(
+        ["bash", str(runner)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 7
+    assert "__RC__=7" in result.stdout
+    assert token not in result.stdout
+    assert token not in result.stderr
+    assert "[REDACTED]" in result.stdout
+
+    for relative in (
+        "pytest.log",
+        "pytest.xml",
+        "pytest-artifacts/tmp/artifact.txt",
+        "pytest-artifacts/env-artifact.txt",
+    ):
+        path = live_logs / relative
+        assert path.is_file(), relative
+        assert token.encode() not in path.read_bytes(), relative
+        assert b"[REDACTED]" in path.read_bytes(), relative
+    _assert_no_token_in_tree(live_logs, token)
+    assert list(live_root.glob("pytest-raw.*")) == []
+
+    args = args_log.read_text(encoding="utf-8").splitlines()
+    xml_arg = next(arg for arg in args if arg.startswith("--junitxml="))
+    base_arg = next(arg for arg in args if arg.startswith("--basetemp="))
+    for arg in (xml_arg, base_arg):
+        assert f"{live_root}/pytest-raw." in arg, arg
+        assert str(live_logs) not in arg, arg
+
+
+def test_run_pytest_capture_redaction_failure_fails_closed(tmp_path):
+    runner, env, live_root, live_logs, token, _args_log = _pytest_capture_harness(
+        tmp_path, extra_env={"FAKE_PYTEST_FAIL_REDACT": "1"}
+    )
+    result = subprocess.run(
+        ["bash", str(runner)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert "__RC__=1" in result.stdout
+    assert token not in result.stdout
+    assert token not in result.stderr
+    assert list(live_root.glob("pytest-raw.*")) == []
+    assert not (live_logs / "pytest.log").exists()
+    assert not (live_logs / "pytest.xml").exists()
+    assert not (live_logs / "pytest-artifacts").exists()
+    _assert_no_token_in_tree(live_logs, token)
+
+
+def test_run_pytest_capture_interrupt_cleans_raw_and_uploaded_outputs(tmp_path):
+    ready = tmp_path / "pytest-ready"
+    runner, env, live_root, live_logs, token, _args_log = _pytest_capture_harness(
+        tmp_path,
+        extra_env={"FAKE_PYTEST_READY": str(ready), "FAKE_PYTEST_SLEEP": "20"},
+    )
+    proc = subprocess.Popen(
+        ["bash", str(runner)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists(), "fake pytest did not start"
+        assert list(live_root.glob("pytest-raw.*")), "raw output dir was not created"
+        os.killpg(proc.pid, signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=10)
+    assert proc.returncode != 0
+    assert token not in stdout
+    assert token not in stderr
+    assert list(live_root.glob("pytest-raw.*")) == []
+    assert not (live_logs / "pytest.log").exists()
+    assert not (live_logs / "pytest.xml").exists()
+    assert not (live_logs / "pytest-artifacts").exists()
+    _assert_no_token_in_tree(live_logs, token)
+
+
+def test_run_pytest_capture_publication_failure_fails_closed(tmp_path):
+    bindir = tmp_path / "fail-mv-bin"
+    bindir.mkdir()
+    fake_mv = bindir / "mv"
+    fake_mv.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    fake_mv.chmod(0o755)
+    runner, env, live_root, live_logs, token, _args_log = _pytest_capture_harness(
+        tmp_path, path_prefix=bindir
+    )
+    result = subprocess.run(
+        ["bash", str(runner)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert "__RC__=1" in result.stdout
+    assert token not in result.stdout
+    assert token not in result.stderr
+    assert list(live_root.glob("pytest-raw.*")) == []
+    assert not (live_logs / "pytest.log").exists()
+    assert not (live_logs / "pytest.xml").exists()
+    assert not (live_logs / "pytest-artifacts").exists()
+    _assert_no_token_in_tree(live_logs, token)
 
 
 def test_unset_live_tokens_removes_exported_tokens():

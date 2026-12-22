@@ -518,10 +518,12 @@ fails so a failed start does not leak a runtime object.
 
 ### Docker prerequisites
 
-`computemcp-container.sh` runs `docker` and `python3` on the Docker host, and
-requires host `ssh-keygen` for config v2 protected container host-identity
-creation/regeneration; a missing `ssh-keygen` fails closed before Docker
-commands run with an actionable error.  Docker v2 binds the protected
+`computemcp-container.sh` runs `docker` and `python3` on the Docker host.
+Host `ssh-keygen` is required only for config v2 protected container
+host-identity creation/regeneration (`docker_ensure_host_key`); a missing
+`ssh-keygen` fails closed there with an actionable error, while legacy/non-v2
+Docker `stop`, `endpoint` and `build` actions remain unaffected.  Docker v2
+binds the protected
 `<image-dir>/identity` directory read-only at `/run/computemcp-identity` and
 stages a root-owned `0600` `/etc/ssh/ssh_host_ed25519_key` copy in the
 container entrypoint for sshd.  The identity directory/key/public-key modes

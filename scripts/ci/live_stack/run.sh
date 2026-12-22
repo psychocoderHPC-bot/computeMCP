@@ -11,6 +11,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/ci/live_stack/common.sh
 source "${SCRIPT_DIR}/common.sh"
+# shellcheck source=scripts/ci/live_stack/pytest_capture.sh
+source "${SCRIPT_DIR}/pytest_capture.sh"
 
 RUNTIME="${1:-${COMPUTEMCP_LIVE_RUNTIME:-}}"
 HOST_KEY_MODE="${2:-${COMPUTEMCP_LIVE_HOST_KEY_MODE:-}}"
@@ -191,51 +193,21 @@ redact_live_tokens() {
     fi
 }
 
-RAW_PYTEST_DIR=""
-cleanup_raw_pytest() {
-    if [ -n "${RAW_PYTEST_DIR:-}" ] && [ -d "$RAW_PYTEST_DIR" ]; then
-        rm -rf -- "$RAW_PYTEST_DIR"
-    fi
-    RAW_PYTEST_DIR=""
-}
-trap cleanup_raw_pytest EXIT
-trap 'cleanup_raw_pytest; exit 130' INT
-trap 'cleanup_raw_pytest; exit 143' TERM
-
 export COMPUTEMCP_LIVE_CI=1
 export COMPUTEMCP_LIVE_RUNTIME="$RUNTIME"
 export COMPUTEMCP_LIVE_HOST_KEY_MODE="$HOST_KEY_MODE"
-mkdir -p "${LIVE_LOGS}/pytest-artifacts"
-export COMPUTEMCP_LIVE_PYTEST_ARTIFACTS="${LIVE_LOGS}/pytest-artifacts"
-
-RAW_PYTEST_DIR="$(mktemp -d "${LIVE_ROOT}/pytest-raw.XXXXXX")"
-chmod 700 "$RAW_PYTEST_DIR"
-RAW_PYTEST_LOG="$(mktemp "${RAW_PYTEST_DIR}/pytest-raw.XXXXXX")"
-chmod 600 "$RAW_PYTEST_LOG"
+mkdir -p "${LIVE_LOGS}"
 
 set +e
-"$PYTHON_BIN" -m pytest -q tests_live -m live \
-    --junitxml="${LIVE_LOGS}/pytest.xml" \
-    -o junit_family=xunit2 \
-    --basetemp="${LIVE_LOGS}/pytest-artifacts/tmp" \
-    --durations=25 > "$RAW_PYTEST_LOG" 2>&1
+run_pytest_capture
 rc=$?
 set -e
 
-if ! "$PYTHON_BIN" "${SCRIPT_DIR}/redact_tokens.py" "$RAW_PYTEST_DIR"; then
-    log "ERROR: pytest output redaction failed; suppressing raw output and deleting log artifacts"
-    cleanup_raw_pytest
-    rm -f "${LIVE_LOGS}/pytest.log" "${LIVE_LOGS}/pytest.xml"
-    delete_live_log_artifacts
-    if [ "$rc" -eq 0 ]; then
-        rc=1
-    fi
+if [ "${PYTEST_CAPTURE_FAILED:-0}" = 1 ]; then
     exit "$rc"
 fi
-mv -f -- "$RAW_PYTEST_LOG" "${LIVE_LOGS}/pytest.log"
-cleanup_raw_pytest
+
 log "pytest exit code: ${rc}"
-cat "${LIVE_LOGS}/pytest.log"
 if ! redact_live_tokens; then
     if [ "$rc" -eq 0 ]; then
         rc=1

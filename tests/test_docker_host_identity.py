@@ -209,6 +209,161 @@ def test_docker_host_identity_dir_is_v2_only(tmp_path):
     assert not_v2.stdout.strip() == ""
 
 
+def _hide_ssh_keygen_env(tmp_path: Path, env: dict[str, str]) -> None:
+    bash_env = tmp_path / "hide-ssh-keygen.sh"
+    bash_env.write_text(
+        "command() {\n"
+        "  if [ \"${1:-}\" = \"-v\" ] && [ \"${2:-}\" = \"ssh-keygen\" ]; then\n"
+        "    return 1\n"
+        "  fi\n"
+        "  builtin command \"$@\"\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    env["BASH_ENV"] = str(bash_env)
+
+
+LEGACY_DOCKER_STUB = r'''#!/usr/bin/env bash
+set -euo pipefail
+printf 'docker %s\n' "$*" >> "${DOCKER_STUB_LOG:?}"
+CMD="${1:-}"
+shift || true
+case "$CMD" in
+    info) exit 0 ;;
+    image) exit 0 ;;
+    build|create|cp|stop|rm) exit 0 ;;
+    container)
+        SUB="${1:-}"
+        shift || true
+        case "$SUB" in
+            inspect)
+                if [ "${1:-}" = "--format" ]; then
+                    FORMAT="${2:-}"
+                    case "$FORMAT" in
+                        *owner-uid*) id -u ;;
+                        *org.computemcp.system*) printf '%s\n' "${COMPUTEMCP_SYSTEM:-computemcp}" ;;
+                        *State.Running*) echo true ;;
+                        *) true ;;
+                    esac
+                    exit 0
+                fi
+                [ "${DOCKER_STUB_EXISTS:-0}" = 1 ] && exit 0 || exit 1
+                ;;
+            port)
+                printf '%s\n' "${DOCKER_STUB_ENDPOINT:-127.0.0.1:2222}"
+                exit 0
+                ;;
+        esac
+        ;;
+    *) exit 0 ;;
+esac
+'''
+
+
+def _legacy_docker_env(tmp_path: Path, *, exists: bool):
+    bindir = tmp_path / "legacy-bin"
+    bindir.mkdir()
+    log = tmp_path / "legacy-docker.log"
+    docker = bindir / "docker"
+    docker.write_text(LEGACY_DOCKER_STUB, encoding="utf-8")
+    docker.chmod(0o755)
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith("COMPUTEMCP_") or key in (
+            "SLURM_JOB_ID",
+            "SLURM_CPUS_ON_NODE",
+            "SLURM_JOB_CPUS_PER_NODE",
+        ):
+            env.pop(key, None)
+    env.update(
+        {
+            "HOME": str(tmp_path / "legacy-home"),
+            "COMPUTEMCP_SYSTEM": "legacy",
+            "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "legacy-storage"),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_CONTAINER_PORT": "2222",
+            "COMPUTEMCP_SSH_USER": "ubuntu",
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
+            "COMPUTEMCP_GPU_VENDORS": "",
+            "PATH": str(bindir) + os.pathsep + os.environ.get("PATH", ""),
+            "DOCKER_STUB_LOG": str(log),
+            "DOCKER_STUB_EXISTS": "1" if exists else "0",
+            "DOCKER_STUB_ENDPOINT": "127.0.0.1:2222",
+        }
+    )
+    _hide_ssh_keygen_env(tmp_path, env)
+    return env, log
+
+
+def test_docker_v2_host_identity_requires_ssh_keygen(tmp_path):
+    env, layout, _log, _state = _docker_build_env(tmp_path)
+    _hide_ssh_keygen_env(tmp_path, env)
+    hidden = subprocess.run(
+        ["bash", "-c", "command -v ssh-keygen"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert hidden.returncode != 0
+    built = _run_docker_build(env, tmp_path)
+    assert built.returncode != 0
+    assert "ssh-keygen is required" in built.stderr
+    identity_dir, _key, _pub = _identity_paths(layout)
+    assert not identity_dir.exists()
+
+
+def test_docker_legacy_actions_do_not_require_ssh_keygen(tmp_path):
+    env, log = _legacy_docker_env(tmp_path, exists=False)
+    hidden = subprocess.run(
+        ["bash", "-c", "command -v ssh-keygen"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert hidden.returncode != 0
+
+    built = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert built.returncode == 0, built.stderr
+    docker_log = log.read_text(encoding="utf-8")
+    assert "docker build " in docker_log
+    assert "docker create " in docker_log
+
+    env["DOCKER_STUB_EXISTS"] = "1"
+    stopped = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert stopped.returncode == 0, stopped.stderr
+    assert "docker stop " in log.read_text(encoding="utf-8")
+
+    endpoint = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert endpoint.returncode == 0, endpoint.stderr
+    assert endpoint.stdout.strip() == "ENDPOINT 127.0.0.1:2222"
+
+
 def test_docker_container_build_persists_host_identity_and_wires_mount(tmp_path):
     env, layout, log, _state = _docker_build_env(tmp_path)
     built = _run_docker_build(env, tmp_path)

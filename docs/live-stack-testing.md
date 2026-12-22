@@ -38,12 +38,16 @@ Only the runner-local synthetic state under `/tmp/cmcp-live-*` is used. Tokens
 are generated per run as SHA-256 hashes in a runtime `tokens.toml`; the
 plaintext bearer values are written atomically with mode 0600 to an environment
 file and are never logged or committed. The `LiveStack` fixture excludes tokens
-from its dataclass repr; `run.sh` captures raw pytest output in a private
-unuploaded temp directory, redacts it before writing `pytest.log` and printing
-the redacted output, recursively redacts `pytest.log`, `pytest.xml` and all
-collected diagnostics before upload (deleting artifacts instead if redaction
-fails), and `provision.sh` removes token variables from the gateway process
-environment. The configured
+from its dataclass repr. `run.sh` runs pytest with stdout/stderr, `--junitxml`
+and `--basetemp`/artifact output all under a private unuploaded temp directory
+under `LIVE_ROOT`; it redacts that entire tree before moving redacted
+`pytest.log`, `pytest.xml` and `pytest-artifacts` into `LIVE_LOGS` and printing
+the redacted log. On interrupt, early exit, publication failure or redaction
+failure, its EXIT/signal traps delete the raw directory and any pytest outputs
+in `LIVE_LOGS`, suppress raw output, and return nonzero (preserving pytest's
+exit code when redaction succeeds). Later diagnostics are recursively redacted
+before upload, and `provision.sh` removes token variables from the gateway
+process environment. The configured
 clients include read-only `viewer`, quota/concurrency clients, shared-use
 clients, and an explicit `admin = true` `operator` client used only for
 authorized operator job cleanup and shared-job cancellation in live tests.

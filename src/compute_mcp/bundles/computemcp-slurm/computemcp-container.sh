@@ -2573,6 +2573,10 @@ docker_host_identity_dir() {
 
 docker_ensure_host_key() {
     [ "$V2_ENV" = 1 ] || return 0
+    if ! command -v ssh-keygen >/dev/null 2>&1; then
+        echo 'ssh-keygen is required on the Docker host to create and regenerate the config v2 protected container host identity; install OpenSSH client tools and ensure ssh-keygen is on PATH.' >&2
+        return 1
+    fi
     local IDENTITY_DIR KEY_FILE PUBLIC_FILE
     IDENTITY_DIR="$(docker_host_identity_dir)" || return 1
     ensure_safe_dir "$IMAGE_DIR" 700 || return 2
@@ -4216,10 +4220,6 @@ case "$RUNTIME" in
         ;;
     docker)
         for CMD in "${DOCKER_CMD[0]}" python3; do command -v "$CMD" >/dev/null; done
-        if ! command -v ssh-keygen >/dev/null 2>&1; then
-            echo 'ssh-keygen is required on the Docker host to create and regenerate the protected container host identity; install OpenSSH client tools and ensure ssh-keygen is on PATH.' >&2
-            exit 1
-        fi
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in
             build)
