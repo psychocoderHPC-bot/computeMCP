@@ -637,6 +637,7 @@ CLEAN_HOST_KEY_PIN=""
 
 render_gateway_config() {
     local container_pin="$1"
+    local direct_container_pin="${2:-}"
     local clean_args=()
     if [ "$RUNTIME" = "apptainer" ]; then
         local digest="${CLEAN_IMAGE_DIGEST:-sha256:0000000000000000000000000000000000000000000000000000000000000000}"
@@ -647,6 +648,7 @@ render_gateway_config() {
         --runtime "$RUNTIME" \
         --host-key-mode "$HOST_KEY_MODE" \
         --container-host-key-pin "$container_pin" \
+        --direct-container-host-key-pin "$direct_container_pin" \
         --config-file "${LIVE_GATEWAY}/config.toml" \
         --tokens-file "${LIVE_GATEWAY}/tokens.toml" \
         --env-file "$LIVE_ENV_FILE" \
@@ -673,10 +675,12 @@ render_gateway_config() {
 log "rendering runtime-only gateway configuration"
 if [ "$HOST_KEY_MODE" = "secured" ]; then
     # The prebuild helper resolves the environment through config v2, so render
-    # a placeholder valid pin first and replace it with the real fingerprint.
-    render_gateway_config "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    # placeholder valid pins first and replace them with the real fingerprints.
+    render_gateway_config \
+        "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+        "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 else
-    render_gateway_config ""
+    render_gateway_config "" ""
 fi
 
 log "prebuilding ${RUNTIME} runtime environment and container host identity"
@@ -698,6 +702,122 @@ case "$PREBUILD_PIN" in
     *) die "prebuild produced an invalid host key fingerprint: ${PREBUILD_PIN}" ;;
 esac
 log "prebuilt container host key fingerprint: ${PREBUILD_PIN}"
+
+DIRECT_PREBUILD_PIN="$(as_route_user "$ROUTE_USER" env \
+    PYTHONPATH="${REPO_ROOT}/src" \
+    "$PYTHON_BIN" - \
+    "${LIVE_GATEWAY}/config.toml" \
+    "${REPO_ROOT}/src/compute_mcp/bundles/computemcp-slurm" \
+    "${LIVE_SSH}/client/container_client_ed25519.pub" \
+    "${LIVE_LOGS}/direct-prebuild-runtime.log" \
+    "${SCRIPT_DIR}/prebuild_runtime.py" <<'PYDIRECTPREBUILD'
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from compute_mcp.bundle import environment_settings_for_plan
+from compute_mcp.config import load_config
+from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+
+config_file, bundle_source, public_key_file, log_file, helper_file = (
+    Path(value) for value in sys.argv[1:6]
+)
+spec = importlib.util.spec_from_file_location(
+    "live_stack_prebuild_runtime", helper_file
+)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"cannot load prebuild helper: {helper_file}")
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+
+config = load_config(config_file)
+target = config.targets["live_direct"]
+snapshot = config.policy_snapshot
+if snapshot is None:
+    raise SystemExit("config has no policy snapshot")
+plan = resolve_effective_plan(
+    snapshot,
+    PlanInput(
+        principal="live",
+        target="live_direct",
+        kind="private",
+        queue="cpu",
+        environment="ubuntu",
+    ),
+    mode="submit",
+)
+settings = dict(
+    environment_settings_for_plan(
+        target,
+        plan,
+        principal=None,
+        kind="private",
+    )
+)
+public_key = public_key_file.read_text(encoding="utf-8").strip()
+if not public_key:
+    raise SystemExit("container public key file is empty")
+storage_root = settings["COMPUTEMCP_STORAGE_ROOT"]
+home_base = settings["COMPUTEMCP_HOME_BASE"]
+settings.update(
+    {
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "live",
+        "COMPUTEMCP_STATE_DIR": f"{storage_root}/live_direct/state",
+        "COMPUTEMCP_HOST_HOME": f"{home_base}/shared",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": public_key,
+        "COMPUTEMCP_BUNDLE_DIR": str(bundle_source),
+    }
+)
+runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME")
+if runtime not in ("docker", "apptainer"):
+    raise SystemExit(f"unsupported container runtime: {runtime!r}")
+image_dir = Path(settings["COMPUTEMCP_IMAGE_DIR"])
+if runtime == "docker":
+    writable = settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR")
+    print(
+        helper._ensure_docker_host_key(
+            image_dir, Path(writable) if writable else None
+        )
+    )
+    raise SystemExit(0)
+script = bundle_source / "computemcp-container.sh"
+if not script.is_file():
+    raise SystemExit(f"container helper missing: {script}")
+log_file.parent.mkdir(parents=True, exist_ok=True)
+env = os.environ.copy()
+env.update(settings)
+env.setdefault("HOME", str(Path.home()))
+with log_file.open("ab") as log:
+    result = subprocess.run(
+        ["bash", str(script), "build"],
+        cwd=str(bundle_source),
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+if result.returncode != 0:
+    raise SystemExit(
+        f"direct target prebuild failed with exit {result.returncode}; "
+        f"see {log_file}"
+    )
+key_path = image_dir / "identity" / "dropbear_ed25519_host_key"
+if not key_path.is_file():
+    raise SystemExit(f"protected direct host identity missing: {key_path}")
+print(helper._fingerprint_dropbear(key_path))
+PYDIRECTPREBUILD
+)" || {
+    tail -n 80 "${LIVE_LOGS}/direct-prebuild-runtime.log" 2>/dev/null || true
+    die "direct target prebuild failed (see ${LIVE_LOGS}/direct-prebuild-runtime.log)"
+}
+case "$DIRECT_PREBUILD_PIN" in
+    SHA256:*) ;;
+    *) die "direct prebuild produced an invalid host key fingerprint: ${DIRECT_PREBUILD_PIN}" ;;
+esac
+log "prebuilt direct container host key fingerprint: ${DIRECT_PREBUILD_PIN}"
 
 build_clean_sif() {
     local template stage clean_digest
@@ -782,7 +902,7 @@ if [ "$RUNTIME" = "apptainer" ]; then
     build_clean_sif
 fi
 if [ "$HOST_KEY_MODE" = "secured" ] || [ "$RUNTIME" = "apptainer" ]; then
-    render_gateway_config "$PREBUILD_PIN"
+    render_gateway_config "$PREBUILD_PIN" "$DIRECT_PREBUILD_PIN"
 fi
 
 set -a

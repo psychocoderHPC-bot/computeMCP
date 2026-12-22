@@ -132,6 +132,12 @@ def render_config(args: argparse.Namespace) -> str:
         if args.host_key_mode == "secured" and args.container_host_key_pin
         else None
     )
+    direct_container_pin = (
+        args.direct_container_host_key_pin
+        if args.host_key_mode == "secured"
+        and args.direct_container_host_key_pin
+        else None
+    )
     if container_pin:
         add('host_key_check = "on"')
     else:
@@ -351,6 +357,8 @@ def render_config(args: argparse.Namespace) -> str:
     add('architecture = "x86_64"')
     if runtime == "apptainer":
         add('root_mode = "fakeroot"')
+    if direct_container_pin:
+        add(f"host_key_sha256 = {toml_str(direct_container_pin)}")
     add("gpus = []")
     add("")
     add("[targets.live_direct.queues.cpu.test]")
@@ -543,6 +551,7 @@ def main() -> int:
         "--host-key-mode", required=True, choices=("off", "secured"), default="off"
     )
     parser.add_argument("--container-host-key-pin", default="")
+    parser.add_argument("--direct-container-host-key-pin", default="")
     parser.add_argument("--config-file", required=True, type=Path)
     parser.add_argument("--tokens-file", required=True, type=Path)
     parser.add_argument("--env-file", required=True, type=Path)
@@ -570,6 +579,10 @@ def main() -> int:
     if args.host_key_mode == "secured" and not args.container_host_key_pin:
         raise SystemExit(
             "secured host-key mode requires --container-host-key-pin"
+        )
+    if args.host_key_mode == "secured" and not args.direct_container_host_key_pin:
+        raise SystemExit(
+            "secured host-key mode requires --direct-container-host-key-pin"
         )
     if bool(args.clean_image) != bool(args.clean_image_digest):
         raise SystemExit(

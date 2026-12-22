@@ -244,6 +244,132 @@ def test_render_config_writes_private_files_atomically(tmp_path):
     assert leftovers == []
 
 
+def _render_live_config(
+    tmp_path: Path,
+    *,
+    host_key_mode: str,
+    container_pin: str = "",
+    direct_pin: str = "",
+):
+    config_file = tmp_path / "gateway" / "config.toml"
+    command = [
+        sys.executable,
+        str(RENDER_CONFIG),
+        "--runtime",
+        "docker",
+        "--host-key-mode",
+        host_key_mode,
+        "--container-host-key-pin",
+        container_pin,
+        "--direct-container-host-key-pin",
+        direct_pin,
+        "--config-file",
+        str(config_file),
+        "--tokens-file",
+        str(tmp_path / "gateway" / "tokens.toml"),
+        "--env-file",
+        str(tmp_path / "stack" / "state.env"),
+        "--route-user",
+        "runner",
+        "--route-pin",
+        "SHA256:" + "A" * 43,
+        "--ssh-config",
+        str(tmp_path / "ssh_config"),
+        "--container-key",
+        str(tmp_path / "container_key"),
+        "--gateway-port",
+        "2222",
+        "--root",
+        str(tmp_path / "root"),
+        "--logs",
+        str(tmp_path / "logs"),
+        "--storage-root",
+        str(tmp_path / "storage"),
+        "--home-base",
+        str(tmp_path / "homes"),
+        "--host-home",
+        str(tmp_path / "host-home"),
+        "--bundle-dir",
+        str(tmp_path / "bundle"),
+        "--slurm-conf",
+        str(tmp_path / "slurm.conf"),
+        "--direct-storage-root",
+        str(tmp_path / "direct-storage"),
+        "--direct-home-base",
+        str(tmp_path / "direct-homes"),
+        "--direct-bundle-dir",
+        str(tmp_path / "direct-bundle"),
+        "--direct-bin",
+        str(tmp_path / "direct-bin"),
+        "--data-root",
+        "/cmcp-live-data-test",
+    ]
+    return command, config_file
+
+
+def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
+    import tomllib
+
+    live_pin = "SHA256:" + "L" * 43
+    direct_pin = "SHA256:" + "D" * 43
+
+    secured_command, secured_config = _render_live_config(
+        tmp_path / "secured",
+        host_key_mode="secured",
+        container_pin=live_pin,
+        direct_pin=direct_pin,
+    )
+    secured = subprocess.run(
+        secured_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert secured.returncode == 0, secured.stderr
+    secured_data = tomllib.loads(secured_config.read_text(encoding="utf-8"))
+    assert (
+        secured_data["targets"]["live"]["queues"]["cpu"]["environments"]["ubuntu"][
+            "host_key_sha256"
+        ]
+        == live_pin
+    )
+    assert (
+        secured_data["targets"]["live_direct"]["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]["host_key_sha256"]
+        == direct_pin
+    )
+
+    off_command, off_config = _render_live_config(
+        tmp_path / "off", host_key_mode="off"
+    )
+    off = subprocess.run(
+        off_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert off.returncode == 0, off.stderr
+    off_data = tomllib.loads(off_config.read_text(encoding="utf-8"))
+    assert (
+        "host_key_sha256"
+        not in off_data["targets"]["live"]["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]
+    )
+    assert (
+        "host_key_sha256"
+        not in off_data["targets"]["live_direct"]["queues"]["cpu"][
+            "environments"
+        ]["ubuntu"]
+    )
+
+    missing_command, _ = _render_live_config(
+        tmp_path / "missing",
+        host_key_mode="secured",
+        container_pin=live_pin,
+    )
+    missing = subprocess.run(
+        missing_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert missing.returncode != 0
+    assert "--direct-container-host-key-pin" in missing.stderr
+
+
 FAKE_PYTEST_PYTHON = r"""#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pytest" ]; then
