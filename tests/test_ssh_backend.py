@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: ISC
 import asyncio
+import base64
 import dataclasses
 import os
 import re
@@ -762,12 +763,10 @@ class _SessionProcessConn:
 
 
 def _decode_bootstrap_script(command: str) -> str:
-    """Decode the octal payload out of the generated SSH bootstrap command."""
-    match = re.search(r"sh '((?:\\[0-7]{3})+)'$", command)
+    """Decode the base64 payload out of the generated SSH bootstrap command."""
+    match = re.search(r"sh '([A-Za-z0-9+/=]+)'$", command)
     assert match is not None, command[:200]
-    payload = match.group(1)
-    raw = bytes(int(token, 8) for token in re.findall(r"\\([0-7]{3})", payload))
-    return raw.decode("utf-8")
+    return base64.b64decode(match.group(1), validate=True).decode("utf-8")
 
 
 def _write_fake_shell(path, log_path, *, read_fd3_path=None):
@@ -798,6 +797,7 @@ async def test_create_session_builds_bash_marker_wrapper_command():
         'test -x /bin/sh || exec "$SHELL" -l; /bin/sh -c \''
     )
     assert "\n" not in command
+    assert "base64 -d" in command
     assert "'$1'" not in command
     script = _decode_bootstrap_script(command)
     assert script.startswith("cd '/work/it'\\''s here' || exit 1\n")
@@ -840,6 +840,25 @@ async def test_create_session_without_cwd_uses_bootstrap_not_none():
     assert kwargs["request_pty"] is True
     assert kwargs["term_size"] == (80, 24)
     assert process.computemcp_shell_marker
+
+
+@pytest.mark.parametrize(
+    "cwd",
+    [
+        None,
+        "/home/ubuntu",
+        "/work/it's here",
+        "/home/agent/workspace/project",
+    ],
+)
+def test_bootstrap_command_stays_below_dropbear_exec_limit(cwd):
+    from compute_mcp.ssh_backend import _session_bootstrap_command
+
+    token = "0123456789abcdef01234567"
+    command = _session_bootstrap_command(cwd, token)
+    byte_length = len(command.encode("utf-8"))
+    assert byte_length < 9000
+    assert byte_length <= 4096
 
 
 def test_bootstrap_script_falls_back_for_non_bash_and_missing_shell(tmp_path):

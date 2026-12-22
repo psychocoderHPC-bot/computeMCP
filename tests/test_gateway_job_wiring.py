@@ -21,6 +21,7 @@ properties without a real cluster or Docker:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import os
 import pwd
@@ -412,17 +413,17 @@ class _ContainerServer(asyncssh.SSHServer):
 def _bootstrap_session_token(command: str) -> str | None:
     """Return the marker token when *command* starts the marker bash shell.
 
-    The SSH session bootstrap ships its POSIX script as an octal ``printf %b``
-    payload inside a ``/bin/sh -c`` wrapper, so the marker bytes only appear
-    after decoding the payload.  Other exec commands return ``None``.
+    The SSH session bootstrap ships its POSIX script as a base64 payload
+    inside a ``/bin/sh -c`` wrapper, so the marker bytes only appear after
+    decoding the payload.  Other exec commands return ``None``.
     """
-    match = re.search(r" sh '((?:\\[0-7]{3})+)'$", command)
+    match = re.search(r" sh '([A-Za-z0-9+/=]+)'$", command)
     if match is None:
         return None
-    script = bytes(
-        int(octal, 8)
-        for octal in re.findall(r"\\([0-7]{3})", match.group(1))
-    ).decode("utf-8")
+    try:
+        script = base64.b64decode(match.group(1), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
     if (
         "COMPUTEMCP_RC" not in script
         or '--rcfile /dev/fd/3 -i' not in script
@@ -1032,7 +1033,6 @@ async def test_docker_legacy_path_is_unchanged(tmp_path, monkeypatch):
 # Managed Slurm lifecycle (submit -> settings -> attach -> exec/PTY/files
 # -> detach -> cancel -> restart/reattach) with the real typed helper
 # ---------------------------------------------------------------------------
-import base64  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402

@@ -15,6 +15,7 @@ resolves ``"accept-new"`` to a saved pin before dialing.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import errno
 import logging
@@ -2535,15 +2536,15 @@ def _session_bootstrap_script(cwd: str | None, token: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _octal_payload(script: str) -> str:
-    """Encode *script* as POSIX ``printf %b`` octal escapes.
+def _base64_payload(script: str) -> str:
+    """Encode *script* as single-line base64 for the SSH exec string.
 
-    The payload uses only backslashes and octal digits, so it survives
-    single-quoted parsing in fish, csh/tcsh and POSIX shells without embedded
-    newlines or quote-escaping syntax (tcsh rejects multi-line single-quoted
-    strings).  No external decoder such as ``base64`` is required.
+    The alphabet is ``[A-Za-z0-9+/=]`` with no newlines, backslashes or quote
+    characters, so it survives single-quoted parsing in fish, csh/tcsh and
+    POSIX shells (tcsh rejects multi-line single-quoted strings) and keeps
+    the exec string well below Dropbear's 9000-byte command limit.
     """
-    return "".join(f"\\{byte:03o}" for byte in script.encode("utf-8"))
+    return base64.b64encode(script.encode("utf-8")).decode("ascii")
 
 
 def _session_bootstrap_command(cwd: str | None, token: str) -> str:
@@ -2553,14 +2554,17 @@ def _session_bootstrap_command(cwd: str | None, token: str) -> str:
     csh/tcsh reject POSIX case/heredoc syntax, so the outer command consists
     only of commands and quoting they all understand.  It uses ``/bin/sh``
     when executable and falls back to the account's plain login shell if
-    POSIX sh is unavailable.  Inside ``sh`` the octal payload is decoded with
-    POSIX ``printf %b`` and evaluated.
+    POSIX sh is unavailable.  Inside ``sh`` the base64 payload is decoded
+    with ``base64 -d`` into an argument of the shell and evaluated; if the
+    decoder is missing or fails the command falls back to a plain login
+    shell without shell integration.  Keeping the payload in an argument
+    leaves stdin attached to the PTY.
     """
     script = _session_bootstrap_script(cwd, token)
-    payload = _octal_payload(script)
+    payload = _base64_payload(script)
     decoder = (
-        '_c="$(printf %b "$1")"; '
-        'if [ -n "$_c" ]; then eval "$_c"; fi; '
+        '_c="$(printf %s "$1"|base64 -d 2>/dev/null)"; '
+        '[ -n "$_c" ]&&eval "$_c"; '
         'exec "${SHELL:-/bin/sh}" -l'
     )
     return (

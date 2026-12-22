@@ -305,6 +305,35 @@ def test_bootstrap_launches_bash_with_dev_fd_rcfile(
     assert 1 in [event.exit_status for event in events if event.kind == "D"]
 
 
+def test_bootstrap_command_falls_back_to_login_shell_without_base64(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    login_log = tmp_path / "login.log"
+    login_shell = tmp_path / "login-shell"
+    login_shell.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' \"$*\" > '{login_log}'\n"
+        "printf 'FALLBACK_LOGIN\\n'\n"
+    )
+    login_shell.chmod(0o755)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    command = _session_bootstrap_command(None, TOKEN)
+    assert "base64 -d" in command
+    code, raw = _run_pty(
+        ["/bin/sh", "-c", command],
+        env=_isolated_env(
+            home,
+            {"SHELL": str(login_shell), "PATH": str(empty_bin)},
+        ),
+        input_text="",
+    )
+    assert code == 0
+    assert b"\x1b]6973;" not in raw
+    assert login_log.read_text() == "-l"
+    assert b"FALLBACK_LOGIN" in raw
+
+
 @pytest.mark.parametrize(
     "wrapper_name",
     ["computemcp-shell", "computemcp-ubuntu-shell"],
