@@ -10,11 +10,12 @@ import base64
 import io
 import json
 import os
+import sys
 import tarfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import aiohttp
 
@@ -28,12 +29,18 @@ REQUIRED_ENV = (
     "COMPUTEMCP_LIVE_SLURM_CONF",
     "COMPUTEMCP_LIVE_STORAGE",
     "COMPUTEMCP_LIVE_HOMES",
+    "COMPUTEMCP_LIVE_DATA_ROOT",
+    "COMPUTEMCP_LIVE_GATEWAY_STATE",
+    "COMPUTEMCP_LIVE_GATEWAY_PID_FILE",
+    "COMPUTEMCP_LIVE_GATEWAY_CMD_FILE",
+    "COMPUTEMCP_LIVE_ROUTE_USER",
     "COMPUTEMCP_LIVE_DIRECT_STORAGE",
     "COMPUTEMCP_LIVE_DIRECT_HOMES",
     "COMPUTEMCP_LIVE_DIRECT_BUNDLE",
     "COMPUTEMCP_LIVE_DIRECT_BIN",
     "COMPUTEMCP_LIVE_TOKEN_LIVE",
     "COMPUTEMCP_LIVE_TOKEN_LIVE2",
+    "COMPUTEMCP_LIVE_TOKEN_LATE",
     "COMPUTEMCP_LIVE_TOKEN_QUOTA",
     "COMPUTEMCP_LIVE_TOKEN_CONC1",
     "COMPUTEMCP_LIVE_TOKEN_CONC2",
@@ -57,6 +64,11 @@ class LiveStack:
     direct_bundle: Path
     direct_bin: Path
     tokens: dict[str, str] = field(repr=False)
+    data_root: Path = Path("/nonexistent")
+    gateway_state: Path = Path("/tmp/cmcp-live-gateway/state")
+    gateway_pid_file: Path = Path("/tmp/cmcp-live-gateway/gateway.pid")
+    gateway_cmd_file: Path = Path("/tmp/cmcp-live-gateway/gateway.cmd")
+    route_user: str = "runner"
 
     @classmethod
     def from_env(cls) -> "LiveStack":
@@ -71,6 +83,7 @@ class LiveStack:
             for name in (
                 "live",
                 "live2",
+                "late",
                 "quota",
                 "conc1",
                 "conc2",
@@ -92,6 +105,11 @@ class LiveStack:
             direct_bundle=Path(os.environ["COMPUTEMCP_LIVE_DIRECT_BUNDLE"]),
             direct_bin=Path(os.environ["COMPUTEMCP_LIVE_DIRECT_BIN"]),
             tokens=tokens,
+            data_root=Path(os.environ["COMPUTEMCP_LIVE_DATA_ROOT"]),
+            gateway_state=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_STATE"]),
+            gateway_pid_file=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_PID_FILE"]),
+            gateway_cmd_file=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_CMD_FILE"]),
+            route_user=os.environ["COMPUTEMCP_LIVE_ROUTE_USER"],
         )
 
     def token(self, client: str) -> str:
@@ -885,3 +903,247 @@ async def cancel_all_active_jobs(
         pending.append(job_id)
     for job_id in pending:
         await wait_job_terminal(http, token, job_id, timeout=timeout)
+
+
+@dataclass
+class CLIResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    data: Any = None
+
+
+async def run_gatewayctl(
+    ctx: LiveStack,
+    client: str,
+    args: Sequence[str],
+    *,
+    json_output: bool = True,
+    timeout: float = 90.0,
+) -> CLIResult:
+    """Run the real gatewayctl entrypoint as a subprocess."""
+    argv = [
+        sys.executable,
+        "-m",
+        "compute_mcp.control",
+        "--config",
+        str(ctx.config_file),
+        "--gateway",
+        ctx.base_url,
+        "--client",
+        client,
+        "--token",
+        ctx.token(client),
+    ]
+    if json_output:
+        argv.append("--json")
+    argv.extend(str(arg) for arg in args)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_LIVE_TOKEN_")
+    }
+    env.pop("COMPUTEMCP_TOKEN", None)
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    try:
+        raw_out, raw_err = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise AssertionError(f"gatewayctl command timed out: {args[0]}") from None
+    stdout = raw_out.decode("utf-8", errors="replace")
+    stderr = raw_err.decode("utf-8", errors="replace")
+    data: Any = None
+    if json_output and stdout.strip():
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            data = None
+    return CLIResult(
+        returncode=int(proc.returncode or 0),
+        stdout=stdout,
+        stderr=stderr,
+        data=data,
+    )
+
+
+async def gatewayctl_ok(
+    ctx: LiveStack,
+    client: str,
+    args: Sequence[str],
+    *,
+    json_output: bool = True,
+    timeout: float = 90.0,
+) -> Any:
+    result = await run_gatewayctl(
+        ctx, client, args, json_output=json_output, timeout=timeout
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"gatewayctl {' '.join(str(a) for a in args[:1])} failed with "
+            f"rc={result.returncode}: {result.stderr[:1000]} {result.stdout[:500]}"
+        )
+    if json_output:
+        if result.data is None:
+            raise AssertionError(
+                f"gatewayctl did not emit JSON for {args[:1]}: {result.stdout[:500]}"
+            )
+        return result.data
+    return result
+
+
+async def gatewayctl_error(
+    ctx: LiveStack, client: str, args: Sequence[str], *, timeout: float = 90.0
+) -> tuple[CLIResult, dict[str, Any]]:
+    result = await run_gatewayctl(ctx, client, args, timeout=timeout)
+    if result.returncode == 0:
+        raise AssertionError(
+            f"expected gatewayctl failure for {args[:1]}, got rc=0: "
+            f"{result.stdout[:500]}"
+        )
+    payload: dict[str, Any] = {}
+    text = result.stderr.strip()
+    start = text.find("{")
+    if start >= 0:
+        try:
+            decoded = json.loads(text[start:])
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, dict):
+            payload = decoded
+    if not payload:
+        raise AssertionError(
+            f"gatewayctl error was not a structured JSON payload for "
+            f"{args[:1]}: rc={result.returncode} stderr={text[:500]}"
+        )
+    assert isinstance(payload.get("code"), str) and payload["code"], payload
+    assert isinstance(payload.get("message"), str), payload
+    return result, payload
+
+
+async def restart_gateway(ctx: LiveStack, *, timeout: float = 150.0) -> None:
+    """Stop and relaunch the real gateway via the provisioned launch command."""
+    script = (
+        Path(__file__).resolve().parent.parent
+        / "scripts"
+        / "ci"
+        / "live_stack"
+        / "gateway_restart.sh"
+    )
+    if not script.is_file():
+        raise AssertionError(f"gateway restart helper missing: {script}")
+    proc = await asyncio.create_subprocess_exec(
+        "bash",
+        str(script),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=dict(os.environ),
+    )
+    try:
+        raw_out, raw_err = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise AssertionError("gateway restart timed out") from None
+    if proc.returncode != 0:
+        raise AssertionError(
+            "gateway restart failed: "
+            + raw_err.decode("utf-8", errors="replace")[-1000:]
+            + raw_out.decode("utf-8", errors="replace")[-500:]
+        )
+
+
+def decode_mountinfo_path(value: str) -> str:
+    return (
+        value.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def parse_mountinfo(text: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        before, after = line.split(" - ", 1)
+        fields = before.split()
+        tail = after.split()
+        if len(fields) < 6 or not tail:
+            continue
+        entries.append(
+            {
+                "mount_point": decode_mountinfo_path(fields[4]),
+                "options": fields[5],
+                "fstype": tail[0],
+                "source": decode_mountinfo_path(tail[1]) if len(tail) > 1 else "",
+                "super_options": tail[-1],
+                "raw": line,
+            }
+        )
+    return entries
+
+
+def find_mountinfo(
+    mountinfo_text: str, mount_path: str
+) -> dict[str, Any] | None:
+    for entry in parse_mountinfo(mountinfo_text):
+        if entry["mount_point"] == mount_path:
+            return entry
+    return None
+
+
+def mountinfo_is_readonly(entry: dict[str, Any]) -> bool:
+    mount_opts = set(str(entry.get("options", "")).split(","))
+    super_opts = set(str(entry.get("super_options", "")).split(","))
+    if "ro" in mount_opts:
+        return True
+    # Bind mounts report the locked VFS mount flag in the per-mount options;
+    # fall back to the superblock option only when it explicitly says ro.
+    return "ro" in super_opts
+
+
+def _find_field(payload: object, key: str, depth: int = 0) -> Any:
+    if depth > 4 or not isinstance(payload, dict):
+        return None
+    if key in payload:
+        return payload[key]
+    for nested_key in (
+        "job",
+        "plan",
+        "planned",
+        "effective_plan",
+        "preview",
+    ):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            found = _find_field(nested, key, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def job_data_mounts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        raise AssertionError(f"expected dict job payload, got {payload!r}")
+    mounts = _find_field(payload, "data_mounts")
+    if isinstance(mounts, list):
+        return [dict(item) for item in mounts if isinstance(item, dict)]
+    return []
+
+
+def job_data_handles(payload: dict[str, Any]) -> list[str]:
+    handles = _find_field(payload, "data_handles")
+    if isinstance(handles, list):
+        return [str(item) for item in handles]
+    return []

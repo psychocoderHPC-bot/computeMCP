@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import io
 import json
+import os
+import shlex
 import subprocess
 import sys
 import time
@@ -15,14 +19,23 @@ import uuid
 from pathlib import Path
 
 import pytest
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from compute_mcp.mcp_server import GatewayClient, MCP_TOOL_NAMES, build_server
 
+from data_fixtures import create_unique_tree
 from live_helpers import (
     LiveHttp,
     LiveStack,
     cancel_job,
     ensure_route,
+    gatewayctl_error,
+    gatewayctl_ok,
+    job_data_handles,
+    job_data_mounts,
+    run_gatewayctl,
+    wait_job_ready,
     wait_job_terminal,
 )
 
@@ -70,6 +83,13 @@ async def test_mcp_tool_surface_and_real_workflow(
             "computeMCP_exec",
             "computeMCP_job_start",
             "computeMCP_job_preview",
+            "computeMCP_data_request",
+            "computeMCP_data_requests",
+            "computeMCP_data_request_status",
+            "computeMCP_data_request_cancel",
+            "computeMCP_data_list",
+            "computeMCP_data_resolve",
+            "computeMCP_data_release",
             "computeMCP_slurm",
             "computeMCP_job_test",
             "computeMCP_job_diagnose",
@@ -98,6 +118,13 @@ async def test_mcp_tool_surface_and_real_workflow(
             "computeMCP_status",
             "computeMCP_job_start",
             "computeMCP_job_preview",
+            "computeMCP_data_request",
+            "computeMCP_data_requests",
+            "computeMCP_data_request_status",
+            "computeMCP_data_request_cancel",
+            "computeMCP_data_list",
+            "computeMCP_data_resolve",
+            "computeMCP_data_release",
             "computeMCP_slurm",
             "computeMCP_target_draft",
             "computeMCP_job_test",
@@ -430,3 +457,435 @@ def test_mcp_cli_entrypoint_help_lists_tools() -> None:
     assert proc.returncode == 0, proc.stderr
     assert "computeMCP_job_start" in proc.stdout
     assert "computeMCP_file_upload_tar" in proc.stdout
+
+
+DATA_TOOLS = (
+    "computeMCP_data_request",
+    "computeMCP_data_requests",
+    "computeMCP_data_request_status",
+    "computeMCP_data_request_cancel",
+    "computeMCP_data_list",
+    "computeMCP_data_resolve",
+    "computeMCP_data_release",
+)
+
+
+def _stdio_text(result: object) -> tuple[bool, str, object]:
+    content = getattr(result, "content", None) or []
+    parts = []
+    for item in content:
+        text = getattr(item, "text", None)
+        if isinstance(text, str):
+            parts.append(text)
+    text = "".join(parts)
+    is_error = bool(
+        getattr(result, "isError", False) or getattr(result, "is_error", False)
+    )
+    decoded: object = None
+    if text.strip():
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError:
+            start = text.find("{")
+            if start >= 0:
+                try:
+                    decoded = json.JSONDecoder().raw_decode(text[start:])[0]
+                except json.JSONDecodeError:
+                    decoded = None
+    if decoded is None:
+        decoded = getattr(result, "structuredContent", None)
+    return is_error, text, decoded
+
+
+async def _stdio_call(session: ClientSession, name: str, arguments: dict) -> object:
+    result = await session.call_tool(name, arguments)
+    is_error, text, decoded = _stdio_text(result)
+    if is_error:
+        raise AssertionError(f"MCP stdio tool {name} failed: {text[:1000]}")
+    if decoded is None:
+        raise AssertionError(f"MCP stdio tool {name} returned no JSON: {text[:500]}")
+    return decoded
+
+
+async def _stdio_error(
+    session: ClientSession, name: str, arguments: dict
+) -> dict:
+    try:
+        result = await session.call_tool(name, arguments)
+    except Exception as exc:  # noqa: BLE001 - SDK may raise or return isError
+        is_error, text, decoded = _stdio_text(exc)
+        if not isinstance(decoded, dict):
+            raw = str(exc)
+            start = raw.find("{")
+            if start >= 0:
+                try:
+                    decoded = json.loads(raw[start:])
+                except json.JSONDecodeError:
+                    decoded = None
+            text = raw
+    else:
+        is_error, text, decoded = _stdio_text(result)
+    if isinstance(decoded, dict) and decoded.get("code"):
+        return decoded
+    raw = text if isinstance(decoded, dict) is False else ""
+    start = raw.find("{")
+    if start >= 0:
+        try:
+            parsed = json.loads(raw[start:])
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("code"):
+            return parsed
+    raise AssertionError(f"expected structured MCP stdio error for {name}: {text[:1000]}")
+
+
+def _unwrap_request_payload(payload: object) -> dict:
+    assert isinstance(payload, dict), payload
+    nested = payload.get("request")
+    return nested if isinstance(nested, dict) else payload
+
+
+async def test_mcp_stdio_real_server_data_tools_and_job_handles(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live")
+    tree = create_unique_tree(
+        ctx.data_root, "mcp-stdio", suffix=uuid.uuid4().hex[:8]
+    )
+    token = ctx.token("live")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_LIVE_TOKEN_")
+    }
+    env["COMPUTEMCP_GATEWAY"] = ctx.base_url
+    env["COMPUTEMCP_TOKEN"] = token
+    env.pop("COMPUTEMCP_TOKEN_FILE", None)
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "compute_mcp.mcp_server"],
+        env=env,
+    )
+    grant_ids: list[str] = []
+    job_id: str | None = None
+    try:
+        async with stdio_client(params, errlog=io.StringIO()) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                listed_tools = await session.list_tools()
+                tools = {tool.name: tool for tool in listed_tools.tools}
+                for name in MCP_TOOL_NAMES:
+                    assert name in tools, f"stdio MCP tool missing: {name}"
+                for name in DATA_TOOLS:
+                    schema = tools[name].inputSchema
+                    assert isinstance(schema, dict), name
+                    assert schema.get("additionalProperties") is False, name
+                    assert schema.get("properties"), name
+                request_schema = tools["computeMCP_data_request"].inputSchema
+                assert set(request_schema.get("required") or []) == {
+                    "target",
+                    "path",
+                    "access",
+                    "reason",
+                }
+                resolve_schema = tools["computeMCP_data_resolve"].inputSchema
+                assert set(resolve_schema.get("required") or []) == {
+                    "target",
+                    "path",
+                    "access",
+                }
+                for name in (
+                    "computeMCP_job_start",
+                    "computeMCP_job_preview",
+                ):
+                    schema = tools[name].inputSchema
+                    assert schema.get("additionalProperties") is False, name
+                    assert "data_handles" in (schema.get("properties") or {}), name
+
+                created = await _stdio_call(
+                    session,
+                    "computeMCP_data_request",
+                    {
+                        "target": "live",
+                        "path": str(tree.input),
+                        "access": "ro",
+                        "reason": "MCP stdio data request",
+                        "label": "stdio-input",
+                        "request_id": f"stdio-{uuid.uuid4().hex}",
+                    },
+                )
+                created_obj = _unwrap_request_payload(created)
+                req_id = created_obj.get("request_id")
+                assert isinstance(req_id, str) and req_id.startswith("dreq_")
+                assert created_obj.get("state") == "pending"
+                approved = await gatewayctl_ok(
+                    ctx, "operator", ["data-approve", req_id]
+                )
+                approve_req = _unwrap_request_payload(approved)
+                grant = approved.get("grant") if isinstance(approved.get("grant"), dict) else approved
+                handle = (
+                    approve_req.get("resource_id")
+                    or approve_req.get("handle")
+                    or grant.get("resource_id")
+                    or grant.get("handle")
+                )
+                grant_id = approve_req.get("grant_id") or grant.get("grant_id")
+                assert isinstance(handle, str) and handle.startswith("data_")
+                assert isinstance(grant_id, str) and grant_id.startswith("dgrant_")
+                grant_ids.append(grant_id)
+
+                status = await _stdio_call(
+                    session,
+                    "computeMCP_data_request_status",
+                    {"request_id": req_id},
+                )
+                status_obj = _unwrap_request_payload(status)
+                assert status_obj.get("state") == "approved", status
+                assert status_obj.get("approved_path") == str(tree.input)
+                assert status_obj.get("grant_id") == grant_id
+
+                requests = await _stdio_call(
+                    session,
+                    "computeMCP_data_requests",
+                    {"status": "approved", "target": "live"},
+                )
+                req_items = requests.get("items") if isinstance(requests, dict) else None
+                assert isinstance(req_items, list), requests
+                assert any(
+                    _unwrap_request_payload(item).get("request_id") == req_id
+                    for item in req_items
+                    if isinstance(item, dict)
+                )
+
+                resources = await _stdio_call(
+                    session, "computeMCP_data_list", {"target": "live"}
+                )
+                res_items = resources.get("items") if isinstance(resources, dict) else None
+                assert isinstance(res_items, list), resources
+                resource = next(
+                    (
+                        item
+                        for item in res_items
+                        if isinstance(item, dict) and item.get("handle") == handle
+                    ),
+                    None,
+                )
+                assert resource is not None, resources
+                assert resource.get("native_path") == str(tree.input)
+                assert resource.get("mount_path") == str(tree.input)
+                assert resource.get("access") == "ro"
+
+                resolved = await _stdio_call(
+                    session,
+                    "computeMCP_data_resolve",
+                    {
+                        "target": "live",
+                        "path": str(tree.input_readme),
+                        "access": "ro",
+                    },
+                )
+                assert resolved.get("matched") is True, resolved
+                assert resolved.get("handle") == handle
+                assert resolved.get("grant_id") == grant_id
+                assert resolved.get("container_path") == str(tree.input_readme)
+                assert resolved.get("relative_suffix") in (
+                    "README.txt",
+                    "/README.txt",
+                )
+                no_rw = await _stdio_call(
+                    session,
+                    "computeMCP_data_resolve",
+                    {
+                        "target": "live",
+                        "path": str(tree.input_readme),
+                        "access": "rw",
+                    },
+                )
+                assert no_rw.get("matched") is False, no_rw
+                assert no_rw.get("reason") in ("no_match", "ambiguous")
+
+                preview = await _stdio_call(
+                    session,
+                    "computeMCP_job_preview",
+                    {
+                        "target": "live",
+                        "kind": "private",
+                        "queue": "cpu",
+                        "environment": "ubuntu",
+                        "data_handles": [handle],
+                    },
+                )
+                assert job_data_handles(preview) == [handle]
+                preview_mounts = job_data_mounts(preview)
+                assert len(preview_mounts) == 1
+                assert preview_mounts[0].get("handle") == handle
+                assert preview_mounts[0].get("access") == "ro"
+                assert preview_mounts[0].get("mount_path") == str(tree.input)
+
+                started = await _stdio_call(
+                    session,
+                    "computeMCP_job_start",
+                    {
+                        "target": "live",
+                        "kind": "private",
+                        "queue": "cpu",
+                        "environment": "ubuntu",
+                        "request_id": f"stdio-job-{uuid.uuid4().hex}",
+                        "run_mode": "headless",
+                        "command": [
+                            "/bin/sh",
+                            "-c",
+                            (
+                                f"cat {shlex.quote(str(tree.input_readme))} && "
+                                f"echo mcp-stdio-data-ok"
+                            ),
+                        ],
+                        "cwd": str(tree.input),
+                        "data_handles": [handle],
+                    },
+                )
+                if isinstance(started, dict) and started.get("job_id"):
+                    job_id = str(started["job_id"])
+                elif isinstance(started, dict) and isinstance(started.get("job"), dict):
+                    job_id = str(started["job"].get("job_id"))
+                assert isinstance(job_id, str) and job_id.startswith("job-"), started
+                assert job_data_handles(started) in ([], [handle])
+                if job_data_mounts(started):
+                    assert job_data_mounts(started)[0].get("handle") == handle
+
+                waited = await _stdio_call(
+                    session,
+                    "computeMCP_job_wait",
+                    {"job_id": job_id, "timeout": 360.0},
+                )
+                waited_job = (
+                    waited.get("job", waited) if isinstance(waited, dict) else waited
+                )
+                assert waited_job.get("state") == "terminal", waited
+                assert job_data_handles(waited_job) == [handle]
+                logs = await _stdio_call(
+                    session, "computeMCP_job_logs", {"job_id": job_id}
+                )
+                assert logs.get("available") is True, logs
+                assert INPUT_README.strip() in str(logs.get("stdout", ""))
+                assert "mcp-stdio-data-ok" in str(logs.get("stdout", ""))
+                result_info = logs.get("result") or {}
+                assert result_info.get("exit_code") == 0, result_info
+
+                pending = await _stdio_call(
+                    session,
+                    "computeMCP_data_request",
+                    {
+                        "target": "live",
+                        "path": str(tree.output),
+                        "access": "ro",
+                        "reason": "cancel through stdio",
+                    },
+                )
+                pending_id = _unwrap_request_payload(pending).get("request_id")
+                cancelled = await _stdio_call(
+                    session,
+                    "computeMCP_data_request_cancel",
+                    {"request_id": pending_id, "reason": "No longer needed"},
+                )
+                assert _unwrap_request_payload(cancelled).get("state") == "cancelled"
+
+                error = await _stdio_error(
+                    session,
+                    "computeMCP_data_request_status",
+                    {"request_id": "dreq_" + "0" * 16},
+                )
+                assert error.get("code") == "data_not_found", error
+
+                unknown_handle = await _stdio_error(
+                    session,
+                    "computeMCP_job_preview",
+                    {
+                        "target": "live",
+                        "kind": "private",
+                        "queue": "cpu",
+                        "environment": "ubuntu",
+                        "data_handles": ["data_" + "0" * 16],
+                    },
+                )
+                assert unknown_handle.get("code") == "data_not_found", unknown_handle
+
+                released = await _stdio_call(
+                    session,
+                    "computeMCP_data_release",
+                    {"grant_id": grant_id, "reason": "stdio cleanup"},
+                )
+                released_grant = (
+                    released.get("grant")
+                    if isinstance(released, dict)
+                    and isinstance(released.get("grant"), dict)
+                    else released
+                )
+                assert released_grant.get("state") == "revoked", released
+                grant_ids.clear()
+                after_release = await _stdio_call(
+                    session, "computeMCP_data_list", {"target": "live"}
+                )
+                after_items = (
+                    after_release.get("items")
+                    if isinstance(after_release, dict)
+                    else None
+                )
+                assert isinstance(after_items, list), after_release
+                assert all(
+                    item.get("handle") != handle
+                    for item in after_items
+                    if isinstance(item, dict)
+                )
+    finally:
+        if job_id is not None:
+            with contextlib.suppress(Exception):
+                current = await http.request(
+                    "GET", f"/v1/jobs/{job_id}", token=ctx.token("operator")
+                )
+                if current.status == 200 and current.json().get("state") != "terminal":
+                    await cancel_job(http, ctx.token("operator"), job_id)
+                    await wait_job_terminal(
+                        http, ctx.token("operator"), job_id, timeout=180.0
+                    )
+        for grant_id in grant_ids:
+            with contextlib.suppress(Exception):
+                await run_gatewayctl(
+                    ctx,
+                    "operator",
+                    ["data-revoke", grant_id, "--reason", "stdio test cleanup"],
+                )
+
+
+async def test_gatewayctl_real_subprocess_data_surface(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live")
+    pending = await gatewayctl_ok(
+        ctx, "live", ["data-requests", "--status", "pending"]
+    )
+    assert isinstance(pending, dict) and isinstance(pending.get("items"), list)
+    grants = await gatewayctl_ok(
+        ctx, "operator", ["data-grants", "--status", "active", "--limit", "5"]
+    )
+    assert isinstance(grants, dict) and isinstance(grants.get("items"), list)
+    human = await gatewayctl_ok(
+        ctx, "operator", ["data-requests"], json_output=False
+    )
+    assert "REQUEST" in human.stdout or "no data requests" in human.stdout
+    error_result, error = await gatewayctl_error(
+        ctx, "operator", ["data-request", "dreq_" + "0" * 16]
+    )
+    assert error_result.returncode != 0
+    assert error.get("code") == "data_not_found", error
+    bad = await run_gatewayctl(
+        ctx, "operator", ["data-requests", "--limit", "999"]
+    )
+    assert bad.returncode != 0
+    forbidden = await gatewayctl_error(
+        ctx, "live", ["data-approve", "dreq_" + "0" * 16]
+    )
+    assert forbidden[1].get("code") in {
+        "data_access_denied",
+        "data_not_found",
+    }, forbidden[1]

@@ -18,7 +18,18 @@ import secrets
 import shlex
 from pathlib import Path
 
-CLIENTS = ("live", "live2", "quota", "conc1", "conc2", "viewer", "operator")
+CLIENTS = (
+    "live",
+    "live2",
+    "late",
+    "quota",
+    "conc1",
+    "conc2",
+    "viewer",
+    "operator",
+)
+LATE_SHARED_CLIENT = "late"
+DATA_PRESET_ALIAS = "live-private"
 
 
 def toml_str(value: object) -> str:
@@ -63,6 +74,14 @@ def render_config(args: argparse.Namespace) -> str:
     if runtime not in ("docker", "apptainer"):
         raise SystemExit(f"unsupported runtime: {runtime}")
     image = "ubuntu:24.04" if runtime == "docker" else "docker://ubuntu:24.04"
+    clean_env_enabled = (
+        runtime == "apptainer"
+        and bool(getattr(args, "clean_image", ""))
+        and bool(getattr(args, "clean_image_digest", ""))
+    )
+    live_environments = ["ubuntu"]
+    if clean_env_enabled:
+        live_environments.append("ubuntu-clean")
     lines: list[str] = []
     add = lines.append
 
@@ -204,6 +223,16 @@ def render_config(args: argparse.Namespace) -> str:
         add(f"host_key_sha256 = {toml_str(container_pin)}")
     add("gpus = []")
     add("")
+    if clean_env_enabled:
+        add("[targets.live.queues.cpu.environments.ubuntu-clean]")
+        add('architecture = "x86_64"')
+        add('root_mode = "clean"')
+        add(f"clean-image = {toml_str(args.clean_image)}")
+        add(f"image-digest = {toml_str(args.clean_image_digest)}")
+        if args.host_key_mode == "secured" and getattr(args, "clean_host_key_pin", ""):
+            add(f"host_key_sha256 = {toml_str(args.clean_host_key_pin)}")
+        add("gpus = []")
+        add("")
     add("[targets.live.queues.cpu.test]")
     add('pairs = [{ account = "@site-default", qos = "@site-default" }]')
     add("max-nodes = 1")
@@ -228,6 +257,126 @@ def render_config(args: argparse.Namespace) -> str:
     add('cpu-bind = "none"')
     add("")
     add("[targets.live.slurm.srun.mapping]")
+    add('nodes = "nodes"')
+    add('cpus-per-node = "cpus-per-task"')
+    add("")
+
+    # Second managed Slurm target on the same localhost route/Slurm cluster,
+    # using the direct job transport (one direct-tcpip forward per active job
+    # instead of the mux helper).  Used by the scoped data-mount transport test
+    # so both helper transport paths carry the mount metadata.
+    add("[targets.live_direct]")
+    add('ssh_targets = ["cmcp-live-route"]')
+    add(f"route_host_key_sha256 = {toml_str(args.route_pin)}")
+    add(f"user = {toml_str(args.route_user)}")
+    add('container_user = "ubuntu"')
+    add(f"client_key = {toml_str(args.container_key)}")
+    add(
+        'host_key_check = "accept-new"'
+        if args.host_key_mode == "secured"
+        else 'host_key_check = "off"'
+    )
+    add('job_transport = "direct"')
+    add('sharing = "exclusive"')
+    add("auto_connect = false")
+    add(f"home_base = {toml_str(args.home_base)}")
+    add('root_mode = "fakeroot"')
+    add('cluster_id = "cmcp-live"')
+    add(
+        'node_info = ["GitHub-hosted Ubuntu 24.04 live CI", '
+        '"single-node CPU-only Slurm", "CPUs=2", "direct job transport"]'
+    )
+    add("")
+    add("[targets.live_direct.bundle]")
+    add('source = "computemcp-container"')
+    add(f"deploy-dir = {toml_str(args.bundle_dir)}")
+    add("auto-deploy = true")
+    add("")
+    add("[targets.live_direct.container]")
+    add(f"runtime = {toml_str(runtime)}")
+    add(f"storage-root = {toml_str(args.storage_root)}")
+    add(f"image = {toml_str(image)}")
+    add("gpus = []")
+    add(f"host-home = {toml_str(args.host_home)}")
+    add('build-location = "login"')
+    add("")
+    add("[targets.live_direct.node]")
+    add("cpus = 2")
+    add('memory = "2048M"')
+    add("")
+    add("[targets.live_direct.allocation]")
+    add('single-node = "cpu-proportional"')
+    add('multi-node = "full"')
+    add("max-nodes = 1")
+    add("default-cpus = 1")
+    add("")
+    add("[targets.live_direct.slurm]")
+    add('resource-pool = "live-pool"')
+    add('default-queue = "cpu"')
+    add('shared-queue = "cpu"')
+    add("")
+    add("[targets.live_direct.slurm.inspect]")
+    add('operations = ["partitions", "jobs", "accounting", "diagnose"]')
+    add('fields = ["partition-limits", "node-shapes", "gpu-types"]')
+    add("timeout-seconds = 15")
+    add("max-output-bytes = 262144")
+    add("cache-seconds = 0")
+    add("")
+    add("[targets.live_direct.queues.cpu]")
+    add('partition = "cpu"')
+    add("use-site-account = true")
+    add("use-site-qos = true")
+    add('default-environment = "ubuntu"')
+    add('default-time = "00:10:00"')
+    add("")
+    add("[targets.live_direct.queues.cpu.limits]")
+    add("nodes = 1")
+    add('time = "00:20:00"')
+    add("gpus-per-node = 0")
+    add("cpus-per-node = 2")
+    add('mem-per-node = "2048M"')
+    add("")
+    add("[targets.live_direct.queues.cpu.node]")
+    add("cpus = 2")
+    add("gpus = 0")
+    add('memory = "2048M"')
+    add("")
+    add("[targets.live_direct.queues.cpu.allocation]")
+    add('single-node = "cpu-proportional"')
+    add('multi-node = "full"')
+    add("max-nodes = 1")
+    add("default-cpus = 1")
+    add("")
+    add("[targets.live_direct.queues.cpu.environments.ubuntu]")
+    add('architecture = "x86_64"')
+    if runtime == "apptainer":
+        add('root_mode = "fakeroot"')
+    add("gpus = []")
+    add("")
+    add("[targets.live_direct.queues.cpu.test]")
+    add('pairs = [{ account = "@site-default", qos = "@site-default" }]')
+    add("max-nodes = 1")
+    add("max-gpus-per-node = 0")
+    add("max-cpus-per-node = 2")
+    add('max-mem-per-node = "2048M"')
+    add('max-time = "00:20:00"')
+    add("max-attempts-per-draft = 10")
+    add("min-interval-seconds = 0")
+    add("")
+    add("[targets.live_direct.slurm.sbatch]")
+    add("ntasks-per-node = 1")
+    add("")
+    add("[targets.live_direct.slurm.sbatch.mapping]")
+    add('nodes = "nodes"')
+    add('cpus-per-node = "cpus-per-task"')
+    add('memory-per-node = "mem"')
+    add('exclusive = "exclusive"')
+    add("")
+    add("[targets.live_direct.slurm.srun]")
+    add("ntasks-per-node = 1")
+    add('cpu-bind = "none"')
+    add("")
+    add("[targets.live_direct.slurm.srun.mapping]")
     add('nodes = "nodes"')
     add('cpus-per-node = "cpus-per-task"')
     add("")
@@ -273,7 +422,7 @@ def render_config(args: argparse.Namespace) -> str:
             "max-jobs": 3,
             "shared-create": True,
             "queue": {
-                "environments": ["ubuntu"],
+                "environments": live_environments,
                 "max-jobs": 3,
                 "test": True,
                 "shared-use": True,
@@ -284,10 +433,18 @@ def render_config(args: argparse.Namespace) -> str:
             "max-jobs": 2,
             "shared-create": True,
             "queue": {
-                "environments": ["ubuntu"],
+                "environments": live_environments,
                 "max-jobs": 2,
                 "test": True,
                 "shared-use": True,
+            },
+        },
+        "late": {
+            "label": "Live CI late shared-use client",
+            "max-jobs": 1,
+            "queue": {
+                "environments": ["ubuntu"],
+                "max-jobs": 1,
             },
         },
         "quota": {
@@ -330,6 +487,12 @@ def render_config(args: argparse.Namespace) -> str:
             },
         },
     }
+    add(f"[presets.{DATA_PRESET_ALIAS}]")
+    add('target = "live"')
+    add('queue = "cpu"')
+    add('environment = "ubuntu"')
+    add("")
+
     for client_id in CLIENTS:
         spec = client_blocks[client_id]
         add(f"[clients.{client_id}]")
@@ -355,7 +518,18 @@ def render_config(args: argparse.Namespace) -> str:
             add("shared-use = true")
         add("")
         if client_id in ("live", "live2"):
+            add(f"[clients.{client_id}.access.live_direct]")
+            add("max-jobs = 1")
+            add("")
+            add(f"[clients.{client_id}.access.live_direct.queues.cpu]")
+            add('environments = ["ubuntu"]')
+            add("max-jobs = 1")
+            add("")
             add(f"[clients.{client_id}.access.direct]")
+            add("max-jobs = 1")
+            add("")
+        if client_id == "live2":
+            add(f"[clients.{client_id}.presets.{DATA_PRESET_ALIAS}]")
             add("max-jobs = 1")
             add("")
 
@@ -388,10 +562,28 @@ def main() -> int:
     parser.add_argument("--direct-home-base", required=True)
     parser.add_argument("--direct-bundle-dir", required=True)
     parser.add_argument("--direct-bin", required=True)
+    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--clean-image", default="")
+    parser.add_argument("--clean-image-digest", default="")
+    parser.add_argument("--clean-host-key-pin", default="")
     args = parser.parse_args()
     if args.host_key_mode == "secured" and not args.container_host_key_pin:
         raise SystemExit(
             "secured host-key mode requires --container-host-key-pin"
+        )
+    if bool(args.clean_image) != bool(args.clean_image_digest):
+        raise SystemExit(
+            "--clean-image and --clean-image-digest must be provided together"
+        )
+    if args.clean_image and args.runtime != "apptainer":
+        raise SystemExit("--clean-image is only supported for apptainer")
+    if (
+        args.host_key_mode == "secured"
+        and args.clean_image
+        and not args.clean_host_key_pin
+    ):
+        raise SystemExit(
+            "secured host-key mode requires --clean-host-key-pin with --clean-image"
         )
 
     config_text = render_config(args)
@@ -417,6 +609,14 @@ def main() -> int:
         "COMPUTEMCP_LIVE_RUNTIME": args.runtime,
         "COMPUTEMCP_LIVE_HOST_KEY_MODE": args.host_key_mode,
         "COMPUTEMCP_LIVE_CONFIG_FILE": str(args.config_file),
+        "COMPUTEMCP_LIVE_DATA_ROOT": str(args.data_root),
+        "COMPUTEMCP_LIVE_GATEWAY_STATE": str(Path(args.config_file).parent / "state"),
+        "COMPUTEMCP_LIVE_GATEWAY_PID_FILE": str(
+            Path(args.config_file).parent / "gateway.pid"
+        ),
+        "COMPUTEMCP_LIVE_GATEWAY_CMD_FILE": str(
+            Path(args.config_file).parent / "gateway.cmd"
+        ),
         "COMPUTEMCP_LIVE_DIRECT_STORAGE": args.direct_storage_root,
         "COMPUTEMCP_LIVE_DIRECT_HOMES": args.direct_home_base,
         "COMPUTEMCP_LIVE_DIRECT_BUNDLE": args.direct_bundle_dir,

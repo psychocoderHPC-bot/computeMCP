@@ -77,6 +77,13 @@ fi
 pkill -u "$ROUTE_USER" -f "${LIVE_STORAGE}/live/state/jobs" 2>/dev/null || true
 pkill -u "$ROUTE_USER" -f "${LIVE_BUNDLE}" 2>/dev/null || true
 
+# Resolve the recorded data fixture root before removing LIVE_ROOT so cleanup
+# still works when provisioning failed before state.env was rendered.
+DATA_ROOT="${COMPUTEMCP_LIVE_DATA_ROOT:-}"
+if [ -z "$DATA_ROOT" ] && [ -r "${LIVE_ROOT}/data-root.txt" ]; then
+    DATA_ROOT="$(head -n 1 "${LIVE_ROOT}/data-root.txt" 2>/dev/null | tr -d '[:space:]')"
+fi
+
 log "removing /tmp/cmcp-live-* state"
 sudo rm -rf \
     "$LIVE_ROOT" \
@@ -93,6 +100,17 @@ sudo rm -rf \
     "$LIVE_DIRECT_BIN" \
     "$LIVE_GATEWAY" \
     "$LIVE_DEBS"
+
+# Remove only the validated CI-owned data fixture root recorded by
+# provision.sh in state.env/state.  Never glob or accept an arbitrary path here.
+if [ -n "$DATA_ROOT" ]; then
+    if [[ "$DATA_ROOT" =~ ^/cmcp-live-data-[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        log "removing data fixture root ${DATA_ROOT}"
+        sudo rm -rf -- "$DATA_ROOT"
+    else
+        log "WARNING: refusing to remove invalid data fixture root: ${DATA_ROOT}"
+    fi
+fi
 sudo rm -f /run/munge/munge.socket.2 2>/dev/null || true
 
 log "cleanup complete"

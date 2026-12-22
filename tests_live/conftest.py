@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ _DIR = Path(__file__).resolve().parent
 if str(_DIR) not in sys.path:
     sys.path.insert(0, str(_DIR))
 
+from data_fixtures import DataTree, create_unique_tree  # noqa: E402
 from live_helpers import LiveHttp, LiveStack  # noqa: E402
 
 LIVE_CI = os.environ.get("COMPUTEMCP_LIVE_CI") == "1"
@@ -53,3 +55,14 @@ async def http() -> LiveHttp:
         yield client
     finally:
         await client.close()
+
+
+@pytest.fixture
+def data_tree(ctx: LiveStack, request: pytest.FixtureRequest) -> DataTree:
+    if not LIVE_CI:
+        pytest.skip("live stack tests require COMPUTEMCP_LIVE_CI=1")
+    return create_unique_tree(
+        ctx.data_root,
+        request.node.name,
+        suffix=uuid.uuid4().hex[:8],
+    )

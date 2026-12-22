@@ -28,7 +28,16 @@ REDACT_TOKENS = REPO / "scripts" / "ci" / "live_stack" / "redact_tokens.py"
 RENDER_CONFIG = REPO / "scripts" / "ci" / "live_stack" / "render_config.py"
 COMMON = REPO / "scripts" / "ci" / "live_stack" / "common.sh"
 PYTEST_CAPTURE = REPO / "scripts" / "ci" / "live_stack" / "pytest_capture.sh"
-CLIENTS = ("live", "live2", "quota", "conc1", "conc2", "viewer", "operator")
+CLIENTS = (
+    "live",
+    "live2",
+    "late",
+    "quota",
+    "conc1",
+    "conc2",
+    "viewer",
+    "operator",
+)
 
 
 def _load_module(name: str, path: Path):
@@ -78,6 +87,11 @@ def test_live_stack_repr_hides_all_tokens(monkeypatch):
         "COMPUTEMCP_LIVE_SLURM_CONF": "/tmp/cmcp-live-slurm/slurm.conf",
         "COMPUTEMCP_LIVE_STORAGE": "/tmp/cmcp-live-storage",
         "COMPUTEMCP_LIVE_HOMES": "/tmp/cmcp-live-homes",
+        "COMPUTEMCP_LIVE_DATA_ROOT": "/cmcp-live-data-test",
+        "COMPUTEMCP_LIVE_GATEWAY_STATE": "/tmp/cmcp-live-gateway/state",
+        "COMPUTEMCP_LIVE_GATEWAY_PID_FILE": "/tmp/cmcp-live-gateway/gateway.pid",
+        "COMPUTEMCP_LIVE_GATEWAY_CMD_FILE": "/tmp/cmcp-live-gateway/gateway.cmd",
+        "COMPUTEMCP_LIVE_ROUTE_USER": "runner",
         "COMPUTEMCP_LIVE_DIRECT_STORAGE": "/tmp/cmcp-live-direct-storage",
         "COMPUTEMCP_LIVE_DIRECT_HOMES": "/tmp/cmcp-live-direct-homes",
         "COMPUTEMCP_LIVE_DIRECT_BUNDLE": "/tmp/cmcp-live-direct-bundle",
@@ -206,6 +220,8 @@ def test_render_config_writes_private_files_atomically(tmp_path):
         str(tmp_path / "direct-bundle"),
         "--direct-bin",
         str(tmp_path / "direct-bin"),
+        "--data-root",
+        "/cmcp-live-data-test",
     ]
     result = subprocess.run(
         command, check=False, capture_output=True, text=True, timeout=30
@@ -214,7 +230,12 @@ def test_render_config_writes_private_files_atomically(tmp_path):
     for path in (config_file, tokens_file, env_file):
         assert path.is_file()
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
-    assert "COMPUTEMCP_LIVE_TOKEN_LIVE=" in env_file.read_text(encoding="utf-8")
+    rendered_env = env_file.read_text(encoding="utf-8")
+    assert "COMPUTEMCP_LIVE_TOKEN_LIVE=" in rendered_env
+    assert "COMPUTEMCP_LIVE_TOKEN_LATE=" in rendered_env
+    assert "COMPUTEMCP_LIVE_DATA_ROOT=/cmcp-live-data-test" in rendered_env
+    assert "COMPUTEMCP_LIVE_GATEWAY_PID_FILE=" in rendered_env
+    assert "COMPUTEMCP_LIVE_GATEWAY_CMD_FILE=" in rendered_env
     leftovers = [
         path
         for path in tmp_path.rglob("*")
@@ -475,3 +496,30 @@ def test_unset_live_tokens_removes_exported_tokens():
     assert "COMPUTEMCP_LIVE_TOKEN_LIVE=" not in result.stdout
     assert "COMPUTEMCP_LIVE_TOKEN_OPERATOR=" not in result.stdout
     assert "COMPUTEMCP_LIVE_RUNTIME=docker" in result.stdout
+
+
+def test_data_fixtures_create_deterministic_layout(tmp_path):
+    module = _load_module(
+        "live_data_fixtures_test", REPO / "tests_live" / "data_fixtures.py"
+    )
+    root = tmp_path / "tree"
+    tree = module.create_fixtures(root)
+    assert tree.input.is_dir() and tree.output.is_dir()
+    assert tree.foreign.is_dir() and tree.ungranted.is_dir()
+    assert tree.group_research.is_dir() and tree.relocated.is_dir()
+    assert tree.headless.is_dir()
+    assert tree.ordinary_file.is_file()
+    # Host permissions deliberately allow writing so ro-mount failures test
+    # the bind mode instead of UNIX permissions.
+    assert stat.S_IMODE(tree.input.stat().st_mode) & 0o002
+    assert stat.S_IMODE(tree.input_readme.stat().st_mode) & 0o002
+    assert stat.S_IMODE(tree.group_research.stat().st_mode) & 0o020
+    assert os.readlink(tree.relative_link) == "README.txt"
+    assert os.readlink(tree.absolute_link) == str(tree.input_readme)
+    assert os.readlink(tree.external_link) == str(tree.ungranted_secret)
+    assert os.readlink(tree.relocated_relative_link) == "note.txt"
+    assert os.readlink(tree.relocated_absolute_link) == str(
+        tree.relocated_note
+    )
+    assert os.access(tree.headless_script, os.X_OK)
+    assert module.main(["verify", "--root", str(root)]) == 0
