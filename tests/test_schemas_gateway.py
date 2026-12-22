@@ -52,6 +52,7 @@ from compute_mcp.schemas.gateway import (
     TargetOpenRequest,
     TargetSbatchRequest,
     TargetSharedRequest,
+    TargetsListQuery,
     WorkspaceMount,
 )
 from compute_mcp.validation import (
@@ -68,6 +69,7 @@ VALID_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (ConnectRequest, {"factor": "SECRET", "set": {"gpus-per-node": 2}}),
     (RefreshRequest, {"set": {"nodes": 2}}),
     (TargetOpenRequest, {"factor": "OTP"}),
+    (TargetsListQuery, {"detail": "minimal"}),
     (
         TargetSharedRequest,
         {
@@ -172,6 +174,7 @@ CLOSED_MODELS: list[type[BaseModel]] = [
     TargetOpenRequest,
     TargetSharedRequest,
     TargetSbatchRequest,
+    TargetsListQuery,
     PreviewRequest,
     StopRequest,
     ManagedOverrides,
@@ -211,6 +214,21 @@ def _invalid(model: type[BaseModel], payload: object) -> ValidationError:
     with pytest.raises(ValidationError) as excinfo:
         model.model_validate(payload)
     return excinfo.value
+
+
+def test_targets_list_query_detail_selector() -> None:
+    assert TargetsListQuery.model_validate({}).detail == "full"
+    assert (
+        TargetsListQuery.model_validate({"detail": "full"}).detail == "full"
+    )
+    assert (
+        TargetsListQuery.model_validate({"detail": "minimal"}).detail
+        == "minimal"
+    )
+    _invalid(TargetsListQuery, {"detail": "bogus"})
+    _invalid(TargetsListQuery, {"detail": 1})
+    _invalid(TargetsListQuery, {"detail": None})
+    _invalid(TargetsListQuery, {"detail": "minimal", "extra": 1})
 
 
 def test_every_gateway_route_model_has_a_valid_payload() -> None:
