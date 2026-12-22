@@ -37,6 +37,7 @@ from compute_mcp.sessions import (
     SessionLimitError,
     SessionManager,
     SessionNotFound,
+    clean_terminal_text,
 )
 from compute_mcp.ssh_backend import SSHBackend, SSHError
 
@@ -933,6 +934,106 @@ async def test_closed_session_read_replaces_truncated_utf8_tail():
     assert result["data"] == "a\ufffd"
     assert result["buffered_bytes"] == 0
     assert result["closed"] is True
+    await _cleanup(harness)
+
+
+async def test_read_clean_keeps_raw_mode_identical_and_adds_cleaned_text():
+    harness = Harness()
+    session = await harness.create()
+    raw = b"$ echo hi\r\n\x1b[?2004h\x1b[32mhi\x1b[0m\r\n\x1b[?2004l"
+    raw_data = "$ echo hi\r\n\x1b[?2004h\x1b[32mhi\x1b[0m\r\n\x1b[?2004l"
+
+    session.output_buffer.extend(raw)
+    default_result = await harness.manager.read(session.id, "c", 0)
+    assert set(default_result) == {
+        "session_id",
+        "data",
+        "encoding",
+        "exit_status",
+        "closed",
+        "buffered_bytes",
+        "running",
+        "command_exit_status",
+        "shell_integration",
+    }
+    assert default_result["data"] == raw_data
+    assert default_result["encoding"] == "utf-8-replace"
+    assert default_result["exit_status"] is None
+    assert default_result["closed"] is False
+    assert default_result["buffered_bytes"] == 0
+
+    session.output_buffer.extend(raw)
+    clean_result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert set(clean_result) == set(default_result) | {"text"}
+    assert {key: clean_result[key] for key in default_result} == default_result
+    assert clean_result["text"] == "$ echo hi\nhi\n"
+    await _cleanup(harness)
+
+
+async def test_read_clean_vectors_invalid_utf8_and_empty_chunk():
+    harness = Harness()
+    session = await harness.create()
+    osc = "\x1b]0;title\x07ok\r\n\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\\r\n"
+
+    session.output_buffer.extend(osc.encode())
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == osc
+    assert result["text"] == "ok\nlink\n"
+
+    session.output_buffer.extend(b"bad\xff\r\n")
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == "bad\ufffd\r\n"
+    assert result["text"] == "bad\ufffd\n"
+
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == ""
+    assert result["text"] == ""
+    await _cleanup(harness)
+
+
+async def test_clean_terminal_text_vectors_and_chunk_boundaries():
+    assert clean_terminal_text("a\r\nb\n") == "a\nb\n"
+    assert clean_terminal_text("a\rb") == "a\rb"
+    assert clean_terminal_text("\x1b[31") == "\x1b[31"
+    assert clean_terminal_text("mred\r\n") == "mred\n"
+    assert clean_terminal_text("\x1bP1;2qdata\x1b\\x\x1b(Bz\x07") == "xz"
+    assert clean_terminal_text("\t\\keep\ufffd") == "\t\\keep\ufffd"
+    # Standard short ESC forms: DECALN, charset designation, NEL/HTS, SS2/SS3.
+    assert clean_terminal_text("\x1b#8\x1b%G\x1bE\x1bH\x1bN\x1bOx") == "x"
+    assert clean_terminal_text("\x1b#") == "\x1b#"
+    assert clean_terminal_text("\x1b]0;unterminated") == "\x1b]0;unterminated"
+    assert clean_terminal_text("\x1bP1;2qdata") == "\x1bP1;2qdata"
+
+
+async def test_read_clean_manager_split_max_bytes_and_malformed_sequences():
+    harness = Harness()
+    session = await harness.create()
+    raw = b"ab\r\n\x1b]0;unterminated\x1bP1;2qdata"
+    session.output_buffer.extend(raw)
+    first = await harness.manager.read(session.id, "c", 3, clean=True)
+    assert first["data"] == "ab\r"
+    assert first["text"] == "ab\r"
+    assert first["buffered_bytes"] == len(raw) - 3
+    second = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert second["data"] == "\n\x1b]0;unterminated\x1bP1;2qdata"
+    assert second["text"] == "\n\x1b]0;unterminated\x1bP1;2qdata"
+    assert second["buffered_bytes"] == 0
+
+    # max_bytes can split a complete CSI across reads; neither half is removed.
+    session.output_buffer.extend(b"\x1b[31mok")
+    first = await harness.manager.read(session.id, "c", 3, clean=True)
+    assert first["data"] == "\x1b[3"
+    assert first["text"] == "\x1b[3"
+    second = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert second["data"] == "1mok"
+    assert second["text"] == "1mok"
+
+    # Malformed unterminated OSC keeps its introducer and payload; complete
+    # sequences embedded after it are still removed by later passes.
+    session.output_buffer.extend(b"\x1b]0;bad\x1b[31mtext")
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == "\x1b]0;bad\x1b[31mtext"
+    assert result["text"] == "\x1b]0;badtext"
     await _cleanup(harness)
 
 

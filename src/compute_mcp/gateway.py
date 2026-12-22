@@ -13223,6 +13223,7 @@ class Gateway:
             client.client_id,
             parsed.max_bytes,
             wait=parsed.wait,
+            clean=parsed.clean,
             recheck=self._session_access_recheck(
                 client, session.target, session.job_id
             ),

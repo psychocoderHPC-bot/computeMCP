@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import secrets
 import time
 from typing import Awaitable, Callable, Iterable
@@ -46,6 +47,42 @@ SESSION_SIGNAL_TIMEOUT = 1.5
 SESSION_CLOSE_ABORT_TIMEOUT = 2.0
 # How often the janitor scans for idle or naturally closed sessions.
 SESSION_REAP_INTERVAL = 30.0
+
+# Complete terminal control sequences removed by clean_terminal_text().  An
+# unterminated sequence introducer is not consumed as a whole, but complete
+# sequences embedded after it (for example a CSI inside an unterminated OSC)
+# are still removed by later passes.
+_ANSI_OSC_RE = re.compile(r"\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)")
+_ANSI_STRING_RE = re.compile(r"\x1b[PX^_](?:[^\x1b]|\x1b(?!\\))*(?:\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Complete short escapes: optional intermediate bytes (including charset
+# designations such as ESC ( B and ESC % G, and ESC # 8) plus one final byte,
+# excluding string/CSI introducers so unterminated sequences stay visible.
+_ANSI_OTHER_ESC_RE = re.compile(
+    r"\x1b(?:[ -/]+[0-~]|(?![\[\]PX^_\\])[0-~])"
+)
+
+
+def clean_terminal_text(text: str) -> str:
+    """Return plain display text for one decoded PTY read chunk.
+
+    Complete OSC, DCS/SOS/PM/APC string, CSI (including bracketed-paste mode
+    and paste delimiters), and short ESC sequences (such as charset
+    designations, DECALN, NEL/HTS, SS2/SS3, keypad modes and reset) are
+    removed, standalone BEL bytes are dropped, and CRLF is normalized to LF.
+    Shell prompt text, command echo, tabs, bare CR, backspace, other C0
+    controls, and U+FFFD replacement characters are kept; no backspace editing
+    or screen reconstruction is attempted.  The transformation is pure and
+    stateless per chunk; escape sequences or CRLF pairs split across reads are
+    not joined.  An unterminated sequence introducer is not consumed as a
+    whole, though complete sequences embedded after it are still removed.
+    """
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_STRING_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_OTHER_ESC_RE.sub("", text)
+    text = text.replace("\x07", "")
+    return text.replace("\r\n", "\n")
 
 
 class SessionError(RuntimeError):
@@ -736,6 +773,7 @@ class SessionManager:
         max_bytes: int,
         wait: float = 0.0,
         *,
+        clean: bool = False,
         recheck: AccessRecheck | None = None,
     ) -> dict:
         session = self._get(session_id, client_id)
@@ -776,7 +814,7 @@ class SessionManager:
         # This read reports the latest foreground state (including any
         # unconsumed completion), so mark that completion consumed.
         session.completion_acked_seq = session.command_completed_seq
-        return {
+        result = {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),
             "encoding": "utf-8-replace",
@@ -787,6 +825,9 @@ class SessionManager:
             "command_exit_status": session.command_exit_status,
             "shell_integration": session.shell_integration,
         }
+        if clean:
+            result["text"] = clean_terminal_text(result["data"])
+        return result
 
     async def resize(
         self,

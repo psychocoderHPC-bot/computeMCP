@@ -783,6 +783,7 @@ async def test_session_write_and_read_invalid_scalars_reject_before_await(
         max_bytes: int,
         wait: float = 0.0,
         *,
+        clean: bool = False,
         recheck: object | None = None,
     ) -> dict[str, object]:
         calls.append("read")
@@ -816,6 +817,18 @@ async def test_session_write_and_read_invalid_scalars_reject_before_await(
         read_message = read_body["message"]
         assert isinstance(read_message, str)
         assert "wait" in read_message
+
+        clean_resp = await client.post(
+            "/v1/sessions/session-x/read",
+            headers=_auth("alpaka-token"),
+            json={"clean": "yes"},
+        )
+        assert clean_resp.status == 400
+        clean_body = _json_object(await clean_resp.text())
+        assert clean_body["code"] == "invalid_request"
+        clean_message = clean_body["message"]
+        assert isinstance(clean_message, str)
+        assert "clean" in clean_message
         assert calls == []
     finally:
         await client.close()

@@ -2060,10 +2060,23 @@ to a plain login shell without integration, and a missing `/bin/sh` launches
 the account login shell. `cwd` accepts at most 4096 UTF-8 bytes; very long or
 quote-heavy paths whose integrated bootstrap would exceed the bounded SSH exec
 command size use a shorter cwd-preserving login shell launch without
-integration. `DELETE /v1/sessions/{session}` closes the SSH session channel and
-waits for the remote PTY process to exit. It returns `{"closed": true}` only
-after the channel is confirmed closed, and returns HTTP 502 when shutdown times
-out or fails.
+integration. `POST /v1/sessions/{session}/read` accepts an optional strict boolean
+`clean` (default `false`). With `clean: true`, the response keeps the raw
+`data` field and `utf-8-replace` encoding unchanged and adds `text` with
+cleaned plain text: complete OSC, DCS/string, CSI and short ESC sequences,
+bracketed-paste markers and standalone BEL are removed, and `\r\n` becomes
+`\n`. Shell prompts, PTY-echoed input, bare `\r`, tabs, backspace (`\x08`),
+other C0 controls (except BEL and complete escape sequences) and U+FFFD
+remain; no backspace editing or terminal screen reconstruction is attempted,
+so interactive line editing and progress redraw can leave artifacts. Cleaning
+is stateless per response chunk, so escape sequences or `\r\n` split across
+`max_bytes` reads are not joined. Use `max_bytes: 0` or aggregate complete
+reads when exact cleanup matters, and markers or `stty -echo` for exact command
+output. With `clean` omitted or `false`, the response is byte-for-byte
+unchanged and contains no `text` field.
+`DELETE /v1/sessions/{session}` closes the SSH session channel and waits for the
+remote PTY process to exit. It returns `{"closed": true}` only after the channel
+is confirmed closed, and returns HTTP 502 when shutdown times out or fails.
 Every operation revalidates the current target and queue grants (and job
 ownership/target for job-bound sessions); session creation resolves the live
 client/config snapshot and a per-client revocation epoch, runs the job check

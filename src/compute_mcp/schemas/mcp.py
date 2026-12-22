@@ -1473,6 +1473,10 @@ class SessionReadRequest(ClosedRequest):
             "command completion; a timeout is not an error."
         ),
     )
+    clean: bool = Field(
+        default=False,
+        description="Return cleaned plain text in `text` alongside raw data.",
+    )
     job_id: NonEmptyStr | None = Field(
         default=None,
         description="Optional job identifier that must match the session's job.",

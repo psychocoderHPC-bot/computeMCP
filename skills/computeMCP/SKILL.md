@@ -959,12 +959,22 @@ Rules of thumb:
   status, set only when the whole session closes, not when a command finishes).
   `running` is `true` while a foreground command executes, `false` at an idle
   prompt or after close, and `null` when shell integration is unavailable.
+  Pass `clean=True` to add a plain-text `text` field alongside the unchanged
+  raw `data`: complete ANSI OSC/DCS/CSI and short ESC sequences,
+  bracketed-paste markers and BEL are stripped and `\r\n` is normalized to
+  `\n`. Prompts and PTY echo remain, cleaning is per response chunk (use
+  `max_bytes=0` for whole chunks), and default (`clean=False`) output is
+  unchanged with no `text` field. Tabs, bare `\r`, backspace (`\x08`) and
+  other C0 controls are preserved; no backspace editing or screen
+  reconstruction is attempted, so interactive line editing and progress redraw
+  can leave artifacts. `wait` works the same with `clean=True`.
 
   ```
   computeMCP_session_read(sid, wait=30)     # wait for output/close/completion, up to 30 s
   computeMCP_session_write(sid, "cmake --build build > /tmp/build.log 2>&1\n")
   computeMCP_session_read(sid, wait=3600)   # wakes when the command completes
   # running == false, command_exit_status == build exit code, data == ""
+  computeMCP_session_read(sid, clean=True)  # raw data plus cleaned text
   ```
 - `command_exit_status` is the exit status of the most recently completed
   foreground command (0..255), distinct from `exit_status`. Completion
@@ -1145,7 +1155,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_job_stop(job_id)` | Cancel one job (operator-only for the shared job) |
 | `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | New PTY session |
 | `computeMCP_session_write(session_id, data, job_id?)` | Send input to a session |
-| `computeMCP_session_read(session_id, max_bytes?, wait?, job_id?)` | Read+clear output; response adds `running`, `command_exit_status`, `shell_integration`; `wait` blocks for output, close, or foreground command completion |
+| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Read+clear output; response adds `running`, `command_exit_status`, `shell_integration`; `wait` blocks for output, close, or foreground command completion; `clean=True` adds cleaned `text` alongside raw `data` |
 | `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Resize terminal |
 | `computeMCP_session_close(session_id, job_id?)` | Close session (kills remote process) |
 | `computeMCP_sessions(target?, job_id?)` | List your sessions |
