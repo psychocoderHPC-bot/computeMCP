@@ -1868,7 +1868,7 @@ unauthenticated.
 
 ```
 GET    /v1/health                          # unauthenticated: {"status":"ok","version":...}
-GET    /v1/targets
+GET    /v1/targets                          # optional ?detail=full|minimal
 GET    /v1/targets/{target}
 GET    /v1/targets/{target}/slurm-capabilities
 POST   /v1/targets/{target}/slurm
@@ -2060,6 +2060,13 @@ target access or the client invalidates an in-flight creation even if the grant
 or client is restored before completion; a revoked or removed client publishes
 no PTY or channel and the created process and connection are cleaned up, and
 listing hides sessions whose target or job is no longer visible.
+
+`GET /v1/targets` accepts `?detail=minimal|full`; the default `full` returns
+the complete target rows unchanged. With `detail=minimal`, each target row
+contains only `name`, `state`, `sharing`, `remaining_jobs` and `connected`
+(`state == "connected"`); `remaining_jobs` is `null` when usage is unavailable,
+never zero. Invalid `detail` values return `400` `invalid_request`. `GET
+/v1/targets/{target}` always returns full single-target detail.
 
 `GET /v1/targets` and `GET /v1/targets/{target}` return targets allowed by the
 caller's ACL, with `admin = true` seeing every configured target and its

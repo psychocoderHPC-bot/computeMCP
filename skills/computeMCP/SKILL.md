@@ -49,13 +49,22 @@ above.
 
 ## 1. Always discover first
 
-Call `computeMCP_targets()` before anything else. It lists the systems this task
-is allowed to use, with their state. Use **only** target names it returns -
+Call `computeMCP_targets()` (or `computeMCP_targets(detail="minimal")` for a
+cheap target pick) before anything else. It lists the systems this task is
+allowed to use, with their state. Use **only** target names it returns -
 targets are ACL-scoped and any other name is rejected.
 
 ```
-computeMCP_targets()
+computeMCP_targets(detail="minimal")
 ```
+
+`detail="minimal"` returns only `name`, `state`, `sharing`, `remaining_jobs`
+and `connected` per target, where `connected` is `state == "connected"` and
+`remaining_jobs` is `null` when usage is unavailable. The default
+`detail="full"` returns the complete target rows including `sharing`,
+`node_info`, `agent`, container and plan/usage details. When minimal omits a
+field you need for one target, call `computeMCP_status(target)` for its full
+detail.
 
 Then, optionally, inspect one:
 
@@ -87,8 +96,8 @@ accelerators. For example:
 ```
 
 There is no fixed schema and no limited vocabulary - the operator can put any
-human-readable text there. `computeMCP_targets()` and
-`computeMCP_status(target)` return it per target.
+human-readable text there. In its default full form, `computeMCP_targets()`
+returns it per target, as does `computeMCP_status(target)`.
 
 An empty list means the operator provided no hints. You get no extra information
 and must determine the system yourself (for example, inspect `/proc/cpuinfo`,
@@ -110,8 +119,8 @@ example:
 agent = [{ agent = "opencode", model = "GWen 3.5" }, { agent = "codex", model = "Sole" }]
 ```
 
-`computeMCP_targets()` and `computeMCP_status(target)` return it as a list of
-objects:
+In its default full form, `computeMCP_targets()` returns it as a list of
+objects, as does `computeMCP_status(target)`:
 
 ```
 [{"agent": "opencode", "model": "GWen 3.5"}, {"agent": "codex", "model": "Sole"}]
@@ -1079,7 +1088,7 @@ writable sandboxes are upgraded in place by `configure`.
 
 | Tool | Purpose |
 | --- | --- |
-| `computeMCP_targets()` | List available systems + `sharing`/`node_info`/`agent` (do this first) |
+| `computeMCP_targets(detail="full" or "minimal")` | List available systems; default full rows include `sharing`/`node_info`/`agent`, `detail="minimal"` returns only `name`/`state`/`sharing`/`remaining_jobs`/`connected` (do this first) |
 | `computeMCP_status(target)` | State/route/clients/`sharing`/`node_info`/`agent`/errors for one system |
 | `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime, config v2 queue-local environment and private headless/workspace fields; response adds readiness booleans and, for multi-node, `multi_node_scope` |

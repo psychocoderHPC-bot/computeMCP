@@ -297,6 +297,20 @@ class TargetListResponse(_ResponseModel):
     targets: list[TargetItem]
 
 
+class TargetMinimalItem(_ResponseModel):
+    """One row of ``GET /v1/targets?detail=minimal``."""
+
+    name: str
+    state: str
+    sharing: str | None
+    remaining_jobs: int | None
+    connected: bool
+
+
+class TargetMinimalListResponse(_ResponseModel):
+    targets: list[TargetMinimalItem]
+
+
 # ---------------------------------------------------------------------------
 # Jobs
 # ---------------------------------------------------------------------------

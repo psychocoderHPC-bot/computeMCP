@@ -272,6 +272,15 @@ class TargetOpenRequest(ClosedRequest):
     set: ManagedOverrides | None = None
 
 
+class TargetsListQuery(ClosedRequest):
+    """Query parameters for ``GET /v1/targets``."""
+
+    detail: Literal["minimal", "full"] = Field(
+        default="full",
+        description="Response detail: 'full' (default) or 'minimal'.",
+    )
+
+
 class _ManagedOverridesBase(ClosedRequest):
     """Common managed request fields and exclusive override-source checks."""
 
@@ -777,5 +786,6 @@ __all__ = [
     "TargetOpenRequest",
     "TargetSbatchRequest",
     "TargetSharedRequest",
+    "TargetsListQuery",
     "WorkspaceMount",
 ]

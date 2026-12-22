@@ -460,6 +460,21 @@ def test_resource_ranges_and_finite_timeouts() -> None:
     assert isinstance(test_req.root, QueueJobTestRequest)
 
 
+def test_targets_request_detail_selector() -> None:
+    assert TargetsRequest.model_validate({}).detail == "full"
+    assert (
+        TargetsRequest.model_validate({"detail": "full"}).detail == "full"
+    )
+    assert (
+        TargetsRequest.model_validate({"detail": "minimal"}).detail
+        == "minimal"
+    )
+    _invalid(TargetsRequest, {"detail": "bogus"})
+    _invalid(TargetsRequest, {"detail": 1})
+    _invalid(TargetsRequest, {"detail": None})
+    _invalid(TargetsRequest, {"detail": "minimal", "extra": 1})
+
+
 def test_invalid_enum_literals_and_identifiers() -> None:
     _invalid(JobStartRequest, {
         "target": "rosi",
@@ -936,8 +951,13 @@ def test_wire_field_names_and_closed_json_schemas() -> None:
     assert workspace_schema.get("additionalProperties") is False
 
     targets_schema = _schema(TargetsRequest)
-    assert _keys(targets_schema.get("properties")) == set()
+    targets_properties = _object_mapping(targets_schema.get("properties"))
+    assert set(targets_properties.keys()) == {"detail"}
+    targets_detail = _object_mapping(targets_properties["detail"])
+    assert targets_detail.get("enum") == ["minimal", "full"]
+    assert targets_detail.get("default") == "full"
     assert targets_schema.get("additionalProperties") is False
+    assert targets_schema.get("required", []) == []
 
     slurm_schema = _schema(SlurmRequest)
     assert _string_set(slurm_schema.get("required")) == {
