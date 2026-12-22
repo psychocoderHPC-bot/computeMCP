@@ -883,10 +883,11 @@ def build_server(client: GatewayClient) -> MCPServer:
             "names it returns. All operations run inside the remote development "
             "container, never on the gateway or compute host. Use computeMCP_exec "
             "for short commands (synchronous, default 900 s timeout, partial output "
-            "discarded on timeout); use persistent computeMCP_session_* tools for "
-            "builds, tests, debuggers, anything multi-minute or other long-running "
-            "commands. Multiple sessions on the same target run concurrently, so "
-            "use a second session to inspect a running build. Targets may carry `node_info`, "
+            "discarded on timeout); use persistent computeMCP_session_* tools or, "
+            "on Slurm targets, Slurm jobs for builds, tests, debuggers, anything "
+            "multi-minute or other long-running commands. Multiple sessions on the "
+            "same target run concurrently, so use a second session to inspect a "
+            "running build. Targets may carry `node_info`, "
             "a free-form list of operator hints about the system, empty when "
             "unset. Targets may also carry `agent`, an ordered list of remote AI "
             "agents (each `{agent, model}`) the target can delegate to; the list "
@@ -1008,8 +1009,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         the timeout expires, and it has no async handle. On completion it
         returns `exit_status`, `stdout` and `stderr` (a non-zero exit status is
         still a normal result). For commands expected to take minutes (full
-        test suites, long builds, debuggers, servers), use persistent session
-        tools (`computeMCP_session_*`) instead, or start and wait on a Slurm
+        test suites, long builds, debuggers, servers), use a persistent session
+        (`computeMCP_session_*`) or, on Slurm targets, start and wait on a Slurm
         job with `computeMCP_job_start`/`computeMCP_job_wait`.
 
         - `cwd`: working directory inside the container.
@@ -1022,13 +1023,14 @@ def build_server(client: GatewayClient) -> MCPServer:
           value may be any finite number of seconds; there is no tool-level
           upper bound, and bools, numeric strings and non-finite values are
           rejected. Zero or negative values expire immediately. When the
-          timeout fires, the gateway returns HTTP 502 (`remote command timed
-          out`) and the MCP tool raises an error with code `http_502` and that
-          message; partial `stdout`/`stderr` is discarded, no `exit_status` is
-          returned, and the command has no resumable handle. For an explicit
-          timeout the MCP client waits up to `timeout + 30` seconds for the
-          gateway result. Anything needing longer or incremental output must
-          run in a persistent session.
+          timeout fires, the gateway returns HTTP 502 plain text (`remote
+          command timed out`) and the MCP tool call fails with an error rather
+          than returning result fields; partial `stdout`/`stderr` is discarded,
+          no `exit_status` is returned, and the command has no resumable
+          handle. For a positive explicit timeout the MCP client waits up to
+          `timeout + 30` seconds for the gateway result. Anything needing longer
+          or incremental output must run in a persistent session or, on Slurm
+          targets, a Slurm job.
         - `job_id`: select a specific shared or own job; omit it to use the
           target's current shared job.
         """
@@ -1050,8 +1052,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             payload["env"] = request.env
         if request.stdin is not None:
             payload["stdin"] = request.stdin
-        return await _request_structured(
-            client,
+        return await client.request(
             "POST",
             "/v1/exec",
             json=payload,

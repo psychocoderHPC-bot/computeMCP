@@ -380,13 +380,14 @@ status is still a normal result. An omitted `timeout` uses the gateway's
 `server.exec_timeout` default (`900` s). An explicit timeout may be any finite
 number of seconds with no tool-level upper bound; bools, numeric strings and
 non-finite values are rejected, and `0` or a negative value expires
-immediately. For an explicit timeout, the MCP client waits up to `timeout + 30`
-seconds for the gateway result.
+immediately. For a positive explicit timeout, the MCP client waits up to
+`timeout + 30` seconds for the gateway result.
 
-When the timeout fires, the gateway returns HTTP 502 `remote command timed out`
-(the MCP tool raises error code `http_502` with that message). Partial `stdout`
-and `stderr` are discarded, no `exit_status` is returned, and there is no
-resumable handle. Do not rely on the remote process being killed.
+When the timeout fires, the gateway returns HTTP 502 plain text
+`remote command timed out`; the MCP tool call fails with an error instead of
+returning result fields. Partial `stdout` and `stderr` are discarded, no
+`exit_status` is returned, and there is no resumable handle. Do not rely on
+the remote process being killed.
 
 Use `computeMCP_exec` only for short commands. For anything that may run for
 minutes (full test suites, long builds, debuggers, servers) or needs output

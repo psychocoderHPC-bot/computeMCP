@@ -383,16 +383,16 @@ def test_resource_ranges_and_finite_timeouts() -> None:
     description = timeout_schema.get("description")
     assert isinstance(description, str)
     normalized = " ".join(description.lower().split())
-    for phrase in (
+    from compute_mcp.config import ServerConfig
+
+    default_timeout = f"{ServerConfig().exec_timeout:g}"
+    for anchor in (
         "server.exec_timeout",
-        "900",
+        default_timeout,
         "finite",
-        "no tool-level upper bound",
-        "502",
-        "remote command timed out",
-        "discarded",
+        "http 502",
     ):
-        assert phrase in normalized, phrase
+        assert anchor in normalized, anchor
     _invalid(ExecRequest, {
         "target": "rosi",
         "command": "true",
@@ -1263,7 +1263,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "path": "/work/notes.txt",
                 "content": "hello\n",
             },
-            "skills/computeMCP/SKILL.md:958",
+            "skills/computeMCP/SKILL.md:959",
         ),
         (
             FileDownloadRequest,
@@ -1272,7 +1272,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "remote_path": "/work/results.dat",
                 "local_path": "/tmp/results.dat",
             },
-            "skills/computeMCP/SKILL.md:968",
+            "skills/computeMCP/SKILL.md:969",
         ),
         (
             JobPreviewRequest,

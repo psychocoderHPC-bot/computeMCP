@@ -856,8 +856,8 @@ computeMCP_exec(target="myTargetHost", command="cmake --build build -j", cwd="/w
   shell, so they work even when the container sshd does not accept env.
 - `stdin` pipes text to the command's standard input.
 - `timeout` is in seconds; use it for commands that may hang.
-- For anything expected to run more than a few seconds (builds, tests,
-  debuggers, servers), use a persistent session instead - see below.
+- For anything that may run for minutes (builds, tests, debuggers, servers),
+  use a persistent session or a Slurm job instead - see below.
 
 ```
 computeMCP_exec(target="myTargetHost", command="make -j", cwd="/work/proj",
@@ -876,12 +876,13 @@ result). `timeout` is in seconds:
 - explicit: any finite number, with no tool-level upper bound; bools, numeric
   strings and non-finite values are rejected; `0` or a negative value expires
   immediately;
-- the MCP client waits up to `timeout + 30` s for an explicit timeout.
+- for a positive explicit timeout, the MCP client waits up to `timeout + 30` s.
 
 When the timeout fires, the gateway cancels the wait and returns HTTP 502
-`remote command timed out` (MCP error code `http_502`); partial `stdout` and
-`stderr` are discarded, no `exit_status` is returned, and there is no handle
-to resume or reattach. Do not rely on the remote process being killed.
+plain text `remote command timed out`; the MCP tool call fails with an error
+rather than returning result fields. Partial `stdout` and `stderr` are
+discarded, no `exit_status` is returned, and there is no handle to resume or
+reattach. Do not rely on the remote process being killed.
 
 Use `computeMCP_exec` only for short commands that finish comfortably within
 the timeout. For anything that may run for minutes (full test suites, long

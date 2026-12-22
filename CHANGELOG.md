@@ -13,13 +13,15 @@ semantic versioning.
   is synchronous, the omitted timeout uses gateway `server.exec_timeout`
   (default 900 s), explicit timeouts accept any finite number with no
   tool-level upper bound (zero/negative expire immediately), and a timeout
-  returns HTTP 502 `remote command timed out` with partial output discarded
-  and no resumable handle. `computeMCP_exec` now maps gateway request errors
-  to structured MCP errors like the other tools, so the timeout surfaces as
-  code `http_502` with that message. Multi-minute commands belong in
-  persistent `computeMCP_session_*` sessions or Slurm `job_*` jobs; no async
-  exec handle was added, and callers passing small timeouts see no change to
-  timeout forwarding.
+  returns HTTP 502 plain text `remote command timed out` with partial output
+  discarded and no resumable handle. The MCP tool call fails with an error on
+  that response; `computeMCP_exec` keeps its direct gateway request path and
+  opaque MCP error behavior unchanged from before, so no structured MCP error
+  code is promised. For a positive explicit timeout the MCP client waits up
+  to `timeout + 30` seconds. Multi-minute commands belong in persistent
+  `computeMCP_session_*` sessions or Slurm `job_*` jobs; no async exec handle
+  was added, and callers passing small timeouts see no change to timeout
+  forwarding.
 - Gateway request validation now uses structured boundary models on the wired
   routes `/v1/targets/{target}/slurm`, draft revoke and confirm, job diagnose
   and release. Those five closed-body routes already rejected unknown keys in

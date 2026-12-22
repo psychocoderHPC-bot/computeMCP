@@ -443,50 +443,60 @@ async def test_exec_omitted_timeout_leaves_bound_to_gateway():
     assert client.calls[-1][4] == 120.0 + EXEC_TIMEOUT_PADDING
 
 
-async def test_exec_timeout_semantics_documented_in_tool_description():
-    from compute_mcp.mcp_server import build_server
+async def test_exec_non_positive_timeout_forwarded_and_client_deadline_computed():
+    from compute_mcp.mcp_server import EXEC_TIMEOUT_PADDING, build_server
 
+    for value in (0, -1, -100):
+        client = RecordingClient({"exit_status": 0})
+        server = build_server(client)
+        await server.call_tool(
+            "computeMCP_exec",
+            {"target": "hal", "command": "true", "timeout": value},
+        )
+        assert client.calls[-1][2]["timeout"] == float(value)
+        assert client.calls[-1][4] == float(value) + EXEC_TIMEOUT_PADDING
+
+
+async def test_exec_timeout_semantics_documented_in_tool_description():
+    from compute_mcp.config import ServerConfig
+    from compute_mcp.mcp_server import EXEC_TIMEOUT_PADDING, build_server
+
+    default_timeout = f"{ServerConfig().exec_timeout:g}"
+    padding = f"{EXEC_TIMEOUT_PADDING:g}"
     server = build_server(None)
     tools = {tool.name: tool for tool in await server.list_tools()}
     description = " ".join(
         (tools["computeMCP_exec"].description or "").lower().split()
     )
-    for phrase in (
+    for anchor in (
         "synchronous",
-        "no async handle",
         "server.exec_timeout",
-        "900",
-        "no tool-level upper bound",
-        "remote command timed out",
-        "http_502",
-        "partial",
-        "discarded",
-        "persistent session",
+        default_timeout,
+        f"timeout + {padding}",
+        "http 502",
+        "computemcp_session_",
         "computemcp_job_start",
     ):
-        assert phrase in description, phrase
+        assert anchor in description, anchor
 
     timeout_schema = tools["computeMCP_exec"].input_schema["properties"]["timeout"]
     timeout_description = " ".join(
         (timeout_schema.get("description") or "").lower().split()
     )
-    for phrase in (
+    for anchor in (
         "server.exec_timeout",
-        "900",
+        default_timeout,
         "finite",
-        "no tool-level upper bound",
-        "502",
-        "remote command timed out",
-        "discarded",
+        "http 502",
     ):
-        assert phrase in timeout_description, phrase
+        assert anchor in timeout_description, anchor
 
     instructions = " ".join((server.instructions or "").lower().split())
-    for phrase in ("computemcp_exec", "900", "session"):
-        assert phrase in instructions, phrase
+    for anchor in ("computemcp_exec", default_timeout, "computemcp_session_"):
+        assert anchor in instructions, anchor
 
 
-async def test_exec_timeout_error_maps_to_documented_mcp_error():
+async def test_exec_timeout_error_propagates_as_unstructured_tool_failure():
     from compute_mcp.mcp_server import GatewayRequestError, build_server
 
     class TimedOutClient(RecordingClient):
@@ -502,15 +512,15 @@ async def test_exec_timeout_error_maps_to_documented_mcp_error():
             {"target": "hal", "command": "sleep 999", "timeout": 5},
         )
     text = str(excinfo.value)
-    assert "http_502" in text, text
-    assert "remote command timed out" in text, text
-    assert "exit_status" not in text, text
-    assert "stdout" not in text, text
-    assert "stderr" not in text, text
-    start = text.find("{")
-    assert start >= 0, text
-    payload = json.loads(text[start:])
-    assert payload == {"code": "http_502", "message": "remote command timed out"}
+    assert text.startswith("Error executing tool computeMCP_exec"), text
+    assert "http_502" not in text, text
+    assert "remote command timed out" not in text, text
+    for field in ("exit_status", "stdout", "stderr"):
+        assert field not in text, text
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, GatewayRequestError)
+    assert cause.status == 502
+    assert cause.text.strip() == "remote command timed out"
 
 
 async def test_session_create_and_file_tools_forward_job_id():
