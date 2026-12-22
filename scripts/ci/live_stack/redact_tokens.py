@@ -92,7 +92,8 @@ def redact_tree(root: Path, tokens: list[bytes]) -> int:
                 _replace_file(path, updated, stat.S_IMODE(info.st_mode))
             except OSError as exc:
                 raise RuntimeError(f"cannot redact log artifact {path}: {exc}") from exc
-            if _redact_bytes(path.read_bytes(), tokens) != updated:
+            read_back = path.read_bytes()
+            if read_back != updated or any(token in read_back for token in tokens):
                 raise RuntimeError(f"token remained after redaction: {path}")
             redacted += 1
     return redacted

@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent
 LIVE_HELPERS = REPO / "tests_live" / "live_helpers.py"
 REDACT_TOKENS = REPO / "scripts" / "ci" / "live_stack" / "redact_tokens.py"
@@ -140,6 +142,16 @@ def test_redact_tokens_removes_all_bearer_values_from_log_artifacts(tmp_path):
     assert token_live.encode() not in binary.read_bytes()
     assert b"prefix\x00" in binary.read_bytes() and b"\xffsuffix" in binary.read_bytes()
     assert unchanged.read_text(encoding="utf-8") == "nothing secret here\n"
+
+
+def test_redact_tokens_rejects_verification_failure(tmp_path, monkeypatch):
+    module = _load_module("redact_tokens_verify_test", REDACT_TOKENS)
+    artifact = tmp_path / "pytest.log"
+    artifact.write_text("secret-value\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_replace_file", lambda path, data, mode: None)
+    with pytest.raises(RuntimeError, match="token remained"):
+        module.redact_tree(tmp_path, [b"secret-value"])
+    assert "secret-value" in artifact.read_text(encoding="utf-8")
 
 
 def test_render_config_writes_private_files_atomically(tmp_path):

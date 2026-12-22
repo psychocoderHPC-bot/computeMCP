@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: ISC
 """Fixtures for the live-stack CI tests.
 
-Collection skips the whole suite unless COMPUTEMCP_LIVE_CI=1. When live CI is
-enabled, a missing provisioned stack is a hard failure (never a silent skip).
+Tests are collected but marked skipped by the suite conftest unless
+COMPUTEMCP_LIVE_CI=1. When live CI is enabled, a missing provisioned stack is a
+hard failure (never a silent skip).
 """
 
 from __future__ import annotations
