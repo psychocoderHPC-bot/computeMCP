@@ -49,7 +49,7 @@ Place request, response, record and settings models under
   configuration parser and is not migrated.
 - `records.py`: persisted job record and sidecar models:
   `JobRecordV3`, `JobRecordV4`, `JobRecordV5` and `JobRecordModel`,
-  `ResourcePayload`, `LeasePayload`, `load_record_model`, `load_envelope`,
+  `ResourcePayload`, `load_record_model`, `load_envelope`,
   `dump_record_model`, and sidecar models `SubmissionSidecar`,
   `SchedulerSidecar`, `ReadySidecar`, `RelaySidecar`, `TerminalSidecar` with
   `load_submission_model`, `load_scheduler_model`, `load_ready_model`,
@@ -70,7 +70,20 @@ Model rules:
 - Use strict, closed models for structured JSON/HTTP input
   (`ClosedRequest`): reject unknown keys and coercions such as strings for
   integers or booleans. Use alias-aware base classes when wire keys are
-  hyphenated (`gpus-per-node`, `use-site-account`).
+  hyphenated (`gpus-per-node`, `use-site-account`). Closed request models with
+  aliased wire keys set `validate_by_alias=True` and `validate_by_name=False`,
+  so underscore Python field names are rejected at external boundaries and only
+  published wire names validate.
+- `_merge_union_schema` in `schemas/mcp.py` publishes one flattened object
+  schema per union with the common required set, so the schema is intentionally
+  permissive about variant-specific combinations (for example
+  `operation="partitions"` with `job_id`); runtime validation rejects those.
+- For `job_start`, `job_preview`, `slurm`, `target_draft` and `job_test`, the
+  MCP handlers build gateway payloads from validated model fields (nested models
+  via `model_dump(exclude_unset=True, by_alias=True)`), so the model is the
+  source of truth. The builder functions keep their own validation because the
+  CLI shim (`slurm_cli.py`) and `control.py` call them directly, and those
+  checks receive identical model-validated values.
 - Choose the base deliberately:
   - `ClosedRequest`: structured input (MCP tool arguments, closed gateway JSON
     bodies) that must reject unknown fields and strict type mismatches.
@@ -115,8 +128,9 @@ Add or extend backend capability contracts in
   `SshAliasConfig` for resolver keys.
 - `ContainerRuntimeCapabilities` and `container_runtime_capabilities` for
   static Apptainer versus Docker differences.
-- NewTypes `TargetId`, `JobId` and `ConnectionGeneration` are static
-  annotation barriers only and perform no runtime validation.
+
+Identifiers remain plain `str`/`int`; add a `typing.NewType` only when a strict
+signature actually consumes it.
 
 Prefer static protocol conformance over runtime `isinstance` checks. Prove a
 backend by assigning a concrete implementation to its Protocol type in
@@ -133,10 +147,11 @@ its Protocol and pass Pyright.
 Map validation failures to `BoundaryError`/`FieldIssue` records with dotted
 field paths. Format Pydantic errors with
 `errors(include_input=False, include_url=False, include_context=False)`; keep
-at most `MAX_ISSUES` issues and replace Pydantic's discriminated-union tag error
-message with the static text `Input is not one of the allowed variants`.
-`to_issue` also redacts a message that embeds the submitted value or its
-`repr`. Project validators raise static messages and never interpolate
+at most `MAX_ISSUES` (50) issues, cap `loc` at `MAX_LOC_LENGTH` (200) and `msg`
+at `MAX_MSG_LENGTH` (500) characters, and replace Pydantic's discriminated-union
+tag error message with the static text `Input is not one of the allowed
+variants`. `to_issue` also redacts a message that embeds the submitted value or
+its `repr`. Project validators raise static messages and never interpolate
 submitted values, credentials, tokens or secrets in error messages, logs or
 audit payloads.
 
@@ -147,7 +162,9 @@ handler top before any gateway call. Gateway routes map `BoundaryError` in
 `validation.parse_gateway_request` and `boundary_to_policy_error` to the
 existing flat `{"code": "invalid_request", "message": ...}` envelope with HTTP
 400 and middleware `correlation_id`; `boundary_error_message` includes at most
-8 field issues and never echoes input. Authentication still runs first.
+8 field issues, caps each rendered part at 256 characters and the complete
+gateway error message at 1000 characters, and never echoes input.
+Authentication still runs first.
 
 ## Pyright scope and local checks
 
@@ -214,7 +231,9 @@ python -m pytest -q tests/test_schemas_mcp.py tests/test_schemas_records.py test
 ```
 
 Add the existing `tests/test_mcp_server.py` and gateway/auth/control/
-sessions/files suites when validating runtime wiring.
+sessions/files suites when validating runtime wiring. CI runs a `typecheck`
+job (Python 3.12, `python -m pyright`) and a `boundary-tests` job (Python 3.11,
+3.12 and 3.14) that runs the seven boundary test modules.
 
 ## Compatibility and remaining migration work
 
@@ -231,6 +250,14 @@ recorded per boundary in the inventory:
   release. This is an intentional strictness change for clients that sent
   extra keys to those routes. Exec, session and file models are `_LegacyRequest`
   and keep ignoring unknown top-level keys and their historical coercions.
+- Preserved behavior: MCP `exec` timeout accepts any finite number including 0
+  and negative values; `chmod` mode is a plain string validated by
+  `files.parse_mode` at the gateway (existing 502 mapping); target names use the
+  original `TARGET_NAME_RE` grammar (leading alphanumeric, 1-64 chars).
+- Preserved gateway ordering (pre-existing in the base commit, not changed):
+  `h_release_job` initializes the job store and authorizes the record before
+  body parsing, while `h_diagnose` parses the body before `_authorized_job`;
+  both orders keep foreign and unknown job ids identical (hidden 404).
 - Exec validation runs before any SSH connection is opened. All 20 verbatim
   documented MCP payloads in `tests/test_schemas_mcp.py` and the gateway
   fixtures in `tests/test_schemas_gateway.py`,

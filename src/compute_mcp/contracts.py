@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Literal, NewType, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, runtime_checkable
 
 if TYPE_CHECKING:
     import asyncssh
@@ -28,18 +28,6 @@ if TYPE_CHECKING:
     )
     from .config import TargetConfig
     from .jobs import JobRecord, SchedulerObservation
-
-
-# ---------------------------------------------------------------------------
-# Opaque identifiers (static distinction only)
-# ---------------------------------------------------------------------------
-
-# NewType is purely a static annotation barrier.  At runtime TargetId(...)
-# returns the original str, JobId(...) returns the original str, and
-# ConnectionGeneration(...) returns the original int; no validation is run.
-TargetId = NewType("TargetId", str)
-JobId = NewType("JobId", str)
-ConnectionGeneration = NewType("ConnectionGeneration", int)
 
 
 # ---------------------------------------------------------------------------

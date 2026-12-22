@@ -90,21 +90,6 @@ def _validate_walltime(value: str) -> str:
     return value
 
 
-def _validate_chmod_mode(value: str) -> str:
-    text = value.strip().lower()
-    if text.startswith("0o"):
-        text = text[2:]
-    if not text or any(character not in "01234567" for character in text):
-        raise ValueError("mode must be an octal permission string")
-    try:
-        parsed = int(text, 8)
-    except ValueError:
-        raise ValueError("mode must be an octal permission string") from None
-    if not 0 <= parsed <= 0o7777:
-        raise ValueError("mode must be between 0 and 7777")
-    return value
-
-
 def _json_number_as_float(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError("must be a finite number")
@@ -133,14 +118,17 @@ RemotePath: TypeAlias = Annotated[str, Field(min_length=1)]
 WalltimeDuration: TypeAlias = Annotated[
     str, AfterValidator(_validate_walltime)
 ]
-ChmodMode: TypeAlias = Annotated[str, AfterValidator(_validate_chmod_mode)]
+# The gateway's ``files.parse_mode`` owns the octal grammar (including
+# leading ``+`` and digit underscores) and its historical 502 error mapping,
+# so the MCP boundary preserves the caller's string verbatim.
+ChmodMode: TypeAlias = str
 PositiveInt: TypeAlias = Annotated[int, Field(gt=0)]
 NonNegativeInt: TypeAlias = Annotated[int, Field(ge=0)]
 TerminalSize: TypeAlias = Annotated[int, Field(ge=1, le=1000)]
-PositiveTimeout: TypeAlias = Annotated[
+FiniteTimeout: TypeAlias = Annotated[
     float,
     BeforeValidator(_json_number_as_float),
-    Field(gt=0, allow_inf_nan=False),
+    Field(allow_inf_nan=False),
 ]
 BoundedWait: TypeAlias = Annotated[
     float,
@@ -272,7 +260,7 @@ class _AliasedClosedRequest(ClosedRequest):
         validate_default=True,
         frozen=True,
         validate_by_alias=True,
-        validate_by_name=True,
+        validate_by_name=False,
         serialize_by_alias=True,
     )
 
@@ -314,7 +302,7 @@ class PreservedOverrides(ClosedRequest):
         validate_default=True,
         frozen=True,
         validate_by_alias=True,
-        validate_by_name=True,
+        validate_by_name=False,
         serialize_by_alias=True,
     )
 
@@ -533,9 +521,12 @@ class ExecRequest(ClosedRequest):
         default=None,
         description="Working directory inside the container.",
     )
-    timeout: PositiveTimeout | None = Field(
+    timeout: FiniteTimeout | None = Field(
         default=None,
-        description="Finite positive timeout in seconds; omit to use the gateway default.",
+        description=(
+            "Finite timeout in seconds; zero and negative values are forwarded "
+            "as supplied; omit to use the gateway default."
+        ),
     )
     env: dict[str, str] | None = Field(
         default=None,
@@ -1000,7 +991,7 @@ def _strip_null_slurm_filters(value: object) -> object:
 class _SlurmBaseRequest(ClosedRequest):
     """Common fields for closed Slurm inspection operations."""
 
-    target: PathSegment = Field(
+    target: TargetName = Field(
         description="Physical Slurm target name."
     )
     environment: EnvironmentName | None = Field(
@@ -1179,7 +1170,7 @@ class SlurmRequest(RootModel[SlurmPayload]):
 class TargetDraftRequest(ClosedRequest):
     """Generate an offline immutable draft target from a physical partition."""
 
-    source_target: PathSegment = Field(
+    source_target: TargetName = Field(
         description="Physical config v2 Slurm source target name."
     )
     partition: NonEmptyStr = Field(
@@ -1700,7 +1691,10 @@ class FileChmodRequest(ClosedRequest):
     target: TargetName = Field(description="Physical target name or granted alias.")
     path: RemotePath = Field(description="Opaque remote path inside the container.")
     mode: ChmodMode = Field(
-        description="Octal permission string such as '644', '755' or '0755'."
+        description=(
+            "Octal permission string such as '644', '755', '0755' or '0o755'; "
+            "the gateway's files.parse_mode owns parsing."
+        )
     )
     job_id: NonEmptyStr | None = Field(
         default=None,

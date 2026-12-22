@@ -53,7 +53,9 @@ semantic versioning.
   authoritative and is not migrated); `ForwardResponse` covers gateway
   responses, persisted records and sidecars. Validation failures map to
   redacted `BoundaryError`/`FieldIssue` records with dotted field paths and
-  never echo submitted values. Backend capabilities are expressed as
+  never echo submitted values. Closed request models with aliased wire keys
+  validate only the published wire names (`validate_by_alias=True`,
+  `validate_by_name=False`). Backend capabilities are expressed as
   `typing.Protocol` contracts in `src/compute_mcp/contracts.py`.
 - All 33 MCP tools validate raw arguments once at the handler top against their
   `schemas.mcp` model before any gateway call or side effect, and publish the
@@ -72,10 +74,11 @@ semantic versioning.
   `settings.py`, `responses.py`, `records.py`), `contracts.py`,
   `validation.py` and their strict boundary tests at Python 3.11/Linux
   settings. Pyright 1.1.414 is available through the new `typecheck` optional
-  dependency group for development and CI only, and a new `typecheck` CI job on
-  Python 3.12 runs `python -m pyright`. Legacy modules, scripts and other tests
-  stay outside the strict scope until migrated (measured baseline: 3241 errors
-  in `basic` mode over 173 files).
+  dependency group for development and CI only. A new `typecheck` CI job on
+  Python 3.12 runs `python -m pyright`, and a `boundary-tests` job runs the
+  seven boundary test modules on Python 3.11, 3.12 and 3.14. Legacy modules,
+  scripts and other tests stay outside the strict scope until migrated
+  (measured baseline: 3241 errors in `basic` mode over 173 files).
 - Contributor typing guide `docs/typing.md` and boundary inventory
   `docs/boundary-inventory.md` covering schema placement, strict model rules,
   protocol conformance, validation redaction, error mapping, the strict Pyright

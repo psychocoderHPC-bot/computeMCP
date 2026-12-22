@@ -391,6 +391,43 @@ def test_override_sources_are_mutually_exclusive_and_preserve_scalars() -> None:
     ).model_dump(exclude_unset=True)
 
 
+def test_aliased_gateway_models_reject_python_field_names_on_the_wire() -> None:
+    _invalid(ManagedOverrides, {"gpus_per_node": 1})
+    _invalid(ManagedOverrides, {"cpus_per_node": 1})
+    _invalid(ManagedOverrides, {"mem_per_node": 1})
+    _invalid(TargetSharedRequest, {"set": {"gpus_per_node": 1}})
+    _invalid(
+        DraftCreateRequest,
+        {
+            "partition": "gpu",
+            "name": "rosi-long",
+            "association": {
+                "account": "project123",
+                "qos": "normal",
+                "use_site_account": True,
+            },
+        },
+    )
+    _invalid(
+        SbatchTestRequest,
+        {"queue": "short", "overrides": {"gpus_per_node": 1}},
+    )
+
+
+def test_aliased_gateway_model_schema_has_only_wire_names() -> None:
+    schema = _schema(ManagedOverrides)
+    properties = schema.get("properties")
+    assert _is_str_key_dict(properties)
+    assert set(properties.keys()) == {
+        "nodes",
+        "gpus-per-node",
+        "cpus-per-node",
+        "mem-per-node",
+        "mode",
+    }
+    assert schema.get("additionalProperties") is False
+
+
 def test_exec_coercions_and_session_timeout_semantics_match_handlers() -> None:
     parsed = ExecRequest.model_validate(
         {

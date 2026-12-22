@@ -1205,20 +1205,6 @@ def dump_record_model(model: JobRecordModel) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
-class LeasePayload(ForwardResponse):
-    """Persisted process lease used by dispatch/reservation fencing."""
-
-    host: StrictStr | None = None
-    boot_id: StrictStr | None = None
-    pid: StrictInt | None = None
-    start_ticks: StrictInt | None = None
-    lease_until: float | None = None
-    created_at: float | None = None
-    dispatch_owner: StrictStr | None = None
-    token: StrictStr | None = None
-    identity: StrictStr | None = None
-
-
 class SubmissionSidecar(ForwardResponse):
     """Known ``submission.json`` fields, carried as JSON values for compatibility."""
 

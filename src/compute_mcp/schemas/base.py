@@ -26,6 +26,8 @@ from typing import Final, TypeVar, TypedDict
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 MAX_ISSUES: Final[int] = 50
+MAX_LOC_LENGTH: Final[int] = 200
+MAX_MSG_LENGTH: Final[int] = 500
 
 _UNION_TAG_MSG_RE = re.compile(r"Input tag '")
 _SAFE_UNION_TAG_MSG = "Input is not one of the allowed variants"
@@ -116,11 +118,20 @@ def _message_embeds_value(msg: str, value: object) -> bool:
 def to_issue(
     value: object, *, loc: str, type_: str, msg: str
 ) -> FieldIssue:
-    """Build a sanitized issue, redacting the message if it embeds ``value``."""
+    """Build a bounded, sanitized issue, redacting a message embedding ``value``.
+
+    Location and message strings are truncated to :data:`MAX_LOC_LENGTH` and
+    :data:`MAX_MSG_LENGTH` characters so a caller-chosen unknown field name
+    cannot produce an unbounded error.
+    """
     safe_msg = _sanitize_message(msg, type_)
     if value is not _NO_VALUE and _message_embeds_value(safe_msg, value):
         safe_msg = _REDACTED_MSG
-    return {"loc": loc, "type": type_, "msg": safe_msg}
+    return {
+        "loc": loc[:MAX_LOC_LENGTH],
+        "type": type_,
+        "msg": safe_msg[:MAX_MSG_LENGTH],
+    }
 
 
 def field_issues(exc: ValidationError) -> list[FieldIssue]:
@@ -128,7 +139,8 @@ def field_issues(exc: ValidationError) -> list[FieldIssue]:
 
     Location components are joined with ``.`` and non-string components
     (sequence indexes, union tags) are stringified.  At most
-    :data:`MAX_ISSUES` issues are returned.
+    :data:`MAX_ISSUES` issues are returned; each location and message is
+    truncated as described in :func:`to_issue`.
     """
     details = exc.errors(
         include_url=False,
@@ -173,6 +185,8 @@ __all__ = [
     "FieldIssue",
     "ForwardResponse",
     "MAX_ISSUES",
+    "MAX_LOC_LENGTH",
+    "MAX_MSG_LENGTH",
     "ParsedTextRequest",
     "field_issues",
     "parse_closed",

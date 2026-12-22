@@ -11,9 +11,7 @@ import pytest
 from compute_mcp.bundle import CapabilitySet, SlurmOpsTransport
 from compute_mcp.config import ConfigError, ContainerConfig, TransportConfig
 from compute_mcp.contracts import (
-    ConnectionGeneration,
     ContainerRuntimeCapabilities,
-    JobId,
     JobTransport,
     MuxTransportContract,
     RecordIdentityScheduler,
@@ -21,7 +19,6 @@ from compute_mcp.contracts import (
     SchedulerContract,
     SchedulerObservationData,
     SshAliasConfig,
-    TargetId,
     TokenLookupScheduler,
     TransportCapabilityFlags,
     container_runtime_capabilities,
@@ -188,18 +185,3 @@ def test_ssh_alias_config_keys_and_proxy_jump_location() -> None:
     assert "proxy_jump" not in SshAliasConfig.__required_keys__
     transport = TransportConfig(ssh_targets=("route",), proxy_jump="jump")
     assert transport.proxy_jump == "jump"
-
-
-def test_newtypes_runtime_values_are_plain_str_and_int() -> None:
-    target_id = TargetId("target-a")
-    job_id = JobId("job-" + "a" * 32)
-    generation = ConnectionGeneration(3)
-
-    # NewType performs no runtime validation or wrapping: string and integer
-    # operations work directly on the produced values.
-    assert target_id == "target-a"
-    assert target_id.upper() == "TARGET-A"
-    assert job_id == "job-" + "a" * 32
-    assert job_id.startswith("job-")
-    assert generation == 3
-    assert generation + 1 == 4

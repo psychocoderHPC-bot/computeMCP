@@ -25,6 +25,17 @@ from .slurm_policy import PolicyError
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 _MAX_MESSAGE_ISSUES = 8
+_MAX_MESSAGE_CHARS = 1000
+_MAX_LOC_CHARS = 256
+_MAX_MSG_CHARS = 256
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
 
 
 def parse_gateway_request(
@@ -46,16 +57,23 @@ def parse_gateway_request(
 def boundary_error_message(
     exc: BoundaryError, *, max_items: int = _MAX_MESSAGE_ISSUES
 ) -> str:
-    """Render a bounded, value-free summary that names each failing field path."""
+    """Render a bounded, value-free summary that names each failing field path.
+
+    Each field path and message is truncated and the complete rendered message
+    is capped at :data:`_MAX_MESSAGE_CHARS`; submitted values are never read.
+    """
     parts: list[str] = []
     for issue in exc.issues[:max_items]:
-        loc = issue["loc"] or "<body>"
-        parts.append(f"{loc}: {issue['msg']} [{issue['type']}]")
+        loc = _truncate(issue["loc"] or "<body>", _MAX_LOC_CHARS)
+        msg = _truncate(issue["msg"], _MAX_MSG_CHARS)
+        type_name = _truncate(issue["type"], _MAX_LOC_CHARS)
+        parts.append(f"{loc}: {msg} [{type_name}]")
     remaining = len(exc.issues) - max_items
     if remaining > 0:
         parts.append(f"+{remaining} more issue(s)")
     detail = "; ".join(parts) if parts else "request validation failed"
-    return f"{exc.boundary}: invalid request ({detail})"
+    message = f"{exc.boundary}: invalid request ({detail})"
+    return _truncate(message, _MAX_MESSAGE_CHARS)
 
 
 def gateway_error_payload(exc: BoundaryError) -> dict[str, str]:

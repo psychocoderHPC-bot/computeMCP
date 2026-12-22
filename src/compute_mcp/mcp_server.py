@@ -42,7 +42,6 @@ from .slurm_cli import (
     attach_multi_node_scope,
     multi_node_scope_notice,
     parse_gateway_error_payload,
-    validate_target_selector,
 )
 from .slurm_policy import PolicyError
 from .tar_stream import TarFolderStream, TarStreamError, validate_local_root
@@ -256,71 +255,16 @@ def _local_validate(fn):
         ) from None
 
 
-# One URL path identifier: target names share the gateway's target grammar;
-# job and session ids use the safe single-segment gateway identifiers (token
-# URL-safe session ids may begin with '-' or '_').  Slashes, query markers,
-# percent escapes, whitespace, control characters and dot segments are rejected
-# before any URL is built.
-_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
+def _model_value_to_wire(value: object) -> object:
+    """Convert a validated sub-model into the builder's wire mapping.
 
-
-def _quote_path_segment(value: object, field: str = "id") -> str:
-    if (
-        not isinstance(value, str)
-        or not value
-        or value in (".", "..")
-        or not _PATH_SEGMENT_RE.fullmatch(value)
-    ):
-        raise InterfaceError(
-            "invalid_request", f"'{field}' must be a single path identifier"
-        )
-    return urllib.parse.quote(value, safe="")
-
-
-def _quote_target_segment(value: object, field: str = "target") -> str:
-    selector = validate_target_selector(value, field)
-    return urllib.parse.quote(selector, safe="")
-
-
-def _validated_target(value: object, field: str = "target") -> str:
-    return _local_validate(lambda: validate_target_selector(value, field))
-
-
-def _validated_optional_target(
-    value: object, field: str = "target"
-) -> str | None:
-    if value is None:
-        return None
-    return _validated_target(value, field)
-
-
-def _validated_optional_job_id(job_id: object) -> str | None:
-    if job_id is None:
-        return None
-    if not isinstance(job_id, str) or not job_id:
-        raise InterfaceError(
-            "invalid_request", "'job_id' must be a non-empty string"
-        )
-    return job_id
-
-
-def _optional_job_id(job_id: object) -> str | None:
-    return _local_validate(lambda: _validated_optional_job_id(job_id))
-
-
-def _reject_shared_selector(
-    field: str,
-    value: object,
-    supplied: frozenset[str],
-    *,
-    reject_present_null: bool = True,
-) -> None:
-    if value is not None or (reject_present_null and field in supplied):
-        raise InterfaceError(
-            "invalid_request",
-            f"'{field}' is not accepted for kind='shared'; shared jobs use "
-            "the pinned shared queue and default environment",
-        )
+    ``exclude_unset=True`` keeps explicit nulls and drops omitted defaults;
+    ``by_alias=True`` emits the closed wire field names.  Plain strings remain
+    unchanged for union scalar fields such as ``previous``.
+    """
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True, by_alias=True)
+    return value
 
 
 def _gateway_tool_error_from_exception(exc: BaseException) -> GatewayToolError:
@@ -782,19 +726,9 @@ def _client_from_env() -> GatewayClient:
     return GatewayClient(url, token)
 
 
-_SUPPLIED_FIELDS: ContextVar[frozenset[str]] = ContextVar(
-    "compute_mcp_supplied_fields", default=frozenset()
-)
 _CALL_ARGUMENTS: ContextVar[dict[str, object] | None] = ContextVar(
     "compute_mcp_call_arguments", default=None
 )
-
-
-def _take_supplied_fields() -> frozenset[str]:
-    """Return then clear the raw tool argument keys supplied by the caller."""
-    supplied = _SUPPLIED_FIELDS.get()
-    _SUPPLIED_FIELDS.set(frozenset())
-    return supplied
 
 
 def _take_call_arguments() -> dict[str, object]:
@@ -807,14 +741,13 @@ def _take_call_arguments() -> dict[str, object]:
 def _install_presence_tracking(
     server: MCPServer, names: tuple[str, ...]
 ) -> None:
-    """Record the caller's raw argument keys and pre-parsed values per call.
+    """Record the pre-parsed raw values per call.
 
     The MCP SDK validates arguments into a Pydantic model and passes every
     field (including unset defaults) to the tool function.  Wrapping the
-    metadata validator preserves the caller's key set so explicit JSON null is
-    forwarded instead of being collapsed into an omitted field, and keeps the
-    pre-parsed raw mapping so the authoritative schema model validates the
-    closed wire request once at the tool boundary before any gateway call.
+    metadata validator keeps the pre-parsed raw mapping so the authoritative
+    schema model validates the closed wire request once at the tool boundary
+    before any gateway call, preserving explicit JSON null against omission.
     """
     for name in names:
         tool = server._tool_manager.get_tool(name)
@@ -826,10 +759,8 @@ def _install_presence_tracking(
 
         def make_validator(orig, parser):
             def validate_arguments(arguments):
-                supplied = frozenset(arguments.keys())
                 result = orig(arguments)
                 pre_parsed = dict(parser(arguments))
-                _SUPPLIED_FIELDS.set(supplied)
                 _CALL_ARGUMENTS.set(pre_parsed)
                 return result
 
@@ -1189,7 +1120,6 @@ def build_server(client: GatewayClient) -> MCPServer:
         managed config v2 target never honor raw or nested parameters.
         """
         arguments = _take_call_arguments()
-        supplied = _take_supplied_fields()
         kind_hint = arguments.get("kind", "private")
         boundary = (
             "computeMCP_job_start kind=shared"
@@ -1201,8 +1131,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
         selector = urllib.parse.quote(request.target, safe="")
         kind = request.kind
-        supplied = supplied - {"target", "kind"}
-        raw_overrides = arguments.get("overrides")
+        # The validated model's fields_set carries explicit keys (including
+        # explicit nulls) while dropping omitted defaults.
+        supplied = frozenset(request.root.model_fields_set) - {"target", "kind"}
+        overrides = _model_value_to_wire(request.overrides)
+        # The builder keeps its own checks for its CLI callers; on the MCP
+        # boundary the closed model above is the authoritative validation.
         if kind == "shared":
             # An explicit JSON null is equivalent to omission here; the
             # closed /shared schema never carries clean_home or request_id.
@@ -1217,7 +1151,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             }
             body = _local_validate(
                 lambda: build_plan_body(
-                    overrides=raw_overrides,
+                    overrides=overrides,
                     environment=request.environment,
                     supplied=supplied,
                     preserve_overrides=True,
@@ -1226,7 +1160,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         else:
             body = _local_validate(
                 lambda: build_plan_body(
-                    overrides=raw_overrides,
+                    overrides=overrides,
                     root_mode=request.root_mode,
                     clean_home=request.clean_home,
                     queue=request.queue,
@@ -1237,15 +1171,13 @@ def build_server(client: GatewayClient) -> MCPServer:
                     command=request.command,
                     env=request.env,
                     cwd=request.cwd,
-                    workspace=arguments.get("workspace"),
+                    workspace=_model_value_to_wire(request.workspace),
                     supplied=supplied,
                     preserve_overrides=True,
                 )
             )
         requested_nodes = (
-            raw_overrides.get("nodes")
-            if isinstance(raw_overrides, dict)
-            else None
+            overrides.get("nodes") if isinstance(overrides, dict) else None
         )
         if kind == "shared":
             result = await _request_structured(
@@ -1324,7 +1256,6 @@ def build_server(client: GatewayClient) -> MCPServer:
         the gateway provides them. There is no `preset` tool argument.
         """
         arguments = _take_call_arguments()
-        supplied = _take_supplied_fields()
         kind_hint = arguments.get("kind", "private")
         boundary = (
             "computeMCP_job_preview kind=shared"
@@ -1336,8 +1267,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
         selector = urllib.parse.quote(request.target, safe="")
         kind = request.kind
-        supplied = supplied - {"target", "kind"}
-        raw_overrides = arguments.get("overrides")
+        # The validated model's fields_set carries explicit keys (including
+        # explicit nulls) while dropping omitted defaults.
+        supplied = frozenset(request.root.model_fields_set) - {"target", "kind"}
+        overrides = _model_value_to_wire(request.overrides)
+        # The builder keeps its own checks for its CLI callers; on the MCP
+        # boundary the closed model above is the authoritative validation.
         if kind == "shared":
             supplied = supplied - {
                 "run_mode",
@@ -1348,7 +1283,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             }
             body = _local_validate(
                 lambda: build_plan_body(
-                    overrides=raw_overrides,
+                    overrides=overrides,
                     clean_home=request.clean_home,
                     environment=request.environment,
                     kind=kind,
@@ -1359,7 +1294,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         else:
             body = _local_validate(
                 lambda: build_plan_body(
-                    overrides=raw_overrides,
+                    overrides=overrides,
                     root_mode=request.root_mode,
                     clean_home=request.clean_home,
                     queue=request.queue,
@@ -1370,7 +1305,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                     command=request.command,
                     env=request.env,
                     cwd=request.cwd,
-                    workspace=arguments.get("workspace"),
+                    workspace=_model_value_to_wire(request.workspace),
                     supplied=supplied,
                     preserve_overrides=True,
                 )
@@ -1379,9 +1314,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             client, "POST", f"/v1/targets/{selector}/preview", json=body
         )
         requested_nodes = (
-            raw_overrides.get("nodes")
-            if isinstance(raw_overrides, dict)
-            else None
+            overrides.get("nodes") if isinstance(overrides, dict) else None
         )
         nodes = requested_nodes
         if isinstance(result, dict):
@@ -1453,6 +1386,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_slurm",
         )
         selector = urllib.parse.quote(request.target, safe="")
+        # The builder keeps its own checks for its CLI callers; on the MCP
+        # boundary the closed model above is the authoritative validation.
         body = _local_validate(
             lambda: build_inspection_body(
                 request.operation,
@@ -1492,22 +1427,23 @@ def build_server(client: GatewayClient) -> MCPServer:
         incomplete; full operator export is a local operator command, never an
         MCP tool.
         """
-        arguments = _take_call_arguments()
         request = _parse_tool_request(
             _request_models.TargetDraftRequest,
-            arguments,
+            _take_call_arguments(),
             "computeMCP_target_draft",
         )
         selector = urllib.parse.quote(request.source_target, safe="")
+        # The builder keeps its own checks for its CLI callers; on the MCP
+        # boundary the closed model above is the authoritative validation.
         body = _local_validate(
             lambda: build_draft_body(
                 request.partition,
                 request.name,
-                overrides=arguments.get("overrides"),
+                overrides=_model_value_to_wire(request.overrides),
                 environment=request.environment,
                 walltime=request.walltime,
-                association=arguments.get("association"),
-                previous=arguments.get("previous"),
+                association=_model_value_to_wire(request.association),
+                previous=_model_value_to_wire(request.previous),
             )
         )
         result = await _request_structured(
@@ -1550,7 +1486,6 @@ def build_server(client: GatewayClient) -> MCPServer:
         the approved managed policy.
         """
         arguments = _take_call_arguments()
-        supplied = _take_supplied_fields()
         try:
             request = _parse_tool_request(
                 _request_models.JobTestRequest,
@@ -1570,14 +1505,19 @@ def build_server(client: GatewayClient) -> MCPServer:
                 ) from None
             raise
         selector = urllib.parse.quote(request.target, safe="")
+        # The validated model's fields_set carries explicit keys (including
+        # explicit nulls) while dropping omitted defaults.
+        supplied = frozenset(request.root.model_fields_set)
+        # The builder keeps its own checks for its CLI callers; on the MCP
+        # boundary the closed model above is the authoritative validation.
         body = _local_validate(
             lambda: build_sbatch_test_body(
-                draft_id=arguments.get("draft_id"),
-                revision=arguments.get("revision"),
-                queue=arguments.get("queue"),
-                environment=arguments.get("environment"),
-                walltime=arguments.get("walltime"),
-                overrides=arguments.get("overrides"),
+                draft_id=request.draft_id,
+                revision=request.revision,
+                queue=request.queue,
+                environment=request.environment,
+                walltime=request.walltime,
+                overrides=_model_value_to_wire(request.overrides),
                 supplied=supplied,
             )
         )
@@ -1614,6 +1554,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_job_diagnose",
         )
         segment = urllib.parse.quote(request.job_id, safe="")
+        # The builder keeps its own checks for its CLI callers; on the MCP
+        # boundary the closed model above is the authoritative validation.
         body = _local_validate(
             lambda: build_diagnose_body(environment=request.environment)
         )

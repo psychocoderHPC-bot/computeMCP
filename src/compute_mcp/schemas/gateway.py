@@ -91,7 +91,7 @@ class _AliasedRequest(ClosedRequest):
         validate_default=True,
         frozen=True,
         validate_by_alias=True,
-        validate_by_name=True,
+        validate_by_name=False,
         serialize_by_alias=True,
     )
 

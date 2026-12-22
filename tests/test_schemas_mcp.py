@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from typing import TypeGuard
 
@@ -13,6 +14,8 @@ from pydantic import BaseModel, ValidationError
 
 from compute_mcp.schemas.base import (
     MAX_ISSUES,
+    MAX_LOC_LENGTH,
+    MAX_MSG_LENGTH,
     BoundaryError,
     ClosedRequest,
     ForwardResponse,
@@ -25,6 +28,7 @@ from compute_mcp.schemas.base import (
 from compute_mcp.schemas.mcp import (
     AssociationSelector,
     DraftJobTestRequest,
+    DraftOverrides,
     ExecRequest,
     FileChmodRequest,
     FileDownloadRequest,
@@ -70,6 +74,7 @@ from compute_mcp.schemas.mcp import (
     StatusRequest,
     TargetDraftRequest,
     TargetsRequest,
+    TestOverrides,
     Workspace,
 )
 
@@ -301,7 +306,7 @@ def test_missing_required_and_wrong_scalar_types() -> None:
     _invalid(FileChmodRequest, {
         "target": "rosi",
         "path": "/tmp/x",
-        "mode": "999",
+        "mode": 999,
     })
 
 
@@ -351,20 +356,27 @@ def test_bool_and_numeric_string_never_satisfy_json_numeric_fields() -> None:
 
 
 def test_resource_ranges_and_finite_timeouts() -> None:
-    _invalid(ExecRequest, {
+    # The MCP exec handler forwarded any finite number; zero and negative
+    # values remain the gateway's decision.
+    assert ExecRequest.model_validate({
         "target": "rosi",
         "command": "true",
         "timeout": 0,
-    })
-    _invalid(ExecRequest, {
+    }).timeout == 0.0
+    assert ExecRequest.model_validate({
         "target": "rosi",
         "command": "true",
         "timeout": -1,
-    })
+    }).timeout == -1.0
     _invalid(ExecRequest, {
         "target": "rosi",
         "command": "true",
         "timeout": math.inf,
+    })
+    _invalid(ExecRequest, {
+        "target": "rosi",
+        "command": "true",
+        "timeout": math.nan,
     })
     _invalid(JobWaitRequest, {"job_id": "J7", "timeout": -1})
     _invalid(JobWaitRequest, {"job_id": "J7", "timeout": 86400.1})
@@ -1311,3 +1323,142 @@ def test_validation_performs_no_filesystem_or_network_io() -> None:
     })
     assert isinstance(start.root, PrivateJobStartRequest)
     assert start.root.cwd == "/definitely/missing"
+
+
+@pytest.mark.parametrize("bad_target", ["_x", "-x", "a" * 65])
+def test_slurm_and_draft_targets_enforce_target_name_grammar(
+    bad_target: str,
+) -> None:
+    _invalid(SlurmRequest, {"target": bad_target, "operation": "partitions"})
+    _invalid(
+        TargetDraftRequest,
+        {
+            "source_target": bad_target,
+            "partition": "gpu",
+            "name": "n",
+        },
+    )
+
+
+def test_target_name_upper_boundary_remains_accepted() -> None:
+    target = "a" * 64
+    slurm = SlurmRequest.model_validate({
+        "target": target,
+        "operation": "partitions",
+    })
+    assert slurm.target == target
+    draft = TargetDraftRequest.model_validate({
+        "source_target": target,
+        "partition": "gpu",
+        "name": "n",
+    })
+    assert draft.source_target == target
+
+
+def test_aliased_mcp_models_reject_python_field_names_on_the_wire() -> None:
+    _invalid(PreservedOverrides, {"gpus_per_node": 1})
+    _invalid(PreservedOverrides, {"cpus_per_node": 1})
+    _invalid(PreservedOverrides, {"mem_per_node": 1})
+    _invalid(DraftOverrides, {"gpus_per_node": 1})
+    _invalid(DraftOverrides, {"cpus_per_node": 1})
+    _invalid(TestOverrides, {"mem_per_node": 1024})
+    _invalid(
+        AssociationSelector,
+        {"account": "a", "qos": "b", "use_site_account": True},
+    )
+    _invalid(
+        AssociationSelector,
+        {"account": "a", "qos": "b", "use_site_qos": True},
+    )
+    assert PreservedOverrides.model_validate({"gpus-per-node": 1}).gpus_per_node == 1
+    assert AssociationSelector.model_validate({
+        "use-site-account": True,
+        "use-site-qos": True,
+    }).use_site_account is True
+
+
+def test_aliased_mcp_model_schemas_publish_only_wire_names() -> None:
+    expected: dict[type[BaseModel], set[str]] = {
+        PreservedOverrides: {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        },
+        DraftOverrides: {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        },
+        TestOverrides: {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        },
+        AssociationSelector: {
+            "account",
+            "qos",
+            "use-site-account",
+            "use-site-qos",
+        },
+    }
+    for model, properties in expected.items():
+        schema = _schema(model)
+        assert _keys(schema.get("properties")) == properties, model.__name__
+        assert schema.get("additionalProperties") is False, model.__name__
+
+
+@pytest.mark.parametrize("mode", ["+755", "7_5_5", "0755", "755", "0o755"])
+def test_chmod_mode_preserves_files_parse_mode_compatible_strings(
+    mode: str,
+) -> None:
+    parsed = FileChmodRequest.model_validate({
+        "target": "rosi",
+        "path": "/tmp/x",
+        "mode": mode,
+    })
+    assert parsed.mode == mode
+
+
+def test_invalid_chmod_mode_is_deferred_to_gateway_parse_mode() -> None:
+    parsed = FileChmodRequest.model_validate({
+        "target": "rosi",
+        "path": "/tmp/x",
+        "mode": "99z",
+    })
+    assert parsed.mode == "99z"
+
+
+def test_field_issues_cap_long_locations_and_messages() -> None:
+    long_field = "f" * 10_240
+    payload = {"target": "rosi", long_field: 1}
+    issues = field_issues(_invalid(StatusRequest, payload))
+    assert len(issues) <= MAX_ISSUES
+    assert all(
+        len(issue["loc"]) <= MAX_LOC_LENGTH
+        and len(issue["msg"]) <= MAX_MSG_LENGTH
+        for issue in issues
+    )
+    extra = next(issue for issue in issues if issue["type"] == "extra_forbidden")
+    assert extra["loc"] == long_field[:MAX_LOC_LENGTH]
+
+    with pytest.raises(BoundaryError) as excinfo:
+        parse_closed(StatusRequest, payload, "mcp.status")
+    rendered = str(excinfo.value)
+    assert len(rendered) < 512
+    assert long_field not in rendered
+    assert len(json.dumps(excinfo.value.issues)) < 4096
+
+    direct = to_issue(
+        "unrelated",
+        loc="L" * 1000,
+        type_="value_error",
+        msg="M" * 1000,
+    )
+    assert len(direct["loc"]) == MAX_LOC_LENGTH
+    assert len(direct["msg"]) == MAX_MSG_LENGTH
