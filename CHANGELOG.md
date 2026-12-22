@@ -8,6 +8,19 @@ semantic versioning.
 
 ### Changed
 
+- Gateway request validation now uses structured boundary models on the wired
+  routes `/v1/targets/{target}/slurm`, draft revoke and confirm, job diagnose
+  and release. Those five closed-body routes already rejected unknown keys in
+  the base commit through `_require_allowed_fields` with code `invalid_request`
+  and HTTP 400; unknown-key rejection itself existed before. The observable
+  difference for invalid requests is the `message` text, which now names the
+  offending field paths (for example `gateway.slurm: invalid request (x: Extra
+  inputs are not permitted [extra_forbidden])`), while the base messages were
+  terse strings such as `request has unknown fields` and `'max_bytes' must be
+  non-negative`; code `invalid_request` and HTTP 400 stay the same. Exec,
+  session and file routes keep ignoring unknown top-level keys and their
+  documented scalar coercions, and all documented and tested payloads were
+  verified unchanged.
 - Protected config v2 container host identity now also covers managed Docker
   jobs: the per-generation `<image-dir>/identity` directory stores a protected
   `ssh_host_ed25519_key` (`0700` directory, `0600` key, `0644` public key),
@@ -37,6 +50,49 @@ semantic versioning.
 
 ### Added
 
+- Pydantic v2 boundary validation models under `src/compute_mcp/schemas/`
+  (`base.py`, `mcp.py`, `gateway.py`, `settings.py`, `responses.py`,
+  `records.py`), with `pydantic>=2.12,<3` as a direct runtime dependency
+  (`mcp>=2,<3` already requires `pydantic>=2.12`, so this is not a new
+  resolution step). Closed, strict models cover MCP tool requests and closed
+  gateway JSON bodies; `ParsedTextRequest` with pure `parse_*` helpers covers
+  environment and CLI text settings (the TOML loader in `config.py` remains
+  authoritative and is not migrated); `ForwardResponse` is the
+  forward-compatible base pattern for persisted records and sidecars, and
+  `schemas/responses.py` models use their own local base with the same policy.
+  Validation failures map to
+  redacted `BoundaryError`/`FieldIssue` records with dotted field paths and
+  never echo submitted values. Closed request models with aliased wire keys
+  validate only the published wire names (`validate_by_alias=True`,
+  `validate_by_name=False`). Backend capabilities are expressed as
+  `typing.Protocol` contracts in `src/compute_mcp/contracts.py`.
+- All 33 MCP tools validate raw arguments once at the handler top against their
+  `schemas.mcp` model before any gateway call or side effect, and publish the
+  closed model JSON schema with `additionalProperties: false`; the MCP SDK
+  still builds its lax per-parameter argument model first. Wired gateway routes
+  validate JSON bodies before side effects: exec (before any SSH connection),
+  slurm, draft revoke and confirm, job diagnose and release, session
+  create/write/read/resize, and file write/mkdir/remove/rename/chmod. Boundary
+  tests cover model contracts, verbatim documented payloads, receiver ordering
+  and static backend conformance (`tests/test_schemas_mcp.py`,
+  `tests/test_schemas_gateway.py`, `tests/test_schemas_records.py`,
+  `tests/test_schemas_settings.py`, `tests/test_validation_boundaries.py`,
+  `tests/test_mcp_boundary.py`, `tests/test_contracts.py`).
+- Staged Pyright static checking with `pyrightconfig.json` enforcing `strict`
+  mode over the boundary schema package (`base.py`, `mcp.py`, `gateway.py`,
+  `settings.py`, `responses.py`, `records.py`), `contracts.py`,
+  `validation.py` and their strict boundary tests at Python 3.11/Linux
+  settings. Pyright 1.1.414 is available through the new `typecheck` optional
+  dependency group for development and CI only. A new `typecheck` CI job on
+  Python 3.12 runs `python -m pyright`, and a `boundary-tests` job runs the
+  seven boundary test modules on Python 3.11, 3.12 and 3.14. Legacy modules,
+  scripts and other tests stay outside the strict scope until migrated
+  (measured baseline: 3241 errors in `basic` mode over 173 files).
+- Contributor typing guide `docs/typing.md` and boundary inventory
+  `docs/boundary-inventory.md` covering schema placement, strict model rules,
+  protocol conformance, validation redaction, error mapping, the strict Pyright
+  scope, local checks, per-boundary compatibility notes and remaining migration
+  work.
 - GitHub-hosted live-stack CI on `ubuntu-24.04` (`.github/workflows/live-stack.yml`,
   `scripts/ci/live_stack/`, `tests_live/`): the matrix over Docker/Apptainer
   and host-key `off`/`secured` modes provisions a localhost SSH route, real

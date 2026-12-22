@@ -19,12 +19,20 @@ SPDX-License-Identifier = "ISC"
 path = [
     "CHANGELOG.md",
     "docs/architecture.md",
+    "docs/boundary-inventory.md",
     "docs/config-v2.md",
     "docs/slurm-managed-queues.md",
+    "docs/typing.md",
     "examples/README.md",
     "src/compute_mcp/bundles/computemcp-slurm/README.md",
     "tests/fakes/fakes.md",
 ]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "René Widera"
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = ["pyrightconfig.json"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "René Widera"
 SPDX-License-Identifier = "ISC"
