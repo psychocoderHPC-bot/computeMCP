@@ -63,6 +63,13 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "computeMCP_exec",
     "computeMCP_job_start",
     "computeMCP_job_preview",
+    "computeMCP_data_request",
+    "computeMCP_data_requests",
+    "computeMCP_data_request_status",
+    "computeMCP_data_request_cancel",
+    "computeMCP_data_list",
+    "computeMCP_data_resolve",
+    "computeMCP_data_release",
     "computeMCP_slurm",
     "computeMCP_target_draft",
     "computeMCP_job_test",
@@ -100,6 +107,17 @@ _TOOL_REQUEST_MODELS: dict[str, type[BaseModel]] = {
     "computeMCP_exec": _request_models.ExecRequest,
     "computeMCP_job_start": _request_models.JobStartRequest,
     "computeMCP_job_preview": _request_models.JobPreviewRequest,
+    "computeMCP_data_request": _request_models.DataRequestCreateRequest,
+    "computeMCP_data_requests": _request_models.DataRequestsListRequest,
+    "computeMCP_data_request_status": (
+        _request_models.DataRequestStatusRequest
+    ),
+    "computeMCP_data_request_cancel": (
+        _request_models.DataRequestCancelRequest
+    ),
+    "computeMCP_data_list": _request_models.DataListRequest,
+    "computeMCP_data_resolve": _request_models.DataResolveRequest,
+    "computeMCP_data_release": _request_models.DataReleaseRequest,
     "computeMCP_slurm": _request_models.SlurmRequest,
     "computeMCP_target_draft": _request_models.TargetDraftRequest,
     "computeMCP_job_test": _request_models.JobTestRequest,
@@ -253,6 +271,22 @@ def _local_validate(fn):
             default_code="invalid_request",
             default_message="invalid request",
         ) from None
+
+
+def _call_build_plan_body(
+    *,
+    data_handles: list[str] | None,
+    body_kwargs: dict[str, Any],
+) -> dict[str, object] | None:
+    """Call slurm_cli.build_plan_body with normalized data_handles.
+
+    Omitted/null/empty selections were already normalized to ``None`` by the
+    closed MCP model and are not forwarded, preserving the legacy body shape.
+    """
+    builder: Any = build_plan_body
+    if data_handles is not None:
+        return builder(data_handles=list(data_handles), **body_kwargs)
+    return builder(**body_kwargs)
 
 
 def _model_value_to_wire(value: object) -> object:
@@ -825,6 +859,13 @@ _TOOL_SEMANTICS: dict[str, tuple[bool, bool]] = {
     "computeMCP_exec": (False, True),
     "computeMCP_job_start": (False, False),
     "computeMCP_job_preview": (True, False),
+    "computeMCP_data_request": (False, False),
+    "computeMCP_data_requests": (True, False),
+    "computeMCP_data_request_status": (True, False),
+    "computeMCP_data_request_cancel": (False, False),
+    "computeMCP_data_list": (True, False),
+    "computeMCP_data_resolve": (True, False),
+    "computeMCP_data_release": (False, False),
     "computeMCP_slurm": (True, False),
     "computeMCP_target_draft": (False, False),
     "computeMCP_job_test": (True, False),
@@ -1093,6 +1134,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         workspace: dict[str, str] | None = None,
+        data_handles: list[str] | None = None,
     ) -> dict:
         """Start or submit a job on a target.
 
@@ -1139,8 +1181,13 @@ def build_server(client: GatewayClient) -> MCPServer:
         `workspace` mounts the target-scoped workspace at
         `/computemcp/workspace` for private interactive and headless jobs:
         `{"scope":"private"|"shared","mode":"ro"|"rw"}`. Shared scope requires
-        `shared-use`. Queues and environments hidden from this client return
-        the same not-found error as names that do not exist.
+        `shared-use`. Optional `data_handles` explicitly selects approved data
+        resource handles (`data_...`) to mount for private interactive,
+        headless and shared jobs; omitted, null or `[]` selects no additional
+        data mounts, valid handles are normalized to sorted order, and at most
+        32 unique handles are accepted. Raw paths, mount options and mode
+        overrides are not accepted here. Queues and environments hidden from
+        this client return the same not-found error as names that do not exist.
 
         The result reports route state separately from job state: for a shared
         start the response carries `route` (`open`/`absent`), `route_state`,
@@ -1165,7 +1212,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         kind = request.kind
         # The validated model's fields_set carries explicit keys (including
         # explicit nulls) while dropping omitted defaults.
-        supplied = frozenset(request.root.model_fields_set) - {"target", "kind"}
+        supplied = frozenset(request.root.model_fields_set) - {
+            "target",
+            "kind",
+            "data_handles",
+        }
         overrides = _model_value_to_wire(request.overrides)
         # The builder keeps its own checks for its CLI callers; on the MCP
         # boundary the closed model above is the authoritative validation.
@@ -1182,30 +1233,38 @@ def build_server(client: GatewayClient) -> MCPServer:
                 "workspace",
             }
             body = _local_validate(
-                lambda: build_plan_body(
-                    overrides=overrides,
-                    environment=request.environment,
-                    supplied=supplied,
-                    preserve_overrides=True,
+                lambda: _call_build_plan_body(
+                    data_handles=request.data_handles,
+                    body_kwargs={
+                        "overrides": overrides,
+                        "environment": request.environment,
+                        "supplied": supplied,
+                        "preserve_overrides": True,
+                    },
                 )
             )
         else:
             body = _local_validate(
-                lambda: build_plan_body(
-                    overrides=overrides,
-                    root_mode=request.root_mode,
-                    clean_home=request.clean_home,
-                    queue=request.queue,
-                    environment=request.environment,
-                    walltime=request.walltime,
-                    request_id=request.request_id,
-                    run_mode=request.run_mode,
-                    command=request.command,
-                    env=request.env,
-                    cwd=request.cwd,
-                    workspace=_model_value_to_wire(request.workspace),
-                    supplied=supplied,
-                    preserve_overrides=True,
+                lambda: _call_build_plan_body(
+                    data_handles=request.data_handles,
+                    body_kwargs={
+                        "overrides": overrides,
+                        "root_mode": request.root_mode,
+                        "clean_home": request.clean_home,
+                        "queue": request.queue,
+                        "environment": request.environment,
+                        "walltime": request.walltime,
+                        "request_id": request.request_id,
+                        "run_mode": request.run_mode,
+                        "command": request.command,
+                        "env": request.env,
+                        "cwd": request.cwd,
+                        "workspace": _model_value_to_wire(
+                            request.workspace
+                        ),
+                        "supplied": supplied,
+                        "preserve_overrides": True,
+                    },
                 )
             )
         requested_nodes = (
@@ -1258,6 +1317,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         workspace: dict[str, str] | None = None,
+        data_handles: list[str] | None = None,
     ) -> dict:
         """Preview a managed allocation without reserving or submitting it.
 
@@ -1272,10 +1332,14 @@ def build_server(client: GatewayClient) -> MCPServer:
         `kind` must be
         `private` or `shared`. Optional `run_mode`, `command`, `env`, `cwd`
         and `workspace` preview the headless/workspace request validation and
-        sanitized mount metadata. A preview never opens a route, allocates
-        capacity, creates a job or changes configuration. Queue-local
-        environments are resolved by the gateway policy; hidden names are
-        indistinguishable from absent ones.
+        sanitized mount metadata. Optional `data_handles` selects approved
+        data resource handles (`data_...`) for private, headless or shared
+        preview; omitted, null or `[]` selects no data mounts, valid handles
+        are normalized to sorted order, and at most 32 unique handles are
+        accepted. A preview never opens a route, allocates capacity, creates a
+        job or changes configuration. Queue-local environments are resolved by
+        the gateway policy; hidden names are indistinguishable from absent
+        ones.
 
         `target` may be a physical target name or a granted locked preset
         alias. Only private preview/submit accepts alias selectors; a shared
@@ -1301,7 +1365,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         kind = request.kind
         # The validated model's fields_set carries explicit keys (including
         # explicit nulls) while dropping omitted defaults.
-        supplied = frozenset(request.root.model_fields_set) - {"target", "kind"}
+        supplied = frozenset(request.root.model_fields_set) - {
+            "target",
+            "kind",
+            "data_handles",
+        }
         overrides = _model_value_to_wire(request.overrides)
         # The builder keeps its own checks for its CLI callers; on the MCP
         # boundary the closed model above is the authoritative validation.
@@ -1314,32 +1382,40 @@ def build_server(client: GatewayClient) -> MCPServer:
                 "workspace",
             }
             body = _local_validate(
-                lambda: build_plan_body(
-                    overrides=overrides,
-                    clean_home=request.clean_home,
-                    environment=request.environment,
-                    kind=kind,
-                    supplied=supplied,
-                    preserve_overrides=True,
+                lambda: _call_build_plan_body(
+                    data_handles=request.data_handles,
+                    body_kwargs={
+                        "overrides": overrides,
+                        "clean_home": request.clean_home,
+                        "environment": request.environment,
+                        "kind": kind,
+                        "supplied": supplied,
+                        "preserve_overrides": True,
+                    },
                 )
             )
         else:
             body = _local_validate(
-                lambda: build_plan_body(
-                    overrides=overrides,
-                    root_mode=request.root_mode,
-                    clean_home=request.clean_home,
-                    queue=request.queue,
-                    environment=request.environment,
-                    walltime=request.walltime,
-                    kind=kind,
-                    run_mode=request.run_mode,
-                    command=request.command,
-                    env=request.env,
-                    cwd=request.cwd,
-                    workspace=_model_value_to_wire(request.workspace),
-                    supplied=supplied,
-                    preserve_overrides=True,
+                lambda: _call_build_plan_body(
+                    data_handles=request.data_handles,
+                    body_kwargs={
+                        "overrides": overrides,
+                        "root_mode": request.root_mode,
+                        "clean_home": request.clean_home,
+                        "queue": request.queue,
+                        "environment": request.environment,
+                        "walltime": request.walltime,
+                        "kind": kind,
+                        "run_mode": request.run_mode,
+                        "command": request.command,
+                        "env": request.env,
+                        "cwd": request.cwd,
+                        "workspace": _model_value_to_wire(
+                            request.workspace
+                        ),
+                        "supplied": supplied,
+                        "preserve_overrides": True,
+                    },
                 )
             )
         result = await _request_structured(
@@ -1361,6 +1437,217 @@ def build_server(client: GatewayClient) -> MCPServer:
             if nodes is None:
                 nodes = result.get("nodes")
         return attach_multi_node_scope(result, nodes)
+
+    @mcp.tool()
+    async def computeMCP_data_request(
+        target: str,
+        path: str,
+        access: str,
+        reason: str,
+        label: str | None = None,
+        request_id: str | None = None,
+    ) -> dict:
+        """Request operator-approved access to a research directory.
+
+        Creates a pending request and returns promptly with the gateway's
+        request object (`request_id`, `state`, requested target/path/access,
+        reason, optional label and timestamps). It does not block waiting for
+        an operator and does not grant access on its own; tell the user to
+        have an operator approve `request_id`, then call
+        `computeMCP_data_request_status` to poll. `access` must be explicitly
+        `"ro"` or `"rw"`. `request_id` is an optional idempotency key (1..128
+        characters) distinct from the gateway-issued `dreq_...` identifier.
+        The request never probes remote files, opens a route or allocates a
+        job.
+        """
+        request = _parse_tool_request(
+            _request_models.DataRequestCreateRequest,
+            _take_call_arguments(),
+            "computeMCP_data_request",
+        )
+        payload: dict[str, object] = {
+            "target": request.target,
+            "path": request.path,
+            "access": request.access,
+            "reason": request.reason,
+        }
+        if request.label is not None:
+            payload["label"] = request.label
+        if request.request_id is not None:
+            payload["request_id"] = request.request_id
+        return await _request_structured(
+            client, "POST", "/v1/data/requests", json=payload
+        )
+
+    @mcp.tool()
+    async def computeMCP_data_requests(
+        target: str | None = None,
+        status: str = "pending",
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict:
+        """List this client's own data-directory requests.
+
+        Returns `{"items": [...], "next_cursor": ...}` where each item is the
+        gateway's public request object. `status` filters by state (`pending`
+        default, `approved`, `denied`, `cancelled` or `all`); optional `target`
+        filters by target or granted alias. Use `cursor` and `limit` (1..200)
+        for pagination. Other clients' requests are never returned.
+        """
+        request = _parse_tool_request(
+            _request_models.DataRequestsListRequest,
+            _take_call_arguments(),
+            "computeMCP_data_requests",
+        )
+        params: dict[str, object] = {"status": request.status}
+        if request.target is not None:
+            params["target"] = request.target
+        if request.cursor is not None:
+            params["cursor"] = request.cursor
+        if request.limit is not None:
+            params["limit"] = request.limit
+        return await _request_structured(
+            client, "GET", "/v1/data/requests", params=params
+        )
+
+    @mcp.tool()
+    async def computeMCP_data_request_status(request_id: str) -> dict:
+        """Inspect one of this client's data requests.
+
+        Returns the gateway's request object with current `state`, decision
+        actor/reason, requested versus approved path and access, optional
+        `resource_id`/`grant_id`, and linked grant state when approved.
+        Unknown and foreign request IDs return the same `data_not_found`
+        error.
+        """
+        request = _parse_tool_request(
+            _request_models.DataRequestStatusRequest,
+            _take_call_arguments(),
+            "computeMCP_data_request_status",
+        )
+        selector = urllib.parse.quote(request.request_id, safe="")
+        return await _request_structured(
+            client, "GET", f"/v1/data/requests/{selector}"
+        )
+
+    @mcp.tool()
+    async def computeMCP_data_request_cancel(
+        request_id: str, reason: str | None = None
+    ) -> dict:
+        """Cancel one of this client's pending data requests.
+
+        Returns the updated request object in `cancelled` state. Only pending
+        requests can be cancelled; an approved request returns
+        `request_state_conflict` and must be released with
+        `computeMCP_data_release` instead. `reason` is optional.
+        """
+        request = _parse_tool_request(
+            _request_models.DataRequestCancelRequest,
+            _take_call_arguments(),
+            "computeMCP_data_request_cancel",
+        )
+        selector = urllib.parse.quote(request.request_id, safe="")
+        body: dict[str, object] = {}
+        if request.reason is not None:
+            body["reason"] = request.reason
+        return await _request_structured(
+            client,
+            "POST",
+            f"/v1/data/requests/{selector}/cancel",
+            json=body,
+        )
+
+    @mcp.tool()
+    async def computeMCP_data_list(
+        target: str,
+        path: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict:
+        """List active data resources accessible to this client on a target.
+
+        Returns `{"items": [...], "next_cursor": ...}` where each item includes
+        the native path, container `mount_path`, effective `access`, resource
+        `handle`, `grant_id`, revisions and availability. Optional exact
+        native `path` filters the listing; use `cursor` and `limit` (1..200)
+        for pagination. A handle is a selection token, not authorization:
+        mounting still requires selecting it explicitly for a job.
+        """
+        request = _parse_tool_request(
+            _request_models.DataListRequest,
+            _take_call_arguments(),
+            "computeMCP_data_list",
+        )
+        params: dict[str, object] = {"target": request.target}
+        if request.path is not None:
+            params["path"] = request.path
+        if request.cursor is not None:
+            params["cursor"] = request.cursor
+        if request.limit is not None:
+            params["limit"] = request.limit
+        return await _request_structured(
+            client, "GET", "/v1/data/resources", params=params
+        )
+
+    @mcp.tool()
+    async def computeMCP_data_resolve(
+        target: str, path: str, access: str
+    ) -> dict:
+        """Resolve a native path beneath an approved data root.
+
+        Performs a lexical metadata lookup without reading host files. Returns
+        a match object with `matched`, `handle`, `grant_id`, `native_path`,
+        `mount_path`, `container_path`, `relative_suffix`, `access`,
+        revisions and availability; ambiguity or no match returns
+        `matched: false` with a stable `reason` and `choices`. Access must be
+        explicit `"ro"` or `"rw"`; an `"rw"` lookup cannot match a read-only
+        grant. Path matching uses component boundaries so `/input2` is not
+        under `/input`.
+        """
+        request = _parse_tool_request(
+            _request_models.DataResolveRequest,
+            _take_call_arguments(),
+            "computeMCP_data_resolve",
+        )
+        return await _request_structured(
+            client,
+            "POST",
+            "/v1/data/resolve",
+            json={
+                "target": request.target,
+                "path": request.path,
+                "access": request.access,
+            },
+        )
+
+    @mcp.tool()
+    async def computeMCP_data_release(
+        grant_id: str, reason: str | None = None
+    ) -> dict:
+        """Relinquish one of this client's own data grants.
+
+        Returns `{"grant": ..., "affected": {"queued": [...],
+        "in_flight": [...], "running": [...]}}` from the gateway. Release is
+        idempotent, never deletes data and never restarts containers; queued
+        jobs are blocked before startup while already-running jobs may retain
+        their mounts until they end. Unknown or foreign grants return
+        `data_not_found`.
+        """
+        request = _parse_tool_request(
+            _request_models.DataReleaseRequest,
+            _take_call_arguments(),
+            "computeMCP_data_release",
+        )
+        selector = urllib.parse.quote(request.grant_id, safe="")
+        body: dict[str, object] = {}
+        if request.reason is not None:
+            body["reason"] = request.reason
+        return await _request_structured(
+            client,
+            "POST",
+            f"/v1/data/grants/{selector}/revoke",
+            json=body,
+        )
 
     @mcp.tool()
     async def computeMCP_slurm(

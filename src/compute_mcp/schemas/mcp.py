@@ -47,6 +47,15 @@ from .base import ClosedRequest
 JOB_WAIT_MAX_TIMEOUT: Final[float] = 86400.0
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
 _DRAFT_ID_RE = re.compile(r"^draft-[A-Za-z0-9_-]{16,96}$")
+_DATA_HANDLE_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}$")
+_DATA_REQUEST_ID_RE = re.compile(r"^dreq_[A-Za-z0-9_-]{16,64}$")
+_DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}$")
+_MAX_DATA_HANDLES: Final[int] = 32
+_MAX_DATA_PATH_BYTES: Final[int] = 1024
+_MAX_DATA_REASON_LENGTH: Final[int] = 2000
+_MAX_DATA_LABEL_LENGTH: Final[int] = 128
+_MAX_DATA_IDEMPOTENCY_KEY_LENGTH: Final[int] = 128
+_MAX_DATA_CURSOR_LENGTH: Final[int] = 4096
 _SLURM_NULLABLE_FILTERS: Final[frozenset[str]] = frozenset(
     {"queue", "environment", "job_id", "partition", "cursor"}
 )
@@ -99,6 +108,93 @@ def _validate_session_cwd(value: str) -> str:
     return value
 
 
+def _validate_data_text(value: str, what: str, max_length: int) -> str:
+    if not value or len(value) > max_length:
+        raise ValueError(f"{what} has an invalid length")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{what} contains control characters")
+    return value
+
+
+def _validate_data_path(value: str) -> str:
+    if not value:
+        raise ValueError("path has an invalid length")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("path must be valid UTF-8") from None
+    if size > _MAX_DATA_PATH_BYTES:
+        raise ValueError(
+            f"path must be at most {_MAX_DATA_PATH_BYTES} UTF-8 bytes"
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("path contains control characters")
+    return value
+
+
+def _validate_data_reason(value: str) -> str:
+    return _validate_data_text(
+        value, "reason", _MAX_DATA_REASON_LENGTH
+    )
+
+
+def _validate_data_label(value: str) -> str:
+    return _validate_data_text(value, "label", _MAX_DATA_LABEL_LENGTH)
+
+
+def _validate_data_idempotency_key(value: str) -> str:
+    return _validate_data_text(
+        value, "request_id idempotency key", _MAX_DATA_IDEMPOTENCY_KEY_LENGTH
+    )
+
+
+def _validate_data_cursor(value: str) -> str:
+    return _validate_data_text(value, "cursor", _MAX_DATA_CURSOR_LENGTH)
+
+
+def _validate_data_request_id(value: str) -> str:
+    if not value:
+        raise ValueError("request_id must be a non-empty string")
+    if _DATA_REQUEST_ID_RE.fullmatch(value) is None:
+        raise ValueError("request_id has an invalid format")
+    return value
+
+
+def _validate_data_grant_id(value: str) -> str:
+    if not value:
+        raise ValueError("grant_id must be a non-empty string")
+    if _DATA_GRANT_ID_RE.fullmatch(value) is None:
+        raise ValueError("grant_id has an invalid format")
+    return value
+
+
+def _validate_data_handles_field(value: object) -> list[str] | None:
+    """Normalize optional job data_handles to a sorted, unique list or None."""
+    if value is None:
+        return None
+    if not _is_object_list(value):
+        raise ValueError("data_handles must be a list of strings or null")
+    if len(value) > _MAX_DATA_HANDLES:
+        raise ValueError(
+            f"data_handles accepts at most {_MAX_DATA_HANDLES} handles"
+        )
+    handles: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item:
+            raise ValueError("data handle must be a non-empty string")
+        if _DATA_HANDLE_RE.fullmatch(item) is None:
+            raise ValueError("data handle has an invalid format")
+        if item in seen:
+            raise ValueError("duplicate data handle")
+        seen.add(item)
+        handles.append(item)
+    if not handles:
+        return None
+    handles.sort()
+    return handles
+
+
 def _json_number_as_float(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError("must be a finite number")
@@ -127,6 +223,29 @@ RemotePath: TypeAlias = Annotated[str, Field(min_length=1)]
 SessionCwd: TypeAlias = Annotated[str, AfterValidator(_validate_session_cwd)]
 WalltimeDuration: TypeAlias = Annotated[
     str, AfterValidator(_validate_walltime)
+]
+DataAccess: TypeAlias = Literal["ro", "rw"]
+DataRequestStatus: TypeAlias = Literal[
+    "pending", "approved", "denied", "cancelled", "all"
+]
+DataPath: TypeAlias = Annotated[str, AfterValidator(_validate_data_path)]
+DataReason: TypeAlias = Annotated[str, AfterValidator(_validate_data_reason)]
+DataLabel: TypeAlias = Annotated[str, AfterValidator(_validate_data_label)]
+DataIdempotencyKey: TypeAlias = Annotated[
+    str, AfterValidator(_validate_data_idempotency_key)
+]
+DataCursor: TypeAlias = Annotated[
+    str, AfterValidator(_validate_data_cursor)
+]
+DataRequestId: TypeAlias = Annotated[
+    str, AfterValidator(_validate_data_request_id)
+]
+DataGrantId: TypeAlias = Annotated[
+    str, AfterValidator(_validate_data_grant_id)
+]
+DataLimit: TypeAlias = Annotated[int, Field(ge=1, le=200)]
+DataHandles: TypeAlias = Annotated[
+    list[str] | None, BeforeValidator(_validate_data_handles_field)
 ]
 # The gateway's ``files.parse_mode`` owns the octal grammar (including
 # leading ``+`` and digit underscores) and its historical 502 error mapping,
@@ -585,6 +704,130 @@ def _validate_private_run(
         raise ValueError("command, env and cwd require run_mode='headless'")
 
 
+class DataRequestCreateRequest(ClosedRequest):
+    """Create a pending operator-approved request for a research directory."""
+
+    target: TargetName = Field(
+        description="Physical target name or granted preset alias."
+    )
+    path: DataPath = Field(
+        description=(
+            "Native directory path on the target (at most 1024 UTF-8 bytes, "
+            "no control characters)."
+        )
+    )
+    access: DataAccess = Field(
+        description="Explicit requested access mode: 'ro' or 'rw'."
+    )
+    reason: DataReason = Field(
+        description="Reason for requesting access (bounded non-empty text)."
+    )
+    label: DataLabel | None = Field(
+        default=None,
+        description="Optional short label for the request.",
+    )
+    request_id: DataIdempotencyKey | None = Field(
+        default=None,
+        description=(
+            "Optional idempotency key (1..128 characters), not the issued "
+            "request identifier."
+        ),
+    )
+
+
+class DataRequestsListRequest(ClosedRequest):
+    """List this client's own data requests."""
+
+    target: TargetName | None = Field(
+        default=None,
+        description="Optional target filter.",
+    )
+    status: DataRequestStatus = Field(
+        default="pending",
+        description=(
+            "Request state filter: pending (default), approved, denied, "
+            "cancelled or all."
+        ),
+    )
+    cursor: DataCursor | None = Field(
+        default=None,
+        description="Opaque pagination cursor.",
+    )
+    limit: DataLimit | None = Field(
+        default=None,
+        description="Maximum items per page (1..200); omit for the gateway default.",
+    )
+
+
+class DataRequestStatusRequest(ClosedRequest):
+    """Inspect one of this client's data requests, including its decision."""
+
+    request_id: DataRequestId = Field(
+        description="Data request identifier returned by computeMCP_data_request."
+    )
+
+
+class DataRequestCancelRequest(ClosedRequest):
+    """Cancel one of this client's pending data requests."""
+
+    request_id: DataRequestId = Field(
+        description="Pending data request identifier."
+    )
+    reason: DataReason | None = Field(
+        default=None,
+        description="Optional cancellation reason.",
+    )
+
+
+class DataListRequest(ClosedRequest):
+    """List active data resources accessible to this client on a target."""
+
+    target: TargetName = Field(
+        description="Physical target name or granted preset alias."
+    )
+    path: DataPath | None = Field(
+        default=None,
+        description="Optional exact native path filter.",
+    )
+    cursor: DataCursor | None = Field(
+        default=None,
+        description="Opaque pagination cursor.",
+    )
+    limit: DataLimit | None = Field(
+        default=None,
+        description="Maximum items per page (1..200); omit for the gateway default.",
+    )
+
+
+class DataResolveRequest(ClosedRequest):
+    """Resolve a native path to an active data resource handle and container path."""
+
+    target: TargetName = Field(
+        description="Physical target name or granted preset alias."
+    )
+    path: DataPath = Field(
+        description=(
+            "Native path to resolve under approved roots (at most 1024 UTF-8 "
+            "bytes, no control characters)."
+        )
+    )
+    access: DataAccess = Field(
+        description="Required access mode for the path: 'ro' or 'rw'."
+    )
+
+
+class DataReleaseRequest(ClosedRequest):
+    """Relinquish one of this client's own data grants."""
+
+    grant_id: DataGrantId = Field(
+        description="Grant identifier returned by a data resource listing."
+    )
+    reason: DataReason | None = Field(
+        default=None,
+        description="Optional release reason.",
+    )
+
+
 class PrivateJobStartRequest(ClosedRequest):
     """Start or submit one private job on a target."""
 
@@ -643,6 +886,15 @@ class PrivateJobStartRequest(ClosedRequest):
         default=None,
         description="Target-scoped workspace mount for private jobs.",
     )
+    data_handles: DataHandles = Field(
+        default=None,
+        description=(
+            "Explicit data resource handles (data_...) to mount; omitted, "
+            "null or [] selects no data mounts. At most 32 unique handles; "
+            "invalid handles and duplicates are rejected and the list is "
+            "normalized to sorted order."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_run_mode_fields(self) -> Self:
@@ -679,6 +931,15 @@ class SharedJobStartRequest(ClosedRequest):
     request_id: None = Field(
         default=None,
         description="Not accepted for shared jobs; explicit null is equivalent to omission.",
+    )
+    data_handles: DataHandles = Field(
+        default=None,
+        description=(
+            "Explicit data resource handles (data_...) to mount; omitted, "
+            "null or [] selects no data mounts. At most 32 unique handles; "
+            "invalid handles and duplicates are rejected and the list is "
+            "normalized to sorted order."
+        ),
     )
 
 
@@ -806,6 +1067,10 @@ class JobStartRequest(RootModel[JobStartPayload]):
             return self.root.workspace
         return None
 
+    @property
+    def data_handles(self) -> list[str] | None:
+        return self.root.data_handles
+
 
 class PrivateJobPreviewRequest(ClosedRequest):
     """Preview one private managed allocation without submitting it."""
@@ -861,6 +1126,15 @@ class PrivateJobPreviewRequest(ClosedRequest):
         default=None,
         description="Target-scoped workspace mount for private jobs.",
     )
+    data_handles: DataHandles = Field(
+        default=None,
+        description=(
+            "Explicit data resource handles (data_...) to mount; omitted, "
+            "null or [] selects no data mounts. At most 32 unique handles; "
+            "invalid handles and duplicates are rejected and the list is "
+            "normalized to sorted order."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_run_mode_fields(self) -> Self:
@@ -893,6 +1167,15 @@ class SharedJobPreviewRequest(ClosedRequest):
     clean_home: None = Field(
         default=None,
         description="Not accepted for shared jobs; explicit null is equivalent to omission.",
+    )
+    data_handles: DataHandles = Field(
+        default=None,
+        description=(
+            "Explicit data resource handles (data_...) to mount; omitted, "
+            "null or [] selects no data mounts. At most 32 unique handles; "
+            "invalid handles and duplicates are rejected and the list is "
+            "normalized to sorted order."
+        ),
     )
 
 
@@ -995,6 +1278,10 @@ class JobPreviewRequest(RootModel[JobPreviewPayload]):
         if isinstance(self.root, PrivateJobPreviewRequest):
             return self.root.workspace
         return None
+
+    @property
+    def data_handles(self) -> list[str] | None:
+        return self.root.data_handles
 
 
 def _strip_null_slurm_filters(value: object) -> object:
@@ -1739,6 +2026,21 @@ class FileChmodRequest(ClosedRequest):
 
 __all__ = [
     "AssociationSelector",
+    "DataGrantId",
+    "DataHandles",
+    "DataLabel",
+    "DataLimit",
+    "DataListRequest",
+    "DataPath",
+    "DataReason",
+    "DataReleaseRequest",
+    "DataRequestCancelRequest",
+    "DataRequestCreateRequest",
+    "DataRequestId",
+    "DataRequestStatus",
+    "DataRequestStatusRequest",
+    "DataRequestsListRequest",
+    "DataResolveRequest",
     "DraftJobTestRequest",
     "DraftOverrides",
     "ExecRequest",

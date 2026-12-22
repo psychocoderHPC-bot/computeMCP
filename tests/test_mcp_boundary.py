@@ -672,6 +672,7 @@ _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "env",
                 "cwd",
                 "workspace",
+                "data_handles",
             }
         ),
     ),
@@ -691,8 +692,37 @@ _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "env",
                 "cwd",
                 "workspace",
+                "data_handles",
             }
         ),
+    ),
+    "computeMCP_data_request": (
+        frozenset({"target", "path", "access", "reason"}),
+        frozenset({"label", "request_id"}),
+    ),
+    "computeMCP_data_requests": (
+        frozenset(),
+        frozenset({"target", "status", "cursor", "limit"}),
+    ),
+    "computeMCP_data_request_status": (
+        frozenset({"request_id"}),
+        frozenset(),
+    ),
+    "computeMCP_data_request_cancel": (
+        frozenset({"request_id"}),
+        frozenset({"reason"}),
+    ),
+    "computeMCP_data_list": (
+        frozenset({"target"}),
+        frozenset({"path", "cursor", "limit"}),
+    ),
+    "computeMCP_data_resolve": (
+        frozenset({"target", "path", "access"}),
+        frozenset(),
+    ),
+    "computeMCP_data_release": (
+        frozenset({"grant_id"}),
+        frozenset({"reason"}),
     ),
     "computeMCP_slurm": (
         frozenset({"target", "operation"}),
