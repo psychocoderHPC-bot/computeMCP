@@ -1472,3 +1472,38 @@ async def test_data_audit_entries_exclude_tokens(tmp_path, caplog):
         assert rid in text
     finally:
         await close_gateway(gw, client)
+
+
+async def test_baseline_submit_keeps_legacy_reserve_intent_hook_signature(tmp_path):
+    """Regression: hooks wrapping the historical 5-kwarg reserve_intent signature."""
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        store = gw._ensure_jobs().store
+        original = store.reserve_intent
+        calls = {"count": 0}
+
+        def hooked(snapshot, request, plan, *, now=None, settings_factory=None):
+            calls["count"] += 1
+            return original(
+                snapshot,
+                request,
+                plan,
+                now=now,
+                settings_factory=settings_factory,
+            )
+
+        store.reserve_intent = hooked
+        response = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "legacy-hook",
+            },
+        )
+        assert response.status == 200, await response.text()
+        assert calls["count"] == 1
+        assert not transport.submit_calls[0].get("data_mounts")
+    finally:
+        await close_gateway(gw, client)

@@ -8621,14 +8621,21 @@ class JobManager:
         request_id = getattr(request, "request_id", None)
         # Store admission takes the pool/job locks and scans the durable
         # registry; keep that blocking work off the event loop.
+        reserve_kwargs: dict[str, Any] = {
+            "now": self._now(),
+            "settings_factory": settings_factory,
+        }
+        # Keep the historical reserve_intent signature for jobs without data
+        # evidence (existing wrappers/hooks may only accept the original
+        # keyword set).
+        if data_audience_grants is not None:
+            reserve_kwargs["data_audience_grants"] = data_audience_grants
         admission = await asyncio.to_thread(
             self.store.reserve_intent,
             snapshot,
             request,
             plan,
-            now=self._now(),
-            settings_factory=settings_factory,
-            data_audience_grants=data_audience_grants,
+            **reserve_kwargs,
         )
         if admission.status == ADMISSION_REPLAY:
             if admission.record is None:  # pragma: no cover - defensive

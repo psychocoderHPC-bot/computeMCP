@@ -2933,10 +2933,11 @@ class Gateway:
                 raise PolicyError(
                     "plan_invalid", "resolved data plan does not match authorization"
                 )
-            self._data_evidence_by_digest[authorized.digest] = tuple(
-                item.model_dump(mode="json")
-                for item in authorized.audience_grants
-            )
+            if authorized.audience_grants:
+                self._data_evidence_by_digest[authorized.digest] = tuple(
+                    item.model_dump(mode="json")
+                    for item in authorized.audience_grants
+                )
             request = request_with_plan
         return plan, request, effective_request, snapshot, resolution
 
