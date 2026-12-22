@@ -1364,6 +1364,8 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
             "CANCEL",
             "ATTACH",
             "DETACH",
+            "DATA_PROBE",
+            "DATA_ACTIVATE",
         }
     )
     assert set(manifest.files) == set(files)

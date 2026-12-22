@@ -300,6 +300,23 @@ else
 fi
 rm -f "$READY" 2>/dev/null || true
 
+# Data-directory activation gate.  Jobs submitted with a nonempty data
+# selection have a validated mount plan written to ``$STATE/data-plan.json`` by
+# the trusted provisioning helper.  On the allocated compute node the deployed
+# container helper validates sources, publishes the bounded activation request,
+# waits for the one-use gateway decision, consumes it and re-validates sources
+# before any build, container start or user command.  Jobs without a plan file
+# keep the unchanged baseline startup path.
+DATA_PLAN_FILE="$STATE/data-plan.json"
+if [ -e "$DATA_PLAN_FILE" ] || [ -L "$DATA_PLAN_FILE" ]; then
+    bash "$CONTAINER_SCRIPT" data-gate "$STATE" "$DATA_PLAN_FILE" \
+        "${COMPUTEMCP_JOB_ID:-}" "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" \
+        "${COMPUTEMCP_SYSTEM:-}" "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-600}"
+    export COMPUTEMCP_DATA_PLAN_FILE="$DATA_PLAN_FILE"
+else
+    unset COMPUTEMCP_DATA_PLAN_FILE
+fi
+
 # True when this node already has the runtime artifact a compute-node build
 # would create.  Apptainer tracks its sandbox template directory; Docker
 # containers live in the daemon and never create COMPUTEMCP_SANDBOX_DIR, so

@@ -16,7 +16,7 @@ and starts the container directly on the route node.
 | File | Role |
 | --- | --- |
 | `computemcp-provision.sh` | Login-node entry point: `prepare`, `submit`, `observe`, `attach`, `cancel`, `detach`, `stop`, `shell`, `status` (no synchronous `provision`, `teardown` or `close` actions) |
-| `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker` |
+| `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker`; also hosts the fixed internal `data-gate` action called by the batch script before runtime startup |
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy (protocol 3, minimum 3; typed operations including `ATTACH`/`DETACH`); dials the relay registered for a `job_id` |
@@ -312,6 +312,112 @@ directory at mode 0700, and `computemcp-job.sh` calls
 render `--output`/`--error` into `slurm-%j.out`/`slurm-%j.err` under the
 protected job state directory; `OBSERVE` with `include_logs=true` returns
 bounded sanitized tails plus the `result.json` summary for `job_logs`.
+
+## Data-directory mounts and activation gate
+
+The bundle advertises the `data_mounts_v1` capability. A managed Slurm job
+submitted with a nonempty `data_handles` selection carries a validated mount
+plan in the `SUBMIT` `data_mounts` field. The provisioning helper writes
+`<job_state_dir>/data-plan.json` atomically at mode 0600 before `sbatch`;
+requests with no data selection have no plan file and keep the baseline
+startup path. For a data-enabled Docker interactive job with
+`build-location = login`, the login-side `prepare` stage builds only the
+derived image (`prepare-run`) and defers container creation and data mounts to
+the compute node after the activation gate in `computemcp-job.sh`.
+`COMPUTEMCP_DEPLOYMENT_GENERATION` and `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT`
+are validated and carried through the per-job settings file when present.
+Jobs without a data selection keep the existing login-side container build
+and configure behavior.
+
+**Compute-node activation protocol.** `computemcp-job.sh` checks for
+`<job_state_dir>/data-plan.json` after state/lock setup and before any
+container runtime build, start, headless run or user command. When the file is
+present it calls the fixed internal `computemcp-container.sh data-gate` action
+with the managed job state path as its only state argument; the action is
+dispatched before any runtime prerequisite and rejects a wrong argument count,
+a state directory outside `<storage-root>/<target>/state/jobs/<job_id>`, a
+mismatched `COMPUTEMCP_SYSTEM`, a plan path outside that state directory or an
+unsafe state directory before running its embedded validator. The validator
+strictly checks the plan (bounded size, at most 32 mounts,
+sorted unique handles, unique/non-overlapping destinations, `ro`/`rw`, safe
+absolute paths without control characters, `.`/`..`, duplicate separators,
+`,` or `:`, and a `sha256:<64hex>` plan digest), validates every source on the
+allocated compute node, writes
+`<job_state_dir>/data-activation-request.json` atomically at mode 0600 with
+`job_id` (`COMPUTEMCP_JOB_ID`), `deployment_generation`
+(`COMPUTEMCP_DEPLOYMENT_GENERATION`), a random `nonce`, `plan_digest`,
+`target` (`COMPUTEMCP_SYSTEM`), `shared`, `handles` and `requested_at`, then
+polls `<job_state_dir>/data-activation-decision.json`. The decision must carry
+the exact `job_id`, `deployment_generation`, `nonce` and `plan_digest`, have
+`allowed: true` and a live `expires_at`. The wait is bounded by
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s).
+A denied, expired, malformed, mismatched or timed-out decision exits nonzero
+before any container runtime or user command. An accepted decision is consumed
+atomically (rename + inode check + unlink) before continuing; the source
+directories are validated again immediately before the runtime starts. The
+gateway observes the request through `OBSERVE` and answers through the typed
+`DATA_ACTIVATE` helper operation.
+
+**Source checks on the compute node.** Every source must exist, be a real
+directory (not a symlink, file or missing path), have `realpath` equal to the
+planned native path, be readable (`R_OK`), and have an ancestor chain whose
+components are not symlinks and not group/world writable unless root-owned
+sticky. The source root itself may be a group-owned or group-writable research
+directory; workspace owner-only restrictions do not apply to data sources. A
+source with nested mountpoints (strictly below the source in
+`/proc/self/mountinfo`, with octal escapes decoded) is rejected. The helper
+never creates a missing source directory. This is a point-in-time check of
+mutable shared HPC storage, not a race-free guarantee against another writer
+replacing a path component; the trusted ancestry check narrows that window but
+cannot remove it. Paths remain mutable live directories, not snapshots.
+
+**Runtime argv and destination validation.** `computemcp-job.sh` exports the
+validated plan path as `COMPUTEMCP_DATA_PLAN_FILE` to
+`computemcp-container.sh` for interactive start and headless paths. Container
+startup revalidates the plan, sources and destinations immediately before
+constructing argv arrays. Destinations must be safe absolute paths and must
+not overlap `/root`, `/home/<container_user>`, `/computemcp`,
+`/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
+`/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/run`,
+`/tmp`, `/boot`, `/var`, `/opt` or the managed home. Overlapping or duplicate
+destinations are rejected, as are selected sources overlapping each other or
+the home/workspace binds in contradictory modes (a read-only mount is not
+weakened by an overlapping read-write bind). A destination that already exists
+as a symlink, file, symlink ancestor or non-empty directory in the image or
+sandbox fails closed with `mount_path_conflict`. Docker images are inspected
+with a bounded `docker run --rm --network none --entrypoint /bin/sh` check;
+Apptainer sandbox trees are checked directly and clean SIFs with a bounded
+`apptainer exec` check. The helper never auto-relocates a conflicting
+destination.
+
+The runtime argv is built as arrays, preserving spaces in paths without shell
+splitting or `eval`:
+
+```sh
+# Docker: --mount never auto-creates a missing source; rw omits readonly.
+docker create --mount "type=bind,src=/project/plasma/input,dst=/project/plasma/input,readonly" ...
+docker create --mount "type=bind,src=/project/plasma/output,dst=/project/plasma/output" ...
+# Apptainer: ro adds the :ro suffix; rw has no suffix.
+apptainer instance start --no-mount "home,cwd,hostfs,bind-paths" \
+  --bind "/project/plasma/input:/project/plasma/input:ro" \
+  --bind "/project/plasma/output:/project/plasma/output" ...
+```
+
+Read-only access is enforced by the runtime bind (`readonly` for Docker,
+`:ro` for Apptainer), not only by API checks. Apptainer data-enabled starts and
+headless runs keep `--no-mount "home,cwd,hostfs,bind-paths"` and `--cleanenv`
+where present; inherited `APPTAINER_BIND`, `APPTAINER_BINDPATH`,
+`SINGULARITY_BIND` and `SINGULARITY_BINDPATH` are stripped before any
+Apptainer invocation, while required home, GPU, `/run`, `/tmp` and runtime
+mounts stay in place. No `nosymfollow` option or extra bind environment is
+added; ordinary symlinks inside the dataset keep their container-visible
+semantics.
+
+**Headless working directory.** `computemcp-container.sh run` accepts a
+headless `cwd` equal to or beneath `/home/<container_user>`,
+`/computemcp/workspace` (when a workspace is mounted), or any selected data
+mount destination, using component-boundary checks. Other host paths and `..`
+remain rejected. Mount validation completes before the user command executes.
 
 Homes live outside `D`.  When the target `home_base` is unset, the environment
 home base is the disjoint sibling

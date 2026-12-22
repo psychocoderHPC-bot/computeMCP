@@ -1612,6 +1612,107 @@ def test_slurm_mode_settings_roundtrip_preserves_hook(tmp_path, stubs):
         teardown()
 
 
+def test_slurm_settings_roundtrip_data_activation_keys(tmp_path, stubs):
+    """write_settings transports the data-activation settings when present."""
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmgen", container_port
+    )
+    env["COMPUTEMCP_DEPLOYMENT_GENERATION"] = "42"
+    env["COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"] = "600"
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        settings = state_dir / "srun-slurmgen.settings"
+        assert settings.exists()
+        check = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"source {settings}; printf '%s|%s' "
+                '"$COMPUTEMCP_DEPLOYMENT_GENERATION" '
+                '"$COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert check.returncode == 0, check.stderr
+        assert check.stdout == "42|600"
+    finally:
+        _cleanup()
+
+
+def test_slurm_settings_omits_data_activation_keys_when_unset(tmp_path, stubs):
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmnoactivation", container_port
+    )
+    env.pop("COMPUTEMCP_DEPLOYMENT_GENERATION", None)
+    env.pop("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", None)
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        settings = state_dir / "srun-slurmnoactivation.settings"
+        text = settings.read_text()
+        assert "COMPUTEMCP_DEPLOYMENT_GENERATION" not in text
+        assert "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" not in text
+    finally:
+        _cleanup()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "-1"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "abc"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "1; touch /tmp/injected"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "1000000000000"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", ""),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "0"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "3601"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "abc"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "1; touch /tmp/injected"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", ""),
+    ],
+)
+def test_slurm_settings_rejects_unsafe_data_activation_values(
+    tmp_path, stubs, variable, value
+):
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmbadactivation", container_port
+    )
+    env[variable] = value
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        assert "Invalid COMPUTEMCP_" in result.stderr
+        assert not (state_dir / "srun-slurmbadactivation.settings").exists()
+    finally:
+        _cleanup()
+
+
+def test_prepare_defers_docker_container_creation_for_data_jobs(tmp_path, stubs):
+    """A data-enabled prepare builds the image but never creates the container."""
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmdefer", container_port
+    )
+    env["COMPUTEMCP_DEFER_DOCKER_CONTAINER"] = "1"
+    docker_log = workdir / "docker.log"
+    docker_state = workdir / "dockerstate"
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        assert (state_dir / "srun-slurmdefer.settings").exists()
+        log = docker_log.read_text(encoding="utf-8")
+        assert "docker build --build-arg" in log, log
+        assert "\ndocker create" not in log and not log.startswith("docker create"), log
+        assert not list(docker_state.glob("ctr-*")), list(docker_state.iterdir())
+    finally:
+        _cleanup()
+
+
 # --- Build location: login vs compute node ---------------------------------
 
 
@@ -6456,6 +6557,8 @@ def test_slurm_ops_helper_is_python38_compatible_and_fixed_interface():
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     ]
     assert "EXEC" not in payload["operations"]
 

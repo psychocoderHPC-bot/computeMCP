@@ -58,6 +58,8 @@ TYPED_OPERATIONS = frozenset(
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     )
 )
 RELAY_STREAM_KIND = "relay"

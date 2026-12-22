@@ -34,9 +34,10 @@ import shlex
 import stat as stat_module
 import subprocess
 import types
+import unicodedata
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 import asyncssh
 
@@ -96,7 +97,11 @@ TYPED_HELPER_OPERATIONS = (
     "CANCEL",
     "ATTACH",
     "DETACH",
+    "DATA_PROBE",
+    "DATA_ACTIVATE",
 )
+#: Additive manifest/helper capability flag for structured data-directory mounts.
+DATA_MOUNTS_CAPABILITY = "data_mounts_v1"
 HELPER_PROTOCOL_VERSION = 1
 #: Hard bounds applied before buffering/sending one helper JSON frame.
 MAX_HELPER_REQUEST_BYTES = 65536
@@ -204,6 +209,8 @@ FEATURE_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_WORKSPACE_SCOPE",
         "COMPUTEMCP_RUN_MODE",
         "COMPUTEMCP_RUN_PAYLOAD",
+        "COMPUTEMCP_DEPLOYMENT_GENERATION",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
     }
 )
 MANAGED_SETTINGS_ALLOWED_KEYS = (
@@ -1474,6 +1481,7 @@ class BundleManifest:
     build_manifest_v2: bool = False
     headless_jobs_v1: bool = False
     target_workspace_v1: bool = False
+    data_mounts_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1700,6 +1708,7 @@ def _parse_manifest_mapping(
 
     headless_jobs_v1 = _optional_deployed_bool("headless_jobs_v1")
     target_workspace_v1 = _optional_deployed_bool("target_workspace_v1")
+    data_mounts_v1 = _optional_deployed_bool(DATA_MOUNTS_CAPABILITY)
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1741,6 +1750,7 @@ def _parse_manifest_mapping(
         "build_manifest_v2",
         "headless_jobs_v1",
         "target_workspace_v1",
+        DATA_MOUNTS_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1769,6 +1779,7 @@ def _parse_manifest_mapping(
         build_manifest_v2=build_manifest_v2,
         headless_jobs_v1=headless_jobs_v1,
         target_workspace_v1=target_workspace_v1,
+        data_mounts_v1=data_mounts_v1,
         parser_versions=parser_versions,
     )
 
@@ -2532,6 +2543,15 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\Z")
 _SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}\Z")
 _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}\Z")
+_DATA_ID_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}\Z")
+_DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}\Z")
+_DATA_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+_DATA_MAX_HANDLES = 32
+_DATA_MAX_REVISION = 2**31 - 1
+_DATA_NONCE_MAX = 256
+_DATA_TARGET_MAX = 256
+_DATA_REASON_MAX = 128
+_DATA_PATH_MAX_BYTES = 1024
 INSPECT_KINDS = frozenset(
     {
         "partitions",
@@ -2641,6 +2661,37 @@ class LifecycleRequest:
     # Additive headless log read request on OBSERVE (bounded tail of Slurm
     # stdout/stderr and result.json from the protected job state directory).
     include_logs: bool = False
+    # Additive OBSERVE request to project a pending data-activation request
+    # from the protected job state directory (requires settings_path).
+    include_data_activation: bool = False
+    # Additive SUBMIT structured data-mount plan (only with data_mounts_v1).
+    data_mounts: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class DataProbeRequest:
+    """Typed DATA_PROBE request (route/login-node directory probe)."""
+
+    request_id: str
+    target_path: str = ""
+    op: str = "DATA_PROBE"
+
+
+@dataclass(frozen=True)
+class DataActivateRequest:
+    """Typed DATA_ACTIVATE request (one-use startup activation decision)."""
+
+    request_id: str
+    job_id: str = ""
+    deployment_generation: int = 0
+    nonce: str = ""
+    plan_digest: str = ""
+    allowed: bool = False
+    reason_code: str | None = None
+    issued_at: float = 0.0
+    expires_at: float = 0.0
+    settings_path: str = ""
+    op: str = "DATA_ACTIVATE"
 
 
 @dataclass(frozen=True)
@@ -2692,6 +2743,7 @@ class CapabilitySet:
     build_manifest_v2: bool = False
     headless_jobs_v1: bool = False
     target_workspace_v1: bool = False
+    data_mounts_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -2729,6 +2781,7 @@ class CapabilitySet:
             "build_manifest_v2": self.build_manifest_v2,
             "headless_jobs_v1": self.headless_jobs_v1,
             "target_workspace_v1": self.target_workspace_v1,
+            "data_mounts_v1": self.data_mounts_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -3120,6 +3173,15 @@ def _validate_managed_binding_fields(
         _validate_managed_path_bundle(storage_root, "invalid_settings")
         if state_dir != f"{storage_root}/{system}/state/jobs/{managed_job_id}":
             raise _RequestRejected("settings_path_mismatch")
+    generation = parsed.get("COMPUTEMCP_DEPLOYMENT_GENERATION")
+    if generation is not None and not re.match(r"^[0-9]{1,12}\Z", generation):
+        raise _RequestRejected("invalid_settings")
+    activation_timeout = parsed.get("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT")
+    if activation_timeout is not None:
+        if not re.match(r"^[0-9]{1,5}\Z", activation_timeout):
+            raise _RequestRejected("invalid_settings")
+        if not 1 <= int(activation_timeout) <= 3600:
+            raise _RequestRejected("invalid_settings")
     _validate_v2_settings_dict(parsed)
     return parsed, path
 
@@ -3163,6 +3225,276 @@ def _argv_option_values(argv: list[str], name: str) -> list[str | None]:
     return found
 
 
+def _data_text_control_free(value: object, max_length: int) -> bool:
+    if not isinstance(value, str) or not value or len(value) > max_length:
+        return False
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            return False
+        if unicodedata.category(ch) == "Cc":
+            return False
+    return True
+
+
+def _validate_data_path_bundle(value: object, code: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise _RequestRejected(code)
+    if value[0] == "-" or value[0].isspace():
+        raise _RequestRejected(code)
+    if len(value) > _DATA_PATH_MAX_BYTES * 4:
+        raise _RequestRejected(code)
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cc":
+            raise _RequestRejected(code)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _RequestRejected(code) from None
+    if len(encoded) > _DATA_PATH_MAX_BYTES:
+        raise _RequestRejected(code)
+    if not value.startswith("/"):
+        raise _RequestRejected(code)
+    if "//" in value:
+        raise _RequestRejected(code)
+    if "," in value or ":" in value:
+        raise _RequestRejected(code)
+    if value == "/":
+        raise _RequestRejected(code)
+    if value.endswith("/"):
+        value = value[:-1]
+    if "//" in value:
+        raise _RequestRejected(code)
+    components = value[1:].split("/")
+    if any(part in ("", ".", "..") for part in components):
+        raise _RequestRejected(code)
+    return value
+
+
+def _validate_data_identifier_bundle(
+    value: object, pattern: re.Pattern[str], code: str
+) -> str:
+    if not isinstance(value, str) or not pattern.match(value):
+        raise _RequestRejected(code)
+    return value
+
+
+def _validate_data_mounts_bundle(value: object) -> dict[str, object]:
+    """Validate the bounded structured SUBMIT ``data_mounts`` object."""
+    if not isinstance(value, Mapping):
+        raise _RequestRejected("invalid_data_mounts")
+    keys = set(value)
+    allowed = {"plan_digest", "shared", "mounts"}
+    if keys - allowed:
+        raise _RequestRejected("unknown_field")
+    if keys != allowed:
+        raise _RequestRejected("invalid_data_mounts")
+    plan_digest = value.get("plan_digest")
+    if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(
+        plan_digest
+    ):
+        raise _RequestRejected("invalid_data_mounts")
+    shared = value.get("shared")
+    if type(shared) is not bool:
+        raise _RequestRejected("invalid_data_mounts")
+    raw_mounts = value.get("mounts")
+    if not isinstance(raw_mounts, (list, tuple)):
+        raise _RequestRejected("invalid_data_mounts")
+    if not 1 <= len(raw_mounts) <= _DATA_MAX_HANDLES:
+        raise _RequestRejected("invalid_data_mounts")
+    mounts: list[dict[str, object]] = []
+    previous_handle: str | None = None
+    destinations: list[str] = []
+    mount_keys = {
+        "handle",
+        "grant_id",
+        "native_path",
+        "mount_path",
+        "access",
+        "resource_revision",
+        "grant_revision",
+    }
+    for item in raw_mounts:
+        if not isinstance(item, Mapping):
+            raise _RequestRejected("invalid_data_mounts")
+        item_keys = set(item)
+        if item_keys - mount_keys:
+            raise _RequestRejected("unknown_field")
+        if item_keys != mount_keys:
+            raise _RequestRejected("invalid_data_mounts")
+        handle = _validate_data_identifier_bundle(
+            item.get("handle"), _DATA_ID_RE, "invalid_data_mounts"
+        )
+        grant_id = _validate_data_identifier_bundle(
+            item.get("grant_id"), _DATA_GRANT_ID_RE, "invalid_data_mounts"
+        )
+        if previous_handle is not None and handle <= previous_handle:
+            raise _RequestRejected("invalid_data_mounts")
+        previous_handle = handle
+        native_path = _validate_data_path_bundle(
+            item.get("native_path"), "invalid_data_mounts"
+        )
+        mount_path = _validate_data_path_bundle(
+            item.get("mount_path"), "invalid_data_mounts"
+        )
+        for existing in destinations:
+            if (
+                mount_path == existing
+                or mount_path.startswith(existing + "/")
+                or existing.startswith(mount_path + "/")
+            ):
+                raise _RequestRejected("invalid_data_mounts")
+        destinations.append(mount_path)
+        access = item.get("access")
+        if access not in ("ro", "rw"):
+            raise _RequestRejected("invalid_data_mounts")
+        resource_revision = item.get("resource_revision")
+        grant_revision = item.get("grant_revision")
+        for revision in (resource_revision, grant_revision):
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or not 1 <= revision <= _DATA_MAX_REVISION
+            ):
+                raise _RequestRejected("invalid_data_mounts")
+        mounts.append(
+            {
+                "handle": handle,
+                "grant_id": grant_id,
+                "native_path": native_path,
+                "mount_path": mount_path,
+                "access": access,
+                "resource_revision": resource_revision,
+                "grant_revision": grant_revision,
+            }
+        )
+    return {
+        "plan_digest": plan_digest,
+        "shared": shared,
+        "mounts": mounts,
+    }
+
+
+def _validate_job_state_settings_path_bundle(
+    value: object, job_id: object
+) -> str:
+    path = _validate_managed_path_bundle(value, "invalid_settings_path")
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        raise _RequestRejected("invalid_managed_job_id")
+    parts = path.split("/")
+    if (
+        len(parts) < 5
+        or parts[-2] != job_id
+        or parts[-3] != "jobs"
+        or parts[-4] != "state"
+        or not re.match(
+            r"^srun-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.settings\Z",
+            parts[-1],
+        )
+    ):
+        raise _RequestRejected("invalid_settings_path")
+    return path
+
+
+def _validate_data_nonce_bundle(value: object) -> str:
+    if not _data_text_control_free(value, _DATA_NONCE_MAX):
+        raise _RequestRejected("invalid_data_activation")
+    return value  # type: ignore[return-value]
+
+
+def _validate_data_reason_code_bundle(value: object) -> str | None:
+    if value is None:
+        return None
+    if not _data_text_control_free(value, _DATA_REASON_MAX):
+        raise _RequestRejected("invalid_data_activation")
+    return value  # type: ignore[return-value]
+
+
+def _build_data_probe_payload(
+    request: DataProbeRequest, manifest: BundleManifest
+) -> dict[str, object]:
+    if not isinstance(request.request_id, str) or not _REQUEST_ID_RE.match(
+        request.request_id
+    ):
+        raise _RequestRejected("invalid_request_id")
+    if request.op != "DATA_PROBE":
+        raise _RequestRejected("unsupported_operation", status="unsupported")
+    if not manifest.data_mounts_v1:
+        raise _RequestRejected("data_capability_missing", status="unsupported")
+    target_path = _validate_data_path_bundle(
+        request.target_path, "invalid_target_path"
+    )
+    return {
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "request_id": request.request_id,
+        "op": "DATA_PROBE",
+        "target_path": target_path,
+    }
+
+
+def _build_data_activate_payload(
+    request: DataActivateRequest, manifest: BundleManifest
+) -> dict[str, object]:
+    if not isinstance(request.request_id, str) or not _REQUEST_ID_RE.match(
+        request.request_id
+    ):
+        raise _RequestRejected("invalid_request_id")
+    if request.op != "DATA_ACTIVATE":
+        raise _RequestRejected("unsupported_operation", status="unsupported")
+    if not manifest.data_mounts_v1:
+        raise _RequestRejected("data_capability_missing", status="unsupported")
+    job_id = request.job_id
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        raise _RequestRejected("invalid_managed_job_id")
+    generation = request.deployment_generation
+    if (
+        isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or not 0 <= generation <= _DATA_MAX_REVISION
+    ):
+        raise _RequestRejected("invalid_data_activation")
+    nonce = _validate_data_nonce_bundle(request.nonce)
+    plan_digest = request.plan_digest
+    if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(
+        plan_digest
+    ):
+        raise _RequestRejected("invalid_data_activation")
+    allowed = request.allowed
+    if type(allowed) is not bool:
+        raise _RequestRejected("invalid_data_activation")
+    reason_code = _validate_data_reason_code_bundle(request.reason_code)
+    if allowed and reason_code is not None:
+        raise _RequestRejected("invalid_data_activation")
+    issued_at = request.issued_at
+    expires_at = request.expires_at
+    for timestamp in (issued_at, expires_at):
+        if (
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, (int, float))
+            or not math.isfinite(float(timestamp))
+            or timestamp < 0
+        ):
+            raise _RequestRejected("invalid_data_activation")
+    if expires_at < issued_at:
+        raise _RequestRejected("invalid_data_activation")
+    settings_path = _validate_job_state_settings_path_bundle(
+        request.settings_path, job_id
+    )
+    return {
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "request_id": request.request_id,
+        "op": "DATA_ACTIVATE",
+        "job_id": job_id,
+        "deployment_generation": generation,
+        "nonce": nonce,
+        "plan_digest": plan_digest,
+        "allowed": allowed,
+        "reason_code": reason_code,
+        "issued_at": float(issued_at),
+        "expires_at": float(expires_at),
+        "settings_path": settings_path,
+    }
+
+
 def _build_lifecycle_payload(
     request: "LifecycleRequest", manifest: BundleManifest
 ) -> dict[str, object]:
@@ -3204,6 +3536,13 @@ def _build_lifecycle_payload(
     include_logs = request.include_logs
     if type(include_logs) is not bool:
         raise _RequestRejected("invalid_request")
+    include_data_activation = request.include_data_activation
+    if type(include_data_activation) is not bool:
+        raise _RequestRejected("invalid_request")
+    if request.data_mounts is not None and op != "SUBMIT":
+        raise _RequestRejected("unknown_field")
+    if include_data_activation and op != "OBSERVE":
+        raise _RequestRejected("unknown_field")
     timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
         if (
@@ -3213,14 +3552,12 @@ def _build_lifecycle_payload(
             or timeout_s is not None
         ):
             raise _RequestRejected("unknown_field")
-        if include_logs:
+        if include_logs or include_data_activation:
             if op != "OBSERVE":
                 raise _RequestRejected("unknown_field")
-            if (
-                request.settings_path is None
-                or scheduler_id is None
-                or managed_job_id is None
-            ):
+            if request.settings_path is None or managed_job_id is None:
+                raise _RequestRejected("missing_required_filter")
+            if include_logs and scheduler_id is None:
                 raise _RequestRejected("missing_required_filter")
         elif request.settings_path is not None:
             raise _RequestRejected("unknown_field")
@@ -3247,12 +3584,15 @@ def _build_lifecycle_payload(
             "site_user": site_user_extra,
             "accounting_lookback_seconds": accounting_lookback_seconds,
         }
-        if include_logs:
+        if include_logs or include_data_activation:
             settings_path = _validate_managed_path_bundle(
                 request.settings_path, "invalid_settings_path"
             )
-            payload["include_logs"] = True
             payload["settings_path"] = settings_path
+        if include_logs:
+            payload["include_logs"] = True
+        if include_data_activation:
+            payload["include_data_activation"] = True
         return payload
     if request.sbatch_argv is not None or request.sbatch_script is not None:
         if op != "SUBMIT":
@@ -3317,6 +3657,14 @@ def _build_lifecycle_payload(
         payload["constraints"] = constraints_payload
         payload["use_site_account"] = use_site_account
         payload["use_site_qos"] = use_site_qos
+        if request.data_mounts is not None:
+            if not manifest.data_mounts_v1:
+                raise _RequestRejected(
+                    "data_capability_missing", status="unsupported"
+                )
+            payload["data_mounts"] = _validate_data_mounts_bundle(
+                request.data_mounts
+            )
         return payload
     # ATTACH / DETACH
     if plan_digest is None:
@@ -3872,6 +4220,7 @@ class TransportClient:
             build_manifest_v2=manifest.build_manifest_v2,
             headless_jobs_v1=manifest.headless_jobs_v1,
             target_workspace_v1=manifest.target_workspace_v1,
+            data_mounts_v1=manifest.data_mounts_v1,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -3890,9 +4239,13 @@ class TransportClient:
                 operations = frozenset(manifest.operations)
             else:
                 operations = frozenset(manifest.operations) & caps
+            data_mounts_supported = manifest.data_mounts_v1 and (
+                caps is None
+                or {"DATA_PROBE", "DATA_ACTIVATE"} <= caps
+            )
             if not operations:
                 return CapabilitySet(
-                    **base,
+                    **{**base, "data_mounts_v1": data_mounts_supported},
                     operations=frozenset(),
                     available=False,
                     reason="unsupported_capability",
@@ -3900,7 +4253,7 @@ class TransportClient:
                     mux_protocol=negotiated,
                 )
             return CapabilitySet(
-                **base,
+                **{**base, "data_mounts_v1": data_mounts_supported},
                 operations=operations,
                 available=True,
                 protocol=negotiated or manifest.helper_protocol,
@@ -3938,12 +4291,15 @@ class TransportClient:
             )
             if negotiated_caps is None:
                 negotiated_caps = manifest.operations
-            operations = frozenset(manifest.operations) & frozenset(
-                negotiated_caps
+            negotiated_caps_set = frozenset(negotiated_caps)
+            operations = frozenset(manifest.operations) & negotiated_caps_set
+            data_mounts_supported = (
+                manifest.data_mounts_v1
+                and {"DATA_PROBE", "DATA_ACTIVATE"} <= negotiated_caps_set
             )
             if not operations:
                 return CapabilitySet(
-                    **base,
+                    **{**base, "data_mounts_v1": data_mounts_supported},
                     operations=frozenset(),
                     available=False,
                     reason="unsupported_capability",
@@ -3951,7 +4307,7 @@ class TransportClient:
                     mux_protocol=negotiated,
                 )
             return CapabilitySet(
-                **base,
+                **{**base, "data_mounts_v1": data_mounts_supported},
                 operations=operations,
                 available=True,
                 protocol=negotiated,
@@ -4233,6 +4589,7 @@ class TransportClient:
                 build_manifest_v2=view.build_manifest_v2,
                 headless_jobs_v1=view.headless_jobs_v1,
                 target_workspace_v1=view.target_workspace_v1,
+                data_mounts_v1=view.data_mounts_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view
@@ -4328,6 +4685,172 @@ class TransportClient:
             bucket="test_only",
         )
 
+    def _data_capability_available(
+        self, target, manifest: BundleManifest, op: str | None = None
+    ) -> bool:
+        """Return whether the helper advertises the data-mounts contract."""
+        if not manifest.data_mounts_v1:
+            return False
+        required = (
+            {op}
+            if op is not None
+            else {"DATA_PROBE", "DATA_ACTIVATE"}
+        )
+        if not required <= set(manifest.operations):
+            return False
+        session = self._resolve_session(target)
+        if session is not None:
+            _negotiated, caps, refusal = _session_capability_state(session)
+            if refusal is not None:
+                return False
+            if caps is not None and not required <= caps:
+                return False
+            return True
+        mux = self._resolve_mux(target)
+        if mux is not None and not self._mux_transport_closed(mux):
+            multiplexer = self._mux_multiplexer(mux)
+            negotiated = getattr(multiplexer, "negotiated_version", None)
+            if isinstance(negotiated, int) and negotiated >= 3:
+                caps = getattr(multiplexer, "negotiated_capabilities", None)
+                if caps is not None and not required <= frozenset(caps):
+                    return False
+        return True
+
+    def _data_timeout(self, timeout):
+        if timeout is not None:
+            return timeout
+        if self._timeout is not None:
+            return self._timeout
+        return 15.0
+
+    async def data_probe(
+        self,
+        target,
+        request: DataProbeRequest | Mapping[str, object] | None = None,
+        *,
+        timeout=None,
+        request_id: str | None = None,
+        target_path: str | None = None,
+    ):
+        target = self._resolve_target(target)
+        if request is None:
+            request = DataProbeRequest(
+                request_id=str(request_id or ""),
+                target_path="" if target_path is None else str(target_path),
+            )
+        elif isinstance(request, Mapping):
+            allowed = {"request_id", "op", "target_path"}
+            if set(request) - allowed:
+                return _reject("unknown_field")
+            raw_path = request.get("target_path")
+            raw_id = request.get("request_id")
+            request = DataProbeRequest(
+                request_id=raw_id if isinstance(raw_id, str) else "",
+                target_path=raw_path if isinstance(raw_path, str) else "",
+                op=(
+                    request.get("op")
+                    if isinstance(request.get("op"), str)
+                    else "DATA_PROBE"
+                ),
+            )
+        if not isinstance(request, DataProbeRequest):
+            raise TypeError("data_probe() requires a DataProbeRequest")
+        try:
+            manifest = self._get_manifest(target)
+            if not self._data_capability_available(
+                target, manifest, "DATA_PROBE"
+            ):
+                raise _RequestRejected(
+                    "data_capability_missing", status="unsupported"
+                )
+            payload = _build_data_probe_payload(request, manifest)
+        except BundleError:
+            return _reject("operator_action_required", status="unavailable")
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self._dispatch(
+            target,
+            "DATA_PROBE",
+            request.request_id,
+            payload,
+            timeout=self._data_timeout(timeout),
+            bucket="lifecycle",
+        )
+
+    async def data_activate(
+        self,
+        target,
+        request: DataActivateRequest | Mapping[str, object] | None = None,
+        *,
+        timeout=None,
+    ):
+        target = self._resolve_target(target)
+        if isinstance(request, Mapping):
+            allowed = {
+                "request_id",
+                "op",
+                "job_id",
+                "deployment_generation",
+                "nonce",
+                "plan_digest",
+                "allowed",
+                "reason_code",
+                "issued_at",
+                "expires_at",
+                "settings_path",
+            }
+            if set(request) - allowed:
+                return _reject("unknown_field")
+            raw_id = request.get("request_id")
+            raw_job = request.get("job_id")
+            raw_nonce = request.get("nonce")
+            raw_digest = request.get("plan_digest")
+            raw_reason = request.get("reason_code")
+            raw_settings_path = request.get("settings_path")
+            raw_op = request.get("op")
+            request = DataActivateRequest(
+                request_id=raw_id if isinstance(raw_id, str) else "",
+                op=raw_op if isinstance(raw_op, str) else "DATA_ACTIVATE",
+                job_id=raw_job if isinstance(raw_job, str) else "",
+                deployment_generation=cast(
+                    Any, request.get("deployment_generation")
+                ),
+                nonce=raw_nonce if isinstance(raw_nonce, str) else "",
+                plan_digest=raw_digest if isinstance(raw_digest, str) else "",
+                allowed=cast(Any, request.get("allowed")),
+                reason_code=cast(Any, raw_reason),
+                issued_at=cast(Any, request.get("issued_at")),
+                expires_at=cast(Any, request.get("expires_at")),
+                settings_path=(
+                    raw_settings_path
+                    if isinstance(raw_settings_path, str)
+                    else ""
+                ),
+            )
+        if not isinstance(request, DataActivateRequest):
+            raise TypeError("data_activate() requires a DataActivateRequest")
+        try:
+            manifest = self._get_manifest(target)
+            if not self._data_capability_available(
+                target, manifest, "DATA_ACTIVATE"
+            ):
+                raise _RequestRejected(
+                    "data_capability_missing", status="unsupported"
+                )
+            payload = _build_data_activate_payload(request, manifest)
+        except BundleError:
+            return _reject("operator_action_required", status="unavailable")
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self._dispatch(
+            target,
+            "DATA_ACTIVATE",
+            request.request_id,
+            payload,
+            timeout=self._data_timeout(timeout),
+            bucket="lifecycle",
+        )
+
     async def lifecycle(self, target, request: LifecycleRequest, *, timeout=None):
         target = self._resolve_target(target)
         if isinstance(request, Mapping):
@@ -4350,6 +4873,8 @@ class TransportClient:
                 "site_user",
                 "accounting_lookback_seconds",
                 "include_logs",
+                "include_data_activation",
+                "data_mounts",
             }
             unknown_fields = sorted(
                 str(key)
@@ -4379,11 +4904,22 @@ class TransportClient:
                     "accounting_lookback_seconds"
                 ),
                 include_logs=request.get("include_logs", False),
+                include_data_activation=request.get(
+                    "include_data_activation", False
+                ),
+                data_mounts=request.get("data_mounts"),
             )
         if not isinstance(request, LifecycleRequest):
             raise TypeError("lifecycle() requires a LifecycleRequest")
         try:
             manifest = self._get_manifest(target)
+            if (
+                request.data_mounts is not None
+                and not self._data_capability_available(target, manifest)
+            ):
+                raise _RequestRejected(
+                    "data_capability_missing", status="unsupported"
+                )
             payload = _build_lifecycle_payload(request, manifest)
         except BundleError:
             return _reject("operator_action_required", status="unavailable")
@@ -5050,6 +5586,7 @@ class SlurmOpsTransport(TransportClient):
         settings_path: str | None = None,
         timeout_s: int | None = None,
         cluster: str | None = None,
+        data_mounts: Mapping[str, object] | None = None,
         timeout=None,
     ) -> RemoteResult:
         try:
@@ -5083,6 +5620,7 @@ class SlurmOpsTransport(TransportClient):
                 timeout_s=timeout_s,
                 partition=constraints.partition,
                 cluster=cluster,
+                data_mounts=data_mounts,
             )
         except _RequestRejected as exc:
             return _reject(exc.code, status=exc.status)
@@ -5160,6 +5698,8 @@ class SlurmOpsTransport(TransportClient):
         cluster: str | None = None,
         site_user: str | None = None,
         accounting_lookback_seconds: int | None = None,
+        settings_path: str | None = None,
+        include_data_activation: bool = False,
         timeout=None,
     ) -> RemoteResult:
         request = LifecycleRequest(
@@ -5172,6 +5712,8 @@ class SlurmOpsTransport(TransportClient):
             cluster=cluster,
             site_user=site_user,
             accounting_lookback_seconds=accounting_lookback_seconds,
+            settings_path=settings_path,
+            include_data_activation=include_data_activation,
         )
         return await self.lifecycle(target, request, timeout=timeout)
 
@@ -5186,6 +5728,8 @@ class SlurmOpsTransport(TransportClient):
         cluster: str | None = None,
         site_user: str | None = None,
         accounting_lookback_seconds: int | None = None,
+        settings_path: str | None = None,
+        include_data_activation: bool = False,
         timeout=None,
     ) -> RemoteResult:
         """OBSERVE a managed job by its stable binding when the id is unknown."""
@@ -5199,6 +5743,8 @@ class SlurmOpsTransport(TransportClient):
             cluster=cluster,
             site_user=site_user,
             accounting_lookback_seconds=accounting_lookback_seconds,
+            settings_path=settings_path,
+            include_data_activation=include_data_activation,
             timeout=timeout,
         )
 
@@ -5258,5 +5804,21 @@ async def lifecycle(
     target, request: LifecycleRequest, **client_kwargs
 ) -> RemoteResult:
     return await TransportClient(target, **client_kwargs).lifecycle(
+        target, request
+    )
+
+
+async def data_probe(
+    target, request: DataProbeRequest | Mapping[str, object], **client_kwargs
+) -> RemoteResult:
+    return await TransportClient(target, **client_kwargs).data_probe(
+        target, request
+    )
+
+
+async def data_activate(
+    target, request: DataActivateRequest | Mapping[str, object], **client_kwargs
+) -> RemoteResult:
+    return await TransportClient(target, **client_kwargs).data_activate(
         target, request
     )
