@@ -114,6 +114,7 @@ from .sessions import (
     SessionLimitError,
     SessionManager,
     SessionNotFound,
+    _running_view,
 )
 from .slurm_draft import (
     InstallerError,
@@ -13146,6 +13147,9 @@ class Gateway:
                 "closed": session.closed,
                 "exit_status": session.exit_status,
                 "buffered_bytes": len(session.output_buffer),
+                "running": _running_view(session),
+                "command_exit_status": session.command_exit_status,
+                "shell_integration": session.shell_integration,
             }
         )
 

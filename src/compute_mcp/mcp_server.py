@@ -1679,6 +1679,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         session_id used by the other computeMCP_session_* tools. `job_id`
         selects a specific shared or own job on a job-enabled target; omit it
         to use the target's current shared job. Non-job targets reject it.
+
+        Bash sessions install private shell-integration hooks so foreground
+        command completion is reported by the session API (`running`,
+        `command_exit_status`, `shell_integration`). Non-bash account shells
+        or a missing `/dev/fd` fall back to a plain login shell and report
+        `shell_integration=false` with `running=null`.
         """
         request = _parse_tool_request(
             _request_models.SessionCreateRequest,
@@ -1725,12 +1731,24 @@ def build_server(client: GatewayClient) -> MCPServer:
         """Read and clear buffered output from a PTY session.
 
         `max_bytes=0` drains everything currently buffered. `exit_status` is
-        set once the remote process has exited.
+        the PTY shell process exit status and is set only when the whole
+        session closes; it is not the exit status of a foreground command.
+
+        `running` reports whether a foreground command is executing:
+        `true` while a command runs (including immediately after a write that
+        ends in a newline), `false` at an idle prompt or after the session
+        closes, and `null` when shell integration is inactive or unknown.
+        `command_exit_status` is the exit status of the most recently
+        completed foreground command (null until a command completes), and
+        `shell_integration` is true when private bash >= 4.4 shell-integration
+        markers are active (markers are stripped from `data`).
 
         Set `wait` > 0 (seconds) to block until there is new output, the
-        session closes, or the timeout elapses. Prefer a waiting read when
-        watching a build instead of polling in a loop. `job_id`, when supplied,
-        must match the session's job.
+        session closes, a foreground command completes (even with no visible
+        output, such as redirected output), or the timeout elapses. A timeout
+        is not an error; it returns the current state. Prefer a waiting read
+        when watching a build instead of polling in a loop. `job_id`, when
+        supplied, must match the session's job.
         """
         request = _parse_tool_request(
             _request_models.SessionReadRequest,

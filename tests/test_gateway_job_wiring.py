@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import os
 import pwd
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +34,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from compute_mcp import jobs
 from compute_mcp.auth import hash_token
+from compute_mcp.session_markers import make_marker
 from compute_mcp.config import (
     BundleConfig,
     ClientConfig,
@@ -418,18 +420,35 @@ async def _start_container(tmp_path, host_key_path: str, label: str, files: dict
 
     async def process_factory(process):
         command = process.command
-        if command is not None:
+        token = None
+        if isinstance(command, str):
+            match = re.search(r"6973;([0-9A-Za-z_-]+);B", command)
+            if match:
+                token = match.group(1)
+        if command is not None and token is None:
             state["commands"].append(command)
             process.stdout.write(f"{label}:{command}\n".encode())
             process.exit(0)
             return
-        # Interactive shell (PTY): announce readiness, then echo input.
-        process.stdout.write(b"ready\n")
+        # Interactive shell (PTY): announce readiness, then echo input.  A
+        # shell-integration bootstrap reports markers so sessions behave like
+        # the real bash wrapper.
+        if token is not None:
+            process.stdout.write(
+                make_marker(token, "I") + make_marker(token, "D", 0)
+            )
+        else:
+            process.stdout.write(b"ready\n")
         while True:
             data = await process.stdin.read(65536)
             if not data:
                 break
-            process.stdout.write(data)
+            if token is not None and (b"\n" in data or b"\r" in data):
+                process.stdout.write(make_marker(token, "B"))
+                process.stdout.write(data)
+                process.stdout.write(make_marker(token, "D", 0))
+            else:
+                process.stdout.write(data)
 
     server = await asyncssh.listen(
         "127.0.0.1",

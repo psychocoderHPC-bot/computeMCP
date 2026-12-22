@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -32,6 +33,10 @@ import asyncssh
 
 from . import mux as mux_module
 from .config import TargetConfig, container_login_user
+from .session_markers import (
+    SessionMarkerParser,
+    build_bash_wrapper_script,
+)
 from .ssh_auth import AgentError, authentication_keys
 from .tar_stream import close_process
 
@@ -1120,6 +1125,13 @@ class ManagedSession:
     closed: bool = False
     dedicated_conn: asyncssh.SSHClientConnection | None = None
     job_id: str | None = None
+    marker_token: str | None = None
+    marker_parser: SessionMarkerParser | None = None
+    shell_integration: bool = False
+    foreground_running: bool = False
+    command_exit_status: int | None = None
+    command_completed_seq: int = 0
+    input_pending: bool = False
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -2355,11 +2367,10 @@ class SSHBackend:
         rows: int,
         term: str = "xterm-256color",
     ) -> asyncssh.SSHClientProcess:
-        command = None
-        if cwd:
-            command = f"cd {_shquote(cwd)} && exec ${{SHELL:-/bin/bash}} -l"
+        token = secrets.token_hex(12)
+        command = _session_bootstrap_command(cwd, token)
         try:
-            return await conn.create_process(
+            process = await conn.create_process(
                 command,
                 term_type=term,
                 term_size=(columns, rows),
@@ -2378,6 +2389,14 @@ class SSHBackend:
             raise SSHError(
                 f"{self._conn_slot(conn)}failed to create PTY session: {exc}"
             ) from exc
+        try:
+            setattr(process, "computemcp_shell_marker", token)
+        except AttributeError:
+            log.warning(
+                "PTY process does not accept the shell marker token; "
+                "session foreground status stays unknown"
+            )
+        return process
 
     def _conn_slot(self, conn: asyncssh.SSHClientConnection) -> str:
         """Return an identifying prefix for a cached connection."""
@@ -2470,6 +2489,32 @@ class SSHBackend:
                     # Dedicated/one-shot connections are closed by the caller
                     # after this context exits; drop their bound state now.
                     self._release_sftp_state(conn)
+
+
+def _session_bootstrap_command(cwd: str | None, token: str) -> str:
+    """Build the POSIX-sh bootstrap that launches bash with the marker rcfile.
+
+    The heredoc is attached to fd 3 and read through ``/dev/fd/3``; non-bash
+    shells, or a missing ``/dev/fd/3``, fall back to the plain login shell
+    without shell integration.
+    """
+    wrapper = build_bash_wrapper_script(token)
+    cd_prefix = f"cd {_shquote(cwd)} && " if cwd else ""
+    return (
+        f"{cd_prefix}"
+        '_shell="${SHELL:-/bin/bash}"; '
+        'case "${_shell##*/}" in '
+        "bash) "
+        "exec 3<<'COMPUTEMCP_RC'\n"
+        f"{wrapper}"
+        "COMPUTEMCP_RC\n"
+        "if [ -r /dev/fd/3 ]; then "
+        'exec "$_shell" --rcfile /dev/fd/3 -i; '
+        "fi; "
+        'exec "$_shell" -l ;; '
+        '*) exec "$_shell" -l ;; '
+        "esac"
+    )
 
 
 def _shquote(value: str) -> str:

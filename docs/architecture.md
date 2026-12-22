@@ -240,7 +240,8 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/factor.py` | Ephemeral interactive second-factor prompt helpers |
 | `src/compute_mcp/tunnel.py` | asyncio SSH tunnel manager, route failover, and recovery |
 | `src/compute_mcp/ssh_backend.py` | AsyncSSH: exec, PTY sessions, SFTP, and host-key pinning |
-| `src/compute_mcp/sessions.py` | Persistent PTY session manager (bounded buffers, quotas) |
+| `src/compute_mcp/sessions.py` | Persistent PTY session manager (bounded buffers, quotas, foreground completion state) |
+| `src/compute_mcp/session_markers.py` | Private bash OSC marker parser/state helpers and shell-wrapper generator for PTY command completion |
 | `src/compute_mcp/files.py` | SFTP file operations |
 | `src/compute_mcp/gateway.py` | Route state machine, HTTP API, interactive console, job wiring, and the provisioner environment contract |
 | `src/compute_mcp/jobs.py` | Durable job registry, pool admission and rate limits, quota reservations, state graph, and crash reconciliation |
@@ -322,6 +323,13 @@ Host-key verification is controlled per hop:
   all execs/sessions over one cached SSH connection (bounded by the remote
   sshd's `MaxSessions`); `"dedicated"` opens and closes a connection per
   operation.
+- User PTY sessions are direct SSH PTY channels, not Slurm mux/relay streams.
+  `SSHBackend.create_session` launches bash with a per-session rcfile on
+  `/dev/fd/3` that emits private OSC 6973 markers for command start/complete;
+  the gateway's `SessionMarkerParser` strips them and tracks `running`,
+  `command_exit_status`, and `shell_integration` in `sessions.py` (no mux or
+  packaged bundle changes). Non-bash shells fall back to a plain login shell
+  and report integration unavailable.
 
 `user` is the login/route account for the gateway's SSH hop (it may be empty,
 in which case the SSH config decides). `container_user` (default `ubuntu`) is

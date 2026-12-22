@@ -2035,9 +2035,24 @@ filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 `GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
 optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
 match this session's job`, and a non-job session rejects any supplied `job_id`.
-`DELETE /v1/sessions/{session}` closes the SSH session channel and waits for the
-remote PTY process to exit. It returns `{"closed": true}` only after the channel
-is confirmed closed, and returns HTTP 502 when shutdown times out or fails.
+Session read, get, and list responses carry additive foreground state fields:
+`running` (`true` while a foreground command executes, `false` at an idle prompt
+or after close, `null` when shell integration is unavailable), `command_exit_status`
+(the most recently completed foreground command's exit status, `null` until a
+command completes), and `shell_integration` (whether private bash >= 4.4 marker
+hooks are active). `exit_status` keeps its previous meaning: the PTY shell
+process exit status, set only when the whole session closes. `POST
+/v1/sessions/{session}/read` with `wait > 0` returns early on output, session
+close, foreground command completion (even with redirected/no output), or its
+timeout; a timeout is not an error and returns the current state. A write ending
+in a newline reports `running=true` immediately to close the remote-start race.
+Bash sessions are started with a per-session rcfile that emits private OSC 6973
+markers, which the gateway strips before returning `data`; non-bash account
+shells or a missing `/dev/fd` fall back to a plain login shell without
+integration. `DELETE /v1/sessions/{session}` closes the SSH session channel and
+waits for the remote PTY process to exit. It returns `{"closed": true}` only
+after the channel is confirmed closed, and returns HTTP 502 when shutdown times
+out or fails.
 Every operation revalidates the current target and queue grants (and job
 ownership/target for job-bound sessions); session creation resolves the live
 client/config snapshot and a per-client revocation epoch, runs the job check

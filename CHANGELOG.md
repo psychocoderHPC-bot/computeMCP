@@ -50,6 +50,19 @@ semantic versioning.
 
 ### Added
 
+- Persistent PTY session foreground completion detection. Bash >= 4.4
+  sessions are launched with a per-session rcfile on `/dev/fd/3` that emits
+  private OSC 6973 markers (prompt/start/complete) parsed and stripped by
+  `session_markers.py` before output reaches callers. Session read/get/list
+  responses add `running` (`true`/`false`/`null`), `command_exit_status`, and
+  `shell_integration`; `exit_status` keeps its shell-process-on-close meaning.
+  `read(wait=...)` now also returns early when a foreground command completes
+  even without visible output (including redirected commands), and a write
+  ending in a newline reports `running=true` immediately. Non-bash shells or a
+  missing `/dev/fd` fall back to the plain login shell with
+  `shell_integration=false`, `running=null`, and `command_exit_status=null`.
+  No new MCP tools or request wire fields are added; `schemas/responses.py`
+  gains optional `SessionView`/`SessionReadView` boundary models.
 - Pydantic v2 boundary validation models under `src/compute_mcp/schemas/`
   (`base.py`, `mcp.py`, `gateway.py`, `settings.py`, `responses.py`,
   `records.py`), with `pydantic>=2.12,<3` as a direct runtime dependency

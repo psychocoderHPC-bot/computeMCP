@@ -1440,7 +1440,11 @@ class SessionReadRequest(ClosedRequest):
     )
     wait: BoundedWait = Field(
         default=0.0,
-        description="Finite wait deadline in seconds between 0 and 86400; 0 returns immediately.",
+        description=(
+            "Finite wait deadline in seconds between 0 and 86400; 0 returns "
+            "immediately. Wait ends early on output, close, or foreground "
+            "command completion; a timeout is not an error."
+        ),
     )
     job_id: NonEmptyStr | None = Field(
         default=None,

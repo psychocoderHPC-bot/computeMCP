@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from compute_mcp.bundle import (
     SlurmOpsTransport,
     load_bundle_manifest,
 )
+from compute_mcp.session_markers import make_marker
 from compute_mcp.config import ConfigError, parse_config
 from compute_mcp.gateway import Gateway
 from compute_mcp.slurm_policy import ResourceVector
@@ -73,17 +75,32 @@ async def _start_container(tmp_path: Path, files: dict | None = None):
 
     async def process_factory(process):
         command = process.command
-        if command is not None:
+        token = None
+        if isinstance(command, str):
+            match = re.search(r"6973;([0-9A-Za-z_-]+);B", command)
+            if match:
+                token = match.group(1)
+        if command is not None and token is None:
             state["commands"].append(command)
             process.stdout.write(f"M:{command}\n".encode())
             process.exit(0)
             return
-        process.stdout.write(b"ready\n")
+        if token is not None:
+            process.stdout.write(
+                make_marker(token, "I") + make_marker(token, "D", 0)
+            )
+        else:
+            process.stdout.write(b"ready\n")
         while True:
             data = await process.stdin.read(65536)
             if not data:
                 break
-            process.stdout.write(data)
+            if token is not None and (b"\n" in data or b"\r" in data):
+                process.stdout.write(make_marker(token, "B"))
+                process.stdout.write(data)
+                process.stdout.write(make_marker(token, "D", 0))
+            else:
+                process.stdout.write(data)
 
     server = await asyncssh.listen(
         "127.0.0.1",

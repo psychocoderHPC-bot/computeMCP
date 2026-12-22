@@ -26,6 +26,7 @@ from live_helpers import (
     LiveStack,
     cancel_all_active_jobs,
     cancel_job,
+    check_session_foreground_completion,
     connect_target,
     ensure_route,
     exec_in_job,
@@ -386,6 +387,7 @@ async def test_private_job_preview_lifecycle_exec_files_pty_detach_cancel(
     await run_pty(
         http, token, job_id, "printf 'PTY_TOKEN_%s\\n' 4242\n", "PTY_TOKEN_4242"
     )
+    await check_session_foreground_completion(http, token, job_id)
 
     detached = require_ok(
         await http.request(

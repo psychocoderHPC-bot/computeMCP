@@ -747,6 +747,66 @@ async def test_create_session_maps_channel_open_error_to_ssherror():
     assert "open failed" in msg
 
 
+class _SessionProcessConn:
+    def __init__(self):
+        self.calls = []
+        self.process = SimpleNamespace()
+
+    async def create_process(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        return self.process
+
+
+async def test_create_session_builds_bash_marker_wrapper_command():
+    import re
+
+    from compute_mcp.ssh_backend import SSHBackend
+
+    token_re = re.compile(r"^[0-9a-f]{24}$")
+    conn = _SessionProcessConn()
+    process = await SSHBackend().create_session(
+        conn, "/work/it's here", 100, 40
+    )
+
+    assert len(conn.calls) == 1
+    command, kwargs = conn.calls[0]
+    assert isinstance(command, str)
+    assert command.startswith("cd '/work/it'\\''s here' && ")
+    assert '_shell="${SHELL:-/bin/bash}"' in command
+    assert "exec 3<<'COMPUTEMCP_RC'" in command
+    assert "--rcfile /dev/fd/3 -i" in command
+    assert "if [ -r /dev/fd/3 ]; then" in command
+    assert '*) exec "$_shell" -l ;;' in command
+    assert "PROMPT_COMMAND" in command
+    assert "PS0=" in command
+    token = process.computemcp_shell_marker
+    assert token_re.match(token)
+    assert f"6973;{token};B" in command
+    assert f"6973;{token};D;%s" in command
+    assert f"6973;{token};I" in command
+    assert kwargs == {
+        "term_type": "xterm-256color",
+        "term_size": (100, 40),
+        "encoding": None,
+        "request_pty": True,
+    }
+
+
+async def test_create_session_without_cwd_uses_bootstrap_not_none():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    conn = _SessionProcessConn()
+    process = await SSHBackend().create_session(conn, None, 80, 24)
+    command, kwargs = conn.calls[0]
+    assert isinstance(command, str)
+    assert not command.startswith("cd ")
+    assert command.startswith('_shell="${SHELL:-/bin/bash}"')
+    assert "--rcfile /dev/fd/3 -i" in command
+    assert kwargs["request_pty"] is True
+    assert kwargs["term_size"] == (80, 24)
+    assert process.computemcp_shell_marker
+
+
 async def test_channel_open_error_discards_cached_connection(monkeypatch):
     """A cached SHARED connection that cannot open a channel is dropped so the
     next request redials instead of failing the same way forever."""
