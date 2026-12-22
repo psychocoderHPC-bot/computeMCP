@@ -973,14 +973,58 @@ class _RunCommandConn:
 
 
 @pytest.mark.parametrize(
-    ("cwd", "operand"), [("-P", "./-P"), ("/work/-P", "/work/-P")]
+    ("cwd", "operand"),
+    [
+        ("-", "./-"),
+        ("-P", "./-P"),
+        ("-L", "./-L"),
+        ("-dir", "./-dir"),
+        ("/work/-P", "/work/-P"),
+    ],
 )
 async def test_run_cd_anchors_leading_hyphen_cwd(cwd, operand):
     from compute_mcp.ssh_backend import SSHBackend
 
     conn = _RunCommandConn()
     await SSHBackend().run(conn, "echo hi", cwd=cwd)
-    assert conn.calls[0][0] == f"cd -- '{operand}' && echo hi"
+    assert conn.calls[0][0] == f"cd '{operand}' && echo hi"
+    assert "cd --" not in conn.calls[0][0]
+
+
+@pytest.mark.parametrize(
+    ("shell", "shell_args"),
+    [
+        ("/bin/sh", ["-c"]),
+        ("/bin/bash", ["-c"]),
+        ("fish", ["--no-config", "-c"]),
+        ("tcsh", ["-f", "-c"]),
+        ("csh", ["-f", "-c"]),
+    ],
+)
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-L", "-dir"])
+async def test_run_cwd_works_in_posix_and_non_posix_shells(
+    tmp_path, shell, shell_args, cwd_name
+):
+    from compute_mcp.ssh_backend import SSHBackend
+
+    executable = shell if shell.startswith("/") else shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    target = tmp_path / cwd_name
+    target.mkdir()
+    conn = _RunCommandConn()
+    await SSHBackend().run(conn, "pwd", cwd=cwd_name)
+    command = conn.calls[0][0]
+    assert "cd --" not in command
+    assert "--" not in command
+    result = subprocess.run(
+        [executable, *shell_args, command],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(target)
 
 
 @pytest.mark.parametrize(

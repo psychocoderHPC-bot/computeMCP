@@ -391,7 +391,7 @@ def test_bootstrap_fallback_preserves_long_cwd_without_integration(
     assert events == []
 
 
-@pytest.mark.parametrize("cwd_name", ["-", "-P", "-dir"])
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-L", "-dir"])
 def test_bootstrap_integrated_anchors_leading_hyphen_cwd(tmp_path, cwd_name):
     home = tmp_path / "home"
     home.mkdir()
@@ -416,7 +416,7 @@ def test_bootstrap_integrated_anchors_leading_hyphen_cwd(tmp_path, cwd_name):
     assert out.read_bytes() == (str(cwd) + "\n").encode("utf-8")
 
 
-@pytest.mark.parametrize("cwd_name", ["-", "-P", "-dir"])
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-L", "-dir"])
 def test_bootstrap_base64_fallback_anchors_leading_hyphen_cwd(
     tmp_path, monkeypatch, cwd_name
 ):
@@ -460,7 +460,7 @@ def test_bootstrap_base64_fallback_anchors_leading_hyphen_cwd(
         ("csh", ["-f", "-c"]),
     ],
 )
-@pytest.mark.parametrize("cwd_name", ["-", "-P", "-dir"])
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-L", "-dir"])
 def test_bootstrap_direct_fallback_anchors_leading_hyphen_cwd(
     tmp_path, shell, shell_args, cwd_name
 ):

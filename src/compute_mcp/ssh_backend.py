@@ -2231,7 +2231,7 @@ class SSHBackend:
             # The command string is intentionally interpreted by the shell
             # *inside the remote container*; it is never interpolated into a
             # local shell.
-            full = f"cd -- {_shquote(_cd_operand(cwd))} && {full}"
+            full = f"cd {_shquote(_cd_operand(cwd))} && {full}"
         if isinstance(stdin, str):
             stdin = stdin.encode()
         try:
