@@ -2047,9 +2047,11 @@ close, foreground command completion (even with redirected/no output), or its
 timeout; a timeout is not an error and returns the current state. A write ending
 in a newline reports `running=true` immediately to close the remote-start race.
 Bash sessions are started with a per-session rcfile that emits private OSC 6973
-markers, which the gateway strips before returning `data`; non-bash account
-shells or a missing `/dev/fd` fall back to a plain login shell without
-integration. `DELETE /v1/sessions/{session}` closes the SSH session channel and
+markers, which the gateway strips before returning `data`. The bootstrap runs
+through POSIX `/bin/sh` so non-POSIX account shells (fish/csh/tcsh) parse a
+simple command; non-bash shells, missing bash or a missing `/dev/fd` fall back
+to a plain login shell without integration, and a missing `/bin/sh` launches
+the account login shell. `DELETE /v1/sessions/{session}` closes the SSH session channel and
 waits for the remote PTY process to exit. It returns `{"closed": true}` only
 after the channel is confirmed closed, and returns HTTP 502 when shutdown times
 out or fails.

@@ -1431,6 +1431,89 @@ async def test_session_short_redirected_command_completes_without_output():
     await _cleanup(harness)
 
 
+async def test_session_completed_before_wait_read_returns_immediately():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, command_delay=0.0)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(session.id, "c", "true >/dev/null\n")
+    # The zero-delay command completes before read(wait) is entered.
+    await _wait_until(lambda: session.command_completed_seq == 1)
+    assert session.foreground_running is False
+
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=5.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert result["data"] == ""
+    assert result["running"] is False
+    assert result["command_exit_status"] == 0
+    assert result["closed"] is False
+
+    # The reporting read consumed that completion; a subsequent idle wait must
+    # block for its timeout instead of returning immediately again.
+    started = time.monotonic()
+    idle = await harness.manager.read(session.id, "c", 0, wait=0.3)
+    assert time.monotonic() - started >= 0.2
+    assert idle["data"] == ""
+    assert idle["running"] is False
+    assert idle["command_exit_status"] == 0
+    await _cleanup(harness)
+
+
+async def test_session_idle_wait_still_waits_to_timeout():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=0.3)
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.2
+    assert result["data"] == ""
+    assert result["running"] is False
+    assert result["command_exit_status"] is None
+    await _cleanup(harness)
+
+
+async def test_session_new_write_supersedes_unconsumed_completion():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, auto_commands=False)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(session.id, "c", "first\n")
+    process.emit(make_marker(token, "B") + make_marker(token, "D", 0))
+    await _wait_until(lambda: session.command_completed_seq == 1)
+
+    await harness.manager.write(session.id, "c", "second\n")
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=0.3)
+    assert time.monotonic() - started >= 0.2
+    assert result["data"] == ""
+    assert result["running"] is True
+    assert result["command_exit_status"] == 0
+    await _cleanup(harness)
+
+
+async def test_marker_token_rejects_trailing_newline_or_other_junk():
+    for token in ("abc\n", "abc\r", "abc\nmore", "abc def", ""):
+        with pytest.raises(ValueError):
+            make_marker(token, "I")
+        with pytest.raises(ValueError):
+            SessionMarkerParser(token)
+        with pytest.raises(ValueError):
+            build_bash_wrapper_script(token)
+
+
 async def test_session_long_redirected_command_wakes_wait_on_completion():
     token = "0123456789abcdef01234567"
     harness = Harness()

@@ -4,6 +4,10 @@
 # SPDX-License-Identifier: ISC
 import asyncio
 import dataclasses
+import os
+import re
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -757,10 +761,29 @@ class _SessionProcessConn:
         return self.process
 
 
-async def test_create_session_builds_bash_marker_wrapper_command():
-    import re
+def _decode_bootstrap_script(command: str) -> str:
+    """Decode the octal payload out of the generated SSH bootstrap command."""
+    match = re.search(r"sh '((?:\\[0-7]{3})+)'$", command)
+    assert match is not None, command[:200]
+    payload = match.group(1)
+    raw = bytes(int(token, 8) for token in re.findall(r"\\([0-7]{3})", payload))
+    return raw.decode("utf-8")
 
+
+def _write_fake_shell(path, log_path, *, read_fd3_path=None):
+    body = [
+        "#!/bin/sh",
+        f'printf \'%s\\n\' "$*" > "{log_path}"',
+    ]
+    if read_fd3_path is not None:
+        body.append(f'cat <&3 > "{read_fd3_path}"')
+    path.write_text("\n".join(body) + "\n")
+    path.chmod(0o755)
+
+
+async def test_create_session_builds_bash_marker_wrapper_command():
     from compute_mcp.ssh_backend import SSHBackend
+    from compute_mcp.session_markers import build_bash_wrapper_script
 
     token_re = re.compile(r"^[0-9a-f]{24}$")
     conn = _SessionProcessConn()
@@ -771,19 +794,27 @@ async def test_create_session_builds_bash_marker_wrapper_command():
     assert len(conn.calls) == 1
     command, kwargs = conn.calls[0]
     assert isinstance(command, str)
-    assert command.startswith("cd '/work/it'\\''s here' && ")
-    assert '_shell="${SHELL:-/bin/bash}"' in command
-    assert "exec 3<<'COMPUTEMCP_RC'" in command
-    assert "--rcfile /dev/fd/3 -i" in command
-    assert "if [ -r /dev/fd/3 ]; then" in command
-    assert '*) exec "$_shell" -l ;;' in command
-    assert "PROMPT_COMMAND" in command
-    assert "PS0=" in command
+    assert command.startswith(
+        'test -x /bin/sh || exec "$SHELL" -l; /bin/sh -c \''
+    )
+    assert "\n" not in command
+    assert "'$1'" not in command
+    script = _decode_bootstrap_script(command)
+    assert script.startswith("cd '/work/it'\\''s here' || exit 1\n")
+    assert '_shell="${SHELL:-/bin/bash}"' in script
+    assert "exec 3<<'COMPUTEMCP_RC'" in script
+    assert "--rcfile /dev/fd/3 -i" in script
+    assert "if [ -r /dev/fd/3 ]; then" in script
+    assert 'exec "$_shell" -l' in script
+    assert "exec sh -l" in script
+    assert "PROMPT_COMMAND" in script
+    assert "PS0=" in script
     token = process.computemcp_shell_marker
     assert token_re.match(token)
-    assert f"6973;{token};B" in command
-    assert f"6973;{token};D;%s" in command
-    assert f"6973;{token};I" in command
+    assert f"6973;{token};B" in script
+    assert f"6973;{token};D;%s" in script
+    assert f"6973;{token};I" in script
+    assert build_bash_wrapper_script(token) in script
     assert kwargs == {
         "term_type": "xterm-256color",
         "term_size": (100, 40),
@@ -799,12 +830,117 @@ async def test_create_session_without_cwd_uses_bootstrap_not_none():
     process = await SSHBackend().create_session(conn, None, 80, 24)
     command, kwargs = conn.calls[0]
     assert isinstance(command, str)
-    assert not command.startswith("cd ")
-    assert command.startswith('_shell="${SHELL:-/bin/bash}"')
-    assert "--rcfile /dev/fd/3 -i" in command
+    assert command.startswith(
+        'test -x /bin/sh || exec "$SHELL" -l; /bin/sh -c \''
+    )
+    script = _decode_bootstrap_script(command)
+    assert not script.startswith("cd ")
+    assert script.startswith('_shell="${SHELL:-/bin/bash}"\n')
+    assert "--rcfile /dev/fd/3 -i" in script
     assert kwargs["request_pty"] is True
     assert kwargs["term_size"] == (80, 24)
     assert process.computemcp_shell_marker
+
+
+def test_bootstrap_script_falls_back_for_non_bash_and_missing_shell(tmp_path):
+    from compute_mcp.ssh_backend import _session_bootstrap_script
+
+    token = "0123456789abcdef01234567"
+    script = _session_bootstrap_script(None, token)
+    fake = tmp_path / "fake_shell"
+    log = tmp_path / "args.log"
+    _write_fake_shell(fake, log)
+    env = dict(os.environ, SHELL=str(fake), LOG=str(log))
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().strip() == "-l"
+
+    # Missing expected shell falls back to a plain POSIX login shell.
+    log.unlink()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_sh = fake_bin / "sh"
+    _write_fake_shell(fake_sh, log)
+    env = {
+        "SHELL": str(tmp_path / "missing_shell"),
+        "PATH": str(fake_bin),
+        "LOG": str(log),
+    }
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().strip() == "-l"
+
+
+def test_bootstrap_script_cd_failure_stops_before_shell_startup(tmp_path):
+    from compute_mcp.ssh_backend import _session_bootstrap_script
+
+    token = "0123456789abcdef01234567"
+    missing_cwd = tmp_path / "does-not-exist"
+    script = _session_bootstrap_script(str(missing_cwd), token)
+    assert script.startswith(
+        f"cd '{missing_cwd}' || exit 1\n"
+    )
+    fake = tmp_path / "fake_shell"
+    log = tmp_path / "args.log"
+    _write_fake_shell(fake, log)
+    env = dict(os.environ, SHELL=str(fake), LOG=str(log))
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert not log.exists()
+
+
+def test_bootstrap_script_bash_rcfile_is_read_through_dev_fd(tmp_path):
+    from compute_mcp.ssh_backend import _session_bootstrap_script
+    from compute_mcp.session_markers import build_bash_wrapper_script
+
+    token = "0123456789abcdef01234567"
+    script = _session_bootstrap_script(None, token)
+    fake = tmp_path / "bash"
+    log = tmp_path / "args.log"
+    rc = tmp_path / "rc"
+    _write_fake_shell(fake, log, read_fd3_path=rc)
+    env = dict(os.environ, SHELL=str(fake), LOG=str(log))
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().strip() == "--rcfile /dev/fd/3 -i"
+    assert rc.read_text() == build_bash_wrapper_script(token)
+
+
+@pytest.mark.parametrize(
+    ("shell", "shell_args"),
+    [("/bin/sh", ["-c"]), ("/bin/bash", ["-c"]), ("fish", ["--no-config", "-c"]), ("tcsh", ["-f", "-c"])],
+)
+def test_bootstrap_command_parses_in_posix_and_non_posix_shells(
+    tmp_path, shell, shell_args
+):
+    from compute_mcp.ssh_backend import _session_bootstrap_command
+
+    executable = shell if shell.startswith("/") else shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    token = "0123456789abcdef01234567"
+    command = _session_bootstrap_command(None, token)
+    assert "\n" not in command
+    fake = tmp_path / "fake_shell"
+    log = tmp_path / "args.log"
+    _write_fake_shell(fake, log)
+    env = dict(os.environ, SHELL=str(fake), LOG=str(log))
+    result = subprocess.run(
+        [executable, *shell_args, command],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().strip() == "-l"
 
 
 async def test_channel_open_error_discards_cached_connection(monkeypatch):

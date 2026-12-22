@@ -723,6 +723,9 @@ class SessionManager:
             b"\n" in payload or b"\r" in payload
         ):
             session.input_pending = True
+            # A new command supersedes any completion the caller has not read
+            # yet; waiting for this command must not wake on the old one.
+            session.completion_acked_seq = session.command_completed_seq
         session.last_activity = time.time()
         return len(payload)
 
@@ -746,14 +749,13 @@ class SessionManager:
             # arrived.  Mirrors a waiting PTY read so an agent watching a
             # build does not have to poll + sleep.  Incomplete UTF-8 prefixes
             # do not count as output, so wait for readable bytes.
-            completed_seq = session.command_completed_seq
             deadline = time.monotonic() + wait
             while (
                 _available_read_len(
                     session.output_buffer, max_bytes, closed=session.closed
                 ) <= 0
                 and not session.closed
-                and session.command_completed_seq == completed_seq
+                and session.command_completed_seq <= session.completion_acked_seq
                 and time.monotonic() < deadline
             ):
                 # A waiting reader is active use; keep the janitor from
@@ -771,6 +773,9 @@ class SessionManager:
         length = _available_read_len(buf, max_bytes, closed=session.closed)
         chunk = bytes(buf[:length])
         del buf[:length]
+        # This read reports the latest foreground state (including any
+        # unconsumed completion), so mark that completion consumed.
+        session.completion_acked_seq = session.command_completed_seq
         return {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),

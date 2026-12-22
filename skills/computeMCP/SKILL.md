@@ -934,10 +934,12 @@ Rules of thumb:
 - `command_exit_status` is the exit status of the most recently completed
   foreground command (0..255), distinct from `exit_status`. Completion
   detection uses private bash >= 4.4 shell-integration markers installed in the
-  session and stripped from `data`. Non-bash account shells or a missing
-  `/dev/fd` fall back to a plain login shell: `shell_integration=false`,
-  `running=null`, `command_exit_status=null`; use redirected output plus a
-  marker file or `computeMCP_exec` in that case.
+  session and stripped from `data`. The bootstrap command is conveyed via
+  POSIX `/bin/sh -c`, so non-POSIX account shells (fish/csh/tcsh) parse it and
+  fall back to a plain login shell; non-bash shells, a missing bash or a
+  missing `/dev/fd` report `shell_integration=false`, `running=null`,
+  `command_exit_status=null` (a missing `/bin/sh` launches the login shell).
+  Use redirected output plus a marker file or `computeMCP_exec` in that case.
 - Always `computeMCP_session_close` sessions you no longer need.
 - `computeMCP_sessions(target=None)` lists your sessions (optionally per target);
   list/get entries carry the same `running`, `command_exit_status`, and

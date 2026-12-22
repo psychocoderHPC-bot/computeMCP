@@ -58,9 +58,12 @@ semantic versioning.
   `shell_integration`; `exit_status` keeps its shell-process-on-close meaning.
   `read(wait=...)` now also returns early when a foreground command completes
   even without visible output (including redirected commands), and a write
-  ending in a newline reports `running=true` immediately. Non-bash shells or a
-  missing `/dev/fd` fall back to the plain login shell with
-  `shell_integration=false`, `running=null`, and `command_exit_status=null`.
+  ending in a newline reports `running=true` immediately. The bootstrap is
+  delivered via POSIX `/bin/sh -c` so fish/csh/tcsh account shells parse only a
+  simple command; non-bash shells, missing bash or a missing `/dev/fd` fall
+  back to the plain login shell with `shell_integration=false`, `running=null`,
+  and `command_exit_status=null` (a missing `/bin/sh` launches the account
+  login shell).
   No new MCP tools or request wire fields are added; `schemas/responses.py`
   gains optional `SessionView`/`SessionReadView` boundary models.
 - Pydantic v2 boundary validation models under `src/compute_mcp/schemas/`

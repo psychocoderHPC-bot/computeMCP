@@ -1,0 +1,363 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Real-bash checks for the generated session marker wrapper and bootstrap.
+
+These tests execute the generated rcfile and SSH bootstrap in an actual PTY
+with the system bash (skipped when bash is absent) and parse the output with
+the production marker parser.  They complement the scripted PTY doubles in
+``test_sessions.py`` and verify profile sourcing, ``PS0``/``PROMPT_COMMAND``
+chaining and exit-status preservation, ``/dev/fd/3`` heredoc delivery, the
+array-``PROMPT_COMMAND`` and old-bash guards, and marker stripping.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import pty
+import select
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from compute_mcp.session_markers import (
+    SessionMarkerParser,
+    build_bash_wrapper_script,
+    make_marker,
+)
+from compute_mcp.ssh_backend import (
+    _session_bootstrap_command,
+    _session_bootstrap_script,
+)
+
+TOKEN = "0123456789abcdef01234567"
+BASH = shutil.which("bash")
+pytestmark = pytest.mark.skipif(BASH is None, reason="bash is not installed")
+
+
+def _isolated_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("PROMPT_COMMAND", "PS0", "BASH_ENV", "ENV", "CDPATH")
+    }
+    env.update(
+        HOME=str(home),
+        TERM="xterm-256color",
+        PATH=os.environ.get("PATH", "/usr/bin:/bin"),
+    )
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _parse(token: str, raw: bytes) -> tuple[bytes, list]:
+    parser = SessionMarkerParser(token)
+    visible, events = parser.feed(raw)
+    tail = parser.flush()
+    assert tail == b""
+    return visible, events
+
+
+def _run_pty(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    input_text: str,
+    timeout: float = 15.0,
+) -> tuple[int, bytes]:
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        argv,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave)
+    output = bytearray()
+    try:
+        deadline = time.monotonic() + timeout
+        # Wait for the shell's first output (prompt/rcfile markers) before
+        # typing, so readline is initialized and pending input is not flushed.
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                output.extend(chunk)
+                break
+            if proc.poll() is not None:
+                break
+        if proc.poll() is None and input_text:
+            time.sleep(0.05)
+            with contextlib.suppress(OSError):
+                os.write(master, input_text.encode())
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                output.extend(chunk)
+            elif proc.poll() is not None:
+                ready, _, _ = select.select([master], [], [], 0)
+                if not ready:
+                    break
+        if proc.poll() is None:
+            # EIO/EOF on the PTY master can precede the child becoming
+            # waitable; give it a short grace period before declaring a hang.
+            grace = max(deadline - time.monotonic(), 0.5)
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                status = "unavailable"
+                with contextlib.suppress(OSError):
+                    status = Path(f"/proc/{proc.pid}/status").read_text()
+                proc.kill()
+                proc.wait(timeout=5)
+                raise AssertionError(
+                    f"PTY session timed out; proc status: {status}; output tail: "
+                    + bytes(output[-1000:]).decode("utf-8", errors="replace")
+                ) from None
+        while True:
+            ready, _, _ = select.select([master], [], [], 0)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+    return proc.returncode, bytes(output)
+
+
+def _bash_version() -> tuple[int, int]:
+    result = subprocess.run(
+        [BASH, "-c", 'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    major, minor = result.stdout.split(".", 1)
+    return int(major), int(minor)
+
+
+def test_bash_wrapper_sources_profile_chains_hooks_and_strips_markers(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        "export CMCP_PROFILE_SOURCED=yes\n"
+        "PS0='<CMCP_USER_PS0>'\n"
+        "__cmcp_user_prompt() { printf 'USER_PROMPT:%s\\n' \"$?\"; }\n"
+        "PROMPT_COMMAND=__cmcp_user_prompt\n"
+    )
+    rcfile = tmp_path / "rcfile"
+    rcfile.write_text(build_bash_wrapper_script(TOKEN))
+
+    code, raw = _run_pty(
+        [BASH, "--rcfile", str(rcfile), "-i"],
+        env=_isolated_env(home),
+        input_text=(
+            'echo "PROFILE:$CMCP_PROFILE_SOURCED"\n'
+            "false\n"
+            "true\n"
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") in raw
+    assert make_marker(TOKEN, "B") in raw
+    assert make_marker(TOKEN, "D", 1) in raw
+    assert make_marker(TOKEN, "B") + b"<CMCP_USER_PS0>" in raw
+
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert "PROFILE:yes" in text
+    assert "<CMCP_USER_PS0>" in text
+    # Wrapper hook returns the original $? so the user's PROMPT_COMMAND sees 1.
+    assert "USER_PROMPT:1" in text
+    assert "USER_PROMPT:0" in text
+    assert b"\x1b]6973;" not in visible
+    assert TOKEN.encode() not in visible
+
+    kinds = [event.kind for event in events]
+    assert kinds[0] == "I"
+    assert kinds.count("I") == 1
+    assert "B" in kinds and "D" in kinds
+    for index, kind in enumerate(kinds):
+        if kind == "B" and index + 1 < len(kinds):
+            assert kinds[index + 1] == "D"
+    assert 1 in [event.exit_status for event in events if event.kind == "D"]
+    assert 0 in [event.exit_status for event in events if event.kind == "D"]
+
+
+@pytest.mark.parametrize(
+    ("account_shell", "extra_args"),
+    [("bash", ["-c"]), ("/bin/sh", ["-c"])],
+)
+def test_bootstrap_launches_bash_with_dev_fd_rcfile(
+    tmp_path, account_shell, extra_args
+):
+    account_executable = (
+        BASH if account_shell == "bash" else shutil.which(account_shell)
+    )
+    if account_executable is None:
+        pytest.skip(f"{account_shell} is not installed")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = tmp_path / "work dir"
+    cwd.mkdir()
+    command = _session_bootstrap_command(str(cwd), TOKEN)
+    code, raw = _run_pty(
+        [account_executable, *extra_args, command],
+        env=_isolated_env(home, {"SHELL": BASH}),
+        input_text=(
+            "pwd\n"
+            'echo "BOOT:$CMCP_PROFILE_SOURCED"\n'
+            "false\n"
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") in raw
+    assert make_marker(TOKEN, "B") in raw
+    assert make_marker(TOKEN, "D", 1) in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert str(cwd) in text
+    assert "BOOT:yes" in text
+    assert b"\x1b]6973;" not in visible
+    assert TOKEN.encode() not in visible
+    assert events[0].kind == "I"
+    assert 1 in [event.exit_status for event in events if event.kind == "D"]
+
+
+@pytest.mark.parametrize(
+    ("shell", "shell_args"),
+    [("fish", ["--no-config", "-c"]), ("tcsh", ["-f", "-c"])],
+)
+def test_bootstrap_command_works_when_account_shell_is_non_posix(
+    tmp_path, shell, shell_args
+):
+    executable = shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    command = _session_bootstrap_command(None, TOKEN)
+    code, raw = _run_pty(
+        [executable, *shell_args, command],
+        env=_isolated_env(home, {"SHELL": BASH}),
+        input_text=(
+            'echo "NONPOSIX:$CMCP_PROFILE_SOURCED"\n'
+            "false\n"
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") in raw
+    assert make_marker(TOKEN, "D", 1) in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert "NONPOSIX:yes" in text
+    assert b"\x1b]6973;" not in visible
+    assert events[0].kind == "I"
+    assert 1 in [event.exit_status for event in events if event.kind == "D"]
+
+
+def test_bash_wrapper_leaves_array_prompt_command_alone(tmp_path):
+    if _bash_version() < (5, 1):
+        pytest.skip("array PROMPT_COMMAND requires bash >= 5.1")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        "__cmcp_user_array_prompt() { printf 'ARRAY_PROMPT:%s\\n' \"$?\"; }\n"
+        "PROMPT_COMMAND=(__cmcp_user_array_prompt)\n"
+    )
+    rcfile = tmp_path / "rcfile"
+    rcfile.write_text(build_bash_wrapper_script(TOKEN))
+    code, raw = _run_pty(
+        [BASH, "--rcfile", str(rcfile), "-i"],
+        env=_isolated_env(home),
+        input_text=(
+            "echo ARRAY_OK\n"
+            "declare -p PROMPT_COMMAND\n"
+            "exit\n"
+        ),
+    )
+    assert code == 0
+    assert b"\x1b]6973;" not in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert events == []
+    assert "ARRAY_OK" in text
+    assert "ARRAY_PROMPT:0" in text
+    assert "declare -a PROMPT_COMMAND" in text
+
+
+def test_bash_wrapper_old_version_guard_disables_integration(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        "PS0='<OLD_PS0>'\n"
+        "PROMPT_COMMAND='printf \"OLD_PROMPT:%s\\n\" \"$?\"'\n"
+    )
+    script = build_bash_wrapper_script(TOKEN)
+    version_guard = (
+        'if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || '
+        '{ [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && '
+        '[ "${BASH_VERSINFO[1]:-0}" -ge 4 ]; }; then'
+    )
+    assert version_guard in script
+    old_bash_script = script.replace(version_guard, "if false; then")
+    rcfile = tmp_path / "old-rcfile"
+    rcfile.write_text(old_bash_script)
+    code, raw = _run_pty(
+        [BASH, "--rcfile", str(rcfile), "-i"],
+        env=_isolated_env(home),
+        input_text="echo OLD_OK\nexit\n",
+    )
+    assert code == 0
+    assert b"\x1b]6973;" not in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert events == []
+    assert "OLD_OK" in text
+    assert "OLD_PROMPT:0" in text
+    assert "<OLD_PS0>" in text
+
+
+def test_bootstrap_script_heredoc_matches_wrapper_rcfile():
+    script = _session_bootstrap_script("/tmp", TOKEN)
+    assert "exec 3<<'COMPUTEMCP_RC'" in script
+    assert build_bash_wrapper_script(TOKEN) in script
+    assert "cd '/tmp' || exit 1\n" in script

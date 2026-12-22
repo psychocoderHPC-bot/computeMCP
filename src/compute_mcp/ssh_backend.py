@@ -1131,6 +1131,7 @@ class ManagedSession:
     foreground_running: bool = False
     command_exit_status: int | None = None
     command_completed_seq: int = 0
+    completion_acked_seq: int = 0
     input_pending: bool = False
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -2491,29 +2492,77 @@ class SSHBackend:
                     self._release_sftp_state(conn)
 
 
-def _session_bootstrap_command(cwd: str | None, token: str) -> str:
+def _session_bootstrap_script(cwd: str | None, token: str) -> str:
     """Build the POSIX-sh bootstrap that launches bash with the marker rcfile.
 
-    The heredoc is attached to fd 3 and read through ``/dev/fd/3``; non-bash
-    shells, or a missing ``/dev/fd/3``, fall back to the plain login shell
-    without shell integration.
+    The heredoc is attached to fd 3 and read through ``/dev/fd/3``.  The
+    script itself contains POSIX syntax only; :func:`_session_bootstrap_command`
+    wraps it so a non-POSIX account shell (fish, csh/tcsh) parses just one
+    simple command and ``/bin/sh`` runs this script.  Non-bash shells, a
+    missing bash, or a missing ``/dev/fd/3`` fall back to a plain login shell
+    without shell integration, and a missing or non-executable expected shell
+    falls back to ``sh -l``.
     """
     wrapper = build_bash_wrapper_script(token)
-    cd_prefix = f"cd {_shquote(cwd)} && " if cwd else ""
+    lines = []
+    if cwd:
+        lines.append(f"cd {_shquote(cwd)} || exit 1")
+    lines.extend(
+        [
+            '_shell="${SHELL:-/bin/bash}"',
+            'case "${_shell##*/}" in',
+            "  bash)",
+            '    if [ -x "$_shell" ]; then',
+            "      exec 3<<'COMPUTEMCP_RC'",
+            wrapper.rstrip("\n"),
+            "COMPUTEMCP_RC",
+            "      if [ -r /dev/fd/3 ]; then",
+            '        exec "$_shell" --rcfile /dev/fd/3 -i',
+            "      fi",
+            '      exec "$_shell" -l',
+            "    fi",
+            "    ;;",
+            "esac",
+            'if [ -x "$_shell" ]; then',
+            '  exec "$_shell" -l',
+            "fi",
+            "exec sh -l",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _octal_payload(script: str) -> str:
+    """Encode *script* as POSIX ``printf %b`` octal escapes.
+
+    The payload uses only backslashes and octal digits, so it survives
+    single-quoted parsing in fish, csh/tcsh and POSIX shells without embedded
+    newlines or quote-escaping syntax (tcsh rejects multi-line single-quoted
+    strings).  No external decoder such as ``base64`` is required.
+    """
+    return "".join(f"\\{byte:03o}" for byte in script.encode("utf-8"))
+
+
+def _session_bootstrap_command(cwd: str | None, token: str) -> str:
+    """Wrap the POSIX bootstrap in a command non-POSIX login shells accept.
+
+    The SSH exec string is parsed by the account's login shell.  Fish and
+    csh/tcsh reject POSIX case/heredoc syntax, so the outer command consists
+    only of commands and quoting they all understand.  It uses ``/bin/sh``
+    when executable and falls back to the account's plain login shell if
+    POSIX sh is unavailable.  Inside ``sh`` the octal payload is decoded with
+    POSIX ``printf %b`` and evaluated.
+    """
+    script = _session_bootstrap_script(cwd, token)
+    payload = _octal_payload(script)
+    decoder = (
+        '_c="$(printf %b "$1")"; '
+        'if [ -n "$_c" ]; then eval "$_c"; fi; '
+        'exec "${SHELL:-/bin/sh}" -l'
+    )
     return (
-        f"{cd_prefix}"
-        '_shell="${SHELL:-/bin/bash}"; '
-        'case "${_shell##*/}" in '
-        "bash) "
-        "exec 3<<'COMPUTEMCP_RC'\n"
-        f"{wrapper}"
-        "COMPUTEMCP_RC\n"
-        "if [ -r /dev/fd/3 ]; then "
-        'exec "$_shell" --rcfile /dev/fd/3 -i; '
-        "fi; "
-        'exec "$_shell" -l ;; '
-        '*) exec "$_shell" -l ;; '
-        "esac"
+        'test -x /bin/sh || exec "$SHELL" -l; '
+        f"/bin/sh -c '{decoder}' sh '{payload}'"
     )
 
 

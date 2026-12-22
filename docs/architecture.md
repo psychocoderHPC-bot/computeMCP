@@ -328,8 +328,11 @@ Host-key verification is controlled per hop:
   `/dev/fd/3` that emits private OSC 6973 markers for command start/complete;
   the gateway's `SessionMarkerParser` strips them and tracks `running`,
   `command_exit_status`, and `shell_integration` in `sessions.py` (no mux or
-  packaged bundle changes). Non-bash shells fall back to a plain login shell
-  and report integration unavailable.
+  packaged bundle changes). The POSIX bootstrap is encoded into a single
+  `/bin/sh -c` invocation so non-POSIX login shells (fish/csh/tcsh) parse only
+  simple commands; non-bash shells or missing `/dev/fd` fall back to a plain
+  login shell with integration unavailable, and missing `/bin/sh` launches the
+  account login shell.
 
 `user` is the login/route account for the gateway's SSH hop (it may be empty,
 in which case the SSH config decides). `container_user` (default `ubuntu`) is

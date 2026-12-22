@@ -31,13 +31,13 @@ MARKER_INTRO = b"\x1b]" + str(MARKER_OSC).encode("ascii") + b";"
 # prefix can be held while waiting for a terminator.
 _MAX_EVENT_PAYLOAD = 32
 
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 MarkerKind = Literal["I", "B", "D"]
 
 
 def _validate_token(token: str) -> None:
-    if not isinstance(token, str) or not _TOKEN_RE.match(token):
+    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
         raise ValueError("session marker token must match [A-Za-z0-9_-]+")
 
 
