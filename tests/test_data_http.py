@@ -877,6 +877,10 @@ async def test_preview_start_private_and_capability_gates(tmp_path):
         assert len(transport.submits) == 1
         submit_kwargs = transport.submit_calls[0]
         assert submit_kwargs["data_mounts"]["shared"] is False
+        assert submit_kwargs["data_mounts"]["handles"] == sorted(
+            [handle_a, handle_b]
+        )
+        assert submit_kwargs["data_mounts"]["audience"] == []
         assert [
             m["handle"] for m in submit_kwargs["data_mounts"]["mounts"]
         ] == sorted([handle_a, handle_b])
@@ -1031,6 +1035,18 @@ async def test_shared_audience_intersection_reuse_conflict_and_guards(tmp_path):
         job = shared_job["job"]
         assert job["data_mounts"][0]["access"] == "ro"
         assert job["data_mounts"][0]["grant_id"] == ga["grant_id"]
+        shared_submit = [
+            call
+            for call in transport.submit_calls
+            if call.get("data_mounts")
+            and call["data_mounts"].get("shared") is True
+        ][-1]
+        assert shared_submit["data_mounts"]["handles"] == [handle]
+        assert shared_submit["data_mounts"]["audience"] == [
+            "alice",
+            "bob",
+            "carol",
+        ]
         record = gw.job_store.load_record(job_id)
         assert record.kind == "shared"
         assert record.data_audience == ("alice", "bob", "carol")

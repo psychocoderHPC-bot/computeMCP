@@ -1090,17 +1090,27 @@ def check_shared_reuse_data(gw: Any, client: Any, record: Any) -> None:
 
 def submit_data_mounts_payload(plan: Any, record: Any) -> dict[str, Any] | None:
     handles = tuple(
-        getattr(plan, "data_handles", ()) or getattr(record, "data_handles", ()) or ()
+        getattr(plan, "data_handles", ())
+        or getattr(record, "data_handles", ())
+        or getattr(plan, "handles", ())
+        or ()
     )
     if not handles:
         return None
-    plan_digest = getattr(plan, "data_plan_digest", None) or getattr(
-        record, "data_plan_digest", None
+    plan_digest = (
+        getattr(plan, "data_plan_digest", None)
+        or getattr(record, "data_plan_digest", None)
+        or getattr(plan, "digest", None)
     )
+    shared = bool(getattr(plan, "shared", False))
     mounts: list[dict[str, Any]] = []
     source_mounts = getattr(record, "data_mounts", ()) or ()
     if not source_mounts:
-        source_mounts = getattr(plan, "data_mounts", ()) or ()
+        source_mounts = (
+            getattr(plan, "data_mounts", ())
+            or getattr(plan, "mounts", ())
+            or ()
+        )
     for item in source_mounts:
         getter = (
             item.get
@@ -1118,9 +1128,29 @@ def submit_data_mounts_payload(plan: Any, record: Any) -> dict[str, Any] | None:
                 "grant_revision": getter("grant_revision"),
             }
         )
+    mounts.sort(key=lambda item: str(item["handle"]))
+    canonical_handles = (
+        tuple(str(item["handle"]) for item in mounts)
+        if mounts
+        else tuple(sorted(str(handle) for handle in handles))
+    )
+    if shared:
+        audience_source = (
+            getattr(plan, "data_audience", ())
+            or getattr(record, "data_audience", ())
+            or getattr(plan, "audience", ())
+            or ()
+        )
+        audience = sorted(
+            {str(entry) for entry in audience_source if isinstance(entry, str) and entry}
+        )
+    else:
+        audience = []
     return {
         "plan_digest": plan_digest,
-        "shared": bool(getattr(plan, "shared", False)),
+        "shared": shared,
+        "handles": list(canonical_handles),
+        "audience": audience,
         "mounts": mounts,
     }
 

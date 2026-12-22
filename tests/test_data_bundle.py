@@ -540,9 +540,12 @@ def test_data_mounts_normalizes_and_writes_helper_plan_file(tmp_path):
     )
     normalized = _validate_data_mounts_bundle(value)
     helper_normalized = _helper()._validate_data_mounts(value)
+    assert normalized == helper_normalized
     assert normalized["plan_digest"] == helper_normalized["plan_digest"]
     assert normalized["shared"] == helper_normalized["shared"]
     assert normalized["mounts"] == helper_normalized["mounts"]
+    assert normalized["handles"] == [DATA_ID_A, DATA_ID_B]
+    assert normalized["audience"] == []
     assert helper_normalized["handles"] == [DATA_ID_A, DATA_ID_B]
     assert helper_normalized["audience"] == []
     assert normalized["mounts"][0]["mount_path"] == "/project/input"
@@ -805,7 +808,14 @@ def test_submit_lifecycle_payload_carries_bounded_data_mounts(tmp_path):
         ]
     )
     payload = _build_lifecycle_payload(request(wire), manifest)
-    assert payload["data_mounts"] == wire
+    assert payload["data_mounts"] == {
+        "plan_digest": wire["plan_digest"],
+        "shared": False,
+        "handles": [DATA_ID_A, DATA_ID_B],
+        "audience": [],
+        "mounts": wire["mounts"],
+    }
+    assert payload["data_mounts"] == _helper()._validate_data_mounts(wire)
     baseline = _build_lifecycle_payload(request(), manifest)
     assert "data_mounts" not in baseline
     with pytest.raises(bundle_module._RequestRejected) as excinfo:
@@ -1316,3 +1326,104 @@ def test_mux_helpers_advertise_data_operations_and_reject_unknown():
 
     with pytest.raises(UnsupportedOperation):
         asyncio.run(mux.Multiplexer.open_typed_stream(DummyMux(), "DATA_EXEC", "r"))
+
+
+def test_gateway_data_submit_payload_is_canonical_for_private_and_shared():
+    from types import SimpleNamespace
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessService
+
+    private_mount = _mount()
+    private_digest = _canonical_plan_digest([private_mount], shared=False)
+    private_plan = SimpleNamespace(
+        data_handles=(DATA_ID_A,),
+        data_plan_digest=private_digest,
+        shared=False,
+        data_audience=(),
+        data_mounts=(private_mount,),
+    )
+    private_payload = gd.submit_data_mounts_payload(private_plan, private_plan)
+    assert private_payload == {
+        "plan_digest": private_digest,
+        "shared": False,
+        "handles": [DATA_ID_A],
+        "audience": [],
+        "mounts": [private_mount],
+    }
+    assert _validate_data_mounts_bundle(private_payload) == private_payload
+    assert _helper()._validate_data_mounts(private_payload) == private_payload
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        service = DataAccessService(Path(tmp) / "state")
+        service.sync_clients(["alice", "bob"])
+        ga = service.create_grant(
+            actor="admin",
+            target="site",
+            path="/shared/data",
+            client="alice",
+            access="ro",
+        )
+        gb = service.create_grant(
+            actor="admin",
+            target="site",
+            path="/shared/data",
+            client="bob",
+            access="ro",
+        )
+        shared_plan = service.authorize_job_selection(
+            client="alice",
+            target="site",
+            handles=[ga.resource_id],
+            shared=True,
+            audience=("alice", "bob"),
+        )
+        record = SimpleNamespace(
+            data_handles=shared_plan.handles,
+            data_plan_digest=shared_plan.digest,
+            data_audience=shared_plan.audience,
+            data_mounts=(),
+        )
+        shared_payload = gd.submit_data_mounts_payload(shared_plan, record)
+        assert shared_payload is not None
+        assert shared_payload["shared"] is True
+        assert shared_payload["handles"] == list(shared_plan.handles)
+        assert shared_payload["audience"] == ["alice", "bob"]
+        assert shared_payload["plan_digest"] == shared_plan.digest
+        assert _validate_data_mounts_bundle(shared_payload) == shared_payload
+        helper_shared = _helper()._validate_data_mounts(shared_payload)
+        assert helper_shared == shared_payload
+        # Shared payloads from either caller validate and share the same digest.
+        other_plan = service.authorize_job_selection(
+            client="bob",
+            target="site",
+            handles=[gb.resource_id],
+            shared=True,
+            audience=("alice", "bob"),
+        )
+        other_payload = gd.submit_data_mounts_payload(other_plan, record)
+        assert other_payload is not None
+        assert other_payload["plan_digest"] == shared_payload["plan_digest"]
+        assert _helper()._validate_data_mounts(other_payload) == other_payload
+
+
+def test_legacy_three_field_private_wire_is_accepted_and_normalized():
+    wire = _wire_mounts()
+    assert set(wire) == {"plan_digest", "shared", "mounts"}
+    normalized = _validate_data_mounts_bundle(wire)
+    assert set(normalized) == {
+        "plan_digest",
+        "shared",
+        "handles",
+        "audience",
+        "mounts",
+    }
+    assert normalized["handles"] == [DATA_ID_A]
+    assert normalized["audience"] == []
+    assert normalized == _helper()._validate_data_mounts(wire)
+    with pytest.raises(bundle_module._RequestRejected):
+        _validate_data_mounts_bundle(_wire_mounts(audience=["bob"]))
+    with pytest.raises(_helper().RequestRejected):
+        _helper()._validate_data_mounts(_wire_mounts(audience=["bob"]))

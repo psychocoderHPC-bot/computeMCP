@@ -37,7 +37,7 @@ import types
 import unicodedata
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Mapping, cast
+from typing import Any, Mapping, Sequence, cast
 
 import asyncssh
 
@@ -3278,15 +3278,65 @@ def _validate_data_identifier_bundle(
     return value
 
 
+def _data_plan_digest_bundle(
+    *,
+    handles: Sequence[str],
+    mounts: Sequence[Mapping[str, object]],
+    shared: bool,
+    audience: Sequence[str],
+) -> str:
+    """Canonical mount-plan digest matching schemas.data/helper formula."""
+    mount_payloads: list[dict[str, object]] = []
+    for mount in mounts:
+        if shared:
+            entry = {
+                "handle": mount["handle"],
+                "native_path": mount["native_path"],
+                "mount_path": mount["mount_path"],
+                "access": mount["access"],
+                "resource_revision": mount["resource_revision"],
+            }
+        else:
+            entry = {
+                "handle": mount["handle"],
+                "grant_id": mount["grant_id"],
+                "native_path": mount["native_path"],
+                "mount_path": mount["mount_path"],
+                "access": mount["access"],
+                "resource_revision": mount["resource_revision"],
+                "grant_revision": mount["grant_revision"],
+            }
+        mount_payloads.append(entry)
+    payload = {
+        "handles": list(handles),
+        "mounts": mount_payloads,
+        "shared": bool(shared),
+        "audience": list(audience),
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
 def _validate_data_mounts_bundle(value: object) -> dict[str, object]:
-    """Validate the bounded structured SUBMIT ``data_mounts`` object."""
+    """Validate the bounded structured SUBMIT ``data_mounts`` object.
+
+    Canonical SUBMIT payloads carry ``handles`` and ``audience`` alongside the
+    helper's core fields.  Legacy 3-field private payloads remain accepted and
+    are normalized to the canonical 5-field form before serialization.
+    """
     if not isinstance(value, Mapping):
         raise _RequestRejected("invalid_data_mounts")
     keys = set(value)
-    allowed = {"plan_digest", "shared", "mounts"}
+    allowed = {"plan_digest", "shared", "mounts", "handles", "audience"}
     if keys - allowed:
         raise _RequestRejected("unknown_field")
-    if keys != allowed:
+    if not {"plan_digest", "shared", "mounts"} <= keys:
         raise _RequestRejected("invalid_data_mounts")
     plan_digest = value.get("plan_digest")
     if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(
@@ -3367,9 +3417,48 @@ def _validate_data_mounts_bundle(value: object) -> dict[str, object]:
                 "grant_revision": grant_revision,
             }
         )
+    derived_handles = [str(item["handle"]) for item in mounts]
+    if "handles" in value:
+        declared_handles = value.get("handles")
+        if (
+            not isinstance(declared_handles, list)
+            or any(not isinstance(item, str) for item in declared_handles)
+            or declared_handles != derived_handles
+        ):
+            raise _RequestRejected("invalid_data_mounts")
+        handles = declared_handles
+    else:
+        handles = derived_handles
+    if "audience" in value:
+        raw_audience = value.get("audience")
+        if (
+            not isinstance(raw_audience, list)
+            or any(
+                not isinstance(item, str) or not item or len(item) > 256
+                for item in raw_audience
+            )
+            or raw_audience != sorted(raw_audience)
+            or len(set(raw_audience)) != len(raw_audience)
+        ):
+            raise _RequestRejected("invalid_data_mounts")
+        audience = raw_audience
+    else:
+        audience = []
+    if not shared and audience:
+        raise _RequestRejected("invalid_data_mounts")
+    expected_digest = _data_plan_digest_bundle(
+        handles=handles,
+        mounts=mounts,
+        shared=shared,
+        audience=audience,
+    )
+    if plan_digest != expected_digest:
+        raise _RequestRejected("invalid_data_mounts")
     return {
         "plan_digest": plan_digest,
         "shared": shared,
+        "handles": list(handles),
+        "audience": list(audience),
         "mounts": mounts,
     }
 
