@@ -627,7 +627,7 @@ _CALL_CASES: tuple[tuple[str, dict[str, object], _CallRecord], ...] = (
 )
 
 _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "computeMCP_targets": (frozenset(), frozenset()),
+    "computeMCP_targets": (frozenset(), frozenset({"detail"})),
     "computeMCP_status": (frozenset({"target"}), frozenset()),
     "computeMCP_exec": (
         frozenset({"target", "command"}),
@@ -812,6 +812,11 @@ _BASE_DRAFT: dict[str, object] = {
 
 _INVALID_CASES: tuple[tuple[str, dict[str, object], str], ...] = (
     (
+        "computeMCP_targets",
+        {"detail": "bogus"},
+        "detail",
+    ),
+    (
         "computeMCP_status",
         {"target": "rosi", "extra": 1},
         "extra",
@@ -873,6 +878,19 @@ async def test_migrated_tools_forward_identical_gateway_payloads() -> None:
         client.calls.clear()
         await server.call_tool(tool, arguments)
         assert client.calls == [expected], tool
+
+
+async def test_targets_detail_minimal_forwards_query() -> None:
+    client = _RecordingClient()
+    server = build_server(client)
+    await server.call_tool("computeMCP_targets", {"detail": "minimal"})
+    await server.call_tool("computeMCP_targets", {"detail": "full"})
+    await server.call_tool("computeMCP_targets", {})
+    assert client.calls == [
+        _CallRecord("GET", "/v1/targets", None, {"detail": "minimal"}, None),
+        _CallRecord("GET", "/v1/targets", None, None, None),
+        _CallRecord("GET", "/v1/targets", None, None, None),
+    ]
 
 
 async def test_shared_preview_forwards_explicit_null_clean_home() -> None:
@@ -1303,6 +1321,11 @@ async def test_boundary_validated_once_per_request(
     client = _RecordingClient()
     server = build_server(client)
     cases: tuple[tuple[str, dict[str, object], str], ...] = (
+        (
+            "computeMCP_targets",
+            {"detail": "minimal"},
+            "computeMCP_targets",
+        ),
         (
             "computeMCP_job_wait",
             {"job_id": "J7", "timeout": 1},

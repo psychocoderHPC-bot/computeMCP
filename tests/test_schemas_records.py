@@ -42,6 +42,8 @@ from compute_mcp.schemas.responses import (
     SqueueJobRow,
     TargetItem,
     TargetListResponse,
+    TargetMinimalItem,
+    TargetMinimalListResponse,
     is_known_error_code,
     parse_gateway_error_envelope,
     parse_response,
@@ -1216,6 +1218,64 @@ def test_error_envelope_malformed_and_stable_codes() -> None:
         assert model.code == code
         assert is_known_error_code(code)
     assert "preset_locked" in GATEWAY_ERROR_CODES
+
+
+def test_minimal_target_response_contract() -> None:
+    assert "connected" not in TargetItem.model_fields
+    assert "remaining_jobs" not in TargetItem.model_fields
+    parsed = parse_response(
+        TargetMinimalListResponse,
+        {
+            "targets": [
+                {
+                    "name": "hal",
+                    "state": "connected",
+                    "sharing": "exclusive",
+                    "remaining_jobs": 3,
+                    "connected": True,
+                    "future_key": "ignored",
+                },
+                {
+                    "name": "gpu03",
+                    "state": "disconnected",
+                    "sharing": None,
+                    "remaining_jobs": None,
+                    "connected": False,
+                },
+            ],
+            "future_top": 1,
+        },
+    )
+    first = parsed.targets[0]
+    assert list(first.model_dump().keys()) == [
+        "name",
+        "state",
+        "sharing",
+        "remaining_jobs",
+        "connected",
+    ]
+    assert first.model_dump() == {
+        "name": "hal",
+        "state": "connected",
+        "sharing": "exclusive",
+        "remaining_jobs": 3,
+        "connected": True,
+    }
+    assert "future_key" not in first.model_dump()
+    second = parsed.targets[1]
+    assert second.remaining_jobs is None
+    assert second.connected is False
+    single = parse_response(
+        TargetMinimalItem,
+        {
+            "name": "hal",
+            "state": "connected",
+            "sharing": "exclusive",
+            "remaining_jobs": None,
+            "connected": True,
+        },
+    )
+    assert single.remaining_jobs is None
 
 
 def test_typed_responses_and_unknown_key_tolerance() -> None:

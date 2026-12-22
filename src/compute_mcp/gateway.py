@@ -141,6 +141,7 @@ from .schemas.gateway import (
     SessionReadRequest,
     SessionResizeRequest,
     SessionWriteRequest,
+    TargetsListQuery,
 )
 from .validation import boundary_to_policy_error, parse_gateway_request
 from .slurm_policy import (
@@ -900,6 +901,31 @@ def _parse_gateway_body(model, body, boundary):
         return parse_gateway_request(model, body, boundary)
     except BoundaryError as exc:
         raise boundary_to_policy_error(exc) from None
+
+
+def _minimal_target_row(status: Mapping[str, Any]) -> dict[str, Any]:
+    """Project one full target status row to the minimal discovery shape."""
+    raw_state = status.get("state")
+    state = raw_state if isinstance(raw_state, str) else ""
+    raw_sharing = status.get("sharing")
+    sharing = raw_sharing if isinstance(raw_sharing, str) else None
+    remaining_jobs: int | None = None
+    usage = status.get("usage")
+    if isinstance(usage, Mapping):
+        target_usage = usage.get("target")
+        if isinstance(target_usage, Mapping):
+            remaining = target_usage.get("remaining")
+            if isinstance(remaining, int) and not isinstance(remaining, bool):
+                remaining_jobs = remaining
+    raw_name = status.get("name")
+    name = raw_name if isinstance(raw_name, str) else ""
+    return {
+        "name": name,
+        "state": state,
+        "sharing": sharing,
+        "remaining_jobs": remaining_jobs,
+        "connected": state == "connected",
+    }
 
 
 def _query_required_string(request: web.Request, name: str) -> str:
@@ -11456,6 +11482,17 @@ class Gateway:
 
     async def h_list_targets(self, request: web.Request) -> web.Response:
         client = self._auth(request)
+        raw = (
+            {"detail": request.query["detail"]}
+            if "detail" in request.query
+            else {}
+        )
+        parsed = _parse_gateway_body(TargetsListQuery, raw, "targets")
+        if parsed.detail == "minimal":
+            rows = [
+                _minimal_target_row(row) for row in self.list_targets(client)
+            ]
+            return web.json_response({"targets": rows})
         return web.json_response({"targets": self.list_targets(client)})
 
     async def h_get_target(self, request: web.Request) -> web.Response:

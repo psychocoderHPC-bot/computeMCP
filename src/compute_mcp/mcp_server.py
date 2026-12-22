@@ -896,8 +896,17 @@ def build_server(client: GatewayClient) -> MCPServer:
     )
 
     @mcp.tool()
-    async def computeMCP_targets() -> dict:
+    async def computeMCP_targets(detail: str = "full") -> dict:
         """List remote compute targets available to this Terok task.
+
+        `detail="full"` (the default) returns the complete target rows,
+        including plan, usage, rights, container and routing details; use
+        `computeMCP_status(target)` for the full detail of one target.
+        `detail="minimal"` returns only `name`, `state`, `sharing`,
+        `remaining_jobs` and `connected` per target, where `connected` is
+        `state == "connected"` and `remaining_jobs` is `null` when usage is
+        unavailable. The minimal form omits `node_info`, `agent`, plan, rights
+        and container details.
 
         Call this before any other compute tool and only use the returned
         target names. Each target reports `state` and `sharing`; `sharing` is
@@ -936,12 +945,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         gateway dials (the container's published loopback host:port, or the
         allocation relay's local port), and `null` when no endpoint is active.
         """
-        _parse_tool_request(
+        parsed = _parse_tool_request(
             _request_models.TargetsRequest,
             _take_call_arguments(),
             "computeMCP_targets",
         )
-        return await client.request("GET", "/v1/targets")
+        params = (
+            {"detail": parsed.detail}
+            if parsed.detail != "full"
+            else None
+        )
+        return await client.request("GET", "/v1/targets", params=params)
 
     @mcp.tool()
     async def computeMCP_status(target: str) -> dict:
