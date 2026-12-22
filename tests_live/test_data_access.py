@@ -2028,27 +2028,20 @@ async def test_queued_revocation_and_deleted_source_activation(
         assert not deleted_dir.exists(), "deleted source directory was recreated"
         logs_a = await job_logs(http, live, job_a)
         logs_b = await job_logs(http, live, job_b)
-        combined = json.dumps(
-            {
-                "a": logs_a,
-                "b": logs_b,
-                "terminal_a": terminal_a,
-                "terminal_b": terminal_b,
-            },
-            sort_keys=True,
-            default=str,
-        ).lower()
-        assert any(
-            token in combined
-            for token in (
-                "activation",
-                "revoked",
-                "source",
-                "denied",
-                "missing",
-                "failed",
-            )
-        ), combined[:2000]
+        assert logs_a.get("available") is True, logs_a
+        assert logs_b.get("available") is True, logs_b
+        text_a = "\n".join(
+            str(logs_a.get(key, "")) for key in ("stdout", "stderr")
+        )
+        text_b = "\n".join(
+            str(logs_b.get(key, "")) for key in ("stdout", "stderr")
+        )
+        assert "data activation gate failed [data_activation_denied]" in text_a, text_a
+        assert "activation denied: data_grant_revoked" in text_a, text_a
+        assert "data activation gate failed [data_source_missing]" in text_b, text_b
+        assert str(deleted_dir) in text_b, text_b
+        assert not marker_file.exists(), "revoked queued job ran user code"
+        assert not workspace_marker.exists(), "deleted-source job ran user code"
     finally:
         for job_id in jobs:
             with contextlib.suppress(Exception):
@@ -2081,6 +2074,7 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
     operator = ctx.token("operator")
     shared_job: str | None = None
     session_id: str | None = None
+    live_session_id: str | None = None
     original_config: str | None = None
     grant_ids: list[str] = []
     try:
@@ -2115,9 +2109,12 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
                 live2_output["grant_id"],
             ]
         )
-        # The same physical directory is deduplicated to one resource handle.
+        # The same physical directory is deduplicated to one resource handle,
+        # while each participant has a distinct caller-specific grant ID.
         assert live_input["handle"] == live2_input["handle"]
         assert live_output["handle"] == live2_output["handle"]
+        assert live_input["grant_id"] != live2_input["grant_id"]
+        assert live_output["grant_id"] != live2_output["grant_id"]
         handles = sorted([live_input["handle"], live_output["handle"]])
 
         # Start the shared job through the real MCP job surface.
@@ -2142,6 +2139,10 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
         assert set(mounts) == set(handles), mounts
         assert mounts[live_input["handle"]].get("access") == "ro"
         assert mounts[live_output["handle"]].get("access") == "rw"
+        assert mounts[live_input["handle"]].get("grant_id") == live_input["grant_id"]
+        assert mounts[live_output["handle"]].get("grant_id") == live_output["grant_id"]
+        assert mounts[live_input["handle"]].get("grant_id") != live2_input["grant_id"]
+        assert mounts[live_output["handle"]].get("grant_id") != live2_output["grant_id"]
         slurm_id = ready.get("slurm_job_id")
         assert slurm_id is not None
 
@@ -2165,6 +2166,59 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
         }
         assert preview_mounts[live_input["handle"]].get("access") == "ro"
         assert preview_mounts[live_output["handle"]].get("access") == "rw"
+        assert (
+            preview_mounts[live_input["handle"]].get("grant_id")
+            == live2_input["grant_id"]
+        )
+        assert (
+            preview_mounts[live_output["handle"]].get("grant_id")
+            == live2_output["grant_id"]
+        )
+        assert (
+            preview_mounts[live_input["handle"]].get("grant_id")
+            != live_input["grant_id"]
+        )
+        assert (
+            preview_mounts[live_output["handle"]].get("grant_id")
+            != live_output["grant_id"]
+        )
+
+        # The other participant previewing the identical selection also sees
+        # only their own grant identity, never live2's.
+        live_shared_preview = await gatewayctl_ok(
+            ctx,
+            "live",
+            [
+                "target-shared",
+                "live",
+                "--data-handle",
+                live_input["handle"],
+                "--data-handle",
+                live_output["handle"],
+                "--dry-run",
+            ],
+        )
+        assert job_data_handles(live_shared_preview) == handles
+        live_preview_mounts = {
+            item.get("handle"): item
+            for item in job_data_mounts(live_shared_preview)
+        }
+        assert (
+            live_preview_mounts[live_input["handle"]].get("grant_id")
+            == live_input["grant_id"]
+        )
+        assert (
+            live_preview_mounts[live_output["handle"]].get("grant_id")
+            == live_output["grant_id"]
+        )
+        assert (
+            live_preview_mounts[live_input["handle"]].get("grant_id")
+            != live2_input["grant_id"]
+        )
+        assert (
+            live_preview_mounts[live_output["handle"]].get("grant_id")
+            != live2_output["grant_id"]
+        )
 
         reused = await gatewayctl_ok(
             ctx,
@@ -2182,6 +2236,26 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
             reused.get("job", {}).get("job_id") if isinstance(reused.get("job"), dict) else None
         )
         assert reused_job == shared_job, reused
+        reused_job_body = (
+            reused.get("job") if isinstance(reused.get("job"), dict) else {}
+        )
+        reused_mounts = {
+            item.get("handle"): item
+            for item in job_data_mounts(reused_job_body)
+        }
+        assert set(reused_mounts) == set(handles), reused
+        assert (
+            reused_mounts[live2_input["handle"]].get("grant_id")
+            == live2_input["grant_id"]
+        )
+        assert (
+            reused_mounts[live2_output["handle"]].get("grant_id")
+            == live2_output["grant_id"]
+        )
+        assert (
+            reused_mounts[live2_input["handle"]].get("grant_id")
+            != live_input["grant_id"]
+        )
 
         # Empty or different selection returns shared_profile_conflict and does
         # not replace the running shared container.
@@ -2210,11 +2284,22 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
             item.get("handle"): item for item in job_data_mounts(live2_status)
         }
         assert set(live2_mounts) == set(handles)
-        if live2_mounts[live_input["handle"]].get("grant_id") is not None:
-            assert (
-                live2_mounts[live_input["handle"]].get("grant_id")
-                == live2_input["grant_id"]
-            )
+        assert (
+            live2_mounts[live_input["handle"]].get("grant_id")
+            == live2_input["grant_id"]
+        )
+        assert (
+            live2_mounts[live_output["handle"]].get("grant_id")
+            == live2_output["grant_id"]
+        )
+        assert (
+            live2_mounts[live_input["handle"]].get("grant_id")
+            != live_input["grant_id"]
+        )
+        assert (
+            live2_mounts[live_output["handle"]].get("grant_id")
+            != live_output["grant_id"]
+        )
         live_read = await exec_in_job(
             http,
             live,
@@ -2264,38 +2349,31 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
         await _enable_late_shared_use(ctx, http)
         # The late client has no data grants: any path to the data-mounted
         # shared deployment, including jobless operations, must be denied.
+        # Current gateway contract: every shared data access path
+        # (gateway_data.check_shared_data_access) fails closed with
+        # shared_data_access_conflict when the caller lacks the required grant
+        # or the live audience differs from the frozen plan audience.
         late_exec = await http.request(
             "POST",
             "/v1/exec",
             token=late,
             json_body={"target": "live", "command": "id"},
         )
-        assert late_exec.status >= 400, late_exec.text
-        assert late_exec.json().get("code") in {
-            "shared_data_access_conflict",
-            "shared_profile_conflict",
-            "data_access_denied",
-            "data_not_found",
-            "operation_denied",
-            "not_found",
-            "job_not_found",
-        }
+        assert late_exec.status == 409, late_exec.text
+        assert late_exec.json().get("code") == "shared_data_access_conflict", late_exec.text
         late_explicit = await http.request(
             "POST",
             "/v1/exec",
             token=late,
             json_body={"target": "live", "job_id": shared_job, "command": "id"},
         )
-        assert late_explicit.status >= 400, late_explicit.text
-        assert late_explicit.json().get("code") in {
-            "shared_data_access_conflict",
-            "shared_profile_conflict",
-            "data_access_denied",
-            "data_not_found",
-            "operation_denied",
-            "not_found",
-            "job_not_found",
-        }
+        assert late_explicit.status == 409, late_explicit.text
+        assert (
+            late_explicit.json().get("code") == "shared_data_access_conflict"
+        ), late_explicit.text
+        # Shared submit/reuse wraps the same authorization conflict as
+        # shared_profile_conflict with reason data_access_conflict when an
+        # active shared deployment exists (_target_shared_managed).
         _, late_conflict = await gatewayctl_error(
             ctx,
             "late",
@@ -2308,13 +2386,8 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
                 live_output["handle"],
             ],
         )
-        assert late_conflict.get("code") in {
-            "shared_data_access_conflict",
-            "shared_profile_conflict",
-            "data_not_found",
-            "data_access_denied",
-            "operation_denied",
-        }, late_conflict
+        assert late_conflict.get("code") == "shared_profile_conflict", late_conflict
+        assert late_conflict.get("reason") == "data_access_conflict", late_conflict
         # The running shared container was not replaced by the late request.
         still_same = await job_status(http, operator, shared_job)
         assert still_same.get("slurm_job_id") == slurm_id
@@ -2332,7 +2405,8 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
         )
         assert jobless_again.get("exit_status") == 0, jobless_again
 
-        # Open a gateway-managed session as live2 before revoking its grant.
+        # Open gateway-managed sessions for both attached clients before
+        # revoking live2's grant.
         session = await http.request(
             "POST",
             "/v1/sessions",
@@ -2345,41 +2419,54 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
                 "cwd": "/home/ubuntu",
             },
         )
-        if 200 <= session.status < 300:
-            session_id = session.json().get("session_id")
+        session_body = require_ok(session, "live2 shared session create")
+        session_id = session_body.get("session_id")
         assert isinstance(session_id, str), session.text
+        live_session = await http.request(
+            "POST",
+            "/v1/sessions",
+            token=live,
+            json_body={
+                "target": "live",
+                "job_id": shared_job,
+                "columns": 100,
+                "rows": 30,
+                "cwd": "/home/ubuntu",
+            },
+        )
+        live_session_body = require_ok(live_session, "live shared session create")
+        live_session_id = live_session_body.get("session_id")
+        assert isinstance(live_session_id, str), live_session.text
 
-        # Revoke live2's input grant: new accesses and jobless calls for live2
-        # are denied, its gateway session is closed, while live keeps access.
+        # Revoke live2's input grant: its gateway-managed session is closed,
+        # and all shared data paths for both attached clients are denied with
+        # the documented authorization conflict; no session remains usable.
         revoked = await _revoke_cli(
             ctx, live2_input["grant_id"], reason="shared audience revocation"
         )
         assert _grant_obj(revoked).get("state") == "revoked"
+        assert revoked.get("closed_shared_sessions") == 1, revoked
         live2_denied = await http.request(
             "POST",
             "/v1/exec",
             token=live2,
             json_body={"target": "live", "job_id": shared_job, "command": "id"},
         )
-        assert live2_denied.status >= 400, live2_denied.text
-        assert live2_denied.json().get("code") in {
-            "data_grant_revoked",
-            "data_not_found",
-            "shared_data_access_conflict",
-            "shared_profile_conflict",
-            "data_access_denied",
-            "operation_denied",
-            "not_found",
-            "job_not_found",
-        }
+        assert live2_denied.status == 409, live2_denied.text
+        assert (
+            live2_denied.json().get("code") == "shared_data_access_conflict"
+        ), live2_denied.text
         live2_jobless = await http.request(
             "POST",
             "/v1/exec",
             token=live2,
             json_body={"target": "live", "command": "id"},
         )
-        assert live2_jobless.status >= 400, live2_jobless.text
-        live2_denied_rel = await gatewayctl_error(
+        assert live2_jobless.status == 409, live2_jobless.text
+        assert (
+            live2_jobless.json().get("code") == "shared_data_access_conflict"
+        ), live2_jobless.text
+        _, live2_denied_rel = await gatewayctl_error(
             ctx,
             "live2",
             [
@@ -2391,39 +2478,93 @@ async def test_shared_data_audience_reuse_late_change_and_revocation(
                 live2_output["handle"],
             ],
         )
-        assert live2_denied_rel[1].get("code") in {
-            "data_grant_revoked",
-            "data_not_found",
-            "shared_data_access_conflict",
-            "shared_profile_conflict",
-            "data_access_denied",
-            "operation_denied",
-        }
+        assert live2_denied_rel.get("code") == "shared_profile_conflict", live2_denied_rel
+        assert live2_denied_rel.get("reason") == "data_access_conflict", live2_denied_rel
+
+        # The revoked client's session was detached and is gone: every session
+        # operation returns the documented 404 unknown-session response and
+        # the session no longer appears in its owner's session list.
         session_state = await http.request(
             "GET",
             f"/v1/sessions/{session_id}",
             token=live2,
             params={"job_id": shared_job},
         )
-        if 200 <= session_state.status < 300:
-            body = session_state.json()
-            assert body.get("closed") is True or body.get("running") is False, body
-        else:
-            assert session_state.status in (403, 404), session_state.text
+        assert session_state.status == 404, session_state.text
+        assert "unknown session" in session_state.text.lower(), session_state.text
+        for method, path, body in (
+            ("POST", f"/v1/sessions/{session_id}/write", {"data": "true\n", "job_id": shared_job}),
+            ("POST", f"/v1/sessions/{session_id}/read", {"job_id": shared_job, "max_bytes": 1024, "wait": 0.0}),
+        ):
+            response = await http.request(
+                method, path, token=live2, json_body=body
+            )
+            assert response.status == 404, response.text
+            assert "unknown session" in response.text.lower(), response.text
+        owner_sessions = require_ok(
+            await http.request(
+                "GET",
+                "/v1/sessions",
+                token=live2,
+                params={"job_id": shared_job},
+            ),
+            "live2 sessions after close",
+        )
+        assert all(
+            item.get("session_id") != session_id
+            for item in owner_sessions.get("sessions", [])
+        ), owner_sessions
+
+        # The surviving live session is denied on every access path because
+        # the shared plan no longer rechecks cleanly after live2's revocation.
+        live_session_state = await http.request(
+            "GET",
+            f"/v1/sessions/{live_session_id}",
+            token=live,
+            params={"job_id": shared_job},
+        )
+        assert live_session_state.status == 409, live_session_state.text
+        assert (
+            live_session_state.json().get("code") == "shared_data_access_conflict"
+        ), live_session_state.text
+        live_session_write = await http.request(
+            "POST",
+            f"/v1/sessions/{live_session_id}/write",
+            token=live,
+            json_body={"data": "true\n", "job_id": shared_job},
+        )
+        assert live_session_write.status == 409, live_session_write.text
+        assert (
+            live_session_write.json().get("code") == "shared_data_access_conflict"
+        ), live_session_write.text
+        live_session_read = await http.request(
+            "POST",
+            f"/v1/sessions/{live_session_id}/read",
+            token=live,
+            json_body={"job_id": shared_job, "max_bytes": 1024, "wait": 0.0},
+        )
+        assert live_session_read.status == 409, live_session_read.text
+        assert (
+            live_session_read.json().get("code") == "shared_data_access_conflict"
+        ), live_session_read.text
+
         # Revocation never auto-cancels the shared container; explicit
         # operator cancellation remains required.
         still_running = await job_status(http, operator, shared_job)
         assert still_running.get("state") == "ready", still_running
         assert still_running.get("slurm_job_id") == slurm_id
     finally:
-        if session_id is not None:
-            with contextlib.suppress(Exception):
-                await http.request(
-                    "DELETE",
-                    f"/v1/sessions/{session_id}",
-                    token=live2,
-                    params={"job_id": shared_job},
-                )
+        if session_id is not None or live_session_id is not None:
+            for cleanup_session_id in (session_id, live_session_id):
+                if cleanup_session_id is None:
+                    continue
+                with contextlib.suppress(Exception):
+                    await http.request(
+                        "DELETE",
+                        f"/v1/sessions/{cleanup_session_id}",
+                        token=operator,
+                        params={"job_id": shared_job},
+                    )
         if original_config is not None:
             with contextlib.suppress(Exception):
                 await _restore_config_and_reload(ctx, original_config)
