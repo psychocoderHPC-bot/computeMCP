@@ -986,6 +986,219 @@ def test_container_validator_rejects_tampered_digest_audience_and_shared(tmp_pat
         assert "data_source_invalid" in result.stderr
 
 
+def _headless_payload(cwd: str) -> str:
+    return base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": cwd,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+
+
+def _workspace_only_headless_settings(cwd: str) -> dict[str, str]:
+    return {
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "A",
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_HOME_BASE": (
+            "/scratch/operator/homes/site/queues/q1/environments/dev"
+        ),
+        "COMPUTEMCP_STORAGE_ROOT": "/scratch/storage",
+        "COMPUTEMCP_SSH_USER": "ubuntu",
+        "COMPUTEMCP_STATE_DIR": (
+            "/scratch/storage/site/state/jobs/job-test"
+        ),
+        "COMPUTEMCP_ENVIRONMENT_DIR": (
+            "/scratch/storage/site/queues/q1/environments/dev"
+        ),
+        "COMPUTEMCP_IMAGE_DIR": (
+            "/scratch/storage/site/queues/q1/environments/dev/images/gen"
+        ),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": (
+            "/scratch/storage/site/queues/q1/environments/dev/writable/"
+            "gen/agents/A/sandbox"
+        ),
+        "COMPUTEMCP_HOST_HOME": (
+            "/scratch/operator/homes/site/queues/q1/environments/dev/agents/A"
+        ),
+        "COMPUTEMCP_WORKSPACE_DIR": (
+            "/scratch/operator/homes/site/workspaces/agents/A"
+        ),
+        "COMPUTEMCP_WORKSPACE_MODE": "rw",
+        "COMPUTEMCP_WORKSPACE_SCOPE": "private",
+        "COMPUTEMCP_RUN_MODE": "headless",
+        "COMPUTEMCP_RUN_PAYLOAD": _headless_payload(cwd),
+    }
+
+
+def _managed_headless_settings(tmp_path: Path, cwd: str) -> dict[str, str]:
+    storage = tmp_path / "storage"
+    state = storage / "site" / "state" / "jobs" / "job-1"
+    generation = "a" * 16
+    environment_dir = storage / "site" / "queues" / "q1" / "environments" / "dev"
+    image_dir = environment_dir / "images" / generation
+    return {
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_STATE_DIR": str(state),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "agent",
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": (
+            "site/queues/q1/environments/dev"
+        ),
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+            environment_dir
+            / "writable"
+            / generation
+            / "agents"
+            / "agent"
+            / "sandbox"
+        ),
+        "COMPUTEMCP_HOME_BASE": str(
+            tmp_path / "homes" / "site" / "queues" / "q1" / "environments" / "dev"
+        ),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+        "COMPUTEMCP_SSH_USER": "ubuntu",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_RUN_MODE": "headless",
+        "COMPUTEMCP_RUN_PAYLOAD": _headless_payload(cwd),
+        "COMPUTEMCP_DEPLOYMENT_GENERATION": "2",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "600",
+    }
+
+
+def test_helper_headless_cwd_accepts_data_mount_destinations(tmp_path):
+    helper = _ops_helper()
+    ro_mount = _mount(1, "/project/input", "/project/input", "ro")
+    rw_mount = _mount(2, "/project/output", "/project/output", "rw")
+    plan = _plan(ro_mount, rw_mount)
+    for cwd in ("/project/input", "/project/input/sub", "/project/output/run"):
+        settings = _workspace_only_headless_settings(cwd)
+        helper._validate_workspace_and_run_settings(
+            settings, data_mounts=plan
+        )
+    for cwd in (
+        "/project/input2",
+        "/project/input/../output",
+        "/project",
+        "/project/other",
+        "/etc/passwd",
+    ):
+        settings = _workspace_only_headless_settings(cwd)
+        with pytest.raises(helper.RequestRejected) as excinfo:
+            helper._validate_workspace_and_run_settings(
+                settings, data_mounts=plan
+            )
+        assert excinfo.value.code == "invalid_settings"
+    # No data mounts: a cwd under a data destination is rejected.
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_workspace_and_run_settings(
+            _workspace_only_headless_settings("/project/input/sub")
+        )
+    assert excinfo.value.code == "invalid_settings"
+    # Baseline home and workspace cwd rules stay accepted.
+    helper._validate_workspace_and_run_settings(
+        _workspace_only_headless_settings("/home/ubuntu/work")
+    )
+    helper._validate_workspace_and_run_settings(
+        _workspace_only_headless_settings("/computemcp/workspace/run")
+    )
+
+
+def test_helper_managed_settings_headless_cwd_data_and_persisted_plan(tmp_path):
+    helper = _ops_helper()
+    storage = tmp_path / "storage"
+    state = storage / "site" / "state" / "jobs" / "job-1"
+    state.mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    settings_path = state / "srun-site.settings"
+    plan = _plan(
+        _mount(1, "/project/input", "/project/input", "ro"),
+        _mount(2, "/project/output", "/project/output", "rw"),
+    )
+    for cwd in ("/project/input/sub", "/project/output"):
+        settings = _managed_headless_settings(tmp_path, cwd)
+        validated = helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            data_mounts=plan,
+        )
+        assert validated["COMPUTEMCP_RUN_MODE"] == "headless"
+    # Persisted plan supports ATTACH/DETACH-style validation.
+    _write_plan(state / "data-plan.json", plan)
+    settings = _managed_headless_settings(tmp_path, "/project/output/run")
+    helper._validate_managed_settings(
+        settings,
+        managed_job_id="job-1",
+        settings_path=str(settings_path),
+        load_persisted_plan=True,
+    )
+    # Missing persisted plan with data settings fails closed.
+    (state / "data-plan.json").unlink()
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            load_persisted_plan=True,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+    # Missing data_mounts on SUBMIT with data settings fails closed.
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            data_mounts=None,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+    # Data mounts without data settings also fail closed.
+    no_data_keys = {
+        key: value
+        for key, value in settings.items()
+        if key
+        not in (
+            "COMPUTEMCP_DEPLOYMENT_GENERATION",
+            "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
+        )
+    }
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            no_data_keys,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            data_mounts=plan,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+    # Tampered persisted plan fails closed.
+    tampered = json.loads(json.dumps(plan))
+    tampered["plan_digest"] = "sha256:" + "b" * 64
+    _write_plan(state / "data-plan.json", tampered)
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            load_persisted_plan=True,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+
+
 def test_data_gate_action_fixed_contract_and_state_validation(tmp_path):
     root = tmp_path / "gate"
     storage = root / "storage"

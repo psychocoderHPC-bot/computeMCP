@@ -4254,8 +4254,21 @@ _LOG_RESULT_BYTES = 4096
 _SETTINGS_BASENAME_RE = re.compile(r"^srun-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.settings$")
 
 
-def _validate_workspace_and_run_settings(settings):
+def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
     """Validate additive workspace/headless keys in managed settings."""
+    data_cwd_roots = []
+    if data_mounts is not None:
+        validated_mounts = _validate_data_mounts(data_mounts)
+        for mount in validated_mounts["mounts"]:
+            mount_path = mount["mount_path"]
+            if (
+                not isinstance(mount_path, str)
+                or not mount_path.startswith("/")
+                or ".." in mount_path.split("/")
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in mount_path)
+            ):
+                raise RequestRejected("invalid_data_mounts")
+            data_cwd_roots.append(mount_path)
     workspace_dir = settings.get("COMPUTEMCP_WORKSPACE_DIR", "")
     workspace_mode = settings.get("COMPUTEMCP_WORKSPACE_MODE", "")
     workspace_scope = settings.get("COMPUTEMCP_WORKSPACE_SCOPE", "")
@@ -4395,6 +4408,7 @@ def _validate_workspace_and_run_settings(settings):
             allowed_cwd = ["/home/" + ssh_user]
             if workspace_dir:
                 allowed_cwd.append("/computemcp/workspace")
+            allowed_cwd.extend(data_cwd_roots)
             if not any(
                 cwd == prefix or cwd.startswith(prefix + "/")
                 for prefix in allowed_cwd
@@ -4592,7 +4606,28 @@ def _validate_srun_args_text(value):
             raise RequestRejected("forbidden_option")
 
 
-def _validate_managed_settings(raw, *, managed_job_id, settings_path):
+def _read_persisted_data_plan(state_dir):
+    """Return the validated persisted data plan for a job, or None if absent."""
+    path = os.path.join(state_dir, "data-plan.json")
+    exists, raw = _read_bounded_state_file(path, 65536)
+    if not exists:
+        return None
+    if raw is None:
+        raise RequestRejected("invalid_data_mounts")
+    doc = _load_strict_json_object(raw)
+    if doc is None:
+        raise RequestRejected("invalid_data_mounts")
+    return _validate_data_mounts(doc)
+
+
+def _validate_managed_settings(
+    raw,
+    *,
+    managed_job_id,
+    settings_path,
+    data_mounts=None,
+    load_persisted_plan=False,
+):
     if not isinstance(raw, dict) or not raw:
         raise RequestRejected("invalid_settings")
     result = {}
@@ -4666,7 +4701,23 @@ def _validate_managed_settings(raw, *, managed_job_id, settings_path):
         if not 1 <= int(activation_timeout) <= 3600:
             raise RequestRejected("invalid_settings")
     _validate_v2_settings(result)
-    _validate_workspace_and_run_settings(result)
+    data_selected = (
+        "COMPUTEMCP_DEPLOYMENT_GENERATION" in result
+        or "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" in result
+    )
+    validated_data_mounts = None
+    if data_mounts is not None:
+        validated_data_mounts = _validate_data_mounts(data_mounts)
+    elif load_persisted_plan:
+        validated_data_mounts = _read_persisted_data_plan(state_dir)
+    if data_selected:
+        if validated_data_mounts is None:
+            raise RequestRejected("invalid_data_mounts")
+    elif validated_data_mounts is not None:
+        raise RequestRejected("invalid_data_mounts")
+    _validate_workspace_and_run_settings(
+        result, data_mounts=validated_data_mounts
+    )
     if "COMPUTEMCP_SRUN_ARGS" in result:
         _validate_srun_args_text(result["COMPUTEMCP_SRUN_ARGS"])
     return result
@@ -6198,6 +6249,7 @@ def _handle_submit(obj, fields):
         obj.get("settings"),
         managed_job_id=fields["managed_job_id"],
         settings_path=settings_path,
+        data_mounts=data_mounts,
     )
     _validate_submit_render_args(argv, settings)
     _validate_submit_settings_match(options, settings, fields)
@@ -6455,6 +6507,7 @@ def _handle_attach(obj, fields):
         obj.get("settings"),
         managed_job_id=fields["managed_job_id"],
         settings_path=settings_path,
+        load_persisted_plan=True,
     )
     manifest_error = _verify_environment_manifest(
         settings, require_exists=True
@@ -6602,6 +6655,7 @@ def _handle_detach(obj, fields):
         obj.get("settings"),
         managed_job_id=fields["managed_job_id"],
         settings_path=settings_path,
+        load_persisted_plan=True,
     )
     try:
         _settings_digest, frozen_settings = _verify_settings_file(
