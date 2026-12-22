@@ -348,6 +348,46 @@ async def test_session_read_rejects_nonfinite_negative_and_unbounded_wait():
     assert client.calls == []
 
 
+async def test_session_read_clean_forwards_only_when_true_and_rejects_non_bool():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"session_id": "s1", "data": ""})
+    server = build_server(client)
+    await server.call_tool("computeMCP_session_read", {"session_id": "s1"})
+    assert client.calls[-1][:2] == ("POST", "/v1/sessions/s1/read")
+    assert client.calls[-1][2] == {"max_bytes": 0, "wait": 0.0}
+
+    await server.call_tool(
+        "computeMCP_session_read", {"session_id": "s1", "clean": False}
+    )
+    assert client.calls[-1][2] == {"max_bytes": 0, "wait": 0.0}
+
+    await server.call_tool(
+        "computeMCP_session_read",
+        {
+            "session_id": "s1",
+            "max_bytes": 5,
+            "wait": 0.5,
+            "clean": True,
+            "job_id": "J1",
+        },
+    )
+    assert client.calls[-1][2] == {
+        "max_bytes": 5,
+        "wait": 0.5,
+        "clean": True,
+        "job_id": "J1",
+    }
+
+    for bad in ("true", 1, None):
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "computeMCP_session_read",
+                {"session_id": "s1", "clean": bad},
+            )
+    assert len(client.calls) == 3
+
+
 async def test_job_stop_uses_cancel_endpoint():
     from compute_mcp.mcp_server import build_server
 

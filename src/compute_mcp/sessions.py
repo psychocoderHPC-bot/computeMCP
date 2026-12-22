@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import secrets
 import time
 from typing import Awaitable, Callable, Iterable
@@ -45,6 +46,31 @@ SESSION_SIGNAL_TIMEOUT = 1.5
 SESSION_CLOSE_ABORT_TIMEOUT = 2.0
 # How often the janitor scans for idle or naturally closed sessions.
 SESSION_REAP_INTERVAL = 30.0
+
+# Complete terminal control sequences removed by clean_terminal_text().  Only
+# complete, terminated sequences are matched so malformed output is preserved.
+_ANSI_OSC_RE = re.compile(r"\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)")
+_ANSI_STRING_RE = re.compile(r"\x1b[PX^_](?:[^\x1b]|\x1b(?!\\))*(?:\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OTHER_ESC_RE = re.compile(r"\x1b(?:[()][0-2A-Za-z0-9]|[=>78cDM])")
+
+
+def clean_terminal_text(text: str) -> str:
+    """Return plain display text for one decoded PTY read chunk.
+
+    Complete OSC, DCS/SOS/PM/APC string, CSI (including bracketed-paste mode
+    and paste delimiters), and common short escape sequences are removed,
+    standalone BEL bytes are dropped, and CRLF is normalized to LF.  Shell
+    prompt text, command echo, tabs, bare CR, and U+FFFD replacement characters
+    are kept.  The transformation is pure and stateless per chunk; escape
+    sequences or CRLF pairs split across reads are not joined.
+    """
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_STRING_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_OTHER_ESC_RE.sub("", text)
+    text = text.replace("\x07", "")
+    return text.replace("\r\n", "\n")
 
 
 class SessionError(RuntimeError):
@@ -691,6 +717,7 @@ class SessionManager:
         max_bytes: int,
         wait: float = 0.0,
         *,
+        clean: bool = False,
         recheck: AccessRecheck | None = None,
     ) -> dict:
         session = self._get(session_id, client_id)
@@ -726,7 +753,7 @@ class SessionManager:
         length = _available_read_len(buf, max_bytes, closed=session.closed)
         chunk = bytes(buf[:length])
         del buf[:length]
-        return {
+        result = {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),
             "encoding": "utf-8-replace",
@@ -734,6 +761,9 @@ class SessionManager:
             "closed": session.closed,
             "buffered_bytes": len(buf),
         }
+        if clean:
+            result["text"] = clean_terminal_text(result["data"])
+        return result
 
     async def resize(
         self,

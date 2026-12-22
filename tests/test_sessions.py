@@ -32,6 +32,7 @@ from compute_mcp.sessions import (
     SessionLimitError,
     SessionManager,
     SessionNotFound,
+    clean_terminal_text,
 )
 from compute_mcp.ssh_backend import SSHBackend, SSHError
 
@@ -843,6 +844,66 @@ async def test_closed_session_read_replaces_truncated_utf8_tail():
     assert result["buffered_bytes"] == 0
     assert result["closed"] is True
     await _cleanup(harness)
+
+
+async def test_read_clean_keeps_raw_mode_identical_and_adds_cleaned_text():
+    harness = Harness()
+    session = await harness.create()
+    raw = b"$ echo hi\r\n\x1b[?2004h\x1b[32mhi\x1b[0m\r\n\x1b[?2004l"
+    raw_data = "$ echo hi\r\n\x1b[?2004h\x1b[32mhi\x1b[0m\r\n\x1b[?2004l"
+
+    session.output_buffer.extend(raw)
+    default_result = await harness.manager.read(session.id, "c", 0)
+    assert set(default_result) == {
+        "session_id",
+        "data",
+        "encoding",
+        "exit_status",
+        "closed",
+        "buffered_bytes",
+    }
+    assert default_result["data"] == raw_data
+    assert default_result["encoding"] == "utf-8-replace"
+    assert default_result["exit_status"] is None
+    assert default_result["closed"] is False
+    assert default_result["buffered_bytes"] == 0
+
+    session.output_buffer.extend(raw)
+    clean_result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert set(clean_result) == set(default_result) | {"text"}
+    assert {key: clean_result[key] for key in default_result} == default_result
+    assert clean_result["text"] == "$ echo hi\nhi\n"
+    await _cleanup(harness)
+
+
+async def test_read_clean_vectors_invalid_utf8_and_empty_chunk():
+    harness = Harness()
+    session = await harness.create()
+    osc = "\x1b]0;title\x07ok\r\n\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\\r\n"
+
+    session.output_buffer.extend(osc.encode())
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == osc
+    assert result["text"] == "ok\nlink\n"
+
+    session.output_buffer.extend(b"bad\xff\r\n")
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == "bad\ufffd\r\n"
+    assert result["text"] == "bad\ufffd\n"
+
+    result = await harness.manager.read(session.id, "c", 0, clean=True)
+    assert result["data"] == ""
+    assert result["text"] == ""
+    await _cleanup(harness)
+
+
+async def test_clean_terminal_text_vectors_and_chunk_boundaries():
+    assert clean_terminal_text("a\r\nb\n") == "a\nb\n"
+    assert clean_terminal_text("a\rb") == "a\rb"
+    assert clean_terminal_text("\x1b[31") == "\x1b[31"
+    assert clean_terminal_text("mred\r\n") == "mred\n"
+    assert clean_terminal_text("\x1bP1;2qdata\x1b\\x\x1b(Bz\x07") == "xz"
+    assert clean_terminal_text("\t\\keep\ufffd") == "\t\\keep\ufffd"
 
 
 class _EofStdout:

@@ -481,6 +481,28 @@ _CALL_CASES: tuple[tuple[str, dict[str, object], _CallRecord], ...] = (
         ),
     ),
     (
+        "computeMCP_session_read",
+        {
+            "session_id": "s1",
+            "max_bytes": 1024,
+            "wait": 0.0,
+            "clean": True,
+            "job_id": "J1",
+        },
+        _CallRecord(
+            "POST",
+            "/v1/sessions/s1/read",
+            {
+                "max_bytes": 1024,
+                "wait": 0.0,
+                "clean": True,
+                "job_id": "J1",
+            },
+            None,
+            None,
+        ),
+    ),
+    (
         "computeMCP_session_resize",
         {"session_id": "s1", "columns": 80, "rows": 24, "job_id": "J1"},
         _CallRecord(
@@ -726,7 +748,7 @@ _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
     "computeMCP_session_read": (
         frozenset({"session_id"}),
-        frozenset({"max_bytes", "wait", "job_id"}),
+        frozenset({"max_bytes", "wait", "clean", "job_id"}),
     ),
     "computeMCP_session_resize": (
         frozenset({"session_id", "columns", "rows"}),
@@ -862,6 +884,11 @@ _INVALID_CASES: tuple[tuple[str, dict[str, object], str], ...] = (
         "computeMCP_slurm",
         {"target": "rosi", "operation": "accounting"},
         "job_id",
+    ),
+    (
+        "computeMCP_session_read",
+        {"session_id": "s1", "clean": "true"},
+        "clean",
     ),
 )
 

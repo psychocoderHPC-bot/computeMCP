@@ -129,7 +129,7 @@ VALID_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (JobStopRequest, {"job_id": "J7"}),
     (SessionCreateRequest, {"target": "rosi"}),
     (SessionWriteRequest, {"session_id": "s1", "data": "ls\n"}),
-    (SessionReadRequest, {"session_id": "s1"}),
+    (SessionReadRequest, {"session_id": "s1", "clean": True}),
     (SessionResizeRequest, {"session_id": "s1", "columns": 80, "rows": 24}),
     (SessionCloseRequest, {"session_id": "s1"}),
     (SessionsRequest, {}),
@@ -312,6 +312,9 @@ def test_missing_required_and_wrong_scalar_types() -> None:
         "path": "/tmp/x",
         "mode": 999,
     })
+    _invalid(SessionReadRequest, {"session_id": "s1", "clean": 1})
+    _invalid(SessionReadRequest, {"session_id": "s1", "clean": "true"})
+    _invalid(SessionReadRequest, {"session_id": "s1", "clean": None})
 
 
 def test_bool_and_numeric_string_never_satisfy_json_numeric_fields() -> None:
@@ -849,6 +852,11 @@ def test_defaults_and_explicit_field_values_match_handler_contract() -> None:
     read = SessionReadRequest.model_validate({"session_id": "s1"})
     assert read.max_bytes == 0
     assert read.wait == 0.0
+    assert read.clean is False
+    assert SessionReadRequest.model_validate({
+        "session_id": "s1",
+        "clean": True,
+    }).clean is True
     write = FileWriteRequest.model_validate({
         "target": "rosi",
         "path": "/x",
@@ -1295,6 +1303,11 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "job_id": "job-" + "a" * 32,
             },
             "tests_live/test_mcp_surface.py:352-359",
+        ),
+        (
+            SessionReadRequest,
+            {"session_id": "s1", "clean": True},
+            "docs/operations.md",
         ),
     ]
     for model, payload, source in payloads:

@@ -915,10 +915,16 @@ Rules of thumb:
 - `computeMCP_session_read` **returns and clears** the buffer. Pass `wait=<seconds>`
   to block until new output arrives, the session closes, or the timeout - this
   is the right way to watch a build without polling. The response carries
-  `exit_status` (set once the process exits) and `closed`.
+  `exit_status` (set once the process exits) and `closed`. Pass `clean=True`
+  to add a plain-text `text` field alongside the unchanged raw `data`:
+  complete ANSI escape sequences, bracketed-paste markers and BEL are stripped
+  and `\r\n` is normalized to `\n`. Prompts and PTY echo remain, cleaning is
+  per response chunk (use `max_bytes=0` for whole chunks), and default
+  (`clean=False`) output is unchanged with no `text` field.
 
   ```
-  computeMCP_session_read(sid, wait=30)     # wait for the next output, up to 30 s
+  computeMCP_session_read(sid, wait=30)             # wait for the next output, up to 30 s
+  computeMCP_session_read(sid, clean=True)          # raw data plus cleaned text
   ```
 - Always `computeMCP_session_close` sessions you no longer need.
 - `computeMCP_sessions(target=None)` lists your sessions (optionally per target).
@@ -1085,7 +1091,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_job_stop(job_id)` | Cancel one job (operator-only for the shared job) |
 | `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | New PTY session |
 | `computeMCP_session_write(session_id, data, job_id?)` | Send input to a session |
-| `computeMCP_session_read(session_id, max_bytes?, wait?, job_id?)` | Read+clear output; `wait` blocks for new output |
+| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Read+clear output; `wait` blocks for new output; `clean=True` adds cleaned `text` alongside raw `data` |
 | `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Resize terminal |
 | `computeMCP_session_close(session_id, job_id?)` | Close session (kills remote process) |
 | `computeMCP_sessions(target?, job_id?)` | List your sessions |

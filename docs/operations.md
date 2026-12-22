@@ -2035,6 +2035,17 @@ filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 `GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
 optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
 match this session's job`, and a non-job session rejects any supplied `job_id`.
+`POST /v1/sessions/{session}/read` accepts an optional strict boolean
+`clean` (default `false`). With `clean: true`, the response keeps the raw
+`data` field and `utf-8-replace` encoding unchanged and adds `text` with
+cleaned plain text: complete OSC/CSI and other escape sequences,
+bracketed-paste markers and standalone BEL are removed, and `\r\n` becomes
+`\n`. Shell prompts, PTY-echoed input, bare `\r`, tabs and U+FFFD remain, and
+cleaning is stateless per response chunk, so escape sequences or `\r\n` split
+across `max_bytes` reads are not joined. Use `max_bytes: 0` or aggregate
+complete reads when exact cleanup matters, and markers or `stty -echo` for
+exact command output. With `clean` omitted or `false`, the response is
+byte-for-byte unchanged and contains no `text` field.
 `DELETE /v1/sessions/{session}` closes the SSH session channel and waits for the
 remote PTY process to exit. It returns `{"closed": true}` only after the channel
 is confirmed closed, and returns HTTP 502 when shutdown times out or fails.

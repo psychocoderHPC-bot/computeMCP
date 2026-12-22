@@ -417,6 +417,53 @@ async def test_session_read_wait_blocks_then_returns(monkeypatch):
         )
         assert "late output" in (await resp.json())["data"]
         await producer
+
+        raw = b"$ echo hi\r\n\x1b[?2004h\x1b[32mhi\x1b[0m\r\n\x1b[?2004l"
+        raw_data = "$ echo hi\r\n\x1b[?2004h\x1b[32mhi\x1b[0m\r\n\x1b[?2004l"
+        session = gw.sessions._sessions[sid]
+        session.output_buffer.extend(raw)
+        resp = await client.post(
+            f"/v1/sessions/{sid}/read",
+            headers=auth("alpaka-token"),
+            json={"max_bytes": 0, "wait": 0},
+        )
+        default_body = await resp.json()
+        assert set(default_body) == {
+            "session_id",
+            "data",
+            "encoding",
+            "exit_status",
+            "closed",
+            "buffered_bytes",
+        }
+        assert default_body["data"] == raw_data
+        assert default_body["encoding"] == "utf-8-replace"
+        assert "text" not in default_body
+
+        session.output_buffer.extend(raw)
+        resp = await client.post(
+            f"/v1/sessions/{sid}/read",
+            headers=auth("alpaka-token"),
+            json={"clean": True},
+        )
+        clean_body = await resp.json()
+        assert set(clean_body) == set(default_body) | {"text"}
+        assert clean_body["data"] == raw_data
+        assert clean_body["text"] == "$ echo hi\nhi\n"
+
+        session.output_buffer.extend(raw)
+        direct = await gw.sessions.read(sid, "alpaka", 0, clean=True)
+        assert direct == clean_body
+
+        resp = await client.post(
+            f"/v1/sessions/{sid}/read",
+            headers=auth("alpaka-token"),
+            json={"clean": "yes"},
+        )
+        assert resp.status == 400
+        error_body = await resp.json()
+        assert error_body["code"] == "invalid_request"
+        assert "clean" in error_body["message"]
     finally:
         await client.close()
 
