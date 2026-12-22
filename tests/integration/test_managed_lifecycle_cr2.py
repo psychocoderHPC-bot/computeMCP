@@ -55,6 +55,30 @@ class _ContainerServer(asyncssh.SSHServer):
         return True
 
 
+def _bootstrap_session_token(command: str) -> str | None:
+    """Return the marker token when *command* starts the marker bash shell.
+
+    The SSH session bootstrap ships its POSIX script as an octal ``printf %b``
+    payload inside a ``/bin/sh -c`` wrapper, so the marker bytes only appear
+    after decoding the payload.  Other exec commands return ``None``.
+    """
+    match = re.search(r" sh '((?:\\[0-7]{3})+)'$", command)
+    if match is None:
+        return None
+    script = bytes(
+        int(octal, 8)
+        for octal in re.findall(r"\\([0-7]{3})", match.group(1))
+    ).decode("utf-8")
+    if (
+        "COMPUTEMCP_RC" not in script
+        or '--rcfile /dev/fd/3 -i' not in script
+        or "6973;" not in script
+    ):
+        return None
+    token = re.search(r"6973;([0-9A-Za-z_-]+);B", script)
+    return token.group(1) if token is not None else None
+
+
 async def _start_container(tmp_path: Path, files: dict | None = None):
     host_key = asyncssh.generate_private_key("ssh-ed25519")
     host_key_path = tmp_path / "container_host_key"
@@ -75,11 +99,11 @@ async def _start_container(tmp_path: Path, files: dict | None = None):
 
     async def process_factory(process):
         command = process.command
-        token = None
-        if isinstance(command, str):
-            match = re.search(r"6973;([0-9A-Za-z_-]+);B", command)
-            if match:
-                token = match.group(1)
+        token = (
+            _bootstrap_session_token(command)
+            if isinstance(command, str)
+            else None
+        )
         if command is not None and token is None:
             state["commands"].append(command)
             process.stdout.write(f"M:{command}\n".encode())

@@ -2498,10 +2498,13 @@ def _session_bootstrap_script(cwd: str | None, token: str) -> str:
     The heredoc is attached to fd 3 and read through ``/dev/fd/3``.  The
     script itself contains POSIX syntax only; :func:`_session_bootstrap_command`
     wraps it so a non-POSIX account shell (fish, csh/tcsh) parses just one
-    simple command and ``/bin/sh`` runs this script.  Non-bash shells, a
-    missing bash, or a missing ``/dev/fd/3`` fall back to a plain login shell
-    without shell integration, and a missing or non-executable expected shell
-    falls back to ``sh -l``.
+    simple command and ``/bin/sh`` runs this script.  Managed containers wrap
+    bash in an account-shell script (``computemcp-shell`` or
+    ``computemcp-<user>-shell``); those wrappers are recognized as bash so the
+    marker rcfile is installed.  Other non-bash shells, a missing bash, or a
+    missing ``/dev/fd/3`` fall back to a plain login shell without shell
+    integration, and a missing or non-executable expected shell falls back to
+    ``sh -l``.
     """
     wrapper = build_bash_wrapper_script(token)
     lines = []
@@ -2511,7 +2514,7 @@ def _session_bootstrap_script(cwd: str | None, token: str) -> str:
         [
             '_shell="${SHELL:-/bin/bash}"',
             'case "${_shell##*/}" in',
-            "  bash)",
+            "  bash|computemcp-shell|computemcp-*-shell)",
             '    if [ -x "$_shell" ]; then',
             "      exec 3<<'COMPUTEMCP_RC'",
             wrapper.rstrip("\n"),

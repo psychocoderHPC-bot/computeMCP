@@ -261,6 +261,50 @@ def test_bootstrap_launches_bash_with_dev_fd_rcfile(
 
 
 @pytest.mark.parametrize(
+    "wrapper_name",
+    ["computemcp-shell", "computemcp-ubuntu-shell"],
+)
+def test_bootstrap_recognizes_container_bash_wrapper_shell(
+    tmp_path, wrapper_name
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = tmp_path / "work dir"
+    cwd.mkdir()
+    wrapper = tmp_path / wrapper_name
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'export PATH="$HOME/.local/bin:$PATH"\n'
+        'exec /bin/bash "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    command = _session_bootstrap_command(str(cwd), TOKEN)
+    code, raw = _run_pty(
+        [str(wrapper), "-c", command],
+        env=_isolated_env(home, {"SHELL": str(wrapper)}),
+        input_text=(
+            "pwd\n"
+            'echo "WRAPPER:$CMCP_PROFILE_SOURCED"\n'
+            "false\n"
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") in raw
+    assert make_marker(TOKEN, "B") in raw
+    assert make_marker(TOKEN, "D", 1) in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert str(cwd) in text
+    assert "WRAPPER:yes" in text
+    assert b"\x1b]6973;" not in visible
+    assert TOKEN.encode() not in visible
+    assert events[0].kind == "I"
+    assert 1 in [event.exit_status for event in events if event.kind == "D"]
+
+
+@pytest.mark.parametrize(
     ("shell", "shell_args"),
     [("fish", ["--no-config", "-c"]), ("tcsh", ["-f", "-c"])],
 )
