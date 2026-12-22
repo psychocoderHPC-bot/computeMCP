@@ -2231,7 +2231,7 @@ class SSHBackend:
             # The command string is intentionally interpreted by the shell
             # *inside the remote container*; it is never interpolated into a
             # local shell.
-            full = f"cd {_shquote(cwd)} && {full}"
+            full = f"cd -- {_shquote(_cd_operand(cwd))} && {full}"
         if isinstance(stdin, str):
             stdin = stdin.encode()
         try:
@@ -2499,6 +2499,19 @@ class SSHBackend:
                     self._release_sftp_state(conn)
 
 
+def _cd_operand(cwd: str) -> str:
+    """Return *cwd* as a ``cd`` operand that cannot be parsed as an option.
+
+    Quoting removes shell metacharacters but does not stop ``cd`` from treating
+    a leading ``-`` argument as an option (``-P``/``-L``/``-``), so relative
+    paths beginning with ``-`` are anchored with ``./``.  Absolute paths start
+    with ``/`` and are unchanged.
+    """
+    if cwd.startswith("-"):
+        return "./" + cwd
+    return cwd
+
+
 def _session_bootstrap_script(cwd: str | None, token: str) -> str:
     """Build the POSIX-sh bootstrap that launches bash with the marker rcfile.
 
@@ -2516,7 +2529,7 @@ def _session_bootstrap_script(cwd: str | None, token: str) -> str:
     wrapper = build_bash_wrapper_script(token)
     lines = []
     if cwd:
-        lines.append(f"cd {_shquote(cwd)} || exit 1")
+        lines.append(f"cd -- {_shquote(_cd_operand(cwd))} || exit 1")
     lines.extend(
         [
             '_shell="${SHELL:-/bin/bash}"',
@@ -2580,21 +2593,21 @@ def _session_plain_command(cwd: str | None) -> str:
         return wrapper + "/bin/sh -c 'exec \"${SHELL:-/bin/sh}\" -l'"
     direct = (
         wrapper
-        + '/bin/sh -c \'cd "$1" || exit 1; '
+        + '/bin/sh -c \'cd -- "$1" || exit 1; '
         + 'exec "${SHELL:-/bin/sh}" -l\' sh '
-        + _shquote(cwd)
+        + _shquote(_cd_operand(cwd))
     )
     if (
         _SESSION_PLAIN_CWD_SAFE_RE.fullmatch(cwd) is not None
         and len(direct.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
     ):
         return direct
-    payload = base64.b64encode(cwd.encode("utf-8")).decode("ascii")
+    payload = base64.b64encode(_cd_operand(cwd).encode("utf-8")).decode("ascii")
     script = (
         '_c="$(printf %s "$1"|base64 -d 2>/dev/null; printf x)"; '
         '_c=${_c%x}; '
         '[ -n "$_c" ]||exec "${SHELL:-/bin/sh}" -l; '
-        'cd "$_c"||exit 1; '
+        'cd -- "$_c"||exit 1; '
         'exec "${SHELL:-/bin/sh}" -l'
     )
     return wrapper + f"/bin/sh -c '{script}' sh '{payload}'"

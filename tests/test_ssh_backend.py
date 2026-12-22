@@ -802,7 +802,7 @@ async def test_create_session_builds_bash_marker_wrapper_command():
     assert "base64 -d" in command
     assert "'$1'" not in command
     script = _decode_bootstrap_script(command)
-    assert script.startswith("cd '/work/it'\\''s here' || exit 1\n")
+    assert script.startswith("cd -- '/work/it'\\''s here' || exit 1\n")
     assert '_shell="${SHELL:-/bin/bash}"' in script
     assert "exec 3<<'COMPUTEMCP_RC'" in script
     assert "--rcfile /dev/fd/3 -i" in script
@@ -891,15 +891,96 @@ def test_bootstrap_command_stays_below_dropbear_exec_limit(
 
 def _fallback_decodes_cwd(command: str, cwd: str) -> bool:
     """Return True when *command* carries *cwd* safely to its cd step."""
-    if "cd \"$1\"" in command:
-        expected = "'" + cwd.replace("'", "'\\''") + "'"
+    operand = "./" + cwd if cwd.startswith("-") else cwd
+    if 'cd -- "$1"' in command:
+        expected = "'" + operand.replace("'", "'\\''") + "'"
         return command.endswith(" sh " + expected)
     match = re.search(r"sh '([A-Za-z0-9+/=]+)'$", command)
     return (
         match is not None
         and base64.b64decode(match.group(1), validate=True).decode("utf-8")
-        == cwd
+        == operand
     )
+
+
+@pytest.mark.parametrize(
+    ("cwd", "operand"),
+    [
+        ("-", "./-"),
+        ("-P", "./-P"),
+        ("-L", "./-L"),
+        ("-dir", "./-dir"),
+        ("--", "./--"),
+        ("/work/-dir", "/work/-dir"),
+        ("work/-dir", "work/-dir"),
+    ],
+)
+def test_cd_operand_anchors_leading_hyphen_relative_paths(cwd, operand):
+    from compute_mcp.ssh_backend import _cd_operand
+
+    assert _cd_operand(cwd) == operand
+
+
+@pytest.mark.parametrize("cwd", ["-", "-P", "-L", "-dir"])
+def test_session_bootstrap_script_terminates_cd_options(cwd):
+    from compute_mcp.ssh_backend import _session_bootstrap_script
+
+    script = _session_bootstrap_script(cwd, "0123456789abcdef01234567")
+    assert script.startswith(f"cd -- './{cwd}' || exit 1\n")
+
+
+@pytest.mark.parametrize("cwd", ["-", "-P", "-dir"])
+def test_plain_fallback_direct_anchors_leading_hyphen_cwd(cwd):
+    from compute_mcp.ssh_backend import _session_bootstrap_command
+
+    command = _session_bootstrap_command(cwd, "a" * 2048)
+    assert "COMPUTEMCP_RC" not in command
+    assert 'cd -- "$1"' in command
+    assert "base64 -d" not in command
+    assert command.endswith(" sh './" + cwd + "'")
+
+
+@pytest.mark.parametrize("cwd", ["-", "-P", "-dir"])
+def test_plain_fallback_base64_anchors_leading_hyphen_cwd(monkeypatch, cwd):
+    from compute_mcp import ssh_backend
+
+    monkeypatch.setattr(
+        ssh_backend, "_SESSION_PLAIN_CWD_SAFE_RE", re.compile(r"^$")
+    )
+    command = ssh_backend._session_bootstrap_command(cwd, "a" * 2048)
+    assert "COMPUTEMCP_RC" not in command
+    assert "base64 -d" in command
+    assert 'cd -- "$_c"' in command
+    assert _fallback_decodes_cwd(command, cwd)
+
+
+@pytest.mark.parametrize("cwd", ["-it's", "-a$b", "-dir\n"])
+def test_plain_fallback_base64_actual_unsafe_leading_hyphen_cwd(cwd):
+    from compute_mcp.ssh_backend import _session_bootstrap_command
+
+    command = _session_bootstrap_command(cwd, "a" * 2048)
+    assert 'cd -- "$_c"' in command
+    assert _fallback_decodes_cwd(command, cwd)
+
+
+class _RunCommandConn:
+    def __init__(self):
+        self.calls = []
+
+    async def run(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        return SimpleNamespace(stdout=b"", stderr=b"", exit_status=0)
+
+
+@pytest.mark.parametrize(
+    ("cwd", "operand"), [("-P", "./-P"), ("/work/-P", "/work/-P")]
+)
+async def test_run_cd_anchors_leading_hyphen_cwd(cwd, operand):
+    from compute_mcp.ssh_backend import SSHBackend
+
+    conn = _RunCommandConn()
+    await SSHBackend().run(conn, "echo hi", cwd=cwd)
+    assert conn.calls[0][0] == f"cd -- '{operand}' && echo hi"
 
 
 @pytest.mark.parametrize(
@@ -927,11 +1008,11 @@ def test_plain_fallback_direct_only_for_strict_safe_charset(cwd, direct):
     assert "COMPUTEMCP_RC" not in command
     assert "\n" not in command
     if direct:
-        assert 'cd "$1"' in command
+        assert 'cd -- "$1"' in command
         assert "base64 -d" not in command
         assert command.endswith(" sh " + "'" + cwd + "'")
     else:
-        assert 'cd "$1"' not in command
+        assert 'cd -- "$1"' not in command
         assert "base64 -d" in command
         # The sentinel protects trailing newlines/x bytes through command
         # substitution and ${_c%x} strips exactly the appended sentinel.
@@ -1013,7 +1094,7 @@ def test_bootstrap_script_cd_failure_stops_before_shell_startup(tmp_path):
     missing_cwd = tmp_path / "does-not-exist"
     script = _session_bootstrap_script(str(missing_cwd), token)
     assert script.startswith(
-        f"cd '{missing_cwd}' || exit 1\n"
+        f"cd -- '{missing_cwd}' || exit 1\n"
     )
     fake = tmp_path / "fake_shell"
     log = tmp_path / "args.log"

@@ -17,6 +17,7 @@ import contextlib
 import errno
 import os
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -71,6 +72,7 @@ def _run_pty(
     env: dict[str, str],
     input_text: str,
     timeout: float = 15.0,
+    cwd: Path | str | None = None,
 ) -> tuple[int, bytes]:
     master, slave = pty.openpty()
     proc = subprocess.Popen(
@@ -79,6 +81,7 @@ def _run_pty(
         stdout=slave,
         stderr=slave,
         env=env,
+        cwd=cwd,
         close_fds=True,
         start_new_session=True,
     )
@@ -388,6 +391,107 @@ def test_bootstrap_fallback_preserves_long_cwd_without_integration(
     assert events == []
 
 
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-dir"])
+def test_bootstrap_integrated_anchors_leading_hyphen_cwd(tmp_path, cwd_name):
+    home = tmp_path / "home"
+    home.mkdir()
+    trap = tmp_path / "trap"
+    trap.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = home / cwd_name
+    cwd.mkdir()
+    out = tmp_path / "pwd.out"
+    command = _session_bootstrap_command(cwd_name, TOKEN)
+    code, raw = _run_pty(
+        ["/bin/sh", "-c", command],
+        env=_isolated_env(
+            home,
+            {"SHELL": BASH, "OLDPWD": str(trap), "PWD": str(home)},
+        ),
+        input_text=f"pwd > {shlex.quote(str(out))}\nexit 0\n",
+        cwd=home,
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") in raw
+    assert out.read_bytes() == (str(cwd) + "\n").encode("utf-8")
+
+
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-dir"])
+def test_bootstrap_base64_fallback_anchors_leading_hyphen_cwd(
+    tmp_path, monkeypatch, cwd_name
+):
+    import compute_mcp.ssh_backend as ssh_backend
+
+    monkeypatch.setattr(
+        ssh_backend, "_SESSION_PLAIN_CWD_SAFE_RE", re.compile(r"^$")
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    trap = tmp_path / "trap"
+    trap.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = home / cwd_name
+    cwd.mkdir()
+    out = tmp_path / "pwd.out"
+    long_token = "a" * 2048
+    command = _session_bootstrap_command(cwd_name, long_token)
+    assert "COMPUTEMCP_RC" not in command
+    assert "base64 -d" in command
+    code, raw = _run_pty(
+        ["/bin/sh", "-c", command],
+        env=_isolated_env(
+            home,
+            {"SHELL": BASH, "OLDPWD": str(trap), "PWD": str(home)},
+        ),
+        input_text=f"pwd > {shlex.quote(str(out))}\nexit 0\n",
+        cwd=home,
+    )
+    assert code == 0
+    assert make_marker(long_token, "I") not in raw
+    assert out.read_bytes() == (str(cwd) + "\n").encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("shell", "shell_args"),
+    [
+        ("/bin/sh", ["-c"]),
+        ("fish", ["--no-config", "-c"]),
+        ("tcsh", ["-f", "-c"]),
+        ("csh", ["-f", "-c"]),
+    ],
+)
+@pytest.mark.parametrize("cwd_name", ["-", "-P", "-dir"])
+def test_bootstrap_direct_fallback_anchors_leading_hyphen_cwd(
+    tmp_path, shell, shell_args, cwd_name
+):
+    executable = shell if shell.startswith("/") else shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    home = tmp_path / "home"
+    home.mkdir()
+    trap = tmp_path / "trap"
+    trap.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = home / cwd_name
+    cwd.mkdir()
+    out = tmp_path / "pwd.out"
+    command = _session_bootstrap_command(cwd_name, "a" * 2048)
+    assert "COMPUTEMCP_RC" not in command
+    assert "base64 -d" not in command
+    assert 'cd -- "$1"' in command
+    code, raw = _run_pty(
+        [executable, *shell_args, command],
+        env=_isolated_env(
+            home,
+            {"SHELL": BASH, "OLDPWD": str(trap), "PWD": str(home)},
+        ),
+        input_text=f"pwd > {shlex.quote(str(out))}\nexit 0\n",
+        cwd=home,
+    )
+    assert code == 0
+    assert out.read_bytes() == (str(cwd) + "\n").encode("utf-8")
+
+
 def test_bootstrap_fallback_preserves_trailing_newline_cwd_in_pty(tmp_path):
     from compute_mcp.ssh_backend import SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
 
@@ -586,4 +690,4 @@ def test_bootstrap_script_heredoc_matches_wrapper_rcfile():
     script = _session_bootstrap_script("/tmp", TOKEN)
     assert "exec 3<<'COMPUTEMCP_RC'" in script
     assert build_bash_wrapper_script(TOKEN) in script
-    assert "cd '/tmp' || exit 1\n" in script
+    assert "cd -- '/tmp' || exit 1\n" in script
