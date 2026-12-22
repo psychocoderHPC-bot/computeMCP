@@ -1172,6 +1172,8 @@ async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
             "CANCEL",
             "ATTACH",
             "DETACH",
+            "DATA_PROBE",
+            "DATA_ACTIVATE",
         }
     )
     names = {name for name, _ in contents.files}
