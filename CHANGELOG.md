@@ -63,7 +63,10 @@ semantic versioning.
   simple command; non-bash shells, missing bash or a missing `/dev/fd` fall
   back to the plain login shell with `shell_integration=false`, `running=null`,
   and `command_exit_status=null` (a missing `/bin/sh` launches the account
-  login shell).
+  login shell). A session `cwd` is limited to 4096 UTF-8 bytes and rejected
+  before any PTY work; when the integrated bootstrap would exceed the bounded
+  SSH launch-command size, the session starts a cwd-preserving login shell
+  without shell integration instead.
   No new MCP tools or request wire fields are added; `schemas/responses.py`
   gains optional `SessionView`/`SessionReadView` boundary models.
 - Pydantic v2 boundary validation models under `src/compute_mcp/schemas/`

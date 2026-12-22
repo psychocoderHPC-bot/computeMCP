@@ -2553,16 +2553,27 @@ def _base64_payload(script: str) -> str:
     return base64.b64encode(script.encode("utf-8")).decode("ascii")
 
 
+# Characters that are safe unescaped inside single quotes in POSIX sh, fish
+# and csh/tcsh.  Fish and csh/tcsh still interpret backslash escapes inside
+# single quotes, and some shells expand other metacharacters there, so the
+# direct fallback accepts only this strict path charset; everything else uses
+# the base64 cwd transport.
+_SESSION_PLAIN_CWD_SAFE_RE = re.compile(r"^[A-Za-z0-9._/~@:+=, -]+$")
+
+
 def _session_plain_command(cwd: str | None) -> str:
     """Build a short launch that keeps *cwd* and a login shell, no markers.
 
     Used when the integrated base64 bootstrap would exceed the bounded SSH
     exec command size.  The outer command stays parseable by fish and csh/tcsh
-    and delegates to POSIX ``/bin/sh``.  A normal path is passed shell-quoted
-    directly; a quote-heavy (or newline-containing) path is passed to the
-    POSIX script as base64 so the command never grows with quoting escapes and
-    never contains a newline.  If the cwd decoder is unavailable, the login
-    shell still starts without shell integration.
+    and delegates to POSIX ``/bin/sh``.  A path in the strict safe charset is
+    passed shell-quoted directly; any other path (backslash, quotes, newlines,
+    non-ASCII, other metacharacters) is passed to the POSIX script as base64
+    so the command never grows with quoting escapes and never contains a
+    newline.  The base64 decoder appends a one-byte sentinel before command
+    substitution and strips exactly that last byte afterwards, so trailing
+    newlines in *cwd* survive command substitution.  If the cwd decoder is
+    unavailable, the login shell still starts without shell integration.
     """
     wrapper = 'test -x /bin/sh || exec "$SHELL" -l; '
     if cwd is None:
@@ -2574,14 +2585,14 @@ def _session_plain_command(cwd: str | None) -> str:
         + _shquote(cwd)
     )
     if (
-        "\n" not in cwd
-        and "\r" not in cwd
+        _SESSION_PLAIN_CWD_SAFE_RE.fullmatch(cwd) is not None
         and len(direct.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
     ):
         return direct
     payload = base64.b64encode(cwd.encode("utf-8")).decode("ascii")
     script = (
-        '_c="$(printf %s "$1"|base64 -d 2>/dev/null)"; '
+        '_c="$(printf %s "$1"|base64 -d 2>/dev/null; printf x)"; '
+        '_c=${_c%x}; '
         '[ -n "$_c" ]||exec "${SHELL:-/bin/sh}" -l; '
         'cd "$_c"||exit 1; '
         'exec "${SHELL:-/bin/sh}" -l'

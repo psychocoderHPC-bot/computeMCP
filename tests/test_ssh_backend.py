@@ -769,13 +769,15 @@ def _decode_bootstrap_script(command: str) -> str:
     return base64.b64decode(match.group(1), validate=True).decode("utf-8")
 
 
-def _write_fake_shell(path, log_path, *, read_fd3_path=None):
+def _write_fake_shell(path, log_path, *, read_fd3_path=None, pwd_path=None):
     body = [
         "#!/bin/sh",
         f'printf \'%s\\n\' "$*" > "{log_path}"',
     ]
     if read_fd3_path is not None:
         body.append(f'cat <&3 > "{read_fd3_path}"')
+    if pwd_path is not None:
+        body.append(f'printf \'%s\' "$PWD" > "{pwd_path}"')
     path.write_text("\n".join(body) + "\n")
     path.chmod(0o755)
 
@@ -898,6 +900,56 @@ def _fallback_decodes_cwd(command: str, cwd: str) -> bool:
         and base64.b64decode(match.group(1), validate=True).decode("utf-8")
         == cwd
     )
+
+
+@pytest.mark.parametrize(
+    ("cwd", "direct"),
+    [
+        ("/work/safe_dir-1.2", True),
+        ("/work/with space", True),
+        # Backslash is an escape character inside single quotes in fish and
+        # csh/tcsh even though POSIX _shquote leaves it untouched.
+        (r"/work/a\b", False),
+        ("/work/it's", False),
+        ("/work/\u00e9", False),
+        ("/work/a\nb", False),
+        ("/work/a\n", False),
+        ("/work/a\n\n", False),
+        ("/work/a$b", False),
+        ("/work/a!b", False),
+    ],
+)
+def test_plain_fallback_direct_only_for_strict_safe_charset(cwd, direct):
+    from compute_mcp.ssh_backend import _session_bootstrap_command
+
+    # A long token forces the bounded no-integration fallback.
+    command = _session_bootstrap_command(cwd, "a" * 2048)
+    assert "COMPUTEMCP_RC" not in command
+    assert "\n" not in command
+    if direct:
+        assert 'cd "$1"' in command
+        assert "base64 -d" not in command
+        assert command.endswith(" sh " + "'" + cwd + "'")
+    else:
+        assert 'cd "$1"' not in command
+        assert "base64 -d" in command
+        # The sentinel protects trailing newlines/x bytes through command
+        # substitution and ${_c%x} strips exactly the appended sentinel.
+        assert "printf x)" in command
+        assert "_c=${_c%x}" in command
+        assert _fallback_decodes_cwd(command, cwd)
+
+
+@pytest.mark.parametrize(
+    "cwd", ["/work/it'sx", "/work/it'sxx", "/work/it's\n", "/work/a\n\n"]
+)
+def test_plain_fallback_base64_sentinel_preserves_data_bytes(cwd):
+    from compute_mcp.ssh_backend import _session_bootstrap_command
+
+    command = _session_bootstrap_command(cwd, "a" * 2048)
+    match = re.search(r"sh '([A-Za-z0-9+/=]+)'$", command)
+    assert match is not None
+    assert base64.b64decode(match.group(1), validate=True).decode("utf-8") == cwd
 
 
 @pytest.mark.parametrize(
@@ -1026,7 +1078,10 @@ def test_bootstrap_command_parses_in_posix_and_non_posix_shells(
     ("shell", "shell_args"),
     [("/bin/sh", ["-c"]), ("/bin/bash", ["-c"]), ("fish", ["--no-config", "-c"]), ("tcsh", ["-f", "-c"])],
 )
-@pytest.mark.parametrize("cwd_name", ["work dir", "work\nit's"])
+@pytest.mark.parametrize(
+    "cwd_name",
+    ["work dir", "work\nit's", "work\\it", "work\n"],
+)
 def test_bootstrap_fallback_parses_in_posix_and_non_posix_shells(
     tmp_path, shell, shell_args, cwd_name
 ):
@@ -1040,16 +1095,19 @@ def test_bootstrap_fallback_parses_in_posix_and_non_posix_shells(
         pytest.skip(f"{shell} is not installed")
     cwd = tmp_path / cwd_name
     cwd.mkdir()
-    # A long token forces the bounded fallback for a short cwd; the newline
-    # cwd also forces the base64 cwd transport.
+    # A long token forces the bounded fallback for a short cwd; backslash,
+    # quote, newline and trailing-newline cwds force base64 cwd transport.
     token = "a" * 2048
     command = _session_bootstrap_command(str(cwd), token)
     assert len(command.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
     assert "COMPUTEMCP_RC" not in command
     assert "\n" not in command
+    if cwd_name not in ("work dir",):
+        assert "base64 -d" in command
     fake = tmp_path / "fake_shell"
     log = tmp_path / "args.log"
-    _write_fake_shell(fake, log)
+    pwd = tmp_path / "pwd.log"
+    _write_fake_shell(fake, log, pwd_path=pwd)
     env = dict(os.environ, SHELL=str(fake), LOG=str(log))
     result = subprocess.run(
         [executable, *shell_args, command],
@@ -1059,6 +1117,7 @@ def test_bootstrap_fallback_parses_in_posix_and_non_posix_shells(
     )
     assert result.returncode == 0, result.stderr
     assert log.read_text().strip() == "-l"
+    assert pwd.read_bytes() == str(cwd).encode("utf-8")
 
 
 async def test_channel_open_error_discards_cached_connection(monkeypatch):

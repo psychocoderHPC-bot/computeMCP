@@ -18,6 +18,7 @@ import errno
 import os
 import pty
 import select
+import shlex
 import shutil
 import subprocess
 import time
@@ -385,6 +386,36 @@ def test_bootstrap_fallback_preserves_long_cwd_without_integration(
     assert str(cwd) in text
     assert "PROFILE:yes" in text
     assert events == []
+
+
+def test_bootstrap_fallback_preserves_trailing_newline_cwd_in_pty(tmp_path):
+    from compute_mcp.ssh_backend import SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = tmp_path / "work\n"
+    cwd.mkdir()
+    assert str(cwd).endswith("\n")
+    # A long token forces the bounded fallback, which carries the cwd in
+    # base64; the trailing newline must survive command substitution.
+    long_token = "a" * 2048
+    command = _session_bootstrap_command(str(cwd), long_token)
+    assert len(command.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+    assert "COMPUTEMCP_RC" not in command
+    assert "base64 -d" in command
+    assert "\n" not in command
+    out = tmp_path / "pwd.out"
+    code, raw = _run_pty(
+        ["/bin/sh", "-c", command],
+        env=_isolated_env(home, {"SHELL": BASH}),
+        input_text=f"pwd > {shlex.quote(str(out))}\nexit 0\n",
+    )
+    assert code == 0
+    assert make_marker(long_token, "I") not in raw
+    assert b"\x1b]6973;" not in raw
+    assert long_token.encode() not in raw
+    assert out.read_bytes() == (str(cwd) + "\n").encode("utf-8")
 
 
 @pytest.mark.parametrize(
