@@ -383,14 +383,38 @@ def test_bootstrap_command_works_when_account_shell_is_non_posix(
     assert 1 in [event.exit_status for event in events if event.kind == "D"]
 
 
-def test_bash_wrapper_leaves_array_prompt_command_alone(tmp_path):
+@pytest.mark.parametrize(
+    ("array_setup", "expected_declaration"),
+    [
+        pytest.param(
+            "PROMPT_COMMAND=(__cmcp_user_array_prompt)\n",
+            'declare -a PROMPT_COMMAND=([0]="__cmcp_user_array_prompt")',
+            id="plain",
+        ),
+        pytest.param(
+            "PROMPT_COMMAND=(__cmcp_user_array_prompt)\n"
+            "export PROMPT_COMMAND\n",
+            'declare -ax PROMPT_COMMAND=([0]="__cmcp_user_array_prompt")',
+            id="exported",
+        ),
+        pytest.param(
+            "PROMPT_COMMAND=(__cmcp_user_array_prompt)\n"
+            "readonly PROMPT_COMMAND\n",
+            'declare -ar PROMPT_COMMAND=([0]="__cmcp_user_array_prompt")',
+            id="readonly",
+        ),
+    ],
+)
+def test_bash_wrapper_leaves_array_prompt_command_alone(
+    tmp_path, array_setup, expected_declaration
+):
     if _bash_version() < (5, 1):
         pytest.skip("array PROMPT_COMMAND requires bash >= 5.1")
     home = tmp_path / "home"
     home.mkdir()
     (home / ".bash_profile").write_text(
         "__cmcp_user_array_prompt() { printf 'ARRAY_PROMPT:%s\\n' \"$?\"; }\n"
-        "PROMPT_COMMAND=(__cmcp_user_array_prompt)\n"
+        + array_setup
     )
     rcfile = tmp_path / "rcfile"
     rcfile.write_text(build_bash_wrapper_script(TOKEN))
@@ -410,7 +434,7 @@ def test_bash_wrapper_leaves_array_prompt_command_alone(tmp_path):
     assert events == []
     assert "ARRAY_OK" in text
     assert "ARRAY_PROMPT:0" in text
-    assert "declare -a PROMPT_COMMAND" in text
+    assert expected_declaration in text
 
 
 def test_bash_wrapper_old_version_guard_disables_integration(tmp_path):

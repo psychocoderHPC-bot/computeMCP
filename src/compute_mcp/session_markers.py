@@ -149,9 +149,10 @@ def build_bash_wrapper_script(token: str) -> str:
     The script approximates a login-shell startup (``/etc/profile`` and the
     first existing of ``~/.bash_profile``, ``~/.bash_login``, ``~/.profile``)
     before installing ``PS0``/``PROMPT_COMMAND`` hooks on bash >= 4.4.  An
-    array ``PROMPT_COMMAND`` (bash >= 5.1) is left untouched and emits no
-    ``I`` marker so callers see integration as unavailable instead of risking
-    a broken hook chain.  A scalar ``PROMPT_COMMAND`` is retained through a
+    array ``PROMPT_COMMAND`` (bash >= 5.1, including exported or readonly
+    arrays) is left untouched and emits no ``I`` marker so callers see
+    integration as unavailable instead of risking a broken hook chain.  A
+    scalar ``PROMPT_COMMAND`` is retained through a
     dispatcher that re-arms the hook whenever a prompt command rewrites or
     removes ``PROMPT_COMMAND``, so one-shot prompt hooks such as Apptainer's
     PS1 initializer cannot disable completion markers.
@@ -173,11 +174,17 @@ def build_bash_wrapper_script(token: str) -> str:
         "if [ \"${BASH_VERSINFO[0]:-0}\" -gt 4 ] || "
         "{ [ \"${BASH_VERSINFO[0]:-0}\" -eq 4 ] && "
         "[ \"${BASH_VERSINFO[1]:-0}\" -ge 4 ]; }; then\n"
-        '  case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in\n'
-        '    "declare -a "*)\n'
+        '  __cmcp_pc_decl=$(declare -p PROMPT_COMMAND 2>/dev/null)\n'
+        '  __cmcp_pc_attrs="${__cmcp_pc_decl#declare -}"\n'
+        '  __cmcp_pc_attrs="${__cmcp_pc_attrs%% *}"\n'
+        "  unset __cmcp_pc_decl\n"
+        '  case "$__cmcp_pc_attrs" in\n'
+        "    *[aA]*)\n"
+        "      unset __cmcp_pc_attrs\n"
         "      : # PROMPT_COMMAND is an array: leave hooks disabled\n"
         "      ;;\n"
         "    *)\n"
+        "      unset __cmcp_pc_attrs\n"
         '      __cmcp_prompt_user_command="${PROMPT_COMMAND-}"\n'
         "      export -n PROMPT_COMMAND 2>/dev/null || :\n"
         "      __cmcp_prompt_hook() {\n"
