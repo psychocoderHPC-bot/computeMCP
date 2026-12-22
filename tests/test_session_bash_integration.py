@@ -218,6 +218,51 @@ def test_bash_wrapper_sources_profile_chains_hooks_and_strips_markers(tmp_path):
     assert 0 in [event.exit_status for event in events if event.kind == "D"]
 
 
+def test_bash_wrapper_survives_apptainer_one_shot_prompt_command(tmp_path):
+    # Apptainer's runtime environment exports a one-shot PROMPT_COMMAND that
+    # restores a fallback PS1 and then unsets PROMPT_COMMAND on the first
+    # prompt.  The wrapper hook must remain active for later command prompts.
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    rcfile = tmp_path / "rcfile"
+    rcfile.write_text(build_bash_wrapper_script(TOKEN))
+    one_shot = (
+        'PS1="Apptainer> "; '
+        'printf "APPTAINER_PROMPT:%s\\n" "$?"; '
+        "unset PROMPT_COMMAND"
+    )
+    code, raw = _run_pty(
+        [BASH, "--rcfile", str(rcfile), "-i"],
+        env=_isolated_env(home, {"PROMPT_COMMAND": one_shot}),
+        input_text=(
+            'echo "PROFILE:$CMCP_PROFILE_SOURCED"\n'
+            "false\n"
+            "true\n"
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert "PROFILE:yes" in text
+    assert "Apptainer> " in text
+    assert "APPTAINER_PROMPT:0" in text
+    assert b"\x1b]6973;" not in visible
+    assert TOKEN.encode() not in visible
+    kinds = [event.kind for event in events]
+    assert kinds[0] == "I"
+    assert kinds.count("B") >= 3
+    # Initial prompt, echo, false and true each return to a prompt; the hook
+    # must keep emitting D markers after the one-shot command removed itself.
+    statuses = [event.exit_status for event in events if event.kind == "D"]
+    assert len(statuses) >= 4
+    assert 0 in statuses and 1 in statuses
+    for index, kind in enumerate(kinds):
+        if kind == "B" and index + 1 < len(kinds):
+            assert kinds[index + 1] == "D"
+
+
 @pytest.mark.parametrize(
     ("account_shell", "extra_args"),
     [("bash", ["-c"]), ("/bin/sh", ["-c"])],

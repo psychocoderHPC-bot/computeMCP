@@ -151,7 +151,10 @@ def build_bash_wrapper_script(token: str) -> str:
     before installing ``PS0``/``PROMPT_COMMAND`` hooks on bash >= 4.4.  An
     array ``PROMPT_COMMAND`` (bash >= 5.1) is left untouched and emits no
     ``I`` marker so callers see integration as unavailable instead of risking
-    a broken hook chain.
+    a broken hook chain.  A scalar ``PROMPT_COMMAND`` is retained through a
+    dispatcher that re-arms the hook whenever a prompt command rewrites or
+    removes ``PROMPT_COMMAND``, so one-shot prompt hooks such as Apptainer's
+    PS1 initializer cannot disable completion markers.
     """
     _validate_token(token)
     d_format = "\\033]6973;" + token + ";D;%s\\007"
@@ -175,16 +178,44 @@ def build_bash_wrapper_script(token: str) -> str:
         "      : # PROMPT_COMMAND is an array: leave hooks disabled\n"
         "      ;;\n"
         "    *)\n"
+        '      __cmcp_prompt_user_command="${PROMPT_COMMAND-}"\n'
+        "      export -n PROMPT_COMMAND 2>/dev/null || :\n"
         "      __cmcp_prompt_hook() {\n"
         "        local __cmcp_rc=$?\n"
         f"        printf '{d_format}' \"$__cmcp_rc\"\n"
         '        return "$__cmcp_rc"\n'
         "      }\n"
-        '      if [ -n "${PROMPT_COMMAND-}" ]; then\n'
-        '        PROMPT_COMMAND="__cmcp_prompt_hook; ${PROMPT_COMMAND}"\n'
-        "      else\n"
-        '        PROMPT_COMMAND="__cmcp_prompt_hook"\n'
-        "      fi\n"
+        "      __cmcp_set_prompt_command() {\n"
+        '        if [ -n "${__cmcp_prompt_user_command-}" ]; then\n'
+        '          __cmcp_prompt_command="__cmcp_prompt_hook\n${__cmcp_prompt_user_command}\n__cmcp_prompt_rearm"\n'
+        "        else\n"
+        '          __cmcp_prompt_command="__cmcp_prompt_hook\n__cmcp_prompt_rearm"\n'
+        "        fi\n"
+        '        PROMPT_COMMAND="${__cmcp_prompt_command}"\n'
+        "      }\n"
+        "      __cmcp_prompt_rearm() {\n"
+        "        local __cmcp_rc=$?\n"
+        '        local __cmcp_current="${PROMPT_COMMAND-}"\n'
+        '        if [ "$__cmcp_current" != "${__cmcp_prompt_command-}" ]; then\n'
+        '          __cmcp_prompt_user_command="$__cmcp_current"\n'
+        '          case "$__cmcp_prompt_user_command" in\n'
+        "            __cmcp_prompt_hook)\n"
+        '              __cmcp_prompt_user_command=""\n'
+        "              ;;\n"
+        '            "__cmcp_prompt_hook\n"*)\n'
+        '              __cmcp_prompt_user_command="${__cmcp_prompt_user_command#__cmcp_prompt_hook\n}"\n'
+        "              ;;\n"
+        "          esac\n"
+        '          case "$__cmcp_prompt_user_command" in\n'
+        '            *"\n__cmcp_prompt_rearm")\n'
+        '              __cmcp_prompt_user_command="${__cmcp_prompt_user_command%\n__cmcp_prompt_rearm}"\n'
+        "              ;;\n"
+        "          esac\n"
+        "          __cmcp_set_prompt_command\n"
+        "        fi\n"
+        '        return "$__cmcp_rc"\n'
+        "      }\n"
+        "      __cmcp_set_prompt_command\n"
         "      printf -v __cmcp_b_prefix "
         f"'{b_format}'\n"
         '      PS0="${__cmcp_b_prefix}${PS0-}"\n'
