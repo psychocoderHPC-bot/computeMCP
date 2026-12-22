@@ -21,9 +21,11 @@ properties without a real cluster or Docker:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import os
 import pwd
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +35,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from compute_mcp import jobs
 from compute_mcp.auth import hash_token
+from compute_mcp.session_markers import make_marker
 from compute_mcp.config import (
     BundleConfig,
     ClientConfig,
@@ -407,6 +410,30 @@ class _ContainerServer(asyncssh.SSHServer):
         return True
 
 
+def _bootstrap_session_token(command: str) -> str | None:
+    """Return the marker token when *command* starts the marker bash shell.
+
+    The SSH session bootstrap ships its POSIX script as a base64 payload
+    inside a ``/bin/sh -c`` wrapper, so the marker bytes only appear after
+    decoding the payload.  Other exec commands return ``None``.
+    """
+    match = re.search(r" sh '([A-Za-z0-9+/=]+)'$", command)
+    if match is None:
+        return None
+    try:
+        script = base64.b64decode(match.group(1), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if (
+        "COMPUTEMCP_RC" not in script
+        or '--rcfile /dev/fd/3 -i' not in script
+        or "6973;" not in script
+    ):
+        return None
+    token = re.search(r"6973;([0-9A-Za-z_-]+);B", script)
+    return token.group(1) if token is not None else None
+
+
 async def _start_container(tmp_path, host_key_path: str, label: str, files: dict):
     root = tmp_path / f"root-{label}"
     root.mkdir()
@@ -418,18 +445,35 @@ async def _start_container(tmp_path, host_key_path: str, label: str, files: dict
 
     async def process_factory(process):
         command = process.command
-        if command is not None:
+        token = (
+            _bootstrap_session_token(command)
+            if isinstance(command, str)
+            else None
+        )
+        if command is not None and token is None:
             state["commands"].append(command)
             process.stdout.write(f"{label}:{command}\n".encode())
             process.exit(0)
             return
-        # Interactive shell (PTY): announce readiness, then echo input.
-        process.stdout.write(b"ready\n")
+        # Interactive shell (PTY): announce readiness, then echo input.  A
+        # shell-integration bootstrap reports markers so sessions behave like
+        # the real bash wrapper.
+        if token is not None:
+            process.stdout.write(
+                make_marker(token, "I") + make_marker(token, "D", 0)
+            )
+        else:
+            process.stdout.write(b"ready\n")
         while True:
             data = await process.stdin.read(65536)
             if not data:
                 break
-            process.stdout.write(data)
+            if token is not None and (b"\n" in data or b"\r" in data):
+                process.stdout.write(make_marker(token, "B"))
+                process.stdout.write(data)
+                process.stdout.write(make_marker(token, "D", 0))
+            else:
+                process.stdout.write(data)
 
     server = await asyncssh.listen(
         "127.0.0.1",
@@ -989,7 +1033,6 @@ async def test_docker_legacy_path_is_unchanged(tmp_path, monkeypatch):
 # Managed Slurm lifecycle (submit -> settings -> attach -> exec/PTY/files
 # -> detach -> cancel -> restart/reattach) with the real typed helper
 # ---------------------------------------------------------------------------
-import base64  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402

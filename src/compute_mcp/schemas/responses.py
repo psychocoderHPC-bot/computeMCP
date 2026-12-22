@@ -395,6 +395,37 @@ class JobListResponse(_ResponseModel):
 
 
 # ---------------------------------------------------------------------------
+# PTY sessions
+# ---------------------------------------------------------------------------
+
+
+class SessionView(_ResponseModel):
+    """Forward-compatible view of a session read/get/list record."""
+
+    session_id: str
+    client: str | None = None
+    target: str | None = None
+    job_id: str | None = None
+    closed: bool | None = None
+    exit_status: int | None = None
+    buffered_bytes: int | None = None
+    running: bool | None = None
+    command_exit_status: int | None = None
+    shell_integration: bool | None = None
+    connection: str | None = None
+    age: Timestamp | None = None
+    idle: Timestamp | None = None
+
+
+class SessionReadView(SessionView):
+    """View of ``POST /v1/sessions/{session}/read`` (adds output fields)."""
+
+    data: str | None = None
+    encoding: str | None = None
+    text: str | None = None
+
+
+# ---------------------------------------------------------------------------
 # Slurm inspection projections
 # ---------------------------------------------------------------------------
 

@@ -572,6 +572,191 @@ async def run_pty(
     return {"session_id": session_id, "output": collected}
 
 
+async def check_session_foreground_completion(
+    http: LiveHttp, token: str, job_id: str, *, expected_bash: bool = True
+) -> None:
+    """Drive targeted short/long commands with redirected output via sessions.
+
+    Uses only the session API (create/write/read/get/list/close); no remote
+    file polling.  Fails when the expected bash target reports shell
+    integration unavailable; only an explicitly non-bash target
+    (``expected_bash=False``) verifies the documented unknown-state fallback.
+    """
+    created = require_ok(
+        await http.request(
+            "POST",
+            "/v1/sessions",
+            token=token,
+            json_body={
+                "target": "live",
+                "job_id": job_id,
+                "columns": 120,
+                "rows": 40,
+                "cwd": "/home/ubuntu",
+            },
+        ),
+        "session create",
+    )
+    session_id = created["session_id"]
+
+    async def session_state() -> dict[str, Any]:
+        return require_ok(
+            await http.request(
+                "GET",
+                f"/v1/sessions/{session_id}",
+                token=token,
+                params={"job_id": job_id},
+            ),
+            "session get",
+        )
+
+    try:
+        state: dict[str, Any] = {}
+        for _ in range(100):
+            state = await session_state()
+            if state.get("shell_integration") is True:
+                break
+            await asyncio.sleep(0.05)
+        if state.get("shell_integration") is not True:
+            assert not expected_bash, (
+                "expected bash shell integration on the live target, got "
+                f"{state!r}"
+            )
+            assert state.get("running") is None
+            assert state.get("command_exit_status") is None
+            return
+        assert state.get("running") in (True, False)
+
+        collected: list[str] = []
+
+        async def wait_for_completion(seconds: float) -> dict[str, Any]:
+            deadline = time.monotonic() + seconds
+            last = await session_state()
+            while time.monotonic() < deadline:
+                chunk = require_ok(
+                    await http.request(
+                        "POST",
+                        f"/v1/sessions/{session_id}/read",
+                        token=token,
+                        json_body={
+                            "max_bytes": 65536,
+                            "wait": 0.5,
+                            "job_id": job_id,
+                        },
+                    ),
+                    "session read",
+                )
+                collected.append(str(chunk.get("data", "")))
+                last = chunk
+                if (
+                    last.get("running") is False
+                    and last.get("command_exit_status") is not None
+                ):
+                    return last
+            return last
+
+        # Wait for the initial idle prompt state.
+        for _ in range(100):
+            state = await session_state()
+            if state.get("running") is False:
+                break
+            await asyncio.sleep(0.05)
+
+        # Short command with redirected output (no visible command output).
+        require_ok(
+            await http.request(
+                "POST",
+                f"/v1/sessions/{session_id}/write",
+                token=token,
+                json_body={
+                    "data": "true >/dev/null\n",
+                    "job_id": job_id,
+                },
+            ),
+            "session write",
+        )
+        short = await wait_for_completion(10.0)
+        assert short.get("running") is False, short
+        assert short.get("command_exit_status") == 0, short
+        assert short.get("closed") is False, short
+
+        # Long command: observe an actual command-start output line, then
+        # verify the session reports running while the trailing sleep is still
+        # executing (not just the optimistic post-write field).
+        require_ok(
+            await http.request(
+                "POST",
+                f"/v1/sessions/{session_id}/write",
+                token=token,
+                json_body={
+                    "data": "printf 'CMCP_%s\\n' LONG_STARTED; sleep 3 >/dev/null\n",
+                    "job_id": job_id,
+                },
+            ),
+            "session write",
+        )
+        started = time.monotonic()
+        start_output_seen = False
+        running_seen = False
+        state = await session_state()
+        while time.monotonic() - started < 5.0:
+            chunk = require_ok(
+                await http.request(
+                    "POST",
+                    f"/v1/sessions/{session_id}/read",
+                    token=token,
+                    json_body={
+                        "max_bytes": 65536,
+                        "wait": 0.2,
+                        "job_id": job_id,
+                    },
+                ),
+                "session read",
+            )
+            collected.append(str(chunk.get("data", "")))
+            if "CMCP_LONG_STARTED" in str(chunk.get("data", "")):
+                start_output_seen = True
+                state = await session_state()
+                if state.get("running") is True:
+                    running_seen = True
+                break
+        assert start_output_seen, collected
+        assert running_seen, state
+        long_result = await wait_for_completion(15.0)
+        elapsed = time.monotonic() - started
+        assert elapsed >= 1.0
+        assert elapsed < 12.0
+        assert long_result.get("running") is False, long_result
+        assert long_result.get("command_exit_status") == 0, long_result
+
+        listed = require_ok(
+            await http.request(
+                "GET",
+                "/v1/sessions",
+                token=token,
+                params={"job_id": job_id},
+            ),
+            "sessions list",
+        )
+        rows = [row for row in listed.get("sessions", []) if row.get("session_id") == session_id]
+        assert rows, listed
+        assert rows[0].get("shell_integration") is True
+        assert rows[0].get("running") is False
+        assert rows[0].get("command_exit_status") == 0
+        assert "\x1b]6973;" not in "".join(collected)
+    finally:
+        closed = require_ok(
+            await http.request(
+                "DELETE",
+                f"/v1/sessions/{session_id}",
+                token=token,
+                params={"job_id": job_id},
+            ),
+            "session close",
+        )
+        assert closed.get("closed") is True
+
+
 async def slurm_inspect(
     http: LiveHttp, token: str, body: dict[str, Any]
 ) -> dict[str, Any]:

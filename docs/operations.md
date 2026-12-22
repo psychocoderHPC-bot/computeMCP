@@ -2041,7 +2041,26 @@ filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 `GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
 optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
 match this session's job`, and a non-job session rejects any supplied `job_id`.
-`POST /v1/sessions/{session}/read` accepts an optional strict boolean
+Session read, get, and list responses carry additive foreground state fields:
+`running` (`true` while a foreground command executes, `false` at an idle prompt
+or after close, `null` when shell integration is unavailable), `command_exit_status`
+(the most recently completed foreground command's exit status, `null` until a
+command completes), and `shell_integration` (whether private bash >= 4.4 marker
+hooks are active). `exit_status` keeps its previous meaning: the PTY shell
+process exit status, set only when the whole session closes. `POST
+/v1/sessions/{session}/read` with `wait > 0` returns early on output, session
+close, foreground command completion (even with redirected/no output), or its
+timeout; a timeout is not an error and returns the current state. A write ending
+in a newline reports `running=true` immediately to close the remote-start race.
+Bash sessions are started with a per-session rcfile that emits private OSC 6973
+markers, which the gateway strips before returning `data`. The bootstrap runs
+through POSIX `/bin/sh` so non-POSIX account shells (fish/csh/tcsh) parse a
+simple command; non-bash shells, missing bash or a missing `/dev/fd` fall back
+to a plain login shell without integration, and a missing `/bin/sh` launches
+the account login shell. `cwd` accepts at most 4096 UTF-8 bytes; very long or
+quote-heavy paths whose integrated bootstrap would exceed the bounded SSH exec
+command size use a shorter cwd-preserving login shell launch without
+integration. `POST /v1/sessions/{session}/read` accepts an optional strict boolean
 `clean` (default `false`). With `clean: true`, the response keeps the raw
 `data` field and `utf-8-replace` encoding unchanged and adds `text` with
 cleaned plain text: complete OSC, DCS/string, CSI and short ESC sequences,

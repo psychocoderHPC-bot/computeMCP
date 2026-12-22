@@ -870,6 +870,24 @@ def test_target_draft_association_previous_and_overrides() -> None:
         })
 
 
+def test_session_create_cwd_is_bounded_by_utf8_bytes() -> None:
+    from compute_mcp.config import SESSION_CWD_MAX_BYTES
+
+    assert SESSION_CWD_MAX_BYTES == 4096
+    valid = "/" + "a" * (SESSION_CWD_MAX_BYTES - 1)
+    parsed = SessionCreateRequest.model_validate({"target": "rosi", "cwd": valid})
+    assert parsed.cwd == valid
+    error = _invalid(
+        SessionCreateRequest,
+        {"target": "rosi", "cwd": "/" + "a" * SESSION_CWD_MAX_BYTES},
+    )
+    assert "at most 4096 UTF-8 bytes" in str(error)
+    _invalid(
+        SessionCreateRequest,
+        {"target": "rosi", "cwd": "é" * (SESSION_CWD_MAX_BYTES // 2 + 1)},
+    )
+
+
 def test_defaults_and_explicit_field_values_match_handler_contract() -> None:
     exec_req = ExecRequest.model_validate({"target": "rosi", "command": "true"})
     assert exec_req.cwd is None
@@ -1291,7 +1309,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "path": "/work/notes.txt",
                 "content": "hello\n",
             },
-            "skills/computeMCP/SKILL.md:978",
+            "skills/computeMCP/SKILL.md:1003",
         ),
         (
             FileDownloadRequest,
@@ -1300,7 +1318,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "remote_path": "/work/results.dat",
                 "local_path": "/tmp/results.dat",
             },
-            "skills/computeMCP/SKILL.md:988",
+            "skills/computeMCP/SKILL.md:1013",
         ),
         (
             JobPreviewRequest,

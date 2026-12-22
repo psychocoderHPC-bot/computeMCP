@@ -15,12 +15,14 @@ resolves ``"accept-new"`` to a saved pin before dialing.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import errno
 import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -31,7 +33,11 @@ from typing import Awaitable, Mapping, Protocol
 import asyncssh
 
 from . import mux as mux_module
-from .config import TargetConfig, container_login_user
+from .config import SESSION_CWD_MAX_BYTES, TargetConfig, container_login_user
+from .session_markers import (
+    SessionMarkerParser,
+    build_bash_wrapper_script,
+)
 from .ssh_auth import AgentError, authentication_keys
 from .tar_stream import close_process
 
@@ -41,6 +47,12 @@ log = logging.getLogger("compute_mcp.ssh")
 class SSHError(RuntimeError):
     pass
 
+
+# Dropbear (used by Apptainer containers) rejects SSH exec command strings
+# longer than MAX_CMD_LEN (9000 bytes).  Keep a margin below that limit for
+# the PTY session launch command; longer bootstraps use the short non-integrated
+# fallback that still changes into the requested cwd.
+SESSION_BOOTSTRAP_COMMAND_MAX_BYTES = 8192
 
 # Bounded retry and channel budget for the SFTP subsystem.  The remote sshd
 # caps session channels per connection (``MaxSessions``); a burst of file
@@ -1120,6 +1132,14 @@ class ManagedSession:
     closed: bool = False
     dedicated_conn: asyncssh.SSHClientConnection | None = None
     job_id: str | None = None
+    marker_token: str | None = None
+    marker_parser: SessionMarkerParser | None = None
+    shell_integration: bool = False
+    foreground_running: bool = False
+    command_exit_status: int | None = None
+    command_completed_seq: int = 0
+    completion_acked_seq: int = 0
+    input_pending: bool = False
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -2211,7 +2231,7 @@ class SSHBackend:
             # The command string is intentionally interpreted by the shell
             # *inside the remote container*; it is never interpolated into a
             # local shell.
-            full = f"cd {_shquote(cwd)} && {full}"
+            full = f"cd {_shquote(_cd_operand(cwd))} && {full}"
         if isinstance(stdin, str):
             stdin = stdin.encode()
         try:
@@ -2355,11 +2375,10 @@ class SSHBackend:
         rows: int,
         term: str = "xterm-256color",
     ) -> asyncssh.SSHClientProcess:
-        command = None
-        if cwd:
-            command = f"cd {_shquote(cwd)} && exec ${{SHELL:-/bin/bash}} -l"
+        token = secrets.token_hex(12)
+        command = _session_bootstrap_command(cwd, token)
         try:
-            return await conn.create_process(
+            process = await conn.create_process(
                 command,
                 term_type=term,
                 term_size=(columns, rows),
@@ -2378,6 +2397,14 @@ class SSHBackend:
             raise SSHError(
                 f"{self._conn_slot(conn)}failed to create PTY session: {exc}"
             ) from exc
+        try:
+            setattr(process, "computemcp_shell_marker", token)
+        except AttributeError:
+            log.warning(
+                "PTY process does not accept the shell marker token; "
+                "session foreground status stays unknown"
+            )
+        return process
 
     def _conn_slot(self, conn: asyncssh.SSHClientConnection) -> str:
         """Return an identifying prefix for a cached connection."""
@@ -2470,6 +2497,166 @@ class SSHBackend:
                     # Dedicated/one-shot connections are closed by the caller
                     # after this context exits; drop their bound state now.
                     self._release_sftp_state(conn)
+
+
+def _cd_operand(cwd: str) -> str:
+    """Return *cwd* as a ``cd`` operand that cannot be parsed as an option.
+
+    Quoting removes shell metacharacters but does not stop ``cd`` from treating
+    a leading ``-`` argument as an option (``-P``/``-L``/``-``), so relative
+    paths beginning with ``-`` are anchored with ``./``.  Absolute paths start
+    with ``/`` and are unchanged.
+    """
+    if cwd.startswith("-"):
+        return "./" + cwd
+    return cwd
+
+
+def _session_bootstrap_script(cwd: str | None, token: str) -> str:
+    """Build the POSIX-sh bootstrap that launches bash with the marker rcfile.
+
+    The heredoc is attached to fd 3 and read through ``/dev/fd/3``.  The
+    script itself contains POSIX syntax only; :func:`_session_bootstrap_command`
+    wraps it so a non-POSIX account shell (fish, csh/tcsh) parses just one
+    simple command and ``/bin/sh`` runs this script.  Managed containers wrap
+    bash in an account-shell script (``computemcp-shell`` or
+    ``computemcp-<user>-shell``); those wrappers are recognized as bash so the
+    marker rcfile is installed.  Other non-bash shells, a missing bash, or a
+    missing ``/dev/fd/3`` fall back to a plain login shell without shell
+    integration, and a missing or non-executable expected shell falls back to
+    ``sh -l``.
+    """
+    wrapper = build_bash_wrapper_script(token)
+    lines = []
+    if cwd:
+        lines.append(f"cd -- {_shquote(_cd_operand(cwd))} || exit 1")
+    lines.extend(
+        [
+            '_shell="${SHELL:-/bin/bash}"',
+            'case "${_shell##*/}" in',
+            "  bash|computemcp-shell|computemcp-*-shell)",
+            '    if [ -x "$_shell" ]; then',
+            "      exec 3<<'COMPUTEMCP_RC'",
+            wrapper.rstrip("\n"),
+            "COMPUTEMCP_RC",
+            "      if [ -r /dev/fd/3 ]; then",
+            '        exec "$_shell" --rcfile /dev/fd/3 -i',
+            "      fi",
+            '      exec "$_shell" -l',
+            "    fi",
+            "    ;;",
+            "esac",
+            'if [ -x "$_shell" ]; then',
+            '  exec "$_shell" -l',
+            "fi",
+            "exec sh -l",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _base64_payload(script: str) -> str:
+    """Encode *script* as single-line base64 for the SSH exec string.
+
+    The alphabet is ``[A-Za-z0-9+/=]`` with no newlines, backslashes or quote
+    characters, so it survives single-quoted parsing in fish, csh/tcsh and
+    POSIX shells (tcsh rejects multi-line single-quoted strings) and keeps
+    the exec string well below Dropbear's 9000-byte command limit.
+    """
+    return base64.b64encode(script.encode("utf-8")).decode("ascii")
+
+
+# Characters that are safe unescaped inside single quotes in POSIX sh, fish
+# and csh/tcsh.  Fish and csh/tcsh still interpret backslash escapes inside
+# single quotes, and some shells expand other metacharacters there, so the
+# direct fallback accepts only this strict path charset; everything else uses
+# the base64 cwd transport.
+_SESSION_PLAIN_CWD_SAFE_RE = re.compile(r"^[A-Za-z0-9._/~@:+=, -]+$")
+
+
+def _session_plain_command(cwd: str | None) -> str:
+    """Build a short launch that keeps *cwd* and a login shell, no markers.
+
+    Used when the integrated base64 bootstrap would exceed the bounded SSH
+    exec command size.  The outer command stays parseable by fish and csh/tcsh
+    and delegates to POSIX ``/bin/sh``.  A path in the strict safe charset is
+    passed shell-quoted directly; any other path (backslash, quotes, newlines,
+    non-ASCII, other metacharacters) is passed to the POSIX script as base64
+    so the command never grows with quoting escapes and never contains a
+    newline.  The base64 decoder appends a one-byte sentinel before command
+    substitution and strips exactly that last byte afterwards, so trailing
+    newlines in *cwd* survive command substitution.  If the cwd decoder is
+    unavailable, the login shell still starts without shell integration.
+    """
+    wrapper = 'test -x /bin/sh || exec "$SHELL" -l; '
+    if cwd is None:
+        return wrapper + "/bin/sh -c 'exec \"${SHELL:-/bin/sh}\" -l'"
+    direct = (
+        wrapper
+        + '/bin/sh -c \'cd -- "$1" || exit 1; '
+        + 'exec "${SHELL:-/bin/sh}" -l\' sh '
+        + _shquote(_cd_operand(cwd))
+    )
+    if (
+        _SESSION_PLAIN_CWD_SAFE_RE.fullmatch(cwd) is not None
+        and len(direct.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+    ):
+        return direct
+    payload = base64.b64encode(_cd_operand(cwd).encode("utf-8")).decode("ascii")
+    script = (
+        '_c="$(printf %s "$1"|base64 -d 2>/dev/null; printf x)"; '
+        '_c=${_c%x}; '
+        '[ -n "$_c" ]||exec "${SHELL:-/bin/sh}" -l; '
+        'cd -- "$_c"||exit 1; '
+        'exec "${SHELL:-/bin/sh}" -l'
+    )
+    return wrapper + f"/bin/sh -c '{script}' sh '{payload}'"
+
+
+def _session_bootstrap_command(cwd: str | None, token: str) -> str:
+    """Wrap the POSIX bootstrap in a command non-POSIX login shells accept.
+
+    The SSH exec string is parsed by the account's login shell.  Fish and
+    csh/tcsh reject POSIX case/heredoc syntax, so the outer command consists
+    only of commands and quoting they all understand.  It uses ``/bin/sh``
+    when executable and falls back to the account's plain login shell if
+    POSIX sh is unavailable.  Inside ``sh`` the base64 payload is decoded
+    with ``base64 -d`` into an argument of the shell and evaluated; if the
+    decoder is missing or fails the command falls back to a plain login
+    shell without shell integration.  Keeping the payload in an argument
+    leaves stdin attached to the PTY.
+
+    The emitted command never exceeds
+    :data:`SESSION_BOOTSTRAP_COMMAND_MAX_BYTES`; when the integrated bootstrap
+    is larger (a very long or quote-heavy cwd), a short cwd-preserving login
+    shell launches without shell integration instead.  A cwd above
+    :data:`SESSION_CWD_MAX_BYTES` UTF-8 bytes is rejected before any command
+    is built.
+    """
+    if cwd is not None and len(cwd.encode("utf-8")) > SESSION_CWD_MAX_BYTES:
+        raise SSHError(
+            f"session cwd must be at most {SESSION_CWD_MAX_BYTES} UTF-8 bytes"
+        )
+    script = _session_bootstrap_script(cwd, token)
+    payload = _base64_payload(script)
+    decoder = (
+        '_c="$(printf %s "$1"|base64 -d 2>/dev/null)"; '
+        '[ -n "$_c" ]&&eval "$_c"; '
+        'exec "${SHELL:-/bin/sh}" -l'
+    )
+    command = (
+        'test -x /bin/sh || exec "$SHELL" -l; '
+        f"/bin/sh -c '{decoder}' sh '{payload}'"
+    )
+    if len(command.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES:
+        return command
+    fallback = _session_plain_command(cwd)
+    if len(fallback.encode("utf-8")) > SESSION_BOOTSTRAP_COMMAND_MAX_BYTES:
+        raise SSHError(
+            "session cwd is too long for the bounded SSH launch command "
+            f"(maximum {SESSION_CWD_MAX_BYTES} UTF-8 bytes)"
+        )
+    return fallback
 
 
 def _shquote(value: str) -> str:

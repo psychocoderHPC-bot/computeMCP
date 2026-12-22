@@ -34,6 +34,8 @@ from compute_mcp.schemas.responses import (
     JobView,
     SacctJobRow,
     SacctmgrAssociationRow,
+    SessionReadView,
+    SessionView,
     SinfoPartitionRow,
     SlurmDiagnoseRow,
     SlurmInspectPage,
@@ -1336,6 +1338,61 @@ def test_typed_responses_and_unknown_key_tolerance() -> None:
 
     jobs = parse_response(JobListResponse, {"jobs": [job_payload]})
     assert len(jobs.jobs) == 1 and jobs.jobs[0].job_id == _JOB_ID
+
+
+def test_session_views_accept_foreground_completion_fields() -> None:
+    session = parse_response(
+        SessionView,
+        {
+            "session_id": "s1",
+            "client": "c",
+            "target": "rosi",
+            "job_id": None,
+            "closed": False,
+            "exit_status": None,
+            "buffered_bytes": 0,
+            "running": None,
+            "command_exit_status": None,
+            "shell_integration": False,
+            "future_key": True,
+        },
+    )
+    assert session.running is None
+    assert session.command_exit_status is None
+    assert session.shell_integration is False
+    assert "future_key" not in session.model_dump()
+
+    read = parse_response(
+        SessionReadView,
+        {
+            "session_id": "s1",
+            "data": "",
+            "encoding": "utf-8-replace",
+            "closed": False,
+            "running": False,
+            "command_exit_status": 7,
+            "shell_integration": True,
+        },
+    )
+    assert read.data == ""
+    assert read.text is None
+    assert read.running is False
+    assert read.command_exit_status == 7
+    assert read.shell_integration is True
+
+    cleaned = parse_response(
+        SessionReadView,
+        {
+            "session_id": "s1",
+            "data": "\x1b[31mready\x1b[0m",
+            "encoding": "utf-8-replace",
+            "text": "ready",
+            "closed": False,
+        },
+    )
+    assert cleaned.data == "\x1b[31mready\x1b[0m"
+    assert cleaned.text == "ready"
+    assert cleaned.encoding == "utf-8-replace"
 
 
 def test_slurm_inspect_rows_and_file_entries() -> None:

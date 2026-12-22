@@ -64,6 +64,25 @@ semantic versioning.
 
 ### Added
 
+- Persistent PTY session foreground completion detection. Bash >= 4.4
+  sessions are launched with a per-session rcfile on `/dev/fd/3` that emits
+  private OSC 6973 markers (prompt/start/complete) parsed and stripped by
+  `session_markers.py` before output reaches callers. Session read/get/list
+  responses add `running` (`true`/`false`/`null`), `command_exit_status`, and
+  `shell_integration`; `exit_status` keeps its shell-process-on-close meaning.
+  `read(wait=...)` now also returns early when a foreground command completes
+  even without visible output (including redirected commands), and a write
+  ending in a newline reports `running=true` immediately. The bootstrap is
+  delivered via POSIX `/bin/sh -c` so fish/csh/tcsh account shells parse only a
+  simple command; non-bash shells, missing bash or a missing `/dev/fd` fall
+  back to the plain login shell with `shell_integration=false`, `running=null`,
+  and `command_exit_status=null` (a missing `/bin/sh` launches the account
+  login shell). A session `cwd` is limited to 4096 UTF-8 bytes and rejected
+  before any PTY work; when the integrated bootstrap would exceed the bounded
+  SSH launch-command size, the session starts a cwd-preserving login shell
+  without shell integration instead.
+  No new MCP tools or request wire fields are added; `schemas/responses.py`
+  gains optional `SessionView`/`SessionReadView` boundary models.
 - Opt-in cleaned PTY session reads through the strict boolean `clean` field
   on `computeMCP_session_read` and `POST /v1/sessions/{session}/read`
   (default `false`). With `clean=true`, the response keeps the raw `data`

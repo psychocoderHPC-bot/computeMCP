@@ -22,6 +22,7 @@ import asyncssh
 
 from .config import SessionConfig, TargetConfig
 from .files import JobAccessError
+from .session_markers import MarkerEvent, SessionMarkerParser
 from .ssh_backend import ManagedSession, SSHBackend, SSHError
 
 log = logging.getLogger("compute_mcp.sessions")
@@ -272,6 +273,29 @@ def _available_read_len(
     return _utf8_safe_read_len(buf, limit, closed=closed)
 
 
+def _running_view(session: ManagedSession) -> bool | None:
+    """Public foreground state: False closed, None unknown, else bool."""
+    if session.closed:
+        return False
+    if not session.shell_integration:
+        return None
+    return bool(session.foreground_running or session.input_pending)
+
+
+def _apply_marker_event(session: ManagedSession, event: MarkerEvent) -> None:
+    if event.kind == "I":
+        session.shell_integration = True
+    elif event.kind == "B":
+        session.foreground_running = True
+        session.input_pending = False
+    elif event.kind == "D":
+        if session.foreground_running:
+            session.command_exit_status = event.exit_status
+            session.command_completed_seq += 1
+        session.foreground_running = False
+        session.input_pending = False
+
+
 class SessionManager:
     def __init__(
         self,
@@ -343,6 +367,9 @@ class SessionManager:
         if session is None:
             raise SessionNotFound(session_id)
         session.closed = True
+        session.foreground_running = False
+        session.input_pending = False
+        self._flush_marker_tail(session)
         reader = self._readers.pop(session_id, None)
         if reader is not None:
             reader.cancel()
@@ -658,6 +685,15 @@ class SessionManager:
                 raise
             now = time.time()
             session_id = secrets.token_urlsafe(18)
+            marker_token = getattr(process, "computemcp_shell_marker", None)
+            marker_parser = None
+            if isinstance(marker_token, str) and marker_token:
+                try:
+                    marker_parser = SessionMarkerParser(marker_token)
+                except ValueError:
+                    marker_token = None
+            else:
+                marker_token = None
             session = ManagedSession(
                 id=session_id,
                 client_id=client_id,
@@ -667,6 +703,8 @@ class SessionManager:
                 last_activity=now,
                 dedicated_conn=dedicated_conn,
                 job_id=job_id,
+                marker_token=marker_token,
+                marker_parser=marker_parser,
             )
             self._sessions[session_id] = session
             self._readers[session_id] = asyncio.create_task(self._drain(session))
@@ -718,6 +756,13 @@ class SessionManager:
             raise SessionError("session is closed")
         payload = data.encode() if isinstance(data, str) else data
         session.process.stdin.write(payload)
+        if session.marker_token is not None and (
+            b"\n" in payload or b"\r" in payload
+        ):
+            session.input_pending = True
+            # A new command supersedes any completion the caller has not read
+            # yet; waiting for this command must not wake on the old one.
+            session.completion_acked_seq = session.command_completed_seq
         session.last_activity = time.time()
         return len(payload)
 
@@ -737,16 +782,18 @@ class SessionManager:
             raise SessionNotFound(session_id)
         session.last_activity = time.time()
         if wait > 0:
-            # Block until there is new output, the session closes, or timeout,
-            # then report whatever arrived.  Mirrors a waiting PTY read so an
-            # agent watching a build does not have to poll + sleep.  Incomplete
-            # UTF-8 prefixes do not count as output, so wait for readable bytes.
+            # Block until there is new output, the session closes, a
+            # foreground command completes, or timeout, then report whatever
+            # arrived.  Mirrors a waiting PTY read so an agent watching a
+            # build does not have to poll + sleep.  Incomplete UTF-8 prefixes
+            # do not count as output, so wait for readable bytes.
             deadline = time.monotonic() + wait
             while (
                 _available_read_len(
                     session.output_buffer, max_bytes, closed=session.closed
                 ) <= 0
                 and not session.closed
+                and session.command_completed_seq <= session.completion_acked_seq
                 and time.monotonic() < deadline
             ):
                 # A waiting reader is active use; keep the janitor from
@@ -764,6 +811,9 @@ class SessionManager:
         length = _available_read_len(buf, max_bytes, closed=session.closed)
         chunk = bytes(buf[:length])
         del buf[:length]
+        # This read reports the latest foreground state (including any
+        # unconsumed completion), so mark that completion consumed.
+        session.completion_acked_seq = session.command_completed_seq
         result = {
             "session_id": session.id,
             "data": chunk.decode("utf-8", errors="replace"),
@@ -771,6 +821,9 @@ class SessionManager:
             "exit_status": session.exit_status,
             "closed": session.closed,
             "buffered_bytes": len(buf),
+            "running": _running_view(session),
+            "command_exit_status": session.command_exit_status,
+            "shell_integration": session.shell_integration,
         }
         if clean:
             result["text"] = clean_terminal_text(result["data"])
@@ -828,6 +881,9 @@ class SessionManager:
             "closed": s.closed,
             "exit_status": s.exit_status,
             "buffered_bytes": len(s.output_buffer),
+            "running": _running_view(s),
+            "command_exit_status": s.command_exit_status,
+            "shell_integration": s.shell_integration,
             "connection": "dedicated" if s.dedicated_conn is not None else "shared",
             "job_id": s.job_id,
         }
@@ -871,6 +927,22 @@ class SessionManager:
         return sum(1 for s in self._sessions.values() if s.target == target)
 
     # -- internals ---------------------------------------------------------
+    def _append_output(self, session: ManagedSession, data: bytes) -> None:
+        if not data:
+            return
+        buf = session.output_buffer
+        buf.extend(data)
+        overflow = len(buf) - self.config.output_buffer_bytes
+        if overflow > 0:
+            del buf[:overflow]
+
+    def _flush_marker_tail(self, session: ManagedSession) -> None:
+        parser = session.marker_parser
+        if parser is None:
+            return
+        tail = parser.flush()
+        self._append_output(session, tail)
+
     async def _drain(self, session: ManagedSession) -> None:
         try:
             while True:
@@ -880,22 +952,31 @@ class SessionManager:
                     break
                 if not data:
                     break
-                buf = session.output_buffer
-                buf.extend(data)
+                parser = session.marker_parser
+                if parser is not None:
+                    visible, events = parser.feed(data)
+                    for event in events:
+                        _apply_marker_event(session, event)
+                    self._append_output(session, visible)
+                else:
+                    self._append_output(session, data)
                 session.updated_at = time.time()
-                overflow = len(buf) - self.config.output_buffer_bytes
-                if overflow > 0:
-                    del buf[:overflow]
+            self._flush_marker_tail(session)
             with contextlib.suppress(Exception):
                 await session.process.wait_closed()
             rc = session.process.exit_status
             session.exit_status = rc
             session.closed = True
+            session.foreground_running = False
+            session.input_pending = False
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
             log.exception("session %s reader failed", session.id)
+            self._flush_marker_tail(session)
             session.closed = True
+            session.foreground_running = False
+            session.input_pending = False
 
     async def _reap_idle(self) -> None:
         try:

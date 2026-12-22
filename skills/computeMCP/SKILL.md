@@ -938,7 +938,8 @@ sid2 = computeMCP_session_create(target="myTargetHost")["session_id"]
 computeMCP_session_write(sid2, "nvidia-smi\n")
 
 computeMCP_session_read(sid2)              # drain buffered output (max_bytes=0 = all)
-computeMCP_session_read(sid)               # poll the build; exit_status set when done
+computeMCP_session_read(sid, wait=300)     # wait for output, close, or command completion
+# when a foreground command ends: running=false and command_exit_status is set
 
 computeMCP_session_resize(sid, columns=200, rows=50)
 computeMCP_session_close(sid)              # terminates the remote process
@@ -946,27 +947,51 @@ computeMCP_session_close(sid)              # terminates the remote process
 
 Rules of thumb:
 
-- `computeMCP_session_write` sends raw input; end commands with `\n`.
+- `computeMCP_session_write` sends raw input; end commands with `\n`. A write
+  that ends in a newline immediately reports `running=true` on the session API
+  until the shell returns to its prompt.
 - `computeMCP_session_read` **returns and clears** the buffer. Pass `wait=<seconds>`
-  to block until new output arrives, the session closes, or the timeout - this
-  is the right way to watch a build without polling. The response carries
-  `exit_status` (set once the process exits) and `closed`. Pass `clean=True`
-  to add a plain-text `text` field alongside the unchanged raw `data`:
-  complete ANSI OSC/DCS/CSI and short ESC sequences, bracketed-paste markers
-  and BEL are stripped
-  and `\r\n` is normalized to `\n`. Prompts and PTY echo remain, cleaning is
-  per response chunk (use `max_bytes=0` for whole chunks), and default
-  (`clean=False`) output is unchanged with no `text` field. Tabs, bare `\r`,
-  backspace (`\x08`) and other C0 controls are preserved; no backspace editing
-  or screen reconstruction is attempted, so interactive line editing and
-  progress redraw can leave artifacts.
+  to block until new output arrives, the session closes, a foreground command
+  completes (even with redirect or no output), or the timeout - this is the
+  right way to watch a build without polling. A timeout is not an error; it
+  returns the current state. The response carries `running`, `command_exit_status`,
+  `shell_integration`, `closed`, and `exit_status` (the PTY shell process exit
+  status, set only when the whole session closes, not when a command finishes).
+  `running` is `true` while a foreground command executes, `false` at an idle
+  prompt or after close, and `null` when shell integration is unavailable.
+  Pass `clean=True` to add a plain-text `text` field alongside the unchanged
+  raw `data`: complete ANSI OSC/DCS/CSI and short ESC sequences,
+  bracketed-paste markers and BEL are stripped and `\r\n` is normalized to
+  `\n`. Prompts and PTY echo remain, cleaning is per response chunk (use
+  `max_bytes=0` for whole chunks), and default (`clean=False`) output is
+  unchanged with no `text` field. Tabs, bare `\r`, backspace (`\x08`) and
+  other C0 controls are preserved; no backspace editing or screen
+  reconstruction is attempted, so interactive line editing and progress redraw
+  can leave artifacts. `wait` works the same with `clean=True`.
 
   ```
-  computeMCP_session_read(sid, wait=30)             # wait for the next output, up to 30 s
-  computeMCP_session_read(sid, clean=True)          # raw data plus cleaned text
+  computeMCP_session_read(sid, wait=30)     # wait for output/close/completion, up to 30 s
+  computeMCP_session_write(sid, "cmake --build build > /tmp/build.log 2>&1\n")
+  computeMCP_session_read(sid, wait=3600)   # wakes when the command completes
+  # running == false, command_exit_status == build exit code, data == ""
+  computeMCP_session_read(sid, clean=True)  # raw data plus cleaned text
   ```
+- `command_exit_status` is the exit status of the most recently completed
+  foreground command (0..255), distinct from `exit_status`. Completion
+  detection uses private bash >= 4.4 shell-integration markers installed in the
+  session and stripped from `data`. The bootstrap command is conveyed via
+  POSIX `/bin/sh -c`, so non-POSIX account shells (fish/csh/tcsh) parse it and
+  fall back to a plain login shell; non-bash shells, a missing bash or a
+  missing `/dev/fd` report `shell_integration=false`, `running=null`,
+  `command_exit_status=null` (a missing `/bin/sh` launches the login shell).
+  Use redirected output plus a marker file or `computeMCP_exec` in that case.
+  `cwd` accepts at most 4096 UTF-8 bytes; a very long or quote-heavy path that
+  would exceed the bounded SSH launch command starts a cwd-preserving login
+  shell without shell integration.
 - Always `computeMCP_session_close` sessions you no longer need.
-- `computeMCP_sessions(target=None)` lists your sessions (optionally per target).
+- `computeMCP_sessions(target=None)` lists your sessions (optionally per target);
+  list/get entries carry the same `running`, `command_exit_status`, and
+  `shell_integration` fields.
 
 ## 4. Transfer files
 
@@ -1130,7 +1155,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_job_stop(job_id)` | Cancel one job (operator-only for the shared job) |
 | `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | New PTY session |
 | `computeMCP_session_write(session_id, data, job_id?)` | Send input to a session |
-| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Read+clear output; `wait` blocks for new output; `clean=True` adds cleaned `text` alongside raw `data` |
+| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Read+clear output; response adds `running`, `command_exit_status`, `shell_integration`; `wait` blocks for output, close, or foreground command completion; `clean=True` adds cleaned `text` alongside raw `data` |
 | `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Resize terminal |
 | `computeMCP_session_close(session_id, job_id?)` | Close session (kills remote process) |
 | `computeMCP_sessions(target?, job_id?)` | List your sessions |
@@ -1164,7 +1189,7 @@ computeMCP_session_write(sid2, "nvidia-smi; ps -eo pid,pcpu,comm --sort=-pcpu | 
 computeMCP_session_read(sid2)
 computeMCP_session_close(sid2)
 
-computeMCP_session_read(sid)                         # poll until exit_status is set
+computeMCP_session_read(sid, wait=300)              # wakes on output, close, or command completion
 computeMCP_session_write(sid, "ctest --test-dir build --output-on-failure\n")
 computeMCP_session_read(sid)
 computeMCP_file_download(target="myTargetHost", remote_path="/work/alpaka/build/results.xml",

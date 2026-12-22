@@ -608,7 +608,17 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, and `computeMCP_job_stop`.
 Exec, PTY, and file tools accept an optional `job_id`. With no `job_id` they
-address the target's current shared job only.
+address the target's current shared job only. Persistent PTY sessions report
+foreground completion from the session API: `running`, `command_exit_status`,
+and `shell_integration` on read/get/list, and `computeMCP_session_read(wait=...)`
+returns early when a command completes (including redirected output). Bash
+>= 4.4 sessions use private shell-integration markers; the bootstrap is parsed
+through POSIX `/bin/sh`, so non-POSIX account shells (fish/csh/tcsh) and
+non-bash shells fall back to a plain login shell with
+`shell_integration=false` and `running=null` (and a missing `/bin/sh` uses the
+account login shell directly). A session `cwd` is limited to 4096 UTF-8 bytes;
+when an integrated bootstrap would exceed the bounded SSH exec command size,
+the session starts a cwd-preserving login shell without shell integration.
 
 Managed Slurm private jobs can run headless without an SSH endpoint. Additive
 private preview/start fields `run_mode`, `command`, `env`, `cwd` and

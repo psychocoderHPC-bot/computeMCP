@@ -602,6 +602,17 @@ async def test_session_create_authorization_precedes_body_validation(
         message = allowed_body["message"]
         assert isinstance(message, str)
         assert "columns" in message
+        long_cwd = await client.post(
+            "/v1/sessions",
+            headers=_auth("alpaka-token"),
+            json={"target": "hal", "cwd": "/" + "a" * 4096},
+        )
+        assert long_cwd.status == 400
+        long_cwd_body = _json_object(await long_cwd.text())
+        assert long_cwd_body["code"] == "invalid_request"
+        long_message = long_cwd_body["message"]
+        assert isinstance(long_message, str)
+        assert "cwd" in long_message
         assert calls == []
     finally:
         await client.close()

@@ -450,6 +450,24 @@ def test_aliased_gateway_model_schema_has_only_wire_names() -> None:
     assert schema.get("additionalProperties") is False
 
 
+def test_session_create_cwd_is_bounded_by_utf8_bytes() -> None:
+    from compute_mcp.config import SESSION_CWD_MAX_BYTES
+
+    assert SESSION_CWD_MAX_BYTES == 4096
+    valid = "/" + "a" * (SESSION_CWD_MAX_BYTES - 1)
+    parsed = SessionCreateRequest.model_validate({"target": "hal", "cwd": valid})
+    assert parsed.cwd == valid
+    error = _invalid(
+        SessionCreateRequest,
+        {"target": "hal", "cwd": "/" + "a" * SESSION_CWD_MAX_BYTES},
+    )
+    assert "at most 4096 UTF-8 bytes" in str(error)
+    _invalid(
+        SessionCreateRequest,
+        {"target": "hal", "cwd": "é" * (SESSION_CWD_MAX_BYTES // 2 + 1)},
+    )
+
+
 def test_exec_coercions_and_session_timeout_semantics_match_handlers() -> None:
     parsed = ExecRequest.model_validate(
         {

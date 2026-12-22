@@ -26,6 +26,7 @@ from compute_mcp.config import (
     parse_config,
 )
 from compute_mcp.gateway import Gateway, TargetRuntime
+from compute_mcp.session_markers import make_marker
 
 
 def make_gateway():
@@ -1393,6 +1394,9 @@ async def test_session_read_wait_blocks_then_returns(monkeypatch):
             "exit_status",
             "closed",
             "buffered_bytes",
+            "running",
+            "command_exit_status",
+            "shell_integration",
         }
         assert default_body["data"] == raw_data
         assert default_body["encoding"] == "utf-8-replace"
@@ -1422,6 +1426,156 @@ async def test_session_read_wait_blocks_then_returns(monkeypatch):
         error_body = await resp.json()
         assert error_body["code"] == "invalid_request"
         assert "clean" in error_body["message"]
+    finally:
+        await client.close()
+
+
+async def test_session_api_reports_foreground_completion_through_http(
+    monkeypatch,
+):
+    gw = make_gateway()
+    token = "0123456789abcdef01234567"
+
+    class _Stdout:
+        def __init__(self):
+            self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        async def read(self, n):
+            item = await self.queue.get()
+            return b"" if item is None else item
+
+    class _Stdin:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def write(self, data):
+            payload = bytes(data)
+            if b"\n" in payload or b"\r" in payload:
+                self.owner.tasks.append(
+                    asyncio.create_task(self.owner.complete())
+                )
+
+    class FakeProcess:
+        def __init__(self):
+            self.computemcp_shell_marker = token
+            self.stdout = _Stdout()
+            self.stdin = _Stdin(self)
+            self.channel = type(
+                "C", (), {"change_terminal_size": lambda self, c, r: None}
+            )()
+            self.exit_status = None
+            self.delay = 0.05
+            self.tasks = []
+            self._closed = asyncio.Event()
+            self.stdout.queue.put_nowait(
+                make_marker(token, "I") + make_marker(token, "D", 0)
+            )
+
+        async def complete(self):
+            self.stdout.queue.put_nowait(make_marker(token, "B"))
+            await asyncio.sleep(self.delay)
+            self.stdout.queue.put_nowait(make_marker(token, "D", 0))
+
+        def terminate(self):
+            self._closed.set()
+            for task in self.tasks:
+                task.cancel()
+
+        async def wait_closed(self):
+            await self._closed.wait()
+
+    process = FakeProcess()
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    async def fake_create(conn, cwd, columns, rows, term="xterm-256color"):
+        return process
+
+    monkeypatch.setattr(gw.sessions, "provider", fake_provider)
+    monkeypatch.setattr(gw.backend, "create_session", fake_create)
+
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/sessions", headers=auth("alpaka-token"), json={"target": "hal"}
+        )
+        assert resp.status == 200, await resp.text()
+        sid = (await resp.json())["session_id"]
+
+        async def session_state():
+            response = await client.get(
+                f"/v1/sessions/{sid}", headers=auth("alpaka-token")
+            )
+            assert response.status == 200, await response.text()
+            return await response.json()
+
+        for _ in range(100):
+            state = await session_state()
+            if state.get("shell_integration") is True:
+                break
+            await asyncio.sleep(0.01)
+        assert state["shell_integration"] is True
+        assert state["running"] is False
+        assert state["command_exit_status"] is None
+
+        # Short command with redirected output completes silently.
+        resp = await client.post(
+            f"/v1/sessions/{sid}/write",
+            headers=auth("alpaka-token"),
+            json={"data": "true >/dev/null\n"},
+        )
+        assert resp.status == 200, await resp.text()
+        resp = await client.post(
+            f"/v1/sessions/{sid}/read",
+            headers=auth("alpaka-token"),
+            json={"max_bytes": 0, "wait": 2.0},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["data"] == ""
+        assert body["running"] is False
+        assert body["command_exit_status"] == 0
+        assert body["shell_integration"] is True
+        assert body["closed"] is False
+
+        # Long command with redirected output keeps running=true and wakes
+        # the waiting read on completion.
+        process.delay = 0.6
+        resp = await client.post(
+            f"/v1/sessions/{sid}/write",
+            headers=auth("alpaka-token"),
+            json={"data": "sleep 1 >/dev/null\n"},
+        )
+        assert resp.status == 200, await resp.text()
+        state = await session_state()
+        assert state["running"] is True
+        assert state["command_exit_status"] == 0
+
+        started = time.monotonic()
+        resp = await client.post(
+            f"/v1/sessions/{sid}/read",
+            headers=auth("alpaka-token"),
+            json={"max_bytes": 0, "wait": 3.0},
+        )
+        elapsed = time.monotonic() - started
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert elapsed < 2.0
+        assert body["data"] == ""
+        assert body["running"] is False
+        assert body["command_exit_status"] == 0
+        assert body["closed"] is False
+
+        resp = await client.get(
+            "/v1/sessions", headers=auth("alpaka-token")
+        )
+        assert resp.status == 200
+        sessions = (await resp.json())["sessions"]
+        assert len(sessions) == 1
+        assert sessions[0]["running"] is False
+        assert sessions[0]["command_exit_status"] == 0
+        assert sessions[0]["shell_integration"] is True
     finally:
         await client.close()
 

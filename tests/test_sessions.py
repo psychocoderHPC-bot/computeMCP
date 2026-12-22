@@ -27,6 +27,11 @@ import pytest
 from compute_mcp import sessions as sessions_module
 from compute_mcp.config import SessionConfig, TargetConfig, TransportConfig
 from compute_mcp.files import JOB_ACCESS_DENIED_MESSAGE, JobAccessError
+from compute_mcp.session_markers import (
+    SessionMarkerParser,
+    build_bash_wrapper_script,
+    make_marker,
+)
 from compute_mcp.sessions import (
     SessionError,
     SessionLimitError,
@@ -81,6 +86,92 @@ class FakeProcess:
 
     async def wait_closed(self):
         await self._closed.wait()
+
+
+class _ScriptedStdout:
+    """PTY stdout fed from a byte queue; ``None`` marks EOF."""
+
+    def __init__(self):
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    def push(self, data: bytes | None) -> None:
+        self._queue.put_nowait(data)
+
+    async def read(self, size=-1):
+        item = await self._queue.get()
+        return b"" if item is None else item
+
+
+class _MarkerStdin(_Stdin):
+    def __init__(self, on_data=None):
+        super().__init__()
+        self._on_data = on_data
+
+    def write(self, data):
+        super().write(data)
+        if self._on_data is not None:
+            self._on_data(bytes(data))
+
+
+class _MarkerShellProcess:
+    """PTY process double that emits bash shell-integration markers."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        startup: bool = True,
+        auto_commands: bool = True,
+        command_delay: float = 0.0,
+        command_exit_status: int = 0,
+        exit_status: int | None = None,
+    ):
+        self.token = token
+        self.computemcp_shell_marker = token
+        self.stdout = _ScriptedStdout()
+        self.stdin = _MarkerStdin(self._handle_input)
+        self.channel = _Channel()
+        self.exit_status = exit_status
+        self.terminated = 0
+        self._closed = asyncio.Event()
+        self._tasks: list[asyncio.Task] = []
+        self.auto_commands = auto_commands
+        self.command_delay = command_delay
+        self.command_exit_status = command_exit_status
+        if startup:
+            self.emit(make_marker(token, "I") + make_marker(token, "D", 0))
+
+    def emit(self, data: bytes) -> None:
+        self.stdout.push(data)
+
+    def _handle_input(self, payload: bytes) -> None:
+        if not self.auto_commands:
+            return
+        if b"\n" in payload or b"\r" in payload:
+            self._tasks.append(asyncio.create_task(self._complete_command()))
+
+    async def _complete_command(self) -> None:
+        self.emit(make_marker(self.token, "B"))
+        if self.command_delay:
+            await asyncio.sleep(self.command_delay)
+        self.emit(make_marker(self.token, "D", self.command_exit_status))
+
+    def terminate(self):
+        self.terminated += 1
+        self._closed.set()
+        for task in self._tasks:
+            task.cancel()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+
+async def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("condition was not reached before timeout")
+        await asyncio.sleep(0.01)
 
 
 class FakeBackend:
@@ -861,6 +952,9 @@ async def test_read_clean_keeps_raw_mode_identical_and_adds_cleaned_text():
         "exit_status",
         "closed",
         "buffered_bytes",
+        "running",
+        "command_exit_status",
+        "shell_integration",
     }
     assert default_result["data"] == raw_data
     assert default_result["encoding"] == "utf-8-replace"
@@ -1302,3 +1396,407 @@ async def test_real_asyncssh_channel_close_leaves_no_remote_shell():
         await conn.wait_closed()
         server.close()
         await server.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# Foreground command completion markers (issue 164)
+# ---------------------------------------------------------------------------
+
+
+async def test_marker_parser_strips_markers_across_every_split_point():
+    token = "0123456789abcdef01234567"
+    payload = (
+        b"pre"
+        + make_marker(token, "I")
+        + b"mid"
+        + make_marker(token, "B")
+        + make_marker(token, "D", 127)
+        + b"post"
+    )
+    parser = SessionMarkerParser(token)
+    visible, events = parser.feed(payload)
+    assert visible == b"premidpost"
+    assert [event.kind for event in events] == ["I", "B", "D"]
+    assert events[-1].exit_status == 127
+    assert parser.flush() == b""
+
+    for split in range(1, len(payload)):
+        parser = SessionMarkerParser(token)
+        visible_a, events_a = parser.feed(payload[:split])
+        visible_b, events_b = parser.feed(payload[split:])
+        assert visible_a + visible_b == b"premidpost"
+        assert [event.kind for event in events_a + events_b] == [
+            "I",
+            "B",
+            "D",
+        ]
+        assert parser.flush() == b""
+
+
+async def test_marker_parser_preserves_unrelated_control_bytes_and_tokens():
+    token = "0123456789abcdef01234567"
+    other_token = "fedcba9876543210fedcba98"
+    data = (
+        b"\x1b[31mred\x1b]0;title\x07"
+        + make_marker(other_token, "I")
+        + b"plain"
+    )
+    parser = SessionMarkerParser(token)
+    visible, events = parser.feed(data)
+    assert visible == data
+    assert events == []
+    assert parser.flush() == b""
+
+
+async def test_marker_parser_drops_unknown_event_and_flushes_partial_tail():
+    token = "0123456789abcdef01234567"
+    unknown = b"\x1b]6973;" + token.encode() + b";Z\x07"
+    parser = SessionMarkerParser(token)
+    visible, events = parser.feed(b"a" + unknown + b"b")
+    assert visible == b"ab"
+    assert events == []
+
+    partial = make_marker(token, "I")[:5]
+    parser = SessionMarkerParser(token)
+    visible, events = parser.feed(b"head" + partial)
+    assert visible == b"head"
+    assert events == []
+    assert parser.flush() == partial
+    assert parser.flush() == b""
+
+
+async def test_marker_parser_preserves_utf8_bytes_around_markers():
+    token = "0123456789abcdef01234567"
+    parser = SessionMarkerParser(token)
+    visible, events = parser.feed(
+        b"\xc3" + make_marker(token, "B") + b"\xa9"
+    )
+    assert visible == "é".encode()
+    assert [event.kind for event in events] == ["B"]
+
+
+async def test_bash_wrapper_script_contains_profile_and_hooks():
+    token = "0123456789abcdef01234567"
+    script = build_bash_wrapper_script(token)
+    assert "/etc/profile" in script
+    assert ".bash_profile" in script and ".bash_login" in script
+    assert "BASH_VERSINFO" in script
+    assert "PROMPT_COMMAND" in script
+    assert 'PS0="${__cmcp_b_prefix}${PS0-}"' in script
+    assert f"6973;{token};D;%s" in script
+    assert f"6973;{token};B" in script
+    assert f"6973;{token};I" in script
+    assert "declare -p PROMPT_COMMAND" in script
+    assert '  case "$__cmcp_pc_attrs" in' in script
+    assert "*[aA]*)" in script
+
+
+async def test_session_marker_initial_prompt_is_idle_without_status():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    result = await harness.manager.read(session.id, "c", 0)
+    assert result["data"] == ""
+    assert result["closed"] is False
+    assert result["shell_integration"] is True
+    assert result["running"] is False
+    assert result["command_exit_status"] is None
+
+    public = harness.manager.list("c")[0]
+    assert public["shell_integration"] is True
+    assert public["running"] is False
+    assert public["command_exit_status"] is None
+    await _cleanup(harness)
+
+
+async def test_session_short_redirected_command_completes_without_output():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, command_delay=0.05)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(
+        session.id, "c", "true >/dev/null\n"
+    )
+    result = await harness.manager.read(session.id, "c", 0, wait=1.0)
+
+    assert result["data"] == ""
+    assert result["running"] is False
+    assert result["command_exit_status"] == 0
+    assert result["closed"] is False
+    assert result["exit_status"] is None
+    await _cleanup(harness)
+
+
+async def test_session_completed_before_wait_read_returns_immediately():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, command_delay=0.0)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(session.id, "c", "true >/dev/null\n")
+    # The zero-delay command completes before read(wait) is entered.
+    await _wait_until(lambda: session.command_completed_seq == 1)
+    assert session.foreground_running is False
+
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=5.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert result["data"] == ""
+    assert result["running"] is False
+    assert result["command_exit_status"] == 0
+    assert result["closed"] is False
+
+    # The reporting read consumed that completion; a subsequent idle wait must
+    # block for its timeout instead of returning immediately again.
+    started = time.monotonic()
+    idle = await harness.manager.read(session.id, "c", 0, wait=0.3)
+    assert time.monotonic() - started >= 0.2
+    assert idle["data"] == ""
+    assert idle["running"] is False
+    assert idle["command_exit_status"] == 0
+    await _cleanup(harness)
+
+
+async def test_session_idle_wait_still_waits_to_timeout():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=0.3)
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.2
+    assert result["data"] == ""
+    assert result["running"] is False
+    assert result["command_exit_status"] is None
+    await _cleanup(harness)
+
+
+async def test_session_new_write_supersedes_unconsumed_completion():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, auto_commands=False)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(session.id, "c", "first\n")
+    process.emit(make_marker(token, "B") + make_marker(token, "D", 0))
+    await _wait_until(lambda: session.command_completed_seq == 1)
+
+    await harness.manager.write(session.id, "c", "second\n")
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=0.3)
+    assert time.monotonic() - started >= 0.2
+    assert result["data"] == ""
+    assert result["running"] is True
+    assert result["command_exit_status"] == 0
+    await _cleanup(harness)
+
+
+async def test_marker_token_rejects_trailing_newline_or_other_junk():
+    for token in ("abc\n", "abc\r", "abc\nmore", "abc def", ""):
+        with pytest.raises(ValueError):
+            make_marker(token, "I")
+        with pytest.raises(ValueError):
+            SessionMarkerParser(token)
+        with pytest.raises(ValueError):
+            build_bash_wrapper_script(token)
+
+
+async def test_session_long_redirected_command_wakes_wait_on_completion():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, command_delay=0.35)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(
+        session.id, "c", "sleep 1 >/dev/null\n"
+    )
+    immediate = await harness.manager.read(session.id, "c", 0)
+    assert immediate["data"] == ""
+    assert immediate["running"] is True
+    assert immediate["command_exit_status"] is None
+
+    started = time.monotonic()
+    result = await harness.manager.read(session.id, "c", 0, wait=5.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert result["data"] == ""
+    assert result["running"] is False
+    assert result["command_exit_status"] == 0
+    assert result["closed"] is False
+    await _cleanup(harness)
+
+
+async def test_session_wait_timeout_while_command_still_running():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, command_delay=5.0)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(
+        session.id, "c", "sleep 10 >/dev/null\n"
+    )
+    result = await harness.manager.read(session.id, "c", 0, wait=0.25)
+
+    assert result["data"] == ""
+    assert result["running"] is True
+    assert result["closed"] is False
+    assert result["command_exit_status"] is None
+    await _cleanup(harness)
+
+
+async def test_session_close_while_running_flushes_pending_marker_tail():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, command_delay=5.0)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(
+        session.id, "c", "sleep 10 >/dev/null\n"
+    )
+    await _wait_until(lambda: session.foreground_running)
+    process.emit(b"tail\x1b]69")
+    await _wait_until(lambda: b"tail" in session.output_buffer)
+    process.exit_status = 7
+    process.stdout.push(None)
+    process._closed.set()
+    await _wait_until(lambda: session.closed)
+
+    result = await harness.manager.read(session.id, "c", 0)
+    assert result["closed"] is True
+    assert result["running"] is False
+    assert result["exit_status"] == 7
+    assert result["command_exit_status"] is None
+    assert result["data"] == "tail\x1b]69"
+    await _cleanup(harness)
+
+
+async def test_session_drain_strips_markers_and_keeps_utf8_output():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, startup=False)
+    _use_process(harness, process)
+    session = await harness.create()
+    process.emit(
+        make_marker(token, "I")
+        + b"\xc3"
+        + make_marker(token, "B")
+        + b"\xa9"
+        + make_marker(token, "D", 0)
+        + b"\x1b[32mgreen\x1b[0m"
+    )
+    await _wait_until(lambda: b"green" in session.output_buffer)
+
+    result = await harness.manager.read(session.id, "c", 0)
+    assert result["data"] == "é\x1b[32mgreen\x1b[0m"
+    assert result["shell_integration"] is True
+    assert result["running"] is False
+    assert result["command_exit_status"] == 0
+    await _cleanup(harness)
+
+
+async def test_session_marker_stripped_across_max_bytes_boundary():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, startup=False)
+    _use_process(harness, process)
+    session = await harness.create()
+    process.emit(
+        b"ab"
+        + make_marker(token, "I")
+        + make_marker(token, "D", 0)
+        + b"cd"
+    )
+    await _wait_until(lambda: b"cd" in session.output_buffer)
+
+    first = await harness.manager.read(session.id, "c", 2)
+    assert first["data"] == "ab"
+    assert first["buffered_bytes"] == 2
+    second = await harness.manager.read(session.id, "c", 2)
+    assert second["data"] == "cd"
+    assert second["buffered_bytes"] == 0
+    assert second["command_exit_status"] is None
+    await _cleanup(harness)
+
+
+async def test_session_empty_prompt_marker_does_not_change_status_or_seq():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(
+        token, command_delay=0.05, command_exit_status=3
+    )
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(session.id, "c", "false >/dev/null\n")
+    first = await harness.manager.read(session.id, "c", 0, wait=1.0)
+    assert first["command_exit_status"] == 3
+    seq = session.command_completed_seq
+    assert seq == 1
+
+    process.emit(make_marker(token, "D", 9) + b".")
+    await _wait_until(lambda: b"." in session.output_buffer)
+    second = await harness.manager.read(session.id, "c", 0)
+    assert second["data"] == "."
+    assert second["command_exit_status"] == 3
+    assert session.command_completed_seq == seq
+    await _cleanup(harness)
+
+
+async def test_session_write_newline_sets_pending_running_before_marker():
+    token = "0123456789abcdef01234567"
+    harness = Harness()
+    process = _MarkerShellProcess(token, auto_commands=False)
+    _use_process(harness, process)
+    session = await harness.create()
+    await _wait_until(lambda: session.shell_integration)
+
+    await harness.manager.write(session.id, "c", "partial")
+    assert session.input_pending is False
+    first = await harness.manager.read(session.id, "c", 0)
+    assert first["running"] is False
+
+    await harness.manager.write(session.id, "c", "input\n")
+    assert session.input_pending is True
+    second = await harness.manager.read(session.id, "c", 0)
+    assert second["running"] is True
+    await _cleanup(harness)
+
+
+async def test_session_without_marker_token_reports_unknown_state():
+    harness = Harness()
+    session = await harness.create()
+    await harness.manager.write(session.id, "c", "echo hi\n")
+
+    result = await harness.manager.read(session.id, "c", 0)
+    assert result["shell_integration"] is False
+    assert result["running"] is None
+    assert result["command_exit_status"] is None
+    assert session.input_pending is False
+    public = harness.manager.list("c")[0]
+    assert public["shell_integration"] is False
+    assert public["running"] is None
+    assert public["command_exit_status"] is None
+    await _cleanup(harness)

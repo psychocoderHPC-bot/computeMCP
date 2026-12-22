@@ -63,6 +63,11 @@ MAX_ACCOUNTING_LOOKBACK_SECONDS = 30 * 24 * 60 * 60
 ALL_VISIBLE_DISCOVERY = "@all-visible"
 #: Explicit test-policy token authorizing the matching site-default dimension.
 SITE_DEFAULT_SENTINEL = "@site-default"
+# Upper bound for a PTY session's requested working directory, in UTF-8
+# bytes.  Linux PATH_MAX is 4096 including the trailing NUL, and the bounded
+# non-integrated session fallback encodes the cwd as base64 within the SSH
+# exec command budget for every path up to this size.
+SESSION_CWD_MAX_BYTES = 4096
 MAX_INSPECTION_TIMEOUT_SECONDS = 120
 MAX_INSPECTION_OUTPUT_BYTES = 1048576
 MAX_PAGINATION_PAGE_SIZE = 500

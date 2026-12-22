@@ -64,7 +64,8 @@ Place request, response, record and settings models under
   `TargetItem`/`TargetListResponse` for full target rows and
   `TargetMinimalItem`/`TargetMinimalListResponse` for `detail=minimal` rows;
   `JobView`/`JobListItem`/`JobListResponse`
-  with `JobReadinessView`, `JobResourcesView`, `JobWorkspaceView`; Slurm
+  with `JobReadinessView`, `JobResourcesView`, `JobWorkspaceView`; session
+  views `SessionView`/`SessionReadView` with optional cleaned `text`; Slurm
   inspection rows (`SinfoPartitionRow`, `SinfoNodeShapeRow`, `GpuEntry`,
   `SqueueJobRow`, `SacctJobRow`, `SacctmgrAssociationRow`, `SlurmDiagnoseRow`,
   `SlurmInspectPage`); and file views `FileStatEntry`, `FileListEntry`,

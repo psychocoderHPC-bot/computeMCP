@@ -13,8 +13,10 @@ Acceptance IDs: P02, P03, Q03, Q04, T01, T02, T04, D02, D04.
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
+import re
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from compute_mcp.bundle import (
     SlurmOpsTransport,
     load_bundle_manifest,
 )
+from compute_mcp.session_markers import make_marker
 from compute_mcp.config import ConfigError, parse_config
 from compute_mcp.gateway import Gateway
 from compute_mcp.slurm_policy import ResourceVector
@@ -53,6 +56,30 @@ class _ContainerServer(asyncssh.SSHServer):
         return True
 
 
+def _bootstrap_session_token(command: str) -> str | None:
+    """Return the marker token when *command* starts the marker bash shell.
+
+    The SSH session bootstrap ships its POSIX script as a base64 payload
+    inside a ``/bin/sh -c`` wrapper, so the marker bytes only appear after
+    decoding the payload.  Other exec commands return ``None``.
+    """
+    match = re.search(r" sh '([A-Za-z0-9+/=]+)'$", command)
+    if match is None:
+        return None
+    try:
+        script = base64.b64decode(match.group(1), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if (
+        "COMPUTEMCP_RC" not in script
+        or '--rcfile /dev/fd/3 -i' not in script
+        or "6973;" not in script
+    ):
+        return None
+    token = re.search(r"6973;([0-9A-Za-z_-]+);B", script)
+    return token.group(1) if token is not None else None
+
+
 async def _start_container(tmp_path: Path, files: dict | None = None):
     host_key = asyncssh.generate_private_key("ssh-ed25519")
     host_key_path = tmp_path / "container_host_key"
@@ -73,17 +100,32 @@ async def _start_container(tmp_path: Path, files: dict | None = None):
 
     async def process_factory(process):
         command = process.command
-        if command is not None:
+        token = (
+            _bootstrap_session_token(command)
+            if isinstance(command, str)
+            else None
+        )
+        if command is not None and token is None:
             state["commands"].append(command)
             process.stdout.write(f"M:{command}\n".encode())
             process.exit(0)
             return
-        process.stdout.write(b"ready\n")
+        if token is not None:
+            process.stdout.write(
+                make_marker(token, "I") + make_marker(token, "D", 0)
+            )
+        else:
+            process.stdout.write(b"ready\n")
         while True:
             data = await process.stdin.read(65536)
             if not data:
                 break
-            process.stdout.write(data)
+            if token is not None and (b"\n" in data or b"\r" in data):
+                process.stdout.write(make_marker(token, "B"))
+                process.stdout.write(data)
+                process.stdout.write(make_marker(token, "D", 0))
+            else:
+                process.stdout.write(data)
 
     server = await asyncssh.listen(
         "127.0.0.1",
