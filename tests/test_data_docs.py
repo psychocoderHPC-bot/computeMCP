@@ -1,0 +1,612 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Documentation/skill contract tests for data-directory grants and mounts.
+
+These tests are fast and pure: they parse documented CLI examples with the
+real gatewayctl parser, validate documented JSON with Pydantic models, compare
+MCP tool names/parameters against server registration and closed request
+models, and check required documentation coverage and safety warnings.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from compute_mcp.control import build_parser as build_control_parser
+from compute_mcp.schemas import mcp as mcp_schemas
+from compute_mcp.schemas.data import (
+    MAX_DATA_HANDLES,
+    DataApproveRequest,
+    DataMountSpec,
+    DataRequestCreateRequest,
+    normalize_handles,
+)
+from compute_mcp.schemas.responses import JobDataMountView
+from compute_mcp.slurm_cli import build_shim_parser
+
+REPO = Path(__file__).resolve().parents[1]
+SKILL = REPO / "skills" / "computeMCP" / "SKILL.md"
+README = REPO / "README.md"
+DOCS = REPO / "docs"
+MCP_SOURCE = REPO / "src" / "compute_mcp" / "mcp_server.py"
+MCP_SCHEMAS = REPO / "src" / "compute_mcp" / "schemas" / "mcp.py"
+
+DATA_CLI_COMMANDS = (
+    "data-requests",
+    "data-request",
+    "data-approve",
+    "data-request-cancel",
+    "data-deny",
+    "data-revoke",
+    "data-grant",
+    "data-grants",
+)
+DATA_MCP_TOOLS = (
+    "computeMCP_data_request",
+    "computeMCP_data_requests",
+    "computeMCP_data_request_status",
+    "computeMCP_data_request_cancel",
+    "computeMCP_data_list",
+    "computeMCP_data_resolve",
+    "computeMCP_data_release",
+)
+DATA_HTTP_ROUTES = (
+    "POST /v1/data/requests",
+    "GET /v1/data/requests",
+    "GET /v1/data/requests/{id}",
+    "POST /v1/data/requests/{id}/cancel",
+    "POST /v1/data/requests/{id}/approve",
+    "POST /v1/data/requests/{id}/deny",
+    "GET /v1/data/resources",
+    "POST /v1/data/resolve",
+    "GET /v1/data/grants",
+    "POST /v1/data/grants",
+    "POST /v1/data/grants/{id}/revoke",
+)
+DATA_DOC_PATHS = (
+    README,
+    DOCS / "operations.md",
+    DOCS / "slurm-managed-queues.md",
+    DOCS / "configuration.md",
+    DOCS / "config-v2.md",
+    DOCS / "architecture.md",
+    DOCS / "boundary-inventory.md",
+    DOCS / "troubleshooting.md",
+    DOCS / "live-stack-testing.md",
+    SKILL,
+)
+HANDLE_A = "data_" + "a" * 16
+HANDLE_B = "data_" + "b" * 16
+
+
+def _fenced_blocks(text: str, language: str | None = None) -> list[tuple[str, str]]:
+    blocks = re.findall(r"```([A-Za-z0-9_-]*)\n(.*?)```", text, re.S)
+    if language is None:
+        return [(lang, body) for lang, body in blocks]
+    return [(lang, body) for lang, body in blocks if lang == language]
+
+
+def _logical_shell_lines(body: str) -> list[str]:
+    logical: list[str] = []
+    buffer = ""
+    for raw in body.splitlines():
+        line = raw.strip()
+        if buffer:
+            buffer = buffer + " " + line
+        else:
+            buffer = line
+        if buffer.endswith("\\"):
+            buffer = buffer[:-1].rstrip()
+            continue
+        if buffer:
+            logical.append(buffer)
+        buffer = ""
+    if buffer:
+        logical.append(buffer)
+    return logical
+
+
+def _is_data_cli_command(line: str) -> bool:
+    if not line.startswith("computeMCP-gatewayctl"):
+        return False
+    if "--data-handle" in line:
+        return True
+    for command in DATA_CLI_COMMANDS:
+        if re.search(rf"(?<![\w-]){re.escape(command)}(?![\w-])", line):
+            return True
+    return False
+
+
+def _documented_data_cli_examples() -> list[tuple[Path, str]]:
+    examples: list[tuple[Path, str]] = []
+    for path in DATA_DOC_PATHS:
+        text = path.read_text(encoding="utf-8")
+        for _language, body in _fenced_blocks(text):
+            for logical in _logical_shell_lines(body):
+                line = logical.strip()
+                if line.startswith("$ "):
+                    line = line[2:].strip()
+                if not line or line.startswith("#"):
+                    continue
+                if _is_data_cli_command(line):
+                    examples.append((path, line))
+        for match in re.finditer(r"`([^`\n]*computeMCP-gatewayctl[^`\n]*)`", text):
+            line = match.group(1).strip()
+            if _is_data_cli_command(line):
+                examples.append((path, line))
+    return examples
+
+
+def test_all_documented_data_cli_examples_parse_with_real_parser() -> None:
+    parser = build_control_parser()
+    examples = _documented_data_cli_examples()
+    assert len(examples) >= 20
+    for path, line in examples:
+        try:
+            tokens = shlex.split(line, comments=True)
+        except ValueError as exc:  # pragma: no cover - failure detail
+            pytest.fail(f"{path.name}: shell parse failed for {line!r}: {exc}")
+        assert tokens[0] == "computeMCP-gatewayctl"
+        try:
+            args = parser.parse_args(tokens[1:])
+        except SystemExit as exc:  # pragma: no cover - failure detail
+            pytest.fail(
+                f"{path.name}: parser rejected documented command "
+                f"{line!r} (exit {exc.code})"
+            )
+        assert args.command in DATA_CLI_COMMANDS or args.command in (
+            "target-sbatch",
+            "target-shared",
+        ), (path.name, line, args.command)
+
+
+def test_every_data_cli_command_and_http_route_is_documented() -> None:
+    operations = (DOCS / "operations.md").read_text(encoding="utf-8")
+    managed = (DOCS / "slurm-managed-queues.md").read_text(encoding="utf-8")
+    readme = README.read_text(encoding="utf-8")
+    for command in DATA_CLI_COMMANDS:
+        pattern = rf"(?<![\w-]){re.escape(command)}(?![\w-])"
+        assert re.search(pattern, operations), f"operations.md omits {command}"
+        assert re.search(pattern, managed), f"slurm-managed-queues.md omits {command}"
+        assert re.search(pattern, readme), f"README.md omits {command}"
+    for route in DATA_HTTP_ROUTES:
+        assert route in managed, f"slurm-managed-queues.md omits {route}"
+        assert route in readme, f"README.md omits {route}"
+
+
+def test_data_cli_global_flags_modes_exclusivity_and_repeatable_handle() -> None:
+    parser = build_control_parser()
+    args = parser.parse_args(
+        ["--client", "operator", "--json", "data-requests"]
+    )
+    assert args.client == "operator"
+    assert args.json is True
+    assert args.command == "data-requests"
+
+    args = parser.parse_args(
+        [
+            "--client",
+            "operator",
+            "--json",
+            "data-requests",
+            "--for-client",
+            "researcher",
+        ]
+    )
+    assert args.client == "operator"  # credentials, not the data filter
+    assert args.for_client == "researcher"
+    assert args.json is True
+
+    # --json is global (must precede the subcommand), not a data flag.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["data-requests", "--json"])
+    # Root --client is credentials only; data filtering uses --for-client.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--for-client", "researcher", "data-requests"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["data-requests", "--client", "researcher"])
+
+    # Exact/regex filter pairs are mutually exclusive; mode and required
+    # approval/grant flags are enforced by argparse.
+    for bad in (
+        ["data-grants", "--for-client", "a", "--client-regex", "b"],
+        ["data-requests", "--path", "/a", "--path-regex", "/a"],
+        ["data-requests", "--limit", "201"],
+        ["data-approve", "dreq_123", "--read-only", "--read-write"],
+        ["data-grant", "jupiter", "--for-client", "c", "--path", "/p"],
+        [
+            "data-grant",
+            "jupiter",
+            "--for-client",
+            "c",
+            "--path",
+            "/p",
+            "--read-only",
+            "--read-write",
+        ],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad)
+
+    # Repeatable --data-handle is accepted on both submission commands,
+    # including --dry-run, and omitted/empty stays absent at parse time.
+    for command in ("target-sbatch", "target-shared"):
+        args = parser.parse_args(
+            [
+                command,
+                "jupiter",
+                "--data-handle",
+                HANDLE_B,
+                "--data-handle",
+                HANDLE_A,
+            ]
+        )
+        assert args.data_handles == [HANDLE_B, HANDLE_A]
+    args = parser.parse_args(
+        ["target-sbatch", "jupiter", "--data-handle", HANDLE_A, "--dry-run"]
+    )
+    assert args.data_handles == [HANDLE_A]
+    assert args.dry_run is True
+    args = parser.parse_args(["target-shared", "jupiter", "--dry-run"])
+    assert args.data_handles is None
+
+    # Normalization and the documented 32-handle bound match the models.
+    assert MAX_DATA_HANDLES == 32
+    assert normalize_handles([HANDLE_B, HANDLE_A]) == (HANDLE_A, HANDLE_B)
+    assert normalize_handles(None) == ()
+    assert normalize_handles([]) == ()
+    with pytest.raises(ValueError):
+        normalize_handles([HANDLE_A, HANDLE_A])
+    with pytest.raises(ValueError):
+        normalize_handles([f"data_{index:016x}" for index in range(33)])
+
+
+def _server_registration() -> tuple[set[str], dict[str, str], dict[str, set[str]]]:
+    source = MCP_SOURCE.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    tool_names: tuple[str, ...] | None = None
+    request_models: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "MCP_TOOL_NAMES":
+                    value = ast.literal_eval(node.value)
+                    assert isinstance(value, tuple)
+                    tool_names = value
+        if isinstance(node, ast.AnnAssign):
+            target_names = [node.target]
+            value_node = node.value
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id == "MCP_TOOL_NAMES"
+                and node.value is not None
+            ):
+                value = ast.literal_eval(node.value)
+                assert isinstance(value, tuple)
+                tool_names = value
+        elif isinstance(node, ast.Assign):
+            target_names = list(node.targets)
+            value_node = node.value
+        else:
+            target_names = []
+            value_node = None
+        for target in target_names:
+            name = target.id if isinstance(target, ast.Name) else None
+            if name == "_TOOL_REQUEST_MODELS" and value_node is not None:
+                assert isinstance(value_node, ast.Dict)
+                for key, value in zip(value_node.keys, value_node.values):
+                    assert isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    assert isinstance(value, ast.Attribute)
+                    request_models[key.value] = value.attr
+    assert tool_names is not None
+    function_args: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+            "computeMCP_"
+        ):
+            positional = [arg.arg for arg in node.args.args]
+            if positional and positional[0] in ("self", "cls"):
+                positional = positional[1:]
+            kwargs = [arg.arg for arg in node.args.kwonlyargs]
+            function_args[node.name] = set(positional + kwargs)
+    return set(tool_names), request_models, function_args
+
+
+def _model_fields(model_name: str) -> set[str]:
+    model: Any = getattr(mcp_schemas, model_name, None)
+    assert model is not None, f"schemas.mcp missing {model_name}"
+    fields = set(getattr(model, "model_fields", {}))
+    assert fields, f"schemas.mcp.{model_name} has no fields"
+    return fields
+
+
+def test_data_mcp_registration_matches_closed_models_and_server() -> None:
+    tool_names, request_models, function_args = _server_registration()
+    for tool in DATA_MCP_TOOLS:
+        assert tool in tool_names, f"MCP_TOOL_NAMES omits {tool}"
+        assert tool in request_models, f"_TOOL_REQUEST_MODELS omits {tool}"
+        assert tool in function_args, f"mcp_server.py missing handler for {tool}"
+        model_fields = _model_fields(request_models[tool])
+        assert function_args[tool] == model_fields, (
+            tool,
+            sorted(function_args[tool]),
+            sorted(model_fields),
+        )
+    assert set(request_models) == tool_names
+    # The document and closed schema agree for the shared create shape.
+    data_fields = set(DataRequestCreateRequest.model_fields)
+    assert data_fields == _model_fields("DataRequestCreateRequest")
+    assert data_fields == function_args["computeMCP_data_request"]
+    # Job start/preview schemas carry data_handles on every kind variant.
+    for model_name in (
+        "PrivateJobStartRequest",
+        "SharedJobStartRequest",
+        "PrivateJobPreviewRequest",
+        "SharedJobPreviewRequest",
+    ):
+        assert "data_handles" in _model_fields(model_name), model_name
+    server_source = MCP_SOURCE.read_text(encoding="utf-8")
+    for tool in ("computeMCP_job_start", "computeMCP_job_preview"):
+        assert "data_handles=request.data_handles" in server_source, tool
+        assert "\"data_handles\"" in server_source, tool
+
+
+def _skill_tool_table() -> str:
+    skill = SKILL.read_text(encoding="utf-8")
+    start = skill.index("## 5. Tool reference")
+    end = skill.index("## 6.", start)
+    return skill[start:end]
+
+
+def _row_tokens(cell: str) -> tuple[str, set[str]]:
+    match = re.match(r"`(computeMCP_[A-Za-z0-9_]+)\(([^`]*)\)`", cell.strip())
+    assert match is not None, cell
+    name, raw = match.groups()
+    params: set[str] = set()
+    for item in raw.split(","):
+        token = item.strip().split("=", 1)[0].strip().rstrip("?")
+        if token:
+            params.add(token)
+    return name, params
+
+
+def test_skill_tool_table_matches_server_registration_and_parameters() -> None:
+    tool_names, request_models, function_args = _server_registration()
+    table = _skill_tool_table()
+    rows: dict[str, set[str]] = {}
+    for line in table.splitlines():
+        if not line.startswith("| `computeMCP_"):
+            continue
+        cells = line.split("|")
+        if len(cells) < 3:
+            continue
+        name, params = _row_tokens(cells[1])
+        assert name not in rows, f"duplicate skill tool row {name}"
+        rows[name] = params
+    assert set(rows) == tool_names, (
+        "skill tool table differs from MCP_TOOL_NAMES: "
+        f"missing={sorted(tool_names - set(rows))} "
+        f"extra={sorted(set(rows) - tool_names)}"
+    )
+    for tool in DATA_MCP_TOOLS:
+        model_fields = _model_fields(request_models[tool])
+        assert rows[tool] == model_fields, (
+            tool,
+            sorted(rows[tool]),
+            sorted(model_fields),
+        )
+    for tool in ("computeMCP_job_start", "computeMCP_job_preview"):
+        assert "data_handles" in rows[tool], f"skill omits data_handles for {tool}"
+
+    # The managed-queues reference table documents the same data tool names
+    # and parameter sets.
+    managed = (DOCS / "slurm-managed-queues.md").read_text(encoding="utf-8")
+    managed_table = managed[
+        managed.index("### 7.2 MCP tools") : managed.index("### 7.3 HTTP contract")
+    ]
+    managed_rows: dict[str, set[str]] = {}
+    for line in managed_table.splitlines():
+        if not line.startswith("| `computeMCP_"):
+            continue
+        match = re.search(
+            r"`(computeMCP_[A-Za-z0-9_]+)\(([^)]*)\)`", line
+        )
+        if match is None:
+            continue
+        name, raw = match.groups()
+        params = {
+            item.strip().split("=", 1)[0].strip().rstrip("?")
+            for item in raw.split(",")
+            if item.strip()
+        }
+        assert name not in managed_rows, f"duplicate managed tool row {name}"
+        managed_rows[name] = params
+    for tool in DATA_MCP_TOOLS:
+        assert tool in managed_rows, f"managed table omits {tool}"
+        assert managed_rows[tool] == _model_fields(request_models[tool]), tool
+    for tool in ("computeMCP_job_start", "computeMCP_job_preview"):
+        assert "data_handles" in managed_rows[tool], tool
+
+    # No documentation invents an unknown data tool name.
+    known_data = set(DATA_MCP_TOOLS)
+    for path in DATA_DOC_PATHS:
+        text = path.read_text(encoding="utf-8")
+        for mentioned in re.findall(r"`?(computeMCP_data_[A-Za-z0-9_]+)", text):
+            assert mentioned in known_data, f"{path.name}: unknown tool {mentioned}"
+
+
+def _data_section(text: str) -> str:
+    start = text.index("### 5.6 Operator-approved data directories and job mounts")
+    end = text.index("\n## 6. Worked GPU example", start)
+    return text[start:end]
+
+
+def _validate_data_json_object(obj: object) -> bool:
+    assert isinstance(obj, dict), obj
+    if "data_mounts" in obj:
+        assert set(obj) == {"data_handles", "data_mounts"}, obj
+        handles = normalize_handles(obj["data_handles"])
+        mounts = obj["data_mounts"]
+        assert isinstance(mounts, list) and mounts
+        assert tuple(mount["handle"] for mount in mounts) == handles
+        for mount in mounts:
+            assert (
+                DataMountSpec.model_validate(mount).model_dump(
+                    mode="json", exclude_none=True
+                )
+                == mount
+            )
+            view = JobDataMountView.model_validate(mount)
+            assert view.handle == mount["handle"]
+            assert view.access in ("ro", "rw")
+        return True
+    if {"target", "path", "access", "reason"} <= set(obj):
+        first = DataRequestCreateRequest.model_validate(obj)
+        second = mcp_schemas.DataRequestCreateRequest.model_validate(obj)
+        assert first.model_dump(mode="json") == second.model_dump(mode="json")
+        return True
+    if "access" in obj and set(obj) <= {"access", "path", "mount_at", "label", "reason"}:
+        DataApproveRequest.model_validate(obj)
+        return True
+    return False
+
+
+def test_documented_data_json_examples_validate_against_models() -> None:
+    validated = 0
+    managed = (DOCS / "slurm-managed-queues.md").read_text(encoding="utf-8")
+    candidates = list(_fenced_blocks(_data_section(managed), "json"))
+    for path in DATA_DOC_PATHS:
+        text = path.read_text(encoding="utf-8")
+        for language, body in _fenced_blocks(text, "json"):
+            if '"data_mounts"' in body and path != DOCS / "slurm-managed-queues.md":
+                candidates.append((language, body))
+    assert len(candidates) >= 3
+    for _language, body in candidates:
+        try:
+            obj = json.loads(body)
+        except json.JSONDecodeError as exc:  # pragma: no cover - failure detail
+            pytest.fail(f"documented JSON block does not parse: {exc}\n{body}")
+        if _validate_data_json_object(obj):
+            validated += 1
+    assert validated >= 3, "expected request, approval and mount JSON examples"
+
+
+def test_docs_and_skill_include_required_data_safety_warnings() -> None:
+    checks = {
+        README: (
+            "no implicit mounts",
+            "already-running",
+            "already mounted private jobs with their frozen mounts",
+            "mutable live directories",
+            "ro` does not guarantee external writers cannot change the same",
+            "every eligible non-admin shared-use client",
+            "shared_profile_conflict",
+        ),
+        DOCS / "slurm-managed-queues.md": (
+            "no implicit mounts",
+            "already-mounted private jobs may retain",
+            "eligible audience",
+            "exactly matching mounts on reuse",
+            "mutable shared hpc storage",
+            "prevents writes through that mount",
+            "not full hostile-user sandboxing",
+            "first allocated node only",
+            "data_mounts_v1",
+            "data_activation_timeout",
+            "request_state_conflict",
+        ),
+        DOCS / "operations.md": (
+            "no privileged local-file bypass",
+            "never deletes data",
+            "retain their frozen mounts",
+            "gateway-managed sessions",
+            "no automatic remount",
+            "admin sees all",
+            "--for-client",
+            "no implicit",
+        ),
+        DOCS / "config-v2.md": (
+            "data_mounts_v1",
+            "data_probe",
+            "data_activate",
+            "no implicit mounts",
+            "mutable shared hpc storage",
+            "first allocated node",
+        ),
+        DOCS / "troubleshooting.md": (
+            "pending request grants nothing",
+            "already-running private container",
+            "shared revocation",
+            "mutable",
+        ),
+        SKILL: (
+            "no implicit mounts",
+            "already-running private jobs may retain their frozen mounts",
+            "eligible non-admin shared-use",
+            "exactly matching normalized mounts",
+            "mutable live directories",
+            "ro` prevents writes through that mount rather than preventing external writers",
+            "neither deletes the underlying directory",
+            "data_handles",
+        ),
+    }
+    for path, phrases in checks.items():
+        lower = re.sub(r"\s+", " ", path.read_text(encoding="utf-8").lower())
+        for phrase in phrases:
+            assert phrase in lower, f"{path.relative_to(REPO)} omits {phrase!r}"
+
+
+def test_docs_do_not_claim_raw_native_slurm_submission_for_shim() -> None:
+    from compute_mcp.slurm_cli import _forbidden_command
+
+    parser = build_shim_parser()
+    subparsers = {}
+    for action in parser._actions:
+        if hasattr(action, "choices") and action.choices:
+            subparsers = dict(action.choices)
+            break
+    assert set(subparsers) == {"sinfo", "squeue", "sacct"}
+    for view in subparsers.values():
+        options = {
+            option
+            for action in view._actions
+            for option in action.option_strings
+        }
+        assert "--data-handle" not in options
+    for command in ("sbatch", "srun", "salloc", "scancel", "scontrol", "sacctmgr"):
+        assert _forbidden_command(["--target", "rosi", command]) == command
+
+    for path in (
+        README,
+        DOCS / "slurm-managed-queues.md",
+        DOCS / "operations.md",
+        SKILL,
+    ):
+        text = path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if "computeMCP-slurm" not in line:
+                continue
+            if "sbatch" not in line and "--data-handle" not in line:
+                continue
+            lower = line.lower()
+            assert any(
+                marker in lower
+                for marker in (
+                    "reject",
+                    "read-only",
+                    "no `--data-handle`",
+                    "no data-handle",
+                    "never",
+                    "without raw",
+                    "cannot",
+                    "unsupported",
+                )
+            ), f"{path.relative_to(REPO)} claims shim submission support: {line}"

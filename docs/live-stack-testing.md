@@ -114,16 +114,43 @@ managed job verifies the same protected identity rather than a per-start key.
 - `/tmp/cmcp-live-gateway`: runtime-only config v2, hashed `tokens.toml`,
   durable job state and gateway pid;
 - `/tmp/cmcp-live-logs`: gateway/sshd/munge/Slurm/slurmdbd/MariaDB/prebuild/
-  container logs, version capture, pytest output and JUnit XML.
+  container logs, version capture, pytest output and JUnit XML, including
+  `state/data-store/` (gateway data state), `state/data-artifacts/` (sanitized
+  per-target `data-plan.json`, `data-activation-request.json` and
+  `data-activation-decision.json` copies) and fixture metadata (never research
+  file contents or tokens);
+- `scripts/ci/live_stack/gateway_restart.sh` plus the recorded gateway launch
+  command/pidfile allow the live restart test to stop and relaunch the real
+  gateway with the same config/state and wait for health;
+- `/cmcp-live-data-<run-id>`: one neutral CI-owned fixture tree created by
+  `scripts/ci/live_stack/provision.sh` through `tests_live/data_fixtures.py`,
+  intentionally outside the route home, workspace trees, computeMCP
+  state/storage roots and Apptainer's default `/tmp`/cwd binds so a bind mount
+  is the only way the data becomes visible. It contains an RO input directory
+  (nested files plus relative, absolute and external symlinks), an RW output
+  directory, a foreign-client directory, an ungranted sibling, an ordinary
+  file, a group-owned group-writable research directory (setgid 2775) and a
+  relocated directory with relative/absolute links, plus a headless script
+  directory. Fixture directories are world-writable (0777, files 0666) where
+  read-only mount enforcement is tested so a failed write proves the bind mode
+  rather than host UNIX permissions; per-test subtrees are created uniquely and
+  only these fixtures/test-owned jobs are cleaned up.
 
-The managed target uses `job_transport = "mux"`, the real shipped bundle
+The managed target `live` uses `job_transport = "mux"`, the real shipped bundle
 (deployed over the route connection), `root_mode = "fakeroot"`, a CPU-only
 queue `cpu` with partition `cpu`, site-default account/QoS, `CPUs=2`,
 `RealMemory=2048`, `cluster_id = "cmcp-live"`, and `default-cpus = 1` so
 one-CPU and two-CPU requests are both valid while three CPUs are rejected by
 the node/queue ceiling. Queue-local `root_mode` is emitted only for Apptainer
 because config v2 rejects that environment field for Docker; Docker inherits
-the target-level `root_mode`.
+the target-level `root_mode`. The live config also defines a second managed
+Slurm target `live_direct` on the same route/partition with
+`job_transport = "direct"` so the scoped data-mount test proves both direct
+and mux helper transports carry mount metadata and `DATA_PROBE`/`DATA_ACTIVATE`;
+a shared-use client `late` (used to test audience changes), a `live-private`
+preset alias granted to `live2` for alias private-start data coverage, and on
+Apptainer an `ubuntu-clean` queue-local environment backed by a prepared clean
+SIF built during provisioning (Docker has no clean-root environment).
 
 The non-Slurm direct target `[targets.direct]` shares the same localhost
 `cmcp-live-route` alias with its own route pin, storage root, shared home base
@@ -195,6 +222,51 @@ shared job wait/status/list/diagnose, inspection, exec and file tools
 (write/read/upload/base64/download/tar), session tools, and read-only client
 denial/isolation with structured not-found errors. It also checks the
 `computeMCP-mcp` module CLI help output.
+
+## Data-directory grant and mount coverage
+
+`tests_live/test_data_access.py` (`pytest.mark.live`) exercises the real
+gateway, real Slurm submission, real Docker/Apptainer mounts and SSH/SFTP
+using `LiveStack`, `LiveHttp`, the operator/client fixtures, the
+`data_tree` per-test fixture, the production request/approval flow (never
+hand-written state) and the fixture tree above. `tests_live/live_helpers.py`
+adds real `compute_mcp.control` subprocess helpers (`run_gatewayctl`,
+`gatewayctl_ok`, `gatewayctl_error`), `restart_gateway`, `/proc/self/mountinfo`
+parsers and job data-mount projection helpers. `tests_live/test_mcp_surface.py`
+also adds the stdio MCP flow for the seven data tools and `data_handles`, and
+real `computeMCP-gatewayctl` subprocess checks cover the CLI so HTTP-only
+success is insufficient. A
+missing required helper capability or runtime feature fails required CI rather
+than skipping; `tests_live/conftest.py` retains
+`COMPUTEMCP_LIVE_CI=1` fail-visible prerequisites.
+
+Required live scenarios (all four Docker/Apptainer × off/secured matrix cells,
+plus a scoped direct job-transport variant so both direct and mux helper
+transports carry mount metadata and `DATA_PROBE`/`DATA_ACTIVATE`, and clean
+root-mode coverage where the provisioned environment supports it):
+
+| Scenario | Assertions |
+|---|---|
+| Request → CLI approval → MCP discovery | Agent requests `ro`; pending lists show reason/path/client; bare approve inherits `ro`; returned handle/grant persist across restart; another client cannot see them; filters include approved history separately from active grants. |
+| Permission override | Agent requests `rw`; operator approves `ro`; effective mode and actual mount are `ro`. A separate explicit `rw` grant enables writing without changing host permissions. |
+| Explicit private selection | One job gets only input; another gets input+output; empty/omitted selection gets neither. Ungranted sibling and unselected approved directory are inaccessible through native or alternative paths. |
+| Actual RO/RW | Input read succeeds; create/append/rename/unlink on the `ro` mount fail with a real read-only bind even under container fakeroot where supported; output write persists to host and is visible in a second selected job. Inspect `/proc/self/mountinfo` or equivalent mount metadata in addition to functional I/O. |
+| Real symlinks and relocation | Relative internal link works; same-native-path absolute link works; unmounted external target is inaccessible; relocated `--mount-at` destination and relative/absolute link behavior are documented and tested. |
+| Conflict and failure | File source, managed-home/system/workspace collision, unsafe path/delimiter, protected path and unknown/foreign handle are rejected before submission; missing source at runtime startup fails without creating an empty host directory; nested mountpoints/unsafe ancestors fail closed. |
+| Headless | Real headless command reads input, writes output, runs with `cwd` under a selected output mount destination, returns correct logs/exit status and writes no SSH endpoint requirement; coexist with existing workspace selection. |
+| Shared | Grant the same input to all eligible shared clients; start via MCP and reuse via CLI with identical handles; empty/different selection conflicts; missing grant and later policy audience change deny access, including jobless operations; per-client attach ledger is enforced. |
+| Cancellation and revocation | Cancel pending request; deny another; revoke approved grant; approved request remains historical; new submits fail. Running private job retains its frozen mount until explicit cancellation, with affected queued/in-flight/running IDs reported; shared revocation closes affected gateway sessions and reports running-process caveat. |
+| Queued revocation | Hold/saturate a real Slurm job, revoke before activation, release capacity; startup is refused and the user marker file is never written. Do not fake this solely by calling a validator. |
+| Restart | Restart the real gateway with approved grants and queued/running jobs; discover the same handles, preserve the same frozen selection with no duplicate `sbatch`; reattach the existing container without adding mounts. |
+| CLI/MCP parity | Invoke actual `computeMCP-gatewayctl` repeatable `--data-handle` flags and MCP stdio tools; compare preview/start metadata and observed filesystem behavior; exercise both private/shared start kinds, both dry-run paths and preset-alias private start. |
+
+Diagnostics capture activation artifacts (plan/request/decision metadata and
+sanitized helper output) without copying research contents or secrets; fixture
+and test-owned jobs are cleaned even on assertion failure, and host-side
+independent checks verify output persistence and absence of unauthorized
+changes. Single-host live CI is not evidence that every external HPC shared
+filesystem is available on every node; the mutable-storage threat boundary and
+first-node container launch scope remain documented limitations.
 
 ## Local use
 

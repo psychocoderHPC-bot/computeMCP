@@ -85,6 +85,23 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   preset definitions reject `limits`. Schema-4 job
   records store selector/binding provenance, and old readers reject them fail
   closed. No helper/mux/bundle protocol change is required.
+- **Data-directory grants are explicit operator state, not agent authority.**
+  Requests/resources/grants persist under `<state-root>/data/` with strict
+  schemas, locking and recoverable transactions; resource handles are
+  selection tokens, not credentials, and data grants never grant queue,
+  target or environment access. Sources must be canonical absolute
+  directories verified over an open authenticated route; protected
+  control/state/identity paths and container destinations/homes/workspaces
+  are rejected; `ro` is enforced by the runtime bind (Docker `readonly`,
+  Apptainer `:ro`), not only API checks; no implicit mounts or raw mount flags
+  exist. Shared selection requires the non-admin shared-use audience
+  intersection and exact reuse matching with a per-client explicit attach
+  ledger; compute-node startup waits for a one-use gateway activation decision
+  bound to job/deployment/nonce/plan digest through helper capability
+  `data_mounts_v1`. Revocation blocks queued/pre-activation startup and new
+  shared attaches but cannot instantly retract already-running private mounts,
+  delete data, or recall copied data; grants reference mutable storage, not
+  snapshots, and this is not full hostile-user sandboxing.
 - **Config v2 is the only schema.** `config-version = 2` is required in the
   entry file; versionless and v1 schemas, `--config-version` values other than
   2 (the flag defaults to 2 and rejects others), migration tooling, job schema
@@ -230,6 +247,11 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | --- | --- |
 | `src/compute_mcp/allocation.py` | Slurm allocation planning and `sbatch`/`srun` argument rendering |
 | `src/compute_mcp/presets.py` | Locked preset leaf registry, definitions, grants, inheritance resolution and canonical digests |
+| `src/compute_mcp/schemas/data.py` | Strict Pydantic record/request/plan/activation models, handle normalization and plan digest for data-directory grants |
+| `src/compute_mcp/data_paths.py` | Pure canonical path/destination/mount-selection validation and protected-path rules (no I/O) |
+| `src/compute_mcp/data_access.py` | Durable `<state-root>/data/` request/resource/grant store, client generations, filtering/pagination, grant selection/recheck and activation records |
+| `src/compute_mcp/gateway_data.py` | Gateway data selector/alias projection, protected source/destination checks, typed `DATA_PROBE` verification over the route, shared-job access guards, revocation classification/session closure and audit helpers |
+| `src/compute_mcp/data_activation.py` | Background restart-safe activation coordinator: observe compute-node requests, recheck grants/audience atomically, send one-use decisions, mark jobs activated |
 | `src/compute_mcp/slurm_policy.py` | Frozen policy snapshot, queue/profile resolution, caps, preset locks, plan digests, rendering and verification |
 | `src/compute_mcp/slurm_inspect.py` | Scoped inspection, inventory, diagnostics, cache, pagination and rate-limit enforcement |
 | `src/compute_mcp/slurm_draft.py` | Offline target drafts, immutable revisions, TEST_ONLY orchestration and installer artifacts |
@@ -744,6 +766,81 @@ Exec, PTY, and file operations with no `job_id` address the target's current
 shared job only. They never fall back to the caller's single private job. An
 explicit `job_id` addresses that job after target and ownership checks.
 
+## Operator-approved data directories and mount activation
+
+Data-directory access is a separate explicit flow from job/queue policy:
+
+1. A client discovers active resources with `computeMCP_data_list`/`GET
+   /v1/data/resources`, requests a directory with
+   `computeMCP_data_request`/`POST /v1/data/requests` (pending ID promptly,
+   no filesystem probe, route open or job allocation), polls status, and waits
+   for an operator approval (`computeMCP-gatewayctl data-approve ID` or
+   `POST /v1/data/requests/{id}/approve`). Requests (`dreq_`) are historical
+   records with states `pending`/`approved`/`denied`/`cancelled`; resources
+   (`data_`) are immutable `(target, native_path, mount_path)` revisions;
+   grants (`dgrant_`) bind one client identity generation to a resource/mode
+   (`active`/`revoked`) and are shared across clients via the resource handle
+   without exposing other grants. Approval uses the fixed typed helper
+   `DATA_PROBE` over an already-open authorized route (no shell interpolation,
+   no silent 2FA, no source creation/chmod/chown) and publishes
+   resource/grant/request atomically via a recoverable transaction journal.
+2. `slurm_policy`/`jobs` authorize explicit per-job `data_handles` (max 32,
+   sorted unique; omitted/empty = none) before scheduler work/reservation,
+   build an immutable mount plan (`data_mounts`, revisions, effective modes,
+   `audience`, `audience_grants` evidence, `sha256:<64hex>` digest) that
+   participates in submission idempotency and deployment fingerprints, and
+   persist schema-6 job record fields (`data_handles`, `data_mounts`,
+   `data_audience`, `data_audience_grants`, `data_plan_digest`,
+   `data_attached_clients`, `data_activated_at`). Shared
+   selections require compatible active grants for every eligible non-admin
+   shared-use client in the pinned queue/environment; effective mode is `rw`
+   only if all have `rw`, else `ro`, and reuse requires exactly matching
+   mounts. Jobless shared access requires a recorded per-client
+   selection/attach for that exact deployment.
+3. The login helper writes `<job_state_dir>/data-plan.json` (mode 0600) only
+   when the plan is nonempty. On the allocated compute node,
+   `computemcp-job.sh` validates the plan, sources and trusted ancestry before
+   any runtime/user command, writes `data-activation-request.json` with job
+   ID, deployment generation, nonce and plan digest, and polls
+   `data-activation-decision.json`. The gateway observes the request through
+   typed `OBSERVE`, rechecks current grants and shared audience, persists a
+   one-use decision (60 s validity window, serialized with grant mutation) and
+   answers with typed `DATA_ACTIVATE`; denial/expiry/mismatch/timeout fails
+   closed before container start. Accepted decisions are consumed atomically
+   and sources are revalidated immediately before runtime argv construction.
+   Both helpers/operations are gated by capability `data_mounts_v1` in the
+   manifest, helper capabilities and mux negotiation; old helpers fail closed.
+4. Runtime dispatchers build argv arrays: Docker uses
+   `--mount type=bind,src=...,dst=...,readonly` (never `-v`, which creates
+   missing sources); Apptainer uses `--bind src:dst[:ro]` plus
+   `--no-mount home,cwd,hostfs,bind-paths` and stripped bind environment
+   variables for data-enabled starts. Protected destinations, managed
+   home/workspace overlaps, duplicate/overlapping destinations and
+   contradictory overlapping source modes are rejected (`mount_path_conflict`)
+   without auto-relocation. Headless `cwd` may be under selected mount
+   destinations.
+5. Revocation/release is idempotent and reports affected `queued`,
+   `in_flight` and `running` jobs separately. It blocks future submissions and
+   pre-activation queued startup, denies new shared attaches and closes
+   affected shared gateway sessions, but leaves already-mounted private jobs
+   with frozen mounts until they end or an operator cancels them, deletes no
+   data and does not auto-remount/restart. Mutable shared storage, symlinks
+   inside datasets, external `ro` writers, copied data and UNIX privileges
+   remain outside the grant guarantee; multi-node allocations still launch one
+   container on the first allocated node.
+
+Gateway HTTP data routes (`/v1/data/*`) and extended preview/sbatch/shared
+handlers use `gateway_data.py` plus the strict `schemas/data.py` models and
+`data_access.public_*` projections shared with CLI/MCP; `data_activation.py`
+runs the restart-safe decision loop over the same route/mux transport and
+records activation evidence under `<state-root>/data/activation/`.
+`gateway_data.py` projects permitted selector/alias views without leaking
+hidden physical targets, verifies sources through typed `DATA_PROBE` over an
+open route, and enforces shared-job access checks on exec, sessions, files,
+explicit job IDs, reattach and jobless operations so private creator grants
+cannot leak to other shared-use clients. It also classifies revocation effects
+and closes affected shared gateway sessions.
+
 ## Durable job state
 
 The gateway resolves the durable state root from `--state-dir`, then
@@ -767,7 +864,12 @@ digests, policy revision, scheduler binding, charge state, uncertainty code,
 owner bucket and shared flag. Canonical records use schema 3 and add
 `environment`, `deployment_id`,
 `deployment_identity` (protected internal pin/paths), `recipe_build_revision`
-and requested/omitted selectors. Schema-4 records for locked-preset alias jobs
+and requested/omitted selectors. Schema-6 records add frozen explicit data-mount selection (`data_handles`,
+`data_mounts`), shared `data_audience`/`data_audience_grants`,
+`data_plan_digest`, per-client `data_attached_clients` attach ledger and
+`data_activated_at`; schema 3/4/5
+records remain readable with empty data, and old readers reject schema 6 fail
+closed. Schema-4 records for locked-preset alias jobs
 add `selector`, `preset_alias`, `preset_binding_digest`, `preset_lock_digest`
 and `preset_parent_chain` while keeping the physical target and resource keys.
 Additive lifecycle fields include `revision`
@@ -945,7 +1047,11 @@ layout/manifest/account/root/home isolation, queue-limit preview and writer
 behavior, schema-3/schema-4 replay and recovery, job-release and unsent-intent
 semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
-stdout/stderr separation and build manifest v2/protected host identity. The
+stdout/stderr separation and build manifest v2/protected host identity. Data
+access suites cover strict path/selection validation, durable request/resource/
+grant state and transactions, identity generations/tombstones, activation
+gate/helper capability `data_mounts_v1`, actual Docker/Apptainer argv arrays and
+read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
 hermetic offline suite uses fake executables, synthetic keys and temporary
 state; in that suite site-dependent checks are fake-tested only. The
 GitHub-hosted live-stack workflow adds real single-host Slurm,

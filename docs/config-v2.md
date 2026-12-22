@@ -2012,6 +2012,38 @@ native-command rejection (`sbatch`, `srun`, `salloc`, `scancel`, `scontrol`,
 `sacctmgr`) remain. Invalid environment names fail locally with structured
 `invalid_request` exit 2.
 
+### 7.5 Data-directory grants and mount delta
+
+Data-directory grants add no TOML configuration keys, target/environment/preset
+defaults or client access-tree grants; grants remain durable operator state
+under `<state-root>/data/` and job selection is always an explicit per-job
+`data_handles` input. The shipped bundle advertises capability
+`data_mounts_v1` (also in helper `--capabilities` and manifest/gateway
+negotiation) and the typed helper operations `DATA_PROBE` (route-node
+directory observation without shell interpolation) and `DATA_ACTIVATE`
+(one-use activation decision file write). Older helpers without the
+capability reject data payloads/operations and fail closed; the gateway sends
+data fields only after capability negotiation.
+
+The gatewayctl additions are the eight `data-*` commands (`data-requests`,
+`data-request`, `data-approve`, `data-request-cancel`, `data-deny`,
+`data-revoke`, `data-grant`, `data-grants`) plus repeatable `--data-handle` on
+`target-sbatch`/`target-shared` (including `--dry-run`). Global `--client`
+(credentials) and `--json` stay before the subcommand; `--for-client` is the
+data list filter. MCP adds seven `computeMCP_data_*` tools and optional
+`data_handles` on `computeMCP_job_start`/`computeMCP_job_preview` for private
+(interactive/headless) and shared jobs; HTTP adds `/v1/data/*` and extends
+`/v1/targets/{target}/preview`, `/sbatch` and `/shared` with `data_handles`.
+Normalized sorted handles (max 32) are part of planning/idempotency; empty or
+omitted means no data mounts, with no implicit selection. Job record schema 6
+adds `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`,
+`data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema
+3/4/5 records remain readable with empty data. Per-job protected helper settings add
+`COMPUTEMCP_DEPLOYMENT_GENERATION` and `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT`
+(default 600 s, range 1..3600 s) only for data-capable helpers; these are not
+ambient operator environment or TOML keys. Full contracts are in
+[slurm-managed-queues.md](slurm-managed-queues.md#56-operator-approved-data-directories-and-job-mounts).
+
 ## 8. Clean start and authoring config v2
 
 There is no migration command or tool; the legacy v1 policy schema is removed.
@@ -2251,6 +2283,30 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   helpers/state or read other clients' homes. PATH shims are not enforcement.
   Sites unable to guarantee isolation keep v2 queues disabled.
 
+Data-directory access extends the v2 threat model with explicit
+operator-approved directories: grants do not grant queues, environments or
+resource rights, and resource handles are not bearer credentials. Sources are
+canonical absolute directories verified over an open authenticated route
+(`DATA_PROBE`), protected state/bundle/image/writable/identity/credential
+paths and container destinations/homes/workspaces are rejected, and the
+compute-node gate revalidates sources and trusted ancestry before any
+container or user command, then waits for a one-use gateway activation
+decision (`DATA_ACTIVATE`, `data_mounts_v1`) bound to job ID, deployment
+generation, nonce and plan digest. Runtime binds enforce `ro`; Docker uses
+`--mount` (never `-v`) and Apptainer strips bind environment variables and
+unwanted implicit builds. Shared selections use the non-admin shared-use
+audience intersection and exact reuse matching, with a per-client explicit
+attach ledger for jobless paths. Grants reference mutable shared HPC storage:
+point-in-time checks narrow but do not eliminate replacement races; datasets
+are not snapshots or hashes; `ro` is not an external-writer guarantee;
+symlinks inside a tree retain container semantics; copied data and UNIX
+privileges/hard links remain outside the grant; revocation blocks queued
+startup and new shared attaches, closes affected shared sessions, and cannot
+retract already-running private processes/mounts until they end or are
+cancelled. This is not full hostile-user sandboxing. Audit records include
+actor/target/request/grant/job IDs, revisions and correlation IDs without
+data contents or credentials.
+
 ## 11. Limits and defaults
 
 | Item | Default / bound |
@@ -2281,7 +2337,8 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 | `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
 | Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v5`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
-| Job record schema | Canonical records persist schema 3 with frozen environment/deployment identity; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers; schema 1/2 records are rejected, never relabeled. Schema 3/4 records require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4 records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp |
+| Job record schema | Canonical records persist schema 3 with frozen environment/deployment identity; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers; schema 1/2 records are rejected, never relabeled. Schema 3/4 records require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4 records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 3/4/5 records remain readable with empty data, and old readers reject schema 6 fail closed |
+| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target; list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>`; activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capability `data_mounts_v1`; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
 
 ## 12. Rollback
@@ -2321,6 +2378,16 @@ Roll back v2 by stopping new work while keeping observation and cleanup:
    a writable sandbox. If protected identity storage cannot be guaranteed,
    disable fakeroot provisioning rather than weakening the check.
 
+Data-directory grants are durable under `<state-root>/data/`. Do not delete
+this directory, grant/request records or activation evidence during rollback;
+back it up with the state root and keep historical requests separate from
+active/revoked grants. Upgrading requires a bundle helper advertising
+`data_mounts_v1`; freeze nonempty data submissions and drain schema-6 data jobs
+before downgrading to a gateway/helper that cannot read schema 6 or accept
+`DATA_PROBE`/`DATA_ACTIVATE` (older helpers fail closed). Revocation/release
+never deletes underlying data and requires explicit operator cancellation when
+full removal from a running container is needed.
+
 Operator actions for stuck states: keep state; use stable managed identity,
 managed job id and sanitized scheduler evidence for reconciliation. Missing
 accounting stays unavailable, not zero. A lost route is reopened with
@@ -2342,6 +2409,18 @@ Operator-only site validation, separate from repository tests:
 - Verify route/mux behavior under site `MaxSessions` limits, including PTY
   traffic alongside inspect/test/submit/observe/attach/detach/cancel and slow
   lifecycle operations under the propagated typed-operation timeouts.
+- Verify data-directory grants on real storage before enabling them: canonical
+  source directories and group-owned research directories accepted, files,
+  missing paths, nested mountpoints, protected/control paths and unsafe
+  ancestors rejected; destination protected paths/managed homes/workspace
+  collisions rejected; real Docker/Apptainer read-only enforcement and output
+  persistence with spaces in paths; activation gate denial/expiry/revocation
+  before startup and one-use decision consumption; no automatic source
+  creation or remount/restart; shared audience/exact-reuse/jobless attach
+  checks and session closure on revocation; and document the mutable-storage
+  threat boundary and single-node container launch scope. Helper capability
+  `data_mounts_v1` must be advertised by the deployed manifest and both
+  direct and mux transports must dispatch `DATA_PROBE`/`DATA_ACTIVATE`.
 - Verify Apptainer 1.x, fakeroot path, UID/GID mapping, prepared clean SIF
   content and its SHA-256, per-client home ownership/permissions and shared
   home isolation. Confirm `container_user` exists with the expected home,
