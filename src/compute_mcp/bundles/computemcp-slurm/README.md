@@ -337,12 +337,21 @@ with the managed job state path as its only state argument; the action is
 dispatched before any runtime prerequisite and rejects a wrong argument count,
 a state directory outside `<storage-root>/<target>/state/jobs/<job_id>`, a
 mismatched `COMPUTEMCP_SYSTEM`, a plan path outside that state directory or an
-unsafe state directory before running its embedded validator. The validator
-strictly checks the plan (bounded size, at most 32 mounts,
-sorted unique handles, unique/non-overlapping destinations, `ro`/`rw`, safe
-absolute paths without control characters, `.`/`..`, duplicate separators,
-`,` or `:`, and a `sha256:<64hex>` plan digest), validates every source on the
-allocated compute node, writes
+unsafe state directory before running its embedded validator. When data
+settings (`COMPUTEMCP_DEPLOYMENT_GENERATION` or
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT`) are present but the expected plan file is
+missing, the job fails closed before starting the container or user command;
+baseline jobs without a data selection keep the unchanged startup path. The
+provisioning helper writes the canonical plan fields `plan_digest`, `shared`,
+`handles`, `audience` and `mounts`; the validator requires all of them,
+strictly checks the plan (bounded size, at most 32 mounts, sorted unique
+handles, unique/non-overlapping destinations, `ro`/`rw`, safe absolute paths
+without control characters, `.`/`..`, duplicate separators, `,` or `:`),
+recomputes the `sha256:<64hex>` digest for both private plans (full mount spec
+including grant identity/revision) and shared plans (client-independent mount
+facts plus the frozen audience) exactly as the Python mount-plan schema does,
+and fails closed on a missing, stale or mismatched digest. It validates every
+source on the allocated compute node, writes
 `<job_state_dir>/data-activation-request.json` atomically at mode 0600 with
 `job_id` (`COMPUTEMCP_JOB_ID`), `deployment_generation`
 (`COMPUTEMCP_DEPLOYMENT_GENERATION`), a random `nonce`, `plan_digest`,
@@ -360,8 +369,9 @@ gateway observes the request through `OBSERVE` and answers through the typed
 
 **Source checks on the compute node.** Every source must exist, be a real
 directory (not a symlink, file or missing path), have `realpath` equal to the
-planned native path, be readable (`R_OK`), and have an ancestor chain whose
-components are not symlinks and not group/world writable unless root-owned
+planned native path, be readable and searchable (`R_OK | X_OK`), and have an
+ancestor chain whose components are not symlinks and not group/world writable
+unless root-owned
 sticky. The source root itself may be a group-owned or group-writable research
 directory; workspace owner-only restrictions do not apply to data sources. A
 source with nested mountpoints (strictly below the source in

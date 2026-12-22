@@ -11,6 +11,8 @@ Apptainer installation, network access or real dataset is required.
 from __future__ import annotations
 
 import base64
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -60,11 +62,77 @@ def _mount(
     }
 
 
-def _plan(*mounts: dict, shared: bool = False, digest: str = DIGEST) -> dict:
+def _canonical_plan_digest(mounts, shared=False, audience=()):
+    entries = []
+    for mount in mounts:
+        item = dict(mount)
+        for key in ("native_path", "mount_path"):
+            value = item.get(key)
+            if isinstance(value, str) and value != "/" and value.endswith("/"):
+                item[key] = value[:-1]
+        if shared:
+            entry = {
+                key: item[key]
+                for key in (
+                    "handle",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                )
+            }
+        else:
+            entry = {
+                key: item[key]
+                for key in (
+                    "handle",
+                    "grant_id",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                    "grant_revision",
+                )
+            }
+        entries.append(entry)
+    handles = sorted(item["handle"] for item in mounts)
+    payload = {
+        "handles": handles,
+        "mounts": entries,
+        "shared": bool(shared),
+        "audience": list(audience),
+    }
+    return "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _plan(
+    *mounts: dict,
+    shared: bool = False,
+    digest: str | None = None,
+    handles: list[str] | None = None,
+    audience: list[str] | None = None,
+) -> dict:
+    mount_list = list(mounts)
+    if audience is None:
+        audience = []
+    if handles is None:
+        handles = sorted(item["handle"] for item in mount_list)
+    if digest is None:
+        digest = _canonical_plan_digest(mount_list, shared, audience)
     return {
         "plan_digest": digest,
         "shared": shared,
-        "mounts": list(mounts),
+        "handles": list(handles),
+        "audience": list(audience),
+        "mounts": mount_list,
     }
 
 
@@ -146,41 +214,27 @@ def test_validator_accepts_group_writable_source_and_spaces(tmp_path):
     assert result.stdout == f"ro\t{source}\t{destination}\n"
 
 
-def test_validator_accepts_optional_handles_and_verified_digest(tmp_path):
-    import hashlib
-
+def test_validator_accepts_canonical_private_and_shared_digest(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     mount = _mount(1, source, "/mnt/computemcp/data", "rw")
-    handles = [mount["handle"]]
     plan = _plan(mount)
-    plan["handles"] = handles
-    plan["audience"] = []
-    digest_payload = {
-        "handles": handles,
-        "mounts": [
-            {
-                "handle": mount["handle"],
-                "grant_id": mount["grant_id"],
-                "native_path": mount["native_path"],
-                "mount_path": mount["mount_path"],
-                "access": mount["access"],
-                "resource_revision": 1,
-                "grant_revision": 1,
-            }
-        ],
-        "shared": False,
-        "audience": [],
-    }
-    plan["plan_digest"] = "sha256:" + hashlib.sha256(
-        json.dumps(
-            digest_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-    ).hexdigest()
+    assert plan["handles"] == [mount["handle"]]
+    assert plan["audience"] == []
     result = _run_validator(tmp_path, plan)
+    assert result.returncode == 0, result.stderr
+
+    shared_source = tmp_path / "shared"
+    shared_source.mkdir()
+    shared_mount = _mount(2, shared_source, "/mnt/computemcp/shared", "ro")
+    shared_mount["resource_revision"] = 2
+    shared_mount["grant_revision"] = 3
+    shared_plan = _plan(
+        shared_mount,
+        shared=True,
+        audience=["alice", "bob"],
+    )
+    result = _run_validator(tmp_path, shared_plan)
     assert result.returncode == 0, result.stderr
 
 
@@ -202,10 +256,17 @@ def test_validator_accepts_optional_handles_and_verified_digest(tmp_path):
         lambda p: p["mounts"][0].__setitem__("mount_path", "/etc/passwd"),
         lambda p: p["mounts"][0].__setitem__("mount_path", "/home/ubuntu/data"),
         lambda p: p["mounts"][0].__setitem__("mount_path", "/computemcp/workspace"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/computemcp-runtime/x"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/libx32/x"),
         lambda p: p["mounts"][0].__setitem__("mount_path", "/tmp/out"),
         lambda p: p["mounts"][0].__setitem__("resource_revision", 0),
         lambda p: p["mounts"][0].__setitem__("grant_revision", True),
         lambda p: p["mounts"][0].__setitem__("extra", "x"),
+        lambda p: p.pop("handles"),
+        lambda p: p.pop("audience"),
+        lambda p: p.__setitem__("handles", []),
+        lambda p: p.__setitem__("audience", ["alice"]),
+        lambda p: p.__setitem__("plan_digest", "sha256:" + "b" * 64),
         lambda p: p.__setitem__("mounts", []),
         lambda p: p.__setitem__(
             "mounts", [p["mounts"][0]] * 33
@@ -296,6 +357,20 @@ def test_validator_rejects_missing_file_symlink_unreadable_source(tmp_path):
         assert "data_source_unavailable" in result.stderr
     finally:
         unreadable.chmod(0o755)
+
+
+def test_validator_requires_executable_search_permission_on_source(tmp_path):
+    source = tmp_path / "no-search"
+    source.mkdir()
+    source.chmod(0o444)
+    try:
+        result = _run_validator(
+            tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+        )
+        assert result.returncode != 0
+        assert "not readable and searchable" in result.stderr
+    finally:
+        source.chmod(0o755)
 
 
 def test_validator_rejects_untrusted_ancestor_but_accepts_writable_source_root(tmp_path):
@@ -407,6 +482,8 @@ def _job_env(
     storage_root: Path,
     bundle: Path,
     log: Path,
+    *,
+    data_enabled: bool = True,
     **extra: str,
 ) -> dict[str, str]:
     env = {
@@ -425,14 +502,19 @@ def _job_env(
             "COMPUTEMCP_STORAGE_ROOT": str(storage_root),
             "COMPUTEMCP_BUNDLE_DIR": str(bundle),
             "COMPUTEMCP_JOB_ID": "job-data-runtime1",
-            "COMPUTEMCP_DEPLOYMENT_GENERATION": "7",
             "COMPUTEMCP_SYSTEM": "site",
-            "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "3",
             "COMPUTEMCP_CONTAINER_PORT": "0",
             "COMPUTEMCP_SSH_WAIT_SECONDS": "1",
             "FAKE_CONTAINER_LOG": str(log),
         }
     )
+    if data_enabled:
+        env.update(
+            {
+                "COMPUTEMCP_DEPLOYMENT_GENERATION": "7",
+                "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "3",
+            }
+        )
     env.update(extra)
     return env
 
@@ -498,6 +580,8 @@ def _run_job_with_writer(
     source: Path | None = None,
     extra_env: dict[str, str] | None = None,
     timeout: float = 15,
+    plan_writer=None,
+    data_enabled: bool | None = None,
 ) -> tuple[subprocess.CompletedProcess, Path, Path, Path]:
     root = tmp_path / "case"
     root.mkdir()
@@ -506,9 +590,21 @@ def _run_job_with_writer(
     state.mkdir(parents=True, mode=0o700)
     state.chmod(0o700)
     bundle, log = _stub_bundle(root)
-    if plan is not None:
+    if plan_writer is not None:
+        plan_writer(state)
+    elif plan is not None:
         _write_plan(state / "data-plan.json", plan)
-    env = _job_env(tmp_path, state, storage_root, bundle, log, **(extra_env or {}))
+    if data_enabled is None:
+        data_enabled = plan is not None or plan_writer is not None
+    env = _job_env(
+        tmp_path,
+        state,
+        storage_root,
+        bundle,
+        log,
+        data_enabled=data_enabled,
+        **(extra_env or {}),
+    )
     request_path = state / "data-activation-request.json"
     decision_path = state / "data-activation-decision.json"
     if make_decision is not None:
@@ -571,13 +667,24 @@ def test_job_gate_missing_source_fails_and_never_creates_it(tmp_path):
     assert not log.exists()
 
 
+def test_job_gate_missing_plan_with_data_settings_fails_closed(tmp_path):
+    result, state, request, log = _run_job_with_writer(
+        tmp_path, None, data_enabled=True
+    )
+    assert result.returncode != 0
+    assert "missing its mount plan" in result.stderr
+    assert not request.exists()
+    assert not log.exists()
+    assert not (state / "data-plan.json").exists()
+
+
 def test_job_gate_accepts_matching_decision_and_exports_plan(tmp_path):
     source = tmp_path / "data"
     source.mkdir()
-    plan_path = None
+    plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
     result, state, request_path, log = _run_job_with_writer(
         tmp_path,
-        _plan(_mount(1, source, "/mnt/computemcp/data", "ro")),
+        plan,
         make_decision=lambda request: _decision_for(request),
     )
     assert result.returncode != 0  # stub publishes no container port
@@ -589,7 +696,7 @@ def test_job_gate_accepts_matching_decision_and_exports_plan(tmp_path):
     assert request["target"] == "site"
     assert request["shared"] is False
     assert request["handles"] == [_handle(1)]
-    assert request["plan_digest"] == DIGEST
+    assert request["plan_digest"] == plan["plan_digest"]
     assert re.fullmatch(r"[0-9a-f]{32}", request["nonce"])
     assert isinstance(request["requested_at"], float)
     assert stat.S_IMODE((state / "data-activation-request.json").stat().st_mode) == 0o600
@@ -689,6 +796,194 @@ def test_job_gate_revalidates_source_after_decision(tmp_path):
     assert result.returncode != 0
     assert "data_source_missing" in result.stderr
     assert not log.exists()
+
+
+_HELPER_CACHE: dict[str, object] = {}
+
+
+def _ops_helper():
+    if "module" not in _HELPER_CACHE:
+        spec = importlib.util.spec_from_file_location(
+            "data_runtime_ops_helper",
+            str(BUNDLE_DIR / "computemcp-slurm-ops.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _HELPER_CACHE["module"] = module
+    return _HELPER_CACHE["module"]
+
+
+def test_real_helper_private_plan_digest_validates_through_gate(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    digest = _canonical_plan_digest([mount], shared=False)
+    helper = _ops_helper()
+    normalized = helper._validate_data_mounts(
+        {"plan_digest": digest, "shared": False, "mounts": [mount]}
+    )
+    assert normalized["plan_digest"] == digest
+    assert normalized["handles"] == [mount["handle"]]
+    assert normalized["audience"] == []
+
+    def write_plan(state: Path):
+        helper._write_data_plan(str(state), normalized)
+
+    result, state, _request, log = _run_job_with_writer(
+        tmp_path,
+        None,
+        make_decision=lambda request: _decision_for(request),
+        plan_writer=write_plan,
+    )
+    assert result.returncode != 0  # stub publishes no container port
+    assert "data activation gate failed" not in result.stderr
+    plan = json.loads((state / "data-plan.json").read_text(encoding="utf-8"))
+    assert plan == normalized
+    assert plan["handles"] == [mount["handle"]]
+    assert plan["audience"] == []
+    assert f"start|{state / 'data-plan.json'}" in log.read_text(
+        encoding="utf-8"
+    ).splitlines()
+
+
+def test_real_helper_shared_plan_digest_matches_python_and_validates(tmp_path):
+    from compute_mcp.schemas.data import DataMountSpec, compute_digest
+
+    source = tmp_path / "shared"
+    source.mkdir()
+    handle = _handle(1)
+    destination = "/mnt/computemcp/shared"
+    spec = DataMountSpec(
+        handle=handle,
+        grant_id=_grant(1),
+        native_path=str(source),
+        mount_path=destination,
+        access="ro",
+        resource_revision=2,
+        grant_revision=3,
+    )
+    python_digest = compute_digest(
+        handles=(handle,),
+        mounts=(spec,),
+        shared=True,
+        audience=("alice", "bob"),
+    )
+    mount = _mount(1, source, destination, "ro")
+    mount["resource_revision"] = 2
+    mount["grant_revision"] = 3
+    raw = {
+        "plan_digest": python_digest,
+        "shared": True,
+        "handles": [handle],
+        "audience": ["alice", "bob"],
+        "mounts": [mount],
+    }
+    helper = _ops_helper()
+    normalized = helper._validate_data_mounts(raw)
+    assert normalized["plan_digest"] == python_digest
+    assert normalized["handles"] == [handle]
+    assert normalized["audience"] == ["alice", "bob"]
+
+    alternate = dict(mount)
+    alternate["grant_id"] = _grant(9)
+    alternate["grant_revision"] = 7
+    normalized_alt = helper._validate_data_mounts(
+        {**raw, "mounts": [alternate]}
+    )
+    assert normalized_alt["plan_digest"] == python_digest
+
+    def write_plan(state: Path):
+        helper._write_data_plan(str(state), normalized)
+
+    result, state, _request, log = _run_job_with_writer(
+        tmp_path,
+        None,
+        make_decision=lambda request: _decision_for(request),
+        plan_writer=write_plan,
+    )
+    assert result.returncode != 0
+    assert "data activation gate failed" not in result.stderr
+    assert f"start|{state / 'data-plan.json'}" in log.read_text(
+        encoding="utf-8"
+    ).splitlines()
+
+
+def test_helper_rejects_private_and_shared_digest_mismatches(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    helper = _ops_helper()
+    bad_private = {
+        "plan_digest": "sha256:" + "b" * 64,
+        "shared": False,
+        "mounts": [mount],
+    }
+    with pytest.raises(helper.RequestRejected):
+        helper._validate_data_mounts(bad_private)
+    private_digest = _canonical_plan_digest([mount], shared=False)
+    bad_shared = {
+        "plan_digest": private_digest,
+        "shared": True,
+        "handles": [mount["handle"]],
+        "audience": ["alice", "bob"],
+        "mounts": [mount],
+    }
+    with pytest.raises(helper.RequestRejected):
+        helper._validate_data_mounts(bad_shared)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["digest", "mount_path", "access", "audience", "shared_flag", "handles"],
+)
+def test_tampered_plan_fails_closed_before_container(tmp_path, tamper):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    if tamper == "shared_flag":
+        plan = _plan(mount, shared=False)
+        plan["shared"] = True
+    else:
+        plan = _plan(mount, shared=True, audience=["alice", "bob"])
+        if tamper == "digest":
+            plan["plan_digest"] = "sha256:" + "b" * 64
+        elif tamper == "mount_path":
+            plan["mounts"][0]["mount_path"] = "/mnt/computemcp/other"
+        elif tamper == "access":
+            plan["mounts"][0]["access"] = "rw"
+        elif tamper == "audience":
+            plan["audience"] = ["alice", "carol"]
+        elif tamper == "handles":
+            plan["handles"] = []
+    result, _state, _request, log = _run_job_with_writer(tmp_path, plan)
+    assert result.returncode != 0
+    assert "data activation gate failed" in result.stderr
+    assert not log.exists()
+
+
+def test_container_validator_rejects_tampered_digest_audience_and_shared(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    plan = _plan(mount, shared=True, audience=["alice", "bob"])
+    cases = []
+    bad_digest = json.loads(json.dumps(plan))
+    bad_digest["plan_digest"] = "sha256:" + "b" * 64
+    cases.append(bad_digest)
+    bad_audience = json.loads(json.dumps(plan))
+    bad_audience["audience"] = ["alice", "carol"]
+    cases.append(bad_audience)
+    bad_shared = json.loads(json.dumps(plan))
+    bad_shared["shared"] = False
+    cases.append(bad_shared)
+    bad_mount = json.loads(json.dumps(plan))
+    bad_mount["mounts"][0]["access"] = "rw"
+    cases.append(bad_mount)
+    for case in cases:
+        result = _run_validator(tmp_path, case)
+        assert result.returncode != 0
+        assert "data_source_invalid" in result.stderr
 
 
 def test_data_gate_action_fixed_contract_and_state_validation(tmp_path):

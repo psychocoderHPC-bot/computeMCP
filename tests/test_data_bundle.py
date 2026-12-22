@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -90,10 +91,78 @@ def _mount(
     }
 
 
-def _data_mounts(mounts=None, *, shared: bool = False, digest: str = PLAN_DIGEST):
+def _canonical_plan_digest(mounts, *, shared=False, audience=()):
+    entries = []
+    for mount in mounts:
+        item = dict(mount)
+        for key in ("native_path", "mount_path"):
+            value = item.get(key)
+            if isinstance(value, str) and value != "/" and value.endswith("/"):
+                item[key] = value[:-1]
+        if shared:
+            entry = {
+                key: item[key]
+                for key in (
+                    "handle",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                )
+            }
+        else:
+            entry = {
+                key: item[key]
+                for key in (
+                    "handle",
+                    "grant_id",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                    "grant_revision",
+                )
+            }
+        entries.append(entry)
+    handles = sorted(item["handle"] for item in mounts)
+    payload = {
+        "handles": handles,
+        "mounts": entries,
+        "shared": bool(shared),
+        "audience": list(audience),
+    }
+    return "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _data_mounts(
+    mounts=None,
+    *,
+    shared: bool = False,
+    digest: str | None = None,
+    handles=None,
+    audience=None,
+):
     if mounts is None:
         mounts = [_mount()]
-    return {"plan_digest": digest, "shared": shared, "mounts": list(mounts)}
+    mount_list = list(mounts)
+    if digest is None:
+        digest = _canonical_plan_digest(
+            mount_list, shared=shared, audience=audience or ()
+        )
+    value = {"plan_digest": digest, "shared": shared, "mounts": mount_list}
+    if handles is not None:
+        value["handles"] = list(handles)
+    if audience is not None:
+        value["audience"] = list(audience)
+    return value
 
 
 def _state_tree(tmp_path):
@@ -471,7 +540,11 @@ def test_data_mounts_normalizes_and_writes_helper_plan_file(tmp_path):
     )
     normalized = _validate_data_mounts_bundle(value)
     helper_normalized = _helper()._validate_data_mounts(value)
-    assert normalized == helper_normalized
+    assert normalized["plan_digest"] == helper_normalized["plan_digest"]
+    assert normalized["shared"] == helper_normalized["shared"]
+    assert normalized["mounts"] == helper_normalized["mounts"]
+    assert helper_normalized["handles"] == [DATA_ID_A, DATA_ID_B]
+    assert helper_normalized["audience"] == []
     assert normalized["mounts"][0]["mount_path"] == "/project/input"
     assert normalized["mounts"][1]["access"] == "rw"
 
@@ -586,7 +659,7 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
     assert observed and observed[0][0] == "sbatch"
     assert observed[0][1] is True
     assert observed[0][3] == 0o600
-    assert json.loads(observed[0][2].decode("utf-8")) == _wire_mounts()
+    assert json.loads(observed[0][2].decode("utf-8")) == _helper()._validate_data_mounts(_wire_mounts())
     assert prepare_calls[-1][0][0] == "prepare"
     assert prepare_calls[-1][1].get("defer_docker_container") is True
 

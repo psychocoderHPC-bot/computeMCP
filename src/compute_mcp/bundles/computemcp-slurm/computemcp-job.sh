@@ -313,6 +313,9 @@ if [ -e "$DATA_PLAN_FILE" ] || [ -L "$DATA_PLAN_FILE" ]; then
         "${COMPUTEMCP_JOB_ID:-}" "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" \
         "${COMPUTEMCP_SYSTEM:-}" "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-600}"
     export COMPUTEMCP_DATA_PLAN_FILE="$DATA_PLAN_FILE"
+elif [ -n "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" ] || [ -n "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-}" ]; then
+    echo "Data-enabled job is missing its mount plan: $DATA_PLAN_FILE" >&2
+    exit 2
 else
     unset COMPUTEMCP_DATA_PLAN_FILE
 fi

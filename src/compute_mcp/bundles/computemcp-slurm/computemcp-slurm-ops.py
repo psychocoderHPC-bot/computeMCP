@@ -2664,8 +2664,13 @@ def run_fixed_command(
         raise RequestRejected("invalid_arguments")
     try:
         child_env = build_clean_environment()
+        tools_dir = _configured_tools_dir()
     except ToolPathError:
         return CommandOutcome("exec_error", "tool_path_invalid")
+    if tools_dir is not None:
+        candidate = os.path.join(tools_dir, executable)
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            return CommandOutcome("exec_error", "tool_unavailable")
     return _run_subprocess(
         [executable] + list(args),
         env=child_env,
@@ -4952,14 +4957,60 @@ def _validate_data_path(value, code="invalid_target_path"):
     return value
 
 
+def _data_plan_digest(*, handles, mounts, shared, audience):
+    """Canonical mount-plan digest matching schemas.data.compute_digest.
+
+    Private plans include the full mount spec (grant identity and revision).
+    Shared plans hash client-independent frozen facts only: handle, paths,
+    effective access and resource revision; per-client grant identity/revision
+    stays outside the digest as audience evidence.
+    """
+    mount_payloads = []
+    for mount in mounts:
+        if shared:
+            entry = {
+                "handle": mount["handle"],
+                "native_path": mount["native_path"],
+                "mount_path": mount["mount_path"],
+                "access": mount["access"],
+                "resource_revision": mount["resource_revision"],
+            }
+        else:
+            entry = {
+                "handle": mount["handle"],
+                "grant_id": mount["grant_id"],
+                "native_path": mount["native_path"],
+                "mount_path": mount["mount_path"],
+                "access": mount["access"],
+                "resource_revision": mount["resource_revision"],
+                "grant_revision": mount["grant_revision"],
+            }
+        mount_payloads.append(entry)
+    payload = {
+        "handles": list(handles),
+        "mounts": mount_payloads,
+        "shared": bool(shared),
+        "audience": list(audience),
+    }
+    return "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 def _validate_data_mounts(raw):
     if not isinstance(raw, dict):
         raise RequestRejected("invalid_data_mounts")
-    allowed = {"plan_digest", "shared", "mounts"}
+    allowed = {"plan_digest", "shared", "mounts", "handles", "audience"}
     keys = set(raw)
     if keys - allowed:
         raise RequestRejected("unknown_field")
-    if keys != allowed:
+    if not {"plan_digest", "shared", "mounts"} <= keys:
         raise RequestRejected("invalid_data_mounts")
     plan_digest = raw.get("plan_digest")
     if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(plan_digest):
@@ -5037,18 +5088,68 @@ def _validate_data_mounts(raw):
                 "grant_revision": grant_revision,
             }
         )
+    derived_handles = [item["handle"] for item in mounts]
+    if "handles" in raw:
+        declared_handles = raw.get("handles")
+        if (
+            not isinstance(declared_handles, list)
+            or any(not isinstance(item, str) for item in declared_handles)
+            or declared_handles != derived_handles
+        ):
+            raise RequestRejected("invalid_data_mounts")
+        handles = declared_handles
+    else:
+        handles = derived_handles
+    if "audience" in raw:
+        audience = raw.get("audience")
+        if (
+            not isinstance(audience, list)
+            or any(
+                not isinstance(item, str) or not item or len(item) > 256
+                for item in audience
+            )
+            or audience != sorted(audience)
+            or len(set(audience)) != len(audience)
+        ):
+            raise RequestRejected("invalid_data_mounts")
+    else:
+        audience = []
+    if not shared and audience:
+        raise RequestRejected("invalid_data_mounts")
+    expected_digest = _data_plan_digest(
+        handles=handles,
+        mounts=mounts,
+        shared=shared,
+        audience=audience,
+    )
+    if plan_digest != expected_digest:
+        raise RequestRejected("invalid_data_mounts")
     return {
         "plan_digest": plan_digest,
         "shared": shared,
+        "handles": list(handles),
+        "audience": list(audience),
         "mounts": mounts,
     }
 
 
 def _write_data_plan(state_dir, data_mounts):
-    payload = {
+    raw = {
         "plan_digest": data_mounts["plan_digest"],
         "shared": data_mounts["shared"],
         "mounts": data_mounts["mounts"],
+    }
+    if "handles" in data_mounts:
+        raw["handles"] = data_mounts["handles"]
+    if "audience" in data_mounts:
+        raw["audience"] = data_mounts["audience"]
+    normalized = _validate_data_mounts(raw)
+    payload = {
+        "plan_digest": normalized["plan_digest"],
+        "shared": normalized["shared"],
+        "handles": normalized["handles"],
+        "audience": normalized["audience"],
+        "mounts": normalized["mounts"],
     }
     data = (
         json.dumps(

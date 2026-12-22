@@ -271,8 +271,8 @@ def validate_source(source):
         die("data_source_changed", "source canonical path cannot be resolved: %s" % source)
     if real != source:
         die("data_source_changed", "source is not canonical: %s" % source)
-    if not os.access(source, os.R_OK):
-        die("data_source_unavailable", "source directory is not readable: %s" % source)
+    if not os.access(source, os.R_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
     parts = source.split("/")[1:]
     ancestors = ["/"]
     current = ""
@@ -300,8 +300,7 @@ def validate_source(source):
 def validate_plan(plan):
     if not isinstance(plan, dict):
         die("data_source_invalid", "data plan must be a JSON object")
-    unknown = set(plan) - PLAN_KEYS
-    if unknown or not {"plan_digest", "shared", "mounts"} <= set(plan):
+    if set(plan) != PLAN_KEYS:
         die("data_source_invalid", "data plan has unexpected or missing fields")
     plan_digest = plan["plan_digest"]
     if not isinstance(plan_digest, str) or not DIGEST_RE.fullmatch(plan_digest):
@@ -354,43 +353,57 @@ def validate_plan(plan):
     handles = [item["handle"] for item in normalized]
     if handles != sorted(handles) or len(set(handles)) != len(handles):
         die("data_source_invalid", "plan handles must be sorted and unique")
-    if "handles" in plan:
-        declared = plan["handles"]
-        if (
-            not isinstance(declared, list)
-            or any(not isinstance(item, str) for item in declared)
-            or declared != handles
-        ):
-            die("data_source_invalid", "plan handles do not match mounts")
-    if "audience" in plan:
-        audience = plan["audience"]
-        if (
-            not isinstance(audience, list)
-            or any(
-                not isinstance(item, str) or not item or len(item) > 256
-                for item in audience
+    declared = plan["handles"]
+    if (
+        not isinstance(declared, list)
+        or any(not isinstance(item, str) for item in declared)
+        or declared != handles
+    ):
+        die("data_source_invalid", "plan handles do not match mounts")
+    audience = plan["audience"]
+    if (
+        not isinstance(audience, list)
+        or any(
+            not isinstance(item, str) or not item or len(item) > 256
+            for item in audience
+        )
+        or audience != sorted(audience)
+        or len(set(audience)) != len(audience)
+    ):
+        die("data_source_invalid", "plan audience must be sorted and unique")
+    if not shared and audience:
+        die("data_source_invalid", "private plan must not carry an audience")
+    mount_payloads = []
+    for item in normalized:
+        if shared:
+            mount_payloads.append(
+                {
+                    "handle": item["handle"],
+                    "native_path": item["native_path"],
+                    "mount_path": item["mount_path"],
+                    "access": item["access"],
+                    "resource_revision": item["resource_revision"],
+                }
             )
-            or audience != sorted(audience)
-            or len(set(audience)) != len(audience)
-        ):
-            die("data_source_invalid", "plan audience must be sorted and unique")
-        payload = {
-            "handles": handles,
-            "mounts": normalized,
-            "shared": shared,
-            "audience": audience,
-        }
-        expected = "sha256:" + hashlib.sha256(
-            json.dumps(
-                payload,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-                allow_nan=False,
-            ).encode("utf-8")
-        ).hexdigest()
-        if plan_digest != expected:
-            die("data_source_invalid", "plan_digest does not match the plan contents")
+        else:
+            mount_payloads.append(item)
+    payload = {
+        "handles": handles,
+        "mounts": mount_payloads,
+        "shared": shared,
+        "audience": audience,
+    }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if plan_digest != expected:
+        die("data_source_invalid", "plan_digest does not match the plan contents")
     for i, first in enumerate(normalized):
         for second in normalized[i + 1:]:
             if paths_overlap(first["mount_path"], second["mount_path"]):
@@ -2725,8 +2738,8 @@ def validate_source(source):
         die("data_source_changed", "source canonical path cannot be resolved: %s" % source)
     if real != source:
         die("data_source_changed", "source is not canonical: %s" % source)
-    if not os.access(source, os.R_OK):
-        die("data_source_unavailable", "source directory is not readable: %s" % source)
+    if not os.access(source, os.R_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
     parts = source.split("/")[1:]
     ancestors = ["/"]
     current = ""
@@ -2754,8 +2767,7 @@ def validate_source(source):
 def validate_plan(plan):
     if not isinstance(plan, dict):
         die("data_source_invalid", "data plan must be a JSON object")
-    unknown = set(plan) - PLAN_KEYS
-    if unknown or not {"plan_digest", "shared", "mounts"} <= set(plan):
+    if set(plan) != PLAN_KEYS:
         die("data_source_invalid", "data plan has unexpected or missing fields")
     plan_digest = plan["plan_digest"]
     if not isinstance(plan_digest, str) or not DIGEST_RE.fullmatch(plan_digest):
@@ -2808,43 +2820,57 @@ def validate_plan(plan):
     handles = [item["handle"] for item in normalized]
     if handles != sorted(handles) or len(set(handles)) != len(handles):
         die("data_source_invalid", "plan handles must be sorted and unique")
-    if "handles" in plan:
-        declared = plan["handles"]
-        if (
-            not isinstance(declared, list)
-            or any(not isinstance(item, str) for item in declared)
-            or declared != handles
-        ):
-            die("data_source_invalid", "plan handles do not match mounts")
-    if "audience" in plan:
-        audience = plan["audience"]
-        if (
-            not isinstance(audience, list)
-            or any(
-                not isinstance(item, str) or not item or len(item) > 256
-                for item in audience
+    declared = plan["handles"]
+    if (
+        not isinstance(declared, list)
+        or any(not isinstance(item, str) for item in declared)
+        or declared != handles
+    ):
+        die("data_source_invalid", "plan handles do not match mounts")
+    audience = plan["audience"]
+    if (
+        not isinstance(audience, list)
+        or any(
+            not isinstance(item, str) or not item or len(item) > 256
+            for item in audience
+        )
+        or audience != sorted(audience)
+        or len(set(audience)) != len(audience)
+    ):
+        die("data_source_invalid", "plan audience must be sorted and unique")
+    if not shared and audience:
+        die("data_source_invalid", "private plan must not carry an audience")
+    mount_payloads = []
+    for item in normalized:
+        if shared:
+            mount_payloads.append(
+                {
+                    "handle": item["handle"],
+                    "native_path": item["native_path"],
+                    "mount_path": item["mount_path"],
+                    "access": item["access"],
+                    "resource_revision": item["resource_revision"],
+                }
             )
-            or audience != sorted(audience)
-            or len(set(audience)) != len(audience)
-        ):
-            die("data_source_invalid", "plan audience must be sorted and unique")
-        payload = {
-            "handles": handles,
-            "mounts": normalized,
-            "shared": shared,
-            "audience": audience,
-        }
-        expected = "sha256:" + hashlib.sha256(
-            json.dumps(
-                payload,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-                allow_nan=False,
-            ).encode("utf-8")
-        ).hexdigest()
-        if plan_digest != expected:
-            die("data_source_invalid", "plan_digest does not match the plan contents")
+        else:
+            mount_payloads.append(item)
+    payload = {
+        "handles": handles,
+        "mounts": mount_payloads,
+        "shared": shared,
+        "audience": audience,
+    }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if plan_digest != expected:
+        die("data_source_invalid", "plan_digest does not match the plan contents")
     for i, first in enumerate(normalized):
         for second in normalized[i + 1:]:
             if paths_overlap(first["mount_path"], second["mount_path"]):
