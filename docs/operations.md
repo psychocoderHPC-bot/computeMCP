@@ -2030,6 +2030,12 @@ target's current shared job. A non-multijob target has no jobs, so any
 supplied `job_id` is rejected with `400` `'job_id' is only valid on a Slurm job
 target` instead of silently using the target container.
 
+On `POST /v1/exec`, an omitted `timeout` applies `server.exec_timeout` (default
+900 s; config value `0` expires immediately); an explicit finite timeout
+overrides it (any finite number including zero or negative), and timeout
+expiry returns HTTP 502 plain text `remote command timed out` with partial
+stdout/stderr discarded.
+
 Session operations carry the job binding explicitly. `GET /v1/sessions?job_id=...`
 filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 `GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
