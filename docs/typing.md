@@ -129,8 +129,8 @@ Add or extend backend capability contracts in
 - `ContainerRuntimeCapabilities` and `container_runtime_capabilities` for
   static Apptainer versus Docker differences.
 
-Identifiers remain plain `str`/`int`; add a `typing.NewType` only when a strict
-signature actually consumes it.
+The boundary and contracts modules define no NewTypes; `slurm_policy.PolicyRevision`
+is an existing identifier NewType that stays.
 
 Prefer static protocol conformance over runtime `isinstance` checks. Prove a
 backend by assigning a concrete implementation to its Protocol type in
@@ -254,15 +254,21 @@ recorded per boundary in the inventory:
   and negative values; `chmod` mode is a plain string validated by
   `files.parse_mode` at the gateway (existing 502 mapping); target names use the
   original `TARGET_NAME_RE` grammar (leading alphanumeric, 1-64 chars).
-- Preserved gateway ordering (pre-existing in the base commit, not changed):
-  `h_release_job` initializes the job store and authorizes the record before
-  body parsing, while `h_diagnose` parses the body before `_authorized_job`;
-  both orders keep foreign and unknown job ids identical (hidden 404).
-- Exec validation runs before any SSH connection is opened. All 20 verbatim
-  documented MCP payloads in `tests/test_schemas_mcp.py` and the gateway
-  fixtures in `tests/test_schemas_gateway.py`,
-  `tests/test_validation_boundaries.py`, `tests/test_schemas_records.py` and
-  `tests/test_mcp_boundary.py` were verified unchanged.
+- Preserved gateway ordering: `h_exec` and `h_session_create` validate selector
+  fields against the base rules first, then authorize target/alias/job (403/404
+  answers win), then validate the full request model, then open a connection or
+  create the session. Session write/read/resize and file routes validate their
+  body fields before session/job authorization because the base commit did the
+  same. `h_release_job` initializes the job store and authorizes the record
+  before body parsing, while `h_diagnose` parses the body before
+  `_authorized_job`; both orders keep foreign and unknown job ids identical
+  (hidden 404).
+- Exec and session creation validate the full body before any SSH connection or
+  PTY side effect is opened. All 20 verbatim documented MCP payloads in
+  `tests/test_schemas_mcp.py` and the gateway fixtures in
+  `tests/test_schemas_gateway.py`, `tests/test_validation_boundaries.py`,
+  `tests/test_schemas_records.py` and `tests/test_mcp_boundary.py` were verified
+  unchanged.
 
 Boundary schemas are introduced alongside existing call sites. Until legacy
 modules migrate, adapters and

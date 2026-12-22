@@ -1338,6 +1338,14 @@ def test_slurm_and_draft_targets_enforce_target_name_grammar(
             "name": "n",
         },
     )
+    _invalid(
+        TargetDraftRequest,
+        {
+            "source_target": "rosi",
+            "partition": "gpu",
+            "name": bad_target,
+        },
+    )
 
 
 def test_target_name_upper_boundary_remains_accepted() -> None:

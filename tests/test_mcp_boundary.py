@@ -817,6 +817,16 @@ _INVALID_CASES: tuple[tuple[str, dict[str, object], str], ...] = (
         "extra",
     ),
     (
+        "computeMCP_job_start",
+        {"target": "rosi", "run_mode": "headless"},
+        "headless",
+    ),
+    (
+        "computeMCP_job_preview",
+        {"target": "rosi", "run_mode": "headless"},
+        "headless",
+    ),
+    (
         "computeMCP_job_test",
         {"target": "rosi", "draft_id": _DRAFT_ID},
         "revision",
@@ -863,6 +873,46 @@ async def test_migrated_tools_forward_identical_gateway_payloads() -> None:
         client.calls.clear()
         await server.call_tool(tool, arguments)
         assert client.calls == [expected], tool
+
+
+async def test_shared_preview_forwards_explicit_null_clean_home() -> None:
+    omitted = _RecordingClient()
+    await build_server(omitted).call_tool(
+        "computeMCP_job_preview",
+        {"target": "rosi", "kind": "shared", "environment": "development"},
+    )
+    assert omitted.calls == [
+        _CallRecord(
+            "POST",
+            "/v1/targets/rosi/preview",
+            {"environment": "development", "kind": "shared"},
+            None,
+            None,
+        )
+    ]
+    explicit = _RecordingClient()
+    await build_server(explicit).call_tool(
+        "computeMCP_job_preview",
+        {
+            "target": "rosi",
+            "kind": "shared",
+            "environment": "development",
+            "clean_home": None,
+        },
+    )
+    assert explicit.calls == [
+        _CallRecord(
+            "POST",
+            "/v1/targets/rosi/preview",
+            {
+                "environment": "development",
+                "clean_home": None,
+                "kind": "shared",
+            },
+            None,
+            None,
+        )
+    ]
 
 
 async def test_file_transfer_tools_forward_identical_payloads(
@@ -976,8 +1026,15 @@ async def test_closed_schemas_match_pre_change_required_optional_sets() -> None:
         assert properties - required_names == optional, name
 
 
-async def test_invalid_requests_return_error_payload_without_gateway_calls() -> None:
+async def test_invalid_requests_return_error_payload_without_gateway_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_builder_recorders(monkeypatch)
     for tool, arguments, expected_path in _INVALID_CASES:
+        calls.plan.clear()
+        calls.inspection.clear()
+        calls.draft.clear()
+        calls.test.clear()
         client = _RecordingClient()
         server = build_server(client)
         with pytest.raises(Exception) as excinfo:
@@ -986,11 +1043,21 @@ async def test_invalid_requests_return_error_payload_without_gateway_calls() -> 
         assert payload.get("code") == "invalid_request", (tool, payload)
         message = payload.get("message")
         assert isinstance(message, str), (tool, payload)
+        assert message.startswith(f"invalid request for {tool}:"), (
+            tool,
+            message,
+        )
         assert expected_path in message, (tool, message)
         assert client.calls == [], tool
+        assert calls.plan == [], tool
+        assert calls.inspection == [], tool
+        assert calls.draft == [], tool
+        assert calls.test == [], tool
 
 
-async def test_boundary_error_does_not_echo_secret_input() -> None:
+async def test_boundary_error_does_not_echo_secret_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     secret = "sk-secret/token-12345"
     cases: tuple[tuple[str, dict[str, object], str], ...] = (
         ("computeMCP_status", {"target": secret}, "target"),
@@ -1005,7 +1072,12 @@ async def test_boundary_error_does_not_echo_secret_input() -> None:
             "",
         ),
     )
+    calls = _install_builder_recorders(monkeypatch)
     for tool, arguments, expected_path in cases:
+        calls.plan.clear()
+        calls.inspection.clear()
+        calls.draft.clear()
+        calls.test.clear()
         client = _RecordingClient()
         server = build_server(client)
         with pytest.raises(Exception) as excinfo:
@@ -1014,80 +1086,34 @@ async def test_boundary_error_does_not_echo_secret_input() -> None:
         assert secret not in text, tool
         payload = _error_payload(text)
         assert payload.get("code") == "invalid_request", tool
+        message = payload.get("message")
+        assert isinstance(message, str), tool
+        assert message.startswith(f"invalid request for {tool}:"), (
+            tool,
+            message,
+        )
         if expected_path:
-            message = payload.get("message")
-            assert isinstance(message, str), tool
             assert expected_path in message, (tool, message)
         assert client.calls == [], tool
+        assert calls.plan == [], tool
+        assert calls.inspection == [], tool
+        assert calls.draft == [], tool
+        assert calls.test == [], tool
 
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
-async def test_boundary_validated_once_per_request(
+class _BuilderCalls(NamedTuple):
+    plan: list[_PlanBodyCall]
+    inspection: list[_InspectionBodyCall]
+    draft: list[_DraftBodyCall]
+    test: list[_SbatchTestBodyCall]
+
+
+def _install_builder_recorders(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = mcp_server.parse_closed
-    boundaries: list[str] = []
-
-    def counting(
-        model: type[_ModelT], data: object, boundary: str
-    ) -> _ModelT:
-        boundaries.append(boundary)
-        return original(model, data, boundary)
-
-    monkeypatch.setattr(mcp_server, "parse_closed", counting)
-    client = _RecordingClient()
-    server = build_server(client)
-    cases: tuple[tuple[str, dict[str, object], str], ...] = (
-        (
-            "computeMCP_job_wait",
-            {"job_id": "J7", "timeout": 1},
-            "computeMCP_job_wait",
-        ),
-        (
-            "computeMCP_session_read",
-            {"session_id": "s1", "max_bytes": 1, "wait": 0.0},
-            "computeMCP_session_read",
-        ),
-        (
-            "computeMCP_job_logs",
-            {"job_id": "J7", "stream": "both"},
-            "computeMCP_job_logs",
-        ),
-        ("computeMCP_job_start", {"target": "rosi"}, "computeMCP_job_start"),
-        ("computeMCP_job_preview", {"target": "rosi"}, "computeMCP_job_preview"),
-        (
-            "computeMCP_slurm",
-            {"target": "rosi", "operation": "partitions"},
-            "computeMCP_slurm",
-        ),
-        ("computeMCP_target_draft", _BASE_DRAFT, "computeMCP_target_draft"),
-        (
-            "computeMCP_job_test",
-            {"target": "rosi", "draft_id": _DRAFT_ID, "revision": 1},
-            "computeMCP_job_test",
-        ),
-    )
-    for tool, arguments, boundary in cases:
-        before = len(boundaries)
-        await server.call_tool(tool, arguments)
-        assert len(boundaries) == before + 1, tool
-        assert boundaries[-1] == boundary, tool
-
-
-async def test_builders_receive_model_validated_values(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original_parse = mcp_server.parse_closed
-    boundaries: list[str] = []
-
-    def counting(
-        model: type[_ModelT], data: object, boundary: str
-    ) -> _ModelT:
-        boundaries.append(boundary)
-        return original_parse(model, data, boundary)
-
+) -> _BuilderCalls:
     plan_calls: list[_PlanBodyCall] = []
     original_plan = mcp_server.build_plan_body
 
@@ -1245,7 +1271,6 @@ async def test_builders_receive_model_validated_values(
             supplied=supplied,
         )
 
-    monkeypatch.setattr(mcp_server, "parse_closed", counting)
     monkeypatch.setattr(mcp_server, "build_plan_body", recording_plan)
     monkeypatch.setattr(
         mcp_server, "build_inspection_body", recording_inspection
@@ -1254,6 +1279,84 @@ async def test_builders_receive_model_validated_values(
     monkeypatch.setattr(
         mcp_server, "build_sbatch_test_body", recording_test
     )
+    return _BuilderCalls(
+        plan=plan_calls,
+        inspection=inspection_calls,
+        draft=draft_calls,
+        test=test_calls,
+    )
+
+
+async def test_boundary_validated_once_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = mcp_server.parse_closed
+    boundaries: list[str] = []
+
+    def counting(
+        model: type[_ModelT], data: object, boundary: str
+    ) -> _ModelT:
+        boundaries.append(boundary)
+        return original(model, data, boundary)
+
+    monkeypatch.setattr(mcp_server, "parse_closed", counting)
+    client = _RecordingClient()
+    server = build_server(client)
+    cases: tuple[tuple[str, dict[str, object], str], ...] = (
+        (
+            "computeMCP_job_wait",
+            {"job_id": "J7", "timeout": 1},
+            "computeMCP_job_wait",
+        ),
+        (
+            "computeMCP_session_read",
+            {"session_id": "s1", "max_bytes": 1, "wait": 0.0},
+            "computeMCP_session_read",
+        ),
+        (
+            "computeMCP_job_logs",
+            {"job_id": "J7", "stream": "both"},
+            "computeMCP_job_logs",
+        ),
+        ("computeMCP_job_start", {"target": "rosi"}, "computeMCP_job_start"),
+        ("computeMCP_job_preview", {"target": "rosi"}, "computeMCP_job_preview"),
+        (
+            "computeMCP_slurm",
+            {"target": "rosi", "operation": "partitions"},
+            "computeMCP_slurm",
+        ),
+        ("computeMCP_target_draft", _BASE_DRAFT, "computeMCP_target_draft"),
+        (
+            "computeMCP_job_test",
+            {"target": "rosi", "draft_id": _DRAFT_ID, "revision": 1},
+            "computeMCP_job_test",
+        ),
+    )
+    for tool, arguments, boundary in cases:
+        before = len(boundaries)
+        await server.call_tool(tool, arguments)
+        assert len(boundaries) == before + 1, tool
+        assert boundaries[-1] == boundary, tool
+
+
+async def test_builders_receive_model_validated_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_parse = mcp_server.parse_closed
+    boundaries: list[str] = []
+
+    def counting(
+        model: type[_ModelT], data: object, boundary: str
+    ) -> _ModelT:
+        boundaries.append(boundary)
+        return original_parse(model, data, boundary)
+
+    calls = _install_builder_recorders(monkeypatch)
+    plan_calls = calls.plan
+    inspection_calls = calls.inspection
+    draft_calls = calls.draft
+    test_calls = calls.test
+    monkeypatch.setattr(mcp_server, "parse_closed", counting)
     client = _RecordingClient()
     server = build_server(client)
 

@@ -12890,19 +12890,21 @@ class Gateway:
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        parsed = _parse_gateway_body(ExecRequest, body, "exec")
-        name = parsed.target
-        command = parsed.command
+        # Base precedence: validate the selector fields, then answer
+        # target/job authorization (403/404) before parsing the remaining body
+        # fields.  Full validation still completes before any connection or
+        # side effect is opened.
+        name = _body_required_string(body, "target")
+        command = body.get("command")
+        if not isinstance(command, str):
+            raise PolicyError("invalid_request", "'command' must be a string")
         _set_audit_context(request, target=name)
-        raw_job_id = (
-            parsed.job_id
-            if parsed.job_id is not None
-            else self._query_job_id(request)
-        )
+        raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         route_name = name
         alias_record = None
         emitted_job_id = None
+        job_connection_id: str | None = None
         if self._selector_is_alias(snapshot, name) or raw_job_id:
             alias_record = self._authorized_alias_job(
                 client, name, raw_job_id
@@ -12915,15 +12917,7 @@ class Gateway:
                 raise web.HTTPBadRequest(
                     text="'job_id' is only valid on a Slurm job target"
                 )
-            try:
-                target, conn = await self._job_connection_provider(
-                    route_name, alias_record.job_id
-                )
-            except JobAccessError:
-                raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
-            except JobNotReady as exc:
-                raise web.HTTPConflict(text=str(exc)) from exc
-            job_scoped = True
+            job_connection_id = alias_record.job_id
         else:
             client.require_target(name)
             target = self.config.targets.get(name)
@@ -12938,24 +12932,28 @@ class Gateway:
                         text=JOB_ACCESS_DENIED_MESSAGE
                     ) from None
                 emitted_job_id = record.job_id
-                try:
-                    target, conn = await self._job_connection_provider(
-                        route_name, record.job_id
-                    )
-                except JobAccessError:
-                    raise web.HTTPNotFound(
-                        text=JOB_ACCESS_DENIED_MESSAGE
-                    ) from None
-                except JobNotReady as exc:
-                    raise web.HTTPConflict(text=str(exc)) from exc
-                job_scoped = True
+                job_connection_id = record.job_id
             else:
                 if raw_job_id:
                     raise web.HTTPBadRequest(
                         text="'job_id' is only valid on a Slurm job target"
                     )
-                target, conn = await self._connection_provider(route_name)
-                job_scoped = False
+        # Full boundary validation follows authorization and precedes every
+        # connection lookup or side effect.
+        parsed = _parse_gateway_body(ExecRequest, body, "exec")
+        if job_connection_id is not None:
+            try:
+                target, conn = await self._job_connection_provider(
+                    route_name, job_connection_id
+                )
+            except JobAccessError:
+                raise web.HTTPNotFound(
+                    text=JOB_ACCESS_DENIED_MESSAGE
+                ) from None
+            except JobNotReady as exc:
+                raise web.HTTPConflict(text=str(exc)) from exc
+        else:
+            target, conn = await self._connection_provider(route_name)
         _set_audit_context(
             request, target=route_name, job_id=emitted_job_id
         )
@@ -12981,7 +12979,7 @@ class Gateway:
             # A job connection is cached per (job, generation) and shared by
             # that job's exec/SFTP/PTY; only the legacy dedicated mode is
             # one-shot.
-            if not job_scoped and target.connect_mode == "dedicated":
+            if job_connection_id is None and target.connect_mode == "dedicated":
                 await self.backend.close_connection(conn)
         return web.json_response(
             {
@@ -12996,21 +12994,17 @@ class Gateway:
     async def h_session_create(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        parsed = _parse_gateway_body(
-            SessionCreateRequest, body, "session.create"
-        )
-        name = parsed.target
-        raw_job_id = (
-            parsed.job_id
-            if parsed.job_id is not None
-            else self._query_job_id(request)
-        )
+        # Base precedence: selector gate on target, then alias/job/target
+        # authorization, then full body validation before any PTY work.
+        name = _body_required_string(body, "target")
+        raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         alias_record = None
         if self._selector_is_alias(snapshot, name) or raw_job_id:
             alias_record = self._authorized_alias_job(
                 client, name, raw_job_id
             )
+        bind_session_client = False
         if alias_record is not None:
             physical = alias_record.target
             target = self._target(physical)
@@ -13019,7 +13013,7 @@ class Gateway:
                     text="'job_id' is only valid on a Slurm job target"
                 )
             job_id: str | None = alias_record.job_id
-            token = self._session_client.set(client)
+            bind_session_client = True
         else:
             client.require_target(name)
             target = self._target(name)
@@ -13033,14 +13027,23 @@ class Gateway:
                         text=JOB_ACCESS_DENIED_MESSAGE
                     ) from None
                 job_id = record.job_id
-                token = self._session_client.set(client)
+                bind_session_client = True
             else:
                 if raw_job_id:
                     raise web.HTTPBadRequest(
                         text="'job_id' is only valid on a Slurm job target"
                     )
                 job_id = None
-                token = None
+        # Full boundary validation follows authorization and precedes every
+        # PTY/session side effect.
+        parsed = _parse_gateway_body(
+            SessionCreateRequest, body, "session.create"
+        )
+        token = (
+            self._session_client.set(client)
+            if bind_session_client
+            else None
+        )
         try:
             session = await self.sessions.create(
                 client.client_id,

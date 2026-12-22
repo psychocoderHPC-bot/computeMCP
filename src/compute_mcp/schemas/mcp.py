@@ -1176,7 +1176,7 @@ class TargetDraftRequest(ClosedRequest):
     partition: NonEmptyStr = Field(
         description="Physical source partition name."
     )
-    name: NonEmptyStr = Field(
+    name: TargetName = Field(
         description="Destination target name for the generated draft."
     )
     overrides: DraftOverrides | None = Field(
