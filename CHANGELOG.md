@@ -8,12 +8,19 @@ semantic versioning.
 
 ### Changed
 
-- Gateway request validation now rejects unknown keys on the wired closed-body
+- Gateway request validation now uses structured boundary models on the wired
   routes `/v1/targets/{target}/slurm`, draft revoke and confirm, job diagnose
-  and release with 400 `invalid_request`; clients that sent extra keys to those
-  routes now receive a validation error. Exec, session and file routes keep
-  ignoring unknown top-level keys and their documented scalar coercions, and
-  all documented and tested payloads were verified unchanged.
+  and release. Those five closed-body routes already rejected unknown keys in
+  the base commit through `_require_allowed_fields` with code `invalid_request`
+  and HTTP 400; unknown-key rejection itself existed before. The observable
+  difference for invalid requests is the `message` text, which now names the
+  offending field paths (for example `gateway.slurm: invalid request (x: Extra
+  inputs are not permitted [extra_forbidden])`), while the base messages were
+  terse strings such as `request has unknown fields` and `'max_bytes' must be
+  non-negative`; code `invalid_request` and HTTP 400 stay the same. Exec,
+  session and file routes keep ignoring unknown top-level keys and their
+  documented scalar coercions, and all documented and tested payloads were
+  verified unchanged.
 - Protected config v2 container host identity now also covers managed Docker
   jobs: the per-generation `<image-dir>/identity` directory stores a protected
   `ssh_host_ed25519_key` (`0700` directory, `0600` key, `0644` public key),

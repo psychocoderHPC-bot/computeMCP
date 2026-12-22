@@ -199,8 +199,11 @@ The strict scope has exactly two test-only suppressions:
 and `tests/test_contracts.py:28` imports the private `_GatewayScheduler` adapter
 with `# pyright: ignore[reportPrivateUsage]` for the static conformance proof.
 Each suppresses one diagnostic at a legacy or private seam the strict tests
-must cross; no `# type: ignore`, cast bypass, `model_construct` or bare `Any`
-suppression exists elsewhere in the strict scope.
+must cross. Beyond those two test-only ignores, the strict scope has no
+suppression comments, no `model_construct` and no bare `Any`. Three narrowing
+casts (`cast(Mapping[object, object], value)` at `schemas/gateway.py:162`,
+`schemas/records.py:168` and `schemas/responses.py:51`) each follow an
+`isinstance(..., Mapping)` check and do not bypass validation.
 
 The measured baseline at the base commit in `basic` mode over `src`, `scripts`,
 `tests` and `tests_live` was 173 files and 3241 errors (`reportArgumentType`
@@ -255,11 +258,14 @@ recorded per boundary in the inventory:
   validate raw arguments once at the handler top. The MCP SDK still performs
   its per-parameter lax argument pass first; the closed model is authoritative
   and the wire schema is generated from it.
-- Wired closed gateway routes reject unknown keys with 400 `invalid_request`:
-  `/v1/targets/{target}/slurm`, draft revoke and confirm, job diagnose and
-  release. This is an intentional strictness change for clients that sent
-  extra keys to those routes. Exec, session and file models are `_LegacyRequest`
-  and keep ignoring unknown top-level keys and their historical coercions.
+- Closed gateway routes (`/v1/targets/{target}/slurm`, draft revoke and
+  confirm, job diagnose and release) already rejected unknown keys in the base
+  commit with 400 `invalid_request` (`request has unknown fields`). The models
+  keep that behavior and status; the one observable difference for invalid
+  requests is that the `message` text now names the offending field paths,
+  while accepted payloads are unchanged. Exec, session and file models are
+  `_LegacyRequest` and keep ignoring unknown top-level keys and their historical
+  coercions.
 - Preserved behavior: MCP `exec` timeout accepts any finite number including 0
   and negative values; `chmod` mode is a plain string validated by
   `files.parse_mode` at the gateway (existing 502 mapping); target names use the
