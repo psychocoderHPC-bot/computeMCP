@@ -274,6 +274,75 @@ async def test_mcp_exec_omitted_timeout_uses_gateway_exec_timeout(monkeypatch):
         await gw.stop()
 
 
+async def test_exec_explicit_timeout_reaches_backend(monkeypatch):
+    gw = make_gateway()
+
+    class FakeResult:
+        exit_status = 0
+        stdout = b"container-host\n"
+        stderr = b""
+
+    seen = {}
+
+    async def fake_run(conn, command, cwd=None, timeout=None, env=None, stdin=None):
+        seen["timeout"] = timeout
+        return FakeResult()
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    monkeypatch.setattr(gw.backend, "run", fake_run)
+    monkeypatch.setattr(gw, "_connection_provider", fake_provider)
+
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/exec",
+            headers=auth("alpaka-token"),
+            json={"target": "hal", "command": "true", "timeout": 120},
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert seen["timeout"] == 120.0
+        assert set(body) == {"target", "exit_status", "stdout", "stderr"}
+        assert body["stdout"] == "container-host\n"
+    finally:
+        await client.close()
+
+
+async def test_exec_timeout_returns_502_without_partial_output(monkeypatch):
+    from compute_mcp.ssh_backend import SSHError
+
+    gw = make_gateway()
+    seen = {}
+
+    async def fake_run(conn, command, cwd=None, timeout=None, env=None, stdin=None):
+        seen["timeout"] = timeout
+        raise SSHError("remote command timed out")
+
+    async def fake_provider(name):
+        return gw.config.targets[name], object()
+
+    monkeypatch.setattr(gw.backend, "run", fake_run)
+    monkeypatch.setattr(gw, "_connection_provider", fake_provider)
+
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/exec",
+            headers=auth("alpaka-token"),
+            json={"target": "hal", "command": "sleep 999", "timeout": 5},
+        )
+        assert resp.status == 502
+        text = await resp.text()
+        assert "remote command timed out" in text
+        assert seen["timeout"] == 5.0
+        for field in ("exit_status", "stdout", "stderr"):
+            assert field not in text
+    finally:
+        await client.close()
+
+
 async def test_session_isolation_between_clients(monkeypatch):
     gw = make_gateway()
 

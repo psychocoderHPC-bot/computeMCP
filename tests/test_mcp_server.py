@@ -443,6 +443,76 @@ async def test_exec_omitted_timeout_leaves_bound_to_gateway():
     assert client.calls[-1][4] == 120.0 + EXEC_TIMEOUT_PADDING
 
 
+async def test_exec_timeout_semantics_documented_in_tool_description():
+    from compute_mcp.mcp_server import build_server
+
+    server = build_server(None)
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    description = " ".join(
+        (tools["computeMCP_exec"].description or "").lower().split()
+    )
+    for phrase in (
+        "synchronous",
+        "no async handle",
+        "server.exec_timeout",
+        "900",
+        "no tool-level upper bound",
+        "remote command timed out",
+        "http_502",
+        "partial",
+        "discarded",
+        "persistent session",
+        "computemcp_job_start",
+    ):
+        assert phrase in description, phrase
+
+    timeout_schema = tools["computeMCP_exec"].input_schema["properties"]["timeout"]
+    timeout_description = " ".join(
+        (timeout_schema.get("description") or "").lower().split()
+    )
+    for phrase in (
+        "server.exec_timeout",
+        "900",
+        "finite",
+        "no tool-level upper bound",
+        "502",
+        "remote command timed out",
+        "discarded",
+    ):
+        assert phrase in timeout_description, phrase
+
+    instructions = " ".join((server.instructions or "").lower().split())
+    for phrase in ("computemcp_exec", "900", "session"):
+        assert phrase in instructions, phrase
+
+
+async def test_exec_timeout_error_maps_to_documented_mcp_error():
+    from compute_mcp.mcp_server import GatewayRequestError, build_server
+
+    class TimedOutClient(RecordingClient):
+        async def request(self, method, path, *, json=None, params=None, timeout=None):
+            raise GatewayRequestError(
+                method, path, 502, "remote command timed out"
+            )
+
+    server = build_server(TimedOutClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_exec",
+            {"target": "hal", "command": "sleep 999", "timeout": 5},
+        )
+    text = str(excinfo.value)
+    assert "http_502" in text, text
+    assert "remote command timed out" in text, text
+    assert "exit_status" not in text, text
+    assert "stdout" not in text, text
+    assert "stderr" not in text, text
+    start = text.find("{")
+    assert start >= 0, text
+    payload = json.loads(text[start:])
+    assert payload == {"code": "http_502", "message": "remote command timed out"}
+
+
 async def test_session_create_and_file_tools_forward_job_id():
     from compute_mcp.mcp_server import build_server
 

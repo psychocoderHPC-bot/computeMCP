@@ -1271,6 +1271,36 @@ def _removed_v1_support_hits(text: str) -> list[str]:
     return hits
 
 
+def test_exec_timeout_contract_documented_in_skill_and_readme():
+    common = (
+        "server.exec_timeout",
+        "900",
+        "no tool-level upper bound",
+        "remote command timed out",
+        "partial",
+        "discarded",
+        "persistent session",
+    )
+    for rel in (
+        "README.md",
+        "skills/computeMCP/SKILL.md",
+        "docs/configuration.md",
+    ):
+        text = _normalized_lower(REPO / rel)
+        for phrase in common:
+            assert phrase in text, f"{rel} omits {phrase}"
+    for rel in ("README.md", "skills/computeMCP/SKILL.md"):
+        text = _normalized_lower(REPO / rel)
+        for phrase in (
+            "synchronous",
+            "no async handle",
+            "http_502",
+            "computemcp_session_create",
+            "computemcp_job_start",
+        ):
+            assert phrase in text, f"{rel} omits {phrase}"
+
+
 def test_docs_do_not_advertise_removed_v1_legacy_support():
     # The scan must catch positive advertising, not reject negative or
     # warning statements that say the removed form is rejected.

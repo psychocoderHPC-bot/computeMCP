@@ -865,6 +865,31 @@ computeMCP_exec(target="myTargetHost", command="make -j", cwd="/work/proj",
 computeMCP_exec(target="myTargetHost", command="wc -l", stdin="a\nb\nc\n")
 ```
 
+### Exec timeout and long-running limits
+
+`computeMCP_exec` is synchronous: it returns only when the command exits or
+the timeout fires, and it has no async handle. On normal completion it returns
+`exit_status`, `stdout` and `stderr` (a non-zero exit status is still a normal
+result). `timeout` is in seconds:
+
+- omitted: the gateway applies `server.exec_timeout` (default `900` s);
+- explicit: any finite number, with no tool-level upper bound; bools, numeric
+  strings and non-finite values are rejected; `0` or a negative value expires
+  immediately;
+- the MCP client waits up to `timeout + 30` s for an explicit timeout.
+
+When the timeout fires, the gateway cancels the wait and returns HTTP 502
+`remote command timed out` (MCP error code `http_502`); partial `stdout` and
+`stderr` are discarded, no `exit_status` is returned, and there is no handle
+to resume or reattach. Do not rely on the remote process being killed.
+
+Use `computeMCP_exec` only for short commands that finish comfortably within
+the timeout. For anything that may run for minutes (full test suites, long
+builds, debuggers, servers) or where you need output before completion, use a
+persistent session (`computeMCP_session_create`/`write`/`read`/`close`) or,
+on Slurm targets, start and wait on a job (`computeMCP_job_start`/
+`computeMCP_job_wait`) and address it with `job_id`.
+
 ### Non-TTY stdin can block stdin-reading CLIs
 
 `opencode run ...` launched through `computeMCP_exec` can hang right after
@@ -1071,7 +1096,7 @@ writable sandboxes are upgraded in place by `configure`.
 | --- | --- |
 | `computeMCP_targets()` | List available systems + `sharing`/`node_info`/`agent` (do this first) |
 | `computeMCP_status(target)` | State/route/clients/`sharing`/`node_info`/`agent`/errors for one system |
-| `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command |
+| `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command (synchronous; default 900 s timeout; partial output discarded on timeout; use sessions for multi-minute work) |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime, config v2 queue-local environment and private headless/workspace fields; response adds readiness booleans and, for multi-node, `multi_node_scope` |
 | `computeMCP_job_logs(job_id, stream="both")` | Bounded, sanitized Slurm stdout/stderr and result summary for a headless job; safe unavailable code when logs are not created yet |
 | `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets and v2 `queue_limits` additively; never reserves, opens or submits |
@@ -1185,7 +1210,7 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
 - Call `computeMCP_targets()` first; use only returned target names.
 - All `computeMCP_*` operations run inside the **remote development container**,
   not on the host and not on the gateway.
-- Use `computeMCP_exec` for short commands; sessions for anything long-running.
+- Use `computeMCP_exec` for short commands; sessions or Slurm jobs for anything multi-minute/long-running.
 - Use multiple sessions on the same target for parallelism.
 - On a job-enabled Slurm target, keep every `job_id`. Omit `job_id` only for
   the current shared job.

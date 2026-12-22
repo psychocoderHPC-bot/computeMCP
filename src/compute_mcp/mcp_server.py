@@ -882,10 +882,11 @@ def build_server(client: GatewayClient) -> MCPServer:
             "Call computeMCP_targets FIRST to discover machines; use only target "
             "names it returns. All operations run inside the remote development "
             "container, never on the gateway or compute host. Use computeMCP_exec "
-            "for short commands and persistent computeMCP_session_* tools for "
-            "builds, tests, debuggers or other long-running commands. Multiple "
-            "sessions on the same target run concurrently, so use a second "
-            "session to inspect a running build. Targets may carry `node_info`, "
+            "for short commands (synchronous, default 900 s timeout, partial output "
+            "discarded on timeout); use persistent computeMCP_session_* tools for "
+            "builds, tests, debuggers, anything multi-minute or other long-running "
+            "commands. Multiple sessions on the same target run concurrently, so "
+            "use a second session to inspect a running build. Targets may carry `node_info`, "
             "a free-form list of operator hints about the system, empty when "
             "unset. Targets may also carry `agent`, an ordered list of remote AI "
             "agents (each `{agent, model}`) the target can delegate to; the list "
@@ -1001,18 +1002,33 @@ def build_server(client: GatewayClient) -> MCPServer:
         stdin: str | None = None,
         job_id: str | None = None,
     ) -> dict:
-        """Run a non-interactive command inside a remote development container.
+        """Run a short non-interactive command inside a remote development container.
 
-        Returns exit_status, stdout and stderr.
+        The call is synchronous: it returns only after the command finishes or
+        the timeout expires, and it has no async handle. On completion it
+        returns `exit_status`, `stdout` and `stderr` (a non-zero exit status is
+        still a normal result). For commands expected to take minutes (full
+        test suites, long builds, debuggers, servers), use persistent session
+        tools (`computeMCP_session_*`) instead, or start and wait on a Slurm
+        job with `computeMCP_job_start`/`computeMCP_job_wait`.
 
         - `cwd`: working directory inside the container.
         - `env`: extra environment variables (e.g. module/CUDA/OMP settings).
           These are exported in the remote shell, so they work even when the
           container sshd does not accept env (AcceptEnv).
         - `stdin`: text piped to the command's standard input.
-        - `timeout`: seconds; omit it to use the gateway's configured
-          `server.exec_timeout` default. Use persistent sessions for
-          long-running commands.
+        - `timeout`: seconds. Omit it to use the gateway's configured
+          `server.exec_timeout` default (900 s out of the box). An explicit
+          value may be any finite number of seconds; there is no tool-level
+          upper bound, and bools, numeric strings and non-finite values are
+          rejected. Zero or negative values expire immediately. When the
+          timeout fires, the gateway returns HTTP 502 (`remote command timed
+          out`) and the MCP tool raises an error with code `http_502` and that
+          message; partial `stdout`/`stderr` is discarded, no `exit_status` is
+          returned, and the command has no resumable handle. For an explicit
+          timeout the MCP client waits up to `timeout + 30` seconds for the
+          gateway result. Anything needing longer or incremental output must
+          run in a persistent session.
         - `job_id`: select a specific shared or own job; omit it to use the
           target's current shared job.
         """
@@ -1034,7 +1050,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             payload["env"] = request.env
         if request.stdin is not None:
             payload["stdin"] = request.stdin
-        return await client.request(
+        return await _request_structured(
+            client,
             "POST",
             "/v1/exec",
             json=payload,

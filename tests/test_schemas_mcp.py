@@ -372,6 +372,27 @@ def test_resource_ranges_and_finite_timeouts() -> None:
         "command": "true",
         "timeout": -1,
     }).timeout == -1.0
+    assert ExecRequest.model_validate({
+        "target": "rosi",
+        "command": "true",
+        "timeout": 100000,
+    }).timeout == 100000.0
+    exec_schema = _schema(ExecRequest)
+    properties = _object_mapping(exec_schema.get("properties"))
+    timeout_schema = _object_mapping(properties.get("timeout"))
+    description = timeout_schema.get("description")
+    assert isinstance(description, str)
+    normalized = " ".join(description.lower().split())
+    for phrase in (
+        "server.exec_timeout",
+        "900",
+        "finite",
+        "no tool-level upper bound",
+        "502",
+        "remote command timed out",
+        "discarded",
+    ):
+        assert phrase in normalized, phrase
     _invalid(ExecRequest, {
         "target": "rosi",
         "command": "true",
@@ -1242,7 +1263,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "path": "/work/notes.txt",
                 "content": "hello\n",
             },
-            "skills/computeMCP/SKILL.md:933",
+            "skills/computeMCP/SKILL.md:958",
         ),
         (
             FileDownloadRequest,
@@ -1251,7 +1272,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "remote_path": "/work/results.dat",
                 "local_path": "/tmp/results.dat",
             },
-            "skills/computeMCP/SKILL.md:943",
+            "skills/computeMCP/SKILL.md:968",
         ),
         (
             JobPreviewRequest,
