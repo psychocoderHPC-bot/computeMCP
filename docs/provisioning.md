@@ -284,10 +284,15 @@ diagnostic. The helper exposes typed `DATA_PROBE` (pure-Python route-node
 directory observation without shell interpolation) and `DATA_ACTIVATE`
 (atomic mode-0600 one-use activation decision write); `SUBMIT` carries an
 additive `data_mounts` plan only when nonempty and supported, the provisioning
-helper writes protected `<job_state_dir>/data-plan.json` before `sbatch`, and
-`computemcp-job.sh` runs the compute-node activation gate before any container
-or user command (see the bundle README's data-directory section for the
-source/destination checks and argv encoding). An
+helper validates the plan and writes protected `<job_state_dir>/data-plan.json`
+before `sbatch` (private digest includes full mount specs; shared digest uses
+client-independent mount facts plus audience, with per-client grant
+IDs/revisions as separate audience evidence), and `computemcp-job.sh` runs the
+compute-node activation gate before any container or user command. The gate
+validates the helper-written plan shape, sources and digest; a nonempty data
+job with a missing, malformed, tampered or digest-mismatched plan file fails
+closed, while an empty selection keeps baseline startup (see the bundle README's
+data-directory section for source/destination checks and argv encoding). An
 explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
 widens it. A helper without parser v5 or `job_name_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries

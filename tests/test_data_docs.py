@@ -564,6 +564,126 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             assert phrase in lower, f"{path.relative_to(REPO)} omits {phrase!r}"
 
 
+def test_documented_protected_destinations_match_code() -> None:
+    from compute_mcp.data_paths import default_protected_destinations
+
+    protected = set(default_protected_destinations())
+    assert "/computemcp-runtime" in protected
+    assert "/libx32" in protected
+    for path in (
+        README,
+        DOCS / "slurm-managed-queues.md",
+        DOCS / "configuration.md",
+        DOCS / "operations.md",
+        SKILL,
+    ):
+        text = path.read_text(encoding="utf-8")
+        for root in sorted(protected):
+            assert root in text, f"{path.relative_to(REPO)} omits protected destination {root}"
+
+
+def test_documented_data_error_codes_match_known_vocabulary() -> None:
+    from compute_mcp.data_access import STATUS_BY_CODE
+    from compute_mcp.schemas.responses import GATEWAY_ERROR_CODES
+
+    managed = re.sub(
+        r"\s+",
+        " ",
+        (DOCS / "slurm-managed-queues.md").read_text(encoding="utf-8").lower(),
+    )
+    readme = re.sub(r"\s+", " ", README.read_text(encoding="utf-8").lower())
+    documented = {
+        "data_not_found",
+        "data_access_denied",
+        "data_grant_revoked",
+        "data_source_missing",
+        "data_source_not_directory",
+        "data_source_changed",
+        "data_source_unavailable",
+        "data_source_protected",
+        "data_source_invalid",
+        "mount_path_conflict",
+        "shared_data_access_conflict",
+        "data_activation_timeout",
+        "data_capability_missing",
+        "request_state_conflict",
+        "route_required",
+        "invalid_regex",
+        "invalid_cursor",
+        "state_corrupt",
+        "rate_limited",
+    }
+    known = set(GATEWAY_ERROR_CODES) | set(STATUS_BY_CODE)
+    assert documented <= known, sorted(documented - known)
+    assert "invalid_cursor" in GATEWAY_ERROR_CODES
+    assert "`invalid_cursor`" in managed
+    assert "`invalid_cursor`" in readme
+    assert "`rate_limited` (422" in managed
+    assert "`rate_limited` (422" in readme
+
+
+def test_data_docs_cover_review_contract_points() -> None:
+    expected = {
+        SKILL: (
+            "current reader accepts schema 3, 4, 5 and 6",
+            "older readers reject newer schemas including schema 6 fail closed",
+            "shared previews and job metadata expose your own grant ids",
+            "preview is offline: it opens no route",
+            "research subdirectory under a home",
+            "client-independent mount facts",
+            "missing, malformed or digest-mismatched plan file fails closed",
+        ),
+        README: (
+            "current durable job records accept schema versions 3, 4, 5 and 6",
+            "client-independent facts only",
+            "preview is strictly offline",
+            "shared preview projects the caller's own grant ids",
+            "research subdirectory beneath a home is valid",
+            "missing, malformed or digest-mismatched plan file fails closed",
+            "older readers reject schema 5/6 fail closed",
+        ),
+        DOCS / "slurm-managed-queues.md": (
+            "preview is offline and reports availability `unchecked`",
+            "shared preview and job status/list/diagnose/start metadata expose the caller's own grant ids",
+            "whole-home grant roots and ancestors containing the configured target host home",
+            "research subdirectory beneath a home is valid",
+            "client-independent facts only",
+            "missing, malformed, tampered or digest-mismatched plan contents fail closed",
+            "older readers reject newer schema 5/6 records fail closed",
+        ),
+        DOCS / "config-v2.md": (
+            "preview is strictly offline",
+            "caller-specific grant ids",
+            "client-independent mount facts",
+            "missing, malformed or digest-mismatched",
+            "research subdirectories under a home are valid",
+        ),
+        DOCS / "operations.md": (
+            "preview is offline",
+            "caller's grant ids",
+            "client-independent mount facts",
+            "helper validates the plan digest",
+            "research subdirectories under a home are valid",
+        ),
+        DOCS / "architecture.md": (
+            "previews are offline and shared preview projects caller-specific grant ids",
+            "previews are offline",
+            "private plan digests include full mount specs",
+            "client-independent mount facts",
+            "missing, malformed, tampered or digest-mismatched",
+            "research subdirectories under a home are valid",
+        ),
+    }
+    for path, phrases in expected.items():
+        text = re.sub(
+            r"\s+",
+            " ",
+            path.read_text(encoding="utf-8").lower(),
+        )
+        for phrase in phrases:
+            assert phrase in text, f"{path.relative_to(REPO)} omits {phrase!r}"
+
+
 def test_docs_do_not_claim_raw_native_slurm_submission_for_shim() -> None:
     from compute_mcp.slurm_cli import _forbidden_command
 

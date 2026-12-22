@@ -1363,9 +1363,10 @@ preview/submit (there is no `--preset` flag); aliases are denied on shared,
 test, inspection, draft, connect/open/refresh/stop and admin commands. Other
 v2-aware selectors: `target-sbatch-test --environment`,
 `target-draft --environment`, `slurm-inspect --environment` and
-`job-diagnose --environment` (schema-3/schema-4 records; schema-4 alias
-diagnosis requires current direct visibility or an active preset grant, and
-revoked/no-grant callers receive the hidden 404). The `job-wait` timeout is
+`job-diagnose --environment` (schema-3/schema-4 records remain readable and
+the current reader also matches schema 5/6; schema-4 alias diagnosis requires
+current direct visibility or an active preset grant, and revoked/no-grant
+callers receive the hidden 404). The `job-wait` timeout is
 finite 0..86400 seconds (default 30; subcommand overrides global).
 
 `job-release` is an admin/operator-only command for a proven-unsent or
@@ -1824,7 +1825,7 @@ New `computeMCP-gatewayctl` commands:
 | `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, v2 `--environment`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
 | `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
 | `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
-| `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
+| `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
 | `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for a non-unsent `submission_unknown`; refuses scheduler ids and runs a fresh binding check. |
 | `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
 | `installer-preview` / `installer-apply` | Local offline install; `--fragment`, `--target`, `--include-entry`, `--expected-revision`, `--expected-digest`; apply also requires `--confirm-digest`; optional `--redacted`. |
@@ -1906,10 +1907,21 @@ Data-directory tools and fields are additive to the managed surface:
 `computeMCP_job_start` and `computeMCP_job_preview` for both private
 (interactive/headless) and shared jobs. Job responses and previews add
 bounded `data_handles`/`data_mounts` metadata with handle, grant ID, native and
-mount path, mode, revisions and availability. Data requests are closed-schema
-and validated at the MCP boundary; no raw mount path, mount option or mode
-override is accepted in a job request, and `computeMCP-slurm` remains
-read-only with no data-handle option. Operators use the `data-*` gatewayctl
+mount path, mode, revisions and availability. Preview is offline (no route,
+helper contact or filesystem probe) and shared preview exposes caller-specific
+grant IDs, never another participant's. Approval rejects `/`, protected
+credential/control/state/bundle/image/writable/identity storage, whole-home
+roots/ancestors containing the configured target host home
+(`container.host_home`) and credential/control components, while allowing
+research subdirectories under a home that do not expose protected credentials
+or contradict a home/workspace bind; protected
+destinations include `/computemcp`, `/computemcp/workspace`,
+`/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
+`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,
+`/boot`, `/var`, `/opt`, `/root`, managed homes and workspace. Data requests
+are closed-schema and validated at the MCP boundary; no raw mount path, mount
+option or mode override is accepted in a job request, and `computeMCP-slurm`
+remains read-only with no data-handle option. Operators use the `data-*` gatewayctl
 commands and `/v1/data/*` routes documented in
 [slurm-managed-queues.md](slurm-managed-queues.md#56-operator-approved-data-directories-and-job-mounts).
 
@@ -1963,7 +1975,7 @@ native normalization; different values or unsupported precision fail with
 draft, connect/open/refresh/stop, provisioning, enrollment and admin surfaces.
 Preview adds `selector`, `physical_target`, `preset`, `preset_locks`,
 binding/lock digests and budgets/`preset_slots`; discovery lists only granted
-aliases. Alias jobs are durable schema-4 records with stored selector/binding
+aliases. Alias jobs are durable schema-4 or newer records with stored selector/binding
 identity, and job-scoped alias operations require an explicit matching job id.
 Deploy the new gateway before installing preset tables; writers preserve or
 explicitly reject them, drafts deny alias selectors, and installer fragments

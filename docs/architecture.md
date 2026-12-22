@@ -78,7 +78,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   falls back to the physical target. Private preview and submit authorize an
   alias selector before body parsing, so an ungranted alias with a malformed
   body returns the same non-enumerating 404 as an unknown target. Preset slot
-  usage counts only schema-4 records on the planned physical target. Queue
+  usage counts schema 4, 5 and 6 records on the planned physical target. Queue
   `limits` remain ceilings derived
   from node shape (omission tracks hardware, explicit equal value pins;
   flat/sibling forms rejected; preview carries frozen `queue_limits`), and
@@ -90,11 +90,17 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   schemas, locking and recoverable transactions; resource handles are
   selection tokens, not credentials, and data grants never grant queue,
   target or environment access. Sources must be canonical absolute
-  directories verified over an open authenticated route; protected
-  control/state/identity paths and container destinations/homes/workspaces
-  are rejected; `ro` is enforced by the runtime bind (Docker `readonly`,
-  Apptainer `:ro`), not only API checks; no implicit mounts or raw mount flags
-  exist. Shared selection requires the non-admin shared-use audience
+  directories verified over an open authenticated route; `/`, protected
+  control/state/identity/credential paths, whole-home roots/ancestors
+  containing the configured target host home and sources exposing protected
+  credentials are rejected, while research
+  subdirectories under a home are valid when they do not expose protected
+  credentials or contradict a managed home/workspace bind; protected
+  container destinations include `/computemcp-runtime` and `/libx32` alongside
+  the standard system/workspace/home roots; `ro` is enforced by the runtime
+  bind (Docker `readonly`, Apptainer `:ro`), not only API checks; no implicit
+  mounts or raw mount flags exist. Previews are offline and shared preview
+  projects caller-specific grant IDs. Shared selection requires the non-admin shared-use audience
   intersection and exact reuse matching with a per-client explicit attach
   ledger; compute-node startup waits for a one-use gateway activation decision
   bound to job/deployment/nonce/plan digest through helper capability
@@ -572,7 +578,7 @@ under the guard; durable locks use a persistent flock guard with token/inode
 fencing, publish atomically with a guarded fallback, and treat a live same-host
 pid as authoritative after lease expiry. Schema >= 3 records require matching
 legacy internal correlation_token/scheduler_binding identity (new records derive
-both from the job-name token), schema-4 records require stored preset
+both from the job-name token), schema-4+ preset records require stored preset
 target/deployment identity metadata, and capability gates fail closed with
 `stale_policy` when a reload removed the target. Refresh and stop re-read the
 target and re-check the route-control (route_control/route-only) gate under
@@ -788,8 +794,11 @@ Data-directory access is a separate explicit flow from job/queue policy:
    sorted unique; omitted/empty = none) before scheduler work/reservation,
    build an immutable mount plan (`data_mounts`, revisions, effective modes,
    `audience`, `audience_grants` evidence, `sha256:<64hex>` digest) that
-   participates in submission idempotency and deployment fingerprints, and
-   persist schema-6 job record fields (`data_handles`, `data_mounts`,
+   participates in submission idempotency and deployment fingerprints. Private
+   plan digests include full mount specs (grant identity/revision); shared
+   digests use client-independent mount facts plus frozen audience, keeping
+   per-client grant IDs/revisions as separate audience evidence, and persist
+   schema-6 job record fields (`data_handles`, `data_mounts`,
    `data_audience`, `data_audience_grants`, `data_plan_digest`,
    `data_attached_clients`, `data_activated_at`). Shared
    selections require compatible active grants for every eligible non-admin
@@ -797,11 +806,15 @@ Data-directory access is a separate explicit flow from job/queue policy:
    only if all have `rw`, else `ro`, and reuse requires exactly matching
    mounts. Jobless shared access requires a recorded per-client
    selection/attach for that exact deployment.
-3. The login helper writes `<job_state_dir>/data-plan.json` (mode 0600) only
-   when the plan is nonempty. On the allocated compute node,
-   `computemcp-job.sh` validates the plan, sources and trusted ancestry before
-   any runtime/user command, writes `data-activation-request.json` with job
-   ID, deployment generation, nonce and plan digest, and polls
+3. The login helper validates the plan and writes
+   `<job_state_dir>/data-plan.json` (mode 0600) only when the plan is
+   nonempty; an empty selection keeps baseline startup. A nonempty data job
+   requires that plan file and fails closed before any container/user command
+   when it is missing, malformed, tampered or digest-mismatched. On the
+   allocated compute node, `computemcp-job.sh` validates the plan shape, digest,
+   sources and trusted ancestry before any runtime/user command, writes
+   `data-activation-request.json` with job ID, deployment generation, nonce and
+   plan digest, and polls
    `data-activation-decision.json`. The gateway observes the request through
    typed `OBSERVE`, rechecks current grants and shared audience, persists a
    one-use decision (60 s validity window, serialized with grant mutation) and
@@ -867,9 +880,8 @@ owner bucket and shared flag. Canonical records use schema 3 and add
 and requested/omitted selectors. Schema-6 records add frozen explicit data-mount selection (`data_handles`,
 `data_mounts`), shared `data_audience`/`data_audience_grants`,
 `data_plan_digest`, per-client `data_attached_clients` attach ledger and
-`data_activated_at`; schema 3/4/5
-records remain readable with empty data, and old readers reject schema 6 fail
-closed. Schema-4 records for locked-preset alias jobs
+`data_activated_at`; schema 3/4/5 records remain readable with empty data,
+and older readers reject newer schema versions including schema 6 fail closed. Schema-4 records for locked-preset alias jobs
 add `selector`, `preset_alias`, `preset_binding_digest`, `preset_lock_digest`
 and `preset_parent_chain` while keeping the physical target and resource keys.
 Additive lifecycle fields include `revision`
@@ -1038,7 +1050,7 @@ streaming upload, reload, malformed-config safety), the enrollment flow
 update, and end-to-end `computeMCP-handshake` against a live gateway), plus
 provisioning-bridge and SSH-backend unit tests. Policy and lifecycle suites
 cover policy resolution and rendering, nested queue limits, locked presets and
-schema-4 jobs, pool admission and crash recovery, typed helper and mux protocol
+schema 4/5/6 jobs, pool admission and crash recovery, typed helper and mux protocol
 version 3, parser v5 row/partition/node-state/GRES projections, scoped
 inspection, drafts and installer artifacts, CLI/MCP/shim parity and
 documentation contracts. Config v2 suites cover queue-local

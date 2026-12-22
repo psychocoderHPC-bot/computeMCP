@@ -478,6 +478,24 @@ Revocation and release behavior:
   before upgrade have no data mounts; old helpers lack capability
   `data_mounts_v1` and reject nonempty mount plans.
 
+Approval validates source and destination against protected roots and managed
+homes: `/`, credential/control/state/bundle/image/writable/identity storage,
+whole-home roots/ancestors containing the configured target host home
+(`container.host_home`) and credential/control components are rejected, while
+research subdirectories under a home are valid
+when they do not expose protected credentials or contradict a read-write
+home/workspace bind (`ro` over a `rw` bind is rejected). Protected container
+destinations include `/computemcp`, `/computemcp/workspace`,
+`/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
+`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,
+`/boot`, `/var`, `/opt`, `/root`, managed homes and workspace. Preview is
+offline (no route/helper/filesystem probe) and shared preview exposes only the
+caller's grant IDs. Private plan digests include grant identity/revision;
+shared plan digests use client-independent mount facts plus frozen audience,
+with per-client grants in `audience_grants` evidence; the helper validates the
+plan digest and fails a nonempty data job closed when `data-plan.json` is
+missing, malformed or mismatched.
+
 For job selection, `target-sbatch TARGET` and `target-shared TARGET` accept
 repeatable `--data-handle HANDLE` (including with `--dry-run`). Handles are
 normalized to sorted unique order, bounded to 32 per job, and omitted/empty
@@ -702,7 +720,7 @@ usage permits. Private target, queue, environment and preset alias slot counters
 apply only to private jobs; a full private slot set never blocks shared
 creation, which remains gated by the shared-use/shared-create grants, positive
 allowances and the pool/partition/client resource charge. Preset slot usage
-counts only schema-4 records whose stored physical target matches the planned
+counts schema 4, 5 and 6 records whose stored physical target matches the planned
 target, so a retargeted alias keeps old-target jobs on the old physical target
 and schema-3 records do not consume alias slots. Preview quota fails closed on
 an active-but-uncharged record (`state_inconsistent`) or a pool member record
@@ -1264,7 +1282,7 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
 - Preview and discovery: alias preview responses add additive `selector`,
   `physical_target`, `preset`, `preset_locks`, `preset_binding_digest`,
   `preset_lock_digest` and `budgets`/`preset_slots`; physical response fields
-  stay stable. Preset slot usage counts only schema-4 records on the planned
+  stay stable. Preset slot usage counts schema 4, 5 and 6 records on the planned
   physical target, matching the jobs usage report. Preview quota fails closed
   on an active-but-uncharged record (`state_inconsistent`) and on a pool member
   record with a mismatched `pool_id` (pool unavailable). Discovery,
@@ -1274,23 +1292,23 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   queue; anchor-only and alias-only clients advertise `preview`/`submit` when
   granted but no inspection. Capability gates return `stale_policy` when a
   reload removed the target.
-- Jobs and rollout: alias jobs are durable schema-4 records storing selector,
+- Jobs and rollout: alias jobs are durable schema-4 or newer records storing selector,
   alias, binding/lock digests and parent chain; `target` remains physical for
   routes/scheduler/trust/home/quota keys. Job visibility and refresh use the
   stored identity, so the owner keeps access after retargeting or grant
   revocation and sibling-target masquerading jobs are denied. Owner cleanup
   works regardless of the current alias target; administrator cleanup uses the
   stored old physical target identity under the explicit admin identity.
-  Alias slot counters are keyed by physical target and count schema-4 records
+  Alias slot counters are keyed by physical target and count schema 4, 5 and 6 records
   only, so old-target jobs do not consume a retargeted alias grant and unsent
   old-target intents fail dispatch authorization. Schema >= 3 records fail load
   when legacy internal `correlation_token` or
-  `scheduler_binding` is missing/blank/mismatched; schema-4 records fail load
+  `scheduler_binding` is missing/blank/mismatched; schema-4+ preset records fail load
   when `requested_selectors.target` or deployment identity target,
   deployment_id, queue, environment or partition metadata is missing or
   inconsistent. Deploy the new gateway before installing preset tables; older
   strict parsers reject new root/client preset tables and old readers reject
-  schema-4 records fail closed. Config writers, pin/append paths and installer
+  schema-4+ preset records fail closed. Config writers, pin/append paths and installer
   preserve preset tables or fail explicitly; drafts deny alias selectors and
   target fragments with preset tables. Setup can render optional preset
   definitions/client grants.
@@ -1411,7 +1429,7 @@ Config v2 rollback keeps the same discipline and additionally never deletes
 deployment directories, client homes or image generations referenced by
 running jobs, never restores a stale quota snapshot (or incomplete-scan zero
 usage) over live allocations, requires compatible clients/helpers for
-surviving schema-3 and schema-4 canonical records, and fails closed on prior
+surviving schema-3/4/5/6 canonical records, and fails closed on prior
 frozen deployment identities that lack `container.host_home` or target
 `clean_home` (drain the old shared job before rotating those settings; no
 migration rewrites them). A pending-trust adoption
@@ -1421,7 +1439,7 @@ never restore a shared host key into a writable layer (disable fakeroot if
 protected identity storage is unavailable). Keep the previous configuration
 active until the cutover is validated explicitly. Deploy the new gateway before
 installing nested `limits` or preset tables; old strict parsers reject those
-keys and old readers reject schema-4 records fail closed, so drain or finish
+keys and old readers reject schema-4+ preset records fail closed, so drain or finish
 affected records before downgrade and never rewrite schema 4 or redirect an
 alias job to a direct target. Parser v5 requires a bundle
 redeploy and old v3 helper output fails closed. Full v2 steps are in
@@ -1486,7 +1504,7 @@ plaintext token in the tokens file).
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; timeout is finite in 0..86400 seconds (default 30; subcommand `--timeout` overrides global), and the job stays intact |
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
 | `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, uses the admin identity's full target/queue/environment access (all configured targets; no access-tree entry required) and runs a fresh binding check |
-| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match the schema-3 or schema-4 record; an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
+| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match a readable record (schema-3 or schema-4 records remain supported, and schema-3 and schema-4 records plus schema 5/6 are readable); an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
 | `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
@@ -2125,7 +2143,7 @@ passed in the `{target}` path for private preview/submit only; alias preview
 adds `selector`, `physical_target`, `preset`, `preset_locks`,
 `preset_binding_digest`, `preset_lock_digest` and `budgets`/`preset_slots`,
 and authorized v2 previews add `queue_limits` from the frozen profile. Preset
-slot usage counts only schema-4 records on the planned physical target. Private
+slot usage counts schema 4, 5 and 6 records on the planned physical target. Private
 preview and submit authorize the alias selector before body parsing, so an
 ungranted alias with a malformed body returns the same 404 as an unknown
 target while an authorized alias returns 400 on a malformed body. Aliases

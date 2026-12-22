@@ -823,7 +823,11 @@ Rules:
   Omitting it never selects your only private job. A `job_id` is valid only on
   a job-enabled Slurm target; a non-Slurm target rejects it with `400`
   `'job_id' is only valid on a Slurm job target` rather than silently using its
-  container. Durable job records are schema 3/4 only; older schemas fail closed. On session operations, a supplied `job_id` must match the
+  container. Older v2-only docs described durable job records as schema 3/4
+  only; the current reader accepts schema 3, 4, 5 and 6 (schema 5 adds
+  headless/workspace fields, schema 6 adds explicit data-mount selection and
+  shared attach state). Schema 1/2 records fail closed, and older readers
+  reject newer schemas including schema 6 fail closed. On session operations, a supplied `job_id` must match the
   session's job; `computeMCP_sessions(..., job_id=...)` filters the list.
   Every session/PTY operation resolves the live client/config snapshot and
   revalidates current target and queue grants (and job ownership/target for
@@ -897,19 +901,47 @@ is a conflict), and reuse requires exactly matching normalized mounts and plan;
 choose a private job if that policy cannot be met. Never omit or alter handles
 to bypass a shared-profile conflict; the gateway returns
 `shared_profile_conflict`/`shared_data_access_conflict` and never remounts a
-running shared container.
+running shared container. Shared previews and job metadata expose your own
+grant IDs, never another client's grant identity; operator diagnostics may
+show full audience evidence.
+
+Approval source validation accepts a research subdirectory under a home when
+it does not expose protected credentials or control paths. Whole-home grant
+roots, ancestors containing the configured target host home
+(`container.host_home`), and sources containing or under protected
+credential/control components (for example `.ssh`, `.gnupg`, `tokens.toml`)
+are rejected. Protected destinations include `/computemcp`,
+`/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
+`/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
+`/lib32`, `/libx32`, `/run`, `/tmp`, `/boot`, `/var`, `/opt`, `/root` and the
+actual managed home(s)/workspace; destination collisions reject instead of
+relocating. Approval and job selection reject duplicate or overlapping
+destinations and contradictory overlapping source modes, including overlap
+with the target's read-write home/workspace binds (`ro` over a `rw` bind is
+rejected).
 
 Use returned container mount paths inside commands, `cwd` and file operations.
 Do not assume they equal native paths; `computeMCP_data_list` and
 `computeMCP_data_resolve` show both native and container paths. A read-only
 grant is mounted read-only and is not writable; `ro` prevents writes through
 that mount rather than preventing external writers, and grants reference
-mutable live directories, not snapshots. Preview is offline and does not prove
-a directory exists on the allocated node; job startup rechecks current grants
-and actual storage availability on the compute node before any user command or
-container starts. A source that disappears, changes identity or becomes
-unreadable fails startup closed; computeMCP never auto-creates a missing source
-directory.
+mutable live directories, not snapshots. Preview is offline: it opens no
+route, contacts no helper and probes no filesystem, reports availability
+`unchecked`, and does not prove a directory exists on the allocated node.
+Helper capability and actual source checks happen at submission and job
+startup; startup rechecks current grants and actual storage availability on
+the compute node before any user command or container starts. A source that
+disappears, changes identity or becomes unreadable fails startup closed;
+computeMCP never auto-creates a missing source directory.
+
+With a nonempty selection, the helper validates and writes `data-plan.json`
+before `sbatch`, and the compute-node gate validates the plan shape and digest
+against the actual plan contents. Private plan digests include grant
+identity/revision; shared plan digests use client-independent mount facts plus
+the frozen audience, while per-client grant IDs/revisions stay separate
+audience evidence. A nonempty data job with a missing, malformed or
+digest-mismatched plan file fails closed before any container or user command;
+an empty selection has no plan file and keeps baseline startup.
 
 Mount selections cannot be changed in a running container. Request a new
 job/container only with the intended resource authorization; do not stop a
