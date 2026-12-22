@@ -70,6 +70,161 @@ async def make_client(gateway):
     return client
 
 
+def _live_shape_two_target_gateway(tmp_path):
+    """Gateway matching the measured live two-target discovery shape.
+
+    The 2026-12-22 live call returned 2443 characters of compact JSON for hal
+    (connected, with resolved allocation plan bookkeeping plus usage and
+    rights) and rosi (multi-job queue target with gpu-h100/gpu-v100 usage and
+    rights). This fixture reconstructs the same structural fields with
+    synthetic timestamps, routes and loopback ports; the unpatched gateway
+    response is 2443 B compact full and 196 B compact minimal (~12.5x).
+    """
+    from datetime import datetime, timezone
+    from types import MappingProxyType
+
+    from compute_mcp.allocation import plan_summary
+    from compute_mcp.config import (
+        BundleConfig,
+        ContainerConfig,
+        SlurmConfig,
+        SlurmStageConfig,
+    )
+    from compute_mcp.slurm_policy import (
+        AllocationConfig,
+        Association,
+        ClientSlurmPolicy,
+        InspectionPolicy,
+        NodeShape,
+        QueueAccess,
+        QueueEnvironment,
+        QueueProfile,
+        QueueProvisionEnv,
+        TargetAccess,
+        TargetSlurmPolicy,
+    )
+
+    def queue_profile(name):
+        return QueueProfile(
+            name=name,
+            partition=name,
+            association=Association(
+                account=None,
+                use_site_account=True,
+                qos=None,
+                use_site_qos=True,
+            ),
+            node=NodeShape(cpus=8, gpus=1, memory_mib=16000),
+            allocation=AllocationConfig(single_node="gpu-proportional"),
+            stages={},
+            max_nodes=2,
+            max_gpus_per_node=1,
+            max_cpus_per_node=8,
+            max_mem_mib_per_node=16000,
+            max_time_minutes=240,
+            default_time_minutes=30,
+            environments=MappingProxyType(
+                {"development": QueueEnvironment(name="development")}
+            ),
+            default_environment="development",
+            provision_env=QueueProvisionEnv(),
+        )
+
+    queues = ("gpu-h100", "gpu-v100")
+    target_policy = TargetSlurmPolicy(
+        default_queue="gpu-v100",
+        shared_queue="gpu-v100",
+        inspect=InspectionPolicy(
+            operations=frozenset(
+                {"partitions", "jobs", "accounting", "diagnose"}
+            ),
+            timeout_seconds=10,
+            max_output_bytes=262144,
+            cache_seconds=30,
+            fields=frozenset({"own-associations"}),
+        ),
+        queues=MappingProxyType(
+            {name: queue_profile(name) for name in queues}
+        ),
+    )
+    hal = TargetConfig(
+        name="hal",
+        user="agent",
+        transport=TransportConfig(kind="tunnel", ssh_targets=("ex_hal",)),
+        container=ContainerConfig(
+            runtime="apptainer", storage_root="/scratch/agent/computemcp"
+        ),
+    )
+    rosi = TargetConfig(
+        name="rosi",
+        user="agent",
+        client_key="/home/operator/.ssh/computemcp",
+        transport=TransportConfig(kind="tunnel", ssh_targets=("ex_rosi",)),
+        container=ContainerConfig(
+            runtime="apptainer", storage_root="/scratch/agent/computemcp"
+        ),
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(), srun=SlurmStageConfig()
+        ),
+        bundle=BundleConfig(source="computemcp-container"),
+        slurm_policy=target_policy,
+    )
+    queue_access = QueueAccess(
+        environments=frozenset({"development"}),
+        max_jobs=2,
+        shared_use=True,
+        associations=True,
+    )
+    admin_policy = ClientSlurmPolicy(
+        access=MappingProxyType(
+            {
+                "hal": TargetAccess(max_jobs=1),
+                "rosi": TargetAccess(
+                    max_jobs=2,
+                    shared_create=True,
+                    queues=MappingProxyType(
+                        {name: queue_access for name in queues}
+                    ),
+                ),
+            }
+        )
+    )
+    cfg = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"hal": hal, "rosi": rosi},
+        clients={
+            "admin": ClientConfig(
+                client_id="admin",
+                token_sha256=hash_token("admin-token"),
+                allow_all=True,
+                admin=True,
+                slurm_policy=admin_policy,
+            )
+        },
+    )
+    gw = Gateway(cfg, state_root=tmp_path / "state")
+    hal_runtime = gw.runtimes["hal"]
+    hal_runtime.state = "connected"
+    hal_runtime.active_route = "ex_hal"
+    hal_runtime.local_port = 31000
+    hal_runtime.connected_since = datetime(
+        2026, 1, 2, 3, 4, 5, 123456, tzinfo=timezone.utc
+    )
+    hal_runtime.provisioned_endpoint = "127.0.0.1:32768"
+    plan, _ = gw._resolve_allocation(hal, None)
+    hal_runtime.resolved_plan = plan_summary(hal, plan)
+    hal_runtime.resolved_overrides = dict(plan.overrides)
+    rosi_runtime = gw.runtimes["rosi"]
+    rosi_runtime.state = "connected"
+    rosi_runtime.active_route = "ex_rosi"
+    rosi_runtime.connected_since = datetime(
+        2026, 1, 2, 3, 4, 6, 654321, tzinfo=timezone.utc
+    )
+    return gw
+
+
 def _heavy_target_row(
     name,
     *,
@@ -284,32 +439,59 @@ async def test_unauthorized_target_is_forbidden_not_leaked():
         await client.close()
 
 
-async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible():
-    # Unpatched make_gateway() response for admin, captured verbatim. Pinning
-    # the full literal bytes proves default GET /v1/targets is unchanged and
-    # that detail=full is text-identical to the omitted query.
+async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible(
+    tmp_path,
+):
+    # Unpatched gateway response for the live-shaped two-target fixture,
+    # captured verbatim: 2697 B spaced JSON (2443 B compact). Pinning the full
+    # literal bytes proves default GET /v1/targets is unchanged and that
+    # detail=full is text-identical to the omitted query.
     expected = (
-        '{"targets": [{"name": "hal", "state": "disconnected", '
-        '"active_route": null, "local_port": null, "last_error": null, '
-        '"connected_since": null, "clients": 0, "needs_refresh": false, '
-        '"provisioned_endpoint": null, "awaiting_factor": false, '
-        '"resolved_plan": null, "resolved_overrides": {}, '
-        '"environment_of": null, "container_limits": null, '
-        '"sharing": "unknown", "node_info": [], "agent": [], '
-        '"usage": {"target": {"max_jobs": 0, "effective_max_jobs": 0, '
-        '"used": 0, "remaining": 0}, "queues": {}, "environments": {}}, '
-        '"effective_rights": {}}, '
-        '{"name": "gpu03", "state": "disconnected", "active_route": null, '
-        '"local_port": null, "last_error": null, "connected_since": null, '
-        '"clients": 0, "needs_refresh": false, "provisioned_endpoint": null, '
+        '{"targets": [{"name": "hal", "state": "connected", "active_route": '
+        '"ex_hal", "local_port": 31000, "last_error": null, "connected_since": '
+        '"2026-01-02T03:04:05.123456+00:00", "clients": 0, "needs_refresh": '
+        'false, "provisioned_endpoint": "127.0.0.1:32768", "awaiting_factor": '
+        'false, "resolved_plan": {"target": "hal", "plan": {"nodes": 1, '
+        '"cpus_per_node": null, "gpus_per_node": 1, "memory_per_node_mib": '
+        'null, "exclusive": false, "mode": "gpu-proportional"}, '
+        '"defaults_used": true, "overrides": {}, "manual": {"sbatch": {}, '
+        '"srun": {}}, "account": {"sbatch": null, "srun": null}, "args": '
+        '{"sbatch": [], "srun": []}, "emitted": {"sbatch": [], "srun": []}, '
+        '"mapped": {"sbatch": [], "srun": []}, "defaulted": {"sbatch": [], '
+        '"srun": []}, "suppressed": {"sbatch": {}, "srun": {}}, "not_emitted": '
+        '["nodes", "gpus-per-node"]}, "resolved_overrides": {}, '
+        '"environment_of": null, "container_limits": {"cpus": null, '
+        '"memory_mib": null}, "sharing": "unknown", "node_info": [], "agent": '
+        '[], "usage": {"target": {"max_jobs": 1, "effective_max_jobs": 1, '
+        '"used": 0, "remaining": 1}, "queues": {}, "environments": {}}, '
+        '"effective_rights": {"max_jobs": 1, "effective_max_jobs": 1, '
+        '"shared_create": false, "environment_limits": {}, "queues": {}, '
+        '"presets": {}}}, {"name": "rosi", "state": "connected", '
+        '"active_route": "ex_rosi", "local_port": null, "last_error": null, '
+        '"connected_since": "2026-01-02T03:04:06.654321+00:00", "clients": 0, '
+        '"needs_refresh": false, "provisioned_endpoint": null, '
         '"awaiting_factor": false, "resolved_plan": null, '
-        '"resolved_overrides": {}, "environment_of": null, '
-        '"container_limits": null, "sharing": "unknown", "node_info": [], '
-        '"agent": [], "usage": {"target": {"max_jobs": 0, '
-        '"effective_max_jobs": 0, "used": 0, "remaining": 0}, "queues": {}, '
-        '"environments": {}}, "effective_rights": {}}]}'
+        '"resolved_overrides": {}, "environment_of": null, "container_limits": '
+        '{"cpus": null, "memory_mib": null}, "sharing": "unknown", '
+        '"node_info": [], "agent": [], "job_transport": "direct", '
+        '"shared_job_id": null, "usage": {"target": {"max_jobs": 2, '
+        '"effective_max_jobs": 2, "used": 0, "remaining": 2}, "queues": '
+        '{"gpu-h100": {"max_jobs": 2, "effective_max_jobs": 2, "used": 0, '
+        '"remaining": 2, "runnable": true, "reasons": []}, "gpu-v100": '
+        '{"max_jobs": 2, "effective_max_jobs": 2, "used": 0, "remaining": 2, '
+        '"runnable": true, "reasons": []}}, "environments": {}}, '
+        '"effective_rights": {"max_jobs": 2, "effective_max_jobs": 2, '
+        '"shared_create": true, "environment_limits": {}, "queues": '
+        '{"gpu-h100": {"max_jobs": 2, "effective_max_jobs": 2, "environments": '
+        '["development"], "default_environment": "development", "runnable": '
+        'true, "can_submit": true, "can_test": false, "can_associate": true, '
+        '"shared_use": true, "reasons": []}, "gpu-v100": {"max_jobs": 2, '
+        '"effective_max_jobs": 2, "environments": ["development"], '
+        '"default_environment": "development", "runnable": true, "can_submit": '
+        'true, "can_test": false, "can_associate": true, "shared_use": true, '
+        '"reasons": []}}, "presets": {}}}]}'
     )
-    gw = make_gateway()
+    gw = _live_shape_two_target_gateway(tmp_path)
     client = await make_client(gw)
     try:
         resp = await client.get("/v1/targets", headers=auth("admin-token"))
@@ -322,7 +504,18 @@ async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible():
         assert explicit.status == 200
         assert await explicit.text() == expected
         body = json.loads(default_text)
-        assert [row["name"] for row in body["targets"]] == ["hal", "gpu03"]
+        assert [row["name"] for row in body["targets"]] == ["hal", "rosi"]
+        hal_row, rosi_row = body["targets"]
+        assert hal_row["resolved_plan"]["plan"]["gpus_per_node"] == 1
+        assert set(hal_row["resolved_plan"]) >= {
+            "emitted",
+            "mapped",
+            "defaulted",
+            "suppressed",
+            "not_emitted",
+        }
+        assert set(rosi_row["usage"]["queues"]) == {"gpu-h100", "gpu-v100"}
+        assert "environment_limits" in rosi_row["effective_rights"]
         for row in body["targets"]:
             assert "connected" not in row
             assert "remaining_jobs" not in row
@@ -331,27 +524,34 @@ async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible():
 
 
 async def test_gateway_list_targets_detail_minimal_shrinks_two_targets_by_10x(
-    monkeypatch,
+    tmp_path,
 ):
-    gw = make_gateway()
-    rows = [
-        _heavy_target_row(
-            "hal", state="connected", sharing="exclusive", remaining=1
-        ),
-        _heavy_target_row(
-            "gpu03", state="connected", sharing="shared", remaining=0
-        ),
-    ]
-    assert rows[0]["resolved_plan"]["emitted"]
-    assert rows[0]["effective_rights"]["queues"]
-    assert rows[0]["usage"]["queues"]
-    monkeypatch.setattr(gw, "list_targets", lambda client: rows)
+    gw = _live_shape_two_target_gateway(tmp_path)
     client = await make_client(gw)
     try:
         full_resp = await client.get(
             "/v1/targets", headers=auth("admin-token")
         )
+        assert full_resp.status == 200
         full = await full_resp.json()
+        hal_row, rosi_row = full["targets"]
+        assert hal_row["resolved_plan"]["plan"]["gpus_per_node"] == 1
+        assert set(hal_row["resolved_plan"]) >= {
+            "emitted",
+            "mapped",
+            "defaulted",
+            "suppressed",
+            "not_emitted",
+        }
+        assert "environment_limits" in hal_row["effective_rights"]
+        assert set(rosi_row["usage"]["queues"]) == {"gpu-h100", "gpu-v100"}
+        assert set(rosi_row["effective_rights"]["queues"]) == {
+            "gpu-h100",
+            "gpu-v100",
+        }
+        assert "environment_limits" in rosi_row["effective_rights"]
+        assert rosi_row["job_transport"] == "direct"
+        assert "shared_job_id" in rosi_row
         minimal_resp = await client.get(
             "/v1/targets?detail=minimal", headers=auth("admin-token")
         )
@@ -362,15 +562,15 @@ async def test_gateway_list_targets_detail_minimal_shrinks_two_targets_by_10x(
                 {
                     "name": "hal",
                     "state": "connected",
-                    "sharing": "exclusive",
+                    "sharing": "unknown",
                     "remaining_jobs": 1,
                     "connected": True,
                 },
                 {
-                    "name": "gpu03",
+                    "name": "rosi",
                     "state": "connected",
-                    "sharing": "shared",
-                    "remaining_jobs": 0,
+                    "sharing": "unknown",
+                    "remaining_jobs": 2,
                     "connected": True,
                 },
             ]
@@ -389,6 +589,9 @@ async def test_gateway_list_targets_detail_minimal_shrinks_two_targets_by_10x(
         minimal_size = len(
             json.dumps(minimal, separators=(",", ":")).encode("utf-8")
         )
+        # Live-shaped fixture: 2443 B full vs 196 B minimal (~12.5x).
+        assert full_size >= 2400
+        assert minimal_size <= 240
         assert minimal_size * 10 <= full_size
     finally:
         await client.close()
