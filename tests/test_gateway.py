@@ -70,31 +70,6 @@ async def make_client(gateway):
     return client
 
 
-_FULL_TARGET_KEYS = (
-    "name",
-    "state",
-    "active_route",
-    "local_port",
-    "last_error",
-    "connected_since",
-    "clients",
-    "needs_refresh",
-    "provisioned_endpoint",
-    "awaiting_factor",
-    "resolved_plan",
-    "resolved_overrides",
-    "environment_of",
-    "container_limits",
-    "sharing",
-    "node_info",
-    "agent",
-    "job_transport",
-    "shared_job_id",
-    "usage",
-    "effective_rights",
-)
-
-
 def _heavy_target_row(
     name,
     *,
@@ -309,38 +284,48 @@ async def test_unauthorized_target_is_forbidden_not_leaked():
         await client.close()
 
 
-async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible(
-    monkeypatch,
-):
+async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible():
+    # Unpatched make_gateway() response for admin, captured verbatim. Pinning
+    # the full literal bytes proves default GET /v1/targets is unchanged and
+    # that detail=full is text-identical to the omitted query.
+    expected = (
+        '{"targets": [{"name": "hal", "state": "disconnected", '
+        '"active_route": null, "local_port": null, "last_error": null, '
+        '"connected_since": null, "clients": 0, "needs_refresh": false, '
+        '"provisioned_endpoint": null, "awaiting_factor": false, '
+        '"resolved_plan": null, "resolved_overrides": {}, '
+        '"environment_of": null, "container_limits": null, '
+        '"sharing": "unknown", "node_info": [], "agent": [], '
+        '"usage": {"target": {"max_jobs": 0, "effective_max_jobs": 0, '
+        '"used": 0, "remaining": 0}, "queues": {}, "environments": {}}, '
+        '"effective_rights": {}}, '
+        '{"name": "gpu03", "state": "disconnected", "active_route": null, '
+        '"local_port": null, "last_error": null, "connected_since": null, '
+        '"clients": 0, "needs_refresh": false, "provisioned_endpoint": null, '
+        '"awaiting_factor": false, "resolved_plan": null, '
+        '"resolved_overrides": {}, "environment_of": null, '
+        '"container_limits": null, "sharing": "unknown", "node_info": [], '
+        '"agent": [], "usage": {"target": {"max_jobs": 0, '
+        '"effective_max_jobs": 0, "used": 0, "remaining": 0}, "queues": {}, '
+        '"environments": {}}, "effective_rights": {}}]}'
+    )
     gw = make_gateway()
-    rows = [
-        _heavy_target_row(
-            "hal", state="connected", sharing="exclusive", remaining=1
-        ),
-        _heavy_target_row(
-            "gpu03", state="connected", sharing="shared", remaining=0
-        ),
-    ]
-    monkeypatch.setattr(gw, "list_targets", lambda client: rows)
     client = await make_client(gw)
     try:
         resp = await client.get("/v1/targets", headers=auth("admin-token"))
         assert resp.status == 200
         default_text = await resp.text()
-        body = json.loads(default_text)
-        assert body == {"targets": rows}
-        for row in body["targets"]:
-            assert list(row.keys()) == list(_FULL_TARGET_KEYS)
-            assert "connected" not in row
-            assert "remaining_jobs" not in row
+        assert default_text == expected
         explicit = await client.get(
             "/v1/targets?detail=full", headers=auth("admin-token")
         )
         assert explicit.status == 200
-        assert await explicit.text() == default_text
-        assert json.dumps(body, separators=(",", ":")) == json.dumps(
-            {"targets": rows}, separators=(",", ":")
-        )
+        assert await explicit.text() == expected
+        body = json.loads(default_text)
+        assert [row["name"] for row in body["targets"]] == ["hal", "gpu03"]
+        for row in body["targets"]:
+            assert "connected" not in row
+            assert "remaining_jobs" not in row
     finally:
         await client.close()
 
@@ -505,6 +490,149 @@ async def test_gateway_list_targets_invalid_detail_is_invalid_request():
             message = body["message"]
             assert isinstance(message, str) and "detail" in message, body
             assert "hal" not in message and "gpu03" not in message, body
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_detail_minimal_hides_restricted_targets():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        restricted = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("alpaka-token")
+        )
+        assert restricted.status == 200
+        restricted_text = await restricted.text()
+        assert restricted_text == (
+            '{"targets": [{"name": "hal", "state": "disconnected", '
+            '"sharing": "unknown", "remaining_jobs": 0, "connected": false}]}'
+        )
+        assert "gpu03" not in restricted_text
+        admin = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("admin-token")
+        )
+        assert admin.status == 200
+        admin_body = await admin.json()
+        assert [row["name"] for row in admin_body["targets"]] == [
+            "hal",
+            "gpu03",
+        ]
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_detail_minimal_empty_for_no_visible_targets():
+    cfg = make_gateway().config
+    clients = dict(cfg.clients)
+    clients["nobody"] = ClientConfig(
+        client_id="nobody",
+        token_sha256=hash_token("nobody-token"),
+        targets=(),
+    )
+    gw = Gateway(dataclasses.replace(cfg, clients=clients))
+    client = await make_client(gw)
+    try:
+        resp = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("nobody-token")
+        )
+        assert resp.status == 200
+        assert await resp.text() == '{"targets": []}'
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_detail_minimal_uses_client_private_usage(
+    tmp_path,
+):
+    from types import MappingProxyType
+
+    from compute_mcp import jobs as jobcore
+    from compute_mcp.slurm_policy import ClientSlurmPolicy, TargetAccess
+
+    base = make_gateway().config
+    clients = dict(base.clients)
+    clients["alpaka"] = dataclasses.replace(
+        base.clients["alpaka"],
+        slurm_policy=ClientSlurmPolicy(
+            access=MappingProxyType(
+                {"hal": TargetAccess(max_jobs=4)}
+            )
+        ),
+    )
+    gw = Gateway(
+        dataclasses.replace(base, clients=clients),
+        state_root=tmp_path / "state",
+    )
+    store = gw._ensure_jobs().store
+    for owner, kind in (
+        ("alpaka", "private"),
+        ("alpaka", "shared"),
+        ("admin", "private"),
+    ):
+        job_id = jobcore.new_job_id()
+        store.save_record(
+            jobcore.JobRecord(
+                job_id=job_id,
+                request_id="req-" + job_id,
+                owner_client_id=owner,
+                target="hal",
+                kind=kind,
+                state=jobcore.READY,
+            )
+        )
+    client = await make_client(gw)
+    try:
+        full_resp = await client.get(
+            "/v1/targets", headers=auth("alpaka-token")
+        )
+        assert full_resp.status == 200
+        full = await full_resp.json()
+        assert full["targets"][0]["usage"]["target"] == {
+            "max_jobs": 4,
+            "effective_max_jobs": 4,
+            "used": 1,
+            "remaining": 3,
+        }
+        minimal_resp = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("alpaka-token")
+        )
+        assert minimal_resp.status == 200
+        assert await minimal_resp.json() == {
+            "targets": [
+                {
+                    "name": "hal",
+                    "state": "disconnected",
+                    "sharing": "unknown",
+                    "remaining_jobs": 3,
+                    "connected": False,
+                }
+            ]
+        }
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_detail_minimal_ignores_extra_query_keys():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        minimal = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("admin-token")
+        )
+        minimal_extra = await client.get(
+            "/v1/targets?detail=minimal&extra=1",
+            headers=auth("admin-token"),
+        )
+        assert minimal_extra.status == 200
+        assert await minimal_extra.text() == await minimal.text()
+        default = await client.get(
+            "/v1/targets", headers=auth("admin-token")
+        )
+        default_extra = await client.get(
+            "/v1/targets?extra=1", headers=auth("admin-token")
+        )
+        assert default_extra.status == 200
+        assert await default_extra.text() == await default.text()
     finally:
         await client.close()
 
