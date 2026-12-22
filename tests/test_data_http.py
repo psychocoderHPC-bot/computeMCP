@@ -55,12 +55,15 @@ class DataFakeTransport:
         self.observe_calls: list[dict] = []
         self.probe_responses: dict[str, dict] = {}
         self.pending_activation: dict | None = None
+        self.pending_activation_by_job: dict[str, dict] = {}
+        self.capability_calls = 0
         self.activate_fail: str | None = None
         self.default_nested_mounts = False
         self.default_parent_trusted = True
         self._seq = 9000
 
     def capabilities(self, target=None) -> dict[str, object]:
+        self.capability_calls += 1
         return {
             "available": True,
             "operations": [
@@ -126,10 +129,14 @@ class DataFakeTransport:
         records = ()
         if sid is not None:
             record = {"scheduler_id": str(sid), "state": "RUNNING"}
-            if (
+            managed_job_id = kwargs.get("managed_job_id")
+            by_job = self.pending_activation_by_job.get(managed_job_id)
+            if by_job is not None:
+                record["data_activation_request"] = copy.deepcopy(by_job)
+            elif (
                 self.pending_activation is not None
                 and self.pending_activation.get("job_id")
-                == kwargs.get("managed_job_id")
+                == managed_job_id
             ):
                 record["data_activation_request"] = copy.deepcopy(
                     self.pending_activation
@@ -244,8 +251,14 @@ def make_raw(tmp_path):
     return raw
 
 
-async def make_gateway(tmp_path, *, data_mounts_v1: bool = True, connected: bool = True):
-    cfg = parse_config(make_raw(tmp_path))
+async def make_gateway(
+    tmp_path,
+    *,
+    data_mounts_v1: bool = True,
+    connected: bool = True,
+    raw: dict | None = None,
+):
+    cfg = parse_config(copy.deepcopy(raw) if raw is not None else make_raw(tmp_path))
     transport = DataFakeTransport(data_mounts_v1=data_mounts_v1)
     gw = Gateway(
         cfg,
@@ -301,6 +314,40 @@ async def admin_grant(
     )
     assert resp.status == 200, await resp.text()
     return await resp.json()
+
+
+def install_preset_alias(
+    gw,
+    *,
+    alias: str,
+    target: str,
+    queue: str,
+    environment: str,
+    client_id: str,
+    max_jobs: int = 1,
+):
+    snapshot = gw._policy_snapshot()
+    defs = presets.parse_preset_definitions_v2(
+        {
+            alias: {
+                "target": target,
+                "queue": queue,
+                "environment": environment,
+            }
+        },
+        real_target_names=frozenset(snapshot.config.targets),
+    )
+    grant_map = {
+        (client_id, alias): presets.PresetGrant(
+            client_id,
+            alias,
+            max_jobs,
+            f"clients.{client_id}.presets.{alias}",
+        )
+    }
+    policy = presets.resolve_preset_policy(snapshot, defs, grant_map)
+    object.__setattr__(snapshot, "presets", policy)
+    gw.policy_snapshot = snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -955,6 +1002,23 @@ async def test_shared_audience_intersection_reuse_conflict_and_guards(tmp_path):
         assert preview.status == 200, await preview.text()
         pbody = await preview.json()
         assert pbody["data_mounts"][0]["access"] == "ro"
+        assert pbody["data_mounts"][0]["grant_id"] == ga["grant_id"]
+        assert pbody["planned"]["data_mounts"][0]["grant_id"] == ga["grant_id"]
+
+        bob_preview = await client.post(
+            "/v1/targets/site/preview",
+            headers=auth("tok-bob"),
+            json={
+                "kind": "shared",
+                "queue": "q1",
+                "environment": "dev",
+                "data_handles": [handle],
+            },
+        )
+        assert bob_preview.status == 200, await bob_preview.text()
+        bpreview = await bob_preview.json()
+        assert bpreview["data_mounts"][0]["grant_id"] == gb["grant_id"]
+        assert bpreview["planned"]["data_mounts"][0]["grant_id"] == gb["grant_id"]
 
         start = await client.post(
             "/v1/targets/site/shared",
@@ -1505,5 +1569,332 @@ async def test_baseline_submit_keeps_legacy_reserve_intent_hook_signature(tmp_pa
         assert response.status == 200, await response.text()
         assert calls["count"] == 1
         assert not transport.submit_calls[0].get("data_mounts")
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_preview_offline_with_closed_route_and_submission_capability_gate(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        private_grant = await admin_grant(
+            transport, client, path="/project/offline", access="ro"
+        )
+        shared_grants = {}
+        for name in ("alice", "bob", "carol"):
+            shared_grants[name] = await admin_grant(
+                transport,
+                client,
+                for_client=name,
+                path="/shared/offline",
+                access="ro",
+            )
+        handle = private_grant["handle"]
+        shared_handle = shared_grants["alice"]["handle"]
+        install_preset_alias(
+            gw,
+            alias="site-short",
+            target="site",
+            queue="q1",
+            environment="dev",
+            client_id="alice",
+        )
+        # Close the route and record that preview must not touch any remote op.
+        gw.runtimes["site"].tunnel._alive = False
+        probes_before = len(transport.probe_calls)
+        capabilities_before = transport.capability_calls
+        submits_before = len(transport.submits)
+
+        previews = (
+            (
+                "/v1/targets/site/preview",
+                {
+                    "kind": "private",
+                    "queue": "q1",
+                    "environment": "dev",
+                    "data_handles": [handle],
+                },
+                handle,
+            ),
+            (
+                "/v1/targets/site/preview",
+                {
+                    "kind": "private",
+                    "queue": "q1",
+                    "environment": "dev",
+                    "run_mode": "headless",
+                    "command": ["true"],
+                    "cwd": "/project/offline",
+                    "data_handles": [handle],
+                },
+                handle,
+            ),
+            (
+                "/v1/targets/site/preview",
+                {
+                    "kind": "shared",
+                    "queue": "q1",
+                    "environment": "dev",
+                    "data_handles": [shared_handle],
+                },
+                shared_handle,
+            ),
+            (
+                "/v1/targets/site-short/preview",
+                {"data_handles": [handle]},
+                handle,
+            ),
+        )
+        for url, body, expected_handle in previews:
+            resp = await client.post(url, headers=auth("tok-alice"), json=body)
+            assert resp.status == 200, (url, await resp.text())
+            payload = await resp.json()
+            assert payload["data_handles"] == [expected_handle]
+            assert payload["data_mounts"][0]["handle"] == expected_handle
+            assert payload["data_mounts"][0]["availability"] == "unchecked"
+        assert len(transport.probe_calls) == probes_before
+        assert transport.capability_calls == capabilities_before
+        assert len(transport.submits) == submits_before
+
+        # Missing helper capability still fails closed on start/submit even
+        # while the route is closed; handles are never silently dropped.
+        transport.data_mounts_v1 = False
+        for url, body in (
+            (
+                "/v1/targets/site/sbatch",
+                {
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "closed-cap",
+                    "data_handles": [handle],
+                },
+            ),
+            (
+                "/v1/targets/site-short/sbatch",
+                {
+                    "request_id": "closed-alias-cap",
+                    "data_handles": [handle],
+                },
+            ),
+            (
+                "/v1/targets/site/shared",
+                {"environment": "dev", "data_handles": [shared_handle]},
+            ),
+        ):
+            resp = await client.post(url, headers=auth("tok-alice"), json=body)
+            assert resp.status == 409, (url, await resp.text())
+            assert (await resp.json())["code"] == "data_capability_missing"
+        assert len(transport.submits) == submits_before
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_protected_destinations_and_home_sources(tmp_path):
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["container"]["host-home"] = "/home/alice"
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        # Newly aligned destination roots are rejected at approval and grant.
+        for bad_dest in (
+            "/computemcp-runtime",
+            "/computemcp-runtime/run",
+            "/libx32",
+            "/libx32/lib",
+        ):
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": "/project/dest-probe",
+                    "access": "ro",
+                    "reason": "need",
+                },
+            )
+            rid = (await created.json())["request_id"]
+            denied = await client.post(
+                f"/v1/data/requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={"mount_at": bad_dest},
+            )
+            assert denied.status == 409, (bad_dest, await denied.text())
+            assert (await denied.json())["code"] == "mount_path_conflict"
+            denied_grant = await client.post(
+                "/v1/data/grants",
+                headers=auth("tok-admin"),
+                json={
+                    "target": "site",
+                    "for_client": "alice",
+                    "path": "/project/dest-probe",
+                    "access": "ro",
+                    "mount_at": bad_dest,
+                },
+            )
+            assert denied_grant.status == 409, (bad_dest, await denied_grant.text())
+            assert (await denied_grant.json())["code"] == "mount_path_conflict"
+
+        # Protected source roots also fail before probing.
+        probes_before = len(transport.probe_calls)
+        for bad_source in (
+            "/computemcp-runtime",
+            "/libx32",
+            "/home/alice",
+            "/home",
+            "/home/alice/.ssh",
+        ):
+            resp = await client.post(
+                "/v1/data/grants",
+                headers=auth("tok-admin"),
+                json={
+                    "target": "site",
+                    "for_client": "alice",
+                    "path": bad_source,
+                    "access": "rw",
+                },
+            )
+            assert resp.status == 422, (bad_source, await resp.text())
+            assert (await resp.json())["code"] == "data_source_protected"
+        assert len(transport.probe_calls) == probes_before
+
+        # A research subdirectory under the personal home is allowed when the
+        # mode does not contradict the read-write home bind.
+        allowed = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "alice",
+                "path": "/home/alice/project",
+                "access": "rw",
+            },
+        )
+        assert allowed.status == 200, await allowed.text()
+        # A read-only grant under the read-write home bind is contradictory.
+        contradictory = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "alice",
+                "path": "/home/alice/project-ro",
+                "access": "ro",
+            },
+        )
+        assert contradictory.status == 409, await contradictory.text()
+        assert (await contradictory.json())["code"] == "mount_path_conflict"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_preview_preset_quota_counts_schema6_data_job(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/quota", access="ro"
+        )
+        handle = grant["handle"]
+        install_preset_alias(
+            gw,
+            alias="site-short",
+            target="site",
+            queue="q1",
+            environment="dev",
+            client_id="alice",
+            max_jobs=1,
+        )
+        start = await client.post(
+            "/v1/targets/site-short/sbatch",
+            headers=auth("tok-alice"),
+            json={"request_id": "alias-data-quota", "data_handles": [handle]},
+        )
+        assert start.status == 200, await start.text()
+        record = gw.job_store.load_record((await start.json())["job_id"])
+        assert record.schema_version == 6
+        assert record.preset_alias == "site-short"
+        preview = await client.post(
+            "/v1/targets/site-short/preview",
+            headers=auth("tok-alice"),
+            json={"data_handles": [handle]},
+        )
+        assert preview.status == 200, await preview.text()
+        body = await preview.json()
+        preset_budget = body["budgets"]["preset"]
+        assert preset_budget is not None
+        assert preset_budget["used"] == 1
+        assert preset_budget["remaining"] == 0
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_activation_foreign_job_id_does_not_poison_other_job(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/activation", access="ro"
+        )
+        handle = grant["handle"]
+        jobs_created = []
+        for request_id in ("act-poison-1", "act-poison-2"):
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=auth("tok-alice"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": request_id,
+                    "data_handles": [handle],
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            jobs_created.append(gw.job_store.load_record((await resp.json())["job_id"]))
+        first, second = jobs_created
+        # An activation file observed for the first job claims the second job's
+        # identity. It must not create/cache a decision under the second job.
+        transport.pending_activation_by_job[first.job_id] = {
+            "job_id": second.job_id,
+            "deployment_generation": first.generation,
+            "nonce": "poison-nonce",
+            "plan_digest": first.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(first.data_handles),
+            "requested_at": time.time(),
+        }
+        poisoned = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == first.job_id
+            and item["reason_code"] == "data_activation_mismatch"
+            for item in poisoned
+        )
+        service = gw._data_access()
+        assert service.stored_activation_decision(second.job_id) is None
+        assert gw.job_store.load_record(first.job_id).data_activated_at is None
+        assert gw.job_store.load_record(second.job_id).data_activated_at is None
+        assert not transport.activate_calls
+
+        # The second job's own valid activation still succeeds afterwards.
+        del transport.pending_activation_by_job[first.job_id]
+        transport.pending_activation_by_job[second.job_id] = {
+            "job_id": second.job_id,
+            "deployment_generation": second.generation,
+            "nonce": "valid-nonce",
+            "plan_digest": second.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(second.data_handles),
+            "requested_at": time.time(),
+        }
+        valid = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == second.job_id
+            and item["outcome"] == "activated"
+            for item in valid
+        )
+        assert transport.activate_calls
+        assert transport.activate_calls[-1].allowed is True
+        assert transport.activate_calls[-1].job_id == second.job_id
+        assert (
+            gw.job_store.load_record(second.job_id).data_activated_at
+            is not None
+        )
     finally:
         await close_gateway(gw, client)

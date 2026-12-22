@@ -161,6 +161,7 @@ GATEWAY_ERROR_CODES: frozenset[str] = frozenset(
         "request_state_conflict",
         "route_required",
         "invalid_regex",
+        "invalid_cursor",
         # Middleware/parser fallbacks observed in gateway.py/mcp_server.py.
         "unauthorized",
         "transport_error",

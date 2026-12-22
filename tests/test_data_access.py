@@ -1100,3 +1100,166 @@ def test_public_projections_and_grant_revision_semantics(tmp_path: Path) -> None
         classify_grant_state(changed_mode, generation_matches=False)
         == "identity_mismatch"
     )
+
+
+def test_protected_destination_rejected_at_grant_and_job_selection(tmp_path):
+    from compute_mcp.schemas.data import DataGrantRecord, DataResourceRecord
+
+    service = make_service(tmp_path)
+    service.sync_clients(["alice"])
+    for bad_dest in ("/computemcp-runtime", "/libx32/sub"):
+        with pytest.raises(DataAccessError) as excinfo:
+            service.create_grant(
+                actor="admin",
+                target="jupiter",
+                path="/project/data",
+                client="alice",
+                access="ro",
+                mount_at=bad_dest,
+            )
+        assert excinfo.value.code == "mount_path_conflict"
+    # A tampered/legacy persisted resource with a now-protected destination is
+    # rejected when selected for a job.
+    generation = service.client_generation("alice")
+    assert generation is not None
+    now = 100.0
+    resource = DataResourceRecord(
+        schema_version=1,
+        resource_id="data_" + "p" * 20,
+        target="jupiter",
+        native_path="/project/data",
+        mount_path="/computemcp-runtime",
+        revision=1,
+        created_at=now,
+        updated_at=now,
+        source_metadata={},
+    )
+    grant = DataGrantRecord(
+        schema_version=1,
+        grant_id="dgrant_" + "p" * 20,
+        resource_id=resource.resource_id,
+        resource_revision=1,
+        client="alice",
+        client_generation=generation,
+        access="ro",
+        state="active",
+        revision=1,
+        provenance_request=None,
+        approved_by="admin",
+        approved_at=now,
+        updated_at=now,
+    )
+    (tmp_path / "state" / "data" / "resources").mkdir(
+        parents=True, exist_ok=True
+    )
+    (tmp_path / "state" / "data" / "grants").mkdir(
+        parents=True, exist_ok=True
+    )
+    (tmp_path / "state" / "data" / "resources" / f"{resource.resource_id}.json").write_text(
+        resource.to_json(), encoding="utf-8"
+    )
+    (tmp_path / "state" / "data" / "grants" / f"{grant.grant_id}.json").write_text(
+        grant.to_json(), encoding="utf-8"
+    )
+    with pytest.raises(DataAccessError) as excinfo:
+        service.authorize_job_selection(
+            client="alice",
+            target="jupiter",
+            handles=[resource.resource_id],
+        )
+    assert excinfo.value.code == "mount_path_conflict"
+
+
+def test_approve_idempotency_checks_explicit_label_and_reason(tmp_path):
+    service = make_service(tmp_path)
+    service.sync_clients(["alice"])
+    req = service.create_request(
+        client="alice",
+        target="jupiter",
+        path="/project/data",
+        access="ro",
+        reason="need",
+    )
+    approved = service.approve_request(
+        req.request_id,
+        actor="admin",
+        label="input",
+        reason="approved once",
+    )
+    # Omitted metadata remains idempotent; matching explicit metadata is too.
+    repeated = service.approve_request(req.request_id, actor="another")
+    assert repeated.grant_id == approved.grant_id
+    resources = service.list_resources(client="alice", target="jupiter")
+    assert resources["items"][0]["label"] == "input"
+    assert (
+        service.approve_request(
+            req.request_id,
+            actor="admin",
+            label="input",
+            reason="approved once",
+        ).grant_id
+        == approved.grant_id
+    )
+    with pytest.raises(DataAccessError) as excinfo:
+        service.approve_request(
+            req.request_id, actor="admin", label="different"
+        )
+    assert excinfo.value.code == "request_state_conflict"
+    with pytest.raises(DataAccessError) as excinfo:
+        service.approve_request(
+            req.request_id, actor="admin", reason="different reason"
+        )
+    assert excinfo.value.code == "request_state_conflict"
+
+
+def test_create_grant_rejects_ambiguous_duplicate_active_grants(tmp_path):
+    service = make_service(tmp_path)
+    service.sync_clients(["alice"])
+    grant = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/data",
+        client="alice",
+        access="ro",
+    )
+    grant_path = (
+        tmp_path / "state" / "data" / "grants" / f"{grant.grant_id}.json"
+    )
+    payload = json.loads(grant_path.read_text(encoding="utf-8"))
+    duplicate = dict(payload, grant_id="dgrant_" + "d" * 20)
+    (
+        tmp_path / "state" / "data" / "grants" / f"{duplicate['grant_id']}.json"
+    ).write_text(json.dumps(duplicate), encoding="utf-8")
+    with pytest.raises(DataAccessError) as excinfo:
+        service.create_grant(
+            actor="admin",
+            target="jupiter",
+            path="/project/data",
+            client="alice",
+            access="ro",
+        )
+    assert excinfo.value.code == "data_access_denied"
+
+
+@pytest.mark.parametrize("error_cls", [RecursionError, OverflowError])
+def test_safe_regex_maps_interpreter_limits_to_invalid_regex(
+    tmp_path, monkeypatch, error_cls
+):
+    import compute_mcp.data_access as access_mod
+
+    service = make_service(tmp_path)
+    service.sync_clients(["alice"])
+
+    def boom(*args, **kwargs):
+        raise error_cls("pattern too deep")
+
+    monkeypatch.setattr(access_mod.re, "compile", boom)
+    with pytest.raises(DataAccessError) as excinfo:
+        service.list_requests(
+            caller="admin",
+            admin=True,
+            status="all",
+            client_regex="a+",
+        )
+    assert excinfo.value.code == "invalid_regex"
+    assert excinfo.value.status == 400

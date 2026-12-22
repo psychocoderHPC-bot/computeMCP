@@ -319,6 +319,26 @@ class DataActivationCoordinator:
                     job_id=record.job_id,
                 )
                 continue
+            if activation.job_id != record.job_id:
+                # Never persist or send a decision keyed by an untrusted job id
+                # that does not match the observed record: that would allow one
+                # job's state directory to poison another job's activation.
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="data_activation_mismatch",
+                    job_id=record.job_id,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "rejected",
+                        "reason_code": "data_activation_mismatch",
+                    }
+                )
+                continue
             if not self._request_matches_record(record, activation):
                 try:
                     allowed, decision = service.record_activation_request(
@@ -438,6 +458,26 @@ class DataActivationCoordinator:
                         "job_id": record.job_id,
                         "outcome": "error",
                         "reason_code": "state_corrupt",
+                    }
+                )
+                continue
+            if (
+                decision.job_id != record.job_id
+                or decision.plan_digest != activation.plan_digest
+            ):
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="data_activation_mismatch",
+                    job_id=record.job_id,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "error",
+                        "reason_code": "data_activation_mismatch",
                     }
                 )
                 continue

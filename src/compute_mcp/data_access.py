@@ -374,7 +374,7 @@ def _compile_safe_regex(pattern: object) -> re.Pattern[str]:
     try:
         _looks_nested_quantified(pattern)
         return re.compile(pattern)
-    except (ValueError, re.error):
+    except (ValueError, re.error, RecursionError, OverflowError):
         raise DataAccessError("invalid_regex", "invalid regular expression", 400) from None
 
 
@@ -1133,6 +1133,34 @@ class DataAccessService:
                     and expected_source == record.approved_path
                     and expected_mount == record.approved_mount_path
                 ):
+                    if reason is not None and record.decision_reason != reason:
+                        raise DataAccessError(
+                            "request_state_conflict",
+                            "request already has a different approval reason",
+                            409,
+                        )
+                    if label is not None:
+                        loaded_resource = (
+                            self._load_record_locked(
+                                "resource", record.resource_id
+                            )
+                            if record.resource_id is not None
+                            else None
+                        )
+                        if not isinstance(
+                            loaded_resource, DataResourceRecord
+                        ):
+                            raise DataAccessError(
+                                "state_corrupt",
+                                "persisted data state is corrupt",
+                                503,
+                            )
+                        if loaded_resource.label != label:
+                            raise DataAccessError(
+                                "request_state_conflict",
+                                "request already has a different approval label",
+                                409,
+                            )
                     return record
                 raise DataAccessError(
                     "request_state_conflict",
@@ -1377,7 +1405,13 @@ class DataAccessService:
                 and g.state == "active"
             ]
             if same_resource:
-                existing = sorted(same_resource, key=lambda g: g.grant_id)[0]
+                if len(same_resource) > 1:
+                    raise DataAccessError(
+                        "data_access_denied",
+                        "client has ambiguous active grants for this resource",
+                        403,
+                    )
+                existing = same_resource[0]
                 if existing.access == access:
                     return existing
                 updated = existing.model_copy(
@@ -2179,6 +2213,8 @@ class DataAccessService:
                 for spec in specs
             ]
             try:
+                for spec in specs:
+                    validate_destination(spec.mount_path)
                 validate_mount_selection(spec_tuples, other_binds=other_binds)
             except DataPathError as exc:
                 raise _path_error(exc) from None

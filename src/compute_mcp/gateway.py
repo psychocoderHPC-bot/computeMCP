@@ -3476,7 +3476,7 @@ class Gateway:
                     if record.kind == "private"
                     and record.owner_client_id == principal
                     and record.target == plan.target
-                    and getattr(record, "schema_version", 0) in (4, 5)
+                    and getattr(record, "schema_version", 0) in (4, 5, 6)
                     and getattr(record, "preset_alias", None)
                     == preset_alias
                 )
@@ -8073,6 +8073,18 @@ class Gateway:
             raise PolicyError("operation_denied", "shared access is not permitted")
         runtime = self.runtimes[physical_name]
         summary = dict(slurm_plan_summary(plan))
+        preview_data_mounts: list[dict[str, Any]] = []
+        if getattr(plan, "data_handles", ()):
+            evidence = self._data_evidence_by_digest.get(
+                getattr(plan, "data_plan_digest", None) or "", ()
+            )
+            preview_data_mounts = gd.project_preview_data_mounts(
+                self, plan, client, evidence
+            )
+            if "data_mounts" in summary:
+                summary["data_mounts"] = [
+                    dict(item) for item in preview_data_mounts
+                ]
         preset_alias = (
             getattr(resolution, "preset_alias", None)
             if resolution is not None
@@ -8274,16 +8286,10 @@ class Gateway:
             }
         )
         if getattr(plan, "data_handles", ()):
-            from .slurm_policy import _jsonable
-
-            mounts = [
-                dict(_jsonable(item))
-                for item in (getattr(plan, "data_mounts", ()) or ())
-            ]
-            for mount in mounts:
-                mount["availability"] = "unchecked"
             result["data_handles"] = list(plan.data_handles)
-            result["data_mounts"] = mounts
+            result["data_mounts"] = [
+                dict(item) for item in preview_data_mounts
+            ]
         return result
 
     def preview_target(
@@ -12387,7 +12393,6 @@ class Gateway:
                         "not_found", "the requested object is not available"
                     )
                 gd.require_data_capable_target(self, target_preview)
-                await self._require_data_mount_capability(snapshot_name)
             overrides = self._parse_managed_overrides(body)
             supplied_fields, raw_supplied = self._managed_request_presence(body)
             queue = body.get("queue")
@@ -12426,7 +12431,7 @@ class Gateway:
                 )
             run_fields = self._parse_run_body(body)
             workspace_capable: bool | None = True
-            if kind == "shared":
+            if kind == "shared" and not data_handles:
                 workspace_capable = await self._workspace_capability_for_target(name)
             result = self.preview_target(
                 name,
@@ -15024,6 +15029,9 @@ class Gateway:
                 protected_paths=gd.target_protected_source_paths(
                     self, target
                 ),
+                other_binds=gd.other_binds_for_target_approval(
+                    self, target
+                ),
             )
         except DataAccessError as exc:
             raise gd.suggest_mount_conflict(exc, destination_candidate) from None
@@ -15245,6 +15253,9 @@ class Gateway:
                 reason=parsed.reason,
                 source_metadata=metadata,
                 protected_paths=gd.target_protected_source_paths(
+                    self, target
+                ),
+                other_binds=gd.other_binds_for_target_approval(
                     self, target
                 ),
             )

@@ -858,6 +858,7 @@ def test_job_view_response_models_data_selection_fields() -> None:
         "data_source_missing",
         "shared_data_access_conflict",
         "mount_path_conflict",
+        "invalid_cursor",
     ):
         assert code in GATEWAY_ERROR_CODES
 

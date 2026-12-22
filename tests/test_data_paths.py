@@ -94,6 +94,8 @@ def test_grant_source_protected_and_root_rules() -> None:
 def test_destination_protected_defaults_and_managed_homes() -> None:
     assert "/etc" in default_protected_destinations()
     assert "/computemcp/workspace" in default_protected_destinations()
+    assert "/computemcp-runtime" in default_protected_destinations()
+    assert "/libx32" in default_protected_destinations()
     for bad in (
         "/",
         "/etc",
@@ -101,6 +103,10 @@ def test_destination_protected_defaults_and_managed_homes() -> None:
         "/computemcp",
         "/computemcp/workspace",
         "/computemcp/workspace/run",
+        "/computemcp-runtime",
+        "/computemcp-runtime/run",
+        "/libx32",
+        "/libx32/lib",
         "/proc",
         "/sys/fs",
     ):
@@ -170,3 +176,14 @@ def test_canonical_key_and_destination_suggestion() -> None:
     suggestion2 = suggest_destination("/mnt/computemcp/input")
     assert suggestion2 != "/mnt/computemcp/input"
     assert validate_destination(suggestion2) == suggestion2
+
+
+def test_home_subdirectory_source_allowed_when_credentials_excluded() -> None:
+    # The managed home root is protected, but a research subdirectory that
+    # does not overlap credential/control paths remains valid.
+    assert validate_grant_source("/home/agent/project") == "/home/agent/project"
+    with pytest.raises(DataPathError) as excinfo:
+        validate_grant_source(
+            "/home/agent", protected_paths=("/home/agent",)
+        )
+    assert excinfo.value.code == "data_source_protected"

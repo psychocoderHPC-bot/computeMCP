@@ -27,6 +27,7 @@ from .config import ConfigError, container_login_user
 from .data_access import DataAccessError, DataAccessService
 from .data_paths import (
     DataPathError,
+    is_under,
     normalize_native_path,
     paths_overlap,
     suggest_destination,
@@ -58,6 +59,7 @@ _SYSTEM_SOURCE_ROOTS: tuple[str, ...] = (
     "/lib",
     "/lib64",
     "/lib32",
+    "/libx32",
     "/boot",
     "/run",
     "/root",
@@ -65,6 +67,7 @@ _SYSTEM_SOURCE_ROOTS: tuple[str, ...] = (
     "/opt",
     "/computemcp",
     "/computemcp-identity",
+    "/computemcp-runtime",
 )
 _FORBIDDEN_SOURCE_COMPONENTS = frozenset(
     {
@@ -407,13 +410,6 @@ def target_protected_source_paths(gw: Any, target: Any) -> list[str]:
     )
     if isinstance(storage_root, str) and storage_root:
         roots.add(storage_root)
-    host_home = (
-        getattr(container, "host_home", None)
-        if container is not None
-        else None
-    )
-    if isinstance(host_home, str) and host_home:
-        roots.add(host_home)
     if isinstance(getattr(target, "home_base", None), str):
         roots.add(target.home_base)
     try:
@@ -454,6 +450,21 @@ def _has_forbidden_component(path: str) -> bool:
     return False
 
 
+def _target_host_homes(target: Any) -> list[str]:
+    container = getattr(target, "container", None)
+    value = (
+        getattr(container, "host_home", None)
+        if container is not None
+        else None
+    )
+    if isinstance(value, str) and value.startswith("/"):
+        try:
+            return [normalize_native_path(value, allow_root=False, bind_safe=False)]
+        except DataPathError:
+            return []
+    return []
+
+
 def validate_protected_source(
     gw: Any, target: Any, path: str, *, original: str | None = None
 ) -> str:
@@ -480,6 +491,16 @@ def validate_protected_source(
                 "source path overlaps a protected credential or control path",
                 422,
             )
+        for host_home in _target_host_homes(target):
+            # Protect the home root itself and any ancestor that would expose
+            # it, while allowing research subdirectories that do not overlap
+            # credential/control paths.
+            if is_under(host_home, checked, non_strict=True):
+                raise DataAccessError(
+                    "data_source_protected",
+                    "source path exposes a protected managed home root",
+                    422,
+                )
         try:
             validate_grant_source(checked, protected_paths=protected)
         except DataPathError as exc:
@@ -721,31 +742,105 @@ def _mount_availability(record: Any) -> str:
     )
 
 
-def _shared_caller_grant_id(
-    gw: Any, record: Any, handle: str, client_id: str
-) -> str | None:
-    for item in getattr(record, "data_audience_grants", ()) or ():
-        if not isinstance(item, Mapping):
-            continue
-        if item.get("handle") == handle and item.get("client") == client_id:
-            value = item.get("grant_id")
-            if isinstance(value, str) and value:
-                return value
+def _evidence_field(item: object, name: str) -> object:
+    if isinstance(item, Mapping):
+        return item.get(name)
+    return getattr(item, name, None)
+
+
+def shared_caller_grant(
+    gw: Any,
+    target: str,
+    audience_grants: Sequence[object],
+    handle: str,
+    client_id: str,
+) -> tuple[str, int | None] | None:
+    """Return (grant_id, grant_revision) for one shared caller/resource."""
+    for item in audience_grants or ():
+        if (
+            _evidence_field(item, "handle") == handle
+            and _evidence_field(item, "client") == client_id
+        ):
+            grant_id = _evidence_field(item, "grant_id")
+            if isinstance(grant_id, str) and grant_id:
+                revision = _evidence_field(item, "grant_revision")
+                return (
+                    grant_id,
+                    revision if isinstance(revision, int) else None,
+                )
     try:
         service = gw._data_access()
         listed = service.list_resources(
             client=client_id,
-            target=record.target,
+            target=target,
             limit=200,
         )
         for item in listed.get("items", ()):
             if item.get("handle") == handle:
                 grant_id = item.get("grant_id")
-                if isinstance(grant_id, str):
-                    return grant_id
+                revision = item.get("grant_revision")
+                if isinstance(grant_id, str) and grant_id:
+                    return (
+                        grant_id,
+                        revision if isinstance(revision, int) else None,
+                    )
     except Exception:  # noqa: BLE001 - projection never opens authorization
         pass
     return None
+
+
+def project_preview_data_mounts(
+    gw: Any,
+    plan: Any,
+    client: Any,
+    audience_grants: Sequence[object],
+) -> list[dict[str, Any]]:
+    """Caller-appropriate preview data_mounts (never another grant ID)."""
+    handles = tuple(getattr(plan, "data_handles", ()) or ())
+    if not handles:
+        return []
+    shared = bool(getattr(plan, "shared", False))
+    mounts: list[dict[str, Any]] = []
+    for item in getattr(plan, "data_mounts", ()) or ():
+        handle = _evidence_field(item, "handle")
+        grant_id = _evidence_field(item, "grant_id")
+        grant_revision = _evidence_field(item, "grant_revision")
+        if (
+            shared
+            and client is not None
+            and not getattr(client, "is_admin", False)
+        ):
+            caller = shared_caller_grant(
+                gw,
+                getattr(plan, "target", ""),
+                audience_grants,
+                str(handle),
+                client.client_id,
+            )
+            if caller is None:
+                raise DataAccessError(
+                    "shared_data_access_conflict",
+                    "shared caller grant evidence is unavailable",
+                    409,
+                )
+            grant_id, caller_revision = caller
+            if caller_revision is not None:
+                grant_revision = caller_revision
+        mounts.append(
+            {
+                "handle": handle,
+                "grant_id": grant_id,
+                "native_path": _evidence_field(item, "native_path"),
+                "mount_path": _evidence_field(item, "mount_path"),
+                "access": _evidence_field(item, "access"),
+                "resource_revision": _evidence_field(
+                    item, "resource_revision"
+                ),
+                "grant_revision": grant_revision,
+                "availability": "unchecked",
+            }
+        )
+    return mounts
 
 
 def job_data_fields(
@@ -766,16 +861,26 @@ def job_data_fields(
             continue
         handle = item.get("handle")
         grant_id = item.get("grant_id")
+        grant_revision = item.get("grant_revision")
         if (
             getattr(record, "kind", None) == "shared"
             and client is not None
             and not getattr(client, "is_admin", False)
         ):
-            caller_grant = _shared_caller_grant_id(
-                gw, record, str(handle), client.client_id
+            caller = shared_caller_grant(
+                gw,
+                record.target,
+                getattr(record, "data_audience_grants", ()) or (),
+                str(handle),
+                client.client_id,
             )
-            if caller_grant:
-                grant_id = caller_grant
+            if caller is None:
+                # Never project another client's grant identity; an eligible
+                # caller always has frozen evidence or a live active grant.
+                continue
+            grant_id, caller_revision = caller
+            if caller_revision is not None:
+                grant_revision = caller_revision
         mounts.append(
             {
                 "handle": handle,
@@ -784,7 +889,7 @@ def job_data_fields(
                 "mount_path": item.get("mount_path"),
                 "access": item.get("access"),
                 "resource_revision": item.get("resource_revision"),
-                "grant_revision": item.get("grant_revision"),
+                "grant_revision": grant_revision,
                 "availability": availability,
             }
         )
@@ -1022,7 +1127,9 @@ def submit_data_mounts_payload(plan: Any, record: Any) -> dict[str, Any] | None:
 
 def other_binds_for_plan(gw: Any, target: Any, plan: Any) -> list[tuple[str, str]]:
     """Real container bind sources that must not contradict selected data modes."""
-    binds: list[tuple[str, str]] = []
+    binds: list[tuple[str, str]] = [
+        (host_home, "rw") for host_home in _target_host_homes(target)
+    ]
     principal = getattr(plan, "principal", None)
     kind = getattr(plan, "kind", None)
     queue = getattr(plan, "queue", None)
@@ -1075,9 +1182,57 @@ def other_binds_for_plan(gw: Any, target: Any, plan: Any) -> list[tuple[str, str
     return binds
 
 
-def other_binds_for_target_approval(gw: Any, target: Any) -> list[tuple[str, str]]:
-    """Reserve against protected home/workspace binds at approval time."""
-    return []
+def other_binds_for_target_approval(
+    gw: Any, target: Any
+) -> list[tuple[str, str]]:
+    """Real approval-time home/workspace binds for overlap checks.
+
+    The container binds its effective host home root read-write (the configured
+    ``container.host_home`` or the resolved target home tree) and the target
+    workspace root read-write.  A read-only data grant overlapping any of those
+    sources is contradictory and must be rejected before approval.
+    """
+    del gw
+    binds: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(path: object) -> None:
+        if not isinstance(path, str) or not path.startswith("/"):
+            return
+        try:
+            normalized = normalize_native_path(
+                path, allow_root=False, bind_safe=True
+            )
+        except DataPathError:
+            return
+        if normalized in seen:
+            return
+        seen.add(normalized)
+        binds.append((normalized, "rw"))
+
+    for host_home in _target_host_homes(target):
+        _add(host_home)
+    container = getattr(target, "container", None)
+    storage_root = (
+        getattr(container, "storage_root", None)
+        if container is not None
+        else None
+    )
+    home_base = getattr(target, "home_base", None)
+    if not isinstance(home_base, str) or not home_base:
+        if isinstance(storage_root, str) and storage_root not in ("", "/"):
+            home_base = storage_root.rstrip("/") + "-homes"
+        else:
+            home_base = None
+    if isinstance(home_base, str) and home_base.startswith("/"):
+        base = home_base.rstrip("/") or "/"
+        if base == "/":
+            target_home_root = "/" + str(target.name)
+        else:
+            target_home_root = base + "/" + str(target.name)
+        _add(target_home_root + "/workspaces")
+        _add(target_home_root)
+    return binds
 
 
 # ---------------------------------------------------------------------------
@@ -1233,10 +1388,12 @@ __all__ = [
     "current_shared_audience",
     "job_data_fields",
     "other_binds_for_plan",
+    "other_binds_for_target_approval",
     "parse_data_handles_field",
     "parse_query_model",
     "probe_source_directory",
     "project_grant_view",
+    "project_preview_data_mounts",
     "project_request_view",
     "project_target_selector",
     "record_shared_attach",
@@ -1246,6 +1403,7 @@ __all__ = [
     "resolve_target_selector",
     "revoked_job_effects",
     "submit_data_mounts_payload",
+    "shared_caller_grant",
     "suggest_mount_conflict",
     "target_protected_source_paths",
     "validate_destination_for_target",
