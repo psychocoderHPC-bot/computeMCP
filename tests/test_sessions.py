@@ -496,6 +496,80 @@ def _use_process(harness, process):
     harness.backend.create_session = create_session
 
 
+class _DropbearPtyProcess(_IgnoringSigtermProcess):
+    """Model Dropbear: channel close waits for the remote shell to exit.
+
+    Dropbear records recv_close but only sends CHANNEL_CLOSE after the shell
+    child exits; an SSH "signal" HUP request ends the interactive shell.
+    """
+
+    def __init__(self, *, hup_works=True, close_works=False, abort_works=False):
+        super().__init__(close_works=close_works, abort_works=abort_works)
+        self.hup_works = hup_works
+        self.signals = []
+
+    def send_signal(self, signal_name):
+        self.signals.append(signal_name)
+        if signal_name == "HUP" and self.hup_works:
+            self._finish()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+
+async def test_close_sends_hup_for_dropbear_pty_and_keeps_shared_connection(monkeypatch):
+    monkeypatch.setattr(
+        sessions_module, "SESSION_SIGNAL_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    harness = Harness()
+    process = _DropbearPtyProcess(hup_works=True)
+    _use_process(harness, process)
+    session = await harness.create()
+
+    await asyncio.wait_for(
+        harness.manager.close(session.id, owner="c"), timeout=5
+    )
+
+    assert process.signals == ["HUP"]
+    assert process.alive is False
+    assert process.close_calls == 0
+    assert process.abort_calls == 0
+    assert harness.backend.closed_connections == []
+    assert harness.manager._sessions == {}
+
+
+async def test_close_falls_back_to_channel_close_when_hup_is_ignored(monkeypatch):
+    monkeypatch.setattr(
+        sessions_module, "SESSION_SIGNAL_TIMEOUT", 0.05, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_TIMEOUT", 0.5, raising=False
+    )
+    monkeypatch.setattr(
+        sessions_module, "SESSION_CLOSE_ABORT_TIMEOUT", 0.05, raising=False
+    )
+    harness = Harness()
+    process = _DropbearPtyProcess(hup_works=False, close_works=True)
+    _use_process(harness, process)
+    session = await harness.create()
+
+    await asyncio.wait_for(
+        harness.manager.close(session.id, owner="c"), timeout=5
+    )
+
+    assert process.signals == ["HUP"]
+    assert process.close_calls >= 1
+    assert process.alive is False
+    assert harness.backend.closed_connections == []
+    assert harness.manager._sessions == {}
+
+
 async def test_close_confirms_remote_shell_exit_via_channel_close():
     harness = Harness()
     process = _IgnoringSigtermProcess()

@@ -1265,13 +1265,16 @@ alias job to a direct target. Parser v5 requires a bundle
 redeploy and old v3 helper output fails closed. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).
 
-All scheduler, parser, site-default and isolation checks in this repository use
-fake Slurm fixtures and temporary state. **Site-dependent checks are
-fake-tested only**. The operator checklist in
+The hermetic repository test suite uses fake Slurm fixtures and temporary
+state. In that suite **site-dependent checks are fake-tested only**. The
+GitHub-hosted live-stack workflow adds real single-host localhost Slurm,
+MariaDB/`slurmdbd`, Munge, Docker/Apptainer and SSH route coverage
+([live-stack-testing.md](live-stack-testing.md)), but does not replace
+site-specific verification. The operator checklist in
 [slurm-managed-queues.md](slurm-managed-queues.md#13-site-checklist-and-unsupported-cases)
 and the config v2 checks in
 [config-v2.md](config-v2.md#13-site-checklist-and-limitations)
-must be completed on the real site before enabling any queue or grant.
+must be completed on the real site before enabling managed queues or grants.
 
 ## The operator CLI (`computeMCP-gatewayctl`)
 

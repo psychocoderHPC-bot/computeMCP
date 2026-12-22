@@ -293,6 +293,32 @@ async def _request_structured(
         raise _gateway_tool_error_from_exception(exc) from None
 
 
+async def _job_request_structured(
+    client: Any,
+    method: str,
+    path: str,
+    *,
+    json: Any = None,
+    params: dict | None = None,
+    timeout: float | None = None,
+) -> Any:
+    """Wrap ``job_request`` so hidden-job 404s surface as structured MCP errors.
+
+    ``GatewayClient.job_request`` keeps its CLI-oriented
+    ``RuntimeError("job not found")`` normalization; MCP tools translate that
+    (and other runtime errors) into ``GatewayToolError`` so the SDK does not
+    turn them into a generic ``UnexpectedToolError``.
+    """
+    try:
+        return await client.job_request(
+            method, path, json=json, params=params, timeout=timeout
+        )
+    except RuntimeError as exc:
+        if str(exc) == JOB_NOT_FOUND_TEXT:
+            raise GatewayToolError("not_found", JOB_NOT_FOUND_TEXT) from None
+        raise _gateway_tool_error_from_exception(exc) from None
+
+
 def _split_route_job(result: Any) -> Any:
     """Expose route state separately from the shared job state.
 
@@ -1496,7 +1522,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         segment = _local_validate(
             lambda: _quote_path_segment(job_id, "job_id")
         )
-        return await client.job_request("GET", f"/v1/jobs/{segment}")
+        return await _job_request_structured(
+            client, "GET", f"/v1/jobs/{segment}"
+        )
 
     @mcp.tool()
     async def computeMCP_job_logs(job_id: str, stream: str = "both") -> dict:
@@ -1542,7 +1570,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         segment = _local_validate(
             lambda: _quote_path_segment(job_id, "job_id")
         )
-        return await client.job_request(
+        return await _job_request_structured(
+            client,
             "GET",
             f"/v1/jobs/{segment}",
             params={"wait": "true", "timeout": timeout},
@@ -1560,7 +1589,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         segment = _local_validate(
             lambda: _quote_path_segment(job_id, "job_id")
         )
-        return await client.job_request("POST", f"/v1/jobs/{segment}/cancel")
+        return await _job_request_structured(
+            client, "POST", f"/v1/jobs/{segment}/cancel"
+        )
 
     @mcp.tool()
     async def computeMCP_session_create(

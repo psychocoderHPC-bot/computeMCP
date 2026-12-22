@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+#
+# Localhost-only route sshd for the live-compute MCP CI stack.
+
+Port @ROUTE_PORT@
+ListenAddress 127.0.0.1
+AddressFamily inet
+HostKey @SSH_DIR@/route_host_ed25519
+PidFile @SSH_DIR@/sshd.pid
+AuthorizedKeysFile @SSH_DIR@/authorized_keys
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM no
+PermitRootLogin no
+AllowUsers @ROUTE_USER@
+StrictModes no
+AllowAgentForwarding no
+AllowTcpForwarding yes
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+MaxSessions 10
+MaxStartups 10:30:60
+UseDNS no
+PrintMotd no
+Subsystem sftp internal-sftp
+LogLevel INFO

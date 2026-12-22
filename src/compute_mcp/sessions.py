@@ -36,8 +36,12 @@ JobAuthorizer = Callable[[str, str], Awaitable[bool]]
 # raises JobAccessError (or SessionNotFound) when revoked.
 AccessRecheck = Callable[[], Awaitable[None]]
 
-# Bounded graceful-close and abort-confirmation windows for a PTY session.
+# Bounded graceful-close, HUP-signal and abort-confirmation windows for a PTY
+# session. Dropbear only acknowledges a channel close after the remote shell
+# exits, so an SSH "signal" HUP request is the escalation that terminates the
+# shell while keeping the shared SSH connection open.
 SESSION_CLOSE_TIMEOUT = 3.0
+SESSION_SIGNAL_TIMEOUT = 1.5
 SESSION_CLOSE_ABORT_TIMEOUT = 2.0
 # How often the janitor scans for idle or naturally closed sessions.
 SESSION_REAP_INTERVAL = 30.0
@@ -79,6 +83,29 @@ def _close_process_transport(process) -> None:
         terminate()
 
 
+def _signal_process_transport(process, signal_name: str) -> bool:
+    """Send an SSH channel "signal" request when the transport supports it.
+
+    ``SSHClientProcess.send_signal`` delegates to the channel request. Some
+    servers (Dropbear) keep the PTY channel open after a channel close until
+    the remote shell exits; SIGHUP ends the interactive shell and lets the
+    server publish exit status and CHANNEL_CLOSE. Test doubles without a
+    signal method return False and use the channel close/abort path.
+    """
+    for candidate in (process, getattr(process, "channel", None)):
+        if candidate is None:
+            continue
+        send_signal = getattr(candidate, "send_signal", None)
+        if not callable(send_signal):
+            continue
+        try:
+            send_signal(signal_name)
+            return True
+        except Exception:  # noqa: BLE001 - channel may already be closed
+            continue
+    return False
+
+
 def _abort_process_transport(process) -> None:
     """Immediately close the session channel when graceful close stalls."""
     channel = getattr(process, "channel", None)
@@ -106,16 +133,28 @@ def _abort_process_transport(process) -> None:
 async def _close_remote_process(process) -> None:
     """Close a PTY process and wait for confirmed channel shutdown.
 
-    ``terminate()`` sends an SSH SIGNAL TERM request. Interactive shells ignore
-    SIGTERM and some SSH servers do not implement the request, so the channel
-    stays open and the remote shell remains alive. Closing the SSH session
-    channel makes sshd close the PTY and HUP the shell; an abort escalation
-    sends an immediate CHANNEL_CLOSE even if buffered input blocks a graceful
-    close. A stalled or failed wait is reported, never treated as closed.
+    Interactive shells ignore SIGTERM and some SSH servers do not implement
+    the TERM request. OpenSSH closes the PTY and HUP the shell on channel
+    close, while Dropbear holds the channel open until the shell exits: send
+    an SSH "signal" HUP request first when supported, then fall back to a
+    graceful channel close and finally an abort (immediate CHANNEL_CLOSE)
+    for buffered/input-stalled channels. A stalled or failed wait is
+    reported, never treated as closed; the shared SSH connection is never
+    closed here so other jobs/sessions keep working.
     """
+    wait_error: Exception | None = None
+    if _signal_process_transport(process, "HUP"):
+        try:
+            await asyncio.wait_for(
+                process.wait_closed(), timeout=SESSION_SIGNAL_TIMEOUT
+            )
+            return
+        except asyncio.TimeoutError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - surfaced as a close failure
+            wait_error = exc
     with contextlib.suppress(Exception):
         _close_process_transport(process)
-    wait_error: Exception | None = None
     try:
         await asyncio.wait_for(
             process.wait_closed(), timeout=SESSION_CLOSE_TIMEOUT
@@ -124,7 +163,8 @@ async def _close_remote_process(process) -> None:
     except asyncio.TimeoutError:
         pass
     except Exception as exc:  # noqa: BLE001 - surfaced as a close failure
-        wait_error = exc
+        if wait_error is None:
+            wait_error = exc
     with contextlib.suppress(Exception):
         _abort_process_transport(process)
     try:
