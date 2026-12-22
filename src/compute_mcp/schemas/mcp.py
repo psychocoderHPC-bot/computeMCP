@@ -543,8 +543,13 @@ class ExecRequest(ClosedRequest):
     timeout: FiniteTimeout | None = Field(
         default=None,
         description=(
-            "Finite timeout in seconds; zero and negative values are forwarded "
-            "as supplied; omit to use the gateway default."
+            "Timeout in seconds. Omit to use the gateway's server.exec_timeout "
+            "default (900). Any finite number is accepted with no tool-level upper "
+            "bound; zero or negative values expire immediately. On timeout the "
+            "gateway returns HTTP 502 plain text 'remote command timed out' and "
+            "the MCP tool call fails; partial stdout/stderr is discarded, no "
+            "exit_status is returned, and there is no resumable handle. Use "
+            "persistent sessions or Slurm jobs for long-running commands."
         ),
     )
     env: dict[str, str] | None = Field(

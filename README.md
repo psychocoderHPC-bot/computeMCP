@@ -380,6 +380,29 @@ default. For a cheap target pick, pass `detail="minimal"` to the MCP tool or
 `computeMCP_status(target)` or `GET /v1/targets/{target}` for the full detail
 of one target.
 
+### Command timeouts and long-running commands
+
+`computeMCP_exec` is a synchronous call with no async handle. On normal
+completion it returns `exit_status`, `stdout` and `stderr`; a non-zero exit
+status is still a normal result. An omitted `timeout` uses the gateway's
+`server.exec_timeout` default (`900` s). An explicit timeout may be any finite
+number of seconds with no tool-level upper bound; bools, numeric strings and
+non-finite values are rejected, and `0` or a negative value expires
+immediately. For a positive explicit timeout, the MCP client waits up to
+`timeout + 30` seconds for the gateway result.
+
+When the timeout fires, the gateway returns HTTP 502 plain text
+`remote command timed out`; the MCP tool call fails with an error instead of
+returning result fields. Partial `stdout` and `stderr` are discarded, no
+`exit_status` is returned, and there is no resumable handle. Do not rely on
+the remote process being killed.
+
+Use `computeMCP_exec` only for short commands. For anything that may run for
+minutes (full test suites, long builds, debuggers, servers) or needs output
+before completion, use a persistent session (`computeMCP_session_create` and
+related tools) or, on Slurm targets, start and wait on a job with
+`computeMCP_job_start`/`computeMCP_job_wait` and address it with `job_id`.
+
 ## Create the remote development container
 
 You normally do not create it. When the wizard answer *Should the gateway build

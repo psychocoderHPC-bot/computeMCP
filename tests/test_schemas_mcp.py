@@ -372,6 +372,27 @@ def test_resource_ranges_and_finite_timeouts() -> None:
         "command": "true",
         "timeout": -1,
     }).timeout == -1.0
+    assert ExecRequest.model_validate({
+        "target": "rosi",
+        "command": "true",
+        "timeout": 100000,
+    }).timeout == 100000.0
+    exec_schema = _schema(ExecRequest)
+    properties = _object_mapping(exec_schema.get("properties"))
+    timeout_schema = _object_mapping(properties.get("timeout"))
+    description = timeout_schema.get("description")
+    assert isinstance(description, str)
+    normalized = " ".join(description.lower().split())
+    from compute_mcp.config import ServerConfig
+
+    default_timeout = f"{ServerConfig().exec_timeout:g}"
+    for anchor in (
+        "server.exec_timeout",
+        default_timeout,
+        "finite",
+        "http 502",
+    ):
+        assert anchor in normalized, anchor
     _invalid(ExecRequest, {
         "target": "rosi",
         "command": "true",
@@ -1257,12 +1278,12 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "queue": "gpu-v100",
                 "environment": "benchmark",
             },
-            "skills/computeMCP/SKILL.md:539",
+            "skills/computeMCP/SKILL.md:548",
         ),
         (
             ExecRequest,
             {"target": "hal", "command": "nvidia-smi"},
-            "skills/computeMCP/SKILL.md:836",
+            "skills/computeMCP/SKILL.md:845",
         ),
         (
             FileUploadRequest,
@@ -1271,7 +1292,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "local_path": "/tmp/run.sh",
                 "remote_path": "/work/run.sh",
             },
-            "skills/computeMCP/SKILL.md:837",
+            "skills/computeMCP/SKILL.md:846",
         ),
         (
             FileWriteRequest,
@@ -1280,7 +1301,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "path": "/work/notes.txt",
                 "content": "hello\n",
             },
-            "skills/computeMCP/SKILL.md:933",
+            "skills/computeMCP/SKILL.md:993",
         ),
         (
             FileDownloadRequest,
@@ -1289,7 +1310,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "remote_path": "/work/results.dat",
                 "local_path": "/tmp/results.dat",
             },
-            "skills/computeMCP/SKILL.md:943",
+            "skills/computeMCP/SKILL.md:1003",
         ),
         (
             JobPreviewRequest,

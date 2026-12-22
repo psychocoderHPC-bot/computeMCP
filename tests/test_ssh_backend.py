@@ -740,6 +740,35 @@ async def test_run_maps_channel_open_error_to_ssherror():
     assert "open failed" in msg
 
 
+async def test_run_timeout_maps_to_ssherror_without_result():
+    import time
+
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    class HangingConn:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        async def run(self, *args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+    conn = HangingConn()
+    started = time.monotonic()
+    with pytest.raises(SSHError) as excinfo:
+        await SSHBackend().run(conn, "true", timeout=0.01)
+    assert "remote command timed out" in str(excinfo.value)
+    assert conn.cancelled is True
+    assert time.monotonic() - started < 1.0
+
+    zero = HangingConn()
+    with pytest.raises(SSHError, match="remote command timed out"):
+        await SSHBackend().run(zero, "true", timeout=0)
+
+
 async def test_create_session_maps_channel_open_error_to_ssherror():
     from compute_mcp.ssh_backend import SSHBackend, SSHError
 
