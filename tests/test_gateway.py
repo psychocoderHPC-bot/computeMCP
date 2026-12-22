@@ -70,6 +70,161 @@ async def make_client(gateway):
     return client
 
 
+_FULL_TARGET_KEYS = (
+    "name",
+    "state",
+    "active_route",
+    "local_port",
+    "last_error",
+    "connected_since",
+    "clients",
+    "needs_refresh",
+    "provisioned_endpoint",
+    "awaiting_factor",
+    "resolved_plan",
+    "resolved_overrides",
+    "environment_of",
+    "container_limits",
+    "sharing",
+    "node_info",
+    "agent",
+    "job_transport",
+    "shared_job_id",
+    "usage",
+    "effective_rights",
+)
+
+
+def _heavy_target_row(
+    name,
+    *,
+    state="connected",
+    sharing="exclusive",
+    remaining=1,
+    usage=None,
+):
+    if usage is None:
+        usage = {
+            "target": {
+                "max_jobs": 8,
+                "effective_max_jobs": 4,
+                "used": 3,
+                "remaining": remaining,
+            },
+            "queues": {
+                "q-v100": {
+                    "max_jobs": 8,
+                    "effective_max_jobs": 4,
+                    "used": 3,
+                    "remaining": remaining,
+                    "runnable": remaining > 0,
+                    "reasons": [] if remaining > 0 else ["max_jobs_zero"],
+                },
+                "q-h100": {
+                    "max_jobs": 4,
+                    "effective_max_jobs": 2,
+                    "used": 1,
+                    "remaining": 1,
+                    "runnable": True,
+                    "reasons": [],
+                },
+            },
+            "environments": {
+                "development": {"limit": 2, "used": 1, "remaining": 1},
+                "production": {"limit": 4, "used": 2, "remaining": 2},
+            },
+        }
+    return {
+        "name": name,
+        "state": state,
+        "active_route": "jump-host" if state == "connected" else None,
+        "local_port": 2222 if name == "hal" else 2223,
+        "last_error": None,
+        "connected_since": (
+            "2026-01-01T00:00:00Z" if state == "connected" else None
+        ),
+        "clients": 1,
+        "needs_refresh": False,
+        "provisioned_endpoint": (
+            "127.0.0.1:2201" if state == "connected" else None
+        ),
+        "awaiting_factor": False,
+        "resolved_plan": {
+            "emitted": [
+                "--nodes=2",
+                "--nodelist=node[01-02]",
+                "--gpus-per-node=4",
+            ],
+            "mapped": {
+                "nodes": 2,
+                "gpus-per-node": 4,
+                "cpus-per-node": 32,
+            },
+            "defaulted": ["walltime"],
+            "suppressed": ["--exclusive"],
+            "not_emitted": ["--partition"],
+            "plan": {
+                "queue": "q-v100",
+                "environment": "development",
+                "walltime": "04:00:00",
+                "root_mode": "fakeroot",
+                "clean_home": "/home/agent",
+                "resources": {
+                    "nodes": 2,
+                    "gpus": 8,
+                    "cpus": 64,
+                    "memory_mib": 262144,
+                },
+            },
+            "defaults_used": {
+                "walltime": "04:00:00",
+                "root_mode": "fakeroot",
+            },
+            "overrides": {"gpus-per-node": 4, "cpus-per-node": 32},
+            "manual": {"account": "project-a", "qos": "normal"},
+            "account": "project-a",
+            "args": [
+                "--nodes=2",
+                "--gpus-per-node=4",
+                "--cpus-per-node=32",
+            ],
+        },
+        "resolved_overrides": {
+            "gpus-per-node": 4,
+            "cpus-per-node": 32,
+            "mem-per-node": 131072,
+            "mode": "managed",
+        },
+        "environment_of": None,
+        "container_limits": {"cpus": 64, "memory_mib": 262144},
+        "sharing": sharing,
+        "node_info": ["GPU nvidia", "x86 CPU", "NVLink 4"],
+        "agent": [
+            {"agent": "opencode", "model": "GWen 3.5"},
+            {"agent": "codex", "model": "Sole"},
+        ],
+        "job_transport": "mux",
+        "shared_job_id": "job-" + "a" * 32,
+        "usage": usage,
+        "effective_rights": {
+            "target": {
+                "max_jobs": 8,
+                "effective_max_jobs": 4,
+                "reasons": [],
+            },
+            "queues": {
+                "q-v100": {"max_jobs": 8, "effective_max_jobs": 4},
+                "q-h100": {"max_jobs": 4, "effective_max_jobs": 2},
+            },
+            "environments": {
+                "development": {"limit": 2},
+                "production": {"limit": 4},
+            },
+            "shared_use": True,
+        },
+    }
+
+
 def test_transport_override_tunnel_from_direct_target_supplies_ssh_target():
     gw = Gateway(make_gateway().config, transport_override="tunnel")
     for name in ("hal", "gpu03"):
@@ -151,6 +306,284 @@ async def test_unauthorized_target_is_forbidden_not_leaked():
         resp = await client.get("/v1/targets/does-not-exist", headers=auth("alpaka-token"))
         assert resp.status == 404
     finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible(
+    monkeypatch,
+):
+    gw = make_gateway()
+    rows = [
+        _heavy_target_row(
+            "hal", state="connected", sharing="exclusive", remaining=1
+        ),
+        _heavy_target_row(
+            "gpu03", state="connected", sharing="shared", remaining=0
+        ),
+    ]
+    monkeypatch.setattr(gw, "list_targets", lambda client: rows)
+    client = await make_client(gw)
+    try:
+        resp = await client.get("/v1/targets", headers=auth("admin-token"))
+        assert resp.status == 200
+        default_text = await resp.text()
+        body = json.loads(default_text)
+        assert body == {"targets": rows}
+        for row in body["targets"]:
+            assert list(row.keys()) == list(_FULL_TARGET_KEYS)
+            assert "connected" not in row
+            assert "remaining_jobs" not in row
+        explicit = await client.get(
+            "/v1/targets?detail=full", headers=auth("admin-token")
+        )
+        assert explicit.status == 200
+        assert await explicit.text() == default_text
+        assert json.dumps(body, separators=(",", ":")) == json.dumps(
+            {"targets": rows}, separators=(",", ":")
+        )
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_detail_minimal_shrinks_two_targets_by_10x(
+    monkeypatch,
+):
+    gw = make_gateway()
+    rows = [
+        _heavy_target_row(
+            "hal", state="connected", sharing="exclusive", remaining=1
+        ),
+        _heavy_target_row(
+            "gpu03", state="connected", sharing="shared", remaining=0
+        ),
+    ]
+    assert rows[0]["resolved_plan"]["emitted"]
+    assert rows[0]["effective_rights"]["queues"]
+    assert rows[0]["usage"]["queues"]
+    monkeypatch.setattr(gw, "list_targets", lambda client: rows)
+    client = await make_client(gw)
+    try:
+        full_resp = await client.get(
+            "/v1/targets", headers=auth("admin-token")
+        )
+        full = await full_resp.json()
+        minimal_resp = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("admin-token")
+        )
+        assert minimal_resp.status == 200
+        minimal = await minimal_resp.json()
+        assert minimal == {
+            "targets": [
+                {
+                    "name": "hal",
+                    "state": "connected",
+                    "sharing": "exclusive",
+                    "remaining_jobs": 1,
+                    "connected": True,
+                },
+                {
+                    "name": "gpu03",
+                    "state": "connected",
+                    "sharing": "shared",
+                    "remaining_jobs": 0,
+                    "connected": True,
+                },
+            ]
+        }
+        for row in minimal["targets"]:
+            assert list(row.keys()) == [
+                "name",
+                "state",
+                "sharing",
+                "remaining_jobs",
+                "connected",
+            ]
+        full_size = len(
+            json.dumps(full, separators=(",", ":")).encode("utf-8")
+        )
+        minimal_size = len(
+            json.dumps(minimal, separators=(",", ":")).encode("utf-8")
+        )
+        assert minimal_size * 10 <= full_size
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_detail_minimal_field_derivation(
+    monkeypatch,
+):
+    gw = make_gateway()
+    connected = _heavy_target_row(
+        "hal", state="connected", sharing="exclusive", remaining=3
+    )
+    disconnected = _heavy_target_row(
+        "gpu03", state="disconnected", sharing="unknown", remaining=0
+    )
+    unavailable = _heavy_target_row(
+        "unavailable",
+        state="connecting",
+        sharing="shared",
+        usage={"unavailable": True, "code": "state_corrupt"},
+    )
+    missing_usage = _heavy_target_row(
+        "missing", state="failed", sharing="unknown", remaining=7
+    )
+    del missing_usage["usage"]
+    malformed = _heavy_target_row(
+        "malformed",
+        state="connected",
+        sharing="exclusive",
+        usage={"target": {"remaining": "3"}},
+    )
+    bool_usage = _heavy_target_row(
+        "boolrow",
+        state="connected",
+        sharing="exclusive",
+        usage={"target": {"remaining": True}},
+    )
+    rows = [
+        connected,
+        disconnected,
+        unavailable,
+        missing_usage,
+        malformed,
+        bool_usage,
+    ]
+    monkeypatch.setattr(gw, "list_targets", lambda client: rows)
+    client = await make_client(gw)
+    try:
+        resp = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("admin-token")
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        by_name = {row["name"]: row for row in body["targets"]}
+        assert by_name["hal"] == {
+            "name": "hal",
+            "state": "connected",
+            "sharing": "exclusive",
+            "remaining_jobs": 3,
+            "connected": True,
+        }
+        assert by_name["gpu03"] == {
+            "name": "gpu03",
+            "state": "disconnected",
+            "sharing": "unknown",
+            "remaining_jobs": 0,
+            "connected": False,
+        }
+        assert by_name["unavailable"]["remaining_jobs"] is None
+        assert by_name["missing"]["remaining_jobs"] is None
+        assert by_name["malformed"]["remaining_jobs"] is None
+        assert by_name["boolrow"]["remaining_jobs"] is None
+        for row in body["targets"]:
+            assert row["connected"] is (row["state"] == "connected")
+        full_resp = await client.get(
+            "/v1/targets?detail=full", headers=auth("admin-token")
+        )
+        default_resp = await client.get(
+            "/v1/targets", headers=auth("admin-token")
+        )
+        assert await full_resp.text() == await default_resp.text()
+    finally:
+        await client.close()
+
+
+async def test_gateway_list_targets_invalid_detail_is_invalid_request():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        unauth = await client.get("/v1/targets?detail=bogus")
+        assert unauth.status == 401
+        for query in ("?detail=bogus", "?detail="):
+            resp = await client.get(
+                "/v1/targets" + query, headers=auth("admin-token")
+            )
+            assert resp.status == 400, query
+            body = await resp.json()
+            assert body["code"] == "invalid_request", body
+            message = body["message"]
+            assert isinstance(message, str) and "detail" in message, body
+            assert "hal" not in message and "gpu03" not in message, body
+    finally:
+        await client.close()
+
+
+async def test_mcp_targets_detail_matches_http_route(monkeypatch):
+    from compute_mcp.mcp_server import GatewayClient, build_server
+
+    class RecordingGatewayClient(GatewayClient):
+        def __init__(self, base_url, token):
+            super().__init__(base_url, token)
+            self.calls = []
+
+        async def request(
+            self, method, path, *, json=None, params=None, timeout=None
+        ):
+            self.calls.append((method, path, json, params, timeout))
+            return await super().request(
+                method, path, json=json, params=params, timeout=timeout
+            )
+
+    gw = make_gateway()
+    rows = [
+        _heavy_target_row(
+            "hal", state="connected", sharing="exclusive", remaining=1
+        ),
+        _heavy_target_row(
+            "gpu03", state="disconnected", sharing="shared", remaining=0
+        ),
+    ]
+    monkeypatch.setattr(gw, "list_targets", lambda client: rows)
+    client = await make_client(gw)
+    base = str(client.make_url("/")).rstrip("/")
+    gateway_client = RecordingGatewayClient(base, "admin-token")
+    try:
+        default_resp = await client.get(
+            "/v1/targets", headers=auth("admin-token")
+        )
+        default_http = await default_resp.json()
+        minimal_resp = await client.get(
+            "/v1/targets?detail=minimal", headers=auth("admin-token")
+        )
+        minimal_http = await minimal_resp.json()
+        mcp = build_server(gateway_client)
+        default_result = await mcp.call_tool("computeMCP_targets", {})
+        default_mcp = json.loads(default_result.content[0].text)
+        assert default_mcp == default_http
+        assert gateway_client.calls[-1] == (
+            "GET",
+            "/v1/targets",
+            None,
+            None,
+            None,
+        )
+        minimal_result = await mcp.call_tool(
+            "computeMCP_targets", {"detail": "minimal"}
+        )
+        minimal_mcp = json.loads(minimal_result.content[0].text)
+        assert minimal_mcp == minimal_http
+        assert gateway_client.calls[-1] == (
+            "GET",
+            "/v1/targets",
+            None,
+            {"detail": "minimal"},
+            None,
+        )
+        full_result = await mcp.call_tool(
+            "computeMCP_targets", {"detail": "full"}
+        )
+        full_mcp = json.loads(full_result.content[0].text)
+        assert full_mcp == default_http
+        assert gateway_client.calls[-1] == (
+            "GET",
+            "/v1/targets",
+            None,
+            None,
+            None,
+        )
+    finally:
+        await gateway_client.close()
         await client.close()
 
 

@@ -50,6 +50,12 @@ semantic versioning.
 
 ### Added
 
+- `computeMCP_targets(detail="minimal")` and `GET /v1/targets?detail=minimal`
+  return a compact target-pick view with only `name`, `state`, `sharing`,
+  `remaining_jobs` and `connected` (`state == "connected"`; `remaining_jobs`
+  is `null` when usage is unavailable). The default `detail="full"` response
+  remains byte-compatible with the previous target rows, and invalid `detail`
+  values return `invalid_request`.
 - Pydantic v2 boundary validation models under `src/compute_mcp/schemas/`
   (`base.py`, `mcp.py`, `gateway.py`, `settings.py`, `responses.py`,
   `records.py`), with `pydantic>=2.12,<3` as a direct runtime dependency
