@@ -15,13 +15,16 @@ Wire contract and versioning
   be complete private managed records.
 * ``schema_version == 5``: adds headless execution and workspace fields.
   Preset provenance is optional; if present it must be complete.
+* ``schema_version == 6``: adds frozen explicit data-mount selection,
+  audience, plan digest and per-client shared attach state.  Empty data
+  selection fields stay valid defaults for schema 3/4/5 records.
 
 Legacy ``schema_version`` 1/2 records are rejected with
 ``unsupported_schema_version`` (the historical reader had no migration hook
 either). Unknown newer schema versions are rejected the same way with a
-message naming the readable versions (3, 4 and 5). There is no automatic
+message naming the readable versions (3, 4, 5 and 6). There is no automatic
 upgrade/downgrade path: an older gateway refuses newer records and a newer
-gateway still understands schema 3/4/5.
+gateway still understands schema 3/4/5/6.
 
 Compatibility policy
 --------------------
@@ -130,11 +133,38 @@ SchemaVersionT = TypeVar("SchemaVersionT", bound=int)
 def _empty_run_env() -> list[tuple[str, str]]:
     return []
 
+
+def _empty_json_objects() -> list[JsonObject]:
+    return []
+
 _JOB_ID_RE = re.compile(r"^job-[0-9a-f]{32}$")
 _SCHEDULER_ID_RE = re.compile(r"^[0-9]+$")
 _PRESET_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PRESET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
+_DATA_PLAN_DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+_DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}$")
+_DATA_MOUNT_KEYS = frozenset(
+    {
+        "handle",
+        "grant_id",
+        "native_path",
+        "mount_path",
+        "access",
+        "resource_revision",
+        "grant_revision",
+    }
+)
+_DATA_AUDIENCE_GRANT_KEYS = frozenset(
+    {
+        "handle",
+        "client",
+        "grant_id",
+        "grant_revision",
+        "access",
+        "resource_revision",
+    }
+)
 
 _KINDS = frozenset({"shared", "private"})
 _VALID_STATES = frozenset(
@@ -406,6 +436,248 @@ def _valid_preset_digest(value: object) -> bool:
     return isinstance(value, str) and bool(_PRESET_DIGEST_RE.match(value))
 
 
+def _coerce_string_sequence(value: object, *, what: str) -> list[str]:
+    if value is None:
+        return []
+    if _is_object_list(value):
+        items: list[object] = list(value)
+    elif _is_object_tuple(value):
+        items = list(value)
+    else:
+        raise ValueError(f"{what} must be a list of strings")
+    result: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"{what} must be a list of non-empty strings")
+        result.append(item)
+    return result
+
+
+def _coerce_mount_sequence(value: object) -> list[dict[str, object]]:
+    if value is None:
+        return []
+    if _is_object_list(value):
+        items: list[object] = list(value)
+    elif _is_object_tuple(value):
+        items = list(value)
+    else:
+        raise ValueError("data_mounts must be a list of mount objects")
+    result: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError("data_mounts entries must be objects")
+        result.append(dict(cast(Mapping[str, object], item)))
+    return result
+
+
+def _validate_audience_grants(
+    value: object, handles: tuple[str, ...], error_cls: type[Exception]
+) -> tuple[JsonObject, ...]:
+    if value is None:
+        return ()
+    if _is_object_list(value):
+        items: list[object] = list(value)
+    elif _is_object_tuple(value):
+        items = list(value)
+    else:
+        raise error_cls("data_audience_grants must be a list of objects")
+    entries: list[JsonObject] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise error_cls("data_audience_grants entries must be objects")
+        raw_item = cast(Mapping[object, object], item)
+        if not _is_str_mapping(raw_item):
+            raise error_cls("data_audience_grants entries have unexpected fields")
+        if frozenset(raw_item.keys()) != _DATA_AUDIENCE_GRANT_KEYS:
+            raise error_cls("data_audience_grants entries have unexpected fields")
+        try:
+            cleaned = _plain_json_value(
+                dict(raw_item), what="data_audience_grants"
+            )
+        except ValueError as exc:
+            raise error_cls(str(exc)) from exc
+        if not isinstance(cleaned, dict):
+            raise error_cls("data_audience_grants entries must be objects")
+        handle = cleaned.get("handle")
+        client = cleaned.get("client")
+        grant_id = cleaned.get("grant_id")
+        access = cleaned.get("access")
+        grant_revision = cleaned.get("grant_revision")
+        resource_revision = cleaned.get("resource_revision")
+        if not isinstance(handle, str) or not handle:
+            raise error_cls("data_audience_grants handle is invalid")
+        if not isinstance(client, str) or not client:
+            raise error_cls("data_audience_grants client is invalid")
+        if not isinstance(grant_id, str) or not _DATA_GRANT_ID_RE.match(grant_id):
+            raise error_cls("data_audience_grants grant_id is invalid")
+        if access not in ("ro", "rw"):
+            raise error_cls("data_audience_grants access is invalid")
+        for revision in (grant_revision, resource_revision):
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 1
+            ):
+                raise error_cls("data_audience_grants revision is invalid")
+        entries.append(cleaned)
+    entries.sort(key=lambda entry: (str(entry["handle"]), str(entry["client"])))
+    keys = [(entry["handle"], entry["client"]) for entry in entries]
+    if len(set(keys)) != len(keys):
+        raise error_cls("data_audience_grants must be unique")
+    for entry in entries:
+        if entry["handle"] not in handles:
+            raise error_cls("data_audience_grants handle must be selected")
+    return tuple(entries)
+
+
+def _validate_data_fields(
+    *,
+    schema_version: int,
+    data_handles: object,
+    data_mounts: object,
+    data_audience: object,
+    data_audience_grants: object = None,
+    data_plan_digest: object,
+    data_attached_clients: object,
+    data_activated_at: object,
+    error_cls: type[Exception],
+) -> tuple[
+    tuple[str, ...],
+    tuple[JsonObject, ...],
+    tuple[str, ...],
+    tuple[JsonObject, ...],
+    str | None,
+    tuple[str, ...],
+    int | float | None,
+]:
+    if data_handles is None:
+        handles: tuple[str, ...] = ()
+    else:
+        if _is_object_list(data_handles):
+            raw_handle_items: list[object] = list(data_handles)
+        elif _is_object_tuple(data_handles):
+            raw_handle_items = list(data_handles)
+        else:
+            raise error_cls("data_handles must be a tuple of strings")
+        handles_list: list[str] = []
+        for item in raw_handle_items:
+            if not isinstance(item, str) or not item:
+                raise error_cls("data_handles must be a tuple of strings")
+            handles_list.append(item)
+        handles = tuple(handles_list)
+        if handles:
+            try:
+                from .data import normalize_handles
+            except ImportError as exc:  # pragma: no cover
+                raise error_cls("data_handles validation is unavailable") from exc
+            try:
+                normalized = normalize_handles(list(handles))
+            except (ValueError, TypeError) as exc:
+                raise error_cls("invalid data_handles") from exc
+            if normalized != handles:
+                raise error_cls(
+                    "data_handles must be sorted, unique valid handles"
+                )
+
+    if data_mounts is None:
+        raw_mounts: list[object] = []
+    elif _is_object_list(data_mounts):
+        raw_mounts = list(data_mounts)
+    elif _is_object_tuple(data_mounts):
+        raw_mounts = list(data_mounts)
+    else:
+        raise error_cls("data_mounts must be a list of mount objects")
+    mounts: list[JsonObject] = []
+    for item in raw_mounts:
+        if not isinstance(item, Mapping):
+            raise error_cls("data_mounts entries must be objects")
+        raw_item = cast(Mapping[object, object], item)
+        if not _is_str_mapping(raw_item):
+            raise error_cls("data_mounts entries have unexpected fields")
+        if frozenset(raw_item.keys()) != _DATA_MOUNT_KEYS:
+            raise error_cls("data_mounts entries have unexpected fields")
+        try:
+            cleaned = _plain_json_value(dict(raw_item), what="data_mounts")
+        except ValueError as exc:
+            raise error_cls(str(exc)) from exc
+        if not isinstance(cleaned, dict):
+            raise error_cls("data_mounts entries must be objects")
+        handle = cleaned.get("handle")
+        grant_id = cleaned.get("grant_id")
+        native_path = cleaned.get("native_path")
+        mount_path = cleaned.get("mount_path")
+        access = cleaned.get("access")
+        resource_revision = cleaned.get("resource_revision")
+        grant_revision = cleaned.get("grant_revision")
+        if not isinstance(handle, str) or not handle:
+            raise error_cls("data_mounts handle is invalid")
+        if not isinstance(grant_id, str) or not _DATA_GRANT_ID_RE.match(grant_id):
+            raise error_cls("data_mounts grant_id is invalid")
+        for path_value in (native_path, mount_path):
+            if (
+                not isinstance(path_value, str)
+                or not path_value.startswith("/")
+                or ".." in path_value.split("/")
+                or any(
+                    ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path_value
+                )
+            ):
+                raise error_cls("data_mounts path is invalid")
+        if access not in ("ro", "rw"):
+            raise error_cls("data_mounts access is invalid")
+        for revision in (resource_revision, grant_revision):
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 1
+            ):
+                raise error_cls("data_mounts revision is invalid")
+        mounts.append(cleaned)
+    if mounts:
+        mount_handles = tuple(str(item["handle"]) for item in mounts)
+        if mount_handles != handles:
+            raise error_cls("data_mounts must match data_handles")
+
+    audience = _coerce_string_sequence(data_audience, what="data_audience")
+    attached = _coerce_string_sequence(
+        data_attached_clients, what="data_attached_clients"
+    )
+    audience_tuple = tuple(sorted(set(audience)))
+    attached_tuple = tuple(sorted(set(attached)))
+    audience_grants = _validate_audience_grants(
+        data_audience_grants, handles, error_cls
+    )
+    if data_plan_digest is not None:
+        if not isinstance(data_plan_digest, str) or not _DATA_PLAN_DIGEST_RE.match(
+            data_plan_digest
+        ):
+            raise error_cls("data_plan_digest is invalid")
+    if data_activated_at is not None:
+        if isinstance(data_activated_at, bool) or not isinstance(
+            data_activated_at, (int, float)
+        ):
+            raise error_cls("data_activated_at must be a timestamp or null")
+    if schema_version != 6 and (
+        handles
+        or mounts
+        or audience_tuple
+        or audience_grants
+        or data_plan_digest is not None
+        or attached_tuple
+        or data_activated_at is not None
+    ):
+        raise error_cls("data selection fields require schema_version 6")
+    return (
+        handles,
+        tuple(mounts),
+        audience_tuple,
+        audience_grants,
+        data_plan_digest,
+        attached_tuple,
+        data_activated_at,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Nested closed payloads
 # ---------------------------------------------------------------------------
@@ -503,6 +775,15 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
     workspace_scope: StrictStr | None = None
     workspace_mode: StrictStr | None = None
     workspace_dir: StrictStr | None = None
+    data_handles: list[str] = Field(default_factory=list)
+    data_mounts: list[JsonObject] = Field(default_factory=_empty_json_objects)
+    data_audience: list[str] = Field(default_factory=list)
+    data_audience_grants: list[JsonObject] = Field(
+        default_factory=_empty_json_objects
+    )
+    data_plan_digest: StrictStr | None = None
+    data_attached_clients: list[str] = Field(default_factory=list)
+    data_activated_at: int | float | None = None
     revision: Annotated[StrictInt, Field(ge=0)] = 0
     scheduler_status: StrictStr | None = None
     scheduler_code: StrictStr | None = None
@@ -571,7 +852,13 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
     def _coerce_updated_at(cls, value: object) -> object:
         return _coerce_required_timestamp(value)
 
-    @field_validator("auth_verified_at", "scheduler_running_at", "host_key_adopted_at", mode="before")
+    @field_validator(
+        "auth_verified_at",
+        "scheduler_running_at",
+        "host_key_adopted_at",
+        "data_activated_at",
+        mode="before",
+    )
     @classmethod
     def _coerce_checked_timestamps(cls, value: object) -> object:
         return _coerce_checked_timestamp(value)
@@ -645,6 +932,27 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
         if value == "interactive":
             return None
         return value
+
+    @field_validator(
+        "data_handles", "data_audience", "data_attached_clients", mode="before"
+    )
+    @classmethod
+    def _coerce_data_string_lists(
+        cls, value: object, info: ValidationInfo
+    ) -> object:
+        return _coerce_string_sequence(
+            value, what=info.field_name or "data field"
+        )
+
+    @field_validator("data_mounts", mode="before")
+    @classmethod
+    def _coerce_data_mounts(cls, value: object) -> object:
+        return _coerce_mount_sequence(value)
+
+    @field_validator("data_audience_grants", mode="before")
+    @classmethod
+    def _coerce_data_audience_grants(cls, value: object) -> object:
+        return _coerce_mount_sequence(value)
 
     # -- scalar/domain field checks ---------------------------------------
 
@@ -802,7 +1110,7 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
                 "preset provenance fields require schema_version 4"
             )
         preset_complete = self.schema_version == 4 or (
-            self.schema_version == 5 and preset_present
+            self.schema_version in (5, 6) and preset_present
         )
         if preset_complete:
             if self.kind != "private":
@@ -917,10 +1225,45 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
             or self.workspace_mode is not None
             or self.workspace_dir is not None
         )
-        if has_execution_fields and self.schema_version != 5:
+        if has_execution_fields and self.schema_version not in (5, 6):
             raise ValueError(
                 "headless/workspace fields require schema_version 5"
             )
+        try:
+            (
+                data_handles,
+                data_mounts,
+                data_audience,
+                data_audience_grants,
+                data_plan_digest,
+                data_attached_clients,
+                data_activated_at,
+            ) = _validate_data_fields(
+                schema_version=self.schema_version,
+                data_handles=self.data_handles,
+                data_mounts=self.data_mounts,
+                data_audience=self.data_audience,
+                data_audience_grants=self.data_audience_grants,
+                data_plan_digest=self.data_plan_digest,
+                data_attached_clients=self.data_attached_clients,
+                data_activated_at=self.data_activated_at,
+                error_cls=ValueError,
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        object.__setattr__(self, "data_handles", list(data_handles))
+        object.__setattr__(
+            self, "data_mounts", [dict(item) for item in data_mounts]
+        )
+        object.__setattr__(self, "data_audience", list(data_audience))
+        object.__setattr__(
+            self, "data_audience_grants", [dict(item) for item in data_audience_grants]
+        )
+        object.__setattr__(self, "data_plan_digest", data_plan_digest)
+        object.__setattr__(
+            self, "data_attached_clients", list(data_attached_clients)
+        )
+        object.__setattr__(self, "data_activated_at", data_activated_at)
         return self
 
     @computed_field
@@ -946,8 +1289,12 @@ class JobRecordV5(_JobRecordBase[Literal[5]]):
     """Durable job record schema 5 (headless execution/workspace fields)."""
 
 
+class JobRecordV6(_JobRecordBase[Literal[6]]):
+    """Durable job record schema 6 (frozen data-mount selection/ledger)."""
+
+
 JobRecordModel: TypeAlias = Annotated[
-    JobRecordV3 | JobRecordV4 | JobRecordV5,
+    JobRecordV3 | JobRecordV4 | JobRecordV5 | JobRecordV6,
     Field(discriminator="schema_version"),
 ]
 
@@ -958,7 +1305,7 @@ _REQUIRED_RECORD_KEYS = (
     "target",
     "kind",
 )
-_READABLE_SCHEMA_VERSIONS = (3, 4, 5)
+_READABLE_SCHEMA_VERSIONS = (3, 4, 5, 6)
 
 
 def _load_model(
@@ -1046,12 +1393,12 @@ def load_record_model(data: object) -> JobRecordModel:
             message = (
                 f"unsupported schema_version {raw_schema}: legacy schema "
                 "versions 1 and 2 are not readable and have no migration path; "
-                "readable versions are 3, 4 and 5"
+                "readable versions are 3, 4, 5 and 6"
             )
         else:
             message = (
                 f"unsupported schema_version {raw_schema}: readable versions "
-                "are 3, 4 and 5"
+                "are 3, 4, 5 and 6"
             )
         raise BoundaryError(
             "records.job",
@@ -1067,7 +1414,9 @@ def load_record_model(data: object) -> JobRecordModel:
         return _load_model(JobRecordV3, data, boundary="records.job")
     if raw_schema == 4:
         return _load_model(JobRecordV4, data, boundary="records.job")
-    return _load_model(JobRecordV5, data, boundary="records.job")
+    if raw_schema == 5:
+        return _load_model(JobRecordV5, data, boundary="records.job")
+    return _load_model(JobRecordV6, data, boundary="records.job")
 
 
 def load_envelope(raw: bytes | str) -> JobRecordModel:
@@ -1188,6 +1537,13 @@ def dump_record_model(model: JobRecordModel) -> dict[str, object]:
         "workspace_scope": model.workspace_scope,
         "workspace_mode": model.workspace_mode,
         "workspace_dir": model.workspace_dir,
+        "data_handles": list(model.data_handles),
+        "data_mounts": [dict(item) for item in model.data_mounts],
+        "data_audience": list(model.data_audience),
+        "data_audience_grants": [dict(item) for item in model.data_audience_grants],
+        "data_plan_digest": model.data_plan_digest,
+        "data_attached_clients": list(model.data_attached_clients),
+        "data_activated_at": model.data_activated_at,
         "revision": model.revision,
         "scheduler_status": model.scheduler_status,
         "scheduler_code": model.scheduler_code,
@@ -1248,6 +1604,13 @@ class SubmissionSidecar(ForwardResponse):
     preset_binding_digest: JsonValue = None
     preset_lock_digest: JsonValue = None
     preset_parent_chain: JsonValue = None
+    data_handles: JsonValue = None
+    data_mounts: JsonValue = None
+    data_audience: JsonValue = None
+    data_audience_grants: JsonValue = None
+    data_plan_digest: JsonValue = None
+    data_attached_clients: JsonValue = None
+    data_activated_at: JsonValue = None
     updated_at: JsonValue = None
     authorized_at: JsonValue = None
     accepted_at: JsonValue = None

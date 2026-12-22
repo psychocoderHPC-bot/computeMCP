@@ -175,6 +175,31 @@ def _validate_scheduler_evidence(value: str) -> str:
     return value
 
 
+def _normalize_data_handles(value: object) -> list[str] | None:
+    """Validate the explicit data selection at the gateway boundary.
+
+    Omitted/null/empty selections normalize to no selected data; valid
+    identifiers are returned in sorted order.  Invalid identifiers, duplicate
+    entries, wrong types and selections above the contract bound are rejected.
+    """
+    if value is None:
+        return None
+    try:
+        from .data import normalize_handles
+    except ImportError as exc:  # pragma: no cover - contract module ships with gateway
+        raise ValueError("data_handles are not supported") from exc
+    try:
+        normalized = normalize_handles(value)
+    except (ValueError, TypeError) as exc:
+        message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+        raise ValueError(message or "invalid data_handles") from exc
+    if any(not item for item in normalized):
+        raise ValueError("invalid data_handles")
+    if not normalized:
+        return None
+    return list(normalized)
+
+
 TargetName: TypeAlias = Annotated[str, AfterValidator(_validate_target_name_value)]
 EnvironmentName: TypeAlias = Annotated[
     str, AfterValidator(_validate_environment_name)
@@ -202,6 +227,10 @@ SchedulerEvidence: TypeAlias = Annotated[
     str,
     Field(max_length=2048),
     AfterValidator(_validate_scheduler_evidence),
+]
+DataHandles: TypeAlias = Annotated[
+    list[str] | None,
+    AfterValidator(_normalize_data_handles),
 ]
 
 ScalarValue: TypeAlias = str | int | float | bool | None
@@ -290,6 +319,7 @@ class _ManagedOverridesBase(ClosedRequest):
     environment: EnvironmentName | None = None
     root_mode: Literal["fakeroot", "clean"] | None = None
     clean_home: str | None = None
+    data_handles: DataHandles = None
 
     @model_validator(mode="after")
     def _validate_override_sources(self) -> Self:
@@ -747,6 +777,7 @@ class FileChmodRequest(_LegacyRequest):
 
 __all__ = [
     "ConnectRequest",
+    "DataHandles",
     "DraftConfirmRequest",
     "DraftCreateRequest",
     "DraftRevokeRequest",

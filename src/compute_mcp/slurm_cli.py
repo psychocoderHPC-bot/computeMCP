@@ -308,6 +308,34 @@ def validate_target_selector(value: object, field: str = "target") -> str:
         raise _invalid(f"'{field}' must be a valid target or alias name") from exc
 
 
+def validate_data_handles(value: object) -> tuple[str, ...]:
+    """Validate and normalize an explicit data-handle selection.
+
+    ``None``/empty normalizes to an empty selection.  Invalid identifiers,
+    wrong containers/types, duplicates and selections above the contract limit
+    raise ``InterfaceError("invalid_request", ...)`` like every other local
+    interface field.
+    """
+    if value is None:
+        return ()
+    try:
+        from .schemas.data import normalize_handles
+    except ImportError as exc:  # pragma: no cover - contract module ships with gateway
+        raise _invalid("data_handles are not supported by this installation") from exc
+    try:
+        normalized = normalize_handles(value)
+    except (ValueError, TypeError) as exc:
+        message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+        if message:
+            raise _invalid(f"invalid data_handles: {message}") from exc
+        raise _invalid("invalid data_handles") from exc
+    if not isinstance(normalized, tuple) or any(
+        not isinstance(item, str) or not item for item in normalized
+    ):
+        raise _invalid("invalid data_handles")
+    return normalized
+
+
 def validate_overrides(
     overrides: object, *, preserve_values: bool = False
 ) -> dict[str, object] | None:
@@ -500,6 +528,7 @@ def build_plan_body(
     env: object = None,
     cwd: str | None = None,
     workspace: object = None,
+    data_handles: object = None,
     supplied: object = None,
     preserve_overrides: bool = False,
 ) -> dict[str, object] | None:
@@ -628,6 +657,11 @@ def build_plan_body(
         body["workspace"] = {"scope": scope, "mode": mode}
     elif was_supplied("workspace"):
         body["workspace"] = None
+    if data_handles is not None:
+        normalized_handles = validate_data_handles(data_handles)
+        body["data_handles"] = list(normalized_handles)
+    elif was_supplied("data_handles"):
+        body["data_handles"] = None
     return body or None
 
 

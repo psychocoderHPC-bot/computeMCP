@@ -145,6 +145,22 @@ GATEWAY_ERROR_CODES: frozenset[str] = frozenset(
         "apply_failed",
         "shared_profile_conflict",
         "cluster_mismatch",
+        "data_not_found",
+        "data_access_denied",
+        "data_grant_revoked",
+        "data_source_missing",
+        "data_source_not_directory",
+        "data_source_changed",
+        "data_source_unavailable",
+        "data_source_protected",
+        "data_source_invalid",
+        "mount_path_conflict",
+        "shared_data_access_conflict",
+        "data_activation_timeout",
+        "data_capability_missing",
+        "request_state_conflict",
+        "route_required",
+        "invalid_regex",
         # Middleware/parser fallbacks observed in gateway.py/mcp_server.py.
         "unauthorized",
         "transport_error",
@@ -337,6 +353,22 @@ class JobWorkspaceView(_ResponseModel):
     mount_path: str
 
 
+class JobDataMountView(_ResponseModel):
+    handle: str
+    grant_id: str
+    native_path: str
+    mount_path: str
+    access: str
+    resource_revision: int
+    grant_revision: int
+    availability: str | None = None
+    label: str | None = None
+
+
+def _empty_data_mount_views() -> list[JobDataMountView]:
+    return []
+
+
 class JobView(_ResponseModel):
     """Caller-facing job record view from ``_public_job``.
 
@@ -383,6 +415,10 @@ class JobView(_ResponseModel):
     preset: str | None = None
     run_mode: str | None = None
     workspace: JobWorkspaceView | None = None
+    data_handles: list[str] = Field(default_factory=list)
+    data_mounts: list[JobDataMountView] = Field(
+        default_factory=_empty_data_mount_views
+    )
     owner: str | None = None
 
 
