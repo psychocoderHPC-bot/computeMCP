@@ -50,8 +50,10 @@ semantic versioning.
   resolution step). Closed, strict models cover MCP tool requests and closed
   gateway JSON bodies; `ParsedTextRequest` with pure `parse_*` helpers covers
   environment and CLI text settings (the TOML loader in `config.py` remains
-  authoritative and is not migrated); `ForwardResponse` covers gateway
-  responses, persisted records and sidecars. Validation failures map to
+  authoritative and is not migrated); `ForwardResponse` is the
+  forward-compatible base pattern for persisted records and sidecars, and
+  `schemas/responses.py` models use their own local base with the same policy.
+  Validation failures map to
   redacted `BoundaryError`/`FieldIssue` records with dotted field paths and
   never echo submitted values. Closed request models with aliased wire keys
   validate only the published wire names (`validate_by_alias=True`,

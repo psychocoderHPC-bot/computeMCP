@@ -5,9 +5,13 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import math
-from typing import TypeGuard
+import os
+from pathlib import Path
+import socket
+from typing import NoReturn, TypeGuard
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -1297,32 +1301,53 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
         assert isinstance(model.model_validate(payload), BaseModel), source
 
 
-def test_validation_performs_no_filesystem_or_network_io() -> None:
+def _forbidden_io(*_args: object, **_kwargs: object) -> NoReturn:
+    raise AssertionError(
+        "model validation must not perform filesystem or network I/O"
+    )
+
+
+def test_validation_performs_no_filesystem_or_network_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     missing_local = "/tmp/compute-mcp-schema-no-such-file-9f8e7d6c"
-    upload = FileUploadRequest.model_validate({
-        "target": "unreachable.invalid",
-        "local_path": missing_local,
-        "remote_path": "/remote/../opaque/path",
-        "recursive": True,
-    })
-    assert upload.local_path == missing_local
-    assert upload.remote_path == "/remote/../opaque/path"
+    with monkeypatch.context() as guarded:
+        guarded.setattr(os, "stat", _forbidden_io)
+        guarded.setattr(os, "lstat", _forbidden_io)
+        guarded.setattr(os, "open", _forbidden_io)
+        guarded.setattr(builtins, "open", _forbidden_io)
+        guarded.setattr(Path, "exists", _forbidden_io)
+        guarded.setattr(Path, "stat", _forbidden_io)
+        guarded.setattr(socket, "socket", _forbidden_io)
+        guarded.setattr(socket, "create_connection", _forbidden_io)
 
-    read = FileReadRequest.model_validate({
-        "target": "unreachable.invalid",
-        "path": "/does/not/exist",
-    })
-    assert read.path == "/does/not/exist"
+        upload = FileUploadRequest.model_validate({
+            "target": "unreachable.invalid",
+            "local_path": missing_local,
+            "remote_path": "/remote/../opaque/path",
+            "recursive": True,
+        })
+        assert upload.local_path == missing_local
+        assert upload.remote_path == "/remote/../opaque/path"
 
-    start = JobStartRequest.model_validate({
-        "target": "unreachable.invalid",
-        "kind": "private",
-        "run_mode": "headless",
-        "command": "true",
-        "cwd": "/definitely/missing",
-    })
-    assert isinstance(start.root, PrivateJobStartRequest)
-    assert start.root.cwd == "/definitely/missing"
+        read = FileReadRequest.model_validate({
+            "target": "unreachable.invalid",
+            "path": "/does/not/exist",
+        })
+        assert read.path == "/does/not/exist"
+
+        start = JobStartRequest.model_validate({
+            "target": "unreachable.invalid",
+            "kind": "private",
+            "run_mode": "headless",
+            "command": "true",
+            "cwd": "/definitely/missing",
+        })
+        assert isinstance(start.root, PrivateJobStartRequest)
+        assert start.root.cwd == "/definitely/missing"
+
+        for model, payload in VALID_PAYLOADS:
+            assert isinstance(model.model_validate(payload), BaseModel), model.__name__
 
 
 @pytest.mark.parametrize("bad_target", ["_x", "-x", "a" * 65])

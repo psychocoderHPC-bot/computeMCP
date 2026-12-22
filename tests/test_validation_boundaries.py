@@ -546,7 +546,7 @@ async def test_exec_selector_gate_preserves_base_command_error(
             assert resp.status == 400
             body = _json_object(await resp.text())
             assert body["code"] == "invalid_request"
-            assert body["message"] == "'command' must be a string"
+            assert body["message"] == "'target' and 'command' are required"
         assert calls == []
     finally:
         await client.close()

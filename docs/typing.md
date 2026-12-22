@@ -92,9 +92,10 @@ Model rules:
     applied. Do not rely on implicit Pydantic coercion for CLI or env values;
     keep errors mapped to dotted `loc` values naming the source variable or
     option.
-  - `ForwardResponse`: outbound shapes and forward-compatible receivers
-    (gateway responses, persisted records, sidecars) that ignore unknown keys
-    so a newer peer can add fields.
+  - `ForwardResponse`: the documented forward-compatible base pattern
+    (`extra="ignore"`, frozen, defaults validated) used by persisted records
+    and sidecars; `schemas/responses.py` models derive from their own local
+    `_ResponseModel` base with the same policy, not from `ForwardResponse`.
   - `_LegacyRequest`: only where an existing handler deliberately ignores
     unknown top-level keys; keep its documented coercions (for example exec
     timeout null/empty/number and env string coercion, session read wait
@@ -191,6 +192,15 @@ boundary test modules), verified in the local venv and on the compute target `ha
 Pyright resolves installed packages from the active Python environment, so run
 it inside the venv (`python -m pyright` after activating the venv); on `hal`
 it additionally worked with `--pythonpath <venv>/bin/python`.
+
+The strict scope has exactly two test-only suppressions:
+`tests/test_validation_boundaries.py:30` imports the legacy untyped
+`compute_mcp.config.parse_config` with `# pyright: ignore[reportUnknownVariableType]`,
+and `tests/test_contracts.py:28` imports the private `_GatewayScheduler` adapter
+with `# pyright: ignore[reportPrivateUsage]` for the static conformance proof.
+Each suppresses one diagnostic at a legacy or private seam the strict tests
+must cross; no `# type: ignore`, cast bypass, `model_construct` or bare `Any`
+suppression exists elsewhere in the strict scope.
 
 The measured baseline at the base commit in `basic` mode over `src`, `scripts`,
 `tests` and `tests_live` was 173 files and 3241 errors (`reportArgumentType`

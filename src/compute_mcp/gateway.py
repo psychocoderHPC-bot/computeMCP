@@ -12897,7 +12897,9 @@ class Gateway:
         name = _body_required_string(body, "target")
         command = body.get("command")
         if not isinstance(command, str):
-            raise PolicyError("invalid_request", "'command' must be a string")
+            raise PolicyError(
+                "invalid_request", "'target' and 'command' are required"
+            )
         _set_audit_context(request, target=name)
         raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
