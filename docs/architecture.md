@@ -332,7 +332,9 @@ Host-key verification is controlled per hop:
   `/bin/sh -c` invocation so non-POSIX login shells (fish/csh/tcsh) parse only
   simple commands; non-bash shells or missing `/dev/fd` fall back to a plain
   login shell with integration unavailable, and missing `/bin/sh` launches the
-  account login shell.
+  account login shell. The launch command is capped below Dropbear's 9000-byte
+  limit: `cwd` is limited to 4096 UTF-8 bytes, and an over-budget integrated
+  bootstrap uses a short cwd-preserving login-shell fallback without integration.
 
 `user` is the login/route account for the gateway's SSH hop (it may be empty,
 in which case the SSH config decides). `container_user` (default `ubuntu`) is

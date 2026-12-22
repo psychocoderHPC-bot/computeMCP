@@ -940,6 +940,9 @@ Rules of thumb:
   missing `/dev/fd` report `shell_integration=false`, `running=null`,
   `command_exit_status=null` (a missing `/bin/sh` launches the login shell).
   Use redirected output plus a marker file or `computeMCP_exec` in that case.
+  `cwd` accepts at most 4096 UTF-8 bytes; a very long or quote-heavy path that
+  would exceed the bounded SSH launch command starts a cwd-preserving login
+  shell without shell integration.
 - Always `computeMCP_session_close` sessions you no longer need.
 - `computeMCP_sessions(target=None)` lists your sessions (optionally per target);
   list/get entries carry the same `running`, `command_exit_status`, and

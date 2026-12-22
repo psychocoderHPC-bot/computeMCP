@@ -334,6 +334,59 @@ def test_bootstrap_command_falls_back_to_login_shell_without_base64(tmp_path):
     assert b"FALLBACK_LOGIN" in raw
 
 
+def _nested_cwd(root: Path, component: str, target_bytes: int) -> Path:
+    cwd = root
+    component_bytes = len(component.encode("utf-8"))
+    while len(str(cwd).encode("utf-8")) < target_bytes:
+        if len(str(cwd).encode("utf-8")) + 1 + component_bytes > 4095:
+            raise AssertionError("test cwd exceeds PATH_MAX")
+        cwd = cwd / component
+    cwd.mkdir(parents=True)
+    return cwd
+
+
+@pytest.mark.parametrize(
+    ("kind", "component", "min_bytes"),
+    [
+        ("pathmax", "d" * 100, 3900),
+        ("quote_heavy", "'" * 100, 1800),
+    ],
+)
+def test_bootstrap_fallback_preserves_long_cwd_without_integration(
+    tmp_path, kind, component, min_bytes
+):
+    from compute_mcp.ssh_backend import SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text("export CMCP_PROFILE_SOURCED=yes\n")
+    cwd = _nested_cwd(tmp_path / "work", component, min_bytes)
+    assert len(str(cwd).encode("utf-8")) <= 4096
+    command = _session_bootstrap_command(str(cwd), TOKEN)
+    assert len(command.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+    assert "COMPUTEMCP_RC" not in command
+    assert "\n" not in command
+    code, raw = _run_pty(
+        ["/bin/sh", "-c", command],
+        env=_isolated_env(home, {"SHELL": BASH}),
+        input_text=(
+            "pwd\n"
+            'echo "PROFILE:$CMCP_PROFILE_SOURCED"\n'
+            "false\n"
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") not in raw
+    assert b"\x1b]6973;" not in raw
+    assert TOKEN.encode() not in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert str(cwd) in text
+    assert "PROFILE:yes" in text
+    assert events == []
+
+
 @pytest.mark.parametrize(
     "wrapper_name",
     ["computemcp-shell", "computemcp-ubuntu-shell"],

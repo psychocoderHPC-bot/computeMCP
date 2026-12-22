@@ -33,7 +33,7 @@ from typing import Awaitable, Mapping, Protocol
 import asyncssh
 
 from . import mux as mux_module
-from .config import TargetConfig, container_login_user
+from .config import SESSION_CWD_MAX_BYTES, TargetConfig, container_login_user
 from .session_markers import (
     SessionMarkerParser,
     build_bash_wrapper_script,
@@ -47,6 +47,12 @@ log = logging.getLogger("compute_mcp.ssh")
 class SSHError(RuntimeError):
     pass
 
+
+# Dropbear (used by Apptainer containers) rejects SSH exec command strings
+# longer than MAX_CMD_LEN (9000 bytes).  Keep a margin below that limit for
+# the PTY session launch command; longer bootstraps use the short non-integrated
+# fallback that still changes into the requested cwd.
+SESSION_BOOTSTRAP_COMMAND_MAX_BYTES = 8192
 
 # Bounded retry and channel budget for the SFTP subsystem.  The remote sshd
 # caps session channels per connection (``MaxSessions``); a burst of file
@@ -2547,6 +2553,42 @@ def _base64_payload(script: str) -> str:
     return base64.b64encode(script.encode("utf-8")).decode("ascii")
 
 
+def _session_plain_command(cwd: str | None) -> str:
+    """Build a short launch that keeps *cwd* and a login shell, no markers.
+
+    Used when the integrated base64 bootstrap would exceed the bounded SSH
+    exec command size.  The outer command stays parseable by fish and csh/tcsh
+    and delegates to POSIX ``/bin/sh``.  A normal path is passed shell-quoted
+    directly; a quote-heavy (or newline-containing) path is passed to the
+    POSIX script as base64 so the command never grows with quoting escapes and
+    never contains a newline.  If the cwd decoder is unavailable, the login
+    shell still starts without shell integration.
+    """
+    wrapper = 'test -x /bin/sh || exec "$SHELL" -l; '
+    if cwd is None:
+        return wrapper + "/bin/sh -c 'exec \"${SHELL:-/bin/sh}\" -l'"
+    direct = (
+        wrapper
+        + '/bin/sh -c \'cd "$1" || exit 1; '
+        + 'exec "${SHELL:-/bin/sh}" -l\' sh '
+        + _shquote(cwd)
+    )
+    if (
+        "\n" not in cwd
+        and "\r" not in cwd
+        and len(direct.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+    ):
+        return direct
+    payload = base64.b64encode(cwd.encode("utf-8")).decode("ascii")
+    script = (
+        '_c="$(printf %s "$1"|base64 -d 2>/dev/null)"; '
+        '[ -n "$_c" ]||exec "${SHELL:-/bin/sh}" -l; '
+        'cd "$_c"||exit 1; '
+        'exec "${SHELL:-/bin/sh}" -l'
+    )
+    return wrapper + f"/bin/sh -c '{script}' sh '{payload}'"
+
+
 def _session_bootstrap_command(cwd: str | None, token: str) -> str:
     """Wrap the POSIX bootstrap in a command non-POSIX login shells accept.
 
@@ -2559,7 +2601,18 @@ def _session_bootstrap_command(cwd: str | None, token: str) -> str:
     decoder is missing or fails the command falls back to a plain login
     shell without shell integration.  Keeping the payload in an argument
     leaves stdin attached to the PTY.
+
+    The emitted command never exceeds
+    :data:`SESSION_BOOTSTRAP_COMMAND_MAX_BYTES`; when the integrated bootstrap
+    is larger (a very long or quote-heavy cwd), a short cwd-preserving login
+    shell launches without shell integration instead.  A cwd above
+    :data:`SESSION_CWD_MAX_BYTES` UTF-8 bytes is rejected before any command
+    is built.
     """
+    if cwd is not None and len(cwd.encode("utf-8")) > SESSION_CWD_MAX_BYTES:
+        raise SSHError(
+            f"session cwd must be at most {SESSION_CWD_MAX_BYTES} UTF-8 bytes"
+        )
     script = _session_bootstrap_script(cwd, token)
     payload = _base64_payload(script)
     decoder = (
@@ -2567,10 +2620,19 @@ def _session_bootstrap_command(cwd: str | None, token: str) -> str:
         '[ -n "$_c" ]&&eval "$_c"; '
         'exec "${SHELL:-/bin/sh}" -l'
     )
-    return (
+    command = (
         'test -x /bin/sh || exec "$SHELL" -l; '
         f"/bin/sh -c '{decoder}' sh '{payload}'"
     )
+    if len(command.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES:
+        return command
+    fallback = _session_plain_command(cwd)
+    if len(fallback.encode("utf-8")) > SESSION_BOOTSTRAP_COMMAND_MAX_BYTES:
+        raise SSHError(
+            "session cwd is too long for the bounded SSH launch command "
+            f"(maximum {SESSION_CWD_MAX_BYTES} UTF-8 bytes)"
+        )
+    return fallback
 
 
 def _shquote(value: str) -> str:

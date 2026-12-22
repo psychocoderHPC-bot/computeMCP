@@ -585,7 +585,9 @@ returns early when a command completes (including redirected output). Bash
 through POSIX `/bin/sh`, so non-POSIX account shells (fish/csh/tcsh) and
 non-bash shells fall back to a plain login shell with
 `shell_integration=false` and `running=null` (and a missing `/bin/sh` uses the
-account login shell directly).
+account login shell directly). A session `cwd` is limited to 4096 UTF-8 bytes;
+when an integrated bootstrap would exceed the bounded SSH exec command size,
+the session starts a cwd-preserving login shell without shell integration.
 
 Managed Slurm private jobs can run headless without an SSH endpoint. Additive
 private preview/start fields `run_mode`, `command`, `env`, `cwd` and

@@ -59,7 +59,7 @@ from ..config import (
     validate_target_name,
 )
 from .base import ClosedRequest
-from .mcp import AssociationSelector, PreviousDraftRef, TestOverrides
+from .mcp import AssociationSelector, PreviousDraftRef, SessionCwd, TestOverrides
 
 _DRAFT_ID_RE: Final[str] = r"^draft-[A-Za-z0-9_-]{16,96}$"
 _SLURM_NULLABLE_FILTERS: Final[frozenset[str]] = frozenset(
@@ -598,7 +598,7 @@ class SessionCreateRequest(_LegacyRequest):
     """PTY session creation body (unknown legacy keys are ignored)."""
 
     target: NonEmptyStr
-    cwd: str | None = None
+    cwd: SessionCwd | None = None
     columns: int = 160
     rows: int = 50
     job_id: NonEmptyStr | None = None

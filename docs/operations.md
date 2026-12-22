@@ -2051,7 +2051,10 @@ markers, which the gateway strips before returning `data`. The bootstrap runs
 through POSIX `/bin/sh` so non-POSIX account shells (fish/csh/tcsh) parse a
 simple command; non-bash shells, missing bash or a missing `/dev/fd` fall back
 to a plain login shell without integration, and a missing `/bin/sh` launches
-the account login shell. `DELETE /v1/sessions/{session}` closes the SSH session channel and
+the account login shell. `cwd` accepts at most 4096 UTF-8 bytes; very long or
+quote-heavy paths whose integrated bootstrap would exceed the bounded SSH exec
+command size use a shorter cwd-preserving login shell launch without
+integration. `DELETE /v1/sessions/{session}` closes the SSH session channel and
 waits for the remote PTY process to exit. It returns `{"closed": true}` only
 after the channel is confirmed closed, and returns HTTP 502 when shutdown times
 out or fails.

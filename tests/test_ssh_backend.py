@@ -843,22 +843,82 @@ async def test_create_session_without_cwd_uses_bootstrap_not_none():
 
 
 @pytest.mark.parametrize(
-    "cwd",
+    ("cwd", "token_length", "integrated"),
     [
-        None,
-        "/home/ubuntu",
-        "/work/it's here",
-        "/home/agent/workspace/project",
+        (None, 24, True),
+        ("/home/ubuntu", 24, True),
+        ("/work/it's here", 24, True),
+        ("/home/agent/workspace/project", 24, True),
+        # ~PATH_MAX cwd exceeds the integrated command budget.
+        ("/" + "a" * 4094, 24, False),
+        # Quote-heavy cwds expand under shell quoting and use the fallback;
+        # the larger case also exceeds the direct-quoted fallback budget.
+        ("'" * 1000, 24, False),
+        ("'" * 4096, 24, False),
+        # Production token lengths plus oversized tokens stay within the bound.
+        ("/home/ubuntu", 64, True),
+        ("/home/ubuntu", 1024, True),
+        ("/home/ubuntu", 2048, False),
     ],
 )
-def test_bootstrap_command_stays_below_dropbear_exec_limit(cwd):
-    from compute_mcp.ssh_backend import _session_bootstrap_command
+def test_bootstrap_command_stays_below_dropbear_exec_limit(
+    cwd, token_length, integrated
+):
+    from compute_mcp.ssh_backend import (
+        SESSION_BOOTSTRAP_COMMAND_MAX_BYTES,
+        _session_bootstrap_command,
+    )
 
-    token = "0123456789abcdef01234567"
+    token = ("0123456789abcdef" * ((token_length + 15) // 16))[:token_length]
     command = _session_bootstrap_command(cwd, token)
     byte_length = len(command.encode("utf-8"))
     assert byte_length < 9000
-    assert byte_length <= 4096
+    assert byte_length <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+    assert "\n" not in command
+    assert command.startswith(
+        'test -x /bin/sh || exec "$SHELL" -l; /bin/sh -c \''
+    )
+    if integrated:
+        assert 'eval "$_c"' in command
+        assert "COMPUTEMCP_RC" in _decode_bootstrap_script(command)
+    else:
+        assert "COMPUTEMCP_RC" not in command
+        if cwd is not None:
+            assert _fallback_decodes_cwd(command, cwd)
+
+
+def _fallback_decodes_cwd(command: str, cwd: str) -> bool:
+    """Return True when *command* carries *cwd* safely to its cd step."""
+    if "cd \"$1\"" in command:
+        expected = "'" + cwd.replace("'", "'\\''") + "'"
+        return command.endswith(" sh " + expected)
+    match = re.search(r"sh '([A-Za-z0-9+/=]+)'$", command)
+    return (
+        match is not None
+        and base64.b64decode(match.group(1), validate=True).decode("utf-8")
+        == cwd
+    )
+
+
+@pytest.mark.parametrize(
+    "cwd",
+    ["a" * 4097, "é" * 2049],
+)
+def test_bootstrap_command_rejects_over_limit_cwd(cwd):
+    from compute_mcp.ssh_backend import SSHError, _session_bootstrap_command
+
+    token = "0123456789abcdef01234567"
+    with pytest.raises(SSHError, match="at most 4096 UTF-8 bytes"):
+        _session_bootstrap_command(cwd, token)
+
+
+async def test_create_session_rejects_over_limit_cwd_before_create_process():
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    conn = _SessionProcessConn()
+    with pytest.raises(SSHError, match="at most 4096 UTF-8 bytes"):
+        await SSHBackend().create_session(conn, "a" * 4097, 80, 24)
+    assert conn.calls == []
 
 
 def test_bootstrap_script_falls_back_for_non_bash_and_missing_shell(tmp_path):
@@ -947,6 +1007,45 @@ def test_bootstrap_command_parses_in_posix_and_non_posix_shells(
         pytest.skip(f"{shell} is not installed")
     token = "0123456789abcdef01234567"
     command = _session_bootstrap_command(None, token)
+    assert "\n" not in command
+    fake = tmp_path / "fake_shell"
+    log = tmp_path / "args.log"
+    _write_fake_shell(fake, log)
+    env = dict(os.environ, SHELL=str(fake), LOG=str(log))
+    result = subprocess.run(
+        [executable, *shell_args, command],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().strip() == "-l"
+
+
+@pytest.mark.parametrize(
+    ("shell", "shell_args"),
+    [("/bin/sh", ["-c"]), ("/bin/bash", ["-c"]), ("fish", ["--no-config", "-c"]), ("tcsh", ["-f", "-c"])],
+)
+@pytest.mark.parametrize("cwd_name", ["work dir", "work\nit's"])
+def test_bootstrap_fallback_parses_in_posix_and_non_posix_shells(
+    tmp_path, shell, shell_args, cwd_name
+):
+    from compute_mcp.ssh_backend import (
+        SESSION_BOOTSTRAP_COMMAND_MAX_BYTES,
+        _session_bootstrap_command,
+    )
+
+    executable = shell if shell.startswith("/") else shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    cwd = tmp_path / cwd_name
+    cwd.mkdir()
+    # A long token forces the bounded fallback for a short cwd; the newline
+    # cwd also forces the base64 cwd transport.
+    token = "a" * 2048
+    command = _session_bootstrap_command(str(cwd), token)
+    assert len(command.encode("utf-8")) <= SESSION_BOOTSTRAP_COMMAND_MAX_BYTES
+    assert "COMPUTEMCP_RC" not in command
     assert "\n" not in command
     fake = tmp_path / "fake_shell"
     log = tmp_path / "args.log"

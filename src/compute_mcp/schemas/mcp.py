@@ -36,6 +36,7 @@ from pydantic import (
 )
 
 from ..config import (
+    SESSION_CWD_MAX_BYTES,
     ConfigError,
     parse_duration_minutes_exact,
     parse_memory_mib_exact,
@@ -90,6 +91,14 @@ def _validate_walltime(value: str) -> str:
     return value
 
 
+def _validate_session_cwd(value: str) -> str:
+    if len(value.encode("utf-8")) > SESSION_CWD_MAX_BYTES:
+        raise ValueError(
+            f"cwd must be at most {SESSION_CWD_MAX_BYTES} UTF-8 bytes"
+        )
+    return value
+
+
 def _json_number_as_float(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError("must be a finite number")
@@ -115,6 +124,7 @@ EnvironmentName: TypeAlias = Annotated[
 PathSegment: TypeAlias = Annotated[str, AfterValidator(_validate_path_segment)]
 NonEmptyStr: TypeAlias = Annotated[str, Field(min_length=1)]
 RemotePath: TypeAlias = Annotated[str, Field(min_length=1)]
+SessionCwd: TypeAlias = Annotated[str, AfterValidator(_validate_session_cwd)]
 WalltimeDuration: TypeAlias = Annotated[
     str, AfterValidator(_validate_walltime)
 ]
@@ -1395,9 +1405,12 @@ class SessionCreateRequest(ClosedRequest):
     target: TargetName = Field(
         description="Physical target name or granted alias."
     )
-    cwd: str | None = Field(
+    cwd: SessionCwd | None = Field(
         default=None,
-        description="Working directory inside the remote container.",
+        description=(
+            "Working directory inside the remote container (at most "
+            f"{SESSION_CWD_MAX_BYTES} UTF-8 bytes)."
+        ),
     )
     columns: TerminalSize = Field(
         default=160,
