@@ -22,14 +22,16 @@ import re
 import sys
 import urllib.parse
 from contextvars import ContextVar
-from typing import Any, IO, Literal
+from typing import Any, IO, Literal, TypeVar
 
 import aiohttp
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import StrictInt
+from pydantic import BaseModel, StrictInt
 
+from .schemas import BoundaryError, parse_closed
+from .schemas import mcp as _request_models
 from .slurm_cli import (
     InterfaceError,
     build_diagnose_body,
@@ -91,6 +93,43 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "computeMCP_file_download",
     "computeMCP_file_chmod",
 )
+
+# Authoritative closed request model for every public MCP tool boundary.
+_TOOL_REQUEST_MODELS: dict[str, type[BaseModel]] = {
+    "computeMCP_targets": _request_models.TargetsRequest,
+    "computeMCP_status": _request_models.StatusRequest,
+    "computeMCP_exec": _request_models.ExecRequest,
+    "computeMCP_job_start": _request_models.JobStartRequest,
+    "computeMCP_job_preview": _request_models.JobPreviewRequest,
+    "computeMCP_slurm": _request_models.SlurmRequest,
+    "computeMCP_target_draft": _request_models.TargetDraftRequest,
+    "computeMCP_job_test": _request_models.JobTestRequest,
+    "computeMCP_job_diagnose": _request_models.JobDiagnoseRequest,
+    "computeMCP_job_list": _request_models.JobListRequest,
+    "computeMCP_job_status": _request_models.JobStatusRequest,
+    "computeMCP_job_logs": _request_models.JobLogsRequest,
+    "computeMCP_job_wait": _request_models.JobWaitRequest,
+    "computeMCP_job_stop": _request_models.JobStopRequest,
+    "computeMCP_session_create": _request_models.SessionCreateRequest,
+    "computeMCP_session_write": _request_models.SessionWriteRequest,
+    "computeMCP_session_read": _request_models.SessionReadRequest,
+    "computeMCP_session_resize": _request_models.SessionResizeRequest,
+    "computeMCP_session_close": _request_models.SessionCloseRequest,
+    "computeMCP_sessions": _request_models.SessionsRequest,
+    "computeMCP_file_read": _request_models.FileReadRequest,
+    "computeMCP_file_read_base64": _request_models.FileReadBase64Request,
+    "computeMCP_file_write": _request_models.FileWriteRequest,
+    "computeMCP_file_list": _request_models.FileListRequest,
+    "computeMCP_file_stat": _request_models.FileStatRequest,
+    "computeMCP_file_mkdir": _request_models.FileMkdirRequest,
+    "computeMCP_file_remove": _request_models.FileRemoveRequest,
+    "computeMCP_file_rename": _request_models.FileRenameRequest,
+    "computeMCP_file_upload": _request_models.FileUploadRequest,
+    "computeMCP_file_upload_tar": _request_models.FileUploadTarRequest,
+    "computeMCP_file_upload_tree": _request_models.FileUploadTreeRequest,
+    "computeMCP_file_download": _request_models.FileDownloadRequest,
+    "computeMCP_file_chmod": _request_models.FileChmodRequest,
+}
 
 
 class GatewayRequestError(RuntimeError):
@@ -170,6 +209,31 @@ def _gateway_tool_error_from_payload(
             else None
         ),
     )
+
+
+_RequestT = TypeVar("_RequestT", bound=BaseModel)
+
+
+def _boundary_tool_error(exc: BoundaryError) -> GatewayToolError:
+    details: list[str] = []
+    for issue in exc.issues:
+        label = issue["loc"] or "request"
+        details.append(f"{label}: {issue['msg']}")
+    detail = "; ".join(details) if details else "validation failed"
+    message = f"invalid request for {exc.boundary}: {detail}"
+    if len(message) > 500:
+        message = message[:497] + "..."
+    return GatewayToolError("invalid_request", message)
+
+
+def _parse_tool_request(
+    model: type[_RequestT], arguments: dict[str, object], boundary: str
+) -> _RequestT:
+    """Validate raw tool arguments once against the authoritative closed model."""
+    try:
+        return parse_closed(model, arguments, boundary)
+    except BoundaryError as exc:
+        raise _boundary_tool_error(exc) from None
 
 
 def _interface_error_payload(exc: BaseException) -> dict[str, object]:
@@ -721,6 +785,9 @@ def _client_from_env() -> GatewayClient:
 _SUPPLIED_FIELDS: ContextVar[frozenset[str]] = ContextVar(
     "compute_mcp_supplied_fields", default=frozenset()
 )
+_CALL_ARGUMENTS: ContextVar[dict[str, object] | None] = ContextVar(
+    "compute_mcp_call_arguments", default=None
+)
 
 
 def _take_supplied_fields() -> frozenset[str]:
@@ -730,15 +797,24 @@ def _take_supplied_fields() -> frozenset[str]:
     return supplied
 
 
+def _take_call_arguments() -> dict[str, object]:
+    """Return then clear the pre-parsed raw tool arguments for this call."""
+    arguments = _CALL_ARGUMENTS.get()
+    _CALL_ARGUMENTS.set(None)
+    return {} if arguments is None else arguments
+
+
 def _install_presence_tracking(
     server: MCPServer, names: tuple[str, ...]
 ) -> None:
-    """Record which tool arguments were explicitly supplied before validation.
+    """Record the caller's raw argument keys and pre-parsed values per call.
 
     The MCP SDK validates arguments into a Pydantic model and passes every
     field (including unset defaults) to the tool function.  Wrapping the
     metadata validator preserves the caller's key set so explicit JSON null is
-    forwarded instead of being collapsed into an omitted field.
+    forwarded instead of being collapsed into an omitted field, and keeps the
+    pre-parsed raw mapping so the authoritative schema model validates the
+    closed wire request once at the tool boundary before any gateway call.
     """
     for name in names:
         tool = server._tool_manager.get_tool(name)
@@ -746,37 +822,67 @@ def _install_presence_tracking(
             continue
         metadata = tool.fn_metadata
         original = metadata.validate_arguments
+        pre_parse = metadata.pre_parse_json
 
-        def make_validator(orig):
+        def make_validator(orig, parser):
             def validate_arguments(arguments):
                 supplied = frozenset(arguments.keys())
                 result = orig(arguments)
+                pre_parsed = dict(parser(arguments))
                 _SUPPLIED_FIELDS.set(supplied)
+                _CALL_ARGUMENTS.set(pre_parsed)
                 return result
 
             return validate_arguments
 
         object.__setattr__(
-            metadata, "validate_arguments", make_validator(original)
+            metadata,
+            "validate_arguments",
+            make_validator(original, pre_parse),
         )
 
 
-def _close_tool_schemas(server: MCPServer, names: tuple[str, ...]) -> None:
-    """Make the new Slurm tool argument models reject unknown extra fields."""
-    from pydantic import ConfigDict
+def _closed_request_schema(model: type[BaseModel]) -> dict[str, Any]:
+    schema = model.model_json_schema(by_alias=True)
+    schema.pop("title", None)
+    schema["additionalProperties"] = False
+    required = schema.get("required")
+    required_names = (
+        {name for name in required if isinstance(name, str)}
+        if isinstance(required, list)
+        else set()
+    )
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for name, property_schema in properties.items():
+            if (
+                name not in required_names
+                and isinstance(property_schema, dict)
+                and "default" not in property_schema
+            ):
+                property_schema["default"] = None
+    return schema
 
-    for name in names:
+
+def _install_request_schemas(
+    server: MCPServer, models: dict[str, type[BaseModel]]
+) -> None:
+    """Publish each authoritative request model as the closed tool schema."""
+    for name, model in models.items():
         tool = server._tool_manager.get_tool(name)
         if tool is None:  # pragma: no cover - registration guard
             continue
-        model = tool.fn_metadata.arg_model
-        model.model_config = ConfigDict(
-            extra="forbid", arbitrary_types_allowed=True
-        )
-        model.model_rebuild(force=True)
-        schema = model.model_json_schema(by_alias=True)
-        schema["additionalProperties"] = False
-        tool.parameters = schema
+        tool.parameters = _closed_request_schema(model)
+
+
+def _close_tool_schemas(server: MCPServer, names: tuple[str, ...]) -> None:
+    """Publish the authoritative closed request-model schema for named tools."""
+    for name in names:
+        model = _TOOL_REQUEST_MODELS.get(name)
+        tool = server._tool_manager.get_tool(name)
+        if tool is None or model is None:  # pragma: no cover - guard
+            continue
+        tool.parameters = _closed_request_schema(model)
 
 
 # Host-visible tool semantics: (read_only, destructive).  Read-only inspection/
@@ -899,6 +1005,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         gateway dials (the container's published loopback host:port, or the
         allocation relay's local port), and `null` when no endpoint is active.
         """
+        _parse_tool_request(
+            _request_models.TargetsRequest,
+            _take_call_arguments(),
+            "computeMCP_targets",
+        )
         return await client.request("GET", "/v1/targets")
 
     @mcp.tool()
@@ -941,9 +1052,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         capability never grants access and is not permission to retry a real
         submission with optional flags removed.
         """
-        selector = _local_validate(
-            lambda: _quote_target_segment(target)
+        request = _parse_tool_request(
+            _request_models.StatusRequest,
+            _take_call_arguments(),
+            "computeMCP_status",
         )
+        selector = urllib.parse.quote(request.target, safe="")
         return await client.request("GET", f"/v1/targets/{selector}")
 
     @mcp.tool()
@@ -971,24 +1085,31 @@ def build_server(client: GatewayClient) -> MCPServer:
         - `job_id`: select a specific shared or own job; omit it to use the
           target's current shared job.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        payload = {"target": target_v, "command": command, "cwd": cwd}
-        if job_v is not None:
-            payload["job_id"] = job_v
-        if timeout is not None:
-            payload["timeout"] = timeout
-        if env:
-            payload["env"] = env
-        if stdin is not None:
-            payload["stdin"] = stdin
+        request = _parse_tool_request(
+            _request_models.ExecRequest,
+            _take_call_arguments(),
+            "computeMCP_exec",
+        )
+        payload = {
+            "target": request.target,
+            "command": request.command,
+            "cwd": request.cwd,
+        }
+        if request.job_id is not None:
+            payload["job_id"] = request.job_id
+        if request.timeout is not None:
+            payload["timeout"] = request.timeout
+        if request.env:
+            payload["env"] = request.env
+        if request.stdin is not None:
+            payload["stdin"] = request.stdin
         return await client.request(
             "POST",
             "/v1/exec",
             json=payload,
             timeout=(
-                timeout + EXEC_TIMEOUT_PADDING
-                if timeout is not None
+                request.timeout + EXEC_TIMEOUT_PADDING
+                if request.timeout is not None
                 else None
             ),
         )
@@ -1067,45 +1188,22 @@ def build_server(client: GatewayClient) -> MCPServer:
         carry a stable code and safe message; shared/private submissions on a
         managed config v2 target never honor raw or nested parameters.
         """
+        arguments = _take_call_arguments()
         supplied = _take_supplied_fields()
-        selector = _local_validate(
-            lambda: _quote_target_segment(target)
+        kind_hint = arguments.get("kind", "private")
+        boundary = (
+            "computeMCP_job_start kind=shared"
+            if kind_hint == "shared"
+            else "computeMCP_job_start"
         )
-        if kind not in ("private", "shared"):
-            raise ValueError("kind must be 'private' or 'shared'")
+        request = _parse_tool_request(
+            _request_models.JobStartRequest, arguments, boundary
+        )
+        selector = urllib.parse.quote(request.target, safe="")
+        kind = request.kind
         supplied = supplied - {"target", "kind"}
+        raw_overrides = arguments.get("overrides")
         if kind == "shared":
-            for field, value in (
-                ("queue", queue),
-                ("walltime", walltime),
-                ("root_mode", root_mode),
-            ):
-                _local_validate(
-                    lambda field=field, value=value: _reject_shared_selector(
-                        field, value, supplied
-                    )
-                )
-            for field, value in (
-                ("clean_home", clean_home),
-                ("request_id", request_id),
-            ):
-                _local_validate(
-                    lambda field=field, value=value: _reject_shared_selector(
-                        field, value, supplied, reject_present_null=False
-                    )
-                )
-            for field, value in (
-                ("run_mode", run_mode),
-                ("command", command),
-                ("env", env),
-                ("cwd", cwd),
-                ("workspace", workspace),
-            ):
-                _local_validate(
-                    lambda field=field, value=value: _reject_shared_selector(
-                        field, value, supplied
-                    )
-                )
             # An explicit JSON null is equivalent to omission here; the
             # closed /shared schema never carries clean_home or request_id.
             supplied = supplied - {
@@ -1117,27 +1215,36 @@ def build_server(client: GatewayClient) -> MCPServer:
                 "cwd",
                 "workspace",
             }
-        body = _local_validate(
-            lambda: build_plan_body(
-                overrides=overrides,
-                root_mode=root_mode,
-                clean_home=clean_home if kind == "private" else None,
-                queue=queue,
-                environment=environment,
-                walltime=walltime,
-                request_id=request_id if kind == "private" else None,
-                run_mode=run_mode if kind == "private" else None,
-                command=command if kind == "private" else None,
-                env=env if kind == "private" else None,
-                cwd=cwd if kind == "private" else None,
-                workspace=workspace if kind == "private" else None,
-                supplied=supplied,
-                preserve_overrides=True,
+            body = _local_validate(
+                lambda: build_plan_body(
+                    overrides=raw_overrides,
+                    environment=request.environment,
+                    supplied=supplied,
+                    preserve_overrides=True,
+                )
             )
-        )
+        else:
+            body = _local_validate(
+                lambda: build_plan_body(
+                    overrides=raw_overrides,
+                    root_mode=request.root_mode,
+                    clean_home=request.clean_home,
+                    queue=request.queue,
+                    environment=request.environment,
+                    walltime=request.walltime,
+                    request_id=request.request_id,
+                    run_mode=request.run_mode,
+                    command=request.command,
+                    env=request.env,
+                    cwd=request.cwd,
+                    workspace=arguments.get("workspace"),
+                    supplied=supplied,
+                    preserve_overrides=True,
+                )
+            )
         requested_nodes = (
-            overrides.get("nodes")
-            if isinstance(overrides, dict)
+            raw_overrides.get("nodes")
+            if isinstance(raw_overrides, dict)
             else None
         )
         if kind == "shared":
@@ -1216,44 +1323,22 @@ def build_server(client: GatewayClient) -> MCPServer:
         `preset_locks`, binding/lock digests and `budgets`) pass through when
         the gateway provides them. There is no `preset` tool argument.
         """
+        arguments = _take_call_arguments()
         supplied = _take_supplied_fields()
-        selector = _local_validate(
-            lambda: _quote_target_segment(target)
+        kind_hint = arguments.get("kind", "private")
+        boundary = (
+            "computeMCP_job_preview kind=shared"
+            if kind_hint == "shared"
+            else "computeMCP_job_preview"
         )
-        if kind not in ("private", "shared"):
-            raise ValueError("kind must be 'private' or 'shared'")
+        request = _parse_tool_request(
+            _request_models.JobPreviewRequest, arguments, boundary
+        )
+        selector = urllib.parse.quote(request.target, safe="")
+        kind = request.kind
         supplied = supplied - {"target", "kind"}
+        raw_overrides = arguments.get("overrides")
         if kind == "shared":
-            for field, value in (
-                ("queue", queue),
-                ("walltime", walltime),
-                ("root_mode", root_mode),
-            ):
-                _local_validate(
-                    lambda field=field, value=value: _reject_shared_selector(
-                        field, value, supplied
-                    )
-                )
-            _local_validate(
-                lambda: _reject_shared_selector(
-                    "clean_home",
-                    clean_home,
-                    supplied,
-                    reject_present_null=False,
-                )
-            )
-            for field, value in (
-                ("run_mode", run_mode),
-                ("command", command),
-                ("env", env),
-                ("cwd", cwd),
-                ("workspace", workspace),
-            ):
-                _local_validate(
-                    lambda field=field, value=value: _reject_shared_selector(
-                        field, value, supplied
-                    )
-                )
             supplied = supplied - {
                 "run_mode",
                 "command",
@@ -1261,30 +1346,41 @@ def build_server(client: GatewayClient) -> MCPServer:
                 "cwd",
                 "workspace",
             }
-        body = _local_validate(
-            lambda: build_plan_body(
-                overrides=overrides,
-                root_mode=root_mode,
-                clean_home=clean_home,
-                queue=queue,
-                environment=environment,
-                walltime=walltime,
-                kind=kind,
-                run_mode=run_mode if kind == "private" else None,
-                command=command if kind == "private" else None,
-                env=env if kind == "private" else None,
-                cwd=cwd if kind == "private" else None,
-                workspace=workspace if kind == "private" else None,
-                supplied=supplied,
-                preserve_overrides=True,
+            body = _local_validate(
+                lambda: build_plan_body(
+                    overrides=raw_overrides,
+                    clean_home=request.clean_home,
+                    environment=request.environment,
+                    kind=kind,
+                    supplied=supplied,
+                    preserve_overrides=True,
+                )
             )
-        )
+        else:
+            body = _local_validate(
+                lambda: build_plan_body(
+                    overrides=raw_overrides,
+                    root_mode=request.root_mode,
+                    clean_home=request.clean_home,
+                    queue=request.queue,
+                    environment=request.environment,
+                    walltime=request.walltime,
+                    kind=kind,
+                    run_mode=request.run_mode,
+                    command=request.command,
+                    env=request.env,
+                    cwd=request.cwd,
+                    workspace=arguments.get("workspace"),
+                    supplied=supplied,
+                    preserve_overrides=True,
+                )
+            )
         result = await _request_structured(
             client, "POST", f"/v1/targets/{selector}/preview", json=body
         )
         requested_nodes = (
-            overrides.get("nodes")
-            if isinstance(overrides, dict)
+            raw_overrides.get("nodes")
+            if isinstance(raw_overrides, dict)
             else None
         )
         nodes = requested_nodes
@@ -1351,17 +1447,20 @@ def build_server(client: GatewayClient) -> MCPServer:
         command and never exposes raw scheduler text. Preset aliases are not
         accepted for raw inspection; use a physical target name here.
         """
-        selector = _local_validate(
-            lambda: _quote_target_segment(target)
+        request = _parse_tool_request(
+            _request_models.SlurmRequest,
+            _take_call_arguments(),
+            "computeMCP_slurm",
         )
+        selector = urllib.parse.quote(request.target, safe="")
         body = _local_validate(
             lambda: build_inspection_body(
-                operation,
-                queue=queue,
-                environment=environment,
-                job_id=job_id,
-                partition=partition,
-                cursor=cursor,
+                request.operation,
+                queue=request.queue,
+                environment=request.environment,
+                job_id=request.job_id,
+                partition=request.partition,
+                cursor=request.cursor,
             )
         )
         return await _request_structured(
@@ -1393,18 +1492,22 @@ def build_server(client: GatewayClient) -> MCPServer:
         incomplete; full operator export is a local operator command, never an
         MCP tool.
         """
-        selector = _local_validate(
-            lambda: _quote_target_segment(source_target, "source_target")
+        arguments = _take_call_arguments()
+        request = _parse_tool_request(
+            _request_models.TargetDraftRequest,
+            arguments,
+            "computeMCP_target_draft",
         )
+        selector = urllib.parse.quote(request.source_target, safe="")
         body = _local_validate(
             lambda: build_draft_body(
-                partition,
-                name,
-                overrides=overrides,
-                environment=environment,
-                walltime=walltime,
-                association=association,
-                previous=previous,
+                request.partition,
+                request.name,
+                overrides=arguments.get("overrides"),
+                environment=request.environment,
+                walltime=request.walltime,
+                association=arguments.get("association"),
+                previous=arguments.get("previous"),
             )
         )
         result = await _request_structured(
@@ -1446,18 +1549,35 @@ def build_server(client: GatewayClient) -> MCPServer:
         submission grant; call computeMCP_job_preview/start separately under
         the approved managed policy.
         """
+        arguments = _take_call_arguments()
         supplied = _take_supplied_fields()
-        selector = _local_validate(
-            lambda: _quote_target_segment(target)
-        )
+        try:
+            request = _parse_tool_request(
+                _request_models.JobTestRequest,
+                arguments,
+                "computeMCP_job_test",
+            )
+        except GatewayToolError:
+            draft_keys = {"draft_id", "revision"}
+            queue_keys = {"queue", "environment", "walltime", "overrides"}
+            if (
+                not draft_keys.isdisjoint(arguments)
+                and not queue_keys.isdisjoint(arguments)
+            ):
+                raise GatewayToolError(
+                    "invalid_request",
+                    "mixed draft and queue selectors are not permitted",
+                ) from None
+            raise
+        selector = urllib.parse.quote(request.target, safe="")
         body = _local_validate(
             lambda: build_sbatch_test_body(
-                draft_id=draft_id,
-                revision=revision,
-                queue=queue,
-                environment=environment,
-                walltime=walltime,
-                overrides=overrides,
+                draft_id=arguments.get("draft_id"),
+                revision=arguments.get("revision"),
+                queue=arguments.get("queue"),
+                environment=arguments.get("environment"),
+                walltime=arguments.get("walltime"),
+                overrides=arguments.get("overrides"),
                 supplied=supplied,
             )
         )
@@ -1488,11 +1608,14 @@ def build_server(client: GatewayClient) -> MCPServer:
         error; this tool never exposes another principal's job or account data
         and never starts a diagnostic job.
         """
-        segment = _local_validate(
-            lambda: _quote_path_segment(job_id, "job_id")
+        request = _parse_tool_request(
+            _request_models.JobDiagnoseRequest,
+            _take_call_arguments(),
+            "computeMCP_job_diagnose",
         )
+        segment = urllib.parse.quote(request.job_id, safe="")
         body = _local_validate(
-            lambda: build_diagnose_body(environment=environment)
+            lambda: build_diagnose_body(environment=request.environment)
         )
         return await _request_structured(
             client,
@@ -1508,7 +1631,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         The result includes only this client's private jobs plus each target's
         shared job. Admin tokens may also see job owners.
         """
-        target_v = _validated_optional_target(target)
+        request = _parse_tool_request(
+            _request_models.JobListRequest,
+            _take_call_arguments(),
+            "computeMCP_job_list",
+        )
+        target_v = request.target
         params = {"target": target_v} if target_v is not None else None
         return await client.request("GET", "/v1/jobs", params=params)
 
@@ -1519,9 +1647,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         A job belonging to another client and an unknown job id return the
         same `job not found` error.
         """
-        segment = _local_validate(
-            lambda: _quote_path_segment(job_id, "job_id")
+        request = _parse_tool_request(
+            _request_models.JobStatusRequest,
+            _take_call_arguments(),
+            "computeMCP_job_status",
         )
+        segment = urllib.parse.quote(request.job_id, safe="")
         return await _job_request_structured(
             client, "GET", f"/v1/jobs/{segment}"
         )
@@ -1538,16 +1669,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         unknown job id returns the same `job not found` error. This tool never
         attaches to a container or exposes unbounded scheduler output.
         """
-        if stream not in ("both", "stdout", "stderr"):
-            raise ValueError("stream must be 'both', 'stdout' or 'stderr'")
-        segment = _local_validate(
-            lambda: _quote_path_segment(job_id, "job_id")
+        request = _parse_tool_request(
+            _request_models.JobLogsRequest,
+            _take_call_arguments(),
+            "computeMCP_job_logs",
         )
+        segment = urllib.parse.quote(request.job_id, safe="")
         return await _request_structured(
             client,
             "GET",
             f"/v1/jobs/{segment}/logs",
-            params={"stream": stream},
+            params={"stream": request.stream},
         )
 
     @mcp.tool()
@@ -1558,18 +1690,13 @@ def build_server(client: GatewayClient) -> MCPServer:
         again instead of resubmitting. Prefer this over polling
         computeMCP_job_status in a loop.
         """
-        if (
-            not math.isfinite(timeout)
-            or timeout < 0
-            or timeout > JOB_WAIT_MAX_TIMEOUT
-        ):
-            raise ValueError(
-                "timeout must be a finite number between 0 and "
-                f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
-            )
-        segment = _local_validate(
-            lambda: _quote_path_segment(job_id, "job_id")
+        request = _parse_tool_request(
+            _request_models.JobWaitRequest,
+            _take_call_arguments(),
+            "computeMCP_job_wait",
         )
+        timeout = request.timeout
+        segment = urllib.parse.quote(request.job_id, safe="")
         return await _job_request_structured(
             client,
             "GET",
@@ -1586,9 +1713,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         operator. Repeated requests are safe. A foreign and an unknown id
         return the same `job not found` error.
         """
-        segment = _local_validate(
-            lambda: _quote_path_segment(job_id, "job_id")
+        request = _parse_tool_request(
+            _request_models.JobStopRequest,
+            _take_call_arguments(),
+            "computeMCP_job_stop",
         )
+        segment = urllib.parse.quote(request.job_id, safe="")
         return await _job_request_structured(
             client, "POST", f"/v1/jobs/{segment}/cancel"
         )
@@ -1608,13 +1738,19 @@ def build_server(client: GatewayClient) -> MCPServer:
         selects a specific shared or own job on a job-enabled target; omit it
         to use the target's current shared job. Non-job targets reject it.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
+        request = _parse_tool_request(
+            _request_models.SessionCreateRequest,
+            _take_call_arguments(),
+            "computeMCP_session_create",
+        )
         body: dict[str, Any] = {
-            "target": target_v, "cwd": cwd, "columns": columns, "rows": rows,
+            "target": request.target,
+            "cwd": request.cwd,
+            "columns": request.columns,
+            "rows": request.rows,
         }
-        if job_v is not None:
-            body["job_id"] = job_v
+        if request.job_id is not None:
+            body["job_id"] = request.job_id
         return await client.request("POST", "/v1/sessions", json=body)
 
     @mcp.tool()
@@ -1626,13 +1762,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         PTY operations address the session; `job_id`, when supplied, must
         match the session's job and never changes session ownership.
         """
-        job_v = _optional_job_id(job_id)
-        body: dict[str, Any] = {"data": data}
-        if job_v is not None:
-            body["job_id"] = job_v
-        segment = _local_validate(
-            lambda: _quote_path_segment(session_id, "session_id")
+        request = _parse_tool_request(
+            _request_models.SessionWriteRequest,
+            _take_call_arguments(),
+            "computeMCP_session_write",
         )
+        body: dict[str, Any] = {"data": request.data}
+        if request.job_id is not None:
+            body["job_id"] = request.job_id
+        segment = urllib.parse.quote(request.session_id, safe="")
         return await client.request(
             "POST", f"/v1/sessions/{segment}/write", json=body
         )
@@ -1652,28 +1790,24 @@ def build_server(client: GatewayClient) -> MCPServer:
         watching a build instead of polling in a loop. `job_id`, when supplied,
         must match the session's job.
         """
-        if (
-            not math.isfinite(wait)
-            or wait < 0
-            or wait > JOB_WAIT_MAX_TIMEOUT
-        ):
-            raise ValueError(
-                "wait must be a finite number between 0 and "
-                f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
-            )
-        job_v = _optional_job_id(job_id)
-        body: dict[str, Any] = {"max_bytes": max_bytes, "wait": wait}
-        if job_v is not None:
-            body["job_id"] = job_v
-        segment = _local_validate(
-            lambda: _quote_path_segment(session_id, "session_id")
+        request = _parse_tool_request(
+            _request_models.SessionReadRequest,
+            _take_call_arguments(),
+            "computeMCP_session_read",
         )
+        body: dict[str, Any] = {
+            "max_bytes": request.max_bytes,
+            "wait": request.wait,
+        }
+        if request.job_id is not None:
+            body["job_id"] = request.job_id
+        segment = urllib.parse.quote(request.session_id, safe="")
         return await client.request(
             "POST",
             f"/v1/sessions/{segment}/read",
             json=body,
             # allow the gateway to hold the HTTP request while we wait
-            timeout=(wait + 15) if wait else None,
+            timeout=(request.wait + 15) if request.wait else None,
         )
 
     @mcp.tool()
@@ -1684,13 +1818,18 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         `job_id`, when supplied, must match the session's job.
         """
-        job_v = _optional_job_id(job_id)
-        body: dict[str, Any] = {"columns": columns, "rows": rows}
-        if job_v is not None:
-            body["job_id"] = job_v
-        segment = _local_validate(
-            lambda: _quote_path_segment(session_id, "session_id")
+        request = _parse_tool_request(
+            _request_models.SessionResizeRequest,
+            _take_call_arguments(),
+            "computeMCP_session_resize",
         )
+        body: dict[str, Any] = {
+            "columns": request.columns,
+            "rows": request.rows,
+        }
+        if request.job_id is not None:
+            body["job_id"] = request.job_id
+        segment = urllib.parse.quote(request.session_id, safe="")
         return await client.request(
             "POST", f"/v1/sessions/{segment}/resize", json=body
         )
@@ -1706,11 +1845,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         closed; a timeout or close error is reported instead of claiming the
         session closed.
         """
-        job_v = _optional_job_id(job_id)
-        params = {"job_id": job_v} if job_v is not None else None
-        segment = _local_validate(
-            lambda: _quote_path_segment(session_id, "session_id")
+        request = _parse_tool_request(
+            _request_models.SessionCloseRequest,
+            _take_call_arguments(),
+            "computeMCP_session_close",
         )
+        params = (
+            {"job_id": request.job_id}
+            if request.job_id is not None
+            else None
+        )
+        segment = urllib.parse.quote(request.session_id, safe="")
         return await client.request(
             "DELETE", f"/v1/sessions/{segment}", params=params
         )
@@ -1720,13 +1865,16 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str | None = None, job_id: str | None = None
     ) -> dict:
         """List sessions owned by this client, optionally filtered by target/job."""
-        target_v = _validated_optional_target(target)
-        job_v = _optional_job_id(job_id)
+        request = _parse_tool_request(
+            _request_models.SessionsRequest,
+            _take_call_arguments(),
+            "computeMCP_sessions",
+        )
         params: dict[str, Any] = {}
-        if target_v is not None:
-            params["target"] = target_v
-        if job_v is not None:
-            params["job_id"] = job_v
+        if request.target is not None:
+            params["target"] = request.target
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await client.request(
             "GET", "/v1/sessions", params=params or None
         )
@@ -1741,11 +1889,14 @@ def build_server(client: GatewayClient) -> MCPServer:
         selects a specific shared or own job; omit it to use the target's
         current shared job.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v, "path": path}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileReadRequest,
+            _take_call_arguments(),
+            "computeMCP_file_read",
+        )
+        params = {"target": request.target, "path": request.path}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client, "GET", "/v1/files/read", params=params
         )
@@ -1755,11 +1906,18 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Read a binary file inside a remote container as base64."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v, "path": path, "encoding": "base64"}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileReadBase64Request,
+            _take_call_arguments(),
+            "computeMCP_file_read_base64",
+        )
+        params = {
+            "target": request.target,
+            "path": request.path,
+            "encoding": "base64",
+        }
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client, "GET", "/v1/files/read", params=params
         )
@@ -1770,17 +1928,24 @@ def build_server(client: GatewayClient) -> MCPServer:
         job_id: str | None = None,
     ) -> dict:
         """Write text (or base64 when encoding='base64') to a file in a container."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileWriteRequest,
+            _take_call_arguments(),
+            "computeMCP_file_write",
+        )
+        params = {"target": request.target}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client,
             "PUT",
             "/v1/files/write",
             params=params,
-            json={"path": path, "content": content, "encoding": encoding},
+            json={
+                "path": request.path,
+                "content": request.content,
+                "encoding": request.encoding,
+            },
         )
 
     @mcp.tool()
@@ -1788,11 +1953,14 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """List a directory inside a remote development container."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v, "path": path}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileListRequest,
+            _take_call_arguments(),
+            "computeMCP_file_list",
+        )
+        params = {"target": request.target, "path": request.path}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client, "GET", "/v1/files/list", params=params
         )
@@ -1802,11 +1970,14 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Stat a path inside a remote development container."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v, "path": path}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileStatRequest,
+            _take_call_arguments(),
+            "computeMCP_file_stat",
+        )
+        params = {"target": request.target, "path": request.path}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client, "GET", "/v1/files/stat", params=params
         )
@@ -1816,14 +1987,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Create a directory (and parents) inside a remote container."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileMkdirRequest,
+            _take_call_arguments(),
+            "computeMCP_file_mkdir",
+        )
+        params = {"target": request.target}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client, "POST", "/v1/files/mkdir", params=params,
-            json={"path": path},
+            json={"path": request.path},
         )
 
     @mcp.tool()
@@ -1831,14 +2005,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str, path: str, job_id: str | None = None
     ) -> dict:
         """Remove a file or directory inside a remote container."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileRemoveRequest,
+            _take_call_arguments(),
+            "computeMCP_file_remove",
+        )
+        params = {"target": request.target}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client, "POST", "/v1/files/remove", params=params,
-            json={"path": path},
+            json={"path": request.path},
         )
 
     @mcp.tool()
@@ -1847,17 +2024,23 @@ def build_server(client: GatewayClient) -> MCPServer:
         job_id: str | None = None,
     ) -> dict:
         """Rename/move a path inside a remote container."""
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileRenameRequest,
+            _take_call_arguments(),
+            "computeMCP_file_rename",
+        )
+        params = {"target": request.target}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client,
             "POST",
             "/v1/files/rename",
             params=params,
-            json={"source": source, "destination": destination},
+            json={
+                "source": request.source,
+                "destination": request.destination,
+            },
         )
 
     @mcp.tool()
@@ -1880,24 +2063,41 @@ def build_server(client: GatewayClient) -> MCPServer:
         Set `recursive=True` to mirror a directory tree (intermediate remote
         directories are created). File contents never enter the tool response.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        if not os.path.exists(local_path):
-            raise ValueError(f"local path not found: {local_path}")
-        if recursive and os.path.isdir(local_path):
+        request = _parse_tool_request(
+            _request_models.FileUploadRequest,
+            _take_call_arguments(),
+            "computeMCP_file_upload",
+        )
+        if not os.path.exists(request.local_path):
+            raise ValueError(f"local path not found: {request.local_path}")
+        if request.recursive and os.path.isdir(request.local_path):
             return await _upload_tree(
-                client, target_v, local_path, remote_path,
-                append=append, parents=parents, overwrite=False, skip_existing=False,
-                max_files=0, include=[], exclude=[], job_id=job_v,
+                client,
+                request.target,
+                request.local_path,
+                request.remote_path,
+                append=request.append,
+                parents=request.parents,
+                overwrite=False,
+                skip_existing=False,
+                max_files=0,
+                include=[],
+                exclude=[],
+                job_id=request.job_id,
             )
-        if not os.path.isfile(local_path):
-            raise ValueError(f"not a regular file: {local_path}")
-        length = os.path.getsize(local_path)
+        if not os.path.isfile(request.local_path):
+            raise ValueError(f"not a regular file: {request.local_path}")
+        length = os.path.getsize(request.local_path)
         try:
-            with open(local_path, "rb") as handle:
+            with open(request.local_path, "rb") as handle:
                 return await client.upload(
-                    target_v, remote_path, handle, length, append=append,
-                    parents=parents, job_id=job_v,
+                    request.target,
+                    request.remote_path,
+                    handle,
+                    length,
+                    append=request.append,
+                    parents=request.parents,
+                    job_id=request.job_id,
                 )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
@@ -1919,16 +2119,19 @@ def build_server(client: GatewayClient) -> MCPServer:
         Symlinks, devices, FIFOs, sockets and unsafe modes are rejected before
         upload.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
+        request = _parse_tool_request(
+            _request_models.FileUploadTarRequest,
+            _take_call_arguments(),
+            "computeMCP_file_upload_tar",
+        )
         try:
-            validate_local_root(local_path)
+            validate_local_root(request.local_path)
             return await client.upload_tar(
-                target_v,
-                local_path,
-                remote_path,
-                parents=parents,
-                job_id=job_v,
+                request.target,
+                request.local_path,
+                request.remote_path,
+                parents=request.parents,
+                job_id=request.job_id,
             )
         except TarStreamError as exc:
             raise GatewayToolError("invalid_request", str(exc)) from None
@@ -1959,15 +2162,28 @@ def build_server(client: GatewayClient) -> MCPServer:
         to `local_path` (e.g. `exclude=["build/*", "*.o"]`). `max_files=0`
         means no limit.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        if not os.path.isdir(local_path):
-            raise ValueError(f"local directory not found: {local_path}")
+        request = _parse_tool_request(
+            _request_models.FileUploadTreeRequest,
+            _take_call_arguments(),
+            "computeMCP_file_upload_tree",
+        )
+        if not os.path.isdir(request.local_path):
+            raise ValueError(
+                f"local directory not found: {request.local_path}"
+            )
         return await _upload_tree(
-            client, target_v, local_path, remote_path,
-            append=False, parents=parents, overwrite=overwrite,
-            skip_existing=skip_existing, max_files=max_files,
-            include=include or [], exclude=exclude or [], job_id=job_v,
+            client,
+            request.target,
+            request.local_path,
+            request.remote_path,
+            append=False,
+            parents=request.parents,
+            overwrite=request.overwrite,
+            skip_existing=request.skip_existing,
+            max_files=request.max_files,
+            include=request.include or [],
+            exclude=request.exclude or [],
+            job_id=request.job_id,
         )
 
     @mcp.tool()
@@ -1982,17 +2198,30 @@ def build_server(client: GatewayClient) -> MCPServer:
         bytes in the tool response. Set `recursive=True` to mirror a remote
         directory tree under `local_path`.
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        if recursive:
+        request = _parse_tool_request(
+            _request_models.FileDownloadRequest,
+            _take_call_arguments(),
+            "computeMCP_file_download",
+        )
+        if request.recursive:
             return await _download_tree(
-                client, target_v, remote_path, local_path, job_v
+                client,
+                request.target,
+                request.remote_path,
+                request.local_path,
+                request.job_id,
             )
-        os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+        os.makedirs(
+            os.path.dirname(os.path.abspath(request.local_path)),
+            exist_ok=True,
+        )
         try:
-            with open(local_path, "wb") as handle:
+            with open(request.local_path, "wb") as handle:
                 return await client.download(
-                    target_v, remote_path, handle, job_id=job_v
+                    request.target,
+                    request.remote_path,
+                    handle,
+                    job_id=request.job_id,
                 )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
@@ -2005,19 +2234,23 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         `mode` is octal, e.g. "644", "755" or "0755".
         """
-        target_v = _validated_target(target)
-        job_v = _optional_job_id(job_id)
-        params = {"target": target_v}
-        if job_v is not None:
-            params["job_id"] = job_v
+        request = _parse_tool_request(
+            _request_models.FileChmodRequest,
+            _take_call_arguments(),
+            "computeMCP_file_chmod",
+        )
+        params = {"target": request.target}
+        if request.job_id is not None:
+            params["job_id"] = request.job_id
         return await _request_structured(
             client,
             "POST",
             "/v1/files/chmod",
             params=params,
-            json={"path": path, "mode": mode},
+            json={"path": request.path, "mode": request.mode},
         )
 
+    _install_request_schemas(mcp, _TOOL_REQUEST_MODELS)
     _close_tool_schemas(
         mcp,
         (
@@ -2031,14 +2264,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_job_logs",
         ),
     )
-    _install_presence_tracking(
-        mcp,
-        (
-            "computeMCP_job_start",
-            "computeMCP_job_preview",
-            "computeMCP_job_test",
-        ),
-    )
+    _install_presence_tracking(mcp, MCP_TOOL_NAMES)
     _apply_tool_annotations(mcp, _TOOL_SEMANTICS)
     return mcp
 

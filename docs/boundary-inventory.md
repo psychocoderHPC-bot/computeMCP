@@ -1,0 +1,392 @@
+# Boundary inventory
+
+This inventory records where input enters computeMCP, what validates it today,
+which model or parser owns the contract, and what remains outside the typed
+boundary. Handler and parser anchors refer to the current checkout and should
+be rechecked when files move.
+
+## MCP tool calls
+
+The MCP SDK (`mcp` 2.4.0) still builds a per-parameter argument model from the
+Python tool signature (lax scalar parsing, unknown per-parameter keys ignored)
+before the tool function runs. The authoritative closed and strict validation
+is the handler-side `_parse_tool_request` call once at the top of each tool
+handler before any gateway request or local side effect. `_install_presence_tracking`
+(`src/compute_mcp/mcp_server.py:807`) keeps the raw argument mapping and the
+caller's supplied-key set so explicit JSON null stays distinguishable from an
+omitted field. `_install_request_schemas` (`:867`) and `_close_tool_schemas`
+(`:878`) publish each model's JSON schema as the tool wire schema with
+`additionalProperties: false`. The double pass is a known cost and is listed
+under [Remaining work](#remaining-work).
+
+All MCP rows use `ClosedRequest` semantics: unknown keys rejected, strict
+scalar types, defaults validated, frozen models, and pure validators with no
+filesystem, network, environment or credential access. Common tests are
+`tests/test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload`,
+`test_round_trip_and_closed_unknown_field_rejection`,
+`test_wire_field_names_and_closed_json_schemas`,
+`test_error_mapping_dotted_locs_type_codes_and_secret_redaction`,
+`test_validation_performs_no_filesystem_or_network_io`, and
+`tests/test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`,
+`test_closed_schemas_match_pre_change_required_optional_sets`,
+`test_boundary_validated_once_per_request`,
+`test_boundary_error_does_not_echo_secret_input`.
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| `computeMCP_targets` (`src/compute_mcp/mcp_server.py:968`) | MCP tool arguments (empty object) | `_parse_tool_request` at `mcp_server.py:1008` before `GET /v1/targets` | `schemas.mcp.TargetsRequest` | Empty request object | Unknown keys rejected; empty wire schema has `additionalProperties: false` | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`, `test_closed_schemas_match_pre_change_required_optional_sets`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_status` (`mcp_server.py:1016`) | MCP arguments | `_parse_tool_request` at `:1055` before `GET /v1/targets/{target}` | `schemas.mcp.StatusRequest` | `target: str` validated as target or granted alias | Target grammar enforced; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`, `test_invalid_requests_return_error_payload_without_gateway_calls`; `test_schemas_mcp.py::test_invalid_enum_literals_and_identifiers` |
+| `computeMCP_exec` (`mcp_server.py:1064`) | MCP arguments | `_parse_tool_request` at `:1088`; payload omits unset fields | `schemas.mcp.ExecRequest` | `target`, `command`, optional `cwd`, positive finite `timeout`, `env`, `stdin`, `job_id`; HTTP timeout adds 30 s padding | Timeout must be finite positive JSON number (bool and numeric strings rejected); path strings opaque; omitted `timeout` stays omitted | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_bool_and_numeric_string_never_satisfy_json_numeric_fields`, `test_resource_ranges_and_finite_timeouts` |
+| `computeMCP_job_start` (`mcp_server.py:1118`) | MCP arguments | `_parse_tool_request` at `:1199` with `JobStartRequest`; shared selector rejects non-null shared-only exclusions | `schemas.mcp.JobStartRequest` root union of `PrivateJobStartRequest` and `SharedJobStartRequest` (discriminator `kind`, default `private`) | Union root with `kind`, `target`, overrides, queue/environment/walltime, run/workspace fields; `PreservedOverrides` keeps known override values as `JsonValue` for lock-aware gateway validation | Explicit null vs omission preserved for preset locks; `PreservedOverrides` rejects unknown keys but preserves boolean/null/float values; headless fields require `run_mode="headless"`; shared `clean_home`/`request_id` accept null only; `command` list entries non-empty | `test_schemas_mcp.py::test_job_start_and_preview_private_shared_and_run_modes`, `test_private_explicit_nulls_are_preserved_while_omissions_are_not`, `test_documented_and_existing_mcp_payloads_remain_valid`; `test_mcp_boundary.py::test_invalid_requests_return_error_payload_without_gateway_calls` |
+| `computeMCP_job_preview` (`mcp_server.py:1283`) | MCP arguments | `_parse_tool_request` at `:1334` with `JobPreviewRequest` | `schemas.mcp.JobPreviewRequest` root union of `PrivateJobPreviewRequest` and `SharedJobPreviewRequest` | Same selector/run/workspace shape as start without `request_id` | Explicit null vs omission preserved; shared preview rejects run/workspace fields; headless command validation matches start | `test_schemas_mcp.py::test_job_start_and_preview_private_shared_and_run_modes`, `test_private_explicit_nulls_are_preserved_while_omissions_are_not`; `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads` |
+| `computeMCP_slurm` (`mcp_server.py:1401`) | MCP arguments | `_parse_tool_request` at `:1450`; explicit null filters dropped before union validation | `schemas.mcp.SlurmRequest` root union of six operation models (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`) | Operation discriminated union with operation-specific filters (`queue`, `environment`, `job_id`, `partition`, `cursor`) | Null values for optional filters are treated as omitted; physical target must be a single path segment; unknown keys rejected; job-scoped operations require `job_id` | `test_schemas_mcp.py::test_slurm_operation_discriminated_union`; `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads` |
+| `computeMCP_target_draft` (`mcp_server.py:1471`) | MCP arguments | `_parse_tool_request` at `:1496` | `schemas.mcp.TargetDraftRequest` | `source_target`, `partition`, `name`, `DraftOverrides`, optional `environment`, `walltime`, `AssociationSelector`, `previous` (id or `PreviousDraftRef`) | Overrides reject explicit null and non-positive counts; association requires exactly one of account/use-site-account and one of qos/use-site-qos; `previous` accepts shorthand id or object; unknown keys rejected | `test_schemas_mcp.py::test_target_draft_association_previous_and_overrides`, `test_documented_and_existing_mcp_payloads_remain_valid`; `test_mcp_boundary.py::test_invalid_requests_return_error_payload_without_gateway_calls` |
+| `computeMCP_job_test` (`mcp_server.py:1527`) | MCP arguments | `_parse_tool_request` at `:1555`; mixed selector keys get a dedicated `invalid_request` error | `schemas.mcp.JobTestRequest` root union of `DraftJobTestRequest` and `QueueJobTestRequest` | Draft selector (`draft_id`, `revision`) or queue selector (`queue`, `environment`, `walltime`, `TestOverrides`) | Selector presence decides union branch; mixed keys rejected; draft id pattern enforced; queue overrides reject explicit null and non-whole-MiB memory | `test_schemas_mcp.py::test_job_test_selector_presence_and_draft_queue_union`; `test_mcp_boundary.py::test_invalid_requests_return_error_payload_without_gateway_calls` |
+| `computeMCP_job_diagnose` (`mcp_server.py:1597`) | MCP arguments | `_parse_tool_request` at `:1611` | `schemas.mcp.JobDiagnoseRequest` | `job_id` single path segment, optional `environment` | Unknown keys rejected; environment grammar enforced | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract` |
+| `computeMCP_job_list` (`mcp_server.py:1628`) | MCP arguments | `_parse_tool_request` at `:1634` | `schemas.mcp.JobListRequest` | Optional `target` filter | Omitted target sends no query parameter; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract` |
+| `computeMCP_job_status` (`mcp_server.py:1644`) | MCP arguments | `_parse_tool_request` at `:1650` | `schemas.mcp.JobStatusRequest` | `job_id` single path segment | Path id grammar enforced before URL quoting | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_invalid_enum_literals_and_identifiers` |
+| `computeMCP_job_logs` (`mcp_server.py:1661`) | MCP arguments | `_parse_tool_request` at `:1672` | `schemas.mcp.JobLogsRequest` | `job_id` plus `stream` literal (`both`, `stdout`, `stderr`, default `both`) | Unknown keys and invalid stream literals rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`, `test_boundary_validated_once_per_request`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract` |
+| `computeMCP_job_wait` (`mcp_server.py:1686`) | MCP arguments | `_parse_tool_request` at `:1693` | `schemas.mcp.JobWaitRequest` | `job_id`, bounded wait `timeout` default 30.0 in 0..86400 | Integers and JSON numbers accepted as seconds; bool, numeric strings, NaN and infinity rejected; HTTP client deadline adds 15 s margin | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`, `test_boundary_validated_once_per_request`; `test_schemas_mcp.py::test_resource_ranges_and_finite_timeouts` |
+| `computeMCP_job_stop` (`mcp_server.py:1709`) | MCP arguments | `_parse_tool_request` at `:1716` | `schemas.mcp.JobStopRequest` | `job_id` single path segment | Unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_session_create` (`mcp_server.py:1727`) | MCP arguments | `_parse_tool_request` at `:1741` | `schemas.mcp.SessionCreateRequest` | `target`, optional `cwd`, `columns` and `rows` 1..1000 with defaults 160/50, optional `job_id` | Terminal sizes strict integers in range; omitted `cwd`/`job_id` forwarded as null/omitted per handler contract | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_resource_ranges_and_finite_timeouts`, `test_documented_and_existing_mcp_payloads_remain_valid` |
+| `computeMCP_session_write` (`mcp_server.py:1757`) | MCP arguments | `_parse_tool_request` at `:1765` | `schemas.mcp.SessionWriteRequest` | `session_id`, `data` string, optional `job_id` | Empty `data` accepted; trailing newline preserved | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract` |
+| `computeMCP_session_read` (`mcp_server.py:1779`) | MCP arguments | `_parse_tool_request` at `:1793` | `schemas.mcp.SessionReadRequest` | `session_id`, `max_bytes` non-negative default 0, bounded `wait` default 0.0, optional `job_id` | Wait shares 0..86400 bound; HTTP client timeout adds 15 s when wait is non-zero | `test_mcp_boundary.py::test_boundary_validated_once_per_request`; `test_schemas_mcp.py::test_resource_ranges_and_finite_timeouts`, `test_documented_and_existing_mcp_payloads_remain_valid` |
+| `computeMCP_session_resize` (`mcp_server.py:1814`) | MCP arguments | `_parse_tool_request` at `:1821` | `schemas.mcp.SessionResizeRequest` | `session_id`, `columns` and `rows` 1..1000, optional `job_id` | Strict integer terminal sizes; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_resource_ranges_and_finite_timeouts` |
+| `computeMCP_session_close` (`mcp_server.py:1838`) | MCP arguments | `_parse_tool_request` at `:1848` | `schemas.mcp.SessionCloseRequest` | `session_id`, optional `job_id` query parameter | Unknown keys rejected; `job_id` sent only when present | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract` |
+| `computeMCP_sessions` (`mcp_server.py:1864`) | MCP arguments | `_parse_tool_request` at `:1868` | `schemas.mcp.SessionsRequest` | Optional `target` and `job_id` query filters | Empty params send no query | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract` |
+| `computeMCP_file_read` (`mcp_server.py:1883`) | MCP arguments | `_parse_tool_request` at `:1892` | `schemas.mcp.FileReadRequest` | `target`, opaque `path`, optional `job_id` | Path is non-empty opaque text; no filesystem access during validation | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_validation_performs_no_filesystem_or_network_io` |
+| `computeMCP_file_read_base64` (`mcp_server.py:1905`) | MCP arguments | `_parse_tool_request` at `:1909` | `schemas.mcp.FileReadBase64Request` | `target`, opaque `path`, optional `job_id`; adds `encoding=base64` query | Same path rules as text read; encoding query fixed by tool | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_file_write` (`mcp_server.py:1926`) | MCP arguments | `_parse_tool_request` at `:1931` | `schemas.mcp.FileWriteRequest` | `target`, `path`, `content`, `encoding` literal (`utf-8`, `utf8`, `base64`, default `utf-8`), optional `job_id` | Unknown keys and invalid encodings rejected; content opaque string | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_defaults_and_explicit_field_values_match_handler_contract`, `test_documented_and_existing_mcp_payloads_remain_valid` |
+| `computeMCP_file_list` (`mcp_server.py:1952`) | MCP arguments | `_parse_tool_request` at `:1956` | `schemas.mcp.FileListRequest` | `target`, opaque `path`, optional `job_id` | Path stored as opaque text; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_file_stat` (`mcp_server.py:1969`) | MCP arguments | `_parse_tool_request` at `:1973` | `schemas.mcp.FileStatRequest` | `target`, opaque `path`, optional `job_id` | Path stored as opaque text; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_file_mkdir` (`mcp_server.py:1986`) | MCP arguments | `_parse_tool_request` at `:1990` | `schemas.mcp.FileMkdirRequest` | `target`, opaque directory `path`, optional `job_id` | Path stored as opaque text; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_file_remove` (`mcp_server.py:2004`) | MCP arguments | `_parse_tool_request` at `:2008` | `schemas.mcp.FileRemoveRequest` | `target`, opaque `path`, optional `job_id` | Path stored as opaque text; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_file_rename` (`mcp_server.py:2022`) | MCP arguments | `_parse_tool_request` at `:2027` | `schemas.mcp.FileRenameRequest` | `target`, opaque `source` and `destination`, optional `job_id` | Both paths non-empty opaque text; unknown keys rejected | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_missing_required_and_wrong_scalar_types` |
+| `computeMCP_file_upload` (`mcp_server.py:2047`) | MCP arguments | `_parse_tool_request` at `:2066`; local path existence checked only after model validation | `schemas.mcp.FileUploadRequest` | `target`, `local_path`, remote `path`, booleans `append`/`parents`/`recursive`, optional `job_id` | Local path is plain non-empty string during validation; unknown keys rejected | `test_mcp_boundary.py::test_file_transfer_tools_forward_identical_payloads`; `test_schemas_mcp.py::test_validation_performs_no_filesystem_or_network_io` |
+| `computeMCP_file_upload_tar` (`mcp_server.py:2106`) | MCP arguments | `_parse_tool_request` at `:2122`; local tar root validated after model validation | `schemas.mcp.FileUploadTarRequest` | `target`, `local_path`, remote `path`, `parents` default true, optional `job_id` | Local path opaque until tar validation; unknown keys rejected | `test_mcp_boundary.py::test_file_transfer_tools_forward_identical_payloads`; `test_schemas_mcp.py::test_every_tool_has_a_valid_representative_payload` |
+| `computeMCP_file_upload_tree` (`mcp_server.py:2142`) | MCP arguments | `_parse_tool_request` at `:2165`; directory existence checked after model validation | `schemas.mcp.FileUploadTreeRequest` | `target`, `local_path`, remote `path`, upload flags, `max_files` non-negative default 0, optional `include`/`exclude` string lists, optional `job_id` | `max_files` rejects negative and non-integer values; glob lists accepted as strings; no filesystem access in model | `test_mcp_boundary.py::test_file_transfer_tools_forward_identical_payloads`; `test_schemas_mcp.py::test_resource_ranges_and_finite_timeouts` |
+| `computeMCP_file_download` (`mcp_server.py:2190`) | MCP arguments | `_parse_tool_request` at `:2201`; local destination created after model validation | `schemas.mcp.FileDownloadRequest` | `target`, remote `path`, `local_path`, `recursive` default false, optional `job_id` | Paths opaque text; unknown keys rejected | `test_mcp_boundary.py::test_file_transfer_tools_forward_identical_payloads`; `test_schemas_mcp.py::test_documented_and_existing_mcp_payloads_remain_valid` |
+| `computeMCP_file_chmod` (`mcp_server.py:2230`) | MCP arguments | `_parse_tool_request` at `:2237` | `schemas.mcp.FileChmodRequest` | `target`, path, octal `mode` string, optional `job_id` | Mode accepts 0..7777 octal with optional `0o` prefix; accepts existing forms `644`, `755`, `0755` | `test_mcp_boundary.py::test_migrated_tools_forward_identical_gateway_payloads`; `test_schemas_mcp.py::test_invalid_enum_literals_and_identifiers` |
+
+## Gateway HTTP routes
+
+Wired routes call `_parse_gateway_body` (`src/compute_mcp/gateway.py:896`),
+which delegates to `validation.parse_gateway_request` and maps `BoundaryError`
+to the existing flat HTTP 400 `invalid_request` envelope. Authentication and
+policy gates run before body parsing where they already did, so an
+unauthenticated invalid request still returns 401. `_LegacyRequest` models keep
+`extra="ignore"` and the historical scalar coercions for exec, session and file
+routes; closed models reject unknown keys.
+
+Behavior change: the wired closed-body routes
+`/v1/targets/{target}/slurm`,
+`/v1/targets/{target}/drafts/{draft_id}/revoke`,
+`/v1/targets/{target}/drafts/{draft_id}/confirm`,
+`/v1/jobs/{job_id}/diagnose` and `/v1/jobs/{job_id}/release` now reject unknown
+keys with 400 `invalid_request`. Clients that sent extra keys to those routes
+will see a change. Exec, session and file routes keep ignoring unknown
+top-level keys. All 20 verbatim documented MCP payloads in
+`tests/test_schemas_mcp.py` and the gateway fixtures in
+`tests/test_schemas_gateway.py` and `tests/test_validation_boundaries.py` were
+verified unchanged.
+
+Common gateway model tests:
+`tests/test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`,
+`test_round_trip_and_closed_unknown_field_rejection`,
+`test_closed_models_declare_additional_properties_false`,
+`test_missing_required_unknown_and_wrong_scalar_types`,
+`test_compatibility_fixtures_from_existing_tests_and_docs`, and
+`tests/test_schemas_gateway.py::test_redaction_and_error_mapping_never_echo_submitted_values`.
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| `POST /v1/exec` (`gateway.py:12890`) | JSON body via `_read_closed_json`; optional `job_id` query fallback | `_parse_gateway_body` at `gateway.py:12893` before target resolution, alias lookup and any connection; old ordering opened connections first | `schemas.gateway.ExecRequest` (`_LegacyRequest`) | `target`, `command`, `timeout` float or null, `cwd`, `stdin`, `env` string map, `job_id` | Unknown top-level keys ignored; `timeout` accepts null, empty string or any finite JSON number as seconds; bool and numeric strings rejected; `env` keys and values keep `str()` coercion; invalid request returns 400 before any provider call | `tests/test_validation_boundaries.py::test_invalid_exec_is_rejected_before_any_connection`, `test_valid_exec_reaches_backend_with_compatible_values`, `test_unauthenticated_invalid_request_is_still_401`, `test_existing_operational_job_check_still_runs_after_validation`; `test_schemas_gateway.py::test_exec_coercions_and_session_timeout_semantics_match_handlers` |
+| `POST /v1/targets/{target}/slurm` (`gateway.py:12158`) | JSON body | `_parse_gateway_body` at `gateway.py:12167` after auth, alias denial and target policy checks; null optional filters dropped before union validation | `schemas.gateway.GatewaySlurmRequest` root union of six operation models | Operation discriminated union with operation-specific filters | Closed model rejects unknown keys; null queue/environment/job_id/partition/cursor treated as omitted; filters validated by environment/target helpers later as before | `test_schemas_gateway.py::test_slurm_operation_discriminated_union_and_filters`, `test_closed_models_declare_additional_properties_false`; `tests/test_validation_boundaries.py::test_malformed_remote_response_is_rejected_at_receiving_boundary` |
+| `POST /v1/targets/{target}/drafts/{draft_id}/revoke` (`gateway.py:12391`) | JSON body | `_parse_gateway_body` at `gateway.py:12401` after auth and target gates | `schemas.gateway.DraftRevokeRequest` (closed empty model) | No body fields | Closed empty model: unknown keys now rejected with 400; empty object accepted as before | `test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`, `test_closed_models_declare_additional_properties_false` |
+| `POST /v1/targets/{target}/drafts/{draft_id}/confirm` (`gateway.py:12472`) | JSON body | `_parse_gateway_body` at `gateway.py:12483` after admin, alias and target gates | `schemas.gateway.DraftConfirmRequest` | Optional positive integer `revision` | Closed model rejects unknown keys; bool and numeric-string revisions rejected; null revision matches omission | `test_schemas_gateway.py::test_missing_required_unknown_and_wrong_scalar_types`, `test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges` |
+| `POST /v1/jobs/{job_id}/diagnose` (`gateway.py:12637`) | JSON body | `_parse_gateway_body` at `gateway.py:12642` before job authorization lookup | `schemas.gateway.JobDiagnoseRequest` | Optional environment name | Closed model rejects unknown keys; environment grammar enforced | `test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`, `test_missing_required_unknown_and_wrong_scalar_types` |
+| `POST /v1/jobs/{job_id}/release` (`gateway.py:12781`) | JSON body | `_parse_gateway_body` at `gateway.py:12801` after admin and target/record authorization | `schemas.gateway.JobReleaseRequest` | `reason` bounded non-empty string max 1024, optional `scheduler_evidence` max 2048, `confirm_absent` boolean default false | Closed model rejects unknown keys; strict boolean for `confirm_absent`; reason rejects empty/whitespace and NUL/CR; NUL/CR rejected in evidence | `test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`, `test_missing_required_unknown_and_wrong_scalar_types`, `test_compatibility_fixtures_from_existing_tests_and_docs` |
+| `POST /v1/sessions` (`gateway.py:12996`) | JSON body; optional `job_id` query fallback | `_parse_gateway_body` at `gateway.py:12999` before target/job lookup | `schemas.gateway.SessionCreateRequest` (`_LegacyRequest`) | `target`, `cwd`, integer `columns` default 160, `rows` default 50, optional `job_id` | Unknown top-level keys ignored; terminal sizes remain strict integers; no range tightening here | `test_schemas_gateway.py::test_legacy_routes_keep_ignoring_unknown_top_level_keys`, `test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges`; `tests/test_validation_boundaries.py::test_invalid_session_resize_is_rejected_before_session_lookup` |
+| `POST /v1/sessions/{session}/write` (`gateway.py:13147`) | JSON body | `_parse_gateway_body` at `gateway.py:13150` before session lookup | `schemas.gateway.SessionWriteRequest` (`_LegacyRequest`) | `data` string default empty, optional `job_id` | Unknown keys ignored; implicit empty input matches handler behavior | `test_schemas_gateway.py::test_legacy_routes_keep_ignoring_unknown_top_level_keys`, `test_every_gateway_route_model_has_a_valid_payload` |
+| `POST /v1/sessions/{session}/read` (`gateway.py:13166`) | JSON body | `_parse_gateway_body` at `gateway.py:13169` before session lookup | `schemas.gateway.SessionReadRequest` (`_LegacyRequest`) | `max_bytes` non-negative integer default 0, `wait` float default 0.0, optional `job_id` | Unknown keys ignored; `wait` accepts null, empty string and JSON ints as floats; bool, numeric strings, NaN and infinity rejected | `test_schemas_gateway.py::test_exec_coercions_and_session_timeout_semantics_match_handlers`, `test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges` |
+| `POST /v1/sessions/{session}/resize` (`gateway.py:13186`) | JSON body | `_parse_gateway_body` at `gateway.py:13189` before session lookup | `schemas.gateway.SessionResizeRequest` (`_LegacyRequest`) | `columns`, `rows` integers, optional `job_id` | Unknown keys ignored; strict integers; invalid request returns 400 before session lookup | `tests/test_validation_boundaries.py::test_invalid_session_resize_is_rejected_before_session_lookup`; `test_schemas_gateway.py::test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges` |
+| `PUT /v1/files/write` (`gateway.py:13847`) | JSON body; target/job in query | `_parse_gateway_body` at `gateway.py:13852` before encoding decode and SFTP/connection open | `schemas.gateway.FileWriteRequest` (`_LegacyRequest`) | `path`, `encoding` literal or null, `content` string default empty, optional `job_id` | Unknown keys ignored; base64 validity and utf-8 encode errors keep existing 400 mapping; invalid body returns 400 before SFTP/connect | `tests/test_validation_boundaries.py::test_invalid_file_write_is_rejected_before_sftp_or_connect`, `test_valid_file_write_reaches_sftp_side_effect_path`; `test_schemas_gateway.py::test_legacy_routes_keep_ignoring_unknown_top_level_keys` |
+| `POST /v1/files/mkdir` (`gateway.py:14010`) | JSON body | `_parse_gateway_body` at `gateway.py:14013` before job/file operation | `schemas.gateway.FileMkdirRequest` (`_LegacyRequest`) | `path` non-empty string, optional `job_id` | Unknown keys ignored; missing path or non-string rejected | `test_schemas_gateway.py::test_missing_required_unknown_and_wrong_scalar_types`, `test_legacy_routes_keep_ignoring_unknown_top_level_keys` |
+| `POST /v1/files/remove` (`gateway.py:14027`) | JSON body | `_parse_gateway_body` at `gateway.py:14030` before job/file operation | `schemas.gateway.FileRemoveRequest` (`_LegacyRequest`) | `path` non-empty string, optional `job_id` | Unknown keys ignored; path remains opaque | `test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`, `test_legacy_routes_keep_ignoring_unknown_top_level_keys` |
+| `POST /v1/files/rename` (`gateway.py:14044`) | JSON body | `_parse_gateway_body` at `gateway.py:14047` before job/file operation | `schemas.gateway.FileRenameRequest` (`_LegacyRequest`) | `source`, `destination` non-empty strings, optional `job_id` | Unknown keys ignored; both paths remain opaque | `test_schemas_gateway.py::test_missing_required_unknown_and_wrong_scalar_types`, `test_legacy_routes_keep_ignoring_unknown_top_level_keys` |
+| `POST /v1/files/chmod` (`gateway.py:14066`) | JSON body | `_parse_gateway_body` at `gateway.py:14069`; octal parse remains in `files.parse_mode` | `schemas.gateway.FileChmodRequest` (`_LegacyRequest`) | `path`, opaque `mode` JSON value, optional `job_id` | Unknown keys ignored; `mode` is passed through so `files.parse_mode` keeps its existing octal conversion and transport error mapping | `test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`, `test_legacy_routes_keep_ignoring_unknown_top_level_keys` |
+
+### Unwired gateway routes
+
+These routes have models in `src/compute_mcp/schemas/gateway.py` but still use
+their existing hand-written validation. The reason and remaining-work marker
+are recorded here so wiring can be done without changing accepted payloads.
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| `POST /v1/targets/{target}/connect`, `/open`, `/refresh`, `/shared`, `/sbatch`, `/preview` (`gateway.py:11642`, `:11672`, `:11725`, `:11872`, `:11902`, `:11993`) | JSON body; dual managed and legacy branches | Existing `_read_closed_json` plus per-branch `_require_allowed_fields` checks and legacy defaults; handlers unchanged | Models exist: `ConnectRequest`, `TargetOpenRequest`, `RefreshRequest`, `TargetSharedRequest`, `TargetSbatchRequest`, `PreviewRequest`, `ManagedOverrides`, `ManagedParameters`, `WorkspaceMount` | Existing handler dictionaries and call to policy/plan builders | Managed and legacy branches deliberately accept different unknown-key sets; wiring requires preserving each branch's exact accepted set. `<!-- REMAINING_WORK: gateway connect/open/refresh/shared/sbatch/preview -->` | `test_schemas_gateway.py::test_override_sources_are_mutually_exclusive_and_preserve_scalars`, `test_workspace_run_fields_and_shared_preview_combinations`; existing `tests/test_gateway.py`, `tests/test_gateway_v2.py` |
+| `POST /v1/targets/{target}/drafts`, `/sbatch-test`, `POST /v1/enroll`, `/v1/enroll-requests/{request}/approve` (`gateway.py:12288`, `:12221`, `:13321`, `:13621`) | JSON body | Existing validators (`_require_allowed_fields`, `validate_sbatch_test_request`, enrollment presence and type checks, alias/auth ordering) preserved | Models exist: `DraftCreateRequest`, `SbatchTestRequest`, `DraftTestRequest`, `QueueTestRequest`, `EnrollCreateRequest`, `EnrollApproveRequest` | Existing handler dicts and validator outputs | Alias authorization and admin target checks must keep their current order (some run before body parsing); unauthenticated enrollment rejects `admin` even when null and ignores unknown keys; wiring models needs those exact behaviors. `<!-- REMAINING_WORK: gateway draft-create/sbatch-test/enroll-create/approve -->` | `test_schemas_gateway.py::test_sbatch_test_draft_and_queue_discriminated_union`, `test_draft_association_previous_and_enrollment_models`; existing `tests/test_enrollment.py`, `tests/test_slurm_draft_v2.py` |
+| `POST /v1/targets/{target}/stop`, `POST /v1/jobs/{job_id}/cancel`, `/detach`, `POST /v1/reload`, `POST /v1/enroll-requests/{request}/deny` (`gateway.py:11862`, `:12755`, `:12768`, `:13300`, `:13679`) | No body parsed today | Existing handlers do not read a JSON body | Empty closed models exist unused: `StopRequest`, `JobCancelRequest`, `JobDetachRequest`, `ReloadRequest`, `EnrollDenyRequest` | None | Wiring an empty closed model would start rejecting unknown body keys where bodies are currently ignored; treat it as a behavior decision, not a mechanical swap. `<!-- REMAINING_WORK: empty-body gateway routes -->` | `test_schemas_gateway.py::test_every_gateway_route_model_has_a_valid_payload`; existing `tests/test_gateway.py`, `tests/test_control.py` |
+| `POST /v1/targets/{target}/drafts/{draft_id}/export`, `/installer-preview`, `/installer-apply` (`gateway.py:12421`, `:12627`, `:12632`) | JSON body | Hand-written `_require_allowed_fields` and scalar checks in handlers and `_draft_installer_action` (`gateway.py:12432`, `:12527`) | No dedicated Pydantic model yet; field sets `{revision}`, `{revision, include_entry}`, plus apply `expected_revision` and `confirm_digest` | Existing validated dict fields passed to draft/installer helpers | Keep `expected_revision_required` and scalar error ordering; add models when these routes move. `<!-- REMAINING_WORK: draft export/installer request models -->` | Existing `tests/test_slurm_draft_v2.py`, `tests/test_slurm_installer.py` |
+| Health, target/job/session/file GET and DELETE routes, draft GET, enrollment GET routes, client admin GET routes | Query strings and path parameters only, except streamed upload bodies | Existing query helpers (`_query_required_string`, `_query_bool`, `_body_*`), path segment quoting and stream body bounds | No JSON body model; streamed bodies validated incrementally by `tar_stream.py` and upload limits | Existing handler locals | Query grammar and streaming behavior stay unchanged; do not wrap streamed bodies in buffered JSON models. `<!-- REMAINING_WORK: query/stream route inventory -->` | Existing `tests/test_gateway.py`, `tests/test_files_job_scope.py`, `tests/test_tar_stream_upload.py`, `tests/test_sessions.py` |
+
+## Configuration sources
+
+The TOML loader in `src/compute_mcp/config.py` (`load_config` at `config.py:3315`,
+`_parse_config_v2` at `config.py:5805`) remains the authoritative typed parser
+for file configuration and is not migrated to Pydantic. `schemas.settings`
+covers only the text layers that callers pass explicitly (process environment
+mappings and CLI option text). Its parsers are pure: no `os.environ` read, no
+filesystem check, no `expanduser`, no directory creation. General precedence is
+file < environment < CLI; `parse_control_settings` documents two deliberate
+exceptions: the config-dir `operator.token` local file outranks ambient
+`COMPUTEMCP_TOKEN`, and TOML queue/recipe/target `container_user` values
+outrank `COMPUTEMCP_SSH_USER`. Empty environment values are treated as unset
+where the existing component treats them that way.
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| TOML configuration file | TOML entry file plus includes | Strict config v2 loader, includes, ranges, closed schema checks in `config.py` | `config.load_config` and `_parse_config_v2` (authoritative, not migrated) | `GatewayConfig`, `TargetConfig`, `ClientConfig`, policy snapshot dataclasses | Config v2 required in entry file only; no environment-variable expansion; existing file semantics unchanged | `tests/test_config.py`, `tests/test_config_v2.py`, `tests/test_schemas_settings.py::test_defaults_with_empty_environment` |
+| Gateway state root | CLI `--state-dir` > env `COMPUTEMCP_STATE_DIR` > TOML config-dir/state fallback | `parse_gateway_settings` selects CLI, then non-empty env, then caller fallback; path not expanded or checked | `schemas.settings.GatewaySettings`, `parse_gateway_settings` | `state_dir: Path or None` | Empty env ignored; CLI value maps to `Path` with argparse semantics; fallback stays in gateway/config layer | `test_schemas_settings.py::test_defaults_with_empty_environment`, `test_env_values_and_cli_override_precedence`, `test_empty_string_semantics`, `test_paths_are_not_checked_or_created` |
+| Gateway CLI plumbing | `--listen`, `--port`, `--transport`, `--token-file` plus TOML | argparse parsing and TOML plumbing in `gateway.py` | Not modelled in `schemas.settings` | Existing gateway locals | Kept as argparse and TOML plumbing; no behavior change | Existing `tests/test_config.py`, `tests/test_gateway.py` |
+| MCP bridge endpoint | Env `COMPUTEMCP_GATEWAY`, `COMPUTEMCP_TOKEN` (both required) | `parse_mcp_server_settings` requires non-empty strings | `schemas.settings.McpServerSettings`, `parse_mcp_server_settings` | `gateway_url`, `token`; `.url` alias | No trim, no URL validation, trailing slash preserved; missing or empty variable reported with `BoundaryError` loc naming the env var | `test_schemas_settings.py::test_defaults_with_empty_environment`, `test_env_values_and_cli_override_precedence`, `test_secrets_never_appear_in_issue_messages` |
+| Default config paths | Env `XDG_CONFIG_HOME` > `<home_dir>/.config` | `parse_config_paths` resolves default config, token and operator-token paths with explicit `home_dir` | `schemas.settings.ConfigPaths`, `parse_config_paths` | `config_home`, `config_path`, `token_path`, `operator_token_path` paths | No tilde expansion or existence check; empty `XDG_CONFIG_HOME` falls back | `test_schemas_settings.py::test_defaults_with_empty_environment`, `test_whitespace_and_tilde_are_not_stripped_or_expanded`, `test_paths_are_not_checked_or_created` |
+| Container login account | TOML queue/recipe environment > TOML target > env `COMPUTEMCP_SSH_USER` > default `ubuntu` | `parse_container_user_settings` validates only the selected candidate against non-root account grammar | `schemas.settings.ContainerUserSettings`, `parse_container_user_settings` | `container_user: str` | An invalid ambient env value is not validated when TOML supplies the account; `root` rejected; regex matches config loader | `test_schemas_settings.py::test_defaults_with_empty_environment`, `test_container_user_precedence_skips_invalid_unused_env`, `test_env_values_and_cli_override_precedence` |
+| gatewayctl settings | URL: `--gateway` > env `COMPUTEMCP_GATEWAY` > TOML `server.listen`/`port`; token: `--token` > config-dir `operator.token` > env `COMPUTEMCP_TOKEN` > tokens-file plaintext; timeout: subcommand `--timeout` > global `--timeout` > TOML provision timeout plus margin > 60.0; draft state: `--state-dir` > env `COMPUTEMCP_STATE_DIR` > TOML config-dir/state | `parse_control_settings` with explicit caller-supplied file text values; rejects missing token, whitespace-only CLI state dir, non-positive/non-finite timeout | `schemas.settings.ControlSettings`, `parse_control_settings` | `gateway_url`, `token`, positive finite `timeout`, optional `state_dir` | URL strips trailing slashes and brackets IPv6 loopback; operator token is stripped; `operator.token` deliberately outranks env; caller reads files and passes text | `test_schemas_settings.py::test_control_url_token_timeout_and_state_precedence`, `test_text_conversions_boolean_integer_float`, `test_numeric_bounds_and_compatibility`, `test_cli_gateway_truthy_rstrip_preserves_compat` |
+| Handshake endpoint | CLI `--gateway` > env `COMPUTEMCP_GATEWAY` > `--host`/`--port` fallback | `parse_handshake_settings` parses port text as int without range check | `schemas.settings.HandshakeSettings`, `parse_handshake_settings` | `gateway_url`, `host`, `port: int` | Default host `host.containers.internal`, default port 2222; URL strips trailing slash; invalid port text maps to `BoundaryError` loc `--port` | `test_schemas_settings.py::test_handshake_precedence_and_fallback`, `test_text_conversions_boolean_integer_float` |
+| Slurm shim endpoint | Env `COMPUTEMCP_GATEWAY`, `COMPUTEMCP_TOKEN` (required) | `parse_slurm_cli_settings` requires both; strips trailing `/` from URL | `schemas.settings.SlurmCliSettings`, `parse_slurm_cli_settings` | `gateway_url`, `token` | No token trim; missing/empty env reported by source variable name | `test_schemas_settings.py::test_defaults_with_empty_environment`, `test_env_values_and_cli_override_precedence` |
+| Setup wizard settings | Env `COMPUTEMCP_SETUP_ANSWERS`, `COMPUTEMCP_LOCK_WAIT_SECONDS` | `parse_setup_settings` parses answers path and lock timeout text via Python float; rejects non-finite and negative, accepts zero | `schemas.settings.SetupSettings`, `parse_setup_settings` | `answers_file: Path or None`, `lock_wait_seconds: float` default 10.0 | Non-empty answers path only; no existence check or expanduser; timeout grammar matches setup | `test_schemas_settings.py::test_defaults_with_empty_environment`, `test_text_conversions_boolean_integer_float`, `test_numeric_bounds_and_compatibility`, `test_empty_string_semantics` |
+| Query-string boolean helper | Text strings if callers adopt it | `parse_text_bool` mirrors `gateway._query_bool` exactly | `schemas.settings.parse_text_bool` | `bool` | `1`, `true`, `yes` case-insensitive are true; every other string including empty is false; no current modelled env or CLI setting uses it | `test_schemas_settings.py::test_text_conversions_boolean_integer_float` |
+
+## Responses between processes
+
+Response models are forward-compatible receivers (`extra="ignore"`, strict
+scalar types, frozen). They validate decoded payloads and repository fixtures;
+the legacy `GatewayClient.request` in `mcp_server.py` still returns the decoded
+JSON mapping directly and `slurm_cli.parse_gateway_error_payload` still handles
+gateway error text, so wiring these models into the runtime client remains
+listed under [Remaining work](#remaining-work).
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gateway to MCP/CLI success and error envelopes | Decoded HTTP JSON body | Existing manual dict handling; `parse_gateway_error_payload` in `slurm_cli.py` | `schemas.responses.GatewaySuccessEnvelope`, `GatewayErrorEnvelope`, `GatewayNestedErrorEnvelope`, `parse_success_envelope`, `parse_gateway_error_envelope`, `GATEWAY_ERROR_CODES`, `is_known_error_code` | Root JSON object or typed error fields (`code`, `message`, `retry_after`, `path`, `reason`, `correlation_id`, `details`) | Success body is the payload object directly with no wrapper; errors accept flat body and nested `{"error": {...}}`; unknown keys ignored; new error codes accepted as strings while stable vocabulary is documented | `tests/test_schemas_records.py::test_success_envelope_accepts_object_and_rejects_non_object`, `test_error_envelope_flat_and_nested_contract`, `test_error_envelope_malformed_and_stable_codes`; `tests/test_validation_boundaries.py::test_malformed_remote_response_is_rejected_at_receiving_boundary` |
+| Target views | `GET /v1/targets`, `GET /v1/targets/{target}` responses | Hand-built sanitized dicts in `gateway._public_target` | `schemas.responses.TargetItem`, `TargetListResponse`, `TargetAgent`, `TargetContainerLimits` | Typed target rows with JSON-valued plan/usage/effective-rights fields | Extra keys ignored for newer gateway fields; minimal existing target objects remain valid; nested agent entries require `agent` and `model` strings | `test_schemas_records.py::test_typed_responses_and_unknown_key_tolerance`, `test_response_fixtures_from_mcp_and_gateway_tests_validate` |
+| Job views | `GET /v1/jobs`, `/v1/jobs/{job_id}`, `/jobs/{job_id}/logs` and job control responses | Hand-built `_public_job` payloads | `schemas.responses.JobView`, `JobListItem`, `JobListResponse`, `JobReadinessView`, `JobResourcesView`, `JobWorkspaceView` | Typed job view with optional fields and readiness/resource/workspace submodels | Only `job_id` and `state` required so minimal test and client job objects stay valid; extra keys ignored; timestamp fields accept int or float | `test_schemas_records.py::test_typed_responses_and_unknown_key_tolerance`, `test_response_fixtures_from_mcp_and_gateway_tests_validate` |
+| File stat/list views | `/v1/files/stat`, `/v1/files/list` responses | Hand-built sanitized entries in `files.py` and gateway handlers | `schemas.responses.FileStatEntry`, `FileListEntry`, `FileListResponse` | Typed path, type, size, mode, uid/gid/mtime and list entry rows | Extra keys ignored; optional fields default to null; empty entry list accepted | `test_schemas_records.py::test_slurm_inspect_rows_and_file_entries`, `test_typed_responses_and_unknown_key_tolerance` |
+| Slurm inspection rows and pages | Helper JSON parsed by `slurm_inspect.py`, projected cleanup and pagination payloads | Existing bounded projection and cleanup in `slurm_inspect.py` and `slurm_cli.py` | `schemas.responses.SinfoPartitionRow`, `SinfoNodeShapeRow`, `GpuEntry`, `SqueueJobRow`, `SacctJobRow`, `SacctmgrAssociationRow`, `SlurmDiagnoseRow`, `SlurmInspectPage`, `parse_response` | Typed row/page models; rows list remains JSON objects for generic page consumers | Extra keys ignored; nullable fields carry prior nullability; page flags and cursor fields modelled; malformed remote payloads raise `BoundaryError` with dotted paths | `test_schemas_records.py::test_slurm_inspect_rows_and_file_entries`, `test_malformed_remote_payload_rejected_with_dotted_paths`; `tests/test_slurm_inspect_v2.py` |
+| Remote helper payload boundary | Stdout/JSON from remote `computemcp-slurm-ops.py`, mux framing and relay payloads | Hand-written bounded JSON decoders (`bundle._decode_manifest_json`, `_parse_manifest_mapping`, `_remote_json_body`, `_parse_remote_mapping`; mux framing in `mux.py`) with duplicate-key, non-finite, trailing-content, size and request-id checks | Not migrated to Pydantic; static typing covers `JobTransport`, `TransportCapabilityFlags` and `MuxTransportContract` in `contracts.py` | `RemoteResult` / `CapabilitySet` / `BundleManifest` dataclasses and `Multipart`/mux frames | Leading shell startup lines tolerated and trailing content rejected; malformed output fails closed as `malformed_response`; helper protocol 3 minimum and capability flags remain data-driven | `tests/test_contracts.py::test_transport_capability_flags_match_capability_set`; `tests/test_slurm_transport.py`, `tests/test_mux_protocol.py`, `tests/test_relay.py` |
+
+## Persisted records and sidecars
+
+`schemas.records` mirrors the persisted `job.json` wire format and sidecars.
+The production reader in `jobs.py` still uses `JobRecord.from_dict` and the
+hand-written sidecar loads; the models validate repository fixtures and the
+exact dump key set, and wiring them into `jobs.py` is listed under
+[Remaining work](#remaining-work).
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| `job.json` record envelope | Persisted JSON object, version 2 with `schema_version` 3, 4 or 5 | Existing `jobs.JobRecord.from_dict`; `schemas.records.load_record_model` / `load_envelope` dispatch on integer schema version and reject schemas 1/2 and unknown versions | `schemas.records.JobRecordV3`, `JobRecordV4`, `JobRecordV5`, `JobRecordModel`, `ResourcePayload`, `load_record_model`, `load_envelope`, `dump_record_model` | Discriminated union root with typed identity, state, resources, frozen deployment identity, preset provenance and headless/workspace fields; JSON-valued legacy fields preserved | Unknown keys ignored for rolling upgrade; historical coercions preserved (`str` identity fields, `int` generation, `float` timestamps, `bool` charged/shared, falsy mapping as `{}`, argv tuple semantics, run fields, non-bool timestamp preservation); schema 3 rejects preset provenance, schema 4 requires complete preset provenance, schema 5 requires schema for headless/workspace fields; dump emits exact historical key set including ISO computed fields | `test_schemas_records.py::test_job_record_versions_round_trip_exact_keys`, `test_load_envelope_decodes_bytes_and_str`, `test_v4_preset_provenance_is_preserved`, `test_v5_execution_fields_are_preserved`, `test_unsupported_schema_versions_are_explicit`, `test_preserved_coercions_and_defaults_from_minimal_document`, `test_previously_accepted_odd_values_remain_accepted_and_preserved`, `test_persisted_record_fixtures_from_jobs_tests_validate` |
+| `submission.json` sidecar | Persisted JSON object | Existing defensive `load_submission`; `load_submission_model` validates top-level object only | `schemas.records.SubmissionSidecar`, `load_submission_model` | Known fields carried as JSON values with defaults null; extra keys ignored | Historically any decoded object with known fields interpreted defensively; odd scalars preserved; non-mapping rejected with dotted boundary issue | `test_schemas_records.py::test_sidecar_models_valid_specimens`, `test_sidecar_models_reject_non_mapping_specimens`, `test_sidecar_models_keep_accepting_odd_scalars`, `test_sidecar_fixtures_from_repository_tests_validate` |
+| `scheduler.json` sidecar | Persisted JSON object | Existing `load_scheduler`; `load_scheduler_model` validates top-level object | `schemas.records.SchedulerSidecar`, `load_scheduler_model` | Scheduler id, cluster, state, binding and conflict fields as JSON values | Same forward-compatible object-only contract; unknown keys ignored; non-boolean/odd scalars preserved | `test_schemas_records.py::test_sidecar_models_valid_specimens`, `test_sidecar_models_reject_non_mapping_specimens` |
+| `ready.json` sidecar | Persisted JSON object | Existing `load_ready`; `load_ready_model` validates top-level object | `schemas.records.ReadySidecar`, `load_ready_model` | Node, endpoint, relay endpoint, generation, scheduler id and published timestamp as JSON values | Same forward-compatible object-only contract; generation accepts odd values as before | `test_schemas_records.py::test_sidecar_models_valid_specimens`, `test_sidecar_models_keep_accepting_odd_scalars` |
+| `relay.json` sidecar | Persisted JSON object | Existing `load_relay`; `load_relay_model` validates top-level object | `schemas.records.RelaySidecar`, `load_relay_model` | Endpoint, host, port, pid, generation and updated timestamp as JSON values | Same forward-compatible object-only contract | `test_schemas_records.py::test_sidecar_models_valid_specimens`, `test_sidecar_fixtures_from_repository_tests_validate` |
+| `terminal.json` sidecar | Persisted JSON object | Existing `load_terminal`; `load_terminal_model` validates top-level object | `schemas.records.TerminalSidecar`, `load_terminal_model` | Terminal state, reason, scheduler evidence, operator release and supersession fields as JSON values | Same forward-compatible object-only contract; late-ack, conflict, operator release and superseded evidence keys preserved | `test_schemas_records.py::test_sidecar_models_valid_specimens`, `test_sidecar_models_reject_non_mapping_specimens` |
+| `lease` payload | Persisted dispatch/reservation lease | Existing store logic reads mapping fields; `LeasePayload` model exists | `schemas.records.LeasePayload` | Host, boot id, pid, start ticks, lease deadline, dispatch owner, token and identity | All fields optional strict scalars; forward-compatible extra keys ignored; not yet wired into lock code | `test_schemas_records.py::test_sidecar_models_valid_specimens`; `tests/test_jobs_hardening.py` |
+| Draft index and revision records | Per-principal JSON index and revision JSON files under draft state root | Hand-written `_load_index` / `load` / `save` validation in `slurm_draft.py` with corrupt index handling and prune rules | No Pydantic model yet; existing draft store parser | Existing draft record mappings and revision objects | Advisory index reconciles untracked valid records; corrupt records fail closed where required; no schema change when adding model later | Existing `tests/test_slurm_draft.py`, `tests/test_slurm_draft_v2.py`, `tests/test_slurm_draft_edge_cases.py` |
+| Draft attempt ledger and pool rate state | `.attempts.json` ledger and job-store rate/event JSON | Hand-written `load_attempts` in `slurm_draft.py` (corrupt attempts raise `rate_state_unavailable`) and job-store `_load_state`/`_load_events` in `jobs.py` | No Pydantic model yet; existing bounded map/list validators | Existing ledger dicts and event lists with clock-step clamping and bounded buckets | Corrupt attempts fail closed with `rate_state_unavailable`; future events clamp after clock step-back; rate decisions bind locked policy snapshot | Existing `tests/test_quota_concurrency.py`, `tests/test_quota_config.py`, `tests/test_slurm_draft_v2.py` |
+
+## Backend contracts
+
+Contracts in `src/compute_mcp/contracts.py` are static `typing.Protocol` and
+`TypedDict` contracts. Conformance is proved by static assignment in
+`tests/test_contracts.py` (`_assert_gateway_scheduler`, `_assert_gateway_token_lookup`,
+`_assert_gateway_record_identity`, `_assert_slurm_ops_transport`,
+`_assert_mux_multiplexer`, `_assert_ssh_backend`), not by runtime `isinstance`
+checks. Protocols are marked `runtime_checkable` for cheap smoke checks only.
+
+| Entry point | Input source | Current validation | Chosen model / parser | Internal typed representation | Compatibility considerations | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| SSH executor | asyncssh connection, command, cwd, timeout, env, stdin, PTY sizes, SFTP requests | Existing method-level checks in `SSHBackend` (`src/compute_mcp/ssh_backend.py:1419`) | `contracts.RemoteExecutor` Protocol (narrow run/session/SFTP surface) and `SshAliasConfig` TypedDict | asyncssh connection/process/SFTP types; `SshAliasConfig` resolver dict keys | Deliberately narrow; pooling, generation fencing, routing and lifecycle methods stay outside the contract; conformance is static | `tests/test_contracts.py::test_static_conformance_helpers_are_present`, `test_ssh_alias_config_keys_and_proxy_jump_location`; `tests/test_ssh_backend.py`, `tests/test_tunnel.py` |
+| Scheduler | Job record, scheduler observations, tokens | Existing async adapter and job manager checks | `contracts.SchedulerContract`, optional `TokenLookupScheduler` and `RecordIdentityScheduler`; `SchedulerObservationData` TypedDict | `JobRecord`, `SchedulerObservation` or normalized observation mapping | `find_by_token` is optional capability detected dynamically; `accepts_record_identity` is a separate capability marker; scheduler observation keys are exactly `state`, `status`, `code` | `tests/test_contracts.py::test_static_conformance_helpers_are_present`, `test_scheduler_protocol_surface_and_observation_keys`; `tests/test_jobs.py`, `tests/test_jobs_v2.py` |
+| Slurm helper transport modes | Direct helper invocation, injected shared session or v3 mux; typed operation requests | Existing capability and protocol gates in `bundle.py` plus per-operation validation | `contracts.JobTransport` Protocol and `TransportCapabilityFlags` TypedDict | `SlurmOpsTransport` / `TransportClient` over `InspectRequest`, `TestOnlyRequest`, `LifecycleRequest`, plans and `RemoteResult` | One method surface for all three modes; capability differences are data flags (`environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`, `target_workspace_v1`) that fail closed with explicit capability or protocol errors; no method-set branching | `tests/test_contracts.py::test_static_conformance_helpers_are_present`, `test_transport_capability_flags_match_capability_set`; `tests/test_slurm_transport.py`, `tests/test_bundle_v2.py` |
+| Mux transport | One authenticated outer route connection carrying mux frames | Existing mux handshake, protocol 3 minimum, framing and stream reset checks | `contracts.MuxTransportContract` Protocol | `Multiplexer` (`src/compute_mcp/mux.py:536`) with negotiated version/capabilities and `typed_request` | Mux contract kept separate from `JobTransport` so direct/session transports do not expose mux negotiation; older protocol peers fail closed; no fallback relay | `tests/test_contracts.py::test_static_conformance_helpers_are_present`; `tests/test_mux_protocol.py`, `tests/test_mux_helper.py`, `tests/test_mux_maxsessions_bootstrap.py` |
+| Container runtimes | Runtime name plus container config | Existing `ContainerConfig` validation (`src/compute_mcp/config.py:732`) and shell helper behavior | `contracts.container_runtime_capabilities`, `ContainerRuntimeCapabilities` TypedDict | Runtime capability mapping: root modes, root flag, build locations, GPU args, CPU/memory flags, concrete port requirement, publish flag | Apptainer supports fakeroot and clean with `--fakeroot`, `--nv`, `/dev/kfd` bind and `/dev/dri` bind; Docker supports fakeroot only, `--gpus all`, device flags, `--cpus`, `--memory`, concrete port with `--publish`; clean mode is login-only in layout helpers and shell; unsupported runtime rejected | `tests/test_contracts.py::test_container_runtime_capabilities_match_config_and_shell`; `tests/test_config.py`, `tests/test_runtime_safety.py`, `tests/test_docker_device_args_offline.py` |
+| SSH alias resolution | SSH config aliases and `TransportConfig` | Existing resolver checks in `tunnel._resolve_route` (`tunnel.py:488`) | `contracts.SshAliasConfig` TypedDict | Resolver result keys: alias, hostname, user, port, identityfiles, pubkey, jumps, agent_path, identities_only | `proxy_jump` is a `TransportConfig` input consumed separately, not a resolver result key; jumps recurse with same shape | `tests/test_contracts.py::test_ssh_alias_config_keys_and_proxy_jump_location`; `tests/test_tunnel.py`, `tests/test_ssh_agent.py` |
+| Opaque identifier types | Python calls crossing gateway/job code | No runtime validation | `contracts.NewType`: `TargetId`, `JobId`, `ConnectionGeneration` | Static annotation barriers only; runtime values remain `str`/`int` | NewType adds no runtime wrapping, so existing string and integer comparisons remain valid; do not use as validation | `tests/test_contracts.py::test_newtypes_runtime_values_are_plain_str_and_int` |
+
+## How validation errors are mapped and redacted
+
+`schemas.base.field_issues` converts a Pydantic `ValidationError` into at most
+`MAX_ISSUES` (50) `FieldIssue` entries with dotted locations and no submitted
+input: it calls `errors(include_url=False, include_input=False,
+include_context=False)`, joins location parts with `.`, and replaces Pydantic's
+`union_tag_invalid` message with the static text `Input is not one of the
+allowed variants` because that default message embeds the supplied tag.
+`to_issue` additionally replaces any message that contains the supplied value
+or its `repr` with `Input value is not accepted`. Project validators in the
+schema package raise static messages and never interpolate user values.
+
+MCP tools map `BoundaryError` through `_boundary_tool_error`
+(`mcp_server.py:217`) to `GatewayToolError("invalid_request", ...)` with only
+field location and message text, no submitted values, and a 500-character cap
+(497 characters plus `...`). The tool raises before any gateway call.
+
+Gateway routes map `BoundaryError` through
+`validation.parse_gateway_request` and `boundary_to_policy_error`
+(`validation.py:30`, `:74`). `boundary_error_message` joins at most 8 issues as
+`loc: msg [type]` plus a `+N more issue(s)` suffix; `gateway_error_payload`
+returns the existing flat body `{"code": "invalid_request", "message": ...}`
+with the middleware adding `correlation_id` and HTTP 400, exactly like an
+existing `PolicyError("invalid_request", ...)`. No new envelope or field is
+introduced. Authentication still runs first, so an unauthenticated invalid
+request returns 401.
+
+Persisted record and response validation raises `BoundaryError` with dotted
+locations; unsupported record schema versions produce static messages naming
+readable versions 3, 4 and 5 and never echo arbitrary payloads. See
+[docs/typing.md](typing.md#validation-errors-and-redaction) for the contributor
+rules.
+
+## Remaining work
+
+- Unwired gateway routes: the connect/open/refresh/shared/sbatch/preview group
+  has dual managed and legacy branches with different accepted unknown-key
+  sets; draft create, sbatch-test, enrollment create and approve preserve
+  existing validators and pre-body ordering; stop, job cancel, detach, reload
+  and enrollment deny parse no body today and have empty models unused; draft
+  export/installer preview/apply still use hand-written field checks. Wire
+  each route only with a compatibility test that captures its current accepted
+  payloads.
+- TOML configuration migration: `config.py` `load_config` and `_parse_config_v2`
+  remain the authoritative file-config parser with dataclass representations.
+  Moving TOML file validation into Pydantic models is not started; keep
+  `schemas.settings` limited to text env/CLI layers until a file migration is
+  designed and fixture-tested.
+- MCP SDK double pass: `mcp` 2.4.0 builds a per-parameter signature argument
+  model (lax, extra-ignore) before the handler. The handler-side closed model
+  is authoritative and validates once; the wire schema is generated from the
+  model. If the SDK exposes a closed argument-model hook, replace the
+  per-handler parse with it and keep the single-validation test.
+- Legacy strict-typing gap: measured baseline at the base commit in Pyright
+  `basic` mode over `src`, `scripts`, `tests` and `tests_live` was 173 files
+  and 3241 errors (`reportArgumentType` 1822, `reportOptionalMemberAccess`
+  677, `reportAttributeAccessIssue` 341, `reportOptionalSubscript` 108,
+  `reportIndexIssue` 92). No legacy runtime module is in the strict scope:
+  `src/compute_mcp/__init__.py`, `allocation.py`, `auth.py`, `bundle.py`,
+  `config.py`, `control.py`, `enrollment.py`, `factor.py`, `files.py`,
+  `gateway.py`, `handshake.py`, `jobs.py`, `mcp_server.py`, `mux.py`,
+  `presets.py`, `sessions.py`, `setup.py`, `slurm_cli.py`, `slurm_draft.py`,
+  `slurm_inspect.py`, `slurm_policy.py`, `ssh_auth.py`, `ssh_backend.py`,
+  `tar_stream.py`, `tunnel.py`, plus all existing tests, fakes, `scripts/` and
+  `tests_live/`; 123 files carry diagnostics in the baseline run. Top files by
+  error count: `tests/test_setup.py` 440, `src/compute_mcp/bundle.py` 202,
+  `tests/test_jobs_recovery.py` 184, `tests/test_config_v2.py` 141,
+  `src/compute_mcp/slurm_policy.py` 127, `tests/test_ssh_backend.py` 106,
+  `tests/test_config.py` 100, `tests/test_slurm_policy_v2.py` 95,
+  `tests/test_jobs_v2.py` 84, `tests/test_gateway_reconciliation.py` 80,
+  `tests/test_jobs_hardening.py` 80 and `tests/test_tunnel.py` 76.
+- Container bundle Python is untyped: `computemcp-slurm-ops.py`,
+  `computemcp-mux.py` and `computemcp-relay.py` in
+  `src/compute_mcp/bundles/computemcp-slurm/` carry no annotations and are
+  executed on remote hosts, so they stay outside Pyright and rely on shell and
+  helper tests (`tests/test_slurm_helper.py`, `tests/test_mux_helper.py`,
+  `tests/test_relay.py`). The shell helpers have no static typing at all.
+- No runtime protocol membership checks: backend conformance for
+  `RemoteExecutor`, `SchedulerContract`, `JobTransport` and
+  `MuxTransportContract` is static type-checking plus lightweight smoke tests;
+  no runtime `isinstance` gate enforces method signatures or async-ness. Capability
+  and protocol gates are data checks, and a swapped backend must still be
+  verified by type-checking and its tests.
+- Runtime wiring of `schemas.records`, `schemas.responses` and
+  `schemas.settings`: the models and parsers are tested against repository
+  fixtures and real component behavior, while `jobs.py`, `mcp_server.py`,
+  `slurm_cli.py` and component entry points still use their existing readers
+  and parsers. Switch call sites one at a time with fixture parity tests.
+
+## Measured overhead
+
+Measured with `scripts/bench_boundary_validation.py` in the implementation venv
+on CPython 3.12.3, pydantic 2.14.4, Linux x86_64, 14 CPUs. Timing uses
+`timeit.repeat` with 5 runs x iterations and `time.perf_counter` after one
+warm-up; median and mean were reported, and iterations auto-scale by payload
+size (small 2000, job_start 500, record 300, slurm page 300, squeue 100).
+
+| Path | Payload bytes | Iterations | Median us/call | Model / function |
+| --- | --- | --- | --- | --- |
+| `exec_request_small` | 55 | 2000 | 1.46 | `parse_closed(mcp.ExecRequest)` |
+| `targets_request_minimal` | 2 | 2000 | 0.48 | `parse_closed(mcp.TargetsRequest)` |
+| `status_request_minimal` | 20 | 2000 | 0.78 | `parse_closed(mcp.StatusRequest)` |
+| `exec_request_invalid` (error path, 2 `FieldIssue` entries: `bogus_field:extra_forbidden`, `timeout:greater_than`) | 80 | 1000 | 4.82 | `parse_closed(mcp.ExecRequest)` |
+| `job_start_request_rich` (private headless job, `PreservedOverrides`, argv, 18-entry env) | 1317 | 500 | 5.74 | `parse_closed(mcp.JobStartRequest)` |
+| `job_record_v5` | 4130 | 300 | 37.69 | `load_record_model(JobRecordV5)` |
+| `slurm_inspect_page_50rows` (rows are `list[JsonObject]`, so rows are not individually validated here) | 19928 | 300 | 99.19 | `parse_response(SlurmInspectPage)` |
+| `squeue_job_row_50x` (50 individual row parses per call) | 19601 | 100 | 103.11 | `parse_response(SqueueJobRow)` x50 |
+| `gateway_settings_text` | 257 | 2000 | 1.40 | `parse_gateway_settings(GatewaySettings)` |
+| `baseline_old_exec_body` (proxy: inline reproduction of the pre-change hand-written `dict.get`/`int(timeout)` coercion) | 55 | 2000 | 0.27 | baseline proxy, not the same code |
+| `baseline_json_loads_record` (proxy: `json.loads` of the same record payload, no validation) | 4130 | 2000 | 10.51 | baseline proxy |
+| `stream_polling_per_request` (per-request validation budget for polling; async streaming/polling loops were not executed in the benchmark) | 64 | 1000 | 1.28 | `parse_closed(mcp.JobWaitRequest)` |
+
+These are in-process validation microbenchmarks; no end-to-end gateway/MCP or
+network throughput is implied. Baseline rows are labelled proxy comparisons.
+Streaming and polling are measured as per-request boundary parse cost only.
+Validation adds roughly 1 to 6 us for small and medium requests and tens to
+about 100 us for multi-KB pages, remaining far below any SSH or job round trip;
+the old exec body coercion proxy is about 5x cheaper but did not validate types
+or reject unknown fields.
+
+## Baseline and post-change verification summary
+
+Base commit checked: `79493df5` (`origin/main` at task start). Local baseline
+used a clean clone of the base commit, Python 3.12.3 venv,
+`pip install -e ".[test]"`, pytest 9.2.0 and pytest-asyncio 1.5.0.
+
+- Default container `PATH`: 6 failed, 3972 passed, 3 skipped, 136 errors in
+  794 s. The 136 errors are environmental: the container ships real Slurm tools
+  in `/usr/bin` and `tests/test_provision_shell.py:645` fails the fixture with
+  `direct PATH carries 'sbatch' at /usr/bin: the test environment is not hermetic`.
+- Slurm-free `PATH` (`/tmp/noslurm-bin` symlink dir excluding `sbatch` and
+  `srun`, plus the local bin dirs): 2 failed, 4112 passed, 3 skipped in 929 s.
+- The 2 remaining failures are pre-existing on the base commit and reproduce
+  with both `PATH` variants:
+  `tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`
+  (`pip wheel` in a clean venv fails with `ModuleNotFoundError: setuptools`,
+  environment) and
+  `tests/test_slurm_helper.py::test_test_only_missing_sbatch_is_unavailable_without_fallback`
+  (asserts `unavailable`, gets `rejected`).
+- Pyright baseline probe on the base commit: pyright 1.1.414,
+  `typeCheckingMode basic`, include `src` + `scripts` + `tests` + `tests_live`,
+  `reportMissingImports`/`reportMissingTypeStubs` disabled: 173 files, 3241
+  errors (`reportArgumentType` 1822, `reportOptionalMemberAccess` 677,
+  `reportAttributeAccessIssue` 341, `reportOptionalSubscript` 108,
+  `reportIndexIssue` 92, and others), 123 files with diagnostics. Top files:
+  `tests/test_setup.py` 440, `src/compute_mcp/bundle.py` 202,
+  `tests/test_jobs_recovery.py` 184, `tests/test_config_v2.py` 141,
+  `src/compute_mcp/slurm_policy.py` 127, `tests/test_ssh_backend.py` 106,
+  `tests/test_config.py` 100, `tests/test_slurm_policy_v2.py` 95,
+  `tests/test_jobs_v2.py` 84, `tests/test_gateway_reconciliation.py` 80,
+  `tests/test_jobs_hardening.py` 80 and `tests/test_tunnel.py` 76.
+- Strict scope on the branch: 16 files analyzed (the schemas package including
+  `__init__.py`, `contracts.py`, `validation.py` and seven boundary test
+  files), 0 errors, 0 warnings. Verified both in the local venv and on the
+  compute target `hal` (fresh clone of the branch, Python 3.12.3 venv,
+  `pip install -e ".[test,typecheck]"`). Pyright resolves installed packages
+  from the active Python environment, so run it inside the venv
+  (`python -m pyright` after activating the venv); on `hal` it additionally
+  worked with `--pythonpath <venv>/bin/python`.
+- The base-commit baseline results (2 failed tests, 3241 pyright errors) are
+  recorded so a reviewer can separate pre-existing failures from regressions.
+- Post-change full suite on branch `issue-1/pydantic-pyright` in a local clean
+  venv (Python 3.12.3, pydantic 2.14.4, pytest 9.2.0, Slurm-free `PATH`): 2
+  failed, 4212 passed, 3 skipped in 903.68 s. The 2 failures are exactly the
+  two pre-existing base-commit failures
+  (`tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`
+  and
+  `tests/test_slurm_helper.py::test_test_only_missing_sbatch_is_unavailable_without_fallback`),
+  so no regression; the passed count rises from 4112 to 4212 (100 new tests).
+- Same suite on the compute target `hal` (fresh clone of the branch uploaded as
+  a tarball, Python 3.12.3 venv, `pip install -e ".[test,typecheck]"`, no Slurm
+  tools in `PATH`): 4215 passed, 2 skipped, 0 failed in 711.18 s. Neither of
+  the two local pre-existing failures reproduces there.
+- No new failures were introduced on either host; the two local failures are
+  unchanged from the base commit.

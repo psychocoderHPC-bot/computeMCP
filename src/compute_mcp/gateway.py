@@ -123,6 +123,25 @@ from .slurm_draft import (
     validate_sbatch_test_request,
 )
 from .slurm_inspect import SlurmInspectionService
+from .schemas.base import BoundaryError
+from .schemas.gateway import (
+    DraftConfirmRequest,
+    DraftRevokeRequest,
+    ExecRequest,
+    FileChmodRequest,
+    FileMkdirRequest,
+    FileRemoveRequest,
+    FileRenameRequest,
+    FileWriteRequest,
+    GatewaySlurmRequest,
+    JobDiagnoseRequest,
+    JobReleaseRequest,
+    SessionCreateRequest,
+    SessionReadRequest,
+    SessionResizeRequest,
+    SessionWriteRequest,
+)
+from .validation import boundary_to_policy_error, parse_gateway_request
 from .slurm_policy import (
     PlanInput,
     PolicyDenied,
@@ -872,6 +891,14 @@ def _require_allowed_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
     unknown = set(body) - set(allowed)
     if unknown:
         raise PolicyError("invalid_request", "request has unknown fields")
+
+
+def _parse_gateway_body(model, body, boundary):
+    """Validate a decoded body with a boundary model before any side effect."""
+    try:
+        return parse_gateway_request(model, body, boundary)
+    except BoundaryError as exc:
+        raise boundary_to_policy_error(exc) from None
 
 
 def _query_required_string(request: web.Request, name: str) -> str:
@@ -12137,28 +12164,13 @@ class Gateway:
         self._require_known_target(name)
         self._require_managed_slurm_target(name, "Slurm inspection and accounting")
         body = await _read_closed_json(request)
-        _require_allowed_fields(
-            body,
-            {
-                "operation",
-                "queue",
-                "environment",
-                "job_id",
-                "partition",
-                "cursor",
-            },
-        )
-        operation = body.get("operation")
-        if not isinstance(operation, str) or not operation:
-            raise PolicyError("invalid_request", "'operation' is required")
-        for key in ("queue", "environment", "job_id", "partition", "cursor"):
-            value = body.get(key)
-            if value is not None and not isinstance(value, str):
-                raise PolicyError(
-                    "invalid_request", f"'{key}' must be a string"
-                )
-        if body.get("environment") is not None:
-            self._body_environment(body)
+        parsed = _parse_gateway_body(GatewaySlurmRequest, body, "slurm")
+        operation = parsed.operation
+        queue_filter = parsed.queue
+        job_id_filter = parsed.job_id
+        partition_filter = parsed.partition
+        environment = parsed.environment
+        cursor = parsed.cursor
         inspection, _draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
         page = await self._with_remote_audit(
@@ -12168,11 +12180,11 @@ class Gateway:
                 client.client_id,
                 name,
                 operation,
-                queue=body.get("queue"),
-                job_id=body.get("job_id"),
-                partition=body.get("partition"),
-                environment=body.get("environment"),
-                cursor=body.get("cursor"),
+                queue=queue_filter,
+                job_id=job_id_filter,
+                partition=partition_filter,
+                environment=environment,
+                cursor=cursor,
             ),
         )
         self._ensure_snapshot_current(snapshot)
@@ -12192,7 +12204,7 @@ class Gateway:
         else:
             outcome, code = "success", ""
         selection = payload.get("selection")
-        audit_environment = body.get("environment")
+        audit_environment = environment
         if audit_environment is None and isinstance(selection, Mapping):
             audit_environment = selection.get("environment")
         self._audit_success(
@@ -12386,7 +12398,7 @@ class Gateway:
         self._require_known_target(name)
         self._require_managed_slurm_target(name, "draft revocation")
         body = await _read_closed_json(request)
-        _require_allowed_fields(body, set())
+        _parse_gateway_body(DraftRevokeRequest, body, "draft.revoke")
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
         current = draft.get(client.client_id, draft_id, snapshot=snapshot)
@@ -12468,14 +12480,10 @@ class Gateway:
         self._require_known_target(name)
         self._require_managed_slurm_target(name, "draft association confirmation")
         body = await _read_closed_json(request)
-        _require_allowed_fields(body, {"revision"})
-        revision = body.get("revision")
-        if revision is not None and (
-            isinstance(revision, bool)
-            or not isinstance(revision, int)
-            or revision < 1
-        ):
-            raise PolicyError("invalid_request", "invalid draft revision")
+        parsed = _parse_gateway_body(
+            DraftConfirmRequest, body, "draft.confirm"
+        )
+        revision = parsed.revision
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
         revision_obj = draft.confirm_association(
@@ -12631,8 +12639,10 @@ class Gateway:
         job_id = request.match_info["job_id"]
         self._begin_audit(request, client, None, "diagnose")
         body = await _read_closed_json(request)
-        _require_allowed_fields(body, {"environment"})
-        environment = self._body_environment(body)
+        parsed = _parse_gateway_body(
+            JobDiagnoseRequest, body, "job.diagnose"
+        )
+        environment = parsed.environment
         try:
             record = self._authorized_job(client, job_id, admin_control=True)
         except web.HTTPNotFound:
@@ -12788,36 +12798,12 @@ class Gateway:
         request["audit_context"]["target"] = record.target
         request["audit_context"]["job_id"] = record.job_id
         body = await _read_closed_json(request)
-        _require_allowed_fields(
-            body, {"reason", "scheduler_evidence", "confirm_absent"}
+        parsed = _parse_gateway_body(
+            JobReleaseRequest, body, "job.release"
         )
-        reason = body.get("reason")
-        if (
-            not isinstance(reason, str)
-            or not reason.strip()
-            or len(reason) > 1024
-            or "\x00" in reason
-            or "\r" in reason
-        ):
-            raise PolicyError(
-                "invalid_request",
-                "operator release requires a bounded non-empty reason",
-            )
-        evidence = body.get("scheduler_evidence")
-        if evidence is not None and (
-            not isinstance(evidence, str)
-            or len(evidence) > 2048
-            or "\x00" in evidence
-            or "\r" in evidence
-        ):
-            raise PolicyError(
-                "invalid_request", "invalid scheduler_evidence"
-            )
-        confirm_absent = body.get("confirm_absent", False)
-        if not isinstance(confirm_absent, bool):
-            raise PolicyError(
-                "invalid_request", "confirm_absent must be a boolean"
-            )
+        reason = parsed.reason
+        evidence = parsed.scheduler_evidence
+        confirm_absent = parsed.confirm_absent
         if record.state == jobcore.TERMINAL:
             return web.json_response(self._job_public(record))
         if record.slurm_job_id:
@@ -12904,14 +12890,15 @@ class Gateway:
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        name = _body_required_string(body, "target")
-        command = body.get("command")
-        if not isinstance(command, str):
-            raise PolicyError(
-                "invalid_request", "'target' and 'command' are required"
-            )
+        parsed = _parse_gateway_body(ExecRequest, body, "exec")
+        name = parsed.target
+        command = parsed.command
         _set_audit_context(request, target=name)
-        raw_job_id = self._request_job_id(request, body)
+        raw_job_id = (
+            parsed.job_id
+            if parsed.job_id is not None
+            else self._query_job_id(request)
+        )
         snapshot = self._policy_snapshot()
         route_name = name
         alias_record = None
@@ -12973,22 +12960,13 @@ class Gateway:
             request, target=route_name, job_id=emitted_job_id
         )
         timeout = (
-            _body_number(
-                body,
-                "timeout",
-                default=float(self.config.server.exec_timeout),
-            )
-            if "timeout" in body
+            parsed.timeout
+            if parsed.timeout is not None
             else float(self.config.server.exec_timeout)
         )
-        cwd = _body_optional_string(body, "cwd")
-        stdin = _body_optional_string(body, "stdin")
-        env = body.get("env")
-        if env is not None and not isinstance(env, dict):
-            raise PolicyError(
-                "invalid_request", "'env' must be an object of strings"
-            )
-        env = {str(k): str(v) for k, v in env.items()} if env else None
+        cwd = parsed.cwd
+        stdin = parsed.stdin
+        env = parsed.env or None
         try:
             with self._using(route_name):
                 result = await self.backend.run(
@@ -13018,8 +12996,15 @@ class Gateway:
     async def h_session_create(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        name = _body_required_string(body, "target")
-        raw_job_id = self._request_job_id(request, body)
+        parsed = _parse_gateway_body(
+            SessionCreateRequest, body, "session.create"
+        )
+        name = parsed.target
+        raw_job_id = (
+            parsed.job_id
+            if parsed.job_id is not None
+            else self._query_job_id(request)
+        )
         snapshot = self._policy_snapshot()
         alias_record = None
         if self._selector_is_alias(snapshot, name) or raw_job_id:
@@ -13060,9 +13045,9 @@ class Gateway:
             session = await self.sessions.create(
                 client.client_id,
                 target,
-                cwd=_body_optional_string(body, "cwd"),
-                columns=_body_int(body, "columns", default=160),
-                rows=_body_int(body, "rows", default=50),
+                cwd=parsed.cwd,
+                columns=parsed.columns,
+                rows=parsed.rows,
                 job_id=job_id,
                 recheck=self._session_access_recheck(
                     client, target.name, job_id
@@ -13162,14 +13147,16 @@ class Gateway:
     async def h_session_write(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        data = body.get("data", "")
-        if not isinstance(data, str):
-            raise PolicyError("invalid_request", "'data' must be a string")
-        session = await self._session_for_job_check(client, request, body)
+        parsed = _parse_gateway_body(
+            SessionWriteRequest, body, "session.write"
+        )
+        session = await self._session_for_job_check(
+            client, request, {"job_id": parsed.job_id}
+        )
         written = await self.sessions.write(
             request.match_info["session"],
             client.client_id,
-            data,
+            parsed.data,
             recheck=self._session_access_recheck(
                 client, session.target, session.job_id
             ),
@@ -13179,18 +13166,17 @@ class Gateway:
     async def h_session_read(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        max_bytes = _body_int(body, "max_bytes", default=0)
-        wait = _body_number(body, "wait", default=0.0)
-        if max_bytes < 0:
-            raise PolicyError(
-                "invalid_request", "'max_bytes' must be non-negative"
-            )
-        session = await self._session_for_job_check(client, request, body)
+        parsed = _parse_gateway_body(
+            SessionReadRequest, body, "session.read"
+        )
+        session = await self._session_for_job_check(
+            client, request, {"job_id": parsed.job_id}
+        )
         result = await self.sessions.read(
             request.match_info["session"],
             client.client_id,
-            max_bytes,
-            wait=wait,
+            parsed.max_bytes,
+            wait=parsed.wait,
             recheck=self._session_access_recheck(
                 client, session.target, session.job_id
             ),
@@ -13200,14 +13186,17 @@ class Gateway:
     async def h_session_resize(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        columns = _body_int(body, "columns", required=True)
-        rows = _body_int(body, "rows", required=True)
-        session = await self._session_for_job_check(client, request, body)
+        parsed = _parse_gateway_body(
+            SessionResizeRequest, body, "session.resize"
+        )
+        session = await self._session_for_job_check(
+            client, request, {"job_id": parsed.job_id}
+        )
         await self.sessions.resize(
             request.match_info["session"],
             client.client_id,
-            columns,
-            rows,
+            parsed.columns,
+            parsed.rows,
             recheck=self._session_access_recheck(
                 client, session.target, session.job_id
             ),
@@ -13860,11 +13849,10 @@ class Gateway:
 
         client = self._auth(request)
         body = await _read_closed_json(request)
-        path = _body_required_string(body, "path")
-        encoding = _body_optional_string(body, "encoding")
-        raw_content = body.get("content", "")
-        if not isinstance(raw_content, str):
-            raise PolicyError("invalid_request", "'content' must be a string")
+        parsed = _parse_gateway_body(FileWriteRequest, body, "file.write")
+        path = parsed.path
+        encoding = parsed.encoding
+        raw_content = parsed.content
         if encoding == "base64":
             try:
                 content = base64.b64decode(raw_content, validate=True)
@@ -13878,7 +13866,9 @@ class Gateway:
             raise PolicyError(
                 "invalid_request", "'encoding' must be base64 or utf-8"
             )
-        job_id = self._file_job_id(client, request, body)
+        job_id = self._file_job_id(
+            client, request, {"job_id": parsed.job_id}
+        )
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
@@ -14020,8 +14010,11 @@ class Gateway:
     async def h_file_mkdir(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        path = _body_required_string(body, "path")
-        job_id = self._file_job_id(client, request, body)
+        parsed = _parse_gateway_body(FileMkdirRequest, body, "file.mkdir")
+        path = parsed.path
+        job_id = self._file_job_id(
+            client, request, {"job_id": parsed.job_id}
+        )
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
@@ -14034,8 +14027,11 @@ class Gateway:
     async def h_file_remove(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        path = _body_required_string(body, "path")
-        job_id = self._file_job_id(client, request, body)
+        parsed = _parse_gateway_body(FileRemoveRequest, body, "file.remove")
+        path = parsed.path
+        job_id = self._file_job_id(
+            client, request, {"job_id": parsed.job_id}
+        )
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
@@ -14048,9 +14044,12 @@ class Gateway:
     async def h_file_rename(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        source = _body_required_string(body, "source")
-        destination = _body_required_string(body, "destination")
-        job_id = self._file_job_id(client, request, body)
+        parsed = _parse_gateway_body(FileRenameRequest, body, "file.rename")
+        source = parsed.source
+        destination = parsed.destination
+        job_id = self._file_job_id(
+            client, request, {"job_id": parsed.job_id}
+        )
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
@@ -14067,11 +14066,12 @@ class Gateway:
     async def h_file_chmod(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await _read_closed_json(request)
-        path = _body_required_string(body, "path")
-        if "mode" not in body:
-            raise PolicyError("invalid_request", "'mode' is required")
-        mode = files_parse_mode(body["mode"])
-        job_id = self._file_job_id(client, request, body)
+        parsed = _parse_gateway_body(FileChmodRequest, body, "file.chmod")
+        path = parsed.path
+        mode = files_parse_mode(parsed.mode)
+        job_id = self._file_job_id(
+            client, request, {"job_id": parsed.job_id}
+        )
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(

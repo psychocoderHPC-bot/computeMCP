@@ -1,0 +1,1763 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Closed Pydantic v2 request models for the computeMCP MCP tools.
+
+Every public MCP tool has one ``<ToolCamel>Request`` model.  Models reject
+unknown keys, keep strict scalar types, preserve wire-visible omission versus
+explicit ``null`` where the tool contract distinguishes them, and perform only
+pure validation.  Remote paths, job/session identifiers, hosts and SLURM
+resource strings remain opaque data: validators never touch the local
+filesystem, environment, network or credentials.
+
+Discriminated unions are used where selector combinations are mutually
+exclusive: ``job_start``/``job_preview`` private versus shared jobs,
+``job_test`` draft versus queue selectors, and the six closed ``slurm``
+inspection operations.  The root union wrappers expose ``.root``; dumping a
+root wrapper returns the flat wire object.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Annotated, Final, Literal, Self, TypeAlias, TypeGuard
+
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    JsonValue,
+    RootModel,
+    Tag,
+    model_validator,
+)
+
+from ..config import (
+    ConfigError,
+    parse_duration_minutes_exact,
+    parse_memory_mib_exact,
+    validate_target_name,
+)
+from .base import ClosedRequest
+
+JOB_WAIT_MAX_TIMEOUT: Final[float] = 86400.0
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
+_DRAFT_ID_RE = re.compile(r"^draft-[A-Za-z0-9_-]{16,96}$")
+_SLURM_NULLABLE_FILTERS: Final[frozenset[str]] = frozenset(
+    {"queue", "environment", "job_id", "partition", "cursor"}
+)
+_DRAFT_TEST_KEYS: Final[frozenset[str]] = frozenset({"draft_id", "revision"})
+_QUEUE_TEST_KEYS: Final[frozenset[str]] = frozenset(
+    {"queue", "environment", "walltime", "overrides"}
+)
+
+
+def _validate_target_name(value: str) -> str:
+    try:
+        return validate_target_name(value)
+    except ConfigError:
+        raise ValueError("must be a valid target or alias name") from None
+
+
+def _validate_queue_name(value: str) -> str:
+    try:
+        return validate_target_name(value)
+    except ConfigError:
+        raise ValueError("must be a valid queue alias") from None
+
+
+def _validate_environment_name(value: str) -> str:
+    try:
+        return validate_target_name(value)
+    except ConfigError:
+        raise ValueError("must be a valid environment name") from None
+
+
+def _validate_path_segment(value: str) -> str:
+    if _PATH_SEGMENT_RE.fullmatch(value) is None:
+        raise ValueError("must be a single path identifier")
+    return value
+
+
+def _validate_walltime(value: str) -> str:
+    try:
+        parse_duration_minutes_exact(value, where="walltime")
+    except ConfigError:
+        raise ValueError("invalid walltime") from None
+    return value
+
+
+def _validate_chmod_mode(value: str) -> str:
+    text = value.strip().lower()
+    if text.startswith("0o"):
+        text = text[2:]
+    if not text or any(character not in "01234567" for character in text):
+        raise ValueError("mode must be an octal permission string")
+    try:
+        parsed = int(text, 8)
+    except ValueError:
+        raise ValueError("mode must be an octal permission string") from None
+    if not 0 <= parsed <= 0o7777:
+        raise ValueError("mode must be between 0 and 7777")
+    return value
+
+
+def _json_number_as_float(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("must be a finite number")
+    if isinstance(value, int):
+        try:
+            return float(value)
+        except OverflowError:
+            raise ValueError("must be a finite number") from None
+    return value
+
+
+def _is_object_mapping(
+    value: object,
+) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
+TargetName: TypeAlias = Annotated[str, AfterValidator(_validate_target_name)]
+QueueName: TypeAlias = Annotated[str, AfterValidator(_validate_queue_name)]
+EnvironmentName: TypeAlias = Annotated[
+    str, AfterValidator(_validate_environment_name)
+]
+PathSegment: TypeAlias = Annotated[str, AfterValidator(_validate_path_segment)]
+NonEmptyStr: TypeAlias = Annotated[str, Field(min_length=1)]
+RemotePath: TypeAlias = Annotated[str, Field(min_length=1)]
+WalltimeDuration: TypeAlias = Annotated[
+    str, AfterValidator(_validate_walltime)
+]
+ChmodMode: TypeAlias = Annotated[str, AfterValidator(_validate_chmod_mode)]
+PositiveInt: TypeAlias = Annotated[int, Field(gt=0)]
+NonNegativeInt: TypeAlias = Annotated[int, Field(ge=0)]
+TerminalSize: TypeAlias = Annotated[int, Field(ge=1, le=1000)]
+PositiveTimeout: TypeAlias = Annotated[
+    float,
+    BeforeValidator(_json_number_as_float),
+    Field(gt=0, allow_inf_nan=False),
+]
+BoundedWait: TypeAlias = Annotated[
+    float,
+    BeforeValidator(_json_number_as_float),
+    Field(ge=0, le=JOB_WAIT_MAX_TIMEOUT, allow_inf_nan=False),
+]
+
+
+def _is_str_key_dict(value: object) -> TypeGuard[dict[str, object]]:
+    # JSON Schema objects always have string keys; this guard narrows
+    # validated schema dictionaries without inspecting arbitrary user values.
+    return isinstance(value, dict)
+
+
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _schema_literal_values(
+    schema: dict[str, object],
+) -> list[object] | None:
+    enum_values = schema.get("enum")
+    if _is_object_list(enum_values):
+        return list(enum_values)
+    if "const" in schema:
+        return [schema["const"]]
+    return None
+
+
+def _is_null_only_schema(schema: dict[str, object]) -> bool:
+    return (
+        schema.get("type") == "null"
+        and "properties" not in schema
+        and "enum" not in schema
+        and "const" not in schema
+    )
+
+
+def _merge_property_schema(first: object, second: object) -> object:
+    if first == second:
+        return first
+    if _is_str_key_dict(first) and _is_str_key_dict(second):
+        first_literals = _schema_literal_values(first)
+        second_literals = _schema_literal_values(second)
+        if first_literals is not None and second_literals is not None:
+            merged = dict(first)
+            merged.pop("const", None)
+            values: list[object] = []
+            for item in (*first_literals, *second_literals):
+                if item not in values:
+                    values.append(item)
+            merged["enum"] = values
+            default = merged.get("default")
+            if "default" in merged and default not in values:
+                merged.pop("default", None)
+            return merged
+        if _is_null_only_schema(first) and not _is_null_only_schema(second):
+            return second
+        if _is_null_only_schema(second) and not _is_null_only_schema(first):
+            return first
+        return {"anyOf": [first, second]}
+    return {"anyOf": [first, second]}
+
+
+def _merge_union_schema(
+    title: str,
+    description: str | None,
+    variants: tuple[type[ClosedRequest], ...],
+    *,
+    by_alias: bool | None,
+) -> dict[str, object]:
+    merged_properties: dict[str, object] = {}
+    merged_defs: dict[str, object] = {}
+    required_sets: list[set[str]] = []
+    required_order: list[str] = []
+    for variant in variants:
+        raw_schema: object = variant.model_json_schema(by_alias=by_alias)
+        if not _is_str_key_dict(raw_schema):
+            continue
+        raw_properties = raw_schema.get("properties")
+        if _is_str_key_dict(raw_properties):
+            for key, prop in raw_properties.items():
+                if key in merged_properties:
+                    merged_properties[key] = _merge_property_schema(
+                        merged_properties[key], prop
+                    )
+                else:
+                    merged_properties[key] = prop
+        raw_defs = raw_schema.get("$defs")
+        if _is_str_key_dict(raw_defs):
+            merged_defs.update(raw_defs)
+        raw_required = raw_schema.get("required")
+        if _is_object_list(raw_required):
+            names: list[str] = []
+            for item in raw_required:
+                if isinstance(item, str):
+                    names.append(item)
+            required_sets.append(set(names))
+            if not required_order:
+                required_order = names
+    common_required: set[str] = set()
+    if required_sets:
+        common_required = set(required_sets[0])
+        for names_set in required_sets[1:]:
+            common_required &= names_set
+    required = [
+        name for name in required_order if name in common_required
+    ]
+    result: dict[str, object] = {
+        "additionalProperties": False,
+        "properties": merged_properties,
+        "required": required,
+        "title": title,
+        "type": "object",
+    }
+    if merged_defs:
+        result["$defs"] = merged_defs
+    if description:
+        result["description"] = description.strip()
+    return result
+
+
+class _AliasedClosedRequest(ClosedRequest):
+    """Closed request whose wire keys use aliases (for hyphenated keys)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        validate_default=True,
+        frozen=True,
+        validate_by_alias=True,
+        validate_by_name=True,
+        serialize_by_alias=True,
+    )
+
+
+def _reject_explicit_nulls(
+    fields_set: set[str],
+    values: tuple[tuple[str, str, object], ...],
+) -> None:
+    for field_name, wire_name, value in values:
+        if field_name in fields_set and value is None:
+            raise ValueError(f"override {wire_name!r} must not be null")
+
+
+class Workspace(ClosedRequest):
+    """Workspace mount selector for a private job: scope and access mode."""
+
+    scope: Literal["private", "shared"] = Field(
+        description=(
+            "Workspace scope: private (owner only) or shared (requires "
+            "shared-use)."
+        )
+    )
+    mode: Literal["ro", "rw"] = Field(
+        description="Read-only or read-write mount mode."
+    )
+
+
+class PreservedOverrides(ClosedRequest):
+    """Closed allocation override map that preserves supplied value types.
+
+    Known keys keep the caller's JSON value and type (including null, boolean,
+    float and container values) so the gateway can perform lock-aware
+    validation and report preset_locked instead of silently dropping values.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        validate_default=True,
+        frozen=True,
+        validate_by_alias=True,
+        validate_by_name=True,
+        serialize_by_alias=True,
+    )
+
+    nodes: JsonValue = Field(
+        default=None,
+        description="Requested node count override; value is forwarded as supplied.",
+    )
+    gpus_per_node: JsonValue = Field(
+        default=None,
+        alias="gpus-per-node",
+        description="Requested GPUs-per-node override; forwarded as supplied.",
+    )
+    cpus_per_node: JsonValue = Field(
+        default=None,
+        alias="cpus-per-node",
+        description="Requested CPUs-per-node override; forwarded as supplied.",
+    )
+    mem_per_node: JsonValue = Field(
+        default=None,
+        alias="mem-per-node",
+        description="Requested memory-per-node override; forwarded as supplied.",
+    )
+    mode: JsonValue = Field(
+        default=None,
+        description="Requested allocation mode override; forwarded as supplied.",
+    )
+
+
+class DraftOverrides(_AliasedClosedRequest):
+    """Closed typed allocation overrides for target draft generation."""
+
+    nodes: PositiveInt | None = Field(
+        default=None,
+        description="Positive node count override.",
+    )
+    gpus_per_node: NonNegativeInt | None = Field(
+        default=None,
+        alias="gpus-per-node",
+        description="Non-negative GPUs-per-node override.",
+    )
+    cpus_per_node: PositiveInt | None = Field(
+        default=None,
+        alias="cpus-per-node",
+        description="Positive CPUs-per-node override.",
+    )
+    mem_per_node: PositiveInt | NonEmptyStr | None = Field(
+        default=None,
+        alias="mem-per-node",
+        description="Positive memory quantity in whole MiB or a memory string such as 378000M.",
+    )
+    mode: Literal[
+        "gpu-proportional", "cpu-proportional", "full", "exclusive"
+    ] | None = Field(
+        default=None,
+        description="Allocation mode.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_draft_overrides(self) -> Self:
+        _reject_explicit_nulls(
+            self.model_fields_set,
+            (
+                ("nodes", "nodes", self.nodes),
+                ("gpus_per_node", "gpus-per-node", self.gpus_per_node),
+                ("cpus_per_node", "cpus-per-node", self.cpus_per_node),
+                ("mem_per_node", "mem-per-node", self.mem_per_node),
+                ("mode", "mode", self.mode),
+            ),
+        )
+        return self
+
+
+class TestOverrides(_AliasedClosedRequest):
+    """Closed typed allocation overrides for scheduler test-only requests."""
+
+    nodes: PositiveInt | None = Field(
+        default=None,
+        description="Positive node count override.",
+    )
+    gpus_per_node: NonNegativeInt | None = Field(
+        default=None,
+        alias="gpus-per-node",
+        description="Non-negative GPUs-per-node override.",
+    )
+    cpus_per_node: PositiveInt | None = Field(
+        default=None,
+        alias="cpus-per-node",
+        description="Positive CPUs-per-node override.",
+    )
+    mem_per_node: PositiveInt | NonEmptyStr | None = Field(
+        default=None,
+        alias="mem-per-node",
+        description=(
+            "Memory quantity in whole MiB or an exact whole-MiB memory string "
+            "with K/M/G/T unit and optional i/B suffix."
+        ),
+    )
+    mode: Literal[
+        "gpu-proportional", "cpu-proportional", "full", "exclusive"
+    ] | None = Field(
+        default=None,
+        description="Allocation mode.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_test_overrides(self) -> Self:
+        _reject_explicit_nulls(
+            self.model_fields_set,
+            (
+                ("nodes", "nodes", self.nodes),
+                ("gpus_per_node", "gpus-per-node", self.gpus_per_node),
+                ("cpus_per_node", "cpus-per-node", self.cpus_per_node),
+                ("mem_per_node", "mem-per-node", self.mem_per_node),
+                ("mode", "mode", self.mode),
+            ),
+        )
+        if self.mem_per_node is not None:
+            try:
+                parse_memory_mib_exact(
+                    self.mem_per_node, where="override mem-per-node"
+                )
+            except ConfigError:
+                raise ValueError(
+                    "override 'mem-per-node' must resolve to a whole-MiB quantity"
+                ) from None
+        return self
+
+
+class AssociationSelector(_AliasedClosedRequest):
+    """Closed draft association selector.
+
+    Exactly one of account/use-site-account and one of
+    qos/use-site-qos must be selected.
+    """
+
+    account: NonEmptyStr | None = Field(
+        default=None,
+        description="Literal scheduler account name.",
+    )
+    qos: NonEmptyStr | None = Field(
+        default=None,
+        description="Literal scheduler QoS name.",
+    )
+    use_site_account: bool | None = Field(
+        default=None,
+        alias="use-site-account",
+        description="Set to true to inherit the site account.",
+    )
+    use_site_qos: bool | None = Field(
+        default=None,
+        alias="use-site-qos",
+        description="Set to true to inherit the site QoS.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_association(self) -> Self:
+        account_given = self.account is not None
+        site_account_given = "use_site_account" in self.model_fields_set
+        if site_account_given and self.use_site_account is not True:
+            raise ValueError("association 'use-site-account' must be true")
+        if account_given and site_account_given:
+            raise ValueError(
+                "association must not set both 'account' and 'use-site-account'"
+            )
+        if not account_given and not site_account_given:
+            raise ValueError(
+                "association requires 'account' or 'use-site-account' = true"
+            )
+        qos_given = self.qos is not None
+        site_qos_given = "use_site_qos" in self.model_fields_set
+        if site_qos_given and self.use_site_qos is not True:
+            raise ValueError("association 'use-site-qos' must be true")
+        if qos_given and site_qos_given:
+            raise ValueError(
+                "association must not set both 'qos' and 'use-site-qos'"
+            )
+        if not qos_given and not site_qos_given:
+            raise ValueError(
+                "association requires 'qos' or 'use-site-qos' = true"
+            )
+        return self
+
+
+class PreviousDraftRef(ClosedRequest):
+    """Reference to an immutable prior draft revision."""
+
+    draft_id: NonEmptyStr = Field(description="Prior draft identifier.")
+    revision: PositiveInt | None = Field(
+        default=None,
+        description="Optional positive prior revision number.",
+    )
+
+
+class TargetsRequest(ClosedRequest):
+    """List remote compute targets available to this Terok task."""
+
+
+class StatusRequest(ClosedRequest):
+    """Get one target's state, route, clients, sharing, node_info and agent."""
+
+    target: TargetName = Field(
+        description="Physical target name or granted preset alias."
+    )
+
+
+class ExecRequest(ClosedRequest):
+    """Run a short non-interactive command inside a remote container."""
+
+    target: TargetName = Field(
+        description="Physical target name or granted preset alias."
+    )
+    command: str = Field(
+        description="Shell command string to run in the remote container."
+    )
+    cwd: str | None = Field(
+        default=None,
+        description="Working directory inside the container.",
+    )
+    timeout: PositiveTimeout | None = Field(
+        default=None,
+        description="Finite positive timeout in seconds; omit to use the gateway default.",
+    )
+    env: dict[str, str] | None = Field(
+        default=None,
+        description="Extra environment variables exported to the remote shell.",
+    )
+    stdin: str | None = Field(
+        default=None,
+        description="Text piped to the command's standard input.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+def _validate_private_run(
+    *,
+    run_mode: Literal["interactive", "headless"] | None,
+    command: str | list[str] | None,
+    env: dict[str, str] | None,
+    cwd: str | None,
+) -> None:
+    if run_mode == "headless":
+        if command is None:
+            raise ValueError("headless jobs require command")
+        if isinstance(command, str):
+            if not command:
+                raise ValueError("headless jobs require a non-empty command")
+        elif not command:
+            raise ValueError("headless jobs require a non-empty command")
+    elif command is not None or env is not None or cwd is not None:
+        raise ValueError("command, env and cwd require run_mode='headless'")
+
+
+class PrivateJobStartRequest(ClosedRequest):
+    """Start or submit one private job on a target."""
+
+    kind: Literal["private"] = Field(
+        default="private",
+        description="Job kind: private (default) or shared.",
+    )
+    target: TargetName = Field(
+        description="Physical target name or granted locked preset alias."
+    )
+    overrides: PreservedOverrides | None = Field(
+        default=None,
+        description="Typed allocation overrides; unknown keys are rejected and known values are forwarded as supplied.",
+    )
+    root_mode: Literal["fakeroot", "clean"] | None = Field(
+        default=None,
+        description="Container root mode.",
+    )
+    clean_home: NonEmptyStr | None = Field(
+        default=None,
+        description="Home subdirectory selector for a private job.",
+    )
+    request_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Idempotency key for submission.",
+    )
+    queue: NonEmptyStr | None = Field(
+        default=None,
+        description="Authorized managed queue alias on a config v2 target.",
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Authorized queue-local environment name.",
+    )
+    walltime: NonEmptyStr | None = Field(
+        default=None,
+        description="Managed duration request in a SLURM wall-time format.",
+    )
+    run_mode: Literal["interactive", "headless"] | None = Field(
+        default=None,
+        description="Run mode: interactive or headless.",
+    )
+    command: str | list[str] | None = Field(
+        default=None,
+        description="Headless command as a shell string or argv list.",
+    )
+    env: dict[str, str] | None = Field(
+        default=None,
+        description="Headless environment variables.",
+    )
+    cwd: NonEmptyStr | None = Field(
+        default=None,
+        description="Headless working directory inside the container.",
+    )
+    workspace: Workspace | None = Field(
+        default=None,
+        description="Target-scoped workspace mount for private jobs.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_run_mode_fields(self) -> Self:
+        _validate_private_run(
+            run_mode=self.run_mode,
+            command=self.command,
+            env=self.env,
+            cwd=self.cwd,
+        )
+        return self
+
+
+class SharedJobStartRequest(ClosedRequest):
+    """Get or create the target's single shared job on the pinned plan."""
+
+    kind: Literal["shared"] = Field(
+        description="Job kind: private (default) or shared."
+    )
+    target: TargetName = Field(
+        description="Physical target name; preset aliases are denied for shared jobs."
+    )
+    overrides: PreservedOverrides | None = Field(
+        default=None,
+        description="Typed allocation overrides; unknown keys are rejected.",
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Authorized queue-local environment name.",
+    )
+    clean_home: None = Field(
+        default=None,
+        description="Not accepted for shared jobs; explicit null is equivalent to omission.",
+    )
+    request_id: None = Field(
+        default=None,
+        description="Not accepted for shared jobs; explicit null is equivalent to omission.",
+    )
+
+
+def _job_kind_tag(value: object) -> str:
+    if isinstance(
+        value,
+        (
+            PrivateJobStartRequest,
+            SharedJobStartRequest,
+            PrivateJobPreviewRequest,
+            SharedJobPreviewRequest,
+        ),
+    ):
+        return value.kind
+    if _is_object_mapping(value):
+        kind = value.get("kind", "private")
+        if kind == "private":
+            return "private"
+        if kind == "shared":
+            return "shared"
+    return "__invalid__"
+
+
+JobStartPayload: TypeAlias = Annotated[
+    Annotated[PrivateJobStartRequest, Tag("private")]
+    | Annotated[SharedJobStartRequest, Tag("shared")],
+    Discriminator(_job_kind_tag),
+]
+
+
+class JobStartRequest(RootModel[JobStartPayload]):
+    """Request wrapper for computeMCP_job_start (private or shared)."""
+
+    model_config = ConfigDict(
+        strict=True, validate_default=True, frozen=True
+    )
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool | None = None,
+        ref_template: str = "#/$defs/{model}",
+        schema_generator: type[object] | None = None,
+        mode: Literal["validation", "serialization"] = "validation",
+        *,
+        union_format: Literal["any_of", "primitive_type_array"] = "any_of",
+    ) -> dict[str, object]:
+        _ = (ref_template, schema_generator, mode, union_format)
+        return _merge_union_schema(
+            cls.__name__,
+            cls.__doc__,
+            (PrivateJobStartRequest, SharedJobStartRequest),
+            by_alias=by_alias,
+        )
+
+    @property
+    def kind(self) -> Literal["private", "shared"]:
+        return self.root.kind
+
+    @property
+    def target(self) -> str:
+        return self.root.target
+
+    @property
+    def overrides(self) -> PreservedOverrides | None:
+        return self.root.overrides
+
+    @property
+    def clean_home(self) -> str | None:
+        return self.root.clean_home
+
+    @property
+    def request_id(self) -> str | None:
+        return self.root.request_id
+
+    @property
+    def environment(self) -> str | None:
+        return self.root.environment
+
+    @property
+    def root_mode(self) -> Literal["fakeroot", "clean"] | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.root_mode
+        return None
+
+    @property
+    def queue(self) -> str | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.queue
+        return None
+
+    @property
+    def walltime(self) -> str | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.walltime
+        return None
+
+    @property
+    def run_mode(self) -> Literal["interactive", "headless"] | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.run_mode
+        return None
+
+    @property
+    def command(self) -> str | list[str] | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.command
+        return None
+
+    @property
+    def env(self) -> dict[str, str] | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.env
+        return None
+
+    @property
+    def cwd(self) -> str | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.cwd
+        return None
+
+    @property
+    def workspace(self) -> Workspace | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.workspace
+        return None
+
+
+class PrivateJobPreviewRequest(ClosedRequest):
+    """Preview one private managed allocation without submitting it."""
+
+    kind: Literal["private"] = Field(
+        default="private",
+        description="Job kind: private (default) or shared.",
+    )
+    target: TargetName = Field(
+        description="Physical target name or granted locked preset alias."
+    )
+    queue: NonEmptyStr | None = Field(
+        default=None,
+        description="Authorized managed queue alias on a config v2 target.",
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Authorized queue-local environment name.",
+    )
+    walltime: NonEmptyStr | None = Field(
+        default=None,
+        description="Managed duration request in a SLURM wall-time format.",
+    )
+    overrides: PreservedOverrides | None = Field(
+        default=None,
+        description="Typed allocation overrides; unknown keys are rejected and known values are forwarded as supplied.",
+    )
+    root_mode: Literal["fakeroot", "clean"] | None = Field(
+        default=None,
+        description="Container root mode.",
+    )
+    clean_home: NonEmptyStr | None = Field(
+        default=None,
+        description="Home subdirectory selector for a private job.",
+    )
+    run_mode: Literal["interactive", "headless"] | None = Field(
+        default=None,
+        description="Run mode: interactive or headless.",
+    )
+    command: str | list[str] | None = Field(
+        default=None,
+        description="Headless command as a shell string or argv list.",
+    )
+    env: dict[str, str] | None = Field(
+        default=None,
+        description="Headless environment variables.",
+    )
+    cwd: NonEmptyStr | None = Field(
+        default=None,
+        description="Headless working directory inside the container.",
+    )
+    workspace: Workspace | None = Field(
+        default=None,
+        description="Target-scoped workspace mount for private jobs.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_run_mode_fields(self) -> Self:
+        _validate_private_run(
+            run_mode=self.run_mode,
+            command=self.command,
+            env=self.env,
+            cwd=self.cwd,
+        )
+        return self
+
+
+class SharedJobPreviewRequest(ClosedRequest):
+    """Preview the target's pinned shared allocation without reserving it."""
+
+    kind: Literal["shared"] = Field(
+        description="Job kind: private (default) or shared."
+    )
+    target: TargetName = Field(
+        description="Physical target name; preset aliases are denied for shared preview."
+    )
+    overrides: PreservedOverrides | None = Field(
+        default=None,
+        description="Typed allocation overrides; unknown keys are rejected.",
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Authorized queue-local environment name.",
+    )
+    clean_home: None = Field(
+        default=None,
+        description="Not accepted for shared jobs; explicit null is equivalent to omission.",
+    )
+
+
+JobPreviewPayload: TypeAlias = Annotated[
+    Annotated[PrivateJobPreviewRequest, Tag("private")]
+    | Annotated[SharedJobPreviewRequest, Tag("shared")],
+    Discriminator(_job_kind_tag),
+]
+
+
+class JobPreviewRequest(RootModel[JobPreviewPayload]):
+    """Request wrapper for computeMCP_job_preview (private or shared)."""
+
+    model_config = ConfigDict(
+        strict=True, validate_default=True, frozen=True
+    )
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool | None = None,
+        ref_template: str = "#/$defs/{model}",
+        schema_generator: type[object] | None = None,
+        mode: Literal["validation", "serialization"] = "validation",
+        *,
+        union_format: Literal["any_of", "primitive_type_array"] = "any_of",
+    ) -> dict[str, object]:
+        _ = (ref_template, schema_generator, mode, union_format)
+        return _merge_union_schema(
+            cls.__name__,
+            cls.__doc__,
+            (PrivateJobPreviewRequest, SharedJobPreviewRequest),
+            by_alias=by_alias,
+        )
+
+    @property
+    def kind(self) -> Literal["private", "shared"]:
+        return self.root.kind
+
+    @property
+    def target(self) -> str:
+        return self.root.target
+
+    @property
+    def overrides(self) -> PreservedOverrides | None:
+        return self.root.overrides
+
+    @property
+    def clean_home(self) -> str | None:
+        return self.root.clean_home
+
+    @property
+    def environment(self) -> str | None:
+        return self.root.environment
+
+    @property
+    def root_mode(self) -> Literal["fakeroot", "clean"] | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.root_mode
+        return None
+
+    @property
+    def queue(self) -> str | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.queue
+        return None
+
+    @property
+    def walltime(self) -> str | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.walltime
+        return None
+
+    @property
+    def run_mode(self) -> Literal["interactive", "headless"] | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.run_mode
+        return None
+
+    @property
+    def command(self) -> str | list[str] | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.command
+        return None
+
+    @property
+    def env(self) -> dict[str, str] | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.env
+        return None
+
+    @property
+    def cwd(self) -> str | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.cwd
+        return None
+
+    @property
+    def workspace(self) -> Workspace | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.workspace
+        return None
+
+
+def _strip_null_slurm_filters(value: object) -> object:
+    if not _is_object_mapping(value):
+        return value
+    cleaned: dict[object, object] = {}
+    for key, item in value.items():
+        if (
+            isinstance(key, str)
+            and key in _SLURM_NULLABLE_FILTERS
+            and item is None
+        ):
+            continue
+        cleaned[key] = item
+    return cleaned
+
+
+class _SlurmBaseRequest(ClosedRequest):
+    """Common fields for closed Slurm inspection operations."""
+
+    target: PathSegment = Field(
+        description="Physical Slurm target name."
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Optional queue-local environment filter.",
+    )
+    cursor: NonEmptyStr | None = Field(
+        default=None,
+        description="Opaque pagination cursor bound to the caller, filter and policy revision.",
+    )
+
+
+class _SlurmQueueScopedRequest(_SlurmBaseRequest):
+    queue: NonEmptyStr | None = Field(
+        default=None,
+        description="Configured queue alias filter (never a physical partition name).",
+    )
+
+
+class _SlurmJobScopedRequest(_SlurmBaseRequest):
+    job_id: NonEmptyStr = Field(
+        description="Owned managed job identifier."
+    )
+
+
+class _SlurmPartitionScopedRequest(_SlurmBaseRequest):
+    partition: NonEmptyStr | None = Field(
+        default=None,
+        description="Physical Slurm partition name or inventory selector.",
+    )
+
+
+_SLURM_OPERATION_DESCRIPTION = (
+    "Closed read-only Slurm inspection operation: partitions, jobs, "
+    "accounting, diagnose, discover_partitions or own_associations."
+)
+
+
+class SlurmPartitionsRequest(_SlurmQueueScopedRequest):
+    operation: Literal["partitions"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
+class SlurmJobsRequest(_SlurmQueueScopedRequest):
+    operation: Literal["jobs"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
+class SlurmAccountingRequest(_SlurmJobScopedRequest):
+    operation: Literal["accounting"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
+class SlurmDiagnoseRequest(_SlurmJobScopedRequest):
+    operation: Literal["diagnose"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
+class SlurmDiscoverPartitionsRequest(_SlurmPartitionScopedRequest):
+    operation: Literal["discover_partitions"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
+class SlurmOwnAssociationsRequest(_SlurmPartitionScopedRequest):
+    operation: Literal["own_associations"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
+SlurmPayload: TypeAlias = Annotated[
+    SlurmPartitionsRequest
+    | SlurmJobsRequest
+    | SlurmAccountingRequest
+    | SlurmDiagnoseRequest
+    | SlurmDiscoverPartitionsRequest
+    | SlurmOwnAssociationsRequest,
+    Field(discriminator="operation"),
+]
+
+
+class SlurmRequest(RootModel[SlurmPayload]):
+    """Request wrapper for one closed read-only computeMCP_slurm operation."""
+
+    model_config = ConfigDict(
+        strict=True, validate_default=True, frozen=True
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_null_filters(cls, value: object) -> object:
+        return _strip_null_slurm_filters(value)
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool | None = None,
+        ref_template: str = "#/$defs/{model}",
+        schema_generator: type[object] | None = None,
+        mode: Literal["validation", "serialization"] = "validation",
+        *,
+        union_format: Literal["any_of", "primitive_type_array"] = "any_of",
+    ) -> dict[str, object]:
+        _ = (ref_template, schema_generator, mode, union_format)
+        return _merge_union_schema(
+            cls.__name__,
+            cls.__doc__,
+            (
+                SlurmPartitionsRequest,
+                SlurmJobsRequest,
+                SlurmAccountingRequest,
+                SlurmDiagnoseRequest,
+                SlurmDiscoverPartitionsRequest,
+                SlurmOwnAssociationsRequest,
+            ),
+            by_alias=by_alias,
+        )
+
+    @property
+    def target(self) -> str:
+        return self.root.target
+
+    @property
+    def operation(self) -> Literal[
+        "partitions",
+        "jobs",
+        "accounting",
+        "diagnose",
+        "discover_partitions",
+        "own_associations",
+    ]:
+        return self.root.operation
+
+    @property
+    def environment(self) -> str | None:
+        return self.root.environment
+
+    @property
+    def cursor(self) -> str | None:
+        return self.root.cursor
+
+    @property
+    def queue(self) -> str | None:
+        if isinstance(
+            self.root, (SlurmPartitionsRequest, SlurmJobsRequest)
+        ):
+            return self.root.queue
+        return None
+
+    @property
+    def job_id(self) -> str | None:
+        if isinstance(
+            self.root,
+            (SlurmAccountingRequest, SlurmDiagnoseRequest),
+        ):
+            return self.root.job_id
+        return None
+
+    @property
+    def partition(self) -> str | None:
+        if isinstance(
+            self.root,
+            (
+                SlurmDiscoverPartitionsRequest,
+                SlurmOwnAssociationsRequest,
+            ),
+        ):
+            return self.root.partition
+        return None
+
+
+class TargetDraftRequest(ClosedRequest):
+    """Generate an offline immutable draft target from a physical partition."""
+
+    source_target: PathSegment = Field(
+        description="Physical config v2 Slurm source target name."
+    )
+    partition: NonEmptyStr = Field(
+        description="Physical source partition name."
+    )
+    name: NonEmptyStr = Field(
+        description="Destination target name for the generated draft."
+    )
+    overrides: DraftOverrides | None = Field(
+        default=None,
+        description="Closed typed allocation overrides.",
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Optional permitted source environment.",
+    )
+    walltime: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional wall-time request in a SLURM duration format.",
+    )
+    association: AssociationSelector | None = Field(
+        default=None,
+        description="Closed association selector with account/site-account and qos/site-qos choices.",
+    )
+    previous: NonEmptyStr | PreviousDraftRef | None = Field(
+        default=None,
+        description="Prior draft id or {draft_id, revision} reference for a new immutable revision.",
+    )
+
+
+class DraftJobTestRequest(ClosedRequest):
+    """Validate an existing draft revision with scheduler --test-only."""
+
+    target: TargetName = Field(
+        description="Physical target name."
+    )
+    draft_id: str = Field(
+        pattern=_DRAFT_ID_RE.pattern,
+        description="Immutable draft identifier.",
+    )
+    revision: PositiveInt = Field(
+        description="Positive draft revision number.",
+    )
+
+
+class QueueJobTestRequest(ClosedRequest):
+    """Validate a configured queue request with scheduler --test-only."""
+
+    target: TargetName = Field(
+        description="Physical target name."
+    )
+    queue: QueueName = Field(
+        description="Configured queue alias."
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Optional permitted queue-local environment name.",
+    )
+    walltime: WalltimeDuration | None = Field(
+        default=None,
+        description="Optional bounded wall time in a SLURM duration format.",
+    )
+    overrides: TestOverrides | None = Field(
+        default=None,
+        description="Closed typed allocation overrides.",
+    )
+
+
+def _job_test_tag(value: object) -> str:
+    if isinstance(value, DraftJobTestRequest):
+        return "draft"
+    if isinstance(value, QueueJobTestRequest):
+        return "queue"
+    if _is_object_mapping(value):
+        keys = set(value.keys())
+        has_draft = not _DRAFT_TEST_KEYS.isdisjoint(keys)
+        has_queue = not _QUEUE_TEST_KEYS.isdisjoint(keys)
+        if has_draft and not has_queue:
+            return "draft"
+        if has_queue and not has_draft:
+            return "queue"
+    return "__invalid__"
+
+
+JobTestPayload: TypeAlias = Annotated[
+    Annotated[DraftJobTestRequest, Tag("draft")]
+    | Annotated[QueueJobTestRequest, Tag("queue")],
+    Discriminator(_job_test_tag),
+]
+
+
+class JobTestRequest(RootModel[JobTestPayload]):
+    """Request wrapper for computeMCP_job_test (draft or queue selector)."""
+
+    model_config = ConfigDict(
+        strict=True, validate_default=True, frozen=True
+    )
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool | None = None,
+        ref_template: str = "#/$defs/{model}",
+        schema_generator: type[object] | None = None,
+        mode: Literal["validation", "serialization"] = "validation",
+        *,
+        union_format: Literal["any_of", "primitive_type_array"] = "any_of",
+    ) -> dict[str, object]:
+        _ = (ref_template, schema_generator, mode, union_format)
+        return _merge_union_schema(
+            cls.__name__,
+            cls.__doc__,
+            (DraftJobTestRequest, QueueJobTestRequest),
+            by_alias=by_alias,
+        )
+
+    @property
+    def target(self) -> str:
+        return self.root.target
+
+    @property
+    def draft_id(self) -> str | None:
+        if isinstance(self.root, DraftJobTestRequest):
+            return self.root.draft_id
+        return None
+
+    @property
+    def revision(self) -> int | None:
+        if isinstance(self.root, DraftJobTestRequest):
+            return self.root.revision
+        return None
+
+    @property
+    def queue(self) -> str | None:
+        if isinstance(self.root, QueueJobTestRequest):
+            return self.root.queue
+        return None
+
+    @property
+    def environment(self) -> str | None:
+        if isinstance(self.root, QueueJobTestRequest):
+            return self.root.environment
+        return None
+
+    @property
+    def walltime(self) -> str | None:
+        if isinstance(self.root, QueueJobTestRequest):
+            return self.root.walltime
+        return None
+
+    @property
+    def overrides(self) -> TestOverrides | None:
+        if isinstance(self.root, QueueJobTestRequest):
+            return self.root.overrides
+        return None
+
+
+class JobDiagnoseRequest(ClosedRequest):
+    """Diagnose an owned managed job without cancelling or resubmitting it."""
+
+    job_id: PathSegment = Field(
+        description="Owned managed job identifier."
+    )
+    environment: EnvironmentName | None = Field(
+        default=None,
+        description="Optional queue-local environment filter for a schema-3/4 job.",
+    )
+
+
+class JobListRequest(ClosedRequest):
+    """List jobs visible to this client, optionally filtered by target."""
+
+    target: TargetName | None = Field(
+        default=None,
+        description="Optional physical target or granted alias filter.",
+    )
+
+
+class JobStatusRequest(ClosedRequest):
+    """Return one job's state, Slurm id and effective container settings."""
+
+    job_id: PathSegment = Field(
+        description="Managed job identifier."
+    )
+
+
+class JobLogsRequest(ClosedRequest):
+    """Return bounded Slurm stdout/stderr and result metadata for a headless job."""
+
+    job_id: PathSegment = Field(
+        description="Headless managed job identifier."
+    )
+    stream: Literal["both", "stdout", "stderr"] = Field(
+        default="both",
+        description="Selected output stream.",
+    )
+
+
+class JobWaitRequest(ClosedRequest):
+    """Wait until a job is ready or terminal, or the timeout elapses."""
+
+    job_id: PathSegment = Field(
+        description="Managed job identifier."
+    )
+    timeout: BoundedWait = Field(
+        default=30.0,
+        description="Finite wait deadline in seconds between 0 and 86400.",
+    )
+
+
+class JobStopRequest(ClosedRequest):
+    """Cancel a pending, starting or ready job."""
+
+    job_id: PathSegment = Field(
+        description="Managed job identifier."
+    )
+
+
+class SessionCreateRequest(ClosedRequest):
+    """Create an independent persistent PTY session on a target."""
+
+    target: TargetName = Field(
+        description="Physical target name or granted alias."
+    )
+    cwd: str | None = Field(
+        default=None,
+        description="Working directory inside the remote container.",
+    )
+    columns: TerminalSize = Field(
+        default=160,
+        description="Terminal width in columns (1..1000).",
+    )
+    rows: TerminalSize = Field(
+        default=50,
+        description="Terminal height in rows (1..1000).",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class SessionWriteRequest(ClosedRequest):
+    """Send input, including any trailing newline, to a PTY session."""
+
+    session_id: PathSegment = Field(
+        description="Session identifier."
+    )
+    data: str = Field(
+        description="Text to send to the session stdin."
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional job identifier that must match the session's job.",
+    )
+
+
+class SessionReadRequest(ClosedRequest):
+    """Read and clear buffered output from a PTY session."""
+
+    session_id: PathSegment = Field(
+        description="Session identifier."
+    )
+    max_bytes: NonNegativeInt = Field(
+        default=0,
+        description="Maximum bytes to read; 0 drains all currently buffered output.",
+    )
+    wait: BoundedWait = Field(
+        default=0.0,
+        description="Finite wait deadline in seconds between 0 and 86400; 0 returns immediately.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional job identifier that must match the session's job.",
+    )
+
+
+class SessionResizeRequest(ClosedRequest):
+    """Resize a PTY session's terminal."""
+
+    session_id: PathSegment = Field(
+        description="Session identifier."
+    )
+    columns: TerminalSize = Field(
+        description="Terminal width in columns (1..1000)."
+    )
+    rows: TerminalSize = Field(
+        description="Terminal height in rows (1..1000)."
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional job identifier that must match the session's job.",
+    )
+
+
+class SessionCloseRequest(ClosedRequest):
+    """Close a PTY session and wait for the remote process to exit."""
+
+    session_id: PathSegment = Field(
+        description="Session identifier."
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional job identifier that must match the session's job.",
+    )
+
+
+class SessionsRequest(ClosedRequest):
+    """List sessions owned by this client, optionally filtered by target/job."""
+
+    target: TargetName | None = Field(
+        default=None,
+        description="Optional target filter.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional job identifier filter.",
+    )
+
+
+class FileReadRequest(ClosedRequest):
+    """Read a remote container file as UTF-8 text."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote path inside the container.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileReadBase64Request(ClosedRequest):
+    """Read a binary remote container file as base64."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote path inside the container.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileWriteRequest(ClosedRequest):
+    """Write text or base64-encoded bytes to a remote container file."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote path inside the container.")
+    content: str = Field(description="File content encoded as selected by encoding.")
+    encoding: Literal["base64", "utf-8", "utf8"] = Field(
+        default="utf-8",
+        description="Content encoding: utf-8 (default) or base64.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileListRequest(ClosedRequest):
+    """List a directory inside a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote directory path.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileStatRequest(ClosedRequest):
+    """Stat a path inside a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote path inside the container.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileMkdirRequest(ClosedRequest):
+    """Create a directory and its parents inside a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote directory path.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileRemoveRequest(ClosedRequest):
+    """Remove a file or directory inside a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote path inside the container.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileRenameRequest(ClosedRequest):
+    """Rename or move a path inside a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    source: RemotePath = Field(description="Opaque existing remote path.")
+    destination: RemotePath = Field(description="Opaque destination remote path.")
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileUploadRequest(ClosedRequest):
+    """Upload a local file or directory into a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    local_path: NonEmptyStr = Field(
+        description="Local path in this Terok container; validated without filesystem access."
+    )
+    remote_path: RemotePath = Field(description="Opaque remote destination path.")
+    append: bool = Field(
+        default=False,
+        description="Append to an existing remote file.",
+    )
+    parents: bool = Field(
+        default=False,
+        description="Create intermediate remote directories.",
+    )
+    recursive: bool = Field(
+        default=False,
+        description="Mirror a local directory tree.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileUploadTarRequest(ClosedRequest):
+    """Stream a local directory tree as plain tar into a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    local_path: NonEmptyStr = Field(
+        description="Local directory in this Terok container; validated without filesystem access."
+    )
+    remote_path: RemotePath = Field(description="Opaque remote extraction directory.")
+    parents: bool = Field(
+        default=True,
+        description="Create intermediate remote directories.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileUploadTreeRequest(ClosedRequest):
+    """Recursively upload a local directory tree into a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    local_path: NonEmptyStr = Field(
+        description="Local directory in this Terok container; validated without filesystem access."
+    )
+    remote_path: RemotePath = Field(description="Opaque remote destination directory.")
+    overwrite: bool = Field(
+        default=True,
+        description="Overwrite existing remote files.",
+    )
+    skip_existing: bool = Field(
+        default=False,
+        description="Skip files that already exist remotely.",
+    )
+    parents: bool = Field(
+        default=True,
+        description="Create intermediate remote directories.",
+    )
+    max_files: NonNegativeInt = Field(
+        default=0,
+        description="Maximum files to upload; 0 means no limit.",
+    )
+    include: list[str] | None = Field(
+        default=None,
+        description="Optional fnmatch globs matched against the path relative to local_path.",
+    )
+    exclude: list[str] | None = Field(
+        default=None,
+        description="Optional fnmatch globs excluded relative to local_path.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileDownloadRequest(ClosedRequest):
+    """Download a remote container file or directory into this Terok container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    remote_path: RemotePath = Field(description="Opaque remote source path.")
+    local_path: NonEmptyStr = Field(
+        description="Local destination path in this Terok container."
+    )
+    recursive: bool = Field(
+        default=False,
+        description="Mirror a remote directory tree under local_path.",
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+class FileChmodRequest(ClosedRequest):
+    """Change permissions of a path inside a remote container."""
+
+    target: TargetName = Field(description="Physical target name or granted alias.")
+    path: RemotePath = Field(description="Opaque remote path inside the container.")
+    mode: ChmodMode = Field(
+        description="Octal permission string such as '644', '755' or '0755'."
+    )
+    job_id: NonEmptyStr | None = Field(
+        default=None,
+        description="Specific shared or owned job; omit for the target's shared job.",
+    )
+
+
+__all__ = [
+    "AssociationSelector",
+    "DraftJobTestRequest",
+    "DraftOverrides",
+    "ExecRequest",
+    "FileChmodRequest",
+    "FileDownloadRequest",
+    "FileListRequest",
+    "FileMkdirRequest",
+    "FileReadBase64Request",
+    "FileReadRequest",
+    "FileRemoveRequest",
+    "FileRenameRequest",
+    "FileStatRequest",
+    "FileUploadRequest",
+    "FileUploadTarRequest",
+    "FileUploadTreeRequest",
+    "FileWriteRequest",
+    "JobDiagnoseRequest",
+    "JobListRequest",
+    "JobLogsRequest",
+    "JobPreviewRequest",
+    "JobStartRequest",
+    "JobStatusRequest",
+    "JobStopRequest",
+    "JobTestRequest",
+    "JobWaitRequest",
+    "PreservedOverrides",
+    "PreviousDraftRef",
+    "PrivateJobPreviewRequest",
+    "PrivateJobStartRequest",
+    "QueueJobTestRequest",
+    "SessionCloseRequest",
+    "SessionCreateRequest",
+    "SessionReadRequest",
+    "SessionResizeRequest",
+    "SessionWriteRequest",
+    "SessionsRequest",
+    "SharedJobPreviewRequest",
+    "SharedJobStartRequest",
+    "SlurmAccountingRequest",
+    "SlurmDiagnoseRequest",
+    "SlurmDiscoverPartitionsRequest",
+    "SlurmJobsRequest",
+    "SlurmOwnAssociationsRequest",
+    "SlurmPartitionsRequest",
+    "SlurmRequest",
+    "StatusRequest",
+    "TargetDraftRequest",
+    "TargetsRequest",
+    "TestOverrides",
+    "Workspace",
+]

@@ -1275,3 +1275,7 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   checklist. Site-dependent checks are fake-tested only in the hermetic
   offline suite; the live-stack workflow adds real single-host localhost
   coverage ([docs/live-stack-testing.md](../../docs/live-stack-testing.md)).
+- When changing code, new external interfaces require validated Pydantic schemas
+  at the boundary, new internal interfaces require precise types, and backend
+  changes must satisfy their Protocols in `src/compute_mcp/contracts.py`.
+  Changed code must pass `python -m pyright` and the relevant pytest groups.

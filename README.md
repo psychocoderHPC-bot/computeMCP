@@ -1509,6 +1509,11 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
   `last_error` and a symptom-to-fix table.
 - [docs/architecture.md](docs/architecture.md) - component diagram, the
   security boundary, transport and host-key model, and source layout.
+- [docs/typing.md](docs/typing.md) - contributor guide for boundary models,
+  strict Pyright scope, error redaction and local checks.
+- [docs/boundary-inventory.md](docs/boundary-inventory.md) - validation
+  inventory for MCP tools, gateway routes, configuration sources, responses,
+  persisted records and backend contracts.
 - [examples/README.md](examples/README.md) - worked provisioning examples
   (non-Slurm Docker host, Slurm + Apptainer, manual recovery, NVIDIA/AMD
   container scripts), indexed.

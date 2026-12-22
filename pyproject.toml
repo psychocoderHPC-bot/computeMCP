@@ -22,11 +22,13 @@ dependencies = [
     "asyncssh>=2.20",
     "aiohttp>=3.10",
     "mcp>=2,<3",
+    "pydantic>=2.12,<3",
     "tomlkit>=0.13,<1",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
+typecheck = ["pyright==1.1.414"]
 
 [project.scripts]
 computeMCP-gateway = "compute_mcp.gateway:main"

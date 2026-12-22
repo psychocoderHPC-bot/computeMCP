@@ -1,0 +1,23 @@
+{
+  "pythonVersion": "3.11",
+  "pythonPlatform": "Linux",
+  "typeCheckingMode": "strict",
+  "include": [
+    "src/compute_mcp/schemas",
+    "src/compute_mcp/contracts.py",
+    "src/compute_mcp/validation.py",
+    "tests/test_schemas_mcp.py",
+    "tests/test_schemas_records.py",
+    "tests/test_schemas_gateway.py",
+    "tests/test_schemas_settings.py",
+    "tests/test_validation_boundaries.py",
+    "tests/test_contracts.py",
+    "tests/test_mcp_boundary.py"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "**/.venv",
+    "build",
+    "dist"
+  ]
+}
