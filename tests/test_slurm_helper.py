@@ -685,6 +685,8 @@ def test_helper_version_capabilities_and_help():
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     ]
     assert payload["renderer_revision"] == RENDERER_REVISION
     assert payload["job_name_binding_v1"] is True
@@ -712,6 +714,8 @@ def test_helper_version_capabilities_and_help():
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     ):
         assert name in helped.stdout
 
@@ -4259,6 +4263,8 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     ]
     actual_files = {
         path.name for path in BUNDLE_DIR.iterdir() if path.is_file()
