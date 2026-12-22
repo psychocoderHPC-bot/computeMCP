@@ -1257,14 +1257,17 @@ async def test_symlinks_and_relocation_behavior(
             (
                 "set +e\n"
                 f"cat {shlex.quote(str(data_tree.external_link))}; echo cat_rc=$?\n"
-                f"test -e {shlex.quote(str(data_tree.ungranted_secret))} && echo unmounted-visible\n"
-                f"test -e {shlex.quote(str(data_tree.ungranted))} && echo sibling-visible\n"
+                f"if [ -e {shlex.quote(str(data_tree.ungranted_secret))} ]; then echo unmounted-visible; fi\n"
+                f"if [ -e {shlex.quote(str(data_tree.ungranted))} ]; then echo sibling-visible; fi\n"
+                "exit 0\n"
             ),
         )
         assert external.get("exit_status") == 0, external
+        assert "cat_rc=1" in external["stdout"], external
         assert "unmounted-visible" not in external["stdout"]
         assert "sibling-visible" not in external["stdout"]
-        assert UNGANTED_SECRET.strip() not in external["stdout"]
+        external_combined = external.get("stdout", "") + external.get("stderr", "")
+        assert UNGANTED_SECRET.strip() not in external_combined
 
         relocated_probe = await _exec(
             http,
@@ -1276,15 +1279,16 @@ async def test_symlinks_and_relocation_behavior(
                 "set +e\n"
                 f"cat {shlex.quote(alt_destination + '/absolute-link.txt')}; "
                 "echo abs_rc=$?\n"
-                f"test -e {shlex.quote(str(data_tree.relocated))} && "
-                "echo native-visible\n"
+                f"if [ -e {shlex.quote(str(data_tree.relocated))} ]; then "
+                "echo native-visible; fi\n"
+                "exit 0\n"
             ),
         )
         assert relocated_probe.get("exit_status") == 0, relocated_probe
         assert relocated_probe["stdout"].count(RELOCATED_NOTE.strip()) >= 2
         # An absolute symlink to the native path breaks after --mount-at
         # relocation because the native path is not mounted in the container.
-        assert "abs_rc=0" not in relocated_probe["stdout"], relocated_probe
+        assert "abs_rc=1" in relocated_probe["stdout"], relocated_probe
         assert "native-visible" not in relocated_probe["stdout"]
 
         mountinfo = await _mountinfo(http, live, job)

@@ -8,12 +8,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import io
 import json
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -568,8 +568,9 @@ async def test_mcp_stdio_real_server_data_tools_and_job_handles(
     )
     grant_ids: list[str] = []
     job_id: str | None = None
+    errlog = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
     try:
-        async with stdio_client(params, errlog=io.StringIO()) as (read, write):
+        async with stdio_client(params, errlog=errlog) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 listed_tools = await session.list_tools()
@@ -837,7 +838,13 @@ async def test_mcp_stdio_real_server_data_tools_and_job_handles(
                     for item in after_items
                     if isinstance(item, dict)
                 )
+        errlog.flush()
+        errlog.seek(0)
+        server_stderr = errlog.read()
+        assert token not in server_stderr
+        assert "Traceback (most recent call last)" not in server_stderr
     finally:
+        errlog.close()
         if job_id is not None:
             with contextlib.suppress(Exception):
                 current = await http.request(
