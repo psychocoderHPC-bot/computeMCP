@@ -763,7 +763,12 @@ PYCLEANPREP
     fi
     as_route_user "$ROUTE_USER" test -f "$CLEAN_IMAGE_PATH" \
         || die "clean SIF was not created at ${CLEAN_IMAGE_PATH}"
-    as_route_user "$ROUTE_USER" chmod 0644 "$CLEAN_IMAGE_PATH"
+    # The SUID Apptainer --fakeroot build path creates the SIF as root, so the
+    # route user cannot chmod it even when the mode is already permissive.
+    sudo chmod 0644 "$CLEAN_IMAGE_PATH" \
+        || die "cannot set permissions on clean SIF ${CLEAN_IMAGE_PATH}"
+    as_route_user "$ROUTE_USER" test -r "$CLEAN_IMAGE_PATH" \
+        || die "clean SIF is not readable by route user at ${CLEAN_IMAGE_PATH}"
     clean_digest="$(as_route_user "$ROUTE_USER" sha256sum "$CLEAN_IMAGE_PATH" \
         | awk '{print $1}')"
     [ -n "$clean_digest" ] || die "cannot hash clean SIF ${CLEAN_IMAGE_PATH}"
