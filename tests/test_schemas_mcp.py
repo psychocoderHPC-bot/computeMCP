@@ -1181,7 +1181,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "overrides": {"gpus-per-node": 2},
                 "request_id": "bench-17",
             },
-            "tests/test_mcp_server.py:654-663",
+            "tests/test_mcp_server.py:774-784",
         ),
         (
             JobStartRequest,
@@ -1191,7 +1191,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "clean_home": None,
                 "request_id": None,
             },
-            "tests/test_mcp_server.py:707-714",
+            "tests/test_mcp_server.py:827-835",
         ),
         (
             JobStartRequest,
@@ -1200,7 +1200,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "kind": "shared",
                 "environment": "development",
             },
-            "tests/test_mcp_server.py:733-739",
+            "tests/test_mcp_server.py:853-860",
         ),
         (
             JobPreviewRequest,
@@ -1213,7 +1213,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "root_mode": "clean",
                 "clean_home": "bench",
             },
-            "tests/test_mcp_server.py:753-763",
+            "tests/test_mcp_server.py:873-884",
         ),
         (
             SlurmRequest,
@@ -1223,7 +1223,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "queue": "short",
                 "cursor": "c1",
             },
-            "tests/test_mcp_server.py:817-820",
+            "tests/test_mcp_server.py:937-940",
         ),
         (
             TargetDraftRequest,
@@ -1236,7 +1236,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "association": {"account": "proj-a", "qos": "normal"},
                 "previous": "draft-" + "b" * 24,
             },
-            "tests/test_mcp_server.py:869-879",
+            "tests/test_mcp_server.py:989-1000",
         ),
         (
             JobTestRequest,
@@ -1245,7 +1245,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "draft_id": "draft-" + "a" * 24,
                 "revision": 1,
             },
-            "tests/test_mcp_server.py:935-938",
+            "tests/test_mcp_server.py:1055-1058",
         ),
         (
             JobTestRequest,
@@ -1255,7 +1255,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "walltime": "00:10:00",
                 "overrides": {"gpus-per-node": 1},
             },
-            "tests/test_mcp_server.py:944-951",
+            "tests/test_mcp_server.py:1064-1072",
         ),
         (
             JobPreviewRequest,
@@ -1361,7 +1361,7 @@ def test_documented_and_existing_mcp_payloads_remain_valid() -> None:
                 "wait": 0.5,
                 "job_id": "job-" + "a" * 32,
             },
-            "tests_live/test_mcp_surface.py:352-359",
+            "tests_live/test_mcp_surface.py:352-361",
         ),
         (
             SessionReadRequest,
