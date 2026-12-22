@@ -1271,6 +1271,37 @@ def _removed_v1_support_hits(text: str) -> list[str]:
     return hits
 
 
+def test_exec_timeout_contract_documented_in_skill_and_readme():
+    from compute_mcp.config import ServerConfig
+    from compute_mcp.mcp_server import EXEC_TIMEOUT_PADDING
+
+    default_timeout = f"{ServerConfig().exec_timeout:g}"
+    padding = f"{EXEC_TIMEOUT_PADDING:g}"
+    common = (
+        "server.exec_timeout",
+        default_timeout,
+        "http 502",
+        "persistent session",
+    )
+    for rel in (
+        "README.md",
+        "skills/computeMCP/SKILL.md",
+        "docs/configuration.md",
+    ):
+        text = _normalized_lower(REPO / rel)
+        for anchor in common:
+            assert anchor in text, f"{rel} omits {anchor}"
+    for rel in ("README.md", "skills/computeMCP/SKILL.md"):
+        text = _normalized_lower(REPO / rel)
+        for anchor in (
+            "synchronous",
+            "computemcp_session_create",
+            "computemcp_job_start",
+            f"timeout + {padding}",
+        ):
+            assert anchor in text, f"{rel} omits {anchor}"
+
+
 def test_docs_do_not_advertise_removed_v1_legacy_support():
     # The scan must catch positive advertising, not reject negative or
     # warning statements that say the removed form is rejected.
