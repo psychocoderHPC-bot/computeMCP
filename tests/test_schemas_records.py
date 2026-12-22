@@ -1375,9 +1375,24 @@ def test_session_views_accept_foreground_completion_fields() -> None:
         },
     )
     assert read.data == ""
+    assert read.text is None
     assert read.running is False
     assert read.command_exit_status == 7
     assert read.shell_integration is True
+
+    cleaned = parse_response(
+        SessionReadView,
+        {
+            "session_id": "s1",
+            "data": "\x1b[31mready\x1b[0m",
+            "encoding": "utf-8-replace",
+            "text": "ready",
+            "closed": False,
+        },
+    )
+    assert cleaned.data == "\x1b[31mready\x1b[0m"
+    assert cleaned.text == "ready"
+    assert cleaned.encoding == "utf-8-replace"
 
 
 def test_slurm_inspect_rows_and_file_entries() -> None:

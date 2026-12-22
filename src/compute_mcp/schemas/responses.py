@@ -422,6 +422,7 @@ class SessionReadView(SessionView):
 
     data: str | None = None
     encoding: str | None = None
+    text: str | None = None
 
 
 # ---------------------------------------------------------------------------
