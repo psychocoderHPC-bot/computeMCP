@@ -85,6 +85,7 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_build_manifest_release.py \
+            tests/test_data_docs.py \
             tests/test_docs_contract.py \
             tests/test_systemd.py
 
@@ -110,7 +111,7 @@ jobs:
           python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"
       - name: Run boundary validation tests
         run: |
-          python -m pytest -q tests/test_schemas_mcp.py tests/test_schemas_records.py tests/test_schemas_gateway.py tests/test_schemas_settings.py tests/test_validation_boundaries.py tests/test_mcp_boundary.py tests/test_contracts.py
+          python -m pytest -q tests/test_schemas_mcp.py tests/test_schemas_records.py tests/test_schemas_gateway.py tests/test_schemas_settings.py tests/test_validation_boundaries.py tests/test_mcp_boundary.py tests/test_contracts.py tests/test_data_paths.py
 
   config-policy:
     name: Config and policy tests (Python ${{ matrix.python-version }})
@@ -139,6 +140,7 @@ jobs:
             tests/test_config.py \
             tests/test_config_reload_offline.py \
             tests/test_config_v2.py \
+            tests/test_data_plan.py \
             tests/test_presets.py \
             tests/test_presets_config_v2.py \
             tests/test_presets_gateway_v2.py \
@@ -181,6 +183,10 @@ jobs:
           python -m pytest -q \
             tests/test_auth.py \
             tests/test_control.py \
+            tests/test_data_access.py \
+            tests/test_data_cli.py \
+            tests/test_data_http.py \
+            tests/test_data_mcp.py \
             tests/test_enrollment.py \
             tests/test_gateway.py \
             tests/test_gateway_e2e.py \
@@ -232,6 +238,8 @@ jobs:
             tests/test_bundle.py \
             tests/test_bundle_v2.py \
             tests/test_capability_gates.py \
+            tests/test_data_bundle.py \
+            tests/test_data_runtime.py \
             tests/test_docker_device_args_offline.py \
             tests/test_docker_host_identity.py \
             tests/test_environment_deployment.py \
