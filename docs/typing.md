@@ -21,7 +21,8 @@ Place request, response, record and settings models under
   `parse_text`, with `MAX_ISSUES = 50`.
 - `mcp.py`: one closed request model per public MCP tool (33
   `<ToolCamel>Request` models from `TargetsRequest` through
-  `FileChmodRequest`). Discriminated unions cover `job_start` and `job_preview`
+  `FileChmodRequest`). `TargetsRequest.detail` is a `minimal`/`full` literal
+  defaulting to `full`. Discriminated unions cover `job_start` and `job_preview`
   (private versus shared), `slurm` (six inspection operations) and `job_test`
   (draft versus queue selectors). Helper models are `Workspace`,
   `PreservedOverrides`, `DraftOverrides`, `TestOverrides`,
@@ -36,7 +37,9 @@ Place request, response, record and settings models under
   `StopRequest`, `DraftCreateRequest`, `SbatchTestRequest`,
   `JobCancelRequest`, `JobDetachRequest`, `ReloadRequest`,
   `EnrollCreateRequest`, `EnrollApproveRequest`, `EnrollDenyRequest`) plus
-  `ManagedOverrides`, `ManagedParameters` and `WorkspaceMount`.
+  `ManagedOverrides`, `ManagedParameters` and `WorkspaceMount`. `TargetsListQuery`
+  validates the `GET /v1/targets` query `detail` literal (`minimal`/`full`,
+  default `full`).
 - `settings.py`: pure text parsers for environment variables and CLI option
   text: `GatewaySettings`, `McpServerSettings`, `ConfigPaths`,
   `ContainerUserSettings`, `ControlSettings`, `HandshakeSettings`,
@@ -58,7 +61,9 @@ Place request, response, record and settings models under
   views: `GatewaySuccessEnvelope`, `GatewayErrorEnvelope`,
   `GatewayNestedErrorEnvelope`, `GATEWAY_ERROR_CODES`, `is_known_error_code`,
   `parse_response`, `parse_success_envelope`, `parse_gateway_error_envelope`;
-  `TargetItem`/`TargetListResponse`; `JobView`/`JobListItem`/`JobListResponse`
+  `TargetItem`/`TargetListResponse` for full target rows and
+  `TargetMinimalItem`/`TargetMinimalListResponse` for `detail=minimal` rows;
+  `JobView`/`JobListItem`/`JobListResponse`
   with `JobReadinessView`, `JobResourcesView`, `JobWorkspaceView`; Slurm
   inspection rows (`SinfoPartitionRow`, `SinfoNodeShapeRow`, `GpuEntry`,
   `SqueueJobRow`, `SacctJobRow`, `SacctmgrAssociationRow`, `SlurmDiagnoseRow`,

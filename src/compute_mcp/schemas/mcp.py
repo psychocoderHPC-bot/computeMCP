@@ -499,6 +499,15 @@ class PreviousDraftRef(ClosedRequest):
 class TargetsRequest(ClosedRequest):
     """List remote compute targets available to this Terok task."""
 
+    detail: Literal["minimal", "full"] = Field(
+        default="full",
+        description=(
+            "Response detail: 'full' (default) returns the complete target "
+            "rows; 'minimal' returns only name, state, sharing, remaining_jobs "
+            "and connected."
+        ),
+    )
+
 
 class StatusRequest(ClosedRequest):
     """Get one target's state, route, clients, sharing, node_info and agent."""

@@ -372,6 +372,14 @@ Then, in the agent: `computeMCP_targets()` lists `myTargetHost`, and
 hostname. That is the full chain - agent, MCP bridge, gateway, routed SSH,
 gateway-provisioned container - with no host SSH credentials in the agent.
 
+`computeMCP_targets()` and `GET /v1/targets` return the full target rows by
+default. For a cheap target pick, pass `detail="minimal"` to the MCP tool or
+`GET /v1/targets?detail=minimal` to the HTTP API; each row then contains only
+`name`, `state`, `sharing`, `remaining_jobs` and `connected` (`state ==
+"connected"`; `remaining_jobs` is `null` when usage is unavailable). Use
+`computeMCP_status(target)` or `GET /v1/targets/{target}` for the full detail
+of one target.
+
 ### Command timeouts and long-running commands
 
 `computeMCP_exec` is a synchronous call with no async handle. On normal
