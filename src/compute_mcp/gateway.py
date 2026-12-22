@@ -370,6 +370,7 @@ POLICY_STATUS_CODES = {
     "rate_state_unavailable": 503,
     "invalid_resources": 422,
     "route_closed": 409,
+    "route_not_connected": 409,
     "unresolved_artifact": 409,
     "digest_mismatch": 409,
     "stale_revision": 409,
@@ -5175,9 +5176,15 @@ class Gateway:
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            return False
-        return str(getattr(outcome, "status", "")) == "ok"
+        except Exception as exc:  # noqa: BLE001 - surface real helper error
+            raise jobcore.JobError(
+                f"managed detach transport failed: {type(exc).__name__}"
+            ) from exc
+        if str(getattr(outcome, "status", "")) != "ok":
+            raise self._managed_outcome_error(
+                "detach", record.target, outcome
+            )
+        return True
 
     @staticmethod
     def _helper_supports(helper: Mapping[str, Any], key: str) -> bool:
@@ -5464,6 +5471,16 @@ class Gateway:
             return jobcore.SchedulerObservation(
                 status="inconclusive", code="invalid_scheduler_id"
             )
+        if self.slurm_transport is None and self._route_only_slurm_target(
+            target_cfg
+        ):
+            runtime = self.runtimes.get(record.target)
+            if runtime is None or not self._target_connected_live(
+                target_cfg, runtime
+            ):
+                return jobcore.SchedulerObservation(
+                    status="unavailable", code="route_not_connected"
+                )
         helper = await self._transport_capability_dict(target_cfg)
         if not self._managed_binding_helper_supported(helper):
             return jobcore.SchedulerObservation(
@@ -5600,6 +5617,18 @@ class Gateway:
             or not record.slurm_job_id
         ):
             raise jobcore.JobError("cancel refused: invalid_scheduler_id")
+        if self.slurm_transport is None and self._route_only_slurm_target(
+            target_cfg
+        ):
+            runtime = self.runtimes.get(record.target)
+            if runtime is None or not self._target_connected_live(
+                target_cfg, runtime
+            ):
+                raise PolicyError(
+                    "route_not_connected",
+                    f"target {record.target!r}: route is not connected; run "
+                    f"'target-open {record.target}' first",
+                )
         if not await self._managed_binding_capability(target_cfg):
             raise jobcore.JobError(
                 "cancel unavailable: unsupported_capability"
@@ -5663,6 +5692,12 @@ class Gateway:
         code = str(getattr(outcome, "code", "") or "")
         if status == "ok":
             return
+        if code == "route_not_connected":
+            raise PolicyError(
+                "route_not_connected",
+                f"target {record.target!r}: route is not connected; run "
+                f"'target-open {record.target}' first",
+            )
         raise jobcore.JobError(f"cancel {status or 'failed'}: {code}".strip())
 
     def _target(self, name: str) -> TargetConfig:
@@ -6107,6 +6142,80 @@ class Gateway:
         if not endpoint:
             raise JobNotReady(record.job_id, record.state)
         return self._split_endpoint(endpoint)
+
+    async def _ensure_managed_route_connected(
+        self, target_name: str, client: Client | None, action: str
+    ) -> None:
+        """Reconnect a managed route before an explicit helper dispatch.
+
+        Detach/cancel are explicit operator/client actions on durable jobs and
+        must work after a gateway restart with auto-connect disabled. Opening
+        the route performs no submission, container start or mount change.
+        Background observation deliberately does not call this helper; it
+        reports ``route_not_connected`` and waits for a route action/reconnect.
+        """
+        target = self.config.targets.get(target_name)
+        if target is None or not self._route_only_slurm_target(target):
+            return
+        runtime = self.runtimes.get(target_name)
+        if runtime is not None and self._target_connected_live(target, runtime):
+            return
+        token = None
+        if client is not None:
+            token = self._operation_client.set(client)
+        try:
+            try:
+                await self.open_target(target_name, client=client)
+            except InteractiveAuthRequired as exc:
+                factor = " --2fa" if getattr(target, "interactive_auth", False) else ""
+                raise PolicyError(
+                    "route_not_connected",
+                    f"target {target_name!r}: {action} requires a connected "
+                    f"route; run 'target-open {target_name}{factor}' first",
+                ) from exc
+            except (TunnelError, SSHError, HostKeyError) as exc:
+                factor = " --2fa" if getattr(target, "interactive_auth", False) else ""
+                raise PolicyError(
+                    "route_not_connected",
+                    f"target {target_name!r}: route reconnect failed for "
+                    f"{action} ({type(exc).__name__}); run 'target-open "
+                    f"{target_name}{factor}' first",
+                ) from exc
+        finally:
+            if token is not None:
+                self._operation_client.reset(token)
+        runtime = self.runtimes.get(target_name)
+        if runtime is None or not self._target_connected_live(target, runtime):
+            raise PolicyError(
+                "route_not_connected",
+                f"target {target_name!r}: route is not connected; run "
+                f"'target-open {target_name}' first",
+            )
+
+    @staticmethod
+    def _managed_outcome_error(
+        operation: str,
+        target_name: str,
+        outcome: Any,
+    ) -> Exception:
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if code == "route_not_connected":
+            return PolicyError(
+                "route_not_connected",
+                f"target {target_name!r}: route is not connected; run "
+                f"'target-open {target_name}' first",
+            )
+        if code == "unsupported_capability" or status == "unsupported":
+            return PolicyError(
+                "unsupported",
+                f"managed {operation} is not supported by the target helper "
+                f"({code or status})",
+            )
+        return jobcore.JobError(
+            f"managed {operation} failed: {status or 'failed'}: "
+            f"{code or 'unknown'}"
+        )
 
     async def _job_route_tunnel(self, target_name: str):
         """Ensure the route is open and return its job-route tunnel, if any.
@@ -11583,6 +11692,9 @@ class Gateway:
                 text=f"job {job_id!r} is not ready (state {record.state})"
             )
         if self._record_is_managed(record):
+            await self._ensure_managed_route_connected(
+                record.target, client, "detach"
+            )
             if not await self._managed_detach_dispatch(record):
                 raise jobcore.JobError("managed detach is unavailable")
         else:
@@ -11598,6 +11710,14 @@ class Gateway:
         record = self._authorized_job(client, job_id, admin_control=True)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
+        if (
+            self._record_is_managed(record)
+            and isinstance(record.slurm_job_id, str)
+            and record.slurm_job_id
+        ):
+            await self._ensure_managed_route_connected(
+                record.target, client, "cancel"
+            )
         manager = self._ensure_jobs()
         try:
             updated = await manager.stop(record.job_id)

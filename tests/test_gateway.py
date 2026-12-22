@@ -8,6 +8,7 @@ import dataclasses
 import json
 import posixpath
 import time
+from types import SimpleNamespace
 
 import asyncssh
 import pytest
@@ -8558,3 +8559,201 @@ async def test_enrollment_rejects_invalid_resource_limits_before_mutation(
         assert resp.status == 200, await resp.text()
     finally:
         await client.close()
+
+
+async def test_detach_and_cancel_after_restart_reconnect_route_and_dispatch(
+    tmp_path,
+):
+    from test_gateway_v2 import FakeTunnel, _ready_managed_record, gateway_raw, open_gateway
+
+    env = await open_gateway(tmp_path, raw=gateway_raw(), admin=True)
+    gw = env.gw
+    transport = env.transport
+    client = await make_client(gw)
+    try:
+        detach_submit = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "detach-restart",
+            },
+        )
+        assert detach_submit.status == 200, await detach_submit.text()
+        detach_job_id = (await detach_submit.json())["job_id"]
+        _ready_managed_record(gw._ensure_jobs().store, detach_job_id)
+        cancel_submit = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "cancel-restart",
+            },
+        )
+        assert cancel_submit.status == 200, await cancel_submit.text()
+        cancel_job_id = (await cancel_submit.json())["job_id"]
+
+        # Simulate restart with auto_connect=false: runtime is disconnected and
+        # there is no live tunnel; route_opener counts explicit reconnects.
+        runtime = gw.runtimes["rosi"]
+        runtime.state = "disconnected"
+        runtime.tunnel = None
+        runtime.active_route = None
+        reconnects = {"count": 0}
+
+        async def opener(target, route, factor):
+            reconnects["count"] += 1
+            return FakeTunnel()
+
+        gw.route_opener = opener
+        detach_calls = []
+        cancel_calls = []
+
+        async def fake_detach(target, **kwargs):
+            detach_calls.append(kwargs)
+            return SimpleNamespace(status="ok", code="ok", records=())
+
+        async def fake_cancel(target, **kwargs):
+            cancel_calls.append(kwargs)
+            return SimpleNamespace(status="ok", code="ok", records=())
+
+        transport.detach_job = fake_detach
+        transport.cancel_job = fake_cancel
+
+        detached = await client.post(
+            f"/v1/jobs/{detach_job_id}/detach",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert detached.status == 200, await detached.text()
+        assert reconnects["count"] == 1
+        assert len(detach_calls) == 1
+        assert (await detached.json())["detached"] is True
+
+        runtime.state = "disconnected"
+        runtime.tunnel = None
+        runtime.active_route = None
+        cancelled = await client.post(
+            f"/v1/jobs/{cancel_job_id}/cancel",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert cancelled.status == 200, await cancelled.text()
+        assert reconnects["count"] == 2
+        assert len(cancel_calls) == 1
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_detach_and_cancel_surface_route_not_connected_and_helper_errors(
+    tmp_path,
+):
+    from test_gateway_v2 import _ready_managed_record, gateway_raw, open_gateway
+
+    raw = gateway_raw()
+    raw["clients"]["alpaka"]["access"]["rosi"]["max-jobs"] = 8
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"]["q-v100"][
+        "max-jobs"
+    ] = 8
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    gw = env.gw
+    transport = env.transport
+    client = await make_client(gw)
+    try:
+        submit = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "route-error-detach",
+            },
+        )
+        assert submit.status == 200, await submit.text()
+        detach_id = (await submit.json())["job_id"]
+        _ready_managed_record(gw._ensure_jobs().store, detach_id)
+
+        async def route_error_detach(target, **kwargs):
+            return SimpleNamespace(
+                status="unavailable",
+                code="route_not_connected",
+                records=(),
+            )
+
+        transport.detach_job = route_error_detach
+        response = await client.post(
+            f"/v1/jobs/{detach_id}/detach",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert response.status == 409, await response.text()
+        body = await response.json()
+        assert body["code"] == "route_not_connected"
+        assert "managed detach is unavailable" not in body["message"]
+
+        submit2 = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "route-error-cancel",
+            },
+        )
+        assert submit2.status == 200, await submit2.text()
+        cancel_id = (await submit2.json())["job_id"]
+
+        async def route_error_cancel(target, **kwargs):
+            return SimpleNamespace(
+                status="unavailable",
+                code="route_not_connected",
+                records=(),
+            )
+
+        transport.cancel_job = route_error_cancel
+        response2 = await client.post(
+            f"/v1/jobs/{cancel_id}/cancel",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert response2.status == 409, await response2.text()
+        body2 = await response2.json()
+        assert body2["code"] == "route_not_connected"
+        assert "unsupported_capability" not in body2["message"]
+
+        # A distinct real helper failure is surfaced in the message rather
+        # than collapsed to the generic capability-unavailable message.
+        submit3 = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "helper-error-detach",
+            },
+        )
+        assert submit3.status == 200, await submit3.text()
+        detach3 = (await submit3.json())["job_id"]
+        _ready_managed_record(gw._ensure_jobs().store, detach3)
+
+        async def helper_error_detach(target, **kwargs):
+            return SimpleNamespace(
+                status="rejected", code="relay_state_missing", records=()
+            )
+
+        transport.detach_job = helper_error_detach
+        response3 = await client.post(
+            f"/v1/jobs/{detach3}/detach",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert response3.status == 400, await response3.text()
+        body3 = await response3.json()
+        assert "relay_state_missing" in body3["message"]
+        assert "managed detach is unavailable" not in body3["message"]
+    finally:
+        await client.close()
+        await gw.stop()

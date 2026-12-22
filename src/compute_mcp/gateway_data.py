@@ -1387,7 +1387,10 @@ def audit_data_event(
     **extra: Any,
 ) -> None:
     payload: dict[str, Any] = {
-        "event": "slurm_audit",
+        # Internal coordinator/activation events are distinct from the
+        # token-authenticated HTTP ``slurm_audit`` contract (which always has
+        # a token principal and http_status).
+        "event": "data_activation_audit",
         "correlation_id": "corr-" + uuid.uuid4().hex,
         "principal": actor,
         "target": target,
@@ -1402,7 +1405,7 @@ def audit_data_event(
             continue
         payload[key] = value
     log.info(
-        "slurm_audit %s",
+        "data_activation_audit %s",
         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str),
     )
 

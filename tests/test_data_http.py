@@ -1550,6 +1550,94 @@ async def test_data_audit_entries_exclude_tokens(tmp_path, caplog):
         assert "slurm_audit" in text
         assert "tok-alice" not in text and "tok-admin" not in text
         assert rid in text
+        audit_payloads = []
+        for record in caplog.records:
+            message = record.getMessage()
+            if message.startswith("slurm_audit "):
+                audit_payloads.append(json.loads(message.split(" ", 1)[1]))
+        assert audit_payloads
+        http_events = [
+            payload
+            for payload in audit_payloads
+            if payload.get("operation") in ("data-request", "data-approve")
+        ]
+        assert http_events
+        for payload in http_events:
+            assert payload["event"] == "slurm_audit"
+            assert payload["principal"] in ("alice", "admin")
+            assert payload["http_status"] == 200
+            assert payload.get("principal") != "gateway"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_internal_activation_audit_uses_distinct_event_and_http_audit_intact(
+    tmp_path, caplog
+):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/audit-activation", access="ro"
+        )
+        handle = grant["handle"]
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "audit-activation",
+                "data_handles": [handle],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "audit-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        results = await gw.process_data_activations_once()
+        assert results and results[0]["outcome"] == "activated"
+
+        activation_payloads = []
+        slurm_payloads = []
+        for item in caplog.records:
+            message = item.getMessage()
+            if message.startswith("data_activation_audit "):
+                activation_payloads.append(json.loads(message.split(" ", 1)[1]))
+            elif message.startswith("slurm_audit "):
+                slurm_payloads.append(json.loads(message.split(" ", 1)[1]))
+        assert activation_payloads
+        event = activation_payloads[-1]
+        assert event["event"] == "data_activation_audit"
+        assert event["principal"] == "gateway"
+        assert event["target"] == "site"
+        assert event["operation"] == "data-activation"
+        assert event["job_id"] == job_id
+        assert "allowed" in event
+        # No internal event masquerades as the HTTP slurm_audit contract.
+        assert not any(
+            payload.get("event") == "slurm_audit"
+            and payload.get("principal") == "gateway"
+            for payload in slurm_payloads
+        )
+        assert any(
+            payload.get("event") == "slurm_audit"
+            and payload.get("principal") == "alice"
+            and payload.get("http_status") == 200
+            and payload.get("operation") == "sbatch"
+            for payload in slurm_payloads
+        )
     finally:
         await close_gateway(gw, client)
 
