@@ -4846,6 +4846,76 @@ async def test_route_loss_interactive_fails_closed(monkeypatch):
     assert scheduled == []
 
 
+async def test_watch_tunnels_survives_scan_error(monkeypatch):
+    import compute_mcp.gateway as gateway_module
+
+    gw = make_gateway()
+    monkeypatch.setattr(gateway_module, "RECOVERY_POLL_SECONDS", 0)
+    scans = 0
+
+    async def flaky_scan():
+        nonlocal scans
+        scans += 1
+        if scans == 1:
+            raise KeyError("hal")
+        if scans >= 2:
+            gw._stopping = True
+
+    monkeypatch.setattr(gw, "_recover_tunnels_once", flaky_scan)
+    await asyncio.wait_for(gw._watch_tunnels(), timeout=5.0)
+    assert scans >= 2
+
+
+async def test_handle_loss_returns_when_runtime_removed_while_waiting_for_lock(
+    monkeypatch,
+):
+    gw, _ = _non_interactive_tunnel_gateway()
+    disconnected = []
+
+    async def fake_disconnect(name):
+        disconnected.append(name)
+
+    monkeypatch.setattr(gw.backend, "disconnect", fake_disconnect)
+    lock = gw._lock("hal")
+    await lock.acquire()
+    try:
+        task = asyncio.create_task(
+            gw._handle_loss("hal", "tunnel connection closed")
+        )
+        await asyncio.sleep(0)
+        assert not task.done()
+        gw.runtimes.pop("hal")
+        lock.release()
+    finally:
+        if lock.locked():
+            lock.release()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert disconnected == []
+
+
+async def test_stop_continues_after_failed_watch_task(monkeypatch):
+    gw = make_gateway()
+    stopped = []
+
+    async def fake_stop_target(name):
+        stopped.append(name)
+        return {"state": "disconnected"}
+
+    async def fail_watch():
+        raise KeyError("hal")
+
+    monkeypatch.setattr(gw, "stop_target", fake_stop_target)
+    monkeypatch.setattr(gw.sessions, "stop", _async_noop)
+    monkeypatch.setattr(gw.backend, "close_all", _async_noop)
+    task = asyncio.create_task(fail_watch())
+    gw._watch_task = task
+    with pytest.raises(KeyError):
+        await task
+    assert task.done()
+    await asyncio.wait_for(gw.stop(), timeout=5.0)
+    assert sorted(stopped) == ["gpu03", "hal"]
+
+
 async def _async_noop(*a, **k):
     return None
 
