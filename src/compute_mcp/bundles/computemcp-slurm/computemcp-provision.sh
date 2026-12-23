@@ -810,6 +810,7 @@ suffix = "/queues/%s/environments/%s" % (queue, environment)
 if not home_base.endswith(suffix):
     fail("home base does not match the deployment identity")
 target_root = home_base[: -len(suffix)]
+safe(target_root, "target home root")
 expected_root = target_root + "/workspaces"
 if workspace_scope == "shared":
     expected = expected_root + "/shared"
@@ -835,15 +836,36 @@ if host_home:
     if overlaps(workspace_dir, host_home):
         fail("workspace overlaps the host home")
 
-# Create the leaf with no-symlink checks below the already-validated target
-# root; never delete or recursively change existing content.
+# Create the target root and leaf with no-symlink checks; never delete or
+# recursively change existing content.  A fresh v2 target has no home root
+# until the first workspace prepare, so create missing target-root components
+# without following symlinks (matching container.sh ensure_safe_dir).  An
+# existing target root keeps the historical lstat check below it.
 current = target_root
 try:
-    st = os.lstat(current)
+    os.lstat(current)
 except FileNotFoundError:
-    fail("target home root is missing")
-if os.path.islink(current) or not os.path.isdir(current):
-    fail("target home root is not a directory")
+    current = "/"
+    for part in target_root.split("/")[1:]:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            fail("refusing symlink in target home root: " + current)
+        try:
+            os.mkdir(current, 0o700)
+        except FileExistsError:
+            if os.path.islink(current) or not os.path.isdir(current):
+                fail("target home root path component is not a directory: " + current)
+        except OSError:
+            fail("cannot create target home root: " + current)
+    try:
+        os.chmod(target_root, 0o700)
+    except OSError:
+        fail("cannot set target home permissions: " + target_root)
+except OSError:
+    fail("cannot inspect target home root: " + current)
+else:
+    if os.path.islink(current) or not os.path.isdir(current):
+        fail("target home root is not a directory")
 if workspace_scope == "shared":
     rel = ["workspaces", "shared"]
 else:
