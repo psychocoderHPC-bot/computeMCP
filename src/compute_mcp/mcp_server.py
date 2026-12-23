@@ -162,6 +162,15 @@ class GatewayRequestError(RuntimeError):
         )
 
 
+_CLIENT_TIMEOUT_MESSAGE = (
+    "gateway request timed out: client-side timeout expired"
+)
+
+
+class GatewayClientTimeoutError(RuntimeError):
+    """Client-side HTTP deadline expired before the gateway responded."""
+
+
 class GatewayToolError(ToolError):
     """Stable structured error surfaced by the new Slurm MCP tools."""
 
@@ -302,6 +311,12 @@ def _model_value_to_wire(value: object) -> object:
 
 
 def _gateway_tool_error_from_exception(exc: BaseException) -> GatewayToolError:
+    if isinstance(exc, GatewayClientTimeoutError):
+        return GatewayToolError("gateway_unavailable", str(exc))
+    if isinstance(exc, asyncio.TimeoutError):
+        return GatewayToolError(
+            "gateway_unavailable", _CLIENT_TIMEOUT_MESSAGE
+        )
     if isinstance(exc, GatewayRequestError):
         payload = parse_gateway_error_payload(exc.status, exc.text)
         return _gateway_tool_error_from_payload(
@@ -318,6 +333,17 @@ def _gateway_tool_error_from_exception(exc: BaseException) -> GatewayToolError:
     return GatewayToolError("gateway_unavailable", "gateway request failed")
 
 
+def _local_tool_error(exc: BaseException) -> GatewayToolError:
+    """Translate a local validation or filesystem failure into a tool error."""
+    if isinstance(exc, OSError):
+        message = f"local file operation failed: {exc}"
+    else:
+        message = str(exc) or "invalid local path"
+    if len(message) > 500:
+        message = message[:497] + "..."
+    return GatewayToolError("invalid_request", message)
+
+
 async def _request_structured(
     client: Any,
     method: str,
@@ -331,6 +357,8 @@ async def _request_structured(
         return await client.request(
             method, path, json=json, params=params, timeout=timeout
         )
+    except asyncio.TimeoutError as exc:
+        raise _gateway_tool_error_from_exception(exc) from None
     except RuntimeError as exc:
         raise _gateway_tool_error_from_exception(exc) from None
 
@@ -355,6 +383,8 @@ async def _job_request_structured(
         return await client.job_request(
             method, path, json=json, params=params, timeout=timeout
         )
+    except asyncio.TimeoutError as exc:
+        raise _gateway_tool_error_from_exception(exc) from None
     except RuntimeError as exc:
         if str(exc) == JOB_NOT_FOUND_TEXT:
             raise GatewayToolError("not_found", JOB_NOT_FOUND_TEXT) from None
@@ -425,9 +455,18 @@ class GatewayClient:
                     )
                 if not text:
                     return {}
-                return _json.loads(text)
+                try:
+                    return _json.loads(text)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        "gateway request failed: invalid JSON response"
+                    ) from exc
         except aiohttp.ClientError as exc:
             raise RuntimeError(f"gateway request failed: {exc}") from exc
+        except asyncio.TimeoutError as exc:
+            raise GatewayClientTimeoutError(
+                _CLIENT_TIMEOUT_MESSAGE
+            ) from exc
 
     async def job_request(
         self,
@@ -497,7 +536,14 @@ class GatewayClient:
                     )
         except aiohttp.ClientError as exc:
             raise RuntimeError(f"gateway upload failed: {exc}") from exc
-        return _json.loads(text) if text else {}
+        if not text:
+            return {}
+        try:
+            return _json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError(
+                "gateway upload failed: invalid JSON response"
+            ) from exc
 
     async def upload_tar(
         self,
@@ -556,7 +602,14 @@ class GatewayClient:
                     await close()
                 except Exception:
                     pass
-        return _json.loads(text) if text else {}
+        if not text:
+            return {}
+        try:
+            return _json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError(
+                "gateway upload failed: invalid JSON response"
+            ) from exc
 
     async def download(
         self,
@@ -571,19 +624,23 @@ class GatewayClient:
         if job_id is not None:
             params["job_id"] = job_id
         session = await self.session()
-        async with session.get(
-            f"{self.base_url}/v1/files/read", params=params
-        ) as response:
-            if response.status >= 400:
-                text = await response.text()
-                raise RuntimeError(
-                    f"gateway download failed with {response.status}: {text[:500]}"
-                )
-            written = 0
-            async for chunk in response.content.iter_chunked(262144):
-                sink.write(chunk)
-                written += len(chunk)
-            sink.flush()
+        try:
+            async with session.get(
+                f"{self.base_url}/v1/files/read", params=params
+            ) as response:
+                if response.status >= 400:
+                    text = await response.text()
+                    raise RuntimeError(
+                        f"gateway download failed with {response.status}: "
+                        f"{text[:500]}"
+                    )
+                written = 0
+                async for chunk in response.content.iter_chunked(262144):
+                    sink.write(chunk)
+                    written += len(chunk)
+                sink.flush()
+        except aiohttp.ClientError as exc:
+            raise RuntimeError(f"gateway download failed: {exc}") from exc
         return {"path": remote_path, "written": written}
 
 
@@ -998,7 +1055,9 @@ def build_server(client: GatewayClient) -> MCPServer:
             if parsed.detail != "full"
             else None
         )
-        return await client.request("GET", "/v1/targets", params=params)
+        return await _request_structured(
+            client, "GET", "/v1/targets", params=params
+        )
 
     @mcp.tool()
     async def computeMCP_status(target: str) -> dict:
@@ -1046,7 +1105,9 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_status",
         )
         selector = urllib.parse.quote(request.target, safe="")
-        return await client.request("GET", f"/v1/targets/{selector}")
+        return await _request_structured(
+            client, "GET", f"/v1/targets/{selector}"
+        )
 
     @mcp.tool()
     async def computeMCP_exec(
@@ -1107,7 +1168,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             payload["env"] = request.env
         if request.stdin is not None:
             payload["stdin"] = request.stdin
-        return await client.request(
+        return await _request_structured(
+            client,
             "POST",
             "/v1/exec",
             json=payload,
@@ -1899,7 +1961,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
         target_v = request.target
         params = {"target": target_v} if target_v is not None else None
-        return await client.request("GET", "/v1/jobs", params=params)
+        return await _request_structured(
+            client, "GET", "/v1/jobs", params=params
+        )
 
     @mcp.tool()
     async def computeMCP_job_status(job_id: str) -> dict:
@@ -2018,7 +2082,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         }
         if request.job_id is not None:
             body["job_id"] = request.job_id
-        return await client.request("POST", "/v1/sessions", json=body)
+        return await _request_structured(
+            client, "POST", "/v1/sessions", json=body
+        )
 
     @mcp.tool()
     async def computeMCP_session_write(
@@ -2038,8 +2104,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         if request.job_id is not None:
             body["job_id"] = request.job_id
         segment = urllib.parse.quote(request.session_id, safe="")
-        return await client.request(
-            "POST", f"/v1/sessions/{segment}/write", json=body
+        return await _request_structured(
+            client, "POST", f"/v1/sessions/{segment}/write", json=body
         )
 
     @mcp.tool()
@@ -2095,7 +2161,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         if request.job_id is not None:
             body["job_id"] = request.job_id
         segment = urllib.parse.quote(request.session_id, safe="")
-        return await client.request(
+        return await _request_structured(
+            client,
             "POST",
             f"/v1/sessions/{segment}/read",
             json=body,
@@ -2123,8 +2190,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         if request.job_id is not None:
             body["job_id"] = request.job_id
         segment = urllib.parse.quote(request.session_id, safe="")
-        return await client.request(
-            "POST", f"/v1/sessions/{segment}/resize", json=body
+        return await _request_structured(
+            client, "POST", f"/v1/sessions/{segment}/resize", json=body
         )
 
     @mcp.tool()
@@ -2149,8 +2216,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             else None
         )
         segment = urllib.parse.quote(request.session_id, safe="")
-        return await client.request(
-            "DELETE", f"/v1/sessions/{segment}", params=params
+        return await _request_structured(
+            client, "DELETE", f"/v1/sessions/{segment}", params=params
         )
 
     @mcp.tool()
@@ -2168,8 +2235,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             params["target"] = request.target
         if request.job_id is not None:
             params["job_id"] = request.job_id
-        return await client.request(
-            "GET", "/v1/sessions", params=params or None
+        return await _request_structured(
+            client, "GET", "/v1/sessions", params=params or None
         )
 
     @mcp.tool()
@@ -2361,27 +2428,27 @@ def build_server(client: GatewayClient) -> MCPServer:
             _take_call_arguments(),
             "computeMCP_file_upload",
         )
-        if not os.path.exists(request.local_path):
-            raise ValueError(f"local path not found: {request.local_path}")
-        if request.recursive and os.path.isdir(request.local_path):
-            return await _upload_tree(
-                client,
-                request.target,
-                request.local_path,
-                request.remote_path,
-                append=request.append,
-                parents=request.parents,
-                overwrite=False,
-                skip_existing=False,
-                max_files=0,
-                include=[],
-                exclude=[],
-                job_id=request.job_id,
-            )
-        if not os.path.isfile(request.local_path):
-            raise ValueError(f"not a regular file: {request.local_path}")
-        length = os.path.getsize(request.local_path)
         try:
+            if not os.path.exists(request.local_path):
+                raise ValueError(f"local path not found: {request.local_path}")
+            if request.recursive and os.path.isdir(request.local_path):
+                return await _upload_tree(
+                    client,
+                    request.target,
+                    request.local_path,
+                    request.remote_path,
+                    append=request.append,
+                    parents=request.parents,
+                    overwrite=False,
+                    skip_existing=False,
+                    max_files=0,
+                    include=[],
+                    exclude=[],
+                    job_id=request.job_id,
+                )
+            if not os.path.isfile(request.local_path):
+                raise ValueError(f"not a regular file: {request.local_path}")
+            length = os.path.getsize(request.local_path)
             with open(request.local_path, "rb") as handle:
                 return await client.upload(
                     request.target,
@@ -2394,6 +2461,8 @@ def build_server(client: GatewayClient) -> MCPServer:
                 )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
+        except (OSError, ValueError) as exc:
+            raise _local_tool_error(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_upload_tar(
@@ -2430,6 +2499,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             raise GatewayToolError("invalid_request", str(exc)) from None
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
+        except OSError as exc:
+            raise _local_tool_error(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_upload_tree(
@@ -2460,24 +2531,29 @@ def build_server(client: GatewayClient) -> MCPServer:
             _take_call_arguments(),
             "computeMCP_file_upload_tree",
         )
-        if not os.path.isdir(request.local_path):
-            raise ValueError(
-                f"local directory not found: {request.local_path}"
+        try:
+            if not os.path.isdir(request.local_path):
+                raise ValueError(
+                    f"local directory not found: {request.local_path}"
+                )
+            return await _upload_tree(
+                client,
+                request.target,
+                request.local_path,
+                request.remote_path,
+                append=False,
+                parents=request.parents,
+                overwrite=request.overwrite,
+                skip_existing=request.skip_existing,
+                max_files=request.max_files,
+                include=request.include or [],
+                exclude=request.exclude or [],
+                job_id=request.job_id,
             )
-        return await _upload_tree(
-            client,
-            request.target,
-            request.local_path,
-            request.remote_path,
-            append=False,
-            parents=request.parents,
-            overwrite=request.overwrite,
-            skip_existing=request.skip_existing,
-            max_files=request.max_files,
-            include=request.include or [],
-            exclude=request.exclude or [],
-            job_id=request.job_id,
-        )
+        except RuntimeError as exc:
+            raise _gateway_tool_error_from_exception(exc) from None
+        except (OSError, ValueError) as exc:
+            raise _local_tool_error(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_download(
@@ -2496,19 +2572,19 @@ def build_server(client: GatewayClient) -> MCPServer:
             _take_call_arguments(),
             "computeMCP_file_download",
         )
-        if request.recursive:
-            return await _download_tree(
-                client,
-                request.target,
-                request.remote_path,
-                request.local_path,
-                request.job_id,
-            )
-        os.makedirs(
-            os.path.dirname(os.path.abspath(request.local_path)),
-            exist_ok=True,
-        )
         try:
+            if request.recursive:
+                return await _download_tree(
+                    client,
+                    request.target,
+                    request.remote_path,
+                    request.local_path,
+                    request.job_id,
+                )
+            os.makedirs(
+                os.path.dirname(os.path.abspath(request.local_path)),
+                exist_ok=True,
+            )
             with open(request.local_path, "wb") as handle:
                 return await client.download(
                     request.target,
@@ -2518,6 +2594,8 @@ def build_server(client: GatewayClient) -> MCPServer:
                 )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
+        except (OSError, ValueError) as exc:
+            raise _local_tool_error(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_chmod(
