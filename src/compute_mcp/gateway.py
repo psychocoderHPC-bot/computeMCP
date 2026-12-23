@@ -16099,6 +16099,7 @@ def _is_new_structured_route(request: web.Request) -> bool:
             "cancel",
             "detach",
             "release",
+            "logs",
         ):
             return True
         try:
