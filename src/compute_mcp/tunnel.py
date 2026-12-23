@@ -234,19 +234,26 @@ def _ssh_match_matches(
     alias: str,
     state: dict,
     local_user: str | None,
-) -> bool:
-    """Evaluate the ``Match`` criteria used to scope config directives."""
+) -> tuple[bool, bool]:
+    """Evaluate the ``Match`` criteria used to scope config directives.
+
+    Returns ``(matched, exec_dependent)``.  ``exec_dependent`` is true when
+    the match relied on conservatively treating ``Match exec`` as true.
+    """
     if not tokens:
-        return False
+        return False, False
     # ``Match user`` sees the user known at this point in config parsing,
-    # initially OpenSSH's implicit local-account default.
-    current_user = local_user
+    # initially OpenSSH's implicit local-account default and updated by the
+    # first active ``User`` directive seen so far.
+    current_user = state.get("user", local_user)
+    exec_dependent = False
     index = 0
     while index < len(tokens):
         raw_keyword = tokens[index]
         index += 1
         negated = raw_keyword.startswith("!")
         keyword = raw_keyword[1:].lower() if negated else raw_keyword.lower()
+        criterion_exec = False
         if keyword == "all":
             condition = True
         elif keyword == "canonical":
@@ -255,16 +262,17 @@ def _ssh_match_matches(
             condition = True
         elif keyword == "exec":
             if index >= len(tokens):
-                return False
+                return False, False
             index += 1
             # ``ssh -G`` already evaluated Match exec.  Re-running it here
             # would repeat side effects and block the event loop.  Treat the
             # criterion as potentially matching so an explicit User inside the
             # block is preserved instead of being cleared.
-            continue
+            condition = True
+            criterion_exec = True
         else:
             if index >= len(tokens):
-                return False
+                return False, False
             argument = tokens[index]
             index += 1
             if keyword == "host":
@@ -288,8 +296,10 @@ def _ssh_match_matches(
         if negated:
             condition = not condition
         if not condition:
-            return False
-    return True
+            return False, False
+        if criterion_exec:
+            exec_dependent = True
+    return True, exec_dependent
 
 
 def _scan_ssh_config_file(
@@ -298,8 +308,12 @@ def _scan_ssh_config_file(
     state: dict,
     local_user: str | None,
     stack: set[str],
+    directive: str,
+    *,
+    expected: str | None = None,
+    uncertain: bool = False,
 ) -> bool:
-    """Whether an active ``User`` directive exists for ``alias`` in ``path``."""
+    """Whether an active ``directive`` exists for ``alias`` in ``path``."""
     try:
         real_path = os.path.realpath(path)
         if real_path in stack:
@@ -308,9 +322,11 @@ def _scan_ssh_config_file(
             lines = handle.readlines()
     except OSError:
         return False
+    config_dir = os.path.dirname(os.path.abspath(path))
     stack.add(real_path)
     try:
         active = True
+        active_uncertain = uncertain
         for raw_line in lines:
             line = _strip_ssh_comment(raw_line).strip()
             if not line:
@@ -326,20 +342,30 @@ def _scan_ssh_config_file(
                 for pattern in arguments:
                     expanded = os.path.expanduser(pattern)
                     if not os.path.isabs(expanded):
-                        expanded = os.path.join(
-                            os.path.expanduser("~/.ssh"), expanded
-                        )
+                        expanded = os.path.join(config_dir, expanded)
                     for include_path in sorted(glob.glob(expanded)):
                         if _scan_ssh_config_file(
-                            include_path, alias, state, local_user, stack
+                            include_path,
+                            alias,
+                            state,
+                            local_user,
+                            stack,
+                            directive,
+                            expected=expected,
+                            uncertain=active_uncertain,
                         ):
                             return True
                 continue
             if keyword == "host":
-                active = _ssh_patterns_match(alias, arguments)
+                # OpenSSH host patterns are case-insensitive; Match user and
+                # Match localuser remain case-sensitive.
+                active = _ssh_patterns_match(
+                    alias, arguments, case_sensitive=False
+                )
+                active_uncertain = False
                 continue
             if keyword == "match":
-                active = _ssh_match_matches(
+                active, active_uncertain = _ssh_match_matches(
                     arguments, alias, state, local_user
                 )
                 continue
@@ -362,6 +388,22 @@ def _scan_ssh_config_file(
                 )
                 state["canonicalize_set"] = True
             elif keyword == "user" and arguments:
+                if not state["user_set"]:
+                    state["user"] = arguments[0]
+                    state["user_set"] = True
+                if directive == "user":
+                    return True
+            elif keyword == directive and arguments:
+                if expected is not None and arguments[0] != expected:
+                    continue
+                # Never let an uncertain Match exec block make the implicit
+                # OpenSSH agent default look explicitly configured.
+                if (
+                    directive == "identityagent"
+                    and arguments[0] == "SSH_AUTH_SOCK"
+                    and active_uncertain
+                ):
+                    continue
                 return True
         return False
     finally:
@@ -378,8 +420,14 @@ def _ssh_config_paths(ssh: SSHConfig) -> list[str]:
     ]
 
 
-def _ssh_config_sets_user(alias: str, ssh: SSHConfig) -> bool:
-    """Whether the effective SSH config explicitly sets ``User`` for alias."""
+def _ssh_config_sets_directive(
+    alias: str,
+    ssh: SSHConfig,
+    directive: str,
+    *,
+    expected: str | None = None,
+) -> bool:
+    """Whether the effective SSH config explicitly sets ``directive`` for alias."""
     local_user = _default_ssh_user()
     state = {
         "hostname": alias,
@@ -388,12 +436,36 @@ def _ssh_config_sets_user(alias: str, ssh: SSHConfig) -> bool:
         "port_set": False,
         "canonicalize_hostname": False,
         "canonicalize_set": False,
+        "user": local_user,
+        "user_set": False,
     }
     stack: set[str] = set()
     for path in _ssh_config_paths(ssh):
-        if _scan_ssh_config_file(path, alias, state, local_user, stack):
+        if _scan_ssh_config_file(
+            path,
+            alias,
+            state,
+            local_user,
+            stack,
+            directive,
+            expected=expected,
+        ):
             return True
     return False
+
+
+def _ssh_config_sets_user(alias: str, ssh: SSHConfig) -> bool:
+    """Whether the effective SSH config explicitly sets ``User`` for alias."""
+    return _ssh_config_sets_directive(alias, ssh, "user")
+
+
+def _ssh_config_sets_identity_agent(
+    alias: str, ssh: SSHConfig, expected: str = "SSH_AUTH_SOCK"
+) -> bool:
+    """Whether the effective SSH config explicitly sets ``IdentityAgent``."""
+    return _ssh_config_sets_directive(
+        alias, ssh, "identityagent", expected=expected
+    )
 
 
 def _split_jump(token: str) -> tuple[str | None, str, int | None]:
@@ -585,6 +657,17 @@ async def _resolve_route(
                 explicit_user = _ssh_config_sets_user(alias, ssh)
         if not explicit_user:
             user = None
+
+    # OpenSSH always emits ``identityagent SSH_AUTH_SOCK`` in ``ssh -G``
+    # output, even when no ``IdentityAgent`` is configured.  Keep that
+    # implicit default out of the route info so ``_dial_hop`` can apply the
+    # configured target ``agent_path`` (including ``"none"``); an explicit
+    # alias ``IdentityAgent`` still wins, even when it selects the default
+    # agent socket name.
+    if agent_path == "SSH_AUTH_SOCK" and not _ssh_config_sets_identity_agent(
+        alias, ssh, agent_path
+    ):
+        agent_path = None
 
     jumps: list[dict] = []
     for token in proxyjump.split(","):
