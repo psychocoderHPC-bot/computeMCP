@@ -163,6 +163,24 @@ if [ -z "${HOME:-}" ] || [ -z "${USER:-}" ] || [ -z "${LOGNAME:-}" ]; then
     unset _PASSWD_ENTRY
 fi
 
+mkdir -p "$STATE"
+exec 8>"$STATE/job-run.lock"
+flock -n 8 || { echo 'Another job is already using this state directory.' >&2; exit 1; }
+
+# Fence per-attempt runtime publication to THIS allocation attempt.  Slurm
+# requeue/preemption re-runs this batch script on the same per-job state
+# directory; a ready node or container port/endpoint left by the previous
+# (dead) attempt must never make observe/attach report the old node or dial
+# the old port after the new attempt starts.  Run this before the compute
+# provision hook so no stale publication survives while the hook runs.
+rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
+for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
+    "$STATE"/container.endpoint.tmp.*; do
+    [ -e "$_STALE_FILE" ] || continue
+    rm -f -- "$_STALE_FILE"
+done
+unset _STALE_FILE
+
 # Apply the provision hook again on the compute node: a login-node ``module
 # load`` / ``source`` does not propagate into the allocation.  For canonical
 # queue-local environments the compute hook is the separate, independently
@@ -186,23 +204,6 @@ if [ -n "$COMPUTE_HOOK" ]; then
         eval "$LINE"
     done <<< "$COMPUTE_HOOK"
 fi
-
-mkdir -p "$STATE"
-exec 8>"$STATE/job-run.lock"
-flock -n 8 || { echo 'Another job is already using this state directory.' >&2; exit 1; }
-
-# Fence per-attempt runtime publication to THIS allocation attempt.  Slurm
-# requeue/preemption re-runs this batch script on the same per-job state
-# directory; a ready node or container port/endpoint left by the previous
-# (dead) attempt must never make observe/attach report the old node or dial
-# the old port after the new attempt starts.
-rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
-for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
-    "$STATE"/container.endpoint.tmp.*; do
-    [ -e "$_STALE_FILE" ] || continue
-    rm -f -- "$_STALE_FILE"
-done
-unset _STALE_FILE
 
 # Per-job readiness marker.  The batch job owns one state directory, so the
 # name need not carry the Slurm id (and must not collide across co-located jobs).
