@@ -11,6 +11,7 @@ Apptainer installation, network access or real dataset is required.
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -195,6 +196,37 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+class _BannerServer:
+    """Minimal SSH banner listener for the Apptainer start readiness probe."""
+
+    def __init__(self, port: int) -> None:
+        self._stop = threading.Event()
+        self._sock = socket.socket()
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", port))
+        self._sock.listen(4)
+        self._sock.settimeout(0.2)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                with contextlib.suppress(OSError):
+                    conn.sendall(b"SSH-2.0-computemcp-test\r\n")
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._thread.join(timeout=2)
 
 
 # ---------------------------------------------------------------------------
@@ -2229,6 +2261,177 @@ def test_apptainer_data_mount_dirs_cleanup_on_stop_and_between_jobs(tmp_path):
         timeout=30,
     )
     assert stop_empty.returncode == 0, stop_empty.stderr
+
+
+def test_apptainer_shared_sandbox_cleanup_preserves_live_job_mountpoint(
+    tmp_path,
+):
+    source_interactive = tmp_path / "bigdata-source"
+    source_b = tmp_path / "job-b-source"
+    source_c = tmp_path / "job-c-source"
+    for source in (source_interactive, source_b, source_c):
+        source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+
+    interactive_state = tmp_path / "runtime" / "state-interactive"
+    interactive_state.mkdir(mode=0o700)
+    interactive_plan = _write_plan(
+        tmp_path / "plan-interactive.json",
+        _plan(_mount(1, source_interactive, "/bigdata", "ro")),
+    )
+    port = _free_port()
+    banners: list[_BannerServer] = []
+    interactive_env = dict(env)
+    interactive_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(interactive_plan),
+            "COMPUTEMCP_CONTAINER_PORT": str(port),
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "3",
+            "COMPUTEMCP_JOB_ID": "interactive-build",
+            "COMPUTEMCP_STATE_DIR": str(interactive_state),
+        }
+    )
+    try:
+        started_proc = subprocess.Popen(
+            ["bash", str(CONTAINER), "start"],
+            env=interactive_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # The start helper rejects an occupied port before invoking the runtime;
+        # start the banner only after the fake runtime reports instance start.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if log.exists() and '"instance", "start"' in log.read_text(
+                encoding="utf-8"
+            ):
+                banners.append(_BannerServer(port))
+                break
+            if started_proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        started_out, started_err = started_proc.communicate(timeout=30)
+        assert started_proc.returncode == 0, (started_out, started_err)
+    finally:
+        for banner in banners:
+            banner.close()
+    live_mount = sandbox / "bigdata"
+    assert live_mount.is_dir()
+    assert sidecar.is_file()
+
+    def headless_env(job_id: str, state: Path, plan: Path) -> dict[str, str]:
+        state.mkdir(mode=0o700)
+        _write_headless_spec(state, "/home/ubuntu")
+        result = dict(env)
+        result.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+                "COMPUTEMCP_DATA_PLAN_FILE": str(plan),
+                "COMPUTEMCP_RUN_MODE": "headless",
+                "COMPUTEMCP_JOB_KIND": "private",
+                "COMPUTEMCP_JOB_ID": job_id,
+                "COMPUTEMCP_STATE_DIR": str(state),
+            }
+        )
+        return result
+
+    job_b_state = tmp_path / "runtime" / "state-job-b"
+    job_b_plan = _write_plan(
+        tmp_path / "plan-job-b.json",
+        _plan(_mount(1, source_b, "/mnt/job-b/input", "ro")),
+    )
+    job_b_env = headless_env("headless-b", job_b_state, job_b_plan)
+    run_b = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=job_b_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_b.returncode == 0, run_b.stderr
+    # The running interactive container still mounts /bigdata.
+    assert live_mount.is_dir()
+    job_b_mount = sandbox / "mnt" / "job-b" / "input"
+    assert job_b_mount.is_dir()
+    stop_b = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=job_b_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_b.returncode == 0, stop_b.stderr
+    assert not job_b_mount.exists()
+    assert not (sandbox / "mnt").exists()
+    assert live_mount.is_dir()
+    assert sidecar.is_file()
+
+    # Sequential headless reuse of the same sandbox, including a job that
+    # mounts the live job's destination: the reference keeps the directory
+    # until the interactive job exits.  Model a managed allocation holding the
+    # per-job state lock instead of the direct-mode liveness marker.
+    job_lock_fd = os.open(
+        interactive_state / "job-run.lock",
+        os.O_RDWR | os.O_CREAT,
+        0o600,
+    )
+    try:
+        fcntl.flock(job_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for marker in interactive_state.glob("data-mount-dirs.active.*"):
+            marker.unlink()
+        job_c_state = tmp_path / "runtime" / "state-job-c"
+        job_c_plan = _write_plan(
+            tmp_path / "plan-job-c.json",
+            _plan(_mount(1, source_c, "/bigdata", "ro")),
+        )
+        job_c_env = headless_env("headless-c", job_c_state, job_c_plan)
+        run_c = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=job_c_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert run_c.returncode == 0, run_c.stderr
+        assert live_mount.is_dir()
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        entries = {entry["path"]: entry for entry in doc["entries"]}
+        assert len(entries["bigdata"]["owners"]) == 2
+        stop_c = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=job_c_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stop_c.returncode == 0, stop_c.stderr
+        assert live_mount.is_dir()
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        entries = {entry["path"]: entry for entry in doc["entries"]}
+        assert len(entries["bigdata"]["owners"]) == 1
+
+        stopped = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=interactive_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stopped.returncode == 0, stopped.stderr
+        assert not live_mount.exists()
+        assert not sandbox.joinpath("mnt").exists()
+        assert not sidecar.exists()
+        assert not list(interactive_state.glob("data-mount-dirs.active.*"))
+        assert not list(job_b_state.glob("data-mount-dirs.active.*"))
+        assert not list(job_c_state.glob("data-mount-dirs.active.*"))
+    finally:
+        fcntl.flock(job_lock_fd, fcntl.LOCK_UN)
+        os.close(job_lock_fd)
 
 
 def test_apptainer_data_mount_cleanup_preserves_content_and_rejects_tamper(tmp_path):

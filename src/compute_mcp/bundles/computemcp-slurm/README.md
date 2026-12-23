@@ -424,16 +424,29 @@ accepted and existing non-empty directories, files and symlinks remain
 sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) bound to
 the sandbox path, deployment identity and generation, with strictly validated
 relative paths, owner/mode/size/shape checks and directory-fd `O_NOFOLLOW`
-traversal. Local `st_dev`/`st_ino` values are recorded only as metadata and
-are not compared for equality, so valid tracking state remains usable across
-NFS or different login/compute nodes. Entry-count and byte bounds are enforced
-before any directory is created, and any tracking failure rolls back all
-directories created by that prepare. Cleanup on `stop`, after a headless run,
-and before the next start/run removes tracked directories only while they are
-still empty; pre-existing directories, non-empty directories, files and
-symlinks are never removed or followed, and stale entries left by a failed or
-crashed job are cleaned at the next start/run or stop. Invalid, tampered or
-symlinked tracking state fails closed. Immutable clean SIFs are never modified:
+traversal. Each tracked entry carries per-job owner references keyed by the
+managed job id and its state directory; existing tracked destinations used by
+a new job gain that job's reference instead of being adopted or removed.
+Prepare merges into valid existing tracking state and claim existing tracked
+components along its destinations; a sibling `<sandbox>.data-mount-dirs.lock`
+(mode 0600) serializes prepare and cleanup updates. Local `st_dev`/`st_ino`
+values are recorded only as metadata and are not compared for equality, so
+valid tracking state remains usable across NFS or different login/compute
+nodes. Entry-count and byte bounds are enforced before any directory is
+created, and any tracking failure rolls back all directories created by that
+prepare. Cleanup on `stop`, after a headless run, and before the next
+start/run releases only the invoking job's references, prunes references of
+dead jobs, and removes a tracked directory only when no reference remains and
+the directory is still empty; pre-existing directories, non-empty
+directories, files and symlinks are never removed or followed. A job is live
+while its allocation holds the state `job-run.lock` or, for direct/detached
+runs without that lock, while its per-owner state marker
+`<state>/data-mount-dirs.active.<token>` exists (created by prepare and
+removed by cleanup); markers or job locks that are absent/unlocked identify
+stale entries, which are cleaned at the next start/run or stop. A live job's
+mountpoint is preserved across concurrent and sequential headless reuse of the
+same writable sandbox. Invalid, tampered or symlinked tracking state, lock
+files or liveness markers fail closed. Immutable clean SIFs are never modified:
 `--writable-tmpfs` selects Apptainer's disposable overlay, which creates
 missing bind destinations inside the overlay.
 
