@@ -381,12 +381,42 @@ def project_grant_view(
 # ---------------------------------------------------------------------------
 
 
+def _canonical_protected_control_path(
+    value: object, *, what: str
+) -> str | None:
+    """Resolve a gateway-local control path to a canonical absolute path.
+
+    Relative ``--config``/``--token-file``/state/key paths are resolved against
+    the gateway process CWD before entering protected-path validation, which
+    requires canonical absolute roots.  A resolution failure fails closed:
+    omitting the root would allow grants that may expose it, while passing the
+    unresolved value would break unrelated grants with ``data_source_invalid``.
+    """
+    if value is None:
+        return None
+    try:
+        text = os.fspath(value)
+    except TypeError:
+        return None
+    if isinstance(text, bytes) or not text:
+        return None
+    try:
+        expanded = os.path.expanduser(text)
+        return str(Path(expanded).resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        raise DataAccessError(
+            "data_source_protected",
+            f"cannot resolve protected {what} path",
+            422,
+        ) from None
+
+
 def _configured_state_root_safe(gw: Any) -> str | None:
     try:
         root = gw.state_root if gw.state_root is not None else gw._default_state_root()
-        return str(Path(root))
     except Exception:  # noqa: BLE001 - optional when gateway has no state root
         return None
+    return _canonical_protected_control_path(root, what="state root")
 
 
 def target_protected_source_paths(gw: Any, target: Any) -> list[str]:
@@ -397,12 +427,17 @@ def target_protected_source_paths(gw: Any, target: Any) -> list[str]:
         roots.add(state_root)
     config = gw.config
     for value in (config.config_path, config.token_file):
-        if isinstance(value, str) and value:
-            roots.add(str(Path(value).expanduser()))
+        resolved = _canonical_protected_control_path(
+            value, what="config or token"
+        )
+        if resolved:
+            roots.add(resolved)
     for attr in ("client_key", "client_public_key", "known_hosts"):
-        value = getattr(target, attr, None)
-        if isinstance(value, str) and value:
-            roots.add(os.path.expanduser(value))
+        resolved = _canonical_protected_control_path(
+            getattr(target, attr, None), what=attr
+        )
+        if resolved:
+            roots.add(resolved)
     container = getattr(target, "container", None)
     storage_root = (
         getattr(container, "storage_root", None)

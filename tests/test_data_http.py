@@ -2799,6 +2799,78 @@ def test_bare_symbolic_host_home_rejects_ancestor_with_disjoint_deploy(tmp_path)
         assert excinfo.value.code == "data_source_protected"
 
 
+def test_relative_control_paths_are_canonicalized_for_protection(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessError
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tokens.toml").write_text("[tokens]\n", encoding="utf-8")
+    cfg = parse_config(
+        make_raw(tmp_path),
+        config_path="config.toml",
+        token_file="tokens.toml",
+    )
+    target = replace(
+        cfg.targets["site"],
+        client_key="keys/id_client",
+        client_public_key="keys/id_client.pub",
+        known_hosts="keys/known_hosts",
+    )
+    gw = SimpleNamespace(
+        config=cfg,
+        state_root=Path("relative-state"),
+        runtimes={},
+    )
+    protected = gd.target_protected_source_paths(gw, target)
+    for relative in (
+        "config.toml",
+        "tokens.toml",
+        "keys/id_client",
+        "keys/id_client.pub",
+        "keys/known_hosts",
+        "relative-state",
+    ):
+        assert relative not in protected
+        assert str((tmp_path / relative).resolve()) in protected
+    assert gd.validate_protected_source(gw, target, "/project/input") == (
+        "/project/input"
+    )
+    with pytest.raises(DataAccessError) as excinfo:
+        gd.validate_protected_source(gw, target, str(tmp_path))
+    assert excinfo.value.code == "data_source_protected"
+
+
+def test_unresolvable_control_path_fails_closed(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessError
+
+    cfg = parse_config(
+        make_raw(tmp_path), config_path="broken/config.toml"
+    )
+    target = cfg.targets["site"]
+    gw = SimpleNamespace(
+        config=cfg, state_root=tmp_path / "state", runtimes={}
+    )
+    original_resolve = Path.resolve
+
+    def fail_broken(self, *args, **kwargs):
+        if str(self) == "broken/config.toml":
+            raise RuntimeError("symlink loop")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_broken)
+    with pytest.raises(DataAccessError) as excinfo:
+        gd.validate_protected_source(gw, target, "/project/input")
+    assert excinfo.value.code == "data_source_protected"
+
+
 async def test_preview_preset_quota_counts_schema6_data_job(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:
