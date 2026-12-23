@@ -37,8 +37,11 @@ def pytest_collection_modifyitems(config, items):
     skip = pytest.mark.skip(
         reason="live stack tests require COMPUTEMCP_LIVE_CI=1 and a provisioned stack"
     )
+    live_dir = _DIR.resolve()
     for item in items:
-        item.add_marker(skip)
+        item_path = Path(str(item.path)).resolve()
+        if live_dir in item_path.parents:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")
