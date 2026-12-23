@@ -38,6 +38,8 @@ PROCESS_CLOSE_GRACE = 0.5
 
 _ZERO_BLOCK = b"\x00" * BLOCK_SIZE
 _UNSAFE_MODE_BITS = 0o7000
+_UNSAFE_DIRECTORY_MODE_BITS = 0o4000
+_DIRECTORY_INHERITED_MODE_BITS = 0o3000
 _ALLOWED_PAX_IGNORED = frozenset(
     {"mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment", "charset"}
 )
@@ -120,9 +122,15 @@ def validate_member_path(name: str, *, kind: str = "file") -> str:
     return text
 
 
-def _validate_mode(mode: int, path: str) -> int:
+def _validate_mode(mode: int, path: str, kind: str = "file") -> int:
     if isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o7777:
         raise UnsafeTarError(f"unsafe file mode for tar member '{_display(path)}'")
+    if kind == "directory":
+        if mode & _UNSAFE_DIRECTORY_MODE_BITS:
+            raise UnsafeTarError(
+                f"unsafe file mode {mode:04o} for tar member '{_display(path)}'"
+            )
+        return mode & ~_DIRECTORY_INHERITED_MODE_BITS
     if mode & _UNSAFE_MODE_BITS:
         raise UnsafeTarError(
             f"unsafe file mode {mode:04o} for tar member '{_display(path)}'"
@@ -203,7 +211,9 @@ def scan_local_folder(local_root: str) -> list[LocalEntry]:
                 )
             if stat_module.S_ISREG(mode_bits):
                 path = validate_member_path(rel, kind="file")
-                mode = _validate_mode(stat_module.S_IMODE(mode_bits), path)
+                mode = _validate_mode(
+                    stat_module.S_IMODE(mode_bits), path, "file"
+                )
                 entries.append(
                     LocalEntry(
                         path=path,
@@ -217,7 +227,9 @@ def scan_local_folder(local_root: str) -> list[LocalEntry]:
                 continue
             if stat_module.S_ISDIR(mode_bits):
                 path = validate_member_path(rel, kind="directory")
-                mode = _validate_mode(stat_module.S_IMODE(mode_bits), path)
+                mode = _validate_mode(
+                    stat_module.S_IMODE(mode_bits), path, "directory"
+                )
                 entries.append(
                     LocalEntry(
                         path=path,
@@ -691,7 +703,7 @@ class TarStreamValidator:
             raise MalformedTarError("duplicate tar path metadata")
         if size < 0 or size > MAX_METADATA_BYTES:
             raise MalformedTarError("tar metadata too large")
-        _validate_mode(mode, "metadata")
+        _validate_mode(mode, "metadata", "file")
         out.extend(block)
         self._metadata_buffer = bytearray()
         self._metadata_kind = kind
@@ -738,7 +750,7 @@ class TarStreamValidator:
             path = validate_member_path(override, kind=kind)
         else:
             path = validate_member_path(header_path, kind=kind)
-        _validate_mode(mode, path)
+        _validate_mode(mode, path, kind)
         if kind == "directory" and size != 0:
             raise MalformedTarError(
                 f"directory tar member has non-zero size: '{_display(path)}'"
