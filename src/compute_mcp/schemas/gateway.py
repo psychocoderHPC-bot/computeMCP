@@ -21,7 +21,9 @@ Compatibility of loose existing coercions is intentional:
   JSON number (including ints) as seconds; ``exec`` ``env`` keeps the historical
   ``str(key) -> str(value)`` coercion.
 * session ``read`` ``wait`` accepts ``null``/``""`` as ``0.0`` and ints as
-  floats; session ``columns``/``rows``/``max_bytes`` remain strict integers.
+  floats; it shares the MCP boundary's ``0 <= wait <= JOB_WAIT_MAX_TIMEOUT``
+  bound, while session ``columns``/``rows``/``max_bytes`` remain strict
+  integers.
 * ``file chmod`` ``mode`` is passed through as JSON so ``files.parse_mode``
   keeps owning the octal parse and its existing transport error mapping.
 """
@@ -59,7 +61,13 @@ from ..config import (
     validate_target_name,
 )
 from .base import ClosedRequest
-from .mcp import AssociationSelector, PreviousDraftRef, SessionCwd, TestOverrides
+from .mcp import (
+    JOB_WAIT_MAX_TIMEOUT,
+    AssociationSelector,
+    PreviousDraftRef,
+    SessionCwd,
+    TestOverrides,
+)
 
 _DRAFT_ID_RE: Final[str] = r"^draft-[A-Za-z0-9_-]{16,96}$"
 _SLURM_NULLABLE_FILTERS: Final[frozenset[str]] = frozenset(
@@ -214,6 +222,11 @@ OptionalJsonNumber: TypeAlias = Annotated[
 ]
 JsonNumberOrZero: TypeAlias = Annotated[
     float, BeforeValidator(_json_number_or_zero)
+]
+BoundedJsonNumberOrZero: TypeAlias = Annotated[
+    float,
+    BeforeValidator(_json_number_or_zero),
+    Field(ge=0, le=JOB_WAIT_MAX_TIMEOUT, allow_inf_nan=False),
 ]
 OptionalEnvMap: TypeAlias = Annotated[
     dict[str, str] | None, BeforeValidator(_coerce_optional_env)
@@ -654,7 +667,7 @@ class SessionReadRequest(_LegacyRequest):
     """PTY session read body."""
 
     max_bytes: NonNegativeInt = 0
-    wait: JsonNumberOrZero = 0.0
+    wait: BoundedJsonNumberOrZero = 0.0
     clean: bool = False
     job_id: NonEmptyStr | None = None
 

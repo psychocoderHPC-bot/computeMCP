@@ -351,6 +351,10 @@ def test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges() -> None:
     _invalid(SessionReadRequest, {"max_bytes": -1})
     _invalid(SessionReadRequest, {"wait": "1"})
     _invalid(SessionReadRequest, {"wait": float("nan")})
+    _invalid(SessionReadRequest, {"wait": -0.1})
+    _invalid(SessionReadRequest, {"wait": 3600000})
+    _invalid(SessionReadRequest, {"wait": 1e308})
+    _invalid(SessionReadRequest, {"wait": float("inf")})
     _invalid(SessionResizeRequest, {"columns": "80", "rows": 24})
     _invalid(SessionResizeRequest, {"columns": True, "rows": 24})
     _invalid(DraftConfirmRequest, {"revision": 0})
@@ -373,6 +377,16 @@ def test_numeric_fields_reject_bool_numeric_strings_and_bad_ranges() -> None:
     )
     _invalid(SbatchTestRequest, {"queue": "short", "walltime": "00:30:15"})
     _invalid(SbatchTestRequest, {"queue": "*"})
+
+
+def test_session_read_wait_shares_mcp_upper_bound() -> None:
+    from compute_mcp.schemas.mcp import JOB_WAIT_MAX_TIMEOUT
+
+    assert JOB_WAIT_MAX_TIMEOUT == 86400.0
+    assert SessionReadRequest.model_validate(
+        {"wait": JOB_WAIT_MAX_TIMEOUT}
+    ).wait == JOB_WAIT_MAX_TIMEOUT
+    _invalid(SessionReadRequest, {"wait": JOB_WAIT_MAX_TIMEOUT + 1})
 
 
 def test_override_sources_are_mutually_exclusive_and_preserve_scalars() -> None:
