@@ -5123,6 +5123,7 @@ docker_run() {
         load_data_mounts
     fi
     load_run_spec
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
     local AGENT_UID AGENT_GID CPUS
     CPUS="$(docker_cpu_limit)" || exit 2
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
@@ -7900,6 +7901,9 @@ case "$RUNTIME" in
                 ;;
             prepare-run)
                 export COMPUTEMCP_SKIP_SSH_KEY=1
+                if [ "${COMPUTEMCP_DEFER_DOCKER_CONTAINER:-0}" != 1 ]; then
+                    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+                fi
                 if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
                 if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 if ! "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
