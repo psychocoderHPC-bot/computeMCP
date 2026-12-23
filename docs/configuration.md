@@ -1912,7 +1912,10 @@ helper contact or filesystem probe) and shared preview exposes caller-specific
 grant IDs, never another participant's. Approval rejects `/`, protected
 credential/control/state/bundle/image/writable/identity storage, whole-home
 roots/ancestors containing the configured target host home
-(`container.host_home`) and credential/control components, while allowing
+(`container.host_home`; symbolic `$HOME`/`~` host homes resolve against the
+route account home reported by `DATA_PROBE` or cached from the route-open HOME
+probe, cleared on route invalidation, and fail closed when unresolved) and
+credential/control components, while allowing
 research subdirectories under a home that do not expose protected credentials
 or contradict a home/workspace bind; protected
 destinations include `/computemcp`, `/computemcp/workspace`,

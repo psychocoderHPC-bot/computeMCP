@@ -1371,6 +1371,10 @@ class TargetRuntime:
     active_route: str | None = None
     local_port: int | None = None
     tunnel: Tunnel | None = None
+    # Remote route account home learned from a DATA_PROBE or the route-open
+    # HOME probe.  Cleared whenever the route is invalidated so a failed new
+    # probe cannot fall back to a stale home.
+    account_home: str | None = None
     last_error: str | None = None
     connected_since: datetime | None = None
     needs_refresh: bool = False
@@ -7169,6 +7173,7 @@ class Gateway:
     def _clear_runtime_route(runtime: TargetRuntime) -> None:
         """Clear route-specific runtime fields without awaiting."""
         runtime.tunnel = None
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         runtime.provisioned_endpoint = None
@@ -7719,6 +7724,7 @@ class Gateway:
             # reference without stopping it would leak them across reconnects.
             asyncio.create_task(tunnel.stop())
         runtime.state = "disconnected"
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         # Drop the endpoint so a recovery that skips re-provision (static
@@ -8110,6 +8116,7 @@ class Gateway:
         log.warning("target %s: %s", name, message)
         runtime.state = "failed"
         runtime.last_error = message
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         runtime.provisioned_endpoint = None
@@ -8771,6 +8778,7 @@ class Gateway:
             self._release_tunnel(runtime.tunnel)
         runtime.tunnel = None
         runtime.state = "disconnected"
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         # The allocation is gone, so the endpoint provisioned for it is stale.
@@ -10665,6 +10673,7 @@ class Gateway:
             raise _RouteChangedDuringDial(
                 f"target {target.name!r} config changed during route open"
             )
+        runtime.account_home = None
         runtime.tunnel = tunnel
         runtime.active_route = getattr(tunnel, "route", chosen_route)
         runtime.local_port = getattr(tunnel, "local_port", None)

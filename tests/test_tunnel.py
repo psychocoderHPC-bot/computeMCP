@@ -3056,6 +3056,114 @@ async def test_open_job_route_symbolic_host_home_probe_failure_stays_unresolved(
     assert tunnel.account_home is None
 
 
+async def test_open_job_route_provision_symbolic_host_home_passes_resolved_home(
+    monkeypatch,
+):
+    """provision=True forwards the route HOME into provision/bundle deploy."""
+    from compute_mcp import bundle as bundle_module
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        provision_command=("provision",),
+        container=ContainerConfig(
+            runtime="apptainer",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+        bundle=BundleConfig(
+            source="computemcp-container", deploy_dir="$HOME/cmcp"
+        ),
+    )
+    commands = []
+
+    class ProvisionConn(_FakeConn):
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if command == bundle_module.HOME_COMMAND:
+                return _FakeRunResult(0, b"/home/rosi\n", b"")
+            if command.startswith("test -f "):
+                return _FakeRunResult(0, b"", b"")
+            if command.endswith("bash -c provision"):
+                return _FakeRunResult(0, b"cn7:4321\n", b"")
+            return _FakeRunResult(1, b"", b"")
+
+    conn = ProvisionConn(("login", 22))
+    mgr = TunnelManager(SSHConfig())
+    original_provision = mgr._provision_on_connection
+    seen = {}
+
+    async def provision_spy(*args, **kwargs):
+        seen.update(kwargs)
+        return await original_provision(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "_provision_on_connection", provision_spy)
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=True
+    )
+    try:
+        assert seen.get("resolved_home") == "/home/rosi"
+        assert tunnel.account_home == "/home/rosi"
+        assert tunnel.deploy_dir == "/home/rosi/cmcp"
+        assert tunnel.provisioned_endpoint == ("cn7", 4321)
+        # The route-open probe is reused by production ensure_deployed.
+        assert commands.count(bundle_module.HOME_COMMAND) == 1
+        provision_index = next(
+            index
+            for index, command in enumerate(commands)
+            if command.endswith("bash -c provision")
+        )
+        assert commands.index(bundle_module.HOME_COMMAND) < provision_index
+    finally:
+        await tunnel.stop(close_connection=False)
+
+
+async def test_open_job_route_provision_symbolic_home_probe_failure_aborts_early(
+    monkeypatch,
+):
+    """Unresolved symbolic HOME aborts in production deploy before remote ops."""
+    from compute_mcp import bundle as bundle_module
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        provision_command=("provision",),
+        container=ContainerConfig(
+            runtime="apptainer",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+        bundle=BundleConfig(
+            source="computemcp-container", deploy_dir="$HOME/cmcp"
+        ),
+    )
+    commands = []
+
+    class FailingHomeConn(_FakeConn):
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if command == bundle_module.HOME_COMMAND:
+                return _FakeRunResult(1, b"", b"probe failed")
+            raise AssertionError(f"unexpected remote operation: {command!r}")
+
+    sftp_calls = []
+
+    def forbidden_sftp(*args, **kwargs):
+        sftp_calls.append(args)
+        raise AssertionError("probe failure must abort before SFTP")
+
+    monkeypatch.setattr(bundle_module, "_sftp_client", forbidden_sftp)
+    conn = FailingHomeConn(("login", 22))
+    mgr = TunnelManager(SSHConfig())
+    with pytest.raises(
+        TunnelError, match="could not resolve the remote home directory"
+    ):
+        await mgr.open_job_route(
+            target, "route", connection=conn, provision=True
+        )
+    assert commands == [
+        bundle_module.HOME_COMMAND,
+        bundle_module.HOME_COMMAND,
+    ]
+    assert sftp_calls == []
+
+
 async def test_open_job_route_direct_deploys_bundle_without_helper(monkeypatch):
     """Direct job transport deploys stage files but starts no mux helper."""
     target = dataclasses.replace(

@@ -2611,6 +2611,81 @@ async def test_symbolic_host_home_mux_route_unresolved_fails_closed(
         await close_gateway(gw, client)
 
 
+async def test_symbolic_host_home_route_invalidation_clears_cached_account_home(
+    tmp_path, monkeypatch
+):
+    """A prior cached home must not survive invalidation or a failed new probe."""
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessError
+
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        target = gw.config.targets["site"]
+        existing = gw._data_access().create_grant(
+            actor="admin",
+            target="site",
+            path="/project/input",
+            client="alice",
+            access="ro",
+        )
+        runtime = gw.runtimes["site"]
+        assert (
+            gd._remember_account_home(gw, target, "/home/rosi")
+            == "/home/rosi"
+        )
+        assert runtime.account_home == "/home/rosi"
+        assert gd._runtime_account_home(gw, target) == "/home/rosi"
+
+        # Route invalidation drops the cached home from both tunnel and runtime.
+        gw._clear_runtime_route(runtime)
+        assert runtime.tunnel is None
+        assert runtime.account_home is None
+        assert gd._runtime_account_home(gw, target) is None
+
+        # A fresh route whose HOME probe fails must fail closed, not reuse it.
+        tunnel, _commands, _after_start = (
+            await _open_symbolic_max_sessions_mux_route(
+                gw, monkeypatch, home_result=None
+            )
+        )
+        assert tunnel.account_home is None
+        runtime.tunnel = tunnel
+        assert runtime.account_home is None
+        assert gd._runtime_account_home(gw, target) is None
+
+        plan = SimpleNamespace(
+            principal="alice",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            workspace_scope=None,
+            workspace_mode=None,
+        )
+        with pytest.raises(DataAccessError) as excinfo:
+            gd.other_binds_for_plan(gw, target, plan)
+        assert excinfo.value.code == "data_source_protected"
+
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "symbolic-mux-stale-cache",
+                "data_handles": [existing.resource_id],
+            },
+        )
+        assert start.status == 422, await start.text()
+        assert (await start.json())["code"] == "data_source_protected"
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_symbolic_host_home_activation_and_other_binds_use_route_home(
     tmp_path,
 ):

@@ -2303,7 +2303,8 @@ canonical absolute directories verified over an open authenticated route
 (`DATA_PROBE`); `/`, protected state/bundle/image/writable/identity/credential
 paths, whole-home roots/ancestors containing the configured target host home
 (`container.host_home`; symbolic `$HOME`/`~` host homes resolve against the
-route account home from `DATA_PROBE` and fail closed when unresolved), and
+route account home reported by `DATA_PROBE` or cached from the route-open HOME
+probe, cleared on route invalidation, and fail closed when unresolved), and
 sources containing or under protected
 credential/control components are rejected, while research subdirectories
 under a home are valid when they do not expose such credentials or contradict

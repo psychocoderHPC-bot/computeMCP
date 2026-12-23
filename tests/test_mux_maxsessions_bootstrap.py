@@ -207,6 +207,7 @@ class _MuxProcessFactory:
     async def __call__(self, process) -> None:
         command = process.command or ""
         self.state["commands"].append(command)
+        self.state["events"].append(("exec", command))
         self.state["active"] += 1
         self.state["max_active"] = max(
             self.state["max_active"], self.state["active"]
@@ -286,6 +287,7 @@ async def _mux_login(
         "connections": 0,
         "auths": 0,
         "commands": [],
+        "events": [],
         "active": 0,
         "max_active": 0,
         "sessions_started": 0,
@@ -307,6 +309,7 @@ async def _mux_login(
 
     def sftp_factory(chan):
         state["sftp_opened"] += 1
+        state["events"].append(("sftp", None))
         return asyncssh.SFTPServer(chan)
 
     server = await asyncssh.listen(
@@ -545,14 +548,35 @@ async def test_mux_bootstrap_resolves_symbolic_host_home_before_helper_at_max_se
             assert tunnel.account_home == expected_home
             commands = state["commands"]
             assert commands.count(bundle_module.HOME_COMMAND) == 1
+            home_index = commands.index(bundle_module.HOME_COMMAND)
             helper_index = next(
                 index
                 for index, command in enumerate(commands)
                 if "computemcp-mux.py" in command
             )
-            assert (
-                commands.index(bundle_module.HOME_COMMAND) < helper_index
+            mkdir_index = next(
+                index
+                for index, command in enumerate(commands)
+                if command.startswith("mkdir -p ")
             )
+            manifest_index = next(
+                index
+                for index, command in enumerate(commands)
+                if command.startswith("head -c ")
+            )
+            assert home_index < mkdir_index < manifest_index < helper_index
+            # The HOME probe also preceded every SFTP subsystem session.
+            events = state["events"]
+            home_event = events.index(
+                ("exec", bundle_module.HOME_COMMAND)
+            )
+            sftp_events = [
+                index
+                for index, (kind, _detail) in enumerate(events)
+                if kind == "sftp"
+            ]
+            assert sftp_events
+            assert all(home_event < index for index in sftp_events)
             assert state["process_errors"] == []
             assert state["max_active"] == 1
         finally:

@@ -2077,7 +2077,8 @@ workspaces and environment/image/writable/bundle deploy storage. Whole-home
 grant roots and ancestors containing the configured target host home
 (`container.host_home`) are rejected; symbolic `$HOME`/`~` host homes are
 resolved against the route account home reported by the authenticated
-`DATA_PROBE` operation (never the gateway host `$HOME`) and fail closed when
+`DATA_PROBE` operation or cached from the route-open HOME probe, cleared on
+route invalidation (never the gateway host `$HOME`), and fail closed when
 unresolved; a research subdirectory beneath a home is valid when it does not
 expose protected credentials or control paths. Path components matching
 credential/control names (for example `.ssh`, `.gnupg`, `.aws`, `.azure`,
