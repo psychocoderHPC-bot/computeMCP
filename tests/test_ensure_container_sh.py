@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 def _stage_bin(tmp_path: Path) -> Path:
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for tool in ("bash", "seq", "sleep"):
+    for tool in ("bash", "cat", "seq", "sleep"):
         target = shutil.which(tool)
         assert target is not None, f"{tool} not found"
         (bindir / tool).symlink_to(target)

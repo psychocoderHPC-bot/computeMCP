@@ -22,7 +22,7 @@ be an executable name resolved through the remote account's `PATH`.
 | --- | --- | --- | --- | --- |
 | [`dev-container-nvidia.sh`](./dev-container-nvidia.sh) | Creates a persistent, GPU-aware Docker dev-container (NVIDIA flavor) | Docker, NVIDIA kernel driver on host, gateway-host keypair, shared `HOST_HOME` bind | `SSH_PUBLIC_KEY`, `HOST_HOME`, `CONTAINER_NAME` | Remote host |
 | [`dev-container-amd.sh`](./dev-container-amd.sh) | Same, but with AMD/ROCm device flags | Docker, `amdgpu` kernel driver on host, gateway-host keypair, shared `HOST_HOME` bind | same as above | Remote host |
-| [`ensure-container.sh`](./ensure-container.sh) | `connect_command` recovery: start the dev-container if it is stopped, no-op if it is running (both Docker and Podman) | Docker or Podman, container already created | `COMPUTEMCP_CONTAINER_NAME` (optional) | Remote host |
+| [`ensure-container.sh`](./ensure-container.sh) | `connect_command` recovery: start the dev-container if it is stopped, no-op if it is running; probes installed Docker and Podman runtimes and selects the first that knows the container (fallback when Docker is unreachable) | Docker or Podman, container already created | `COMPUTEMCP_CONTAINER_NAME` (optional), `COMPUTEMCP_CONTAINER_RUNTIME` (`docker` or `podman`, optional; restricts runtime selection, other values error) | Remote host |
 
 The scripts mirror the NVIDIA / AMD recipes shipped in
 [`README.md "Create the remote development container"`](../README.md#create-the-remote-development-container).
