@@ -394,12 +394,18 @@ class EnrollmentManager:
     ) -> tuple[PendingEnrollment, str]:
         """Register a pending request; return it and the plaintext poll secret."""
         self._expire()
-        pending_count = sum(
-            1 for r in self._requests.values() if r.status == PENDING
+        # Approved-but-uncollected requests retain their plaintext token and
+        # access tree until collected or denied and no longer expire with the
+        # pending TTL, so they consume the same bounded queue capacity as
+        # pending requests.
+        live_count = sum(
+            1
+            for r in self._requests.values()
+            if r.status in (PENDING, APPROVED)
         )
-        if pending_count >= self._max_pending:
+        if live_count >= self._max_pending:
             raise EnrollmentQueueFull(
-                "too many pending enrollment requests; try again later"
+                "too many pending or approved enrollment requests; try again later"
             )
         # A client id already queued (or approved but not yet collected) cannot
         # be queued a second time; ids are validated upstream, so collisions
@@ -629,10 +635,16 @@ class EnrollmentManager:
     def _expire(self) -> None:
         now = time.time()
         for request in self._requests.values():
-            if (
-                request.status in (PENDING, APPROVED)
-                and request.is_expired(now)
-            ):
+            # Only never-approved requests expire here.  Approving a request
+            # persists its grant to the client config and token file, and this
+            # synchronous in-memory queue cannot perform the gateway's locked
+            # file rollback.  Expiring an APPROVED request into EXPIRED would
+            # orphan that persisted grant: deny_enrollment only cleans up
+            # APPROVED requests, and the plaintext token would be dropped.  Keep
+            # approved requests live so they stay collectible and deniable
+            # (the gateway deny path removes the appended client block and
+            # token hash under the enrollment lock).
+            if request.status == PENDING and request.is_expired(now):
                 request.status = EXPIRED
                 request.token = None
         self._prune_terminal_history()
