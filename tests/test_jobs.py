@@ -575,6 +575,50 @@ async def test_definitive_scheduler_rejection_releases_quota(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_aborted_dispatch_marker_overrides_authorized_at_for_unsent_recovery(
+    tmp_path,
+):
+    manager, scheduler, store, quota = make_manager(tmp_path, limit=1)
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="cancelled-unsent",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.SUBMITTING,
+        charged=True,
+        correlation_token="cmcp-cancelled-unsent",
+    )
+    store.save_record(record)
+    store.save_submission(
+        job_id,
+        {
+            "status": "aborted",
+            "dispatch_state": "aborted",
+            "dispatch_token": "dispatch-token",
+            "authorized_at": 10.0,
+            "aborted_before_dispatch": True,
+        },
+    )
+    assert jobs._submission_is_unsent(store.load_submission(job_id)) is True
+    await quota.restore(store.scan())
+    assert quota.counted("agent", "hal") == 1
+
+    report = await manager.reconcile_all()
+
+    recovered = store.load_record(job_id)
+    assert recovered.state == jobs.TERMINAL
+    assert recovered.charged is False
+    assert recovered.terminal_reason == "dispatch_aborted: reconcile_unsent_intent"
+    assert report.terminal == 1
+    assert report.uncertain == 0
+    assert quota.counted("agent", "hal") == 0
+    assert scheduler.query_calls == 0
+    assert scheduler.submit_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_shared_jobs_do_not_consume_private_quota(tmp_path):
     manager, scheduler, store, quota = make_manager(tmp_path, limit=1)
     private = await manager.submit(request("private", kind="private"))
