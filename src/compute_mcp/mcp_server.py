@@ -652,17 +652,33 @@ def _matches(rel: str, include: list[str], exclude: list[str]) -> bool:
     return True
 
 
-async def _remote_dir_exists(
+async def _stat_remote_path(
     client: GatewayClient, target: str, path: str, job_id: str | None = None
-) -> bool:
+) -> dict | None:
+    """Return remote stat info, or None only for a structured not_found 404.
+
+    A bare 404 (for example ``job not found or not accessible``) and every
+    other transport or authorization failure must not be mistaken for a
+    missing path; those are surfaced as structured MCP tool errors.
+    """
     params = {"target": target, "path": path}
     if job_id is not None:
         params["job_id"] = job_id
     try:
-        info = await client.request("GET", "/v1/files/stat", params=params)
-    except RuntimeError:
-        return False
-    return info.get("type") == "directory"
+        return await client.request("GET", "/v1/files/stat", params=params)
+    except RuntimeError as exc:
+        if isinstance(exc, GatewayRequestError):
+            payload = parse_gateway_error_payload(exc.status, exc.text)
+            if exc.status == 404 and payload.get("code") == "not_found":
+                return None
+        raise _gateway_tool_error_from_exception(exc) from None
+
+
+async def _remote_dir_exists(
+    client: GatewayClient, target: str, path: str, job_id: str | None = None
+) -> bool:
+    info = await _stat_remote_path(client, target, path, job_id)
+    return info is not None and info.get("type") == "directory"
 
 
 async def _upload_tree(
@@ -686,6 +702,11 @@ async def _upload_tree(
     file content is ever held in the tool response. This also makes the
     transfer incremental: a re-run with ``skip_existing=True`` only sends files
     still missing remotely.
+
+    With ``overwrite=False`` and ``skip_existing=False``, a best-effort stat
+    pre-check refuses existing remote files (reported as failed). The pre-check
+    and upload are not atomic, so a file created concurrently can still be
+    replaced.
     """
     local_root = os.path.abspath(local_root)
     mkdir_params = {"target": target}
@@ -694,8 +715,8 @@ async def _upload_tree(
     if parents and not await _remote_dir_exists(
         client, target, remote_root, job_id
     ):
-        await client.request(
-            "POST", "/v1/files/mkdir",
+        await _request_structured(
+            client, "POST", "/v1/files/mkdir",
             params=mkdir_params, json={"path": remote_root},
         )
 
@@ -708,8 +729,8 @@ async def _upload_tree(
         if rel_dir != "." and not await _remote_dir_exists(
             client, target, remote_dir, job_id
         ):
-            await client.request(
-                "POST", "/v1/files/mkdir",
+            await _request_structured(
+                client, "POST", "/v1/files/mkdir",
                 params=mkdir_params, json={"path": remote_dir},
             )
         for filename in sorted(filenames):
@@ -724,18 +745,19 @@ async def _upload_tree(
                 continue
             local_file = os.path.join(dirpath, filename)
             remote_file = posixpath.join(remote_dir, filename)
-            if skip_existing:
-                stat_params = {"target": target, "path": remote_file}
-                if job_id is not None:
-                    stat_params["job_id"] = job_id
-                try:
-                    await client.request(
-                        "GET", "/v1/files/stat", params=stat_params
-                    )
-                    skipped += 1
+            if skip_existing or not overwrite:
+                existing = await _stat_remote_path(
+                    client, target, remote_file, job_id
+                )
+                if existing is not None:
+                    if skip_existing:
+                        skipped += 1
+                    else:
+                        failed.append({
+                            "path": rel,
+                            "error": "remote file exists and overwrite is false",
+                        })
                     continue
-                except RuntimeError:
-                    pass
             try:
                 length = os.path.getsize(local_file)
                 with open(local_file, "rb") as handle:
@@ -2421,7 +2443,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         from this container; `remote_path` is written in the remote container.
 
         Set `recursive=True` to mirror a directory tree (intermediate remote
-        directories are created). File contents never enter the tool response.
+        directories are created). Recursive mode rejects `append=True` and
+        refuses existing remote files via a best-effort non-atomic stat
+        pre-check: existing paths are reported in `failed`. File contents never
+        enter the tool response.
         """
         request = _parse_tool_request(
             _request_models.FileUploadRequest,
@@ -2431,6 +2456,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         try:
             if not os.path.exists(request.local_path):
                 raise ValueError(f"local path not found: {request.local_path}")
+            if request.recursive and request.append:
+                raise GatewayToolError(
+                    "invalid_request",
+                    "append=True is not supported with recursive uploads",
+                )
             if request.recursive and os.path.isdir(request.local_path):
                 return await _upload_tree(
                     client,
@@ -2521,6 +2551,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         under `remote_path` in the remote container. Uses an incremental,
         resumable-by-file protocol: each file is streamed individually, so
         progress survives interruptions (re-run with `skip_existing=True`).
+        With `overwrite=False`, a best-effort stat pre-check refuses existing
+        remote files; they are reported in `failed` unless `skip_existing=True`
+        skips them. The pre-check and upload are not atomic, so a file created
+        concurrently can still be replaced.
 
         `include`/`exclude` are fnmatch globs matched against the path relative
         to `local_path` (e.g. `exclude=["build/*", "*.o"]`). `max_files=0`

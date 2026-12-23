@@ -1917,7 +1917,7 @@ class FileUploadRequest(ClosedRequest):
     remote_path: RemotePath = Field(description="Opaque remote destination path.")
     append: bool = Field(
         default=False,
-        description="Append to an existing remote file.",
+        description="Append to an existing remote file (not allowed with recursive).",
     )
     parents: bool = Field(
         default=False,
@@ -1925,7 +1925,10 @@ class FileUploadRequest(ClosedRequest):
     )
     recursive: bool = Field(
         default=False,
-        description="Mirror a local directory tree.",
+        description=(
+            "Mirror a local directory tree; existing remote files are refused "
+            "by a best-effort non-atomic stat pre-check."
+        ),
     )
     job_id: NonEmptyStr | None = Field(
         default=None,
@@ -1961,7 +1964,10 @@ class FileUploadTreeRequest(ClosedRequest):
     remote_path: RemotePath = Field(description="Opaque remote destination directory.")
     overwrite: bool = Field(
         default=True,
-        description="Overwrite existing remote files.",
+        description=(
+            "Overwrite existing remote files; when false, a best-effort "
+            "non-atomic stat pre-check refuses existing paths."
+        ),
     )
     skip_existing: bool = Field(
         default=False,
