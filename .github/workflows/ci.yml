@@ -242,6 +242,7 @@ jobs:
             tests/test_data_runtime.py \
             tests/test_docker_device_args_offline.py \
             tests/test_docker_host_identity.py \
+            tests/test_ensure_container_sh.py \
             tests/test_environment_deployment.py \
             tests/test_environments.py \
             tests/test_fake_slurm.py \

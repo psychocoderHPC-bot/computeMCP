@@ -28,17 +28,50 @@ set -euo pipefail
 
 CONTAINER_NAME="${COMPUTEMCP_CONTAINER_NAME:-computeMCP-container}"
 
-# Pick the available container runtime (Docker or Podman).
-if command -v docker >/dev/null 2>&1; then
-  RUNTIME=docker
-elif command -v podman >/dev/null 2>&1; then
-  RUNTIME=podman
+# Build the candidate runtime list. COMPUTEMCP_CONTAINER_RUNTIME, when set,
+# restricts selection to that runtime (docker or podman). Otherwise probe the
+# installed CLIs in order and pick the first runtime that can inspect the
+# container: the docker CLI may be installed while its daemon is unreachable
+# or the SSH user lacks docker-socket permission, even though podman owns the
+# container.
+candidates=()
+if [ -n "${COMPUTEMCP_CONTAINER_RUNTIME:-}" ]; then
+  case "$COMPUTEMCP_CONTAINER_RUNTIME" in
+    docker|podman)
+      if command -v "$COMPUTEMCP_CONTAINER_RUNTIME" >/dev/null 2>&1; then
+        candidates+=("$COMPUTEMCP_CONTAINER_RUNTIME")
+      else
+        echo "ensure-container: requested runtime '$COMPUTEMCP_CONTAINER_RUNTIME' not found on $HOSTNAME" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "ensure-container: unsupported COMPUTEMCP_CONTAINER_RUNTIME '$COMPUTEMCP_CONTAINER_RUNTIME' (expected docker or podman)" >&2
+      exit 1
+      ;;
+  esac
 else
-  echo "ensure-container: neither docker nor podman found on $HOSTNAME" >&2
-  exit 1
+  if command -v docker >/dev/null 2>&1; then
+    candidates+=(docker)
+  fi
+  if command -v podman >/dev/null 2>&1; then
+    candidates+=(podman)
+  fi
+  if [ "${#candidates[@]}" -eq 0 ]; then
+    echo "ensure-container: neither docker nor podman found on $HOSTNAME" >&2
+    exit 1
+  fi
 fi
 
-if ! "$RUNTIME" container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+RUNTIME=
+for candidate in "${candidates[@]}"; do
+  if "$candidate" container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    RUNTIME="$candidate"
+    break
+  fi
+done
+
+if [ -z "$RUNTIME" ]; then
   echo "ensure-container: container '$CONTAINER_NAME' does not exist" >&2
   exit 1
 fi
