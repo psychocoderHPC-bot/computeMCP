@@ -245,6 +245,7 @@ jobs:
             tests/test_environment_deployment.py \
             tests/test_environments.py \
             tests/test_fake_slurm.py \
+            tests/test_fakeroot_sudo_shim.py \
             tests/test_files_job_scope.py \
             tests/test_handshake.py \
             tests/test_host_keys.py \

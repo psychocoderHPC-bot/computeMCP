@@ -14,7 +14,7 @@
 set -eu
 
 usage() {
-    echo "usage: sudo [-EHn] [-u root] [--] command [args...]" >&2
+    echo "usage: sudo [-EHn] [-u root] [NAME=VALUE]... [--] command [args...]" >&2
     exit 1
 }
 
@@ -29,10 +29,12 @@ check_user() {
 }
 
 HOME_OVERRIDE=0
+ASSIGNMENTS_ALLOWED=1
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --)
+            ASSIGNMENTS_ALLOWED=0
             shift
             break
             ;;
@@ -111,6 +113,28 @@ done
 
 [ "$#" -gt 0 ] || usage
 
+ENV_COUNT=0
+if [ "$ASSIGNMENTS_ALLOWED" = 1 ]; then
+    for ARG in "$@"; do
+        case "$ARG" in
+            *=*)
+                ENV_NAME="${ARG%%=*}"
+                case "$ENV_NAME" in
+                    ''|[0-9]*|*[!A-Za-z0-9_]*)
+                        echo "sudo: invalid environment variable assignment: $ARG" >&2
+                        exit 1
+                        ;;
+                esac
+                ENV_COUNT=$((ENV_COUNT + 1))
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    [ "$ENV_COUNT" -lt "$#" ] || usage
+fi
+
 if [ "$HOME_OVERRIDE" = 1 ]; then
     HOME=/root
     export HOME
@@ -142,6 +166,9 @@ fi
 if [ "$FAKEROOT_LIVE" = 1 ]; then
     FAKEROOTDONTTRYCHOWN=1
     export FAKEROOTDONTTRYCHOWN
+    if [ "$ENV_COUNT" -gt 0 ]; then
+        exec env "$@"
+    fi
     exec "$@"
 fi
 
@@ -168,4 +195,7 @@ fi
 
 COMPUTEMCP_SUDO_FAKEROOT_ACTIVE=1
 export COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+if [ "$ENV_COUNT" -gt 0 ]; then
+    exec "$FAKEROOT_BIN" -- env "$@"
+fi
 exec "$FAKEROOT_BIN" -- "$@"
