@@ -374,7 +374,7 @@ def test_validator_requires_executable_search_permission_on_source(tmp_path):
         source.chmod(0o755)
 
 
-def test_validator_rejects_untrusted_ancestor_but_accepts_writable_source_root(tmp_path):
+def test_validator_accepts_writable_source_root_and_permissive_ancestors(tmp_path):
     parent = tmp_path / "parent"
     parent.mkdir()
     source = parent / "research"
@@ -390,10 +390,79 @@ def test_validator_rejects_untrusted_ancestor_but_accepts_writable_source_root(t
         result = _run_validator(
             tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
         )
-        assert result.returncode != 0
-        assert "group/world writable" in result.stderr
+        assert result.returncode == 0, result.stderr
     finally:
         parent.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "mode", [0o775, 0o770, 0o777, 0o2775, 0o2770, 0o2777]
+)
+def test_validator_accepts_any_ancestor_mode(tmp_path, mode):
+    parent = tmp_path / ("permissive-parent-%o" % mode)
+    parent.mkdir()
+    source = parent / "research"
+    source.mkdir()
+    source.chmod(0o755)
+    parent.chmod(mode)
+    try:
+        result = _run_validator(
+            tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+        )
+        assert result.returncode == 0, result.stderr
+    finally:
+        parent.chmod(0o755)
+
+
+def test_validator_accepts_canonical_path_resolved_through_symlinked_ancestor(
+    tmp_path,
+):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    source = real_parent / "research"
+    source.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    # Gateway approval resolves symlinked ancestors and stores the canonical
+    # path; compute-node validation must accept that resolved canonical path.
+    canonical = (link_parent / "research").resolve()
+    result = _run_validator(
+        tmp_path, _plan(_mount(1, canonical, "/mnt/computemcp/data"))
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_validator_accepts_accessible_foreign_owned_source_and_rejects_unreadable(
+    tmp_path,
+):
+    source = tmp_path / "foreign-owned"
+    source.mkdir()
+    source.chmod(0o755)
+    rewrite = (
+        "    if stat.S_ISLNK(lst.st_mode):\n",
+        "    lst = type(lst)((lst.st_mode, lst.st_ino, lst.st_dev, "
+        "lst.st_nlink, 65534, 65534, lst.st_size, lst.st_atime, "
+        "lst.st_mtime, lst.st_ctime))\n"
+        "    if stat.S_ISLNK(lst.st_mode):\n",
+    )
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        rewrites=(rewrite,),
+    )
+    assert result.returncode == 0, result.stderr
+
+    source.chmod(0o000)
+    try:
+        result = _run_validator(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data")),
+            rewrites=(rewrite,),
+        )
+        assert result.returncode != 0
+        assert "inaccessible" in result.stderr or "not readable" in result.stderr
+    finally:
+        source.chmod(0o755)
 
 
 def test_validator_rejects_nested_mountpoint_under_source(tmp_path):
@@ -705,6 +774,29 @@ def test_job_gate_accepts_matching_decision_and_exports_plan(tmp_path):
     lines = log.read_text(encoding="utf-8").splitlines()
     plan_path = str(state / "data-plan.json")
     assert f"start|{plan_path}" in lines
+
+
+@pytest.mark.parametrize(
+    "mode", [0o775, 0o770, 0o777, 0o2775, 0o2770, 0o2777]
+)
+def test_activation_gate_accepts_permissive_ancestors(tmp_path, mode):
+    parent = tmp_path / ("gate-parent-%o" % mode)
+    parent.mkdir()
+    source = parent / "data"
+    source.mkdir()
+    source.chmod(0o755)
+    parent.chmod(mode)
+    try:
+        plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+        result, _state, _request, log = _run_job_with_writer(
+            tmp_path,
+            plan,
+            make_decision=lambda request: _decision_for(request),
+        )
+        assert "data activation gate failed" not in result.stderr
+        assert log.exists()
+    finally:
+        parent.chmod(0o755)
 
 
 def test_job_gate_exports_plan_to_headless_container(tmp_path):

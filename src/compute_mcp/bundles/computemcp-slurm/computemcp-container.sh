@@ -273,25 +273,9 @@ def validate_source(source):
         die("data_source_changed", "source is not canonical: %s" % source)
     if not os.access(source, os.R_OK | os.X_OK):
         die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
-    parts = source.split("/")[1:]
-    ancestors = ["/"]
-    current = ""
-    for part in parts[:-1]:
-        current += "/" + part
-        ancestors.append(current)
-    for current in ancestors:
-        try:
-            ast = os.lstat(current)
-        except OSError as exc:
-            die("data_source_unavailable", "source ancestor is inaccessible: %s (%s)" % (current, exc))
-        if stat.S_ISLNK(ast.st_mode):
-            die("data_source_changed", "source ancestor is a symlink: %s" % current)
-        if not stat.S_ISDIR(ast.st_mode):
-            die("data_source_unavailable", "source ancestor is not a directory: %s" % current)
-        if (ast.st_mode & 0o022) and not (
-            ast.st_uid == 0 and (ast.st_mode & stat.S_ISVTX)
-        ):
-            die("data_source_unavailable", "source ancestor is group/world writable: %s" % current)
+    # Intermediate ancestors may be owned by other users, use permissive
+    # modes or contain symlinks; on shared HPC storage path replacement risk is
+    # accepted.  Only the final canonical source root is validated here.
     nested = nested_mountpoints(source)
     if nested:
         die("data_source_unavailable", "source contains a nested mountpoint: %s" % nested[0])
@@ -2740,25 +2724,9 @@ def validate_source(source):
         die("data_source_changed", "source is not canonical: %s" % source)
     if not os.access(source, os.R_OK | os.X_OK):
         die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
-    parts = source.split("/")[1:]
-    ancestors = ["/"]
-    current = ""
-    for part in parts[:-1]:
-        current += "/" + part
-        ancestors.append(current)
-    for current in ancestors:
-        try:
-            ast = os.lstat(current)
-        except OSError as exc:
-            die("data_source_unavailable", "source ancestor is inaccessible: %s (%s)" % (current, exc))
-        if stat.S_ISLNK(ast.st_mode):
-            die("data_source_changed", "source ancestor is a symlink: %s" % current)
-        if not stat.S_ISDIR(ast.st_mode):
-            die("data_source_unavailable", "source ancestor is not a directory: %s" % current)
-        if (ast.st_mode & 0o022) and not (
-            ast.st_uid == 0 and (ast.st_mode & stat.S_ISVTX)
-        ):
-            die("data_source_unavailable", "source ancestor is group/world writable: %s" % current)
+    # Intermediate ancestors may be owned by other users, use permissive
+    # modes or contain symlinks; on shared HPC storage path replacement risk is
+    # accepted.  Only the final canonical source root is validated here.
     nested = nested_mountpoints(source)
     if nested:
         die("data_source_unavailable", "source contains a nested mountpoint: %s" % nested[0])

@@ -2305,14 +2305,17 @@ paths, whole-home roots/ancestors containing the configured target host home
 (`container.host_home`), and sources containing or under protected
 credential/control components are rejected, while research subdirectories
 under a home are valid when they do not expose such credentials or contradict
-a managed home/workspace bind. Protected container
+a managed home/workspace bind. Final source directories may be owned by
+another user and accessed through group/other permissions or ACLs; intermediate
+ancestors may have any ownership, permissions and symlinks, with mutable
+shared-storage path replacement accepted as a residual risk. Protected container
 destinations include `/computemcp`, `/computemcp/workspace`,
 `/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
 `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,
 `/boot`, `/var`, `/opt`, `/root` and the actual managed home(s)/workspace;
 approval and selection reject protected/overlapping destinations and
 contradictory source modes. The compute-node gate revalidates plan contents,
-sources and trusted ancestry before any container or user command, fails closed
+source directories and canonical paths before any container or user command, fails closed
 on a missing/malformed/digest-mismatched plan for a nonempty selection, then
 waits for a one-use gateway activation decision (`DATA_ACTIVATE`,
 `data_mounts_v1`) bound to job ID, deployment generation, nonce and plan

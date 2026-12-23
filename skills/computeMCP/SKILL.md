@@ -954,7 +954,7 @@ with `route_required` when no route is open, `data_capability_missing` when
 the target or helper lacks data support, `data_source_protected` or
 `data_source_invalid` for rejected paths, `data_source_missing` or
 `data_source_not_directory` for a missing or non-directory source,
-`data_source_unavailable` for an unreadable, untrusted or nested-mount source,
+`data_source_unavailable` for an unreadable or nested-mount source,
 and `mount_path_conflict` for a protected or conflicting destination. If
 approval is denied or fails, report the error to the user and do not submit the
 job or retry around it. If approval returns `route_required`, the operator must
@@ -993,7 +993,11 @@ grant IDs, never another client's grant identity; operator diagnostics may
 show full audience evidence.
 
 Approval source validation accepts a research subdirectory under a home when
-it does not expose protected credentials or control paths. Whole-home grant
+it does not expose protected credentials or control paths. Final source
+directories may be owned by another user and accessed through group/other
+permissions or ACLs; intermediate ancestors may have any ownership,
+permissions and symlinks (approval canonicalizes symlinked paths), with
+mutable shared-storage path replacement accepted as a residual risk. Whole-home grant
 roots, ancestors containing the configured target host home
 (`container.host_home`), and sources containing or under protected
 credential/control components (for example `.ssh`, `.gnupg`, `tokens.toml`)
@@ -1025,9 +1029,9 @@ compute-node activation gate that rechecks current grants, shared audience and
 actual storage availability before any user command or container starts. A
 source that disappears (`data_source_missing`), is no longer a directory
 (`data_source_not_directory`), changes canonical path or identity
-(`data_source_changed`), or is not readable and searchable (`R_OK`/`X_OK`),
-has an untrusted ancestor chain or contains nested mountpoints
-(`data_source_unavailable`) fails startup closed; revoked or changed grants
+(`data_source_changed`), is not readable and searchable (`R_OK`/`X_OK`) or
+contains nested mountpoints (`data_source_unavailable`) fails startup closed;
+revoked or changed grants
 fail with `data_grant_revoked`, `data_access_denied`,
 `shared_data_access_conflict` or `data_not_found`. ComputeMCP never creates a
 missing source directory or changes its permissions. The gate waits up to

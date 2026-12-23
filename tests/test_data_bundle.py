@@ -1123,7 +1123,8 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
     assert record["canonical_path"] == str(directory.resolve())
     assert record["code"] is None
 
-    # Untrusted ancestors are reported as such; sticky root-owned /tmp stays trusted.
+    # Ancestor ownership/permissions/symlinks are not restricted on HPC
+    # storage; parent_chain_trusted remains True for absolute paths.
     parent = tmp_path / "open-parent"
     child = parent / "child"
     child.mkdir(parents=True, mode=0o700)
@@ -1132,12 +1133,12 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
         result = _run_helper(
             {
                 "protocol_version": 1,
-                "request_id": "probe-untrusted",
+                "request_id": "probe-permissive",
                 "op": "DATA_PROBE",
                 "target_path": str(child),
             }
         )
-        assert result["records"][0]["parent_chain_trusted"] is False
+        assert result["records"][0]["parent_chain_trusted"] is True
     finally:
         os.chmod(parent, 0o700)
 
@@ -1152,6 +1153,136 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
         )
         assert result["status"] == "rejected"
         assert result["code"] == "invalid_target_path"
+
+
+def test_parent_chain_trusted_accepts_any_absolute_ancestor(tmp_path):
+    helper = _helper()
+    parent = tmp_path / "parent"
+    source = parent / "source"
+    source.mkdir(parents=True, mode=0o755)
+    source.chmod(0o755)
+
+    for mode in (0o775, 0o770, 0o777, 0o2775, 0o2770, 0o2777):
+        parent.chmod(mode)
+        try:
+            assert helper._parent_chain_trusted(str(source)) is True
+        finally:
+            parent.chmod(0o755)
+
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(parent, target_is_directory=True)
+    assert helper._parent_chain_trusted(str(link_parent / "source")) is True
+
+    file_parent = tmp_path / "file-parent"
+    file_parent.write_text("not a directory", encoding="utf-8")
+    assert helper._parent_chain_trusted(str(file_parent / "source")) is True
+
+    assert helper._parent_chain_trusted("relative/path") is False
+
+
+def test_data_probe_accepts_foreign_owned_accessible_source(tmp_path, monkeypatch):
+    helper = _helper()
+    directory = tmp_path / "foreign-owned"
+    directory.mkdir(mode=0o755)
+    real_lstat = helper.os.lstat
+    real_stat = helper.os.stat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) == str(directory):
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    65534,
+                    65534,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+        return st
+
+    def fake_stat(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if os.fspath(path) == str(directory):
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    65534,
+                    65534,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+        return st
+
+    monkeypatch.setattr(helper.os, "lstat", fake_lstat)
+    monkeypatch.setattr(helper.os, "stat", fake_stat)
+    result = _run_helper(
+        {
+            "protocol_version": 1,
+            "request_id": "probe-foreign-owned",
+            "op": "DATA_PROBE",
+            "target_path": str(directory),
+        }
+    )
+    record = result["records"][0]
+    assert record["uid"] == 65534
+    assert record["gid"] == 65534
+    assert record["is_directory"] is True
+    assert record["readable"] is True
+    assert record["code"] is None
+    assert record["parent_chain_trusted"] is True
+
+    directory.chmod(0o000)
+    try:
+        result = _run_helper(
+            {
+                "protocol_version": 1,
+                "request_id": "probe-foreign-unreadable",
+                "op": "DATA_PROBE",
+                "target_path": str(directory),
+            }
+        )
+        assert result["records"][0]["readable"] is False
+    finally:
+        directory.chmod(0o755)
+
+
+def test_data_probe_accepts_symlinked_and_permissive_ancestor(tmp_path):
+    helper = _helper()
+    parent = tmp_path / "permissive-parent"
+    parent.mkdir()
+    parent.chmod(0o777)
+    real = parent / "research"
+    real.mkdir(mode=0o755)
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(parent, target_is_directory=True)
+    result = _run_helper(
+        {
+            "protocol_version": 1,
+            "request_id": "probe-symlink-ancestor",
+            "op": "DATA_PROBE",
+            "target_path": str(link_parent / "research"),
+        }
+    )
+    record = result["records"][0]
+    assert record["exists"] is True
+    assert record["is_directory"] is True
+    assert record["is_symlink"] is False
+    assert record["canonical_path"] == str(real.resolve())
+    assert record["readable"] is True
+    assert record["code"] is None
+    assert record["parent_chain_trusted"] is True
 
 
 def test_data_probe_nested_mountinfo_parsing_and_fail_closed(tmp_path, monkeypatch):

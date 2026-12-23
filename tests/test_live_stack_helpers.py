@@ -710,6 +710,11 @@ def test_data_fixtures_create_deterministic_layout(tmp_path):
     assert tree.input.is_dir() and tree.output.is_dir()
     assert tree.foreign.is_dir() and tree.ungranted.is_dir()
     assert tree.group_research.is_dir() and tree.relocated.is_dir()
+    assert tree.permissive_world_research.is_dir()
+    assert tree.permissive_group_research.is_dir()
+    assert tree.foreign_owned_research.is_dir()
+    assert tree.symlink_parent.is_symlink()
+    assert tree.symlinked_research.resolve() == tree.symlinked_research_canonical.resolve()
     assert tree.headless.is_dir()
     assert tree.ordinary_file.is_file()
     # Host permissions deliberately allow writing so ro-mount failures test
@@ -717,6 +722,12 @@ def test_data_fixtures_create_deterministic_layout(tmp_path):
     assert stat.S_IMODE(tree.input.stat().st_mode) & 0o002
     assert stat.S_IMODE(tree.input_readme.stat().st_mode) & 0o002
     assert stat.S_IMODE(tree.group_research.stat().st_mode) & 0o020
+    assert stat.S_IMODE(tree.permissive_world_parent.stat().st_mode) == 0o777
+    assert stat.S_IMODE(tree.permissive_group_parent.stat().st_mode) == 0o775
+    assert tree.permissive_world_file.is_file()
+    assert tree.permissive_group_file.is_file()
+    assert tree.foreign_owned_file.is_file()
+    assert tree.symlinked_research_file.is_file()
     assert os.readlink(tree.relative_link) == "README.txt"
     assert os.readlink(tree.absolute_link) == str(tree.input_readme)
     assert os.readlink(tree.external_link) == str(tree.ungranted_secret)

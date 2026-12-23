@@ -381,19 +381,19 @@ directories are validated again immediately before the runtime starts. The
 gateway observes the request through `OBSERVE` and answers through the typed
 `DATA_ACTIVATE` helper operation.
 
-**Source checks on the compute node.** Every source must exist, be a real
-directory (not a symlink, file or missing path), have `realpath` equal to the
-planned native path, be readable and searchable (`R_OK | X_OK`), and have an
-ancestor chain whose components are not symlinks and not group/world writable
-unless root-owned
-sticky. The source root itself may be a group-owned or group-writable research
-directory; workspace owner-only restrictions do not apply to data sources. A
-source with nested mountpoints (strictly below the source in
-`/proc/self/mountinfo`, with octal escapes decoded) is rejected. The helper
-never creates a missing source directory. This is a point-in-time check of
-mutable shared HPC storage, not a race-free guarantee against another writer
-replacing a path component; the trusted ancestry check narrows that window but
-cannot remove it. Paths remain mutable live directories, not snapshots.
+**Source checks on the compute node.** After gateway approval canonicalizes
+a target root symlink and stores the canonical path, every source must exist,
+be a real directory, have `realpath` equal to the planned native path, be
+readable and searchable (`R_OK | X_OK`), and contain no nested mountpoints
+(strictly below the source in `/proc/self/mountinfo`, with octal escapes
+decoded). Intermediate ancestors may be owned by other users, have any
+permissions (including non-setgid group-writable or world-writable modes) and
+may be symlinks. The final source directory may be owned by another user and
+accessed through group/other permissions or ACLs; workspace owner-only
+restrictions do not apply to data sources. The helper never creates a missing
+source directory. This is a point-in-time check of mutable shared HPC storage:
+path-component replacement or permission changes after validation are accepted
+residual risks, and paths remain mutable live directories, not snapshots.
 
 **Runtime argv and destination validation.** `computemcp-job.sh` exports the
 validated plan path as `COMPUTEMCP_DATA_PLAN_FILE` to

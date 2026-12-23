@@ -579,7 +579,7 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
                 "reason": "need",
             }
 
-        # Missing, file, nested mountpoint and untrusted ancestry fail closed.
+        # Missing, file, nested mountpoint and untrusted helper ancestry fail closed.
         transport.probe_responses["/project/missing"] = {
             **transport.default_probe("/project/missing"),
             "exists": False,

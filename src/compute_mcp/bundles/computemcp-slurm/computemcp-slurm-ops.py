@@ -5541,23 +5541,15 @@ def handle_data_activate(obj):
 
 
 def _parent_chain_trusted(path):
-    parts = [part for part in path.split("/") if part]
-    ancestors = ["/"]
-    current = ""
-    for part in parts[:-1]:
-        current += "/" + part
-        ancestors.append(current)
-    for ancestor in ancestors:
-        try:
-            st = os.lstat(ancestor)
-        except OSError:
-            return False
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return False
-        if st.st_mode & 0o022:
-            if not (st.st_uid == 0 and (st.st_mode & stat.S_ISVTX)):
-                return False
-    return True
+    """Compatibility flag for DATA_PROBE source ancestry.
+
+    HPC intermediate directories may be owned by other users, use permissive
+    modes or contain symlinks; path replacement risk is accepted on shared
+    storage.  Path syntax is validated by the caller and the final source
+    checks determine existence, type and accessibility, so any absolute path
+    is reported as trusted here.
+    """
+    return isinstance(path, str) and path.startswith("/")
 
 
 def _decode_mountinfo_field(field):

@@ -2054,8 +2054,15 @@ searchable (`R_OK`/`X_OK`) by the actual remote account, verified through the
 fixed typed `DATA_PROBE` helper operation over an existing authenticated route
 without shell interpolation.
 ComputeMCP never creates a missing source, chmods/chowns it or grants UNIX
-permissions the account lacks. Group-owned/group-writable research directories
-are accepted (workspace owner-only restrictions do not apply). Grant roots
+permissions the account lacks. The final source directory may be owned by
+another user and accessed through group/other permissions or ACLs
+(workspace owner-only restrictions do not apply). Intermediate ancestors may
+be owned by other users, have any permissions (including non-setgid
+group-writable or world-writable modes) and may be symlinks; approval
+canonicalizes symlinked roots and ancestors before storing the plan. Only the
+final source existence/type/access, canonical plan-path equality and
+nested-mountpoint checks apply; path replacement or permission changes on
+mutable shared storage after validation are accepted residual risks. Grant roots
 equal to, containing or contained by `/` or protected credentials/control
 roots are rejected (`data_source_protected`): system/control trees `/etc`,
 `/proc`, `/sys`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`,
@@ -2213,11 +2220,12 @@ use a pre-container activation gate:
   require no activation gate and retain baseline behavior.
 - Sources are rechecked on the compute node: real directory (not symlink,
   file or missing), canonical path equal to plan, readable and searchable
-  (`R_OK`/`X_OK`), trusted non-symlink ancestry (root-owned sticky `/tmp`
-  allowed; source root itself may be group-owned/writable), no nested
-  mountpoints. This narrows the
-  mutable-storage race window but does not make mount roots race-free or
-  snapshot files.
+  (`R_OK`/`X_OK`), no nested mountpoints. Intermediate ancestor ownership,
+  permissions and symlinks are intentionally unrestricted (the final source
+  may also be owned by another user if its permissions/ACL allow access).
+  Shared HPC storage remains mutable; path replacement or permission changes
+  after validation are accepted residual risks, not race-free guarantees or
+  snapshots.
 
 Revocation blocks future submissions and pre-activation startup of queued
 jobs. The revoke response returns affected `queued`, `in_flight` and `running`
@@ -3049,9 +3057,9 @@ state/bundle/image/writable/identity storage, protected container destinations
 and managed homes/workspaces; approval uses `DATA_PROBE` over an existing
 authenticated route without shell interpolation, never creates or chmods
 sources and requires an already-open route (no silent 2FA acquisition). The
-compute-node gate revalidates sources and trusted ancestry, writes a bounded
-one-use activation request and starts no container or user command until the
-gateway answers through typed `DATA_ACTIVATE` with a decision bound to job ID,
+compute-node gate revalidates source directories and canonical plan paths,
+writes a bounded one-use activation request and starts no container or user
+command until the gateway answers through typed `DATA_ACTIVATE` with a decision bound to job ID,
 deployment generation, nonce and plan digest; decisions expire, are consumed
 once and cannot be reused for another job. The gateway persists activation
 evidence, serializes decisions with grant mutation and fails closed on corrupt
@@ -3060,8 +3068,9 @@ or missing helper capability (`data_mounts_v1`). Runtime binds enforce `ro`
 Apptainer starts strip bind environment variables and unwanted implicit binds.
 
 Honest limitations: shared HPC storage is mutable, so point-in-time canonical
-path and trusted-ancestry checks narrow but do not remove replacement races;
-datasets are not hashed or frozen and external writers can change `ro` data
+path checks do not remove replacement races; ancestor ownership, permissions
+and symlinks are intentionally unrestricted and path replacement risk is
+accepted; datasets are not hashed or frozen and external writers can change `ro` data
 (and `ro` is not an external guarantee). Symlinks inside a bound tree retain
 normal container-visible semantics and can reach another already-authorized
 visible mount; per-grant symlink confinement is not promised. Nested
@@ -3279,9 +3288,10 @@ Operator-only site checklist, separate from automated tests:
   over both direct and mux transports and that old helpers fail closed on
   `data_mounts_v1` payloads.
 - Verify data-directory mounts on real site storage: source paths canonical,
-  readable and searchable and group-owned research directories accepted; files, missing
-  directories, nested mountpoints, protected/control paths, symlinked roots
-  and unsafe ancestors rejected; destinations protected/managed-home/workspace
+  readable and searchable; final directories owned by other users/groups and
+  reached through permissive or symlinked ancestors accepted; files, missing
+  directories, nested mountpoints, protected/control paths and noncanonical or
+  symlinked plan roots rejected; destinations protected/managed-home/workspace
   overlaps rejected with `mount_path_conflict`; read-only writes fail under
   both Docker and Apptainer (including fakeroot), output persistence is
   visible, spaces in paths work, and data-enabled starts do not invent default

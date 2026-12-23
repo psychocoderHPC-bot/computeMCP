@@ -95,7 +95,10 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   containing the configured target host home and sources exposing protected
   credentials are rejected, while research
   subdirectories under a home are valid when they do not expose protected
-  credentials or contradict a managed home/workspace bind; protected
+  credentials or contradict a managed home/workspace bind; final source
+  directories may be owned by another user and reached through permissive or
+  symlinked ancestors, with mutable shared-storage path replacement accepted
+  as a residual risk; protected
   container destinations include `/computemcp-runtime` and `/libx32` alongside
   the standard system/workspace/home roots; `ro` is enforced by the runtime
   bind (Docker `readonly`, Apptainer `:ro`), not only API checks; no implicit
@@ -812,7 +815,9 @@ Data-directory access is a separate explicit flow from job/queue policy:
    requires that plan file and fails closed before any container/user command
    when it is missing, malformed, tampered or digest-mismatched. On the
    allocated compute node, `computemcp-job.sh` validates the plan shape, digest,
-   sources and trusted ancestry before any runtime/user command, writes
+   source directories and canonical paths (intermediate ancestor ownership,
+   permissions and symlinks are intentionally unrestricted) before any
+   runtime/user command, writes
    `data-activation-request.json` with job ID, deployment generation, nonce and
    plan digest, and polls
    `data-activation-decision.json`. The gateway observes the request through

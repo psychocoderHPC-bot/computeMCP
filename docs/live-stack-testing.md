@@ -129,12 +129,17 @@ managed job verifies the same protected identity rather than a per-start key.
   is the only way the data becomes visible. It contains an RO input directory
   (nested files plus relative, absolute and external symlinks), an RW output
   directory, a foreign-client directory, an ungranted sibling, an ordinary
-  file, a group-owned group-writable research directory (setgid 2775) and a
-  relocated directory with relative/absolute links, plus a headless script
-  directory. Fixture directories are world-writable (0777, files 0666) where
-  read-only mount enforcement is tested so a failed write proves the bind mode
-  rather than host UNIX permissions; per-test subtrees are created uniquely and
-  only these fixtures/test-owned jobs are cleaned up.
+  file, a group-owned group-writable research directory (setgid 2775), a
+  research directory under a non-setgid world-writable (0777) ancestor, one
+  under a non-setgid group-writable (0775) ancestor, one reached through a
+  symlinked ancestor, and a research tree whose parent, final directory and
+  file are owned by another uid but accessible to the route account (mode
+  0777/0666); it also has a relocated directory with relative/absolute links
+  plus a headless script directory. Fixture directories are world-writable
+  (0777, files 0666) where read-only mount enforcement is tested so a failed
+  write proves the bind mode rather than host UNIX permissions; per-test
+  subtrees are created uniquely with the same foreign-owned and permissive
+  fixtures and only these fixtures/test-owned jobs are cleaned up.
 
 The managed target `live` uses `job_transport = "mux"`, the real shipped bundle
 (deployed over the route connection), `root_mode = "fakeroot"`, a CPU-only
@@ -252,7 +257,8 @@ root-mode coverage where the provisioned environment supports it):
 | Explicit private selection | One job gets only input; another gets input+output; empty/omitted selection gets neither. Ungranted sibling and unselected approved directory are inaccessible through native or alternative paths. |
 | Actual RO/RW | Input read succeeds; create/append/rename/unlink on the `ro` mount fail with a real read-only bind even under container fakeroot where supported; output write persists to host and is visible in a second selected job. Inspect `/proc/self/mountinfo` or equivalent mount metadata in addition to functional I/O. |
 | Real symlinks and relocation | Relative internal link works; same-native-path absolute link works; unmounted external target is inaccessible; relocated `--mount-at` destination and relative/absolute link behavior are documented and tested. |
-| Conflict and failure | File source, managed-home/system/workspace collision, unsafe path/delimiter, protected path and unknown/foreign handle are rejected before submission; missing source at runtime startup fails without creating an empty host directory; nested mountpoints/unsafe ancestors fail closed. |
+| Permissive and foreign-owned sources | Real approval, proactive grant, and a data-mounted job accept final directories owned by another user and sources under non-setgid group/world-writable or symlinked ancestors (canonical path stored and mounted); read and rw write/persistence work; ownership alone never restricts access. |
+| Conflict and failure | File source, managed-home/system/workspace collision, unsafe path/delimiter, protected path and unknown/foreign handle are rejected before submission; missing source at runtime startup fails without creating an empty host directory; unreadable/noncanonical final sources and nested mountpoints fail closed while permissive/foreign-owned/symlinked ancestors are accepted. |
 | Headless | Real headless command reads input, writes output, runs with `cwd` under a selected output mount destination, returns correct logs/exit status and writes no SSH endpoint requirement; coexist with existing workspace selection. |
 | Shared | Grant the same input to all eligible shared clients; start via MCP and reuse via CLI with identical handles; empty/different selection conflicts; missing grant and later policy audience change deny access, including jobless operations; per-client attach ledger is enforced. |
 | Cancellation and revocation | Cancel pending request; deny another; revoke approved grant; approved request remains historical; new submits fail. Running private job retains its frozen mount until explicit cancellation, with affected queued/in-flight/running IDs reported; shared revocation closes affected gateway sessions and reports running-process caveat. |
@@ -265,8 +271,9 @@ sanitized helper output) without copying research contents or secrets; fixture
 and test-owned jobs are cleaned even on assertion failure, and host-side
 independent checks verify output persistence and absence of unauthorized
 changes. Single-host live CI is not evidence that every external HPC shared
-filesystem is available on every node; the mutable-storage threat boundary and
-first-node container launch scope remain documented limitations.
+filesystem is available on every node; the mutable-storage threat boundary
+(including accepted path replacement through permissive/foreign-owned/symlinked
+ancestors) and first-node container launch scope remain documented limitations.
 
 ## Local use
 

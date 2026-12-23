@@ -30,11 +30,16 @@ import pytest
 from compute_mcp.mcp_server import GatewayClient, build_server
 
 from data_fixtures import (
+    FOREIGN_OWNED_TEXT,
     FOREIGN_SECRET,
     GROUP_RESEARCH_TEXT,
     INPUT_NESTED,
     INPUT_README,
+    PERMISSIVE_GROUP_TEXT,
+    PERMISSIVE_WORLD_TEXT,
     RELOCATED_NOTE,
+    SYMLINK_REAL_PARENT,
+    SYMLINKED_RESEARCH_TEXT,
     UNGANTED_SECRET,
     DataTree,
     tree_from_root,
@@ -503,6 +508,16 @@ def test_provisioned_data_fixtures(ctx: LiveStack) -> None:
     assert tree.foreign.is_dir()
     assert tree.ungranted.is_dir()
     assert tree.group_research.is_dir()
+    assert tree.permissive_world_research.is_dir()
+    assert tree.permissive_group_research.is_dir()
+    assert tree.foreign_owned_research.is_dir()
+    assert tree.symlink_parent.is_symlink()
+    assert os.readlink(tree.symlink_parent) == SYMLINK_REAL_PARENT
+    assert tree.symlinked_research.is_dir()
+    assert (
+        tree.symlinked_research.resolve()
+        == tree.symlinked_research_canonical.resolve()
+    )
     assert tree.relocated.is_dir()
     assert tree.headless.is_dir()
     assert tree.ordinary_file.is_file()
@@ -535,7 +550,36 @@ def test_provisioned_data_fixtures(ctx: LiveStack) -> None:
         tree.group_research_file.read_text(encoding="utf-8")
         == GROUP_RESEARCH_TEXT
     )
+    assert (
+        tree.permissive_world_file.read_text(encoding="utf-8")
+        == PERMISSIVE_WORLD_TEXT
+    )
+    assert (
+        tree.permissive_group_file.read_text(encoding="utf-8")
+        == PERMISSIVE_GROUP_TEXT
+    )
+    assert (
+        tree.foreign_owned_file.read_text(encoding="utf-8")
+        == FOREIGN_OWNED_TEXT
+    )
+    assert (
+        tree.symlinked_research_file.read_text(encoding="utf-8")
+        == SYMLINKED_RESEARCH_TEXT
+    )
     assert tree.relocated_note.read_text(encoding="utf-8") == RELOCATED_NOTE
+    assert stat.S_IMODE(tree.permissive_world_parent.stat().st_mode) == 0o777
+    assert stat.S_IMODE(tree.permissive_group_parent.stat().st_mode) == 0o775
+    for path in (
+        tree.foreign_owned_parent,
+        tree.foreign_owned_research,
+        tree.foreign_owned_file,
+    ):
+        st = path.stat()
+        assert st.st_uid != os.geteuid(), (path, st.st_uid)
+        assert st.st_gid != os.getegid(), (path, st.st_gid)
+    assert os.access(
+        tree.foreign_owned_research, os.R_OK | os.W_OK | os.X_OK
+    )
     group_mode = stat.S_IMODE(tree.group_research.stat().st_mode)
     if os.geteuid() == tree.group_research.stat().st_uid:
         assert group_mode & 0o020, oct(group_mode)
@@ -1313,6 +1357,148 @@ async def test_symlinks_and_relocation_behavior(
 # ---------------------------------------------------------------------------
 # Conflict, rejection and missing-source failures
 # ---------------------------------------------------------------------------
+
+
+async def test_permissive_foreign_owned_sources_and_symlinked_ancestors(
+    ctx: LiveStack, http: LiveHttp, data_tree: DataTree
+) -> None:
+    await open_target(ctx, http, "live", LIVE)
+    live = ctx.token("live")
+    jobs: list[str] = []
+    grant_ids: list[str] = []
+    write_name = f"foreign-rw-{uuid.uuid4().hex}.txt"
+    write_path = data_tree.foreign_owned_research / write_name
+    try:
+        world = await _request_and_approve(
+            ctx,
+            http,
+            "live",
+            data_tree.permissive_world_research,
+            requested_access="ro",
+            label="permissive-world",
+        )
+        grant_ids.append(world["grant_id"])
+        assert world["native_path"] == str(data_tree.permissive_world_research)
+
+        group_payload = await gatewayctl_ok(
+            ctx,
+            "operator",
+            [
+                "data-grant",
+                "live",
+                "--for-client",
+                "live",
+                "--path",
+                str(data_tree.permissive_group_research),
+                "--read-only",
+                "--label",
+                "permissive-group",
+            ],
+        )
+        group = _approval_summary(group_payload)
+        grant_ids.append(group["grant_id"])
+        assert group["native_path"] == str(data_tree.permissive_group_research)
+
+        symlinked = await _request_and_approve(
+            ctx,
+            http,
+            "live",
+            data_tree.symlinked_research,
+            requested_access="ro",
+            label="symlinked-ancestor",
+        )
+        grant_ids.append(symlinked["grant_id"])
+        assert symlinked["native_path"] == str(
+            data_tree.symlinked_research_canonical
+        )
+
+        foreign = await _request_and_approve(
+            ctx,
+            http,
+            "live",
+            data_tree.foreign_owned_research,
+            requested_access="rw",
+            label="foreign-owned",
+        )
+        grant_ids.append(foreign["grant_id"])
+        assert foreign["native_path"] == str(data_tree.foreign_owned_research)
+        assert foreign["access"] == "rw"
+
+        handles = sorted(
+            [
+                world["handle"],
+                group["handle"],
+                symlinked["handle"],
+                foreign["handle"],
+            ]
+        )
+        job, _ = await _submit_private_ok(http, live, data_handles=handles)
+        jobs.append(job)
+        ready = await wait_job_ready(http, live, job, timeout=540.0)
+        assert job_data_handles(ready) == handles
+
+        read_probe = await _exec(
+            http,
+            live,
+            job,
+            (
+                f"cat {shlex.quote(str(data_tree.permissive_world_file))} && "
+                f"cat {shlex.quote(str(data_tree.permissive_group_file))} && "
+                f"cat {shlex.quote(str(data_tree.symlinked_research_file))} && "
+                f"cat {shlex.quote(str(data_tree.foreign_owned_file))}"
+            ),
+        )
+        assert read_probe.get("exit_status") == 0, read_probe
+        stdout = read_probe["stdout"]
+        for expected in (
+            PERMISSIVE_WORLD_TEXT,
+            PERMISSIVE_GROUP_TEXT,
+            SYMLINKED_RESEARCH_TEXT,
+            FOREIGN_OWNED_TEXT,
+        ):
+            assert expected.strip() in stdout, (expected, stdout)
+
+        write_probe = await _exec(
+            http,
+            live,
+            job,
+            (
+                f"printf 'foreign-ok\\n' > {shlex.quote(str(write_path))} && "
+                f"cat {shlex.quote(str(write_path))}"
+            ),
+        )
+        assert write_probe.get("exit_status") == 0, write_probe
+        assert write_probe["stdout"].strip() == "foreign-ok"
+        assert write_path.read_text(encoding="utf-8") == "foreign-ok\n"
+
+        mountinfo = await _mountinfo(http, live, job)
+        readonly_sources = (
+            data_tree.permissive_world_research,
+            data_tree.permissive_group_research,
+            data_tree.symlinked_research_canonical,
+        )
+        for source in readonly_sources:
+            entry = find_mountinfo(mountinfo, str(source))
+            assert entry is not None, (source, mountinfo)
+            assert mountinfo_is_readonly(entry), entry
+        foreign_entry = find_mountinfo(
+            mountinfo, str(data_tree.foreign_owned_research)
+        )
+        assert foreign_entry is not None, mountinfo
+        assert not mountinfo_is_readonly(foreign_entry), foreign_entry
+        await _cancel_and_wait(http, live, job)
+    finally:
+        with contextlib.suppress(Exception):
+            if write_path.exists():
+                write_path.unlink()
+        for job_id in jobs:
+            with contextlib.suppress(Exception):
+                status = await job_status(http, live, job_id)
+                if status.get("state") != "terminal":
+                    await _cancel_and_wait(
+                        http, live, job_id, cancel_token=ctx.token("operator")
+                    )
+        await _revoke_safely(ctx, grant_ids)
 
 
 async def test_conflicts_rejections_and_missing_source_startup(

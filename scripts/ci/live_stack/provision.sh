@@ -183,13 +183,18 @@ case "$DATA_RUN_ID" in
 esac
 LIVE_DATA_ROOT="/cmcp-live-data-${DATA_RUN_ID}"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
+FOREIGN_UID=65534
+FOREIGN_GID=65534
+[ "$(id -u "$ROUTE_USER")" != "$FOREIGN_UID" ] || FOREIGN_UID=0
+[ "$(id -g "$ROUTE_USER")" != "$FOREIGN_GID" ] || FOREIGN_GID=0
+FOREIGN_OWNER="${FOREIGN_UID}:${FOREIGN_GID}"
 sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0755 "$LIVE_DATA_ROOT"
 printf '%s\n' "$LIVE_DATA_ROOT" > "${LIVE_ROOT}/data-root.txt"
 as_route_user "$ROUTE_USER" python3 "${REPO_ROOT}/tests_live/data_fixtures.py" \
-    create --root "$LIVE_DATA_ROOT" \
+    create --root "$LIVE_DATA_ROOT" --foreign-owner "$FOREIGN_OWNER" \
     || die "failed to create data fixtures under ${LIVE_DATA_ROOT}"
 as_route_user "$ROUTE_USER" python3 "${REPO_ROOT}/tests_live/data_fixtures.py" \
-    verify --root "$LIVE_DATA_ROOT" \
+    verify --root "$LIVE_DATA_ROOT" --foreign-owner "$FOREIGN_OWNER" \
     || die "data fixture verification failed under ${LIVE_DATA_ROOT}"
 log "data fixtures ready under ${LIVE_DATA_ROOT}"
 for dir in \
