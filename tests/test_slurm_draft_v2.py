@@ -1634,6 +1634,118 @@ async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(
     assert_no_job_records(env.store)
 
 
+async def test_draft_uses_selected_source_environment_recipe_and_overrides(tmp_path):
+    raw = raw_without_hooks()
+    target = raw["targets"]["rosi"]
+    target["environments"]["default"] = {
+        "container_user": "wrong-default",
+        "build-revision": "default-rev",
+        "architecture": "riscv64",
+    }
+    target["environments"]["development"]["build-revision"] = "dev-rev-7"
+    target["environments"]["benchmark"] = {
+        "container_user": "bench-default",
+        "build-revision": "bench-rev-2",
+        "architecture": "arm64",
+    }
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    association = {"account": "project123", "qos": "normal"}
+
+    draft_default = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-dev",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    full_default = env.service.render_installer_artifacts(
+        draft_default,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    parsed_default = tomllib.loads(full_default.toml_fragment)
+    recipe_default = parsed_default["targets"]["rosi-dev"]["environments"]["default"]
+    assert recipe_default["container_user"] == "developer"
+    assert recipe_default["build-revision"] == "dev-rev-7"
+    assert recipe_default["architecture"] == "x86_64"
+    assert recipe_default["root_mode"] == "fakeroot"
+    assert recipe_default["container_user"] != "wrong-default"
+    assert recipe_default["build-revision"] != "default-rev"
+    cfg_default = validate_merged_artifact(
+        tmp_path,
+        raw,
+        full_default.toml_fragment,
+        draft_default.artifacts.acl_patch,
+        "rosi-dev",
+    )
+    resolved_default = (
+        cfg_default.targets["rosi-dev"]
+        .slurm_policy.queues["q-v100"]
+        .environments["default"]
+    )
+    assert resolved_default.container_user == "developer"
+    assert resolved_default.build_revision == "dev-rev-7"
+
+    draft_benchmark = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-bench",
+        environment="benchmark",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    full_benchmark = env.service.render_installer_artifacts(
+        draft_benchmark,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    parsed_benchmark = tomllib.loads(full_benchmark.toml_fragment)
+    recipe_benchmark = parsed_benchmark["targets"]["rosi-bench"][
+        "environments"
+    ]["default"]
+    assert recipe_benchmark["container_user"] == "runner"
+    assert recipe_benchmark["build-revision"] == "bench-rev-2"
+    assert recipe_benchmark["architecture"] == "x86_64"
+    assert recipe_benchmark["root_mode"] == "clean"
+    assert recipe_benchmark["clean-image"] == CLEAN_IMAGE
+    assert recipe_benchmark["image-digest"] == IMAGE_DIGEST
+    assert recipe_benchmark["gpus"] == ["nvidia"]
+    assert "image" not in recipe_benchmark
+    assert "build-location" not in recipe_benchmark
+    public_benchmark = tomllib.loads(draft_benchmark.artifacts.toml_fragment)
+    public_recipe = public_benchmark["targets"]["rosi-bench"]["environments"]["default"]
+    assert public_recipe["clean-image"] == "/REDACTED/clean-image.sif"
+    assert CLEAN_IMAGE not in draft_benchmark.artifacts.toml_fragment
+    cfg_benchmark = validate_merged_artifact(
+        tmp_path,
+        raw,
+        full_benchmark.toml_fragment,
+        draft_benchmark.artifacts.acl_patch,
+        "rosi-bench",
+    )
+    resolved_benchmark = (
+        cfg_benchmark.targets["rosi-bench"]
+        .slurm_policy.queues["q-v100"].environments["default"]
+    )
+    assert resolved_benchmark.image == "docker://ubuntu:24.04"
+    assert resolved_benchmark.container_user == "runner"
+    assert resolved_benchmark.root_mode == "clean"
+    assert resolved_benchmark.clean_image == CLEAN_IMAGE
+    assert resolved_benchmark.image_digest == IMAGE_DIGEST
+    assert resolved_benchmark.build_revision == "bench-rev-2"
+    assert resolved_benchmark.architecture == "x86_64"
+
+
 def _load_real_ops_helper():
     helper_path = (
         Path(__file__).resolve().parent.parent
