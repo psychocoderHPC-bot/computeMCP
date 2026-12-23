@@ -2003,6 +2003,24 @@ async def test_open_for_route_forward_failure_releases_port(monkeypatch):
     assert mgr.reserved == frozenset()
 
 
+@pytest.mark.parametrize("exc_type", [asyncio.CancelledError, RuntimeError])
+async def test_connect_releases_port_when_open_escapes(monkeypatch, exc_type):
+    """Cancellation or an unexpected error must not consume the reserved port."""
+    base = _free_port_block(1)
+    mgr = TunnelManager(SSHConfig(internal_port_min=base, internal_port_max=base))
+    target = make_target("hal", ["hal"])
+
+    async def abort_open(*args, **kwargs):
+        raise exc_type("aborted before tunnel was returned")
+
+    monkeypatch.setattr(mgr, "open_for_route", abort_open)
+
+    for _ in range(2):
+        with pytest.raises(exc_type):
+            await mgr.connect(target)
+        assert mgr.reserved == frozenset()
+
+
 async def test_open_route_connection_dials_without_provision_or_forward(monkeypatch):
     """A short-lived route dials the route but must not provision or forward."""
     class _Conn(_FakeConn):
