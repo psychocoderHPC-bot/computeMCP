@@ -576,7 +576,7 @@ class SlurmDiagnoseRow(_ResponseModel):
     """Projected ``jobs diagnose`` row."""
 
     job_id: str
-    state: str
+    state: str | None = None
     reason: str | None = None
     estimated_start: str | None = None
     observed_at: str | None = None
@@ -585,6 +585,7 @@ class SlurmDiagnoseRow(_ResponseModel):
     stale: bool = False
     queue: str | None = None
     environment: str | None = None
+    code: str | None = None
 
 
 class SlurmInspectPage(_ResponseModel):
