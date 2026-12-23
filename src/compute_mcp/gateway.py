@@ -14985,7 +14985,7 @@ class Gateway:
             DataRequestCreateRequest, body, "data.request"
         )
         physical, _target = gd.resolve_target_selector(
-            self, client, parsed.target
+            self, client, parsed.target, admin=client.is_admin
         )
         _set_audit_context(request, target=physical)
         service = self._data_access()
