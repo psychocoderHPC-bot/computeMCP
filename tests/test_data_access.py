@@ -435,6 +435,64 @@ def test_client_removal_tombstone_name_reuse_and_token_rotation(tmp_path: Path) 
     assert new_req.client_generation == new_gen
 
 
+def test_request_dedupe_and_limits_ignore_stale_generation(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    service.sync_clients(["alice", "bob"])
+    old_gen = service.client_generation("alice")
+    old = service.create_request(
+        client="alice",
+        target="jupiter",
+        path="/project/input",
+        access="ro",
+        reason="analysis",
+        request_id="reused-key",
+    )
+    assert old.client_generation == old_gen
+    for index in range(31):
+        service.create_request(
+            client="alice",
+            target="jupiter",
+            path=f"/project/input/old{index}",
+            access="ro",
+            reason="analysis",
+        )
+
+    service.sync_clients(["bob"])
+    service.sync_clients(["alice", "bob"])
+    new_gen = service.client_generation("alice")
+    assert new_gen is not None and new_gen != old_gen
+
+    replay = service.create_request(
+        client="alice",
+        target="jupiter",
+        path="/project/input",
+        access="ro",
+        reason="analysis",
+        request_id="reused-key",
+    )
+    assert replay.request_id != old.request_id
+    assert replay.client_generation == new_gen
+    assert replay.state == "pending"
+    deduped = service.create_request(
+        client="alice",
+        target="jupiter",
+        path="/project/input/old0",
+        access="ro",
+        reason="analysis",
+    )
+    assert deduped.request_id not in (old.request_id, replay.request_id)
+    assert deduped.client_generation == new_gen
+    overflow = service.create_request(
+        client="alice",
+        target="jupiter",
+        path="/project/input/overflow",
+        access="ro",
+        reason="analysis",
+    )
+    assert overflow.client_generation == new_gen
+    assert overflow.state == "pending"
+
+
 def test_corruption_is_fail_closed(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     service.sync_clients(["alice"])
