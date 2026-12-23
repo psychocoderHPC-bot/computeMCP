@@ -567,6 +567,22 @@ async def test_unused_environment_is_stopped(machine, make_gateway):
     assert await run(gateway, "host.b") == "host.b"
 
 
+async def test_idle_stop_ignores_naturally_closed_sessions(machine, make_gateway):
+    gateway = await make_gateway()
+    assert await run(gateway, "host.b") == "host.b"
+    target = gateway.config.targets["host.b"]
+    session = await gateway.sessions.create("all", target, None, 80, 24)
+    await until(lambda: session.closed)
+    assert session.id in gateway.sessions._sessions
+    assert gateway.sessions.count_for_target("host.b") == 0
+
+    runtime = gateway.runtimes["host.b"]
+    runtime.last_used -= 61
+    await gateway._check_environment("host.b")
+    assert "host.b" not in machine.containers
+    assert runtime.state == "disconnected"
+
+
 async def test_target_idle_stop_watches_environments_not_default(
     machine, make_gateway
 ):
