@@ -2207,7 +2207,7 @@ def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
 
 @pytest.mark.parametrize(
     ("token_state", "expected"),
-    [("malformed", ConfigError), ("missing", FileNotFoundError)],
+    [("malformed", ConfigError), ("missing", ConfigError)],
 )
 def test_v2_append_client_restores_config_when_token_file_invalid(
     tmp_path: Path, token_state, expected
