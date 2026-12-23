@@ -394,10 +394,16 @@ class EnrollmentManager:
     ) -> tuple[PendingEnrollment, str]:
         """Register a pending request; return it and the plaintext poll secret."""
         self._expire()
-        pending_count = sum(
-            1 for r in self._requests.values() if r.status == PENDING
+        # Approved-but-uncollected requests retain their plaintext token and
+        # access tree until collected or denied and no longer expire with the
+        # pending TTL, so they consume the same bounded queue capacity as
+        # pending requests.
+        live_count = sum(
+            1
+            for r in self._requests.values()
+            if r.status in (PENDING, APPROVED)
         )
-        if pending_count >= self._max_pending:
+        if live_count >= self._max_pending:
             raise EnrollmentQueueFull(
                 "too many pending enrollment requests; try again later"
             )

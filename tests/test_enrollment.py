@@ -58,6 +58,21 @@ def test_queue_is_bounded():
         mgr.create("c", (), None, None)
 
 
+def test_approved_uncollected_entries_count_toward_queue_bound():
+    mgr = EnrollmentManager(max_pending=2)
+    first, _ = mgr.create("a", (), None, None)
+    second, _ = mgr.create("b", (), None, None)
+    mgr.approve(first.request_id, access={})
+    mgr.approve(second.request_id, access={})
+    assert [r.status for r in mgr.list_pending()] == [APPROVED, APPROVED]
+    with pytest.raises(EnrollmentQueueFull):
+        mgr.create("c", (), None, None)
+    # Denying an uncollected approved entry releases its queue slot.
+    mgr.deny(first.request_id)
+    third, _ = mgr.create("c", (), None, None)
+    assert third.status == "pending"
+
+
 def test_expiry_drops_pending(monkeypatch):
     mgr = EnrollmentManager(ttl=0.01)
     pending, _ = mgr.create("ci", (), None, None)

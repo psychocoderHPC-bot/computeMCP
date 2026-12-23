@@ -5018,8 +5018,14 @@ async def test_open_session_closed_and_file_requests_refused_after_revoke(
         await env.gw.stop()
 
 
+@pytest.mark.parametrize(
+    "past_ttl",
+    [False, True],
+    ids=["immediate", "past_ttl"],
+)
 async def test_enrollment_deny_approved_uncollected_removes_client_and_token(
     tmp_path,
+    past_ttl,
 ):
     raw = gateway_raw()
     raw["server"] = {"allow_enrollment": True}
@@ -5089,6 +5095,10 @@ async def test_enrollment_deny_approved_uncollected_removes_client_and_token(
             "/v1/targets/rosi", headers=auth(token)
         )
         assert accepted.status == 200, await accepted.text()
+        if past_ttl:
+            # Simulate the request aging past enroll_ttl while uncollected;
+            # approval must keep it APPROVED and revocable by deny.
+            pending.expires_at = 0.0
 
         denied = await client.post(
             f"/v1/enroll-requests/{request_id}/deny",
@@ -5113,6 +5123,13 @@ async def test_enrollment_deny_approved_uncollected_removes_client_and_token(
             headers={"X-Enroll-Secret": secret},
         )
         assert (await polled.json())["status"] == "denied"
+        # Cleanup removed the client id, so the same client can enroll again.
+        again = await client.post(
+            "/v1/enroll",
+            json={"client_id": "denyci", "label": "Deny CI"},
+        )
+        assert again.status == 200, await again.text()
+        assert (await again.json())["status"] == "pending"
     finally:
         await client.close()
         await env.gw.stop()
