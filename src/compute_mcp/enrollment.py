@@ -629,10 +629,16 @@ class EnrollmentManager:
     def _expire(self) -> None:
         now = time.time()
         for request in self._requests.values():
-            if (
-                request.status in (PENDING, APPROVED)
-                and request.is_expired(now)
-            ):
+            # Only never-approved requests expire here.  Approving a request
+            # persists its grant to the client config and token file, and this
+            # synchronous in-memory queue cannot perform the gateway's locked
+            # file rollback.  Expiring an APPROVED request into EXPIRED would
+            # orphan that persisted grant: deny_enrollment only cleans up
+            # APPROVED requests, and the plaintext token would be dropped.  Keep
+            # approved requests live so they stay collectible and deniable
+            # (the gateway deny path removes the appended client block and
+            # token hash under the enrollment lock).
+            if request.status == PENDING and request.is_expired(now):
                 request.status = EXPIRED
                 request.token = None
         self._prune_terminal_history()

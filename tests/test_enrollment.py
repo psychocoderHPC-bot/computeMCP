@@ -682,6 +682,82 @@ def test_expired_terminal_history_is_pollable_and_bounded(monkeypatch):
     assert len(mgr._requests) <= 2
 
 
+def test_approved_enrollment_does_not_expire_into_orphaned_grant(monkeypatch):
+    import compute_mcp.enrollment as enrollment_module
+
+    class Clock:
+        now = 2000.0
+
+        @classmethod
+        def time(cls):
+            return cls.now
+
+    monkeypatch.setattr(enrollment_module, "time", Clock)
+    mgr = EnrollmentManager(ttl=10.0)
+    pending, secret = mgr.create("ci", ("hal",), None, None)
+    mgr.approve(pending.request_id, access={"hal": {"max-jobs": 1}})
+    token = pending.token
+    assert token
+    # Approval persists a grant; the request must stay revocable/collectible
+    # past enroll_ttl instead of turning EXPIRED and losing deny cleanup.
+    Clock.now = 2001.0 + 10.0
+    assert pending.is_expired()
+    assert mgr.get_by_id(pending.request_id).status == APPROVED
+    assert mgr.get(pending.request_id, secret).status == APPROVED
+    assert [r.request_id for r in mgr.list_pending()] == [pending.request_id]
+    assert mgr.consume(pending) == token
+    assert pending.status == "consumed"
+
+
+def test_approved_enrollment_past_ttl_can_still_be_denied_for_cleanup(monkeypatch):
+    import compute_mcp.enrollment as enrollment_module
+
+    class Clock:
+        now = 3000.0
+
+        @classmethod
+        def time(cls):
+            return cls.now
+
+    monkeypatch.setattr(enrollment_module, "time", Clock)
+    mgr = EnrollmentManager(ttl=10.0)
+    pending, _ = mgr.create("ci", ("hal",), None, None)
+    mgr.approve(pending.request_id, access={"hal": {"max-jobs": 1}})
+    assert pending.token
+    Clock.now = 3001.0 + 10.0
+    assert mgr.get_by_id(pending.request_id).status == APPROVED
+    assert mgr.begin_deny(pending.request_id) is pending
+    # The gateway deny path uses begin_deny/finish_deny after _expire(); the
+    # approved request must still reach DENIED so its config grant is removed.
+    denied = mgr.finish_deny(pending.request_id)
+    assert denied.status == DENIED
+    assert denied.token is None
+    assert mgr.consume(denied) is None
+
+
+def test_pending_enrollment_still_expires_cleanly_after_ttl(monkeypatch):
+    import compute_mcp.enrollment as enrollment_module
+
+    class Clock:
+        now = 4000.0
+
+        @classmethod
+        def time(cls):
+            return cls.now
+
+    monkeypatch.setattr(enrollment_module, "time", Clock)
+    mgr = EnrollmentManager(ttl=10.0)
+    pending, secret = mgr.create("ci", ("hal",), None, None)
+    Clock.now = 4001.0 + 10.0
+    gone = mgr.get(pending.request_id, secret)
+    assert gone.status == "expired"
+    assert gone.token is None
+    assert gone.access is None
+    assert mgr.list_pending() == []
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, access={})
+
+
 def test_reapproval_of_approved_or_consumed_preserves_grants_and_claim():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("ci", ("rosi",), None, None)
