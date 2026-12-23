@@ -234,6 +234,95 @@ def _update_bashrc(bashrc: Path, *, source_file: Path | None, url: str, token: s
         ) from exc
 
 
+def _preflight_env_file(path: Path) -> None:
+    """Check that the env file can be created before consuming a token."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise HandshakeError(
+                    f"refusing to write env file through symlink {path}"
+                )
+            if not stat.S_ISREG(existing.st_mode):
+                raise HandshakeError(
+                    f"cannot write 0600 env file {path}: not a regular file"
+                )
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.preflight.", suffix=".tmp", dir=path.parent
+        )
+        os.close(fd)
+        Path(tmp_name).unlink()
+    except HandshakeError:
+        raise
+    except OSError as exc:
+        raise HandshakeError(
+            f"cannot write 0600 env file {path}: {exc}"
+        ) from exc
+
+
+def _preflight_bashrc(bashrc: Path) -> None:
+    """Check that the shell rc file can be updated before polling."""
+    try:
+        if bashrc.is_symlink() or bashrc.exists():
+            try:
+                target = bashrc.stat()
+            except FileNotFoundError:
+                target = None
+            if target is not None:
+                if stat.S_ISDIR(target.st_mode):
+                    raise HandshakeError(
+                        f"cannot update shell file {bashrc}: is a directory"
+                    )
+                if not os.access(bashrc, os.R_OK | os.W_OK):
+                    raise HandshakeError(
+                        f"cannot update shell file {bashrc}: permission denied"
+                    )
+                return
+        parent = bashrc.parent
+        if not parent.is_dir():
+            raise HandshakeError(
+                f"cannot update shell file {bashrc}: "
+                "parent directory does not exist"
+            )
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{bashrc.name}.preflight.", suffix=".tmp", dir=parent
+        )
+        os.close(fd)
+        Path(tmp_name).unlink()
+    except HandshakeError:
+        raise
+    except OSError as exc:
+        raise HandshakeError(
+            f"cannot update shell file {bashrc}: {exc}"
+        ) from exc
+
+
+def _emit_token_recovery(
+    base: str, token: str, error: Exception, *, env_path: Path | None = None
+) -> None:
+    """Print the consumed one-shot token when persisting local configuration failed."""
+    print(
+        "\nWARNING: access was approved and the one-shot token was consumed, "
+        f"but saving local configuration failed: {error}",
+        file=sys.stderr,
+    )
+    if env_path is not None:
+        print(
+            f"The token was saved to {env_path} before the failure.",
+            file=sys.stderr,
+        )
+    print(
+        "Save this token now; it cannot be retrieved again:\n"
+        f"export COMPUTEMCP_GATEWAY={json.dumps(base)}\n"
+        f"export COMPUTEMCP_TOKEN={json.dumps(token)}",
+        file=sys.stderr,
+    )
+
+
 def _mcp_snippet(url: str, token: str) -> str:
     return (
         '  "compute": {\n'
@@ -287,6 +376,12 @@ def build_parser() -> argparse.ArgumentParser:
 async def _run(args: argparse.Namespace) -> int:
     base = _build_gateway_url(args)
     targets = _validate_system_targets(_parse_system(args.system))
+    env_path = None
+    if not args.no_write:
+        if args.env_file is not None:
+            env_path = Path(os.path.abspath(args.env_file.expanduser()))
+            _preflight_env_file(env_path)
+        _preflight_bashrc(args.bashrc)
 
     print(f"Requesting access to {base} as client {args.client_id!r}", file=sys.stderr)
     print(f"targets: {', '.join(targets) or '(empty - no systems)'}", file=sys.stderr)
@@ -334,11 +429,16 @@ async def _run(args: argparse.Namespace) -> int:
 
     source_file = None
     if not args.no_write:
-        if args.env_file is not None:
-            env_path = Path(os.path.abspath(args.env_file.expanduser()))
-            _write_env_file(env_path, _render_env_file(base, token))
-            source_file = env_path.resolve()
-        _update_bashrc(args.bashrc, source_file=source_file, url=base, token=token)
+        try:
+            if env_path is not None:
+                _write_env_file(env_path, _render_env_file(base, token))
+                source_file = env_path.resolve()
+            _update_bashrc(args.bashrc, source_file=source_file, url=base, token=token)
+        except Exception as exc:
+            _emit_token_recovery(base, token, exc, env_path=source_file)
+            if isinstance(exc, HandshakeError):
+                raise
+            raise HandshakeError(str(exc)) from exc
         print(
             f"Updated {args.bashrc}"
             + (f" (sourcing {source_file})" if source_file else ""),

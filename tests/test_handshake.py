@@ -117,6 +117,145 @@ def test_main_reports_unwritable_bashrc_without_traceback(
     assert "Traceback" not in captured.err
 
 
+def test_preflight_failure_stops_before_enrollment_and_poll(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    calls = []
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        calls.append("request")
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        calls.append("poll")
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    rc = tmp_path / "absent" / ".bashrc"
+    assert handshake_mod.main(["--bashrc", str(rc), "--json", "ci"]) == 1
+    assert calls == []
+    assert "error: cannot update shell file" in capsys.readouterr().err
+
+
+async def test_preflight_env_file_rejects_directory_before_poll(
+    tmp_path: Path, monkeypatch
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        raise AssertionError("enrollment should not run after preflight failure")
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        raise AssertionError("poll should not run after preflight failure")
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    env = tmp_path / "envdir"
+    env.mkdir()
+    rc = tmp_path / ".bashrc"
+    args = handshake_mod.build_parser().parse_args(
+        ["--env-file", str(env), "--bashrc", str(rc), "ci"]
+    )
+    with pytest.raises(HandshakeError, match="not a regular file"):
+        await handshake_mod._run(args)
+
+
+def test_post_approval_bashrc_failure_emits_consumed_token(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    def fail_update(*args, **kwargs):
+        raise HandshakeError("cannot update shell file")
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    monkeypatch.setattr(handshake_mod, "_update_bashrc", fail_update)
+    rc = tmp_path / ".bashrc"
+    assert handshake_mod.main(
+        ["--bashrc", str(rc), "--json", "ci"]
+    ) == 1
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert "one-shot token was consumed" in err
+    assert "tok-secret" in err
+    assert "cannot be retrieved again" in err
+
+
+def test_post_approval_env_file_failure_emits_token_and_skips_bashrc(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    bashrc_calls = []
+
+    def fail_env_write(*args, **kwargs):
+        raise HandshakeError("cannot write 0600 env file: disk full")
+
+    def record_bashrc(*args, **kwargs):
+        bashrc_calls.append(kwargs)
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    monkeypatch.setattr(handshake_mod, "_write_env_file", fail_env_write)
+    monkeypatch.setattr(handshake_mod, "_update_bashrc", record_bashrc)
+    env = tmp_path / "private" / "env"
+    rc = tmp_path / ".bashrc"
+    assert handshake_mod.main(
+        ["--env-file", str(env), "--bashrc", str(rc), "--json", "ci"]
+    ) == 1
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert "tok-secret" in err
+    assert "cannot be retrieved again" in err
+    assert bashrc_calls == []
+    assert not env.exists()
+
+
+def test_env_file_survives_later_bashrc_failure(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    def fail_update(*args, **kwargs):
+        raise HandshakeError("cannot update shell file")
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    monkeypatch.setattr(handshake_mod, "_update_bashrc", fail_update)
+    env = tmp_path / "private" / "env"
+    rc = tmp_path / ".bashrc"
+    assert handshake_mod.main(
+        ["--env-file", str(env), "--bashrc", str(rc), "--json", "ci"]
+    ) == 1
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert "tok-secret" in env.read_text()
+    err = capsys.readouterr().err
+    assert str(env.resolve()) in err
+    assert "tok-secret" in err
+
+
 def test_mcp_snippet_is_valid_json_fragment():
     snippet = "{" + _mcp_snippet("http://gw:2223", "tok") + "}"
     parsed = json.loads(snippet)
