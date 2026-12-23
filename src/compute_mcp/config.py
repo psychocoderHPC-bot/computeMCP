@@ -6764,6 +6764,7 @@ def _append_client_v2(
     access: object,
     resource_limits: Mapping[str, object] | None,
     *,
+    token_file: str | Path | None = None,
     presets: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     normalized = _normalize_v2_access_parameter(access)
@@ -6819,7 +6820,7 @@ def _append_client_v2(
         existing += "\n"
     _atomic_write(path, existing + block)
     try:
-        load_config(path, token_file=None)
+        load_config(path, token_file=token_file)
     except Exception:
         # Restore on every validation failure (including malformed/missing
         # token files) so a bad append cannot leave a broken config behind.
@@ -6834,6 +6835,7 @@ def append_client(
     access: Mapping[str, object],
     label: str | None = None,
     resource_limits: Mapping[str, object] | None = None,
+    token_file: str | Path | None = None,
     presets: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     """Append a config v2 ``[clients.<id>]`` block, then re-validate it.
@@ -6847,6 +6849,8 @@ def append_client(
     ``resource_limits`` and strict ``[clients.<id>.presets.<alias>]`` grant
     tables (only ``max-jobs``) follow the client table.  The post-write reload
     validates every reference and restores the original file on error.
+    ``token_file`` overrides the config's ``[auth] token_file`` and the
+    default token file location during that validation.
 
     Enrollment approval appends clients without an ``admin`` key; the appended
     client therefore loads with ``admin = false`` even for broad access.  Only a
@@ -6871,6 +6875,7 @@ def append_client(
             label,
             access,
             resource_limits,
+            token_file=token_file,
             presets=presets,
         )
 

@@ -14346,6 +14346,7 @@ class Gateway:
                         label=pending.label,
                         access=grants["access"],
                         resource_limits=grants.get("resource_limits"),
+                        token_file=self.config.token_file,
                     )
                     await self.reload()
                     reloaded = True

@@ -804,6 +804,59 @@ def test_append_client_preserves_existing_and_loads(tmp_path):
     assert not loaded.clients["newci"].allow_all
 
 
+def test_append_client_validates_with_explicit_token_file_outside_config_dir(
+    tmp_path,
+):
+    from compute_mcp.config import append_client, append_token_hash
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    cfg = cfg_dir / "config.toml"
+    # A stale default token file next to the config must not be used when the
+    # operator supplied an explicit CLI token_file elsewhere.
+    (cfg_dir / "tokens.toml").write_text(
+        '[tokens]\nci = "ci-secret"\n', encoding="utf-8"
+    )
+    token_dir = tmp_path / "secrets"
+    token_dir.mkdir()
+    tok = token_dir / "tokens.toml"
+    _write_base_config(cfg)
+    append_token_hash(tok, "newci", "plain", create=True)
+    append_client(
+        cfg,
+        "newci",
+        label="External token",
+        access={"hal": {"max-jobs": 1}},
+        token_file=str(tok),
+    )
+    assert "[clients.newci]" in cfg.read_text()
+    loaded = load_config(cfg, token_file=str(tok))
+    assert set(loaded.clients) == {"ci", "newci"}
+    assert loaded.token_file == str(tok)
+    assert loaded.clients["newci"].may_access("hal")
+
+
+def test_append_client_without_token_file_ignores_external_token_and_restores(
+    tmp_path,
+):
+    from compute_mcp.config import append_client, append_token_hash
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    cfg = cfg_dir / "config.toml"
+    token_dir = tmp_path / "secrets"
+    token_dir.mkdir()
+    tok = token_dir / "tokens.toml"
+    _write_base_config(cfg)
+    append_token_hash(tok, "newci", "plain", create=True)
+    before = cfg.read_text()
+    with pytest.raises(ConfigError, match="needs token_hash, token"):
+        append_client(
+            cfg, "newci", access={"hal": {"max-jobs": 1}}
+        )
+    assert cfg.read_text() == before
+
+
 def test_append_client_unknown_target_is_rejected(tmp_path):
     from compute_mcp.config import append_client, append_token_hash
 
