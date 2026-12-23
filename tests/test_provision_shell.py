@@ -8289,6 +8289,205 @@ def test_provision_select_workspace_rejects_symlink_in_missing_target_root(tmp_p
     assert result.returncode != 0
     assert "refusing symlink in target home root" in result.stderr
     assert not (real_root / "site").exists()
+def _v2_provision_fields(storage: Path, system: str, generation: str) -> dict[str, str]:
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable_root = environment_dir / "writable" / generation
+    return {
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+            writable_root / "shared" / "sandbox"
+        ),
+        "COMPUTEMCP_BUILD_REVISION": "0",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+        "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+    }
+
+
+def test_v2_provision_shell_uses_recorded_home_not_legacy_default(
+    tmp_path, stubs, fake_slurm_env
+):
+    """v2 shell loads the persisted deployment home instead of $SYSTEM_DIR/home."""
+    system = "v2shell"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2s"
+    )
+    generation = "b" * 16
+    home_base = workdir / "homes"
+    env.update(_v2_provision_fields(storage, system, generation))
+    env.update(
+        {
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_HOME_BASE": str(home_base),
+        }
+    )
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+
+    prepared = _run_provision(env, workdir, "prepare", "v2s")
+    assert prepared.returncode == 0, prepared.stderr
+    job_state = _job_dir(storage, system, "v2s")
+    expected_home = (home_base / "shared").resolve()
+    assert (job_state / "home").read_text(encoding="utf-8").strip() == str(
+        expected_home
+    )
+
+    (job_state / "jobid").write_text("4242\n", encoding="utf-8")
+    (job_state / "ready").write_text("fake-node\n", encoding="utf-8")
+    shell_log = workdir / "shell-home.log"
+    shell_bin = workdir / "shell-bin"
+    shell_bin.mkdir()
+    _write_stub(
+        shell_bin / "srun",
+        "#!/usr/bin/env bash\n"
+        f"printf '%s\\n' \"${{COMPUTEMCP_HOST_HOME:-}}\" > '{shell_log}'\n"
+        "exit 0\n",
+    )
+    shell_env = dict(env)
+    shell_env["COMPUTEMCP_HOST_HOME"] = ""
+    shell_env["PATH"] = str(shell_bin) + os.pathsep + env["PATH"]
+
+    shell = _run_provision(shell_env, workdir, "shell", "v2s")
+    assert shell.returncode == 0, (shell.returncode, shell.stderr)
+    assert shell_log.read_text(encoding="utf-8").strip() == str(expected_home)
+    assert str(expected_home) != str(storage / system / "home")
+
+
+def test_v2_direct_stop_uses_recorded_home_and_rejects_tampering(tmp_path, stubs):
+    """v2 direct stop uses the recorded home and fails closed on a tampered one."""
+    system = "v2dstop"
+    workdir = tmp_path / system
+    workdir.mkdir()
+    storage = workdir / "storage"
+    bundle = workdir / "bundle"
+    bundle.mkdir()
+    bundle_provision = bundle / "computemcp-provision.sh"
+    shutil.copy2(PROVISION, bundle_provision)
+    log = workdir / "container-home.log"
+    container = bundle / "computemcp-container.sh"
+    container.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s|%s\\n' \"${{1:-}}\" \"${{COMPUTEMCP_HOST_HOME:-}}\" >> {log}\n"
+        "case \"${1:-}\" in\n"
+        "  start)\n"
+        "    printf '127.0.0.1:%s\\n' \"$COMPUTEMCP_CONTAINER_PORT\" > \"$COMPUTEMCP_STATE_DIR/container.endpoint\"\n"
+        "    printf '%s\\n' \"$COMPUTEMCP_CONTAINER_PORT\" > \"$COMPUTEMCP_STATE_DIR/container.port\"\n"
+        "    exit 0 ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    container.chmod(0o755)
+    port = _free_port()
+    env = _base_env(system, storage, port)
+    env.update(_v2_provision_fields(storage, system, "e" * 16))
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+    env.pop("COMPUTEMCP_HOME_BASE", None)
+    env.update(
+        {
+            "PATH": stubs.direct.shell_path,
+            "DOCKER_STUB_LOG": str(workdir / "docker.log"),
+            "DOCKER_STUB_STATE": str(workdir / "dockerstate"),
+        }
+    )
+
+    def run_bundle(action: str, run_env: dict[str, str]):
+        return subprocess.run(
+            ["bash", str(bundle_provision), action],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            env=run_env,
+            cwd=workdir,
+        )
+
+    submitted = run_bundle("submit", env)
+    assert submitted.returncode == 0, (submitted.returncode, submitted.stderr)
+    deployment_id = env["COMPUTEMCP_DEPLOYMENT_ID"]
+    expected_home = (
+        Path(f"{storage}-homes") / deployment_id / "shared"
+    ).resolve()
+    state = storage / system / "state"
+    assert (state / "home").read_text(encoding="utf-8").strip() == str(
+        expected_home
+    )
+
+    stop_env = dict(env)
+    stop_env["COMPUTEMCP_HOST_HOME"] = ""
+    stopped = run_bundle("stop", stop_env)
+    assert stopped.returncode == 0, (stopped.returncode, stopped.stderr)
+    lines = log.read_text(encoding="utf-8").splitlines()
+    stop_homes = [
+        line.split("|", 1)[1] for line in lines if line.startswith("stop|")
+    ]
+    assert stop_homes and stop_homes[-1] == str(expected_home)
+    assert stop_homes[-1] != str(storage / system / "home")
+
+    before_tamper = log.read_text(encoding="utf-8")
+    (state / "home").write_text(
+        str(tmp_path / "outside-home") + "\n", encoding="utf-8"
+    )
+    tampered = run_bundle("stop", stop_env)
+    assert tampered.returncode == 2, (tampered.returncode, tampered.stderr)
+    assert "invalid recorded host home" in tampered.stderr
+    assert log.read_text(encoding="utf-8") == before_tamper
+
+
+@pytest.mark.parametrize(
+    ("value_kind", "expected"),
+    [
+        ("good", ""),
+        ("outside", "outside the configured home base"),
+        ("traversal", "unsafe components"),
+        ("symlink", "refusing a symlink"),
+        ("relative", "absolute and canonical"),
+        ("trailing", "absolute and canonical"),
+    ],
+)
+def test_validate_recorded_home_rejects_unsafe_paths(
+    tmp_path, value_kind, expected
+):
+    """Recorded home validation enforces the same path safety as select_home."""
+    root = tmp_path / "homes"
+    shared = root / "shared"
+    shared.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape = root / "escape"
+    escape.symlink_to(outside, target_is_directory=True)
+    values = {
+        "good": str(shared),
+        "outside": str(outside),
+        "traversal": str(root) + "/shared/../outside",
+        "symlink": str(escape / "shared"),
+        "relative": "homes/shared",
+        "trailing": str(shared) + "/",
+    }
+    script = PROVISION.read_text(encoding="utf-8")
+    code = (
+        "set -euo pipefail\n"
+        + _shell_function(script, "validate_recorded_home")
+        + 'validate_recorded_home "$1" "$2"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code, "probe", values[value_kind], str(root)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if expected:
+        assert result.returncode == 2, (value_kind, result.stdout, result.stderr)
+        assert expected in result.stderr, (value_kind, result.stderr)
+    else:
+        assert result.returncode == 0, (value_kind, result.stdout, result.stderr)
 
 
 @pytest.mark.parametrize("action", ["prepare", "submit"])

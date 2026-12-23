@@ -238,7 +238,11 @@ if ! { [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] && [ "$NAME" != . ] && [ "$
 fi
 
 SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-$SYSTEM_DIR/sandbox}"
-HOST_HOME="${COMPUTEMCP_HOST_HOME:-$SYSTEM_DIR/home}"
+# Do not derive the legacy $SYSTEM_DIR/home default here: it would leak into
+# container settings for actions that never call select_home (notably shell
+# and stop).  select_home derives the effective home for prepare/submit, and
+# load_action_home resolves the recorded deployment home for container actions.
+HOST_HOME="${COMPUTEMCP_HOST_HOME:-}"
 RUNTIME="${COMPUTEMCP_CONTAINER_RUNTIME:-}"
 IMAGE="${COMPUTEMCP_IMAGE:-}"
 GPU_VENDORS="${COMPUTEMCP_GPU_VENDORS:-}"
@@ -687,6 +691,86 @@ select_home() {
     export COMPUTEMCP_HOST_HOME="$HOST_HOME"
 }
 
+validate_recorded_home() {
+    local VALUE="$1"
+    local EXPECTED_BASE="${2:-}"
+    python3 - "$VALUE" "$EXPECTED_BASE" <<'PY'
+import os
+import re
+import sys
+
+value, base = sys.argv[1:3]
+
+
+def fail(message):
+    sys.stderr.write("invalid recorded host home: %s\n" % message)
+    raise SystemExit(2)
+
+
+if not value:
+    fail("empty path")
+if len(value) > 1024:
+    fail("path too long")
+if (
+    not value.startswith("/")
+    or value == "/"
+    or value.endswith("/")
+    or "//" in value
+):
+    fail("path must be absolute and canonical")
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+    fail("path contains control characters")
+parts = value.split("/")[1:]
+if any(part in ("", ".", "..") for part in parts):
+    fail("path contains unsafe components")
+if base:
+    if (
+        not base.startswith("/")
+        or base == "/"
+        or base.endswith("/")
+        or "//" in base
+    ):
+        fail("configured home base is not canonical")
+    if not re.fullmatch(r"/[A-Za-z0-9._/@+=-]*", base):
+        fail("configured home base contains unsupported characters")
+    if not re.fullmatch(r"/[A-Za-z0-9._/@+=-]*", value):
+        fail("path contains unsupported characters")
+    if value == base or not value.startswith(base + "/"):
+        fail("path is outside the configured home base")
+current = "/"
+for part in parts:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        fail("refusing a symlink in the home path: " + current)
+    if os.path.lexists(current) and not os.path.isdir(current):
+        fail("home path component is not a directory: " + current)
+PY
+}
+
+load_action_home() {
+    local RECORDED_FILE="$STATE/home"
+    if [ -e "$RECORDED_FILE" ] || [ -L "$RECORDED_FILE" ]; then
+        if [ -L "$RECORDED_FILE" ] || [ ! -f "$RECORDED_FILE" ]; then
+            echo "Invalid recorded host home state: $RECORDED_FILE is not a regular file." >&2
+            exit 2
+        fi
+        local RECORDED
+        RECORDED="$(head -n 1 -- "$RECORDED_FILE" 2>/dev/null || true)"
+        validate_recorded_home "$RECORDED" "${COMPUTEMCP_HOME_BASE:-}" || exit 2
+        HOST_HOME="$RECORDED"
+        export COMPUTEMCP_HOST_HOME="$HOST_HOME"
+        return 0
+    fi
+    if [ "$V2_ENV" = 1 ]; then
+        # No recorded home yet: resolve from the validated v2 layout rather
+        # than leaking the legacy $SYSTEM_DIR/home default.
+        select_home
+        return 0
+    fi
+    HOST_HOME="${COMPUTEMCP_HOST_HOME:-$SYSTEM_DIR/home}"
+    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
+}
+
 select_workspace() {
     if [ -z "$WORKSPACE_DIR" ]; then
         [ -z "$WORKSPACE_MODE" ] || {
@@ -899,7 +983,7 @@ PYWS
 export COMPUTEMCP_SYSTEM="$SYSTEM"
 export COMPUTEMCP_STATE_DIR="$JOB_STATE"
 export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
-export COMPUTEMCP_HOST_HOME="$HOST_HOME"
+[ -z "$HOST_HOME" ] || export COMPUTEMCP_HOST_HOME="$HOST_HOME"
 export COMPUTEMCP_CONTAINER_RUNTIME="$RUNTIME"
 export COMPUTEMCP_IMAGE="$IMAGE"
 export COMPUTEMCP_GPU_VENDORS="$GPU_VENDORS"
@@ -1130,7 +1214,7 @@ if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
         export COMPUTEMCP_STORAGE_ROOT="$DERIVED_ROOT"
         export COMPUTEMCP_STATE_DIR="$STATE_ROOT"
         export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
-        export COMPUTEMCP_HOST_HOME="$HOST_HOME"
+        [ -z "$HOST_HOME" ] || export COMPUTEMCP_HOST_HOME="$HOST_HOME"
         export COMPUTEMCP_CONTAINER_PORT="$CONTAINER_PORT"
     fi
 fi
@@ -2202,6 +2286,7 @@ attach_job() {
 # --- Cancel and detach ------------------------------------------------------
 cancel_job() {
     if [ "$MODE" = direct ]; then
+        load_action_home
         bash "$CONTAINER_SCRIPT" stop
         echo "Stopped direct container ${SYSTEM}; files remain." >&2
         return 0
@@ -2270,6 +2355,7 @@ detach_job() {
 case "$ACTION" in
     stop)
         if [ "$MODE" = direct ]; then
+            load_action_home
             bash "$CONTAINER_SCRIPT" stop
             echo "Stopped direct container ${SYSTEM}; files remain." >&2
         else
@@ -2334,6 +2420,7 @@ case "$ACTION" in
             export COMPUTEMCP_HOST_HOME="$HOST_HOME"
             ensure_container
             printf '%s\n' direct > "$STATE/mode"
+            printf '%s\n' "$HOST_HOME" > "$STATE/home"
             direct_provision
             exit 0
         fi
@@ -2353,6 +2440,7 @@ if [ "$ACTION" = shell ]; then
     NODE=""
     [ -s "$STATE/ready" ] && read -r NODE < "$STATE/ready"
     [ -n "$NODE" ] || { echo 'Tracked job has no ready node.' >&2; exit 1; }
+    load_action_home
     SHELL_SRUN_ARGS=()
     [ -z "$CLUSTER" ] || SHELL_SRUN_ARGS+=(--clusters="$CLUSTER")
     exec srun "${SHELL_SRUN_ARGS[@]}" --jobid="$JOBID" --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 \
