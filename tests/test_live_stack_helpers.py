@@ -250,13 +250,15 @@ def _render_live_config(
     host_key_mode: str,
     container_pin: str = "",
     direct_pin: str = "",
+    runtime: str = "docker",
+    extra_args=(),
 ):
     config_file = tmp_path / "gateway" / "config.toml"
     command = [
         sys.executable,
         str(RENDER_CONFIG),
         "--runtime",
-        "docker",
+        runtime,
         "--host-key-mode",
         host_key_mode,
         "--container-host-key-pin",
@@ -303,6 +305,7 @@ def _render_live_config(
         str(tmp_path / "direct-bin"),
         "--data-root",
         "/cmcp-live-data-test",
+        *extra_args,
     ]
     return command, config_file
 
@@ -373,6 +376,52 @@ def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
     )
     assert missing.returncode != 0
     assert "--direct-container-host-key-pin" in missing.stderr
+
+
+def test_provision_derives_home_dirs_for_all_rendered_environments(tmp_path):
+    provision = (
+        REPO / "scripts" / "ci" / "live_stack" / "provision.sh"
+    ).read_text(encoding="utf-8")
+    marker = "<<'PYCONFIGENVS'\n"
+    start = provision.index(marker) + len(marker)
+    end = provision.index("\nPYCONFIGENVS\n", start)
+    snippet = provision[start:end]
+
+    render_root = tmp_path / "render"
+    command, config_file = _render_live_config(
+        render_root,
+        runtime="apptainer",
+        host_key_mode="secured",
+        container_pin="SHA256:" + "L" * 43,
+        direct_pin="SHA256:" + "D" * 43,
+        extra_args=[
+            "--clean-image",
+            "/tmp/cmcp-live-stack/clean/ubuntu-clean.sif",
+            "--clean-image-digest",
+            "sha256:" + "0" * 64,
+            "--clean-host-key-pin",
+            "SHA256:" + "C" * 43,
+        ],
+    )
+    rendered = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    homes = render_root / "homes"
+    derived = subprocess.run(
+        [sys.executable, "-c", snippet, str(config_file), str(homes)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert derived.returncode == 0, derived.stderr
+    paths = set(derived.stdout.splitlines())
+    assert str(homes / "live/queues/cpu/environments/ubuntu") in paths
+    assert str(homes / "live/queues/cpu/environments/ubuntu-clean") in paths
+    assert str(homes / "live/workspaces/shared") in paths
+    assert str(homes / "live/workspaces/agents") in paths
+    assert str(homes / "live_direct/workspaces/agents") in paths
 
 
 FAKE_PYTEST_PYTHON = r"""#!/usr/bin/env bash

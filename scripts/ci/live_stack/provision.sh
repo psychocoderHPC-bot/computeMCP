@@ -153,16 +153,25 @@ sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0755 "$LIVE_DIR
 # prepare can create it. Pre-create the target root/workspace parents owned by
 # the route user so the first shared-job prepare cannot fail on a missing
 # directory (a private prepare would otherwise create them only later).
+# GNU install -d only applies ownership/mode to each named leaf, so name every
+# intermediate queue/environment directory explicitly to keep the whole home
+# tree route-user owned and private rather than root-owned 0755 parents.
 sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
     "$LIVE_HOMES/live" \
     "$LIVE_HOMES/live/workspaces" \
     "$LIVE_HOMES/live/workspaces/shared" \
     "$LIVE_HOMES/live/workspaces/agents" \
+    "$LIVE_HOMES/live/queues" \
+    "$LIVE_HOMES/live/queues/cpu" \
+    "$LIVE_HOMES/live/queues/cpu/environments" \
     "$LIVE_HOMES/live/queues/cpu/environments/ubuntu" \
     "$LIVE_HOMES/live_direct" \
     "$LIVE_HOMES/live_direct/workspaces" \
     "$LIVE_HOMES/live_direct/workspaces/shared" \
     "$LIVE_HOMES/live_direct/workspaces/agents" \
+    "$LIVE_HOMES/live_direct/queues" \
+    "$LIVE_HOMES/live_direct/queues/cpu" \
+    "$LIVE_HOMES/live_direct/queues/cpu/environments" \
     "$LIVE_HOMES/live_direct/queues/cpu/environments/ubuntu"
 # Neutral CI-owned data fixture tree: outside home/workspace/state/Apptainer
 # default binds.  Root permissions are 0755 owned by the route user; the
@@ -193,10 +202,12 @@ for dir in \
     "$LIVE_HOMES/live" \
     "$LIVE_HOMES/live/workspaces/shared" \
     "$LIVE_HOMES/live/workspaces/agents" \
+    "$LIVE_HOMES/live/queues/cpu/environments" \
     "$LIVE_HOMES/live/queues/cpu/environments/ubuntu" \
     "$LIVE_HOMES/live_direct" \
     "$LIVE_HOMES/live_direct/workspaces/shared" \
     "$LIVE_HOMES/live_direct/workspaces/agents" \
+    "$LIVE_HOMES/live_direct/queues/cpu/environments" \
     "$LIVE_HOMES/live_direct/queues/cpu/environments/ubuntu" \
     "$LIVE_DATA_ROOT" \
     "$LIVE_HOST_HOME" \
@@ -672,6 +683,66 @@ render_gateway_config() {
         "${clean_args[@]}"
 }
 
+create_configured_environment_dirs() {
+    local env_dirs=()
+    local dir
+    mapfile -t env_dirs < <(python3 - "$LIVE_GATEWAY/config.toml" "$LIVE_HOMES" <<'PYCONFIGENVS'
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+config_path = Path(sys.argv[1])
+home_root = Path(sys.argv[2])
+name_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+for target_name, target in sorted(config.get("targets", {}).items()):
+    queues = target.get("queues")
+    if not isinstance(queues, dict) or not queues:
+        continue
+    if target.get("home_base") != str(home_root):
+        raise SystemExit(
+            f"target {target_name!r} does not use expected home_base {home_root}"
+        )
+    if not name_re.fullmatch(target_name):
+        raise SystemExit(f"invalid target name: {target_name!r}")
+    workspaces = home_root / target_name / "workspaces"
+    for path in (workspaces, workspaces / "shared", workspaces / "agents"):
+        print(path)
+    for queue_name, queue in sorted(queues.items()):
+        if not name_re.fullmatch(queue_name):
+            raise SystemExit(f"invalid queue name: {queue_name!r}")
+        environments = queue.get("environments")
+        if not isinstance(environments, dict):
+            continue
+        for env_name in sorted(environments):
+            if not name_re.fullmatch(env_name):
+                raise SystemExit(f"invalid environment name: {env_name!r}")
+            print(
+                home_root
+                / target_name
+                / "queues"
+                / queue_name
+                / "environments"
+                / env_name
+            )
+PYCONFIGENVS
+)
+    [ "${#env_dirs[@]}" -gt 0 ] \
+        || die "rendered config has no queue-local environments to provision"
+    local route_group
+    route_group="$(id -gn "$ROUTE_USER")"
+    for dir in "${env_dirs[@]}"; do
+        sudo install -d -o "$ROUTE_USER" -g "$route_group" -m 0700 "$dir"
+    done
+    for dir in "${env_dirs[@]}"; do
+        sudo -u "$ROUTE_USER" test -d "$dir" \
+            || die "required directory missing: $dir"
+        sudo -u "$ROUTE_USER" test -w "$dir" \
+            || die "route user ${ROUTE_USER} cannot write ${dir}"
+    done
+}
+
 log "rendering runtime-only gateway configuration"
 if [ "$HOST_KEY_MODE" = "secured" ]; then
     # The prebuild helper resolves the environment through config v2, so render
@@ -682,6 +753,7 @@ if [ "$HOST_KEY_MODE" = "secured" ]; then
 else
     render_gateway_config "" ""
 fi
+create_configured_environment_dirs
 
 log "prebuilding ${RUNTIME} runtime environment and container host identity"
 PYTHON_BIN="$(command -v python3)"
