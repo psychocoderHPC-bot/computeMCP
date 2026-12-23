@@ -377,6 +377,29 @@ def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
     assert missing.returncode != 0
     assert "--direct-container-host-key-pin" in missing.stderr
 
+    from compute_mcp.config import ConfigError, load_config, pin_host_key
+
+    secured_loaded = load_config(secured_config)
+    direct_target = secured_loaded.targets["direct"]
+    assert direct_target.needs_host_key
+    assert direct_target.host_key_sha256 is None
+    tofu_pin = "SHA256:" + "T" * 43
+    pinned = pin_host_key(secured_loaded, direct_target, tofu_pin)
+    assert pinned.targets["direct"].host_key_sha256 == tofu_pin
+    written = tomllib.loads(secured_config.read_text(encoding="utf-8"))
+    assert written["targets"]["direct"]["host_key_check"] == "accept-new"
+    assert written["targets"]["direct"]["host_key_sha256"] == tofu_pin
+    assert (
+        written["targets"]["live_direct"]["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]["host_key_sha256"]
+        == direct_pin
+    )
+    off_loaded = load_config(off_config)
+    assert not off_loaded.targets["direct"].needs_host_key
+    with pytest.raises(ConfigError):
+        pin_host_key(off_loaded, off_loaded.targets["direct"], tofu_pin)
+
 
 def test_provision_derives_home_dirs_for_all_rendered_environments(tmp_path):
     provision = (

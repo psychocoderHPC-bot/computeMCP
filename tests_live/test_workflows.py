@@ -534,6 +534,19 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
     token = ctx.token("live")
     marker = f"direct-status-{uuid.uuid4().hex}"
     stopped = False
+    pre_connect_config = tomllib.loads(
+        ctx.config_file.read_text(encoding="utf-8")
+    )
+    pre_connect_direct = pre_connect_config["targets"]["direct"]
+    assert pre_connect_direct.get("route_host_key_sha256", "").startswith(
+        "SHA256:"
+    )
+    if ctx.host_key_mode == "secured":
+        assert pre_connect_direct.get("host_key_check") == "accept-new"
+        assert "host_key_sha256" not in pre_connect_direct
+    else:
+        assert pre_connect_direct.get("host_key_check") == "off"
+        assert "host_key_sha256" not in pre_connect_direct
     try:
         await connect_target(ctx, http, "live", "direct")
         status = require_ok(
@@ -593,7 +606,7 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
                 "SHA256:"
             )
             assert direct_cfg.get("host_key_check") == "accept-new"
-            assert "host_key_sha256" not in direct_cfg
+            assert direct_cfg.get("host_key_sha256", "").startswith("SHA256:")
         else:
             assert live_cfg.get("host_key_check") == "off"
             env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
