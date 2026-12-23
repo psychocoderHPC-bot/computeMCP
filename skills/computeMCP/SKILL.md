@@ -1,6 +1,6 @@
 ---
 name: computeMCP
-description: Use the Terok `compute` MCP to work on remote development/compute containers and native host targets. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queues, config v2 queue-local environments, nested queue limits, locked presets and access trees, operator-approved research-directory requests and explicit per-job data mounts, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, data directory request, approved research directory, data handle or mount, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_data_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
+description: Use the Terok `compute` MCP to work on remote development/compute containers and native host targets. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queues, config v2 queue-local environments, nested queue limits, locked presets and access trees, operator-approved research-directory requests, preflight checks for a user-provided folder or directory path, and explicit per-job data mounts, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, data directory request, user-provided folder or directory path, check directory access before submitting, approved research directory, data handle or mount, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_data_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
 ---
 
 # computeMCP
@@ -54,6 +54,13 @@ Call `computeMCP_targets()` (or `computeMCP_targets(detail="minimal")` for a
 cheap target pick) before anything else. It lists the systems this task is
 allowed to use, with their state. Use **only** target names it returns -
 targets are ACL-scoped and any other name is rejected.
+
+Before preparing or submitting a job that needs a directory the user named,
+run the directory access check in section 1.5. If the directory is outside the
+job home or an available workspace mount and `computeMCP_data_list` does not
+show an active grant for it, request access and wait for approval before
+calling `computeMCP_job_preview` or `computeMCP_job_start`. Never submit a job
+to test whether a user-provided directory exists.
 
 ```
 computeMCP_targets(detail="minimal")
@@ -864,27 +871,47 @@ computeMCP_file_upload(target="hal", local_path="/tmp/run.sh", remote_path="/wor
 
 ### 1.5 Operator-approved research directories
 
-Directory access is separate from job creation. First discover the target and
-call `computeMCP_data_list(target=...)`. Results show native paths, container
-paths, effective modes, resource handles (`data_...`) and your grant IDs. Use
-native paths supplied by the user to find the appropriate handle; use
-`computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` for a file or
-subdirectory beneath an approved root. Resolution uses path-component
-boundaries and returns a handle, relative suffix and prospective container
-path, or explicit `ambiguous`/`no_match`; resolve ambiguity explicitly. A
-handle is not authorization and does not select a queue, environment or extra
-compute resources.
-
-If access is missing, call
+Before you prepare or submit a job that needs a user-provided directory, check
+access first. Discover the target, call `computeMCP_data_list(target=...)` and
+use `computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` to locate
+a grant, handle and prospective container path. Results show native paths,
+container paths, effective modes, resource handles (`data_...`) and your grant
+IDs. Resolution uses path-component boundaries and returns a handle, relative
+suffix and prospective container path, or explicit `ambiguous`/`no_match`;
+resolve ambiguity explicitly. A handle is not authorization and does not select
+a queue, environment or extra compute resources. `data_list` lists active
+grants, and `data_resolve` is lexical; neither reads the target filesystem, and
+`data_request` never probes it. If the path is inside the job home or an
+available workspace mount, no data grant is needed. Otherwise, if no active
+grant covers it, ask the user to confirm the exact native directory path exists
+on the target, then call
 `computeMCP_data_request(target=..., path=..., access=..., reason=..., request_id=...)`
 for a DIRECTORY, with a specific research purpose. Request `"ro"` for inputs
-and `"rw"` only when the workflow needs writes. Return the pending request ID
-and requested path/mode to the user and explain that the operator can approve
-the pending request with `computeMCP-gatewayctl data-approve ID`. Do not assume
-approval, request repeatedly, probe unapproved host paths, or try another mount
-method. Continue independent work. Check `computeMCP_data_request_status` after
-approval; honor the EFFECTIVE mode and path, which the operator may have changed
-(including a relocating `--mount-at` or corrected `--path`).
+and `"rw"` only when the workflow needs writes. Do not call `job_preview` or
+`job_start` for work that depends on the directory until approval succeeds; a
+job with omitted or empty `data_handles` starts with no data mounts and fails
+later inside the container when the path is missing.
+
+Return the pending request ID and requested path/mode to the user and give the
+operator these commands: inspect with
+`computeMCP-gatewayctl data-request <ID>`, list pending requests with
+`computeMCP-gatewayctl data-requests`, and approve with
+`computeMCP-gatewayctl data-approve <ID>` (optional mutually exclusive
+`--read-only`/`--read-write`, corrected `--path PATH`, relocated
+`--mount-at PATH`, `--label TEXT`, `--reason TEXT`). The operator may instead
+grant proactively with
+`computeMCP-gatewayctl data-grant <target> --for-client <client> --path PATH --read-only`
+(or `--read-write`). Approval and proactive `data-grant` probe the
+source over an already-open authorized route and fail closed with
+`data_source_missing`, `data_source_not_directory` or `route_required`; if
+approval is denied or fails, report the error to the user and do not submit the
+job or retry around it. If approval returns `route_required`, the operator must
+first run `computeMCP-gatewayctl target-open <target>` (with `--2fa` when
+required). Do not assume approval, request repeatedly, probe unapproved host
+paths, or try another mount method. Continue independent work, then check
+`computeMCP_data_request_status`; after approval re-run `data_list`/`data_resolve`,
+use the EFFECTIVE mode and container path, and only then pass the handles to
+preview and start.
 
 For each job, explicitly pass only the necessary `data_handles=[...]` to BOTH
 `computeMCP_job_preview` and `computeMCP_job_start`. Omitted, `null` or empty
@@ -928,12 +955,15 @@ that mount rather than preventing external writers, and grants reference
 mutable live directories, not snapshots. Preview is offline: it opens no
 route, contacts no helper and probes no filesystem, reports availability
 `unchecked`, and does not prove a directory exists on the allocated node.
-Helper capability and actual source checks happen at submission and job
-startup; startup rechecks current grants and actual storage availability on
-the compute node before any user command or container starts. A source that
-disappears, changes identity or is no longer readable and searchable
-(`R_OK`/`X_OK`) fails startup closed; computeMCP never auto-creates a missing
-source directory.
+Approval and proactive `data-grant` probe the source once over an already-open
+authorized route and reject a missing or non-directory source with
+`data_source_missing` or `data_source_not_directory`; a queued job also fails
+closed at the activation gate if the source vanished after approval.
+Submission validates helper capability and the mount plan; startup rechecks
+current grants and actual storage availability on the compute node before any
+user command or container starts. A source that disappears, changes identity
+or is no longer readable and searchable (`R_OK`/`X_OK`) fails startup closed;
+computeMCP never creates a missing source directory or changes its permissions.
 
 With a nonempty selection, the helper validates and writes `data-plan.json`
 before `sbatch`, and the compute-node gate validates the plan shape and digest
@@ -1535,9 +1565,14 @@ computeMCP_exec(
   Use only operator-granted target access and report errors instead of trying
   to bypass key/host-key checks.
 - Research-directory access is operator-approved and separate from jobs:
-  request only a directory with explicit `ro`/`rw` and a specific reason, pass
-  the pending ID to the user (`computeMCP-gatewayctl data-approve ID`), poll
-  status, and honor the effective path/mode the operator approved. A handle is
+  before preparing or submitting a job that uses a user-provided directory,
+  check access with `computeMCP_data_list`/`computeMCP_data_resolve`; if it is
+  not already granted, confirm the exact directory with the user, request it,
+  and wait for approval before any preview or start. Never submit a job to test
+  whether a directory exists. Request only a directory with explicit `ro`/`rw`
+  and a specific reason, pass the pending ID to the user
+  (`computeMCP-gatewayctl data-approve ID`), poll status, and honor the
+  effective path/mode the operator approved. A handle is
   not authorization; never omit `data_handles` to bypass shared selection
   rules and never mount all grants implicitly. Pass the same explicit
   `data_handles` (at most 32 unique, normalized to sorted order; omitted/empty
