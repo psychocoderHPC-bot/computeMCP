@@ -2369,7 +2369,7 @@ class SSHBackend:
             # Values are shell-quoted; the resulting string is interpreted by
             # the shell inside the container and never by a local shell.
             exports = " ".join(
-                f"export {_sh_identifier(k)}={_shquote(str(v))};"
+                f"export {_sh_identifier(k)}={shlex.quote(str(v))};"
                 for k, v in env.items()
             )
             full = f"{exports} {full}"

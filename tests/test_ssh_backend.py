@@ -811,6 +811,20 @@ async def test_run_collects_output_and_feeds_stdin_via_create_process():
     assert "wait_closed" in process.calls
 
 
+async def test_run_env_quotes_only_values_that_need_it():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    process = _CollectProcess(exit_status=0)
+    conn = _RunCommandConn(process)
+    result = await SSHBackend().run(
+        conn, "cmd", env={"A": "b", "B": "a b'c"}, timeout=1.0
+    )
+
+    command, _kwargs = conn.calls[0]
+    assert command == "export A=b; B='a b'\"'\"'c'; cmd"
+    assert result.command == "cmd"
+
+
 async def test_run_timeout_kills_and_closes_remote_process():
     from compute_mcp.ssh_backend import SSHBackend, SSHError
 
