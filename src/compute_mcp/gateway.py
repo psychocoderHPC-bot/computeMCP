@@ -10939,14 +10939,8 @@ class Gateway:
 
             renew_task = asyncio.create_task(_renew_shared_lock())
             try:
-                runtime = self.runtimes.get(name)
-                route_live = runtime is not None and self._target_connected_live(
-                    target, runtime
-                )
-                workspace_capable = (
-                    await self._workspace_capability_for_target(name)
-                    if route_live
-                    else True
+                workspace_capable = await self._shared_workspace_capability(
+                    name
                 )
                 existing = None
                 mismatched = None
@@ -12501,18 +12495,31 @@ class Gateway:
             helper, "headless_jobs_v1"
         ) and self._helper_supports(helper, "target_workspace_v1")
 
+    async def _shared_workspace_capability(self, name: str) -> bool | None:
+        target = self.config.targets.get(name)
+        runtime = self.runtimes.get(name)
+        route_live = (
+            target is not None
+            and runtime is not None
+            and self._target_connected_live(target, runtime)
+        )
+        if not route_live:
+            return True
+        return await self._workspace_capability_for_target(name)
+
     async def h_preview(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
         snapshot = self._policy_snapshot()
         is_alias = self._selector_is_alias(snapshot, name)
+        resolved_preview = None
         if not is_alias:
             self._require_http_target_access(client, name)
         else:
             # Authorize the alias selector before parsing the body so an
             # ungranted alias returns the same non-enumerating 404 as an
             # unknown target, even when the body itself is malformed.
-            self._resolve_alias_selector(
+            resolved_preview = self._resolve_alias_selector(
                 snapshot,
                 client,
                 name,
@@ -12547,17 +12554,11 @@ class Gateway:
             )
             data_handles = gd.parse_data_handles_field(body)
             if data_handles:
-                snapshot_name = name
-                if is_alias:
-                    resolved_preview = self._resolve_alias_selector(
-                        snapshot,
-                        client,
-                        name,
-                        kind="private",
-                        mode="preview",
-                        operation="preview",
-                    )
-                    snapshot_name = resolved_preview.physical_target
+                snapshot_name = (
+                    resolved_preview.physical_target
+                    if resolved_preview is not None
+                    else name
+                )
                 target_preview = self.config.targets.get(snapshot_name)
                 if target_preview is None:
                     raise PolicyError(
@@ -12602,8 +12603,15 @@ class Gateway:
                 )
             run_fields = self._parse_run_body(body)
             workspace_capable: bool | None = True
-            if kind == "shared" and not data_handles:
-                workspace_capable = await self._workspace_capability_for_target(name)
+            if kind == "shared":
+                physical_name = (
+                    resolved_preview.physical_target
+                    if resolved_preview is not None
+                    else name
+                )
+                workspace_capable = await self._shared_workspace_capability(
+                    physical_name
+                )
             result = self.preview_target(
                 name,
                 overrides=overrides or None,

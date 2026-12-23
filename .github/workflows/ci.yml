@@ -192,6 +192,7 @@ jobs:
             tests/test_gateway_e2e.py \
             tests/test_gateway_job_wiring.py \
             tests/test_gateway_multijob.py \
+            tests/test_gateway_preview_workspace.py \
             tests/test_gateway_production.py \
             tests/test_gateway_reconciliation.py \
             tests/test_gateway_reload_routes.py \
