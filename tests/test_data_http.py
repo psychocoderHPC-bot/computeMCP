@@ -2004,6 +2004,52 @@ async def test_symbolic_target_roots_support_approval_and_grants(
             assert (await overlap.json())["code"] == "data_source_protected"
             assert len(transport.probe_calls) == probes_before
 
+        # Canonical probe path entering a symbolic protected root must fail
+        # closed after one probe (no symlink/canonical alias bypass).
+        symlink_target = "/home/rosi/computemcp/bundle/input"
+        transport.probe_responses["/project/symlink"] = {
+            **transport.default_probe(symlink_target),
+            "is_symlink": True,
+            "canonical_path": symlink_target,
+        }
+        rid = await pending("/project/symlink")
+        symlinked = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert symlinked.status == 422, await symlinked.text()
+        assert (await symlinked.json())["code"] == "data_source_protected"
+        assert len(transport.probe_calls) == probes_before + 1
+        probes_after_symlink = probes_before + 1
+
+        # Gateway destination checks receive symbolic protected roots through
+        # both approval and proactive grant wiring.
+        rid = await pending("/project/mount-target")
+        mount_conflict = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"mount_at": "/home/rosi/computemcp/bundle/input"},
+        )
+        assert mount_conflict.status == 409, await mount_conflict.text()
+        assert (await mount_conflict.json())["code"] == "mount_path_conflict"
+        assert len(transport.probe_calls) == probes_after_symlink + 1
+        grant_mount_conflict = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "alice",
+                "path": "/project/symbolic-mount",
+                "access": "ro",
+                "mount_at": "/home/rosi/computemcp/bundle/input",
+            },
+        )
+        assert grant_mount_conflict.status == 409, await grant_mount_conflict.text()
+        assert (await grant_mount_conflict.json())["code"] == "mount_path_conflict"
+        assert len(transport.probe_calls) == probes_after_symlink + 2
+        probes_after_mounts = probes_after_symlink + 2
+
         # Proactive grant uses the same protected symbolic roots.
         granted = await admin_grant(
             transport,
@@ -2024,9 +2070,102 @@ async def test_symbolic_target_roots_support_approval_and_grants(
         )
         assert denied_grant.status == 422, await denied_grant.text()
         assert (await denied_grant.json())["code"] == "data_source_protected"
-        assert len(transport.probe_calls) == probes_before + 1
+        assert len(transport.probe_calls) == probes_after_mounts + 1
     finally:
         await close_gateway(gw, client)
+
+
+async def test_symbolic_host_home_rejects_ancestor_with_disjoint_deploy(tmp_path):
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        gw.runtimes["site"].tunnel.deploy_dir = "/scratch/operator/bundle"
+
+        safe = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": "/project/input",
+                "access": "ro",
+                "reason": "need",
+            },
+        )
+        assert safe.status == 200, await safe.text()
+        rid = (await safe.json())["request_id"]
+        approved = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert approved.status == 200, await approved.text()
+
+        probes_before = len(transport.probe_calls)
+        # An ancestor matching a prefix of the symbolic home suffix is
+        # rejected without relying on the disjoint deploy directory.
+        for bad_source in (
+            "/project/computemcp-homes",
+            "/project/computemcp-homes/rosi",
+            # Descendants beneath the symbolic home are deliberately rejected
+            # fail-closed because the remote home cannot be resolved locally.
+            "/home/rosi/computemcp-homes/rosi/home/project",
+        ):
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": bad_source,
+                    "access": "ro",
+                    "reason": "need",
+                },
+            )
+            bad_id = (await created.json())["request_id"]
+            denied = await client.post(
+                f"/v1/data/requests/{bad_id}/approve",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert denied.status == 422, (bad_source, await denied.text())
+            assert (await denied.json())["code"] == "data_source_protected"
+            assert len(transport.probe_calls) == probes_before
+    finally:
+        await close_gateway(gw, client)
+
+
+def test_bare_symbolic_host_home_rejects_ancestor_with_disjoint_deploy(tmp_path):
+    from dataclasses import replace
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessError
+
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    cfg = parse_config(raw)
+    target = replace(
+        cfg.targets["site"],
+        container=replace(cfg.targets["site"].container, host_home="$HOME"),
+    )
+    gw = SimpleNamespace(
+        config=cfg,
+        state_root=tmp_path / "state",
+        runtimes={
+            "site": SimpleNamespace(
+                tunnel=SimpleNamespace(deploy_dir="/scratch/operator/bundle")
+            )
+        },
+    )
+    # Bare $HOME has an unknown absolute root; with a disjoint live deploy
+    # path, fail-closed host-home protection rejects ancestors and all source
+    # paths.
+    for bad_source in ("/home", "/home/rosi", "/home/rosi/project"):
+        with pytest.raises(DataAccessError) as excinfo:
+            gd.validate_protected_source(gw, target, bad_source)
+        assert excinfo.value.code == "data_source_protected"
 
 
 async def test_preview_preset_quota_counts_schema6_data_job(tmp_path):

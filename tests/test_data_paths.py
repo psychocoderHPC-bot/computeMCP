@@ -226,6 +226,31 @@ def test_symbolic_protected_roots_fail_closed(protected, overlapping) -> None:
         assert excinfo.value.code == "mount_path_conflict"
 
 
+def test_symbolic_protected_root_boundaries_and_trailing_slash() -> None:
+    allowed = ("/project/computemcp/bundle-other", "/project/computemcp2")
+    bad = ("/project/computemcp/bundle", "/project/computemcp/bundle/input")
+    for protected in (
+        "$HOME/computemcp/bundle",
+        "$HOME/computemcp/bundle/",
+        "~/computemcp/bundle",
+        "~/computemcp/bundle/",
+    ):
+        for path in allowed:
+            assert validate_grant_source(
+                path, protected_paths=(protected,)
+            ) == path
+            assert validate_destination(
+                path, protected_paths=(protected,)
+            ) == path
+        for path in bad:
+            with pytest.raises(DataPathError) as excinfo:
+                validate_grant_source(path, protected_paths=(protected,))
+            assert excinfo.value.code == "data_source_protected"
+            with pytest.raises(DataPathError) as excinfo:
+                validate_destination(path, protected_paths=(protected,))
+            assert excinfo.value.code == "mount_path_conflict"
+
+
 def test_bare_symbolic_home_protected_root_fails_closed() -> None:
     for protected in ("$HOME", "~"):
         with pytest.raises(DataPathError) as excinfo:
