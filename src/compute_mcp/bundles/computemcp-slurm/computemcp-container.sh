@@ -7764,11 +7764,19 @@ v2_fakeroot_start() {
 }
 
 v2_validate_docker_manifest() {
+    if [ ! -e "$IMAGE_DIR/manifest.json" ] && [ ! -L "$IMAGE_DIR/manifest.json" ]; then
+        echo "Deployment manifest missing for $IMAGE_DIR." >&2
+        exit 1
+    fi
+    v2_verify_manifest || {
+        echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+        exit 1
+    }
+}
+
+v2_validate_docker_manifest_if_present() {
     if [ -e "$IMAGE_DIR/manifest.json" ] || [ -L "$IMAGE_DIR/manifest.json" ]; then
-        v2_verify_manifest || {
-            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
-            exit 1
-        }
+        v2_validate_docker_manifest
     fi
 }
 
@@ -7892,7 +7900,7 @@ case "$RUNTIME" in
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in
             build)
-                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest_if_present; fi
                 docker_exists && { docker_check_owner; echo "STOP: $NAME already exists; use update." >&2; exit 1; }
                 if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 docker_build_image
@@ -7904,14 +7912,14 @@ case "$RUNTIME" in
                 if [ "${COMPUTEMCP_DEFER_DOCKER_CONTAINER:-0}" != 1 ]; then
                     ensure_safe_dir "$HOST_HOME" 700 || exit 2
                 fi
-                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest_if_present; fi
                 if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 if ! "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
                     docker_build_image
                 fi
                 ;;
             configure)
-                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+                if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest_if_present; fi
                 if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 if docker_exists; then docker_check_owner; fi
                 install_authorized_key
