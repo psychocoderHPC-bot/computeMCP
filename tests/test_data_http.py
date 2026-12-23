@@ -1760,6 +1760,65 @@ async def test_data_audit_entries_exclude_tokens(tmp_path, caplog):
         await close_gateway(gw, client)
 
 
+async def test_data_audit_records_unauthenticated_and_early_denied_requests(
+    tmp_path, caplog
+):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+    gw, _transport, client = await make_gateway(tmp_path)
+    try:
+        def audit_for(cid):
+            for record in caplog.records:
+                message = record.getMessage()
+                if not message.startswith("slurm_audit "):
+                    continue
+                payload = json.loads(message.split(" ", 1)[1])
+                if payload.get("correlation_id") == cid:
+                    return payload
+            raise AssertionError(cid)
+
+        unauth = await client.get(
+            "/v1/data/requests",
+            headers={"X-Correlation-ID": "c-data-unauth-list"},
+        )
+        assert unauth.status == 401
+        audit = audit_for("c-data-unauth-list")
+        assert audit["operation"] == "data-requests"
+        assert audit["principal"] is None
+        assert audit["outcome"] == "rejected"
+        assert audit["code"] == "unauthorized"
+        assert audit["http_status"] == 401
+
+        unauth_action = await client.post(
+            "/v1/data/requests/dreq_example/approve",
+            headers={"X-Correlation-ID": "c-data-unauth-approve"},
+            json={},
+        )
+        assert unauth_action.status == 401
+        audit = audit_for("c-data-unauth-approve")
+        assert audit["operation"] == "data-approve"
+        assert audit["outcome"] == "rejected"
+
+        denied = await client.post(
+            "/v1/data/grants",
+            headers={
+                **auth("tok-alice"),
+                "X-Correlation-ID": "c-data-denied-grant",
+            },
+            json={},
+        )
+        assert denied.status == 403
+        audit = audit_for("c-data-denied-grant")
+        assert audit["operation"] == "data-grants"
+        assert audit["principal"] == "alice"
+        assert audit["outcome"] == "rejected"
+        assert audit["code"] == "data_access_denied"
+        assert audit["http_status"] == 403
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_internal_activation_audit_uses_distinct_event_and_http_audit_intact(
     tmp_path, caplog
 ):

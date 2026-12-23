@@ -424,8 +424,8 @@ def _correlation_for(request: web.Request) -> str:
 def _operation_from_path(path: str) -> str | None:
     if path.startswith("/v1/data/"):
         parts = path.strip("/").split("/")
-        if len(parts) >= 4:
-            suffix = parts[3]
+        if len(parts) >= 3:
+            suffix = parts[2]
             if suffix in ("requests", "resources", "resolve", "grants"):
                 if len(parts) >= 5:
                     action = parts[4]
