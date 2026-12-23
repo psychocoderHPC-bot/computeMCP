@@ -310,9 +310,9 @@ class QueueProvisionEnv:
                     raise ConfigError(
                         f"queue provision-env {label!r} entries must be non-empty strings"
                     )
-                if "\x00" in line or "\r" in line:
+                if "\x00" in line or "\r" in line or "\n" in line:
                     raise ConfigError(
-                        f"queue provision-env {label!r} entries must not contain a NUL byte or carriage return"
+                        f"queue provision-env {label!r} entries must not contain a NUL byte, carriage return, or newline"
                     )
                 entries.append(line)
             normalized[label] = tuple(entries)
@@ -4409,8 +4409,11 @@ def build_setup_digest_from_hooks(stage: str, hooks: Any) -> str:
     for line in hooks:
         if not isinstance(line, str) or not line:
             raise PlanInvalid("build setup hook lines must be non-empty strings")
-        if "\x00" in line or "\r" in line:
-            raise PlanInvalid("build setup hook lines must not contain NUL or CR")
+        if "\x00" in line or "\r" in line or "\n" in line:
+            raise PlanInvalid(
+                "build setup hook lines must not contain NUL, CR, or LF; "
+                "configure each hook as a separate entry"
+            )
         normalized.append(line)
     return _digest({"stage": stage, "hooks": normalized})
 

@@ -866,10 +866,10 @@ class BundleConfig:
                 raise ConfigError(
                     "bundle.provision-env entries must be non-empty strings"
                 )
-            if "\x00" in line or "\r" in line:
+            if "\x00" in line or "\r" in line or "\n" in line:
                 raise ConfigError(
-                    "bundle.provision-env entries must not contain a NUL byte "
-                    "or carriage return"
+                    "bundle.provision-env entries must not contain a NUL byte, "
+                    "carriage return, or newline"
                 )
             provision_env.append(line)
         object.__setattr__(self, "provision_env", tuple(provision_env))
