@@ -1274,9 +1274,13 @@ def check_shared_reuse_data(gw: Any, client: Any, record: Any) -> None:
         if not getattr(client, "is_admin", False):
             if client.client_id not in audience:
                 raise DataAccessError(
-                    "shared_data_access_conflict", "audience changed", 409
+                    "data_audience_changed", "audience changed", 409
                 )
         plan = reconstruct_record_plan(record)
+        if tuple(getattr(plan, "audience", ()) or ()) != tuple(audience):
+            raise DataAccessError(
+                "data_audience_changed", "audience changed", 409
+            )
         allowed, reason = gw._data_access().recheck_plan_for_activation(
             plan=plan,
             client=client.client_id,
@@ -1298,7 +1302,7 @@ def check_shared_reuse_data(gw: Any, client: Any, record: Any) -> None:
         )
         conflict.reason = (
             "data_audience_changed"
-            if "audience" in exc.message
+            if exc.code == "data_audience_changed"
             else "data_access_conflict"
         )
         raise conflict from None
