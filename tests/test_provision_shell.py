@@ -7912,6 +7912,64 @@ def test_job_sh_clears_stale_attempt_state_before_container_start(tmp_path):
     assert marker.read_text(encoding="utf-8").splitlines() == ["start"]
 
 
+def test_job_sh_fences_stale_publication_before_compute_hook(tmp_path):
+    """The stale fence runs before the compute provision hook, after locking."""
+    state = tmp_path / "state"
+    state.mkdir()
+    stale_names = (
+        "ready",
+        "ready.OLD123",
+        "container.port",
+        "container.endpoint",
+        "container.port.tmp.OLD",
+        "container.endpoint.tmp.OLD",
+    )
+    for name in stale_names:
+        (state / name).write_text("stale\n", encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    container = bundle / "computemcp-container.sh"
+    container.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    container.chmod(0o755)
+    marker = tmp_path / "hook-observed"
+    hook = (
+        "for name in ready ready.OLD123 container.port container.endpoint "
+        "container.port.tmp.OLD container.endpoint.tmp.OLD; do "
+        "if [ -e \"$COMPUTEMCP_STATE_DIR/$name\" ]; then "
+        f"printf '%s\\n' \"$name\" >> {_shell_quote(str(marker))}; "
+        f"fi; done\nprintf 'hook-ran\\n' >> {_shell_quote(str(marker))}"
+    )
+    settings = tmp_path / "settings"
+    settings.write_text(
+        "\n".join(
+            [
+                f"export COMPUTEMCP_STATE_DIR={_shell_quote(str(state))}",
+                f"export COMPUTEMCP_BUNDLE_DIR={_shell_quote(str(bundle))}",
+                "export COMPUTEMCP_DEPLOYMENT_ID='site/queues/q1/environments/dev'",
+                f"export COMPUTEMCP_COMPUTE_PROVISION_ENV={_shell_quote(hook)}",
+                "export COMPUTEMCP_JOB_ID='fencejob'",
+                "export COMPUTEMCP_ROOT_MODE='clean'",
+                "export COMPUTEMCP_CONTAINER_RUNTIME='apptainer'",
+                "export COMPUTEMCP_HOST_HOME=" + _shell_quote(str(tmp_path / "home")),
+                "export COMPUTEMCP_CONTAINER_PORT=2222",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {"PATH": "/usr/bin:/bin", "SLURM_JOB_ID": "9203"}
+    result = subprocess.run(
+        ["bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, result.stdout
+    assert marker.read_text(encoding="utf-8").splitlines() == ["hook-ran"]
+
+
 def test_job_sh_cleanup_removes_runtime_publication(tmp_path):
     """Normal/failed exit cleans ready plus container port/endpoint files."""
     state = tmp_path / "state"
