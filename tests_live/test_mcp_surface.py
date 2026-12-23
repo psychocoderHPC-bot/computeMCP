@@ -24,7 +24,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from compute_mcp.mcp_server import GatewayClient, MCP_TOOL_NAMES, build_server
 
-from data_fixtures import create_unique_tree
+from data_fixtures import INPUT_README, create_unique_tree
 from live_helpers import (
     LiveHttp,
     LiveStack,
