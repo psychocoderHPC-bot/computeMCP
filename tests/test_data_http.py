@@ -1916,6 +1916,119 @@ async def test_protected_destinations_and_home_sources(tmp_path):
         await close_gateway(gw, client)
 
 
+@pytest.mark.parametrize(
+    "symbolic_root",
+    ["$HOME", "~"],
+)
+async def test_symbolic_target_roots_support_approval_and_grants(
+    tmp_path, symbolic_root
+):
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = (
+        f"{symbolic_root}/computemcp/bundle"
+    )
+    raw["targets"]["site"]["container"]["host-home"] = (
+        f"{symbolic_root}/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        gw.runtimes["site"].tunnel.deploy_dir = "/home/rosi/computemcp/bundle"
+
+        async def pending(path="/project/input", access="ro"):
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": access,
+                    "reason": "need",
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        # Bare approval inherits the absolute requested path and mode when
+        # target layout roots use $HOME/~ spellings.
+        rid = await pending()
+        approved = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert approved.status == 200, await approved.text()
+        body = await approved.json()
+        assert body["state"] == "approved"
+        assert body["requested_path"] == "/project/input"
+        assert body["approved_path"] == "/project/input"
+        assert body["approved_access"] == "ro"
+        assert body["grant_state"] == "active"
+
+        # Explicit --path override remains valid and may elevate mode.
+        rid = await pending()
+        override = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"path": "/project/corrected", "access": "rw"},
+        )
+        assert override.status == 200, await override.text()
+        obody = await override.json()
+        assert obody["approved_path"] == "/project/corrected"
+        assert obody["approved_access"] == "rw"
+
+        # Relative explicit source override is rejected before any probe.
+        probes_before = len(transport.probe_calls)
+        rid = await pending()
+        relative = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"path": "relative/path"},
+        )
+        assert relative.status == 400, await relative.text()
+        assert (await relative.json())["code"] == "invalid_request"
+        assert len(transport.probe_calls) == probes_before
+
+        # Protected symbolic deploy and host-home roots still reject overlap.
+        for protected_source in (
+            "/home/rosi",
+            "/home/rosi/computemcp/bundle/input",
+            "/home/rosi/computemcp-homes/rosi/home/input",
+        ):
+            rid = await pending(protected_source)
+            overlap = await client.post(
+                f"/v1/data/requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert overlap.status == 422, await overlap.text()
+            assert (await overlap.json())["code"] == "data_source_protected"
+            assert len(transport.probe_calls) == probes_before
+
+        # Proactive grant uses the same protected symbolic roots.
+        granted = await admin_grant(
+            transport,
+            client,
+            path="/project/symbolic-grant",
+            access="ro",
+        )
+        assert granted["native_path"] == "/project/symbolic-grant"
+        denied_grant = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "alice",
+                "path": "/home/rosi/computemcp/bundle/input",
+                "access": "ro",
+            },
+        )
+        assert denied_grant.status == 422, await denied_grant.text()
+        assert (await denied_grant.json())["code"] == "data_source_protected"
+        assert len(transport.probe_calls) == probes_before + 1
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_preview_preset_quota_counts_schema6_data_job(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:

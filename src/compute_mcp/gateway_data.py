@@ -412,10 +412,35 @@ def target_protected_source_paths(gw: Any, target: Any) -> list[str]:
         roots.add(storage_root)
     if isinstance(getattr(target, "home_base", None), str):
         roots.add(target.home_base)
+    host_home = (
+        getattr(container, "host_home", None)
+        if container is not None
+        else None
+    )
+    if isinstance(host_home, str) and (
+        host_home == "$HOME"
+        or host_home.startswith("$HOME/")
+        or host_home == "~"
+        or host_home.startswith("~/")
+    ):
+        # Absolute host homes keep the component-boundary check below (which
+        # allows research subdirectories); symbolic homes cannot be expanded
+        # locally and are protected fail-closed like the layout roots.
+        roots.add(host_home)
     try:
         roots.add(resolve_deploy_dir(target))
     except Exception:  # noqa: BLE001
         pass
+    # A live route records the deploy directory resolved on the target host.
+    # Protect that exact path too so a symbolic deploy-dir still covers its
+    # real location and ancestors (e.g. a home directory containing it).
+    runtimes = getattr(gw, "runtimes", None)
+    if isinstance(runtimes, Mapping):
+        runtime = runtimes.get(getattr(target, "name", None))
+        tunnel = getattr(runtime, "tunnel", None) if runtime is not None else None
+        resolved_deploy = getattr(tunnel, "deploy_dir", None)
+        if isinstance(resolved_deploy, str) and resolved_deploy.startswith("/"):
+            roots.add(resolved_deploy)
     home_base = getattr(target, "home_base", None)
     if not home_base and isinstance(storage_root, str) and storage_root not in ("", "/"):
         home_base = storage_root.rstrip("/") + "-homes"

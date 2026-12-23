@@ -178,6 +178,68 @@ def test_canonical_key_and_destination_suggestion() -> None:
     assert validate_destination(suggestion2) == suggestion2
 
 
+@pytest.mark.parametrize(
+    ("protected", "overlapping"),
+    [
+        (
+            "$HOME/computemcp/bundle",
+            (
+                "/project/computemcp/bundle",
+                "/project/computemcp/bundle/data",
+                "/home/rosi/computemcp/bundle/input",
+                "/project/computemcp",
+            ),
+        ),
+        (
+            "~/computemcp/bundle",
+            (
+                "/project/computemcp/bundle",
+                "/home/rosi/computemcp/bundle/input",
+            ),
+        ),
+        (
+            "$HOME/computemcp",
+            ("/project/computemcp", "/home/rosi/computemcp/store"),
+        ),
+        (
+            "$HOME/computemcp-homes/rosi",
+            (
+                "/home/rosi/computemcp-homes/rosi/workspaces",
+                "/project/computemcp-homes/rosi",
+            ),
+        ),
+    ],
+)
+def test_symbolic_protected_roots_fail_closed(protected, overlapping) -> None:
+    assert validate_grant_source(
+        "/project/input", protected_paths=(protected,)
+    ) == "/project/input"
+    assert validate_destination(
+        "/mnt/input", protected_paths=(protected,)
+    ) == "/mnt/input"
+    for bad in overlapping:
+        with pytest.raises(DataPathError) as excinfo:
+            validate_grant_source(bad, protected_paths=(protected,))
+        assert excinfo.value.code == "data_source_protected"
+        with pytest.raises(DataPathError) as excinfo:
+            validate_destination(bad, protected_paths=(protected,))
+        assert excinfo.value.code == "mount_path_conflict"
+
+
+def test_bare_symbolic_home_protected_root_fails_closed() -> None:
+    for protected in ("$HOME", "~"):
+        with pytest.raises(DataPathError) as excinfo:
+            validate_grant_source(
+                "/project/input", protected_paths=(protected,)
+            )
+        assert excinfo.value.code == "data_source_protected"
+        with pytest.raises(DataPathError) as excinfo:
+            validate_destination(
+                "/mnt/input", protected_paths=(protected,)
+            )
+        assert excinfo.value.code == "mount_path_conflict"
+
+
 def test_home_subdirectory_source_allowed_when_credentials_excluded() -> None:
     # The managed home root is protected, but a research subdirectory that
     # does not overlap credential/control paths remains valid.

@@ -162,6 +162,88 @@ def _normalize_protected(path: str) -> str:
     return normalize_native_path(path, allow_root=True, bind_safe=False)
 
 
+def _symbolic_home_parts(value: str) -> tuple[str, ...] | None:
+    """Return suffix components of a canonical ``$HOME``/``~`` rooted path.
+
+    ``None`` means the value is not a symbolic home path and keeps the normal
+    absolute-path policy.  Symbolic roots resolve on the target host, so they
+    cannot be expanded with the gateway host environment; callers compare them
+    fail-closed against absolute paths instead.
+    """
+    if value == "$HOME" or value.startswith("$HOME/"):
+        suffix = value[len("$HOME") :]
+    elif value == "~" or value.startswith("~/"):
+        suffix = value[1:]
+    else:
+        return None
+    if len(value) > PATH_MAX_BYTES * 4:
+        raise DataPathError("data_source_invalid", "protected path is too long")
+    if _contains_control(value):
+        raise DataPathError(
+            "data_source_invalid",
+            "protected path contains control characters",
+        )
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DataPathError(
+            "data_source_invalid", "protected path is not valid UTF-8"
+        ) from None
+    if len(encoded) > PATH_MAX_BYTES:
+        raise DataPathError("data_source_invalid", "protected path is too long")
+    if suffix.endswith("/"):
+        suffix = suffix[:-1]
+    if not suffix:
+        return ()
+    if not suffix.startswith("/"):
+        raise DataPathError(
+            "data_source_invalid", "protected path is not canonical"
+        )
+    parts = tuple(suffix[1:].split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        raise DataPathError(
+            "data_source_invalid", "protected path is not canonical"
+        )
+    return parts
+
+
+def _symbolic_parts_may_overlap(
+    symbolic_parts: tuple[str, ...],
+    absolute: str,
+) -> bool:
+    """Whether an unresolved ``<target-home>/<parts>`` may overlap absolute.
+
+    Mirrors the layout separation fail-closed rule in :mod:`config`: the
+    remote home is unknown before connecting, so a source path containing the
+    symbolic suffix (or ending in a prefix of it) must be treated as protected.
+    """
+    if not symbolic_parts:
+        return True
+    absolute_parts = tuple(absolute.split("/")[1:])
+    sym_len = len(symbolic_parts)
+    for start in range(0, len(absolute_parts) - sym_len + 1):
+        if absolute_parts[start : start + sym_len] == symbolic_parts:
+            return True
+    for start in range(0, len(absolute_parts)):
+        suffix = absolute_parts[start:]
+        if (
+            suffix
+            and len(suffix) <= sym_len
+            and symbolic_parts[: len(suffix)] == suffix
+        ):
+            return True
+    return False
+
+
+def _protected_overlaps(normalized: str, protected: str) -> bool:
+    if isinstance(protected, str):
+        symbolic_parts = _symbolic_home_parts(protected)
+        if symbolic_parts is not None:
+            return _symbolic_parts_may_overlap(symbolic_parts, normalized)
+    protected_n = _normalize_protected(protected)
+    return paths_overlap(normalized, protected_n)
+
+
 def validate_grant_source(
     path: str,
     *,
@@ -170,8 +252,7 @@ def validate_grant_source(
     """Validate a grant source root (not ``/`` and not protected)."""
     normalized = normalize_native_path(path, allow_root=False, bind_safe=True)
     for protected in protected_paths:
-        protected_n = _normalize_protected(protected)
-        if paths_overlap(normalized, protected_n):
+        if _protected_overlaps(normalized, protected):
             raise DataPathError(
                 "data_source_protected",
                 "source path overlaps a protected path",
@@ -198,15 +279,13 @@ def validate_destination(
     protected = list(_DEFAULT_PROTECTED_DESTINATIONS)
     protected.extend(protected_paths)
     for root in protected:
-        root_n = _normalize_protected(root)
-        if paths_overlap(normalized, root_n):
+        if _protected_overlaps(normalized, root):
             raise DataPathError(
                 "mount_path_conflict",
                 "destination path overlaps a protected container path",
             )
     for home in managed_homes:
-        home_n = _normalize_protected(home)
-        if paths_overlap(normalized, home_n):
+        if _protected_overlaps(normalized, home):
             raise DataPathError(
                 "mount_path_conflict",
                 "destination path overlaps a managed home directory",
