@@ -336,6 +336,9 @@ def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
         ]["host_key_sha256"]
         == direct_pin
     )
+    assert secured_data["targets"]["live_direct"]["host_key_check"] == "accept-new"
+    assert secured_data["targets"]["direct"]["host_key_check"] == "accept-new"
+    assert "host_key_sha256" not in secured_data["targets"]["direct"]
 
     off_command, off_config = _render_live_config(
         tmp_path / "off", host_key_mode="off"
@@ -357,6 +360,8 @@ def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
             "environments"
         ]["ubuntu"]
     )
+    assert off_data["targets"]["direct"]["host_key_check"] == "off"
+    assert "host_key_sha256" not in off_data["targets"]["direct"]
 
     missing_command, _ = _render_live_config(
         tmp_path / "missing",

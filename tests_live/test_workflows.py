@@ -578,18 +578,27 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
         config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
         live_cfg = config["targets"]["live"]
         direct_cfg = config["targets"]["direct"]
+        live_direct_cfg = config["targets"]["live_direct"]
+        live_direct_env_cfg = live_direct_cfg["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]
         assert live_cfg.get("route_host_key_sha256", "").startswith("SHA256:")
         assert direct_cfg.get("route_host_key_sha256", "").startswith("SHA256:")
         if ctx.host_key_mode == "secured":
             assert live_cfg.get("host_key_check") == "on"
             env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
             assert env_cfg.get("host_key_sha256", "").startswith("SHA256:")
+            assert live_direct_cfg.get("host_key_check") == "accept-new"
+            assert live_direct_env_cfg.get("host_key_sha256", "").startswith(
+                "SHA256:"
+            )
             assert direct_cfg.get("host_key_check") == "accept-new"
-            assert direct_cfg.get("host_key_sha256", "").startswith("SHA256:")
+            assert "host_key_sha256" not in direct_cfg
         else:
             assert live_cfg.get("host_key_check") == "off"
             env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
             assert "host_key_sha256" not in env_cfg
+            assert "host_key_sha256" not in live_direct_env_cfg
             assert direct_cfg.get("host_key_check") == "off"
             assert "host_key_sha256" not in direct_cfg
 
