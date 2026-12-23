@@ -5846,6 +5846,20 @@ docker_cpu_limit() {
     printf '%s\n' "$VALUE"
 }
 
+# Resolve the container memory limit in MiB.  An explicit container memory
+# override wins, then the Slurm per-node allocation.  When the per-node value
+# is unset the historical 20G default applies; an explicitly empty value means
+# no limit.  Empty output means no memory limit applies.
+docker_memory_limit_mib() {
+    if [ -n "$CONTAINER_MEMORY_MIB" ]; then
+        printf '%s\n' "$CONTAINER_MEMORY_MIB"
+    elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
+        printf '%s\n' "$COMPUTEMCP_MEMORY_PER_NODE_MIB"
+    elif [ -z "${COMPUTEMCP_MEMORY_PER_NODE_MIB+x}" ]; then
+        printf '20480\n'
+    fi
+}
+
 # BEGIN computemcp-testable-functions: docker_host_identity
 docker_host_identity_dir() {
     [ "$V2_ENV" = 1 ] || return 1
@@ -6002,8 +6016,9 @@ docker_create_container() {
     workspace_start_mounts
     load_data_mounts
     install_authorized_key
-    local ARGS AGENT_UID AGENT_GID CPUS
+    local ARGS AGENT_UID AGENT_GID CPUS MEMORY
     CPUS="$(docker_cpu_limit)" || exit 2
+    MEMORY="$(docker_memory_limit_mib)"
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
     AGENT_GID="$(stat -c %g "$HOST_HOME")"
     printf 'Container home will use %s (uid:gid %s:%s)\n' "$HOST_HOME" "$AGENT_UID" "$AGENT_GID" >&2
@@ -6024,12 +6039,12 @@ docker_create_container() {
     if [ "${#DATA_DOCKER_MOUNT[@]}" -gt 0 ]; then
         ARGS+=("${DATA_DOCKER_MOUNT[@]}")
     fi
-    if [ -n "$CONTAINER_MEMORY_MIB" ]; then
-        [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
-    elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
-        ARGS+=(--memory "${COMPUTEMCP_MEMORY_PER_NODE_MIB}m")
-    elif [ -z "${COMPUTEMCP_MEMORY_PER_NODE_MIB+x}" ]; then
-        ARGS+=(--memory 20G)
+    if [ -n "$MEMORY" ] && [ "$MEMORY" != 0 ]; then
+        if [ -z "$CONTAINER_MEMORY_MIB" ] && [ -z "${COMPUTEMCP_MEMORY_PER_NODE_MIB+x}" ]; then
+            ARGS+=(--memory 20G)
+        else
+            ARGS+=(--memory "${MEMORY}m")
+        fi
     fi
     # Empty or explicit 0 means no limit; omit --cpus so Docker keeps
     # NanoCpus=0 and the container sees every host core.
@@ -6091,9 +6106,10 @@ docker_endpoint() {
 # 0, so "no limit" becomes the size of the host, and it refuses a memory limit
 # above the old swap limit, so both are set (twice the memory, as at creation).
 docker_update_limits() {
-    local CPUS MEMORY="$CONTAINER_MEMORY_MIB"
+    local CPUS MEMORY
     local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
     CPUS="$(docker_cpu_limit)" || return 2
+    MEMORY="$(docker_memory_limit_mib)"
     HAVE="$("${DOCKER_CMD[@]}" container inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$NAME")"
     read -r HAVE_CPUS HAVE_MEMORY <<< "$HAVE"
     # Unconfigured/unlimited CPUs (empty or 0) must not keep an older cap

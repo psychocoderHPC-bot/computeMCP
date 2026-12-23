@@ -4244,6 +4244,15 @@ def _docker_cpu_args(create_line: str) -> list[str]:
             ["8"],
             "--memory 20G",
         ),
+        ({"COMPUTEMCP_MEMORY_PER_NODE_MIB": "65536"}, [], "--memory 65536m"),
+        (
+            {
+                "COMPUTEMCP_CONTAINER_MEMORY_MIB": "32768",
+                "COMPUTEMCP_MEMORY_PER_NODE_MIB": "65536",
+            },
+            [],
+            "--memory 32768m",
+        ),
     ],
     ids=[
         "default",
@@ -4252,6 +4261,8 @@ def _docker_cpu_args(create_line: str) -> list[str]:
         "no-limit",
         "allocation",
         "container-precedence",
+        "per-node-memory",
+        "per-node-memory-override-wins",
     ],
 )
 def test_docker_create_uses_the_configured_limits(
@@ -4303,6 +4314,31 @@ def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, s
         # ``docker update --cpus 0`` would change nothing.
         ("1000000000 21474836480", {"COMPUTEMCP_CONTAINER_CPUS": "0"}, f"--cpus {os.cpu_count()}"),
         ("0 21474836480", {"COMPUTEMCP_CONTAINER_CPUS": "0"}, None),
+        # The Slurm per-node allocation must reach an existing container too.
+        (
+            "0 21474836480",
+            {"COMPUTEMCP_MEMORY_PER_NODE_MIB": "65536"},
+            "--memory 65536m --memory-swap 131072m",
+        ),
+        (
+            "0 21474836480",
+            {
+                "COMPUTEMCP_CONTAINER_MEMORY_MIB": "32768",
+                "COMPUTEMCP_MEMORY_PER_NODE_MIB": "65536",
+            },
+            "--memory 32768m --memory-swap 65536m",
+        ),
+        (
+            "0 68719476736",
+            {"COMPUTEMCP_MEMORY_PER_NODE_MIB": "65536"},
+            None,
+        ),
+        # An unset per-node value keeps the default 20G limit, not an old cap.
+        (
+            "0 68719476736",
+            {},
+            "--memory 20480m --memory-swap 40960m",
+        ),
     ],
     ids=[
         "unconfigured-heals-old-cap",
@@ -4313,6 +4349,10 @@ def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, s
         "memory",
         "no-limit",
         "no-limit-already-uncapped",
+        "per-node-memory",
+        "per-node-memory-override-wins",
+        "per-node-memory-same",
+        "default-memory",
     ],
 )
 def test_docker_existing_container_gets_changed_limits(
