@@ -1129,6 +1129,77 @@ def test_container_prepare_run_dispatches_without_container_creation(tmp_path):
     assert " run " not in calls
 
 
+def test_docker_prepare_run_and_headless_run_create_fresh_host_home(tmp_path):
+    """A fresh host home is created with 0700 before Docker stats or mounts it."""
+    import stat
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker.log"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\n"
+        "if [ \"$1\" = info ]; then exit 0; fi\n"
+        "if [ \"$1\" = image ] && [ \"$2\" = inspect ]; then\n"
+        "  [ \"${FAKE_DOCKER_IMAGE_PRESENT:-0}\" = 1 ] && exit 0\n"
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(0o700)
+    prepare_home = tmp_path / "homes" / "agents" / "A" / "prepare-home"
+    run_home = tmp_path / "homes" / "agents" / "A" / "run-home"
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "storage"),
+        "COMPUTEMCP_STATE_DIR": str(state),
+        "COMPUTEMCP_HOST_HOME": str(prepare_home),
+        "COMPUTEMCP_SSH_USER": "ubuntu",
+        "COMPUTEMCP_CONTAINER_PORT": "2222",
+        "FAKE_DOCKER_LOG": str(log),
+    }
+    prepare = subprocess.run(
+        ["bash", str(BUNDLE_DIR / "computemcp-container.sh"), "prepare-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert prepare.returncode == 0, prepare.stderr
+    assert prepare_home.is_dir()
+    assert stat.S_IMODE(prepare_home.stat().st_mode) == 0o700
+
+    (state / "run.argv").write_bytes(b"/bin/true\0")
+    (state / "run.env").write_bytes(b"")
+    (state / "run.cwd").write_text("/home/ubuntu\n", encoding="utf-8")
+    run_env = dict(env)
+    run_env["COMPUTEMCP_HOST_HOME"] = str(run_home)
+    run_env["FAKE_DOCKER_IMAGE_PRESENT"] = "1"
+    run = subprocess.run(
+        ["bash", str(BUNDLE_DIR / "computemcp-container.sh"), "run"],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run_home.is_dir()
+    assert stat.S_IMODE(run_home.stat().st_mode) == 0o700
+    calls = log.read_text(encoding="utf-8")
+    assert f"type=bind,src={run_home},dst=/home/ubuntu" in calls
+
+
 def test_job_sh_headless_signal_writes_result_and_cleans_container(tmp_path):
     import os
     import subprocess
