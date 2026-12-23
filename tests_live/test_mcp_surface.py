@@ -539,6 +539,16 @@ async def _stdio_error(
     raise AssertionError(f"expected structured MCP stdio error for {name}: {text[:1000]}")
 
 
+def _stdio_tool_schema(tool: object) -> dict:
+    schema = getattr(tool, "input_schema", None)
+    if not isinstance(schema, dict):
+        schema = getattr(tool, "inputSchema", None)
+    if not isinstance(schema, dict) and isinstance(tool, dict):
+        schema = tool.get("input_schema") or tool.get("inputSchema")
+    assert isinstance(schema, dict), f"tool has no input schema: {tool!r}"
+    return schema
+
+
 def _unwrap_request_payload(payload: object) -> dict:
     assert isinstance(payload, dict), payload
     nested = payload.get("request")
@@ -578,18 +588,21 @@ async def test_mcp_stdio_real_server_data_tools_and_job_handles(
                 for name in MCP_TOOL_NAMES:
                     assert name in tools, f"stdio MCP tool missing: {name}"
                 for name in DATA_TOOLS:
-                    schema = tools[name].inputSchema
-                    assert isinstance(schema, dict), name
+                    schema = _stdio_tool_schema(tools[name])
                     assert schema.get("additionalProperties") is False, name
                     assert schema.get("properties"), name
-                request_schema = tools["computeMCP_data_request"].inputSchema
+                request_schema = _stdio_tool_schema(
+                    tools["computeMCP_data_request"]
+                )
                 assert set(request_schema.get("required") or []) == {
                     "target",
                     "path",
                     "access",
                     "reason",
                 }
-                resolve_schema = tools["computeMCP_data_resolve"].inputSchema
+                resolve_schema = _stdio_tool_schema(
+                    tools["computeMCP_data_resolve"]
+                )
                 assert set(resolve_schema.get("required") or []) == {
                     "target",
                     "path",
@@ -599,7 +612,7 @@ async def test_mcp_stdio_real_server_data_tools_and_job_handles(
                     "computeMCP_job_start",
                     "computeMCP_job_preview",
                 ):
-                    schema = tools[name].inputSchema
+                    schema = _stdio_tool_schema(tools[name])
                     assert schema.get("additionalProperties") is False, name
                     assert "data_handles" in (schema.get("properties") or {}), name
 
