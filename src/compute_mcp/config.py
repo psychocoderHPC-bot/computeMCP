@@ -5863,11 +5863,9 @@ def _parse_config_v2(
             token_path = str(candidate)
     external_hashes: dict[str, str] = {}
     if token_path:
-        try:
+        if explicit_token or Path(token_path).exists():
             external_hashes = _token_hashes_from_file_table(load_tokens(token_path))
-        except FileNotFoundError:
-            if explicit_token:
-                raise
+        else:
             token_path = None
     clients = _load_clients_v2(
         raw,
@@ -5940,6 +5938,10 @@ def load_tokens(path: str | Path) -> dict[str, str]:
     try:
         with path.open("rb") as handle:
             raw = tomllib.load(handle)
+    except FileNotFoundError as exc:
+        raise ConfigError(f"token file not found: {path}") from exc
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot read token file: {exc}") from exc
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"{path}: malformed token file: {exc}") from exc
     wrapped = raw.get("tokens")

@@ -681,10 +681,24 @@ def test_token_file_plaintext_is_hashed(tmp_path):
 
 
 def test_missing_token_file_is_rejected(tmp_path):
+    missing = tmp_path / "nope.toml"
     raw = base_raw()
     raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
-    with pytest.raises(FileNotFoundError):
-        parse_config(raw, token_file=str(tmp_path / "nope.toml"))
+    with pytest.raises(ConfigError, match="token file not found") as exc_info:
+        parse_config(raw, token_file=str(missing))
+    assert str(missing) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+
+
+def test_missing_auth_token_file_is_config_error(tmp_path):
+    missing = tmp_path / "nope.toml"
+    raw = base_raw()
+    raw["auth"] = {"token_file": str(missing)}
+    raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
+    with pytest.raises(ConfigError, match="token file not found") as exc_info:
+        parse_config(raw)
+    assert str(missing) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
 
 
 def test_default_paths_use_xdg_config_home(tmp_path, monkeypatch):
@@ -756,7 +770,7 @@ def test_load_config_picks_up_sibling_default_token_file(tmp_path, monkeypatch):
 def test_explicit_token_file_still_required_when_named(tmp_path):
     raw = base_raw()
     raw["clients"] = {"alpaka": {"access": {"hal": {"max-jobs": 1}}}}
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ConfigError, match="token file not found"):
         parse_config(raw, token_file=str(tmp_path / "explicit-missing.toml"))
 
 
@@ -1032,6 +1046,23 @@ def test_load_tokens_invalid_utf8_wrapped_as_config_error(tmp_path):
         load_tokens(tok)
 
 
+def test_load_tokens_missing_wrapped_as_config_error(tmp_path):
+    tok = tmp_path / "missing.toml"
+    with pytest.raises(ConfigError, match="token file not found") as exc_info:
+        load_tokens(tok)
+    assert str(tok) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+
+
+def test_load_tokens_unreadable_wrapped_as_config_error(tmp_path):
+    tok = tmp_path / "tokens-dir"
+    tok.mkdir()
+    with pytest.raises(ConfigError, match="cannot read token file") as exc_info:
+        load_tokens(tok)
+    assert str(tok) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
 def test_load_tokens_flat_file_with_client_id_tokens(tmp_path):
     from compute_mcp.auth import hash_token
 
@@ -1150,7 +1181,7 @@ def test_load_config_malformed_default_tokens_raises_config_error(tmp_path):
 
 @pytest.mark.parametrize(
     ("token_state", "expected"),
-    [("malformed", ConfigError), ("missing", FileNotFoundError)],
+    [("malformed", ConfigError), ("missing", ConfigError)],
 )
 def test_append_client_restores_config_when_token_file_invalid(
     tmp_path, token_state, expected
