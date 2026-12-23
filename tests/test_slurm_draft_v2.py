@@ -3491,6 +3491,92 @@ async def test_revoke_rejects_tampered_revision_without_persisting(tmp_path):
     assert reloaded.get("revoked") is False
 
 
+async def test_revoke_succeeds_after_draft_recreated_with_new_bindings(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-revoke-policy-change",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    changed_raw = raw_without_hooks()
+    changed_raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 7
+    changed_raw["targets"]["rosi"]["user"] = "changed-login"
+    changed_snapshot = parse_config(changed_raw).policy_snapshot
+    assert changed_snapshot is not None
+    assert str(changed_snapshot.revision) != str(env.snapshot.revision)
+    second = await env.service.create(
+        changed_snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-revoke-policy-change",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        previous=draft.draft_id,
+        now=env.clock.now() + 1,
+    )
+    assert second.revision == 2
+    assert second.policy_revision != draft.policy_revision
+    assert second.source_revision != draft.source_revision
+    historical = env.service.get(
+        "alpaka",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 2,
+    )
+    assert historical.policy_revision == draft.policy_revision
+    assert historical.source_revision == draft.source_revision
+    revoked = env.service.revoke(
+        "alpaka", draft.draft_id, now=env.clock.now() + 3
+    )
+    assert revoked.status == "revoked"
+    assert env.service._store.load(draft.draft_id)["revoked"] is True
+
+
+async def test_revoke_still_rejects_tampered_historical_revision(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-tamper-old-revoke",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    changed_raw = raw_without_hooks()
+    changed_raw["resource_pools"]["rosi-site"]["max-active-jobs"] = 7
+    changed_snapshot = parse_config(changed_raw).policy_snapshot
+    assert changed_snapshot is not None
+    second = await env.service.create(
+        changed_snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-tamper-old-revoke",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        previous=draft.draft_id,
+        now=env.clock.now() + 1,
+    )
+    assert second.revision == 2
+    store = env.service._store
+    record = store.load(draft.draft_id)
+    old = record["revisions"]["1"]
+    old["render"]["fragment_public"] += "\n# tampered historical fragment\n"
+    store.save(record)
+    with pytest.raises(PolicyError) as tampered:
+        env.service.revoke("alpaka", draft.draft_id, now=env.clock.now() + 2)
+    assert tampered.value.code == "stale_draft"
+    assert store.load(draft.draft_id).get("revoked") is False
+
+
 async def test_confirm_association_rejects_stale_policy_and_source_revision(
     tmp_path,
 ):
