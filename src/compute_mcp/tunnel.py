@@ -2572,6 +2572,7 @@ class TunnelManager:
         login = self._live_login(target)
         for route in (login.route,) if login else target.transport.ssh_targets:
             local_port = allocate_loopback_port(self.ssh, self._reserved)
+            connected = False
             try:
                 tunnel = await self.open_for_route(
                     target, route, local_port, transport,
@@ -2582,6 +2583,7 @@ class TunnelManager:
                          target.name, route, local_port)
                 if prompter is not None:
                     prompter.clear()
+                connected = True
                 return tunnel
             except TunnelError as exc:
                 last_error = exc
@@ -2597,6 +2599,9 @@ class TunnelManager:
                         f"fresh factor with 'target-connect --2fa {target.name}' "
                         f"(you will be prompted)."
                     ) from exc
+            finally:
+                if not connected:
+                    self._reserved.discard(local_port)
         if prompter is not None:
             prompter.clear()
         raise TunnelError(
