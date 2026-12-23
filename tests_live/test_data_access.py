@@ -1579,12 +1579,15 @@ async def test_readable_non_writable_final_directory_ro_rw(
                 str(readonly),
                 "--read-only",
                 "--label",
-                "readonly-final-proactive-ro",
+                "readonly-final-ro",
             ],
         )
         ro_grant = _approval_summary(ro_grant_payload)
         grant_ids.append(ro_grant["grant_id"])
         assert ro_grant["native_path"] == str(readonly)
+        assert ro_grant["access"] == "ro"
+        assert ro_grant["handle"] == ro["handle"]
+        assert ro_grant["grant_id"] != ro["grant_id"]
     finally:
         readonly.chmod(0o755)
         for rid in pending_requests:
