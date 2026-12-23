@@ -1475,6 +1475,112 @@ async def test_download_wraps_aiohttp_client_error(tmp_path):
     assert "gateway request failed" in text
 
 
+async def test_malformed_json_gateway_responses_surface_structured_errors(
+    tmp_path,
+):
+    from compute_mcp.mcp_server import (
+        GatewayClient,
+        GatewayToolError,
+        build_server,
+    )
+
+    class FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def text(self):
+            return "not-json"
+
+    class MalformedSession:
+        def request(self, *args, **kwargs):
+            return FakeResponse()
+
+        def put(self, *args, **kwargs):
+            return FakeResponse()
+
+    class MalformedJSONClient(GatewayClient):
+        async def session(self):
+            return MalformedSession()
+
+    client = MalformedJSONClient("http://unused", "token")
+    with pytest.raises(RuntimeError) as excinfo:
+        await client.request("GET", "/v1/targets")
+    assert "invalid JSON response" in str(excinfo.value)
+
+    server = build_server(MalformedJSONClient("http://unused", "token"))
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool("computeMCP_targets", {})
+    text = str(excinfo.value)
+    assert "gateway_unavailable" in text
+    assert "invalid_request" not in text
+    assert isinstance(excinfo.value.__cause__, GatewayToolError)
+
+    local_file = tmp_path / "payload.bin"
+    local_file.write_bytes(b"data")
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload",
+            {
+                "target": "hal",
+                "local_path": str(local_file),
+                "remote_path": "/remote/payload.bin",
+            },
+        )
+    text = str(excinfo.value)
+    assert "gateway_unavailable" in text
+    assert "invalid_request" not in text
+    assert isinstance(excinfo.value.__cause__, GatewayToolError)
+
+    tar_root = tmp_path / "tar-root"
+    tar_root.mkdir()
+    (tar_root / "a.txt").write_text("A")
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload_tar",
+            {
+                "target": "hal",
+                "local_path": str(tar_root),
+                "remote_path": "/remote/tar",
+            },
+        )
+    text = str(excinfo.value)
+    assert "gateway_unavailable" in text
+    assert "invalid_request" not in text
+    assert isinstance(excinfo.value.__cause__, GatewayToolError)
+
+
+async def test_file_upload_tar_surfaces_local_io_error(tmp_path):
+    from compute_mcp.mcp_server import GatewayToolError, build_server
+
+    class FailingTarClient(RecordingClient):
+        async def upload_tar(self, *args, **kwargs):
+            raise OSError("simulated local tar read failure")
+
+    root = tmp_path / "tar-root"
+    root.mkdir()
+    (root / "a.txt").write_text("A")
+    server = build_server(FailingTarClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload_tar",
+            {
+                "target": "hal",
+                "local_path": str(root),
+                "remote_path": "/remote/tar",
+            },
+        )
+    text = str(excinfo.value)
+    assert "invalid_request" in text
+    assert "local file operation failed" in text
+    assert "simulated local tar read failure" in text
+    assert isinstance(excinfo.value.__cause__, GatewayToolError)
+
+
 async def test_status_passthrough_includes_slurm_capabilities():
     from compute_mcp.mcp_server import build_server
 

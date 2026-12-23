@@ -436,7 +436,12 @@ class GatewayClient:
                     )
                 if not text:
                     return {}
-                return _json.loads(text)
+                try:
+                    return _json.loads(text)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        "gateway request failed: invalid JSON response"
+                    ) from exc
         except aiohttp.ClientError as exc:
             raise RuntimeError(f"gateway request failed: {exc}") from exc
 
@@ -508,7 +513,14 @@ class GatewayClient:
                     )
         except aiohttp.ClientError as exc:
             raise RuntimeError(f"gateway upload failed: {exc}") from exc
-        return _json.loads(text) if text else {}
+        if not text:
+            return {}
+        try:
+            return _json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError(
+                "gateway upload failed: invalid JSON response"
+            ) from exc
 
     async def upload_tar(
         self,
@@ -567,7 +579,14 @@ class GatewayClient:
                     await close()
                 except Exception:
                     pass
-        return _json.loads(text) if text else {}
+        if not text:
+            return {}
+        try:
+            return _json.loads(text)
+        except ValueError as exc:
+            raise RuntimeError(
+                "gateway upload failed: invalid JSON response"
+            ) from exc
 
     async def download(
         self,
@@ -2457,6 +2476,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             raise GatewayToolError("invalid_request", str(exc)) from None
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
+        except OSError as exc:
+            raise _local_tool_error(exc) from None
 
     @mcp.tool()
     async def computeMCP_file_upload_tree(

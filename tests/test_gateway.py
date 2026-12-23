@@ -1111,7 +1111,7 @@ async def test_mcp_exec_boundary_timeout_fails_without_result_fields(monkeypatch
     from compute_mcp.mcp_server import (
         EXEC_TIMEOUT_PADDING,
         GatewayClient,
-        GatewayRequestError,
+        GatewayToolError,
         build_server,
     )
     from compute_mcp.ssh_backend import SSHError
@@ -1156,14 +1156,14 @@ async def test_mcp_exec_boundary_timeout_fails_without_result_fields(monkeypatch
         assert seen["timeout"] == 5.0
         text = str(excinfo.value)
         assert text.startswith("Error executing tool computeMCP_exec"), text
-        assert "http_502" not in text, text
-        assert "remote command timed out" not in text, text
+        assert "http_502" in text, text
+        assert "remote command timed out" in text, text
         for field in ("exit_status", "stdout", "stderr"):
             assert field not in text, text
         cause = excinfo.value.__cause__
-        assert isinstance(cause, GatewayRequestError)
-        assert cause.status == 502
-        assert cause.text.strip() == "remote command timed out"
+        assert isinstance(cause, GatewayToolError)
+        assert cause.code == "http_502"
+        assert cause.message == "remote command timed out"
     finally:
         await client.close()
         await server.close()
