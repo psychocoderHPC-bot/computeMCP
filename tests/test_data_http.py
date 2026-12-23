@@ -1328,6 +1328,68 @@ async def test_shared_audience_intersection_reuse_conflict_and_guards(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_revocation_matches_private_jobs_by_frozen_grant_id():
+    from compute_mcp import gateway_data as gd
+
+    handle = "data_" + "a" * 16
+    retargeted_handle = "data_" + "b" * 16
+    old_grant_id = "dgrant_" + "1" * 16
+    new_grant_id = "dgrant_" + "2" * 16
+
+    def make_record(grant_id: str, job_handle: str):
+        mount = {
+            "handle": job_handle,
+            "grant_id": grant_id,
+            "native_path": "/project/data",
+            "mount_path": "/project/data",
+            "access": "ro",
+            "resource_revision": 1,
+            "grant_revision": 1,
+        }
+        return jobs.JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="req-" + grant_id[-4:] + job_handle[-4:],
+            owner_client_id="alice",
+            target="site",
+            kind="private",
+            state="ready",
+            schema_version=6,
+            data_handles=(job_handle,),
+            data_mounts=(mount,),
+            data_plan_digest="sha256:" + "1" * 64,
+            data_activated_at=10.0,
+            auth_verified=True,
+            node="n1",
+            container_endpoint="127.0.0.1:2222",
+            relay_endpoint="127.0.0.1:3333",
+        )
+
+    old_job = make_record(old_grant_id, handle)
+    new_job = make_record(new_grant_id, handle)
+    # The grant keeps its ID while create_grant retargets it to a new handle.
+    retargeted_job = make_record(old_grant_id, retargeted_handle)
+
+    class Store:
+        def scan(self):
+            return (old_job, new_job, retargeted_job)
+
+    gw = SimpleNamespace(
+        job_store=Store(), jobs=None, _data_access=lambda: None
+    )
+    old_grant = SimpleNamespace(
+        grant_id=old_grant_id, client="alice", resource_id=handle
+    )
+    new_grant = SimpleNamespace(
+        grant_id=new_grant_id, client="alice", resource_id=handle
+    )
+    affected_old, _ = gd.revoked_job_effects(gw, old_grant)
+    assert affected_old["running"] == sorted(
+        [old_job.job_id, retargeted_job.job_id]
+    )
+    affected_new, _ = gd.revoked_job_effects(gw, new_grant)
+    assert affected_new["running"] == [new_job.job_id]
+
+
 async def test_revocation_effect_classification_and_private_running_retention(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:

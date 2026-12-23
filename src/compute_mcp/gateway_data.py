@@ -1509,19 +1509,24 @@ def _job_uses_grant(record: Any, grant: Any) -> bool:
         return False
     if record.state == jobcore.TERMINAL:
         return False
-    mounted = [
+    mounts = [
         item
         for item in getattr(record, "data_mounts", ()) or ()
-        if isinstance(item, Mapping) and item.get("handle") == grant.resource_id
+        if isinstance(item, Mapping)
+    ]
+    if not mounts:
+        return False
+    if record.kind == "private":
+        if record.owner_client_id != grant.client:
+            return False
+        return any(
+            item.get("grant_id") == grant.grant_id for item in mounts
+        )
+    mounted = [
+        item for item in mounts if item.get("handle") == grant.resource_id
     ]
     if not mounted:
         return False
-    if record.kind == "private":
-        return record.owner_client_id == grant.client and any(
-            item.get("grant_id") == grant.grant_id
-            or item.get("handle") == grant.resource_id
-            for item in mounted
-        )
     participants = {
         record.owner_client_id,
         *tuple(getattr(record, "data_audience", ()) or ()),

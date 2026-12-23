@@ -2286,6 +2286,8 @@ class DataAccessService:
                     if revoked:
                         return False, "data_grant_revoked"
                     return False, "data_not_found"
+                if grant.grant_id != spec.grant_id:
+                    return False, "data_grant_revoked"
                 if (
                     grant.access != spec.access
                     or grant.revision != spec.grant_revision

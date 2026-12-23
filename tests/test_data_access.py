@@ -972,6 +972,55 @@ def test_private_selection_conflicts_and_shared_audience(tmp_path: Path) -> None
     assert allowed is False and reason == "data_grant_revoked"
 
 
+def test_private_activation_recheck_rejects_replacement_grant_id(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path)
+    service.sync_clients(["alice"])
+    grant_g = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/replacement",
+        client="alice",
+        access="ro",
+    )
+    plan_g = service.authorize_job_selection(
+        client="alice", target="jupiter", handles=[grant_g.resource_id]
+    )
+    service.revoke_grant(grant_g.grant_id, actor="admin")
+    replacement = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/replacement",
+        client="alice",
+        access="ro",
+    )
+    assert replacement.grant_id != grant_g.grant_id
+    assert replacement.resource_id == grant_g.resource_id
+    assert replacement.revision == 1
+    allowed, reason = service.recheck_plan_for_activation(
+        plan=plan_g, client="alice", target="jupiter", shared=False
+    )
+    assert allowed is False and reason == "data_grant_revoked"
+
+    plan_h = service.authorize_job_selection(
+        client="alice", target="jupiter", handles=[replacement.resource_id]
+    )
+    assert plan_h.mounts[0].grant_id == replacement.grant_id
+    assert service.recheck_plan_for_activation(
+        plan=plan_h, client="alice", target="jupiter", shared=False
+    ) == (True, None)
+    service.revoke_grant(replacement.grant_id, actor="admin")
+    allowed, reason = service.recheck_plan_for_activation(
+        plan=plan_h, client="alice", target="jupiter", shared=False
+    )
+    assert allowed is False and reason == "data_grant_revoked"
+    allowed, reason = service.recheck_plan_for_activation(
+        plan=plan_g, client="alice", target="jupiter", shared=False
+    )
+    assert allowed is False and reason == "data_grant_revoked"
+
+
 def test_activation_request_decision_one_use_expiry_and_replay(tmp_path: Path) -> None:
     clock = MutableClock(5000.0)
     service = make_service(tmp_path, clock)
