@@ -3194,3 +3194,78 @@ def test_short_option_prohibitions_and_managed_helper_rejection():
                 mode="submit",
                 managed=True,
             )
+
+
+def test_docker_inherits_container_compute_build_location_and_rejects_overrides():
+    docker_container = ContainerConfig(
+        runtime="docker",
+        storage_root="/scratch/operator/computemcp",
+        image="ubuntu:24.04",
+        gpus=("nvidia",),
+        build_location="compute",
+    )
+    local_defaults = {
+        "architecture": "x86_64",
+        "host_key_sha256": PIN_A,
+        "gpus-per-node": 1,
+        "walltime": "02:00:00",
+    }
+    inherited = resolve_queue_environment(
+        "development",
+        container=docker_container,
+        recipe=None,
+        local=local_defaults,
+    )
+    assert inherited.build_location == "compute"
+    assert inherited.defaults_origin["build_location"] == "container"
+
+    base_policy = _complete_policy()
+    base_v100 = base_policy.queues["gpu-v100"]
+    assert isinstance(base_v100, QueueProfile)
+
+    def _docker_target(environment):
+        policy = dataclasses.replace(
+            base_policy,
+            queues=MappingProxyType(
+                {
+                    "gpu-v100": dataclasses.replace(
+                        base_v100,
+                        environments=MappingProxyType(
+                            {"development": environment}
+                        ),
+                        default_environment="development",
+                    )
+                }
+            ),
+        )
+        return _make_target(policy, container=docker_container)
+
+    target = _docker_target(inherited)
+    validate_target_policy(target)
+    _cfg, snapshot, _target = _fixture(target=target)
+    plan = _plan(snapshot, queue="gpu-v100", environment="development")
+    assert plan.environment == "development"
+
+    local_override = resolve_queue_environment(
+        "development",
+        container=docker_container,
+        recipe=None,
+        local={**local_defaults, "build-location": "compute"},
+    )
+    assert local_override.defaults_origin["build_location"] == "local"
+    recipe_override = resolve_queue_environment(
+        "development",
+        container=docker_container,
+        recipe={
+            "image": "ubuntu:24.04",
+            "gpus": ["nvidia"],
+            "build_location": "compute",
+        },
+        local=local_defaults,
+    )
+    assert recipe_override.defaults_origin["build_location"] == "recipe"
+    for override in (local_override, recipe_override):
+        with pytest.raises(
+            ConfigError, match="require container runtime 'apptainer'"
+        ):
+            validate_target_policy(_docker_target(override))
