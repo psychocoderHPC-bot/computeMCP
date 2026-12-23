@@ -2,19 +2,29 @@
   <img src="docs/logo/computeMCP_logo.svg" alt="computeMCP gateway" width="360">
 </p>
 
-computeMCP is built first for agents running inside a
-[Terok](https://github.com/terok-ai/terok) sandbox, but it also works as a
-generic compute-system abstraction without one. It lets an AI agent reach
-remote development and compute environments without ever receiving the host's
-SSH credentials. The system has two halves. A host gateway,
-`computeMCP-gateway`, runs on the machine that owns the SSH accounts; it holds
-the private keys, keeps the SSH route connections alive, and dials into each
-remote development container. An in-container MCP bridge, `computeMCP-mcp`, runs
-beside the agent and speaks only to that gateway over authenticated HTTP,
-carrying a small per-project bearer token. The agent never sees the host's
-`~/.ssh`, its key pairs, or its SSH configuration; the token is the only
-credential inside the container. A client can only name a target the operator
-has configured, so no arbitrary SSH hostname is ever accepted from the agent.
+computeMCP gives AI agents controlled access to remote machines and HPC
+clusters—from small development systems to complex simulation workflows.
+Through one MCP interface, agents can develop software, run experiments,
+manage Slurm jobs and work with research data across multiple systems.
+
+A trusted gateway keeps SSH credentials outside the agent environment and lets
+operators control access to systems, compute resources and data. Containerized
+execution provides an additional isolation boundary for agent workloads on
+remote systems, enabling productive research while limiting their access to
+the host environment.
+
+computeMCP integrates with [Terok](https://github.com/terok-ai/terok) and also
+works independently with other MCP-compatible agent environments.
+
+The system has two halves. A host gateway, `computeMCP-gateway`, runs on the
+machine that owns the SSH accounts; it holds the private keys, keeps the SSH
+route connections alive, and dials into each remote development container. An
+in-container MCP bridge, `computeMCP-mcp`, runs beside the agent and speaks
+only to that gateway over authenticated HTTP, carrying a small per-project
+bearer token. The agent never sees the host's `~/.ssh`, its key pairs, or its
+SSH configuration; the token is the only credential inside the container. A
+client can only name a target the operator has configured, so no arbitrary
+SSH hostname is ever accepted from the agent.
 
 When a target describes a container runtime, the gateway provisions that
 environment for you: it deploys the shipped provisioning bundle over the route
