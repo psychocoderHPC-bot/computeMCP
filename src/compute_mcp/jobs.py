@@ -3324,8 +3324,8 @@ class _FileLock:
                 self.owner = owner
 
     def release(self) -> None:
-        self._renew_stop.set()
         with self._state_lock:
+            self._renew_stop.set()
             if self._released:
                 return
             self._released = True
@@ -6209,7 +6209,7 @@ class JobStore:
             return True
         if not math.isfinite(float(lease)):
             return True
-        current = time.time() if now is None else now
+        current = _now() if now is None else float(now)
         host = payload.get("host")
         if host == socket.gethostname():
             boot = payload.get("boot_id")

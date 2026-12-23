@@ -4500,17 +4500,28 @@ async def test_shared_profile_lease_renews_during_remote_submit(
     from compute_mcp import jobs as jobcore
 
     raw = shared_raw()
-    transport = FakeTransport(delay=0.12)
+    transport = FakeTransport()
     env = await open_gateway(tmp_path, raw=raw, admin=True, transport=transport)
     client = await http_client(env.gw, env.gw.create_app())
     renewals = []
+    renewed = asyncio.Event()
+    loop = asyncio.get_running_loop()
     original_renew = jobcore._FileLock.renew
 
     def spy_renew(self, lease_seconds=60.0):
         renewals.append((self.path.name, lease_seconds))
-        return original_renew(self, lease_seconds)
+        result = original_renew(self, lease_seconds)
+        loop.call_soon_threadsafe(renewed.set)
+        return result
+
+    original_submit_plan = transport.submit_plan
+
+    async def submit_after_renewal(*args, **kwargs):
+        await asyncio.wait_for(renewed.wait(), timeout=5.0)
+        return await original_submit_plan(*args, **kwargs)
 
     monkeypatch.setattr(jobcore._FileLock, "renew", spy_renew)
+    monkeypatch.setattr(transport, "submit_plan", submit_after_renewal)
     monkeypatch.setattr(Gateway, "SHARED_LOCK_RENEW_INTERVAL_S", 0.02)
     try:
         resp = await client.post(

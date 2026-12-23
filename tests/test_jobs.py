@@ -464,6 +464,24 @@ def test_lock_renew_keeps_ownership(tmp_path, monkeypatch):
         lock.release()
 
 
+def test_lock_staleness_defaults_to_injected_clock(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(jobs, "_now", lambda: clock[0])
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    lock_path.write_text(
+        json.dumps(
+            _lock_payload(host="remote-host", lease_until=1000.5)
+        ),
+        encoding="utf-8",
+    )
+    assert store.lock_is_stale(job_id) is False
+    clock[0] = 1000.5
+    assert store.lock_is_stale(job_id) is True
+
+
 def test_lock_renew_and_release_fenced_against_replacement(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
