@@ -817,8 +817,8 @@ Data-directory access is a separate explicit flow from job/queue policy:
    when it is missing, malformed, tampered or digest-mismatched. On the
    allocated compute node, `computemcp-job.sh` validates the plan shape, digest,
    source directories and canonical paths (intermediate ancestor ownership,
-   permissions and symlinks are intentionally unrestricted) before any
-   runtime/user command, writes
+   permissions and symlinks are intentionally unrestricted; `rw` sources also
+   require final-directory write access) before any runtime/user command, writes
    `data-activation-request.json` with job ID, deployment generation, nonce and
    plan digest, and polls
    `data-activation-decision.json`. The gateway observes the request through

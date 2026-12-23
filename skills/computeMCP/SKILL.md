@@ -1032,8 +1032,9 @@ compute-node activation gate that rechecks current grants, shared audience and
 actual storage availability before any user command or container starts. A
 source that disappears (`data_source_missing`), is no longer a directory
 (`data_source_not_directory`), changes canonical path or identity
-(`data_source_changed`), is not readable and searchable (`R_OK`/`X_OK`) or
-contains nested mountpoints (`data_source_unavailable`) fails startup closed;
+(`data_source_changed`), is not readable and searchable (`R_OK`/`X_OK`), is
+not writable for `rw` (`W_OK`/`X_OK`) or contains nested mountpoints
+(`data_source_unavailable`) fails startup closed;
 revoked or changed grants
 fail with `data_grant_revoked`, `data_access_denied`,
 `shared_data_access_conflict` or `data_not_found`. ComputeMCP never creates a

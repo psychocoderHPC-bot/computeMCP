@@ -2439,10 +2439,12 @@ Operator-only site validation, separate from repository tests:
   traffic alongside inspect/test/submit/observe/attach/detach/cancel and slow
   lifecycle operations under the propagated typed-operation timeouts.
 - Verify data-directory grants on real storage before enabling them: canonical
-  readable and searchable source directories and group-owned research
-  directories accepted, files,
-  missing paths, nested mountpoints, protected/control paths and unsafe
-  ancestors rejected; destination protected paths/managed homes/workspace
+  readable and searchable source directories, group-owned research directories,
+  permissive/foreign-owned/symlinked ancestors and foreign-owned accessible
+  final directories accepted (with `rw` requiring final-directory write access
+  and `ro` accepting readable non-writable directories); files, missing paths,
+  nested mountpoints, protected/control paths, noncanonical/symlinked plan
+  roots and non-writable `rw` sources rejected; destination protected paths/managed homes/workspace
   collisions rejected; real Docker/Apptainer read-only enforcement and output
   persistence with spaces in paths; activation gate denial/expiry/revocation
   before startup and one-use decision consumption; no automatic source

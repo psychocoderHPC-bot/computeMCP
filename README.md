@@ -1057,8 +1057,14 @@ mounts.
 Validation and runtime enforcement:
 
 - Sources must be existing absolute canonical directories that are readable
-  and searchable (`R_OK`/`X_OK`) by the actual remote account; missing sources
-  are never auto-created and permissions the account lacks are never granted. Protected state, bundle, image,
+  and searchable (`R_OK`/`X_OK`) by the actual remote account; `rw` approval and
+  grants additionally require actual final-directory write access (`W_OK`/`X_OK`),
+  while `ro` accepts readable non-writable directories; missing sources
+  are never auto-created and permissions the account lacks are never granted.
+  Intermediate ancestors may be owned by other users, have any permissions and
+  be symlinks (permissive/foreign-owned/symlinked ancestors accepted; mutable
+  shared-storage path replacement risk is accepted), and a final directory
+  owned by another user/group or accessed via ACL is valid. Protected state, bundle, image,
   writable-root, identity, credential/control paths and `/` are rejected, as
   are whole-home grant roots, ancestors containing the configured target host
   home (`container.host_home`), and sources containing or under protected

@@ -254,7 +254,7 @@ def nested_mountpoints(source):
     return found
 
 
-def validate_source(source):
+def validate_source(source, access):
     try:
         lst = os.lstat(source)
     except FileNotFoundError:
@@ -273,6 +273,8 @@ def validate_source(source):
         die("data_source_changed", "source is not canonical: %s" % source)
     if not os.access(source, os.R_OK | os.X_OK):
         die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
+    if access == "rw" and not os.access(source, os.W_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not writable and searchable for rw access: %s" % source)
     # Intermediate ancestors may be owned by other users, use permissive
     # modes or contain symlinks; on shared HPC storage path replacement risk is
     # accepted.  Only the final canonical source root is validated here.
@@ -474,7 +476,7 @@ raw_plan, _plan_stat = read_regular_bounded(
 plan = load_json_bytes(raw_plan)
 plan_digest, shared, handles, mounts = validate_plan(plan)
 for mount in mounts:
-    validate_source(mount["native_path"])
+    validate_source(mount["native_path"], mount["access"])
 
 decision_path = os.path.join(state, "data-activation-decision.json")
 try:
@@ -603,7 +605,7 @@ while True:
     time.sleep(min(0.2, max(0.01, deadline - now)))
 
 for mount in mounts:
-    validate_source(mount["native_path"])
+    validate_source(mount["native_path"], mount["access"])
 PYDATAACTIVATE
     exit $?
 fi
@@ -2705,7 +2707,7 @@ def nested_mountpoints(source):
     return found
 
 
-def validate_source(source):
+def validate_source(source, access):
     try:
         lst = os.lstat(source)
     except FileNotFoundError:
@@ -2724,6 +2726,8 @@ def validate_source(source):
         die("data_source_changed", "source is not canonical: %s" % source)
     if not os.access(source, os.R_OK | os.X_OK):
         die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
+    if access == "rw" and not os.access(source, os.W_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not writable and searchable for rw access: %s" % source)
     # Intermediate ancestors may be owned by other users, use permissive
     # modes or contain symlinks; on shared HPC storage path replacement risk is
     # accepted.  Only the final canonical source root is validated here.
@@ -2885,7 +2889,7 @@ for mount in mounts:
             die("mount_path_conflict", "mount source overlaps another bind with a contradictory mode")
 
 for mount in mounts:
-    validate_source(mount["native_path"])
+    validate_source(mount["native_path"], mount["access"])
     sys.stdout.write(
         "%s\t%s\t%s\n"
         % (mount["access"], mount["native_path"], mount["mount_path"])

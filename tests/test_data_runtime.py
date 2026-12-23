@@ -320,6 +320,27 @@ def test_validator_rejects_unsorted_duplicate_and_overlapping_mounts(tmp_path):
     assert "contradictory" in duplicate_source_conflict.stderr
 
 
+def test_validator_requires_write_access_for_rw_and_allows_ro_readonly(tmp_path):
+    source = tmp_path / "readonly-final"
+    source.mkdir()
+    source.chmod(0o555)
+    try:
+        ro = _run_validator(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data", "ro")),
+        )
+        assert ro.returncode == 0, ro.stderr
+        rw = _run_validator(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data", "rw")),
+        )
+        assert rw.returncode != 0
+        assert "data_source_unavailable" in rw.stderr
+        assert "not writable" in rw.stderr
+    finally:
+        source.chmod(0o755)
+
+
 def test_validator_rejects_missing_file_symlink_unreadable_source(tmp_path):
     missing = tmp_path / "missing"
     result = _run_validator(
@@ -797,6 +818,24 @@ def test_activation_gate_accepts_permissive_ancestors(tmp_path, mode):
         assert log.exists()
     finally:
         parent.chmod(0o755)
+
+
+def test_activation_gate_rejects_non_writable_rw_source(tmp_path):
+    source = tmp_path / "readonly-gate"
+    source.mkdir()
+    source.chmod(0o555)
+    try:
+        result, _state, request, log = _run_job_with_writer(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data", "rw")),
+        )
+        assert result.returncode != 0
+        assert "data_source_unavailable" in result.stderr
+        assert "not writable" in result.stderr
+        assert not request.exists()
+        assert not log.exists()
+    finally:
+        source.chmod(0o755)
 
 
 def test_job_gate_exports_plan_to_headless_container(tmp_path):

@@ -2224,9 +2224,9 @@ use a pre-container activation gate:
   require no activation gate and retain baseline behavior.
 - Sources are rechecked on the compute node: real directory (not symlink,
   file or missing), canonical path equal to plan, readable and searchable
-  (`R_OK`/`X_OK`), no nested mountpoints. `rw` approval additionally requires
-  actual final-directory write access (`W_OK | X_OK`); `ro` only needs
-  readable/searchable access. Intermediate ancestor ownership,
+  (`R_OK`/`X_OK`), no nested mountpoints. `rw` sources additionally require
+  actual final-directory write access (`W_OK`/`X_OK`) at approval and on the
+  compute-node recheck; `ro` only needs readable/searchable access. Intermediate ancestor ownership,
   permissions and symlinks are intentionally unrestricted (the final source
   may also be owned by another user if its permissions/ACL allow access).
   Shared HPC storage remains mutable; path replacement or permission changes
@@ -3294,10 +3294,11 @@ Operator-only site checklist, separate from automated tests:
   over both direct and mux transports and that old helpers fail closed on
   `data_mounts_v1` payloads.
 - Verify data-directory mounts on real site storage: source paths canonical,
-  readable and searchable; final directories owned by other users/groups and
+  readable and searchable (`rw` additionally writable, `ro` accepting readable
+  non-writable directories); final directories owned by other users/groups and
   reached through permissive or symlinked ancestors accepted; files, missing
-  directories, nested mountpoints, protected/control paths and noncanonical or
-  symlinked plan roots rejected; destinations protected/managed-home/workspace
+  directories, nested mountpoints, protected/control paths, noncanonical or
+  symlinked plan roots and non-writable `rw` sources rejected; destinations protected/managed-home/workspace
   overlaps rejected with `mount_path_conflict`; read-only writes fail under
   both Docker and Apptainer (including fakeroot), output persistence is
   visible, spaces in paths work, and data-enabled starts do not invent default

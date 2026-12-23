@@ -239,12 +239,16 @@ class DataActivationCoordinator:
             native_path = item.get("native_path")
             if not isinstance(native_path, str):
                 return "data_source_changed"
+            access = item.get("access")
+            if access not in ("ro", "rw"):
+                return "data_source_changed"
             try:
                 canonical, _meta = await gd.probe_source_directory(
                     self.gateway,
                     record.target,
                     native_path,
                     timeout=self._activation_timeout(record),
+                    access=access,
                 )
             except DataAccessError as exc:
                 if exc.code == "route_required":

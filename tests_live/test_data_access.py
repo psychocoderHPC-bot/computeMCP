@@ -1362,6 +1362,16 @@ async def test_symlinks_and_relocation_behavior(
 async def test_permissive_foreign_owned_sources_and_symlinked_ancestors(
     ctx: LiveStack, http: LiveHttp, data_tree: DataTree
 ) -> None:
+    # The per-test tree must really carry another uid/gid, otherwise a wiring
+    # regression could silently leave route-owned 0777 data.
+    for path in (
+        data_tree.foreign_owned_parent,
+        data_tree.foreign_owned_research,
+        data_tree.foreign_owned_file,
+    ):
+        st = path.stat()
+        assert st.st_uid != os.geteuid(), (path, st.st_uid)
+        assert st.st_gid != os.getegid(), (path, st.st_gid)
     await open_target(ctx, http, "live", LIVE)
     live = ctx.token("live")
     jobs: list[str] = []
@@ -1498,6 +1508,93 @@ async def test_permissive_foreign_owned_sources_and_symlinked_ancestors(
                     await _cancel_and_wait(
                         http, live, job_id, cancel_token=ctx.token("operator")
                     )
+        await _revoke_safely(ctx, grant_ids)
+
+
+async def test_readable_non_writable_final_directory_ro_rw(
+    ctx: LiveStack, http: LiveHttp, data_tree: DataTree
+) -> None:
+    readonly = data_tree.root / "readonly-final"
+    readonly.mkdir(mode=0o755)
+    marker = readonly / "README.txt"
+    marker.write_text("readonly-final\n", encoding="utf-8")
+    marker.chmod(0o644)
+    readonly.chmod(0o555)
+    grant_ids: list[str] = []
+    pending_requests: list[str] = []
+    live = ctx.token("live")
+    try:
+        await open_target(ctx, http, "live", LIVE)
+        rw_request = await _create_request(
+            http,
+            live,
+            readonly,
+            access="rw",
+            reason="rw must require writable final directory",
+        )
+        pending_requests.append(rw_request["request_id"])
+        _, rw_error = await gatewayctl_error(
+            ctx, "operator", ["data-approve", rw_request["request_id"]]
+        )
+        assert rw_error.get("code") == "data_source_unavailable", rw_error
+        assert "writable" in str(rw_error.get("message", "")).lower(), rw_error
+
+        _, grant_error = await gatewayctl_error(
+            ctx,
+            "operator",
+            [
+                "data-grant",
+                "live",
+                "--for-client",
+                "live",
+                "--path",
+                str(readonly),
+                "--read-write",
+            ],
+        )
+        assert grant_error.get("code") == "data_source_unavailable", grant_error
+        assert "writable" in str(grant_error.get("message", "")).lower(), grant_error
+
+        ro = await _request_and_approve(
+            ctx,
+            http,
+            "live",
+            readonly,
+            requested_access="ro",
+            label="readonly-final-ro",
+        )
+        grant_ids.append(ro["grant_id"])
+        assert ro["native_path"] == str(readonly)
+        assert ro["access"] == "ro"
+
+        ro_grant_payload = await gatewayctl_ok(
+            ctx,
+            "operator",
+            [
+                "data-grant",
+                "live",
+                "--for-client",
+                "live2",
+                "--path",
+                str(readonly),
+                "--read-only",
+                "--label",
+                "readonly-final-proactive-ro",
+            ],
+        )
+        ro_grant = _approval_summary(ro_grant_payload)
+        grant_ids.append(ro_grant["grant_id"])
+        assert ro_grant["native_path"] == str(readonly)
+    finally:
+        readonly.chmod(0o755)
+        for rid in pending_requests:
+            with contextlib.suppress(Exception):
+                await http.request(
+                    "POST",
+                    f"/v1/data/requests/{rid}/cancel",
+                    token=live,
+                    json_body={"reason": "cleanup"},
+                )
         await _revoke_safely(ctx, grant_ids)
 
 

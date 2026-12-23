@@ -1438,6 +1438,51 @@ async def test_revocation_effect_classification_and_private_running_retention(tm
         await close_gateway(gw, client)
 
 
+async def test_activation_rejects_non_writable_rw_source(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/act-rw", access="rw"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "act-rw-readonly",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "rw-readonly-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.probe_responses["/project/act-rw"] = {
+            **transport.default_probe("/project/act-rw"),
+            "readable": True,
+            "writable": False,
+            "mode": "0555",
+        }
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert denied[0]["reason_code"] == "data_source_unavailable"
+        assert transport.activate_calls[-1].allowed is False
+        assert transport.activate_calls[-1].reason_code == "data_source_unavailable"
+        assert gw.job_store.load_record(job_id).data_activated_at is None
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_activation_monitor_allow_deny_restart_and_timeout(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:
