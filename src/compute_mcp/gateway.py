@@ -7026,8 +7026,12 @@ class Gateway:
             self._data_activation = None
         if self._watch_task is not None:
             self._watch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await self._watch_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                log.warning("tunnel watcher stopped with error: %s", exc)
             self._watch_task = None
         if self._environment_task is not None:
             self._environment_task.cancel()
@@ -8908,7 +8912,10 @@ class Gateway:
         try:
             while not self._stopping:
                 await asyncio.sleep(RECOVERY_POLL_SECONDS)
-                await self._recover_tunnels_once()
+                try:
+                    await self._recover_tunnels_once()
+                except Exception as exc:
+                    log.warning("tunnel recovery scan failed: %s", exc)
         except asyncio.CancelledError:
             raise
 
@@ -8931,8 +8938,8 @@ class Gateway:
 
     async def _handle_loss(self, name: str, reason: str) -> None:
         async with self._lock(name):
-            runtime = self.runtimes[name]
-            if runtime.state != "connected":
+            runtime = self.runtimes.get(name)
+            if runtime is None or runtime.state != "connected":
                 return
             target = self.config.targets.get(name)
             log.warning("target %s lost: %s", name, reason)
