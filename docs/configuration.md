@@ -71,7 +71,7 @@ Files involved:
 | File | Purpose |
 |---|---|
 | `config.toml` | Operator-owned entry gateway configuration: server, ssh, sessions, auth, clients, targets, and the optional `include` list. Config writers share `<config>.lock`. |
-| `tokens.toml` | Token store read at load time; may live elsewhere, but by convention it sits next to `config.toml`. `append_token_hash` and `--generate-tokens` write it atomically under `<token>.lock` with mode 0600 (creation and rewrite). |
+| `tokens.toml` | Token store read at load time; may live elsewhere, but by convention it sits next to `config.toml`. `append_token_hash` and `--generate-tokens` write it atomically under `<token>.lock`, creating it with mode 0600 and preserving the mode of an existing file on update. |
 | `operator.token` | Plaintext operator bearer used by `computeMCP-gatewayctl` on the gateway host; created by `--bootstrap` with mode 0600, never read by a client. |
 | `systems/<name>.toml` | Per-system include fragment split out of the entry file via `include`. The directory name and layout are convention; installers create the destination with the config owner UID/GID and reject untrusted owners/modes/symlinks; only the files actually named in `include` are read. |
 
@@ -796,8 +796,8 @@ original config when post-write validation fails in either schema, including a
 missing or malformed explicit token file. `append_token_hash` and
 `append_include` use a TOML-aware rewrite, preserve comments and quoting,
 validate the reparsed table before publishing and reject malformed files
-without mutation; `append_token_hash` publishes the token file with mode 0600
-on both creation and update.
+without mutation; `append_token_hash` creates the token file with mode 0600
+and preserves an existing file's mode on update.
 
 Deterministic non-interactive setup uses an ordered answers file or sequence.
 A JSON file may be a bare array or an object with an `answers` array; a TOML
@@ -1231,7 +1231,7 @@ a specific config value or blocks the whole request.
 | `--transport {tunnel,direct}` | optional | per-target inference | Force the transport kind for all targets after load; forces `tunnel` into a target with no `ssh_targets` by setting the target name as the single route entry. |
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
-| `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Validate the full v2 config/include graph with temporary placeholder tokens before minting, generate `sha256:` hashes for every configured client (including included files), write them to OUT (or the default token path) atomically under `<token>.lock` with mode 0600, print the plaintext tokens once, and exit without binding. |
+| `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Validate the full v2 config/include graph with temporary placeholder tokens before minting, generate `sha256:` hashes for every configured client (including included files), write them to OUT (or the default token path) atomically under `<token>.lock`, creating it with mode 0600 and preserving the mode of an existing file, print the plaintext tokens once, and exit without binding. |
 | `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), default interactive enrollment (`[server] allow_enrollment`) to yes, write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, print the shorthand `--access-target` approval command, and exit. Malformed answer files/values or aborted prompts exit 2. |
 | `--config-version VERSION` | optional | 2 | With `--bootstrap`, schema version to write; only 2 is accepted (any other value is a parser error). |
 | `--config-version VERSION` | optional | `2` | With `--bootstrap`, the config schema version to write. Only `2` is accepted (`choices=(2,)`); any other value is rejected by argparse (exit 2), and the setup writer also rejects versions other than 2. |

@@ -869,6 +869,40 @@ def test_append_client_without_token_file_ignores_external_token_and_restores(
             cfg, "newci", access={"hal": {"max-jobs": 1}}
         )
     assert cfg.read_text() == before
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_client_preserves_file_mode(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import append_client, append_token_hash, load_config
+
+    cfg = tmp_path / "config.toml"
+    tok = tmp_path / "tokens.toml"
+    _write_base_config(cfg)
+    append_token_hash(tok, "newci", "plain", create=True)
+    cfg.chmod(mode)
+    append_client(cfg, "newci", access={"hal": {"max-jobs": 1}})
+    assert stat.S_IMODE(cfg.stat().st_mode) == mode
+    loaded = load_config(cfg)
+    assert set(loaded.clients) == {"ci", "newci"}
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_client_preserves_file_mode_on_rollback(tmp_path, mode):
+    import stat
+
+    from compute_mcp.config import append_client, append_token_hash, load_config
+
+    cfg = tmp_path / "config.toml"
+    tok = tmp_path / "tokens.toml"
+    _write_base_config(cfg)
+    append_token_hash(tok, "newci", "plain", create=True)
+    before = cfg.read_text()
+    cfg.chmod(mode)
+    with pytest.raises(ConfigError, match="unknown target"):
+        append_client(cfg, "newci", access={"nope": {"max-jobs": 1}})
+    assert cfg.read_text() == before
+    assert stat.S_IMODE(cfg.stat().st_mode) == mode
+    assert set(load_config(cfg).clients) == {"ci"}
 
 
 def test_append_client_unknown_target_is_rejected(tmp_path):
@@ -1009,6 +1043,31 @@ def test_append_token_hash_replaces_existing(tmp_path):
     append_token_hash(tok, "ci", "first")
     append_token_hash(tok, "ci", "second")
     assert load_tokens(tok)["ci"] == hash_token("second")
+
+
+def test_append_token_hash_creates_private_file_mode(tmp_path):
+    import stat
+
+    from compute_mcp.config import append_token_hash
+
+    tok = tmp_path / "tokens.toml"
+    append_token_hash(tok, "ci", "first")
+    assert stat.S_IMODE(tok.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o644])
+def test_append_token_hash_preserves_existing_file_mode(tmp_path, mode):
+    import stat
+
+    from compute_mcp.auth import hash_token
+    from compute_mcp.config import append_token_hash
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text("[tokens]\n")
+    tok.chmod(mode)
+    append_token_hash(tok, "ci", "first")
+    assert stat.S_IMODE(tok.stat().st_mode) == mode
+    assert load_tokens(tok)["ci"] == hash_token("first")
 
 
 @pytest.mark.parametrize(

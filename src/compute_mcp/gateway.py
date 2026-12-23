@@ -16590,7 +16590,11 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
         lines.append(f'"{client_id}" = "{hash_token(token)}"')
         printed.append((client_id, token))
     with _config_file_lock(token_path):
-        _atomic_write(token_path, "\n".join(lines) + "\n", mode=0o600)
+        if token_path.exists():
+            mode = token_path.stat().st_mode & 0o777
+        else:
+            mode = 0o600
+        _atomic_write(token_path, "\n".join(lines) + "\n", mode=mode)
     print(f"Wrote hashed tokens for {len(printed)} client(s) to {token_path}")
     print("Inject these plaintext tokens into the matching Terok projects:")
     for client_id, token in printed:

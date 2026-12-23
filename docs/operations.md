@@ -321,7 +321,8 @@ transaction, then acquires token/operator-token locks and target include locks
 config lock then the target include lock; invalid/negative/non-finite timeout
 values are rejected. `computeMCP-gateway --generate-tokens` validates the
 full v2 config/include graph with placeholder tokens before minting and writes
-the hash file atomically under `<token>.lock` with mode 0600.
+the hash file atomically under `<token>.lock`, creating it with mode 0600 and
+preserving the mode of an existing file.
 
 The interactive console of a running `computeMCP-gateway` offers the same verbs
 without a separate CLI call.
@@ -1914,8 +1915,9 @@ shield:
   command execution. The only credential a Terok container holds is its bearer
   token.
 - Tokens are minted by `--generate-tokens` or `append_token_hash`; both writers
-  publish the token file with mode 0600. The gateway stores only `sha256:`
-  hashes and the plaintext is never written to a tracked file.
+  create the token file with mode 0600 and preserve an existing file's mode on
+  update. The gateway stores only `sha256:` hashes and the plaintext is never
+  written to a tracked file.
 - The gateway never accepts an SSH destination from a client; a client can only
   name a configured target.
 - Sessions are owned by the client that created them; another client's
