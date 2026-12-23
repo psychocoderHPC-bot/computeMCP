@@ -1833,6 +1833,33 @@ def _is_managed_v2_target(config: GatewayConfig, target: str) -> bool:
     )
 
 
+def _reject_managed_set_overrides(
+    config: GatewayConfig,
+    target: str,
+    *,
+    command: str,
+    overrides: dict | None,
+) -> None:
+    """Reject ``--set`` locally for managed connect/refresh in all modes.
+
+    The managed gateway handlers accept only ``factor`` on connect and no
+    body fields on refresh, while ``/preview`` accepts ``set``.  Failing
+    locally keeps dry-run and real execution aligned instead of letting the
+    request fail with a 400 ``request has unknown fields`` from the gateway.
+    """
+    if overrides is None or not _is_managed_v2_target(config, target):
+        return
+    _fail_structured(
+        {
+            "code": "invalid_request",
+            "message": (
+                f"overrides are not permitted on {command} for a managed target"
+            ),
+        },
+        code=2,
+    )
+
+
 def _config_preset_granted(
     config: GatewayConfig, client_id: str | None, alias: str
 ) -> bool | None:
@@ -2186,6 +2213,9 @@ async def _run(args: argparse.Namespace) -> int:
                 client_id=getattr(args, "client", None),
             )
             overrides = _parse_overrides(args.overrides)
+            _reject_managed_set_overrides(
+                config, target, command=cmd, overrides=overrides
+            )
             if args.dry_run:
                 payload = _target_body(factor, overrides)
                 body = await control.request(
@@ -2208,6 +2238,9 @@ async def _run(args: argparse.Namespace) -> int:
                 client_id=getattr(args, "client", None),
             )
             overrides = _parse_overrides(args.overrides)
+            _reject_managed_set_overrides(
+                config, target, command=cmd, overrides=overrides
+            )
             if getattr(args, "dry_run", False):
                 payload = _target_body(None, overrides)
                 body = await control.request(
