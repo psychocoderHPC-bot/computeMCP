@@ -2137,6 +2137,134 @@ def _make_apptainer_headless_sandbox(root: Path) -> Path:
     return sandbox
 
 
+def _owner_token(job_id: str, state: Path) -> str:
+    return hashlib.sha256(
+        (job_id + "\0" + str(state)).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def _host_identity() -> str:
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text(
+            encoding="utf-8"
+        ).strip()
+        if (
+            value
+            and len(value) <= 128
+            and all(32 <= ord(ch) < 127 for ch in value)
+        ):
+            return value
+    except OSError:
+        pass
+    return os.uname().nodename
+
+
+def _process_start_time(pid: int) -> int:
+    data = Path(f"/proc/{pid}/stat").read_text(
+        encoding="ascii", errors="replace"
+    )
+    return int(data[data.rfind(")") + 2 :].split()[19])
+
+
+def _marker_path(state: Path, job_id: str) -> Path:
+    return state / ("data-mount-dirs.active." + _owner_token(job_id, state))
+
+
+def _write_marker_doc(
+    state: Path,
+    job_id: str,
+    sandbox: Path,
+    *,
+    pid: int | None = None,
+    start_time: int | None = None,
+    host: str | None = None,
+    doc: object | None = None,
+) -> Path:
+    path = _marker_path(state, job_id)
+    if doc is None:
+        if pid is None:
+            pid = os.getpid()
+        if start_time is None:
+            start_time = _process_start_time(pid)
+        if host is None:
+            host = _host_identity()
+        doc = {
+            "version": 2,
+            "job": job_id,
+            "sandbox": str(sandbox),
+            "host": host,
+            "pid": pid,
+            "start_time": start_time,
+        }
+    path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _headless_sandbox_env(
+    base_env: dict[str, str],
+    sandbox: Path,
+    job_id: str,
+    state: Path,
+    plan: Path | None,
+) -> dict[str, str]:
+    state.mkdir(mode=0o700, exist_ok=True)
+    _write_headless_spec(state, "/home/ubuntu")
+    result = dict(base_env)
+    result.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_JOB_ID": job_id,
+            "COMPUTEMCP_STATE_DIR": str(state),
+        }
+    )
+    if plan is None:
+        result.pop("COMPUTEMCP_DATA_PLAN_FILE", None)
+    else:
+        result["COMPUTEMCP_DATA_PLAN_FILE"] = str(plan)
+    return result
+
+
+def _dead_pid_and_start_time() -> tuple[int, int]:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        start_time = _process_start_time(proc.pid)
+        proc.wait(timeout=10)
+        return proc.pid, start_time
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+def _run_prepare_block(
+    sandbox: Path,
+    state: Path,
+    job_id: str,
+    *destinations: str,
+) -> subprocess.CompletedProcess:
+    source = _extract_python_block(CONTAINER, "PYDATAPREP")
+    return subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(sandbox),
+            "",
+            "",
+            job_id,
+            str(state),
+            str(os.getpid()),
+            *destinations,
+        ],
+        input=source,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
 def test_apptainer_data_mount_dirs_cleanup_on_stop_and_between_jobs(tmp_path):
     source_one = tmp_path / "source-one"
     source_two = tmp_path / "source-two"
@@ -2685,6 +2813,14 @@ def test_apptainer_fakeroot_start_includes_rw_and_ro_binds(tmp_path):
     assert f"{source_rw}:{dest_rw}" in binds
     assert f"{env['COMPUTEMCP_HOST_HOME']}:/root" in binds
     assert f"{env['COMPUTEMCP_HOST_HOME']}:/home/ubuntu" in binds
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
 
 
 def test_apptainer_clean_start_includes_data_binds(tmp_path):
@@ -3033,3 +3169,680 @@ def test_apptainer_mountpoint_tracking_entry_boundary_and_rollback(tmp_path):
         assert "cannot write tracking file" in rollback_run.stderr
         assert not (rollback_sandbox / "srv").exists()
         assert not Path(str(rollback_sandbox) + ".data-mount-dirs.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Tracking ownership, liveness, tamper, migration and tracking-lock coverage
+# ---------------------------------------------------------------------------
+
+
+def test_apptainer_dead_owner_pruning_and_stale_marker_cleanup(tmp_path):
+    source_a = tmp_path / "source-a"
+    source_b = tmp_path / "source-b"
+    source_c = tmp_path / "source-c"
+    for source in (source_a, source_b, source_c):
+        source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    runtime = tmp_path / "runtime"
+
+    state_a = runtime / "state-a"
+    plan_a = _write_plan(
+        tmp_path / "plan-a.json",
+        _plan(_mount(1, source_a, "/srv/job-a/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan_a)
+    run_a = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_a.returncode == 0, run_a.stderr
+    token_a = _owner_token("job-a", state_a)
+    dir_a = sandbox / "srv" / "job-a" / "input"
+    assert dir_a.is_dir()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token_a in doc["owners"]
+
+    # An unlocked leftover job-run.lock must not keep a dead marker alive, and
+    # a dead process marker must be pruned even when the lock file is present.
+    job_lock = state_a / "job-run.lock"
+    job_lock.write_text("", encoding="utf-8")
+    job_lock.chmod(0o600)
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_a,
+        "job-a",
+        sandbox,
+        pid=dead_pid,
+        start_time=dead_start,
+    )
+
+    state_b = runtime / "state-b"
+    plan_b = _write_plan(
+        tmp_path / "plan-b.json",
+        _plan(_mount(1, source_b, "/mnt/job-b/input", "ro")),
+    )
+    env_b = _headless_sandbox_env(env, sandbox, "job-b", state_b, plan_b)
+    run_b = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_b.returncode == 0, run_b.stderr
+    assert not dir_a.exists()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token_a not in doc["owners"]
+    assert all(entry["path"] != "srv/job-a/input" for entry in doc["entries"])
+    token_b = _owner_token("job-b", state_b)
+    assert token_b in doc["owners"]
+
+    # A vanished owner state directory is also stale even without a lock file.
+    shutil.rmtree(state_b)
+    state_c = runtime / "state-c"
+    plan_c = _write_plan(
+        tmp_path / "plan-c.json",
+        _plan(_mount(1, source_c, "/data/job-c/input", "ro")),
+    )
+    env_c = _headless_sandbox_env(env, sandbox, "job-c", state_c, plan_c)
+    run_c = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_c,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_c.returncode == 0, run_c.stderr
+    assert not (sandbox / "mnt").exists()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token_b not in doc["owners"]
+    assert all(entry["path"] != "mnt/job-b/input" for entry in doc["entries"])
+    assert _owner_token("job-c", state_c) in doc["owners"]
+
+
+def test_apptainer_live_marker_preserved_with_unlocked_job_lock(tmp_path):
+    source_a = tmp_path / "source-a"
+    source_b = tmp_path / "source-b"
+    for source in (source_a, source_b):
+        source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    runtime = tmp_path / "runtime"
+
+    state_a = runtime / "state-a"
+    plan_a = _write_plan(
+        tmp_path / "plan-a.json",
+        _plan(_mount(1, source_a, "/shared/data", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan_a)
+    run_a = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_a.returncode == 0, run_a.stderr
+    token_a = _owner_token("job-a", state_a)
+    live_dir = sandbox / "shared" / "data"
+    assert live_dir.is_dir()
+    # Model a live direct/detached job whose state directory also contains an
+    # unlocked job-run.lock left behind by an earlier managed job.
+    _write_marker_doc(state_a, "job-a", sandbox)
+    job_lock = state_a / "job-run.lock"
+    job_lock.write_text("", encoding="utf-8")
+    job_lock.chmod(0o600)
+
+    state_b = runtime / "state-b"
+    plan_b = _write_plan(
+        tmp_path / "plan-b.json",
+        _plan(_mount(1, source_b, "/shared/data", "ro")),
+    )
+    env_b = _headless_sandbox_env(env, sandbox, "job-b", state_b, plan_b)
+    run_b = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_b.returncode == 0, run_b.stderr
+    assert live_dir.is_dir()
+    token_b = _owner_token("job-b", state_b)
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    entries = {entry["path"]: entry for entry in doc["entries"]}
+    assert set(entries["shared/data"]["owners"]) == {token_a, token_b}
+    assert token_a in doc["owners"] and token_b in doc["owners"]
+
+    stop_b = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_b.returncode == 0, stop_b.stderr
+    assert live_dir.is_dir()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    entries = {entry["path"]: entry for entry in doc["entries"]}
+    assert entries["shared/data"]["owners"] == [token_a]
+    assert token_a in doc["owners"] and token_b not in doc["owners"]
+
+    # Once the marker process is dead (even alongside the unlocked lock file),
+    # cleanup prunes the owner, the directory and the tracking file.
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_a,
+        "job-a",
+        sandbox,
+        pid=dead_pid,
+        start_time=dead_start,
+    )
+    state_c = runtime / "state-c"
+    env_c = _headless_sandbox_env(env, sandbox, "job-c", state_c, None)
+    stop_c = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_c,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_c.returncode == 0, stop_c.stderr
+    assert not live_dir.exists()
+    assert not sidecar.exists()
+
+
+def test_apptainer_legacy_v1_tracking_sidecar_refusal(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    legacy_dir = sandbox / "srv" / "legacy" / "input"
+    legacy_dir.mkdir(parents=True)
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    v1_doc = {
+        "version": 1,
+        "sandbox": str(sandbox),
+        "deployment_id": "",
+        "generation": "",
+        "sandbox_dev": 1,
+        "sandbox_ino": 2,
+        "entries": [{"path": "srv/legacy/input", "dev": 1, "ino": 2}],
+    }
+    sidecar.write_text(
+        json.dumps(v1_doc, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    sidecar.chmod(0o600)
+    original = sidecar.read_bytes()
+    stop_env = dict(env)
+    stop_env["COMPUTEMCP_SANDBOX_DIR"] = str(sandbox)
+
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=stop_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in stop.stderr
+    assert "legacy version 1" in stop.stderr
+    assert "README: Upgrading from v1 tracking state" in stop.stderr
+    assert sidecar.read_bytes() == original
+    assert legacy_dir.is_dir()
+
+    plan = _write_plan(
+        tmp_path / "plan-v1.json",
+        _plan(_mount(1, source, "/mnt/new/input", "ro")),
+    )
+    run_env = _headless_sandbox_env(env, sandbox, "job-v1", state, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode != 0
+    assert "state_invalid" in run.stderr
+    assert "legacy version 1" in run.stderr
+    assert sidecar.read_bytes() == original
+    assert legacy_dir.is_dir()
+    assert not (sandbox / "mnt").exists()
+    prepare = _run_prepare_block(sandbox, state, "job-v1", "/mnt/new/input")
+    assert prepare.returncode != 0
+    assert "data mount preparation failed [state_invalid]" in prepare.stderr
+    assert "legacy version 1" in prepare.stderr
+    assert sidecar.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["symlink", "broad"])
+def test_apptainer_tracking_lock_tamper_fails_closed(tmp_path, kind):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    runtime = tmp_path / "runtime"
+    state = runtime / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/lockcase/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "lockcase" / "input"
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    sidecar_before = sidecar.read_bytes()
+    lock_path = Path(str(sandbox) + ".data-mount-dirs.lock")
+    assert lock_path.is_file()
+    outside = tmp_path / "outside-lock"
+    outside.write_text("keep\n", encoding="utf-8")
+    if kind == "symlink":
+        lock_path.unlink()
+        lock_path.symlink_to(outside)
+    else:
+        lock_path.chmod(0o644)
+
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in stop.stderr
+    assert created.is_dir()
+    assert sidecar.read_bytes() == sidecar_before
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+    new_plan = _write_plan(
+        tmp_path / "plan-new.json",
+        _plan(_mount(1, source, "/mnt/new/input", "ro")),
+    )
+    env_b = _headless_sandbox_env(
+        env, sandbox, "job-lock-b", runtime / "state-b", new_plan
+    )
+    run_b = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_b.returncode != 0
+    assert "state_invalid" in run_b.stderr
+    assert not (sandbox / "mnt").exists()
+    assert sidecar.read_bytes() == sidecar_before
+
+
+def _setup_marker_tamper_case(tmp_path: Path) -> tuple[dict[str, str], Path, Path, Path, Path, Path]:
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    runtime = tmp_path / "runtime"
+    state_a = runtime / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/marker/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "marker" / "input"
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state_a, "job-a")
+    assert created.is_dir() and sidecar.is_file() and marker.is_file()
+    return env, sandbox, runtime, state_a, created, sidecar
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["symlink", "broad", "shape", "lock_symlink", "lock_broad", "wrong_owner"],
+)
+def test_apptainer_liveness_marker_tamper_fails_closed(tmp_path, case):
+    if case == "wrong_owner" and os.geteuid() != 0:
+        pytest.skip("changing file ownership requires root")
+    (
+        env,
+        sandbox,
+        runtime,
+        state_a,
+        created,
+        sidecar,
+    ) = _setup_marker_tamper_case(tmp_path)
+    marker = _marker_path(state_a, "job-a")
+    marker_lock = Path(str(marker) + ".lock")
+    if not marker_lock.exists():
+        marker_lock.write_text("", encoding="utf-8")
+        marker_lock.chmod(0o600)
+    sidecar_before = sidecar.read_bytes()
+    outside = tmp_path / "outside-marker"
+    outside.write_text("keep\n", encoding="utf-8")
+    if case == "symlink":
+        marker.unlink()
+        marker.symlink_to(outside)
+    elif case == "broad":
+        marker.chmod(0o644)
+    elif case == "shape":
+        _write_marker_doc(
+            state_a,
+            "job-a",
+            sandbox,
+            doc={"version": 1, "job": "job-a", "sandbox": str(sandbox)},
+        )
+    elif case == "lock_symlink":
+        marker_lock.unlink()
+        marker_lock.symlink_to(outside)
+    elif case == "lock_broad":
+        marker_lock.chmod(0o644)
+    else:
+        os.chown(marker, 1, 1)
+
+    env_b = dict(env)
+    env_b.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_JOB_ID": "job-b",
+            "COMPUTEMCP_STATE_DIR": str(runtime / "state-b"),
+        }
+    )
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in stop.stderr
+    assert created.is_dir()
+    assert sidecar.read_bytes() == sidecar_before
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_apptainer_liveness_marker_shape_variants_fail_closed(tmp_path):
+    (
+        env,
+        sandbox,
+        runtime,
+        state_a,
+        created,
+        sidecar,
+    ) = _setup_marker_tamper_case(tmp_path)
+    marker = _marker_path(state_a, "job-a")
+    original = marker.read_bytes()
+    sidecar_before = sidecar.read_bytes()
+    base_doc = json.loads(original.decode("utf-8"))
+    variants = [
+        {"version": 1, "job": "job-a", "sandbox": str(sandbox)},
+        {**base_doc, "job": "other-job"},
+        {**base_doc, "sandbox": str(sandbox) + "-other"},
+        {**base_doc, "host": ""},
+        {**base_doc, "host": "bad\nhost"},
+        {**base_doc, "pid": 0},
+        {**base_doc, "pid": True},
+        {**base_doc, "start_time": -1},
+        {**base_doc, "start_time": "1"},
+        {key: value for key, value in base_doc.items() if key != "host"},
+        {**base_doc, "extra": 1},
+    ]
+    env_b = dict(env)
+    env_b.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_JOB_ID": "job-b",
+            "COMPUTEMCP_STATE_DIR": str(runtime / "state-b"),
+        }
+    )
+    for bad_doc in variants:
+        _write_marker_doc(state_a, "job-a", sandbox, doc=bad_doc)
+        stop = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=env_b,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stop.returncode != 0, bad_doc
+        assert "data mount cleanup failed [state_invalid]" in stop.stderr
+        assert created.is_dir()
+        assert sidecar.read_bytes() == sidecar_before
+        marker.write_bytes(original)
+        marker.chmod(0o600)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "broad", "shape", "wrong_owner"])
+def test_apptainer_prepare_rejects_tampered_current_marker(tmp_path, kind):
+    if kind == "wrong_owner" and os.geteuid() != 0:
+        pytest.skip("changing file ownership requires root")
+    (
+        env,
+        sandbox,
+        runtime,
+        state_a,
+        created,
+        sidecar,
+    ) = _setup_marker_tamper_case(tmp_path)
+    marker = _marker_path(state_a, "job-a")
+    outside = tmp_path / "outside-marker"
+    outside.write_text("keep\n", encoding="utf-8")
+    if kind == "symlink":
+        marker.unlink()
+        marker.symlink_to(outside)
+    elif kind == "broad":
+        marker.chmod(0o644)
+    elif kind == "shape":
+        _write_marker_doc(
+            state_a,
+            "job-a",
+            sandbox,
+            doc={"version": 1, "job": "job-a", "sandbox": str(sandbox)},
+        )
+    else:
+        os.chown(marker, 1, 1)
+    sidecar_before = sidecar.read_bytes()
+    prepare = _run_prepare_block(sandbox, state_a, "job-a", "/mnt/new/input")
+    assert prepare.returncode != 0
+    assert "data mount preparation failed [state_invalid]" in prepare.stderr
+    assert created.is_dir()
+    assert sidecar.read_bytes() == sidecar_before
+    assert not (sandbox / "mnt").exists()
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "broad", "wrong_owner"])
+def test_apptainer_owner_job_lock_tamper_fails_closed(tmp_path, kind):
+    if kind == "wrong_owner" and os.geteuid() != 0:
+        pytest.skip("changing file ownership requires root")
+    (
+        env,
+        sandbox,
+        runtime,
+        state_a,
+        created,
+        sidecar,
+    ) = _setup_marker_tamper_case(tmp_path)
+    sidecar_before = sidecar.read_bytes()
+    job_lock = state_a / "job-run.lock"
+    outside = tmp_path / "outside-job-lock"
+    outside.write_text("keep\n", encoding="utf-8")
+    if kind == "symlink":
+        job_lock.symlink_to(outside)
+    elif kind == "broad":
+        job_lock.write_text("", encoding="utf-8")
+        job_lock.chmod(0o644)
+    else:
+        job_lock.write_text("", encoding="utf-8")
+        job_lock.chmod(0o600)
+        os.chown(job_lock, 1, 1)
+    env_b = dict(env)
+    env_b.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_JOB_ID": "job-b",
+            "COMPUTEMCP_STATE_DIR": str(runtime / "state-b"),
+        }
+    )
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in stop.stderr
+    assert created.is_dir()
+    assert sidecar.read_bytes() == sidecar_before
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unknown_entry_owner",
+        "duplicate_entry_owner",
+        "malformed_owner_token",
+        "owner_identity_mismatch",
+        "owner_extra_key",
+        "entry_owner_not_list",
+        "empty_owners",
+    ],
+)
+def test_apptainer_sidecar_owner_validation_failures(tmp_path, case):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    runtime = tmp_path / "runtime"
+    state_a = runtime / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/sidecar/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "sidecar" / "input"
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    original_doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    token_a = _owner_token("job-a", state_a)
+    doc = json.loads(json.dumps(original_doc))
+    if case == "unknown_entry_owner":
+        doc["entries"][0]["owners"].append("f" * 32)
+    elif case == "duplicate_entry_owner":
+        doc["entries"][0]["owners"] = [token_a, token_a]
+    elif case == "malformed_owner_token":
+        doc["owners"]["Z" * 32] = doc["owners"][token_a]
+    elif case == "owner_identity_mismatch":
+        doc["owners"][token_a]["job"] = "other-job"
+    elif case == "owner_extra_key":
+        doc["owners"][token_a]["extra"] = 1
+    elif case == "entry_owner_not_list":
+        doc["entries"][0]["owners"] = token_a
+    else:
+        doc["owners"] = {}
+    sidecar.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    sidecar.chmod(0o600)
+    tampered = sidecar.read_bytes()
+
+    env_b = dict(env)
+    env_b.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_JOB_ID": "job-b",
+            "COMPUTEMCP_STATE_DIR": str(runtime / "state-b"),
+        }
+    )
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode != 0, case
+    assert "data mount cleanup failed [state_invalid]" in stop.stderr
+    assert created.is_dir()
+    assert sidecar.read_bytes() == tampered
+    prepare = _run_prepare_block(sandbox, state_a, "job-a", "/mnt/new/input")
+    assert prepare.returncode != 0, case
+    assert "data mount preparation failed [state_invalid]" in prepare.stderr
+    assert sidecar.read_bytes() == tampered
+    assert not (sandbox / "mnt").exists()
+
+
+def test_apptainer_cleanup_missing_root_locks_before_sidecar_removal(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    runtime = tmp_path / "runtime"
+    state_a = runtime / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/gone/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    assert sidecar.is_file()
+    shutil.rmtree(sandbox)
+    lock_path = Path(str(sandbox) + ".data-mount-dirs.lock")
+    assert lock_path.is_file()
+    lock_fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        proc = subprocess.Popen(
+            ["bash", str(CONTAINER), "stop"],
+            env=env_a,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.4)
+        assert proc.poll() is None
+        assert sidecar.exists()
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    out, err = proc.communicate(timeout=20)
+    assert proc.returncode == 0, (out, err)
+    assert not sidecar.exists()

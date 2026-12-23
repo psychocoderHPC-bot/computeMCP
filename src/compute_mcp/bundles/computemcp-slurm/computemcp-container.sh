@@ -2930,11 +2930,13 @@ PYDATA_MOUNTS
 # that sandbox and stays invisible inside the container.  Entries carry
 # per-job owner references; cleanup removes only the invoking job's reference
 # or references of dead jobs and a directory only when no reference remains.
-# Job liveness is the held state job-run.lock or, for direct/detached runs, a
-# per-owner liveness marker in the job state directory.  The file carries the
-# sandbox device/inode identity, is opened with O_NOFOLLOW and validated
-# (owner, mode, size, strict path syntax); stale entries left by a failed or
-# crashed job are cleaned before the next start/run and on stop.
+# Job liveness is the held state job-run.lock, or a per-owner liveness marker
+# in the job state directory carrying host/PID/process-start evidence plus a
+# separately held per-owner lock for cross-host probes.  An existing unlocked
+# job-run.lock never masks a live marker.  Markers and locks are opened with
+# O_NOFOLLOW and validated (owner, mode, size, strict shape); stale entries
+# left by a failed or crashed job are cleaned before the next start/run and on
+# stop.  Legacy version 1 tracking files are refused with manual remediation.
 cleanup_data_mount_destinations() {
     local SANDBOX_ROOT="${1:-}"
     [ -n "$SANDBOX_ROOT" ] || return 0
@@ -2957,7 +2959,10 @@ root, ssh_user, deployment_id, generation, job_id, state_path = sys.argv[1:7]
 SIDECAR_SUFFIX = ".data-mount-dirs.json"
 LOCK_SUFFIX = ".data-mount-dirs.lock"
 MARKER_PREFIX = "data-mount-dirs.active."
+MARKER_LOCK_SUFFIX = ".lock"
 TRACKING_VERSION = 2
+MARKER_VERSION = 2
+MARKER_KEYS = {"version", "job", "sandbox", "host", "pid", "start_time"}
 MAX_TRACKING_BYTES = 262144
 MAX_TRACKED_PATHS = 1024
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,1023}\Z")
@@ -3023,6 +3028,79 @@ def owner_token(job, state):
     ).hexdigest()[:32]
 
 
+def host_identity():
+    try:
+        with open(
+            "/proc/sys/kernel/random/boot_id", "r", encoding="utf-8"
+        ) as handle:
+            value = handle.read().strip()
+        if (
+            value
+            and len(value) <= 128
+            and all(32 <= ord(ch) < 127 for ch in value)
+        ):
+            return value
+    except OSError:
+        pass
+    return os.uname().nodename
+
+
+def process_start_time(pid):
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        with open(
+            "/proc/%d/stat" % pid,
+            "r",
+            encoding="ascii",
+            errors="replace",
+        ) as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    index = data.rfind(")")
+    if index < 0:
+        return None
+    parts = data[index + 2 :].split()
+    if len(parts) < 20:
+        return None
+    try:
+        return int(parts[19])
+    except ValueError:
+        return None
+
+
+def pid_is_alive(pid, start_time):
+    actual = process_start_time(pid)
+    return actual is not None and actual == start_time
+
+
+def validate_marker_doc(doc, job, sandbox):
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != MARKER_KEYS
+        or type(doc.get("version")) is not int
+        or doc.get("version") != MARKER_VERSION
+        or not isinstance(doc.get("job"), str)
+        or doc.get("job") != job
+        or not isinstance(doc.get("sandbox"), str)
+        or doc.get("sandbox") != sandbox
+        or not isinstance(doc.get("host"), str)
+        or not doc.get("host")
+        or len(doc.get("host")) > 128
+        or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in doc.get("host")
+        )
+        or type(doc.get("pid")) is not int
+        or doc.get("pid") <= 0
+        or doc.get("pid") > 2**31 - 1
+        or type(doc.get("start_time")) is not int
+        or doc.get("start_time") < 0
+    ):
+        fail("state_invalid", "liveness marker has an invalid shape")
+    return doc
+
+
 def read_marker(state_dir, token, job, sandbox):
     path = os.path.join(state_dir, MARKER_PREFIX + token)
     try:
@@ -3062,15 +3140,107 @@ def read_marker(state_dir, token, job, sandbox):
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         fail("state_invalid", "liveness marker is not valid JSON: %s" % exc)
-    if (
-        not isinstance(doc, dict)
-        or set(doc) != {"version", "job", "sandbox"}
-        or doc.get("version") != 1
-        or doc.get("job") != job
-        or doc.get("sandbox") != sandbox
-    ):
-        fail("state_invalid", "liveness marker has an invalid shape")
-    return doc
+    return validate_marker_doc(doc, job, sandbox)
+
+
+def marker_lock_path(state_dir, token):
+    return os.path.join(
+        state_dir, MARKER_PREFIX + token + MARKER_LOCK_SUFFIX
+    )
+
+
+def validate_marker_lock_file(state_dir, token):
+    path = marker_lock_path(state_dir, token)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        fail("state_invalid", "cannot inspect liveness marker lock: %s" % exc)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        fail(
+            "state_invalid",
+            "liveness marker lock is not a regular non-symlink file",
+        )
+    if st.st_uid != os.getuid():
+        fail(
+            "state_invalid",
+            "liveness marker lock is not owned by the container user",
+        )
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        fail("state_invalid", "liveness marker lock permissions are too broad")
+    if st.st_size > 4096:
+        fail("state_invalid", "liveness marker lock size is invalid")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        fail(
+            "state_invalid",
+            "cannot open liveness marker lock safely: %s" % exc,
+        )
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size > 4096
+        ):
+            fail(
+                "state_invalid",
+                "liveness marker lock changed during validation",
+            )
+    finally:
+        os.close(fd)
+    return path
+
+
+def probe_marker_lock(state_dir, token):
+    path = validate_marker_lock_file(state_dir, token)
+    if path is None:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        fail("state_invalid", "cannot open liveness marker lock safely: %s" % exc)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size > 4096
+        ):
+            fail(
+                "state_invalid",
+                "liveness marker lock changed during validation",
+            )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                return True
+            fail(
+                "state_invalid",
+                "cannot probe liveness marker lock: %s" % exc,
+            )
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(fd)
+
+
+def marker_is_live(doc, lock_live):
+    if doc["host"] == host_identity():
+        return pid_is_alive(doc["pid"], doc["start_time"])
+    return lock_live
 
 
 def owner_is_live(token, owner):
@@ -3084,6 +3254,7 @@ def owner_is_live(token, owner):
         fail("state_invalid", "cannot inspect tracked owner state: %s" % exc)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         fail("state_invalid", "tracked owner state is not a real directory")
+    marker_doc = read_marker(state, token, job, root)
     lock_path = os.path.join(state, "job-run.lock")
     try:
         lst = os.lstat(lock_path)
@@ -3096,7 +3267,7 @@ def owner_is_live(token, owner):
             fail("state_invalid", "owner job lock is not a regular non-symlink file")
         if lst.st_uid != os.getuid():
             fail("state_invalid", "owner job lock is not owned by the container user")
-        if stat.S_IMODE(lst.st_mode) & 0o022:
+        if stat.S_IMODE(lst.st_mode) & 0o077:
             fail("state_invalid", "owner job lock permissions are too broad")
         try:
             fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -3107,7 +3278,7 @@ def owner_is_live(token, owner):
             if (
                 not stat.S_ISREG(fst.st_mode)
                 or fst.st_uid != os.getuid()
-                or stat.S_IMODE(fst.st_mode) & 0o022
+                or stat.S_IMODE(fst.st_mode) & 0o077
             ):
                 fail("state_invalid", "owner job lock changed during validation")
             try:
@@ -3120,68 +3291,34 @@ def owner_is_live(token, owner):
                 fail("state_invalid", "cannot probe owner job lock: %s" % exc)
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)
-                return False
         finally:
             os.close(fd)
-    return read_marker(state, token, job, root) is not None
+    if marker_doc is None:
+        return False
+    lock_live = probe_marker_lock(state, token)
+    return marker_is_live(marker_doc, lock_live)
 
 
 def remove_current_marker(token):
+    lock_path = validate_marker_lock_file(state_path, token)
     path = os.path.join(state_path, MARKER_PREFIX + token)
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        fail("state_invalid", "cannot inspect liveness marker: %s" % exc)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        fail("state_invalid", "liveness marker is not a regular non-symlink file")
-    if st.st_uid != os.getuid():
-        fail("state_invalid", "liveness marker is not owned by the container user")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        fail("state_invalid", "liveness marker permissions are too broad")
-    if st.st_size <= 0 or st.st_size > 4096:
-        fail("state_invalid", "liveness marker size is invalid")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        fail("state_invalid", "cannot open liveness marker safely: %s" % exc)
-    try:
-        fst = os.fstat(fd)
-        if (
-            not stat.S_ISREG(fst.st_mode)
-            or fst.st_uid != os.getuid()
-            or stat.S_IMODE(fst.st_mode) & 0o077
-            or fst.st_size <= 0
-            or fst.st_size > 4096
-        ):
-            fail("state_invalid", "liveness marker changed during validation")
-        raw = os.read(fd, 4097)
-    finally:
-        os.close(fd)
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
-        fail("state_invalid", "liveness marker is not valid JSON: %s" % exc)
-    if (
-        not isinstance(doc, dict)
-        or set(doc) != {"version", "job", "sandbox"}
-        or doc.get("version") != 1
-        or doc.get("job") != job_id
-        or doc.get("sandbox") != root
-    ):
-        fail("state_invalid", "liveness marker has an invalid shape")
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        fail("state_invalid", "cannot remove liveness marker: %s" % exc)
+    if read_marker(state_path, token, job_id, root) is not None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail("state_invalid", "cannot remove liveness marker: %s" % exc)
+    if lock_path is not None:
+        try:
+            os.unlink(lock_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail("state_invalid", "cannot remove liveness marker lock: %s" % exc)
 
 
-def acquire_tracking_lock():
+def acquire_tracking_lock(missing_ok=False):
     lock_path = root + LOCK_SUFFIX
     try:
         st = os.lstat(lock_path)
@@ -3200,6 +3337,10 @@ def acquire_tracking_lock():
         fd = os.open(
             lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
         )
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        fail("state_invalid", "cannot write tracking file: missing parent directory")
     except OSError as exc:
         fail("state_invalid", "cannot write tracking file: %s" % exc)
     try:
@@ -3246,7 +3387,7 @@ def write_sidecar(entries, owners):
     ).encode("utf-8")
     if len(data) > MAX_TRACKING_BYTES:
         fail("state_invalid", "tracking state exceeds size limit")
-    tmp = "%s.tmp.%d" % (sidecar, os.getpid())
+    tmp = "%s.tmp.%d.%s" % (sidecar, os.getpid(), os.urandom(8).hex())
     fd = None
     try:
         fd = os.open(
@@ -3310,6 +3451,12 @@ current_token = owner_token(job_id, state_path)
 sidecar = root + SIDECAR_SUFFIX
 lock_fd = None
 try:
+    lock_fd = acquire_tracking_lock(True)
+    if lock_fd is None:
+        remove_current_marker(current_token)
+        raise SystemExit(0)
+    validate_marker_lock_file(state_path, current_token)
+    read_marker(state_path, current_token, job_id, root)
     try:
         root_stat = os.lstat(root)
     except FileNotFoundError:
@@ -3333,14 +3480,6 @@ try:
         except OSError as exc:
             fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
         root_fstat = os.fstat(root_fd)
-        try:
-            os.lstat(sidecar)
-        except FileNotFoundError:
-            remove_current_marker(current_token)
-            raise SystemExit(0)
-        except OSError as exc:
-            fail("state_invalid", "cannot inspect tracking file: %s" % exc)
-        lock_fd = acquire_tracking_lock()
         try:
             st = os.lstat(sidecar)
         except FileNotFoundError:
@@ -3400,13 +3539,24 @@ try:
             "entries",
         }
         OPTIONAL_KEYS = {"sandbox_dev", "sandbox_ino"}
+        if not isinstance(doc, dict):
+            fail("state_invalid", "tracking file has an invalid shape")
+        version = doc.get("version")
+        if type(version) is int and version == 1:
+            fail(
+                "state_invalid",
+                "legacy version 1 tracking file has no per-job owners; "
+                "refusing to modify it. Stop any container using sandbox %s, "
+                "inspect the recorded entries, remove stale empty mountpoint "
+                "directories, delete %s, and retry (see README: Upgrading "
+                "from v1 tracking state)." % (root, sidecar),
+            )
         if (
-            not isinstance(doc, dict)
-            or not REQUIRED_KEYS.issubset(doc)
+            not REQUIRED_KEYS.issubset(doc)
             or not set(doc).issubset(REQUIRED_KEYS | OPTIONAL_KEYS)
         ):
             fail("state_invalid", "tracking file has an invalid shape")
-        if doc.get("version") != TRACKING_VERSION:
+        if version != TRACKING_VERSION:
             fail("state_invalid", "tracking file has an unsupported version")
         if doc.get("sandbox") != root:
             fail("state_invalid", "tracking file belongs to a different sandbox path")
@@ -3609,7 +3759,7 @@ prepare_data_mount_destinations() {
         GENERATION_ID="${IMAGE_DIR##*/}"
     fi
     python3 - "$SANDBOX_ROOT" "${DEPLOYMENT_ID:-}" "$GENERATION_ID" \
-        "${JOB_ID:-}" "${STATE:-}" \
+        "${JOB_ID:-}" "${STATE:-}" "$$" \
         "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
 import errno
 import fcntl
@@ -3625,11 +3775,15 @@ deployment_id = sys.argv[2]
 generation = sys.argv[3]
 job_id = sys.argv[4]
 state_path = sys.argv[5]
-destinations = sys.argv[6:]
+owner_pid_text = sys.argv[6]
+destinations = sys.argv[7:]
 SIDECAR_SUFFIX = ".data-mount-dirs.json"
 LOCK_SUFFIX = ".data-mount-dirs.lock"
 MARKER_PREFIX = "data-mount-dirs.active."
+MARKER_LOCK_SUFFIX = ".lock"
 TRACKING_VERSION = 2
+MARKER_VERSION = 2
+MARKER_KEYS = {"version", "job", "sandbox", "host", "pid", "start_time"}
 MAX_TRACKING_BYTES = 262144
 MAX_TRACKED_PATHS = 1024
 MAX_INT_PLACEHOLDER = 99999999999999999999
@@ -3703,6 +3857,79 @@ def validate_tracking_identity(value, label):
         fail("state_invalid", "invalid %s" % label)
 
 
+def host_identity():
+    try:
+        with open(
+            "/proc/sys/kernel/random/boot_id", "r", encoding="utf-8"
+        ) as handle:
+            value = handle.read().strip()
+        if (
+            value
+            and len(value) <= 128
+            and all(32 <= ord(ch) < 127 for ch in value)
+        ):
+            return value
+    except OSError:
+        pass
+    return os.uname().nodename
+
+
+def process_start_time(pid):
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        with open(
+            "/proc/%d/stat" % pid,
+            "r",
+            encoding="ascii",
+            errors="replace",
+        ) as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    index = data.rfind(")")
+    if index < 0:
+        return None
+    parts = data[index + 2 :].split()
+    if len(parts) < 20:
+        return None
+    try:
+        return int(parts[19])
+    except ValueError:
+        return None
+
+
+def pid_is_alive(pid, start_time):
+    actual = process_start_time(pid)
+    return actual is not None and actual == start_time
+
+
+def validate_marker_doc(doc, job, sandbox):
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != MARKER_KEYS
+        or type(doc.get("version")) is not int
+        or doc.get("version") != MARKER_VERSION
+        or not isinstance(doc.get("job"), str)
+        or doc.get("job") != job
+        or not isinstance(doc.get("sandbox"), str)
+        or doc.get("sandbox") != sandbox
+        or not isinstance(doc.get("host"), str)
+        or not doc.get("host")
+        or len(doc.get("host")) > 128
+        or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in doc.get("host")
+        )
+        or type(doc.get("pid")) is not int
+        or doc.get("pid") <= 0
+        or doc.get("pid") > 2**31 - 1
+        or type(doc.get("start_time")) is not int
+        or doc.get("start_time") < 0
+    ):
+        fail("state_invalid", "liveness marker has an invalid shape")
+    return doc
+
+
 def read_marker(state_dir, token, job, sandbox):
     path = os.path.join(state_dir, MARKER_PREFIX + token)
     try:
@@ -3742,15 +3969,107 @@ def read_marker(state_dir, token, job, sandbox):
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         fail("state_invalid", "liveness marker is not valid JSON: %s" % exc)
-    if (
-        not isinstance(doc, dict)
-        or set(doc) != {"version", "job", "sandbox"}
-        or doc.get("version") != 1
-        or doc.get("job") != job
-        or doc.get("sandbox") != sandbox
-    ):
-        fail("state_invalid", "liveness marker has an invalid shape")
-    return doc
+    return validate_marker_doc(doc, job, sandbox)
+
+
+def marker_lock_path(state_dir, token):
+    return os.path.join(
+        state_dir, MARKER_PREFIX + token + MARKER_LOCK_SUFFIX
+    )
+
+
+def validate_marker_lock_file(state_dir, token):
+    path = marker_lock_path(state_dir, token)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        fail("state_invalid", "cannot inspect liveness marker lock: %s" % exc)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        fail(
+            "state_invalid",
+            "liveness marker lock is not a regular non-symlink file",
+        )
+    if st.st_uid != os.getuid():
+        fail(
+            "state_invalid",
+            "liveness marker lock is not owned by the container user",
+        )
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        fail("state_invalid", "liveness marker lock permissions are too broad")
+    if st.st_size > 4096:
+        fail("state_invalid", "liveness marker lock size is invalid")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        fail(
+            "state_invalid",
+            "cannot open liveness marker lock safely: %s" % exc,
+        )
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size > 4096
+        ):
+            fail(
+                "state_invalid",
+                "liveness marker lock changed during validation",
+            )
+    finally:
+        os.close(fd)
+    return path
+
+
+def probe_marker_lock(state_dir, token):
+    path = validate_marker_lock_file(state_dir, token)
+    if path is None:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        fail("state_invalid", "cannot open liveness marker lock safely: %s" % exc)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size > 4096
+        ):
+            fail(
+                "state_invalid",
+                "liveness marker lock changed during validation",
+            )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                return True
+            fail(
+                "state_invalid",
+                "cannot probe liveness marker lock: %s" % exc,
+            )
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(fd)
+
+
+def marker_is_live(doc, lock_live):
+    if doc["host"] == host_identity():
+        return pid_is_alive(doc["pid"], doc["start_time"])
+    return lock_live
 
 
 def owner_is_live(token, owner):
@@ -3764,6 +4083,7 @@ def owner_is_live(token, owner):
         fail("state_invalid", "cannot inspect tracked owner state: %s" % exc)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         fail("state_invalid", "tracked owner state is not a real directory")
+    marker_doc = read_marker(state, token, job, root)
     lock_path = os.path.join(state, "job-run.lock")
     try:
         lst = os.lstat(lock_path)
@@ -3776,7 +4096,7 @@ def owner_is_live(token, owner):
             fail("state_invalid", "owner job lock is not a regular non-symlink file")
         if lst.st_uid != os.getuid():
             fail("state_invalid", "owner job lock is not owned by the container user")
-        if stat.S_IMODE(lst.st_mode) & 0o022:
+        if stat.S_IMODE(lst.st_mode) & 0o077:
             fail("state_invalid", "owner job lock permissions are too broad")
         try:
             fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -3787,7 +4107,7 @@ def owner_is_live(token, owner):
             if (
                 not stat.S_ISREG(fst.st_mode)
                 or fst.st_uid != os.getuid()
-                or stat.S_IMODE(fst.st_mode) & 0o022
+                or stat.S_IMODE(fst.st_mode) & 0o077
             ):
                 fail("state_invalid", "owner job lock changed during validation")
             try:
@@ -3800,10 +4120,12 @@ def owner_is_live(token, owner):
                 fail("state_invalid", "cannot probe owner job lock: %s" % exc)
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)
-                return False
         finally:
             os.close(fd)
-    return read_marker(state, token, job, root) is not None
+    if marker_doc is None:
+        return False
+    lock_live = probe_marker_lock(state, token)
+    return marker_is_live(marker_doc, lock_live)
 
 
 def write_marker(token):
@@ -3821,6 +4143,7 @@ def write_marker(token):
         fail("state_invalid", "liveness state path is not a real directory")
     if st.st_uid != os.getuid():
         fail("state_invalid", "liveness state directory is not owned by the container user")
+    validate_marker_lock_file(state_path, token)
     path = os.path.join(state_path, MARKER_PREFIX + token)
     try:
         mst = os.lstat(path)
@@ -3829,22 +4152,26 @@ def write_marker(token):
     except OSError as exc:
         fail("state_invalid", "cannot inspect liveness marker: %s" % exc)
     if mst is not None:
-        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
-            fail("state_invalid", "liveness marker is not a regular non-symlink file")
-        if mst.st_uid != os.getuid():
-            fail("state_invalid", "liveness marker is not owned by the container user")
-        if stat.S_IMODE(mst.st_mode) & 0o077:
-            fail("state_invalid", "liveness marker permissions are too broad")
+        read_marker(state_path, token, job_id, root)
+    start_time = process_start_time(owner_pid)
+    if start_time is None:
+        fail(
+            "state_invalid",
+            "cannot determine owner process liveness metadata",
+        )
     payload = {
-        "version": 1,
+        "version": MARKER_VERSION,
         "job": job_id,
         "sandbox": root,
+        "host": host_identity(),
+        "pid": owner_pid,
+        "start_time": start_time,
     }
     data = (
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         + "\n"
     ).encode("utf-8")
-    tmp = "%s.tmp.%d" % (path, os.getpid())
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), os.urandom(8).hex())
     fd = None
     try:
         fd = os.open(
@@ -3947,6 +4274,11 @@ validate_tracking_identity(deployment_id, "deployment identity")
 validate_tracking_identity(generation, "generation identity")
 if not JOB_ID_RE.fullmatch(job_id) or not valid_state_path(state_path):
     fail("state_invalid", "invalid job identity for preparation")
+if not re.fullmatch(r"[1-9][0-9]{0,9}", owner_pid_text):
+    fail("state_invalid", "invalid owner process identity for preparation")
+owner_pid = int(owner_pid_text)
+if owner_pid > 2**31 - 1:
+    fail("state_invalid", "invalid owner process identity for preparation")
 try:
     root_stat = os.lstat(root)
 except OSError as exc:
@@ -4102,7 +4434,7 @@ def write_tracking(entries, owners):
     ).encode("utf-8")
     if len(data) > MAX_TRACKING_BYTES:
         fail("state_invalid", "tracking state exceeds size limit")
-    tmp = "%s.tmp.%d" % (sidecar, os.getpid())
+    tmp = "%s.tmp.%d.%s" % (sidecar, os.getpid(), os.urandom(8).hex())
     fd = None
     try:
         fd = os.open(
@@ -4195,13 +4527,24 @@ try:
                 "entries",
             }
             OPTIONAL_KEYS = {"sandbox_dev", "sandbox_ino"}
+            if not isinstance(doc, dict):
+                fail("state_invalid", "tracking file has an invalid shape")
+            version = doc.get("version")
+            if type(version) is int and version == 1:
+                fail(
+                    "state_invalid",
+                    "legacy version 1 tracking file has no per-job owners; "
+                    "refusing to modify it. Stop any container using sandbox %s, "
+                    "inspect the recorded entries, remove stale empty mountpoint "
+                    "directories, delete %s, and retry (see README: Upgrading "
+                    "from v1 tracking state)." % (root, sidecar),
+                )
             if (
-                not isinstance(doc, dict)
-                or not REQUIRED_KEYS.issubset(doc)
+                not REQUIRED_KEYS.issubset(doc)
                 or not set(doc).issubset(REQUIRED_KEYS | OPTIONAL_KEYS)
             ):
                 fail("state_invalid", "tracking file has an invalid shape")
-            if doc.get("version") != TRACKING_VERSION:
+            if version != TRACKING_VERSION:
                 fail("state_invalid", "tracking file has an unsupported version")
             if doc.get("sandbox") != root:
                 fail("state_invalid", "tracking file belongs to a different sandbox path")
@@ -4710,6 +5053,10 @@ apptainer_run() {
             if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
                 prepare_data_mount_destinations "$WRITABLE_SANDBOX"
             fi
+            if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+                exec 6</dev/null
+                start_writable_lock_holder pid "$$" "$WRITABLE_SANDBOX" || exit 1
+            fi
             load_run_spec
             build_apptainer_user_cmd_env
             cd /
@@ -4738,6 +5085,10 @@ apptainer_run() {
         fi
         if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
             prepare_data_mount_destinations "$SANDBOX"
+        fi
+        if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+            exec 6</dev/null
+            start_writable_lock_holder pid "$$" "$SANDBOX" || exit 1
         fi
         load_run_spec
         build_apptainer_user_cmd_env
@@ -4952,6 +5303,15 @@ apptainer_start() {
         cleanup_data_mount_destinations "$SANDBOX" || true
         exit 1
     }
+    if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        exec 6</dev/null
+        if ! start_writable_lock_holder instance "" "$SANDBOX" 1; then
+            echo 'Failed to retain mountpoint liveness state for the running container.' >&2
+            apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+            cleanup_data_mount_destinations "$SANDBOX" || true
+            exit 1
+        fi
+    fi
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }
@@ -6421,29 +6781,59 @@ v2_lock_writable_start() {
     fi
 }
 
-# Direct v2 starts have no outer job process that keeps the writable-sandbox
-# lock alive.  Spawn a detached holder that inherits fd 6 (the open file
-# description carrying the flock) and keeps it open for the container lifetime.
-# The holder exits when the instance disappears, when a runtime pid file shows
-# the container process ended, or when `stop` signals it.  If the runtime is not
-# observable it stays alive until `stop`, failing closed rather than silently
-# releasing the lock while an instance may still be mutating the sandbox.
+# Direct starts have no outer job process that keeps the writable-sandbox lock
+# alive.  Spawn a detached holder that inherits fd 6 (the open file description
+# carrying the flock) and keeps it open for the container lifetime.  The holder
+# also holds the per-owner mountpoint liveness lock when tracking created a
+# marker, and stamps its own PID/start time into the marker so same-host
+# cleanup can probe process liveness.  It exits when the instance disappears,
+# when a runtime pid file shows the container process ended, or when `stop`
+# signals it.  If the runtime is not observable it stays alive until `stop`,
+# failing closed rather than silently releasing the lock while an instance may
+# still be mutating the sandbox.  In `pid` mode the holder instead anchors
+# liveness to the invoking headless run process.
 start_writable_lock_holder() {
+    local HOLDER_MODE="${1:-instance}"
+    local HOLDER_PID_ARG="${2:-}"
+    local HOLDER_ROOT="${3:-${WRITABLE_SANDBOX:-}}"
+    local HOLDER_MARKER_ONLY="${4:-0}"
     local PID_FILE="$STATE/writable-lock.holder.pid"
+    if [ "$HOLDER_MODE" = pid ]; then
+        PID_FILE="$STATE/data-mount-dirs.holder.pid"
+    fi
     local MARKER="computemcp-writable-lock-holder:${WRITABLE_SANDBOX}"
     local APPTAINER_BIN
     APPTAINER_BIN="$(command -v apptainer || true)"
     [ -n "$APPTAINER_BIN" ] || return 1
     mkdir -p "$STATE" "$STATE/runtime"
     rm -f -- "$PID_FILE"
-    python3 - "$PID_FILE" "$NAME" "$APPTAINER_BIN" "$MARKER" "$STATE" <<'PYHOLDER' 6>&6 5>&- 7>&- >/dev/null 2>&1 &
+    python3 - "$PID_FILE" "$NAME" "$APPTAINER_BIN" "$MARKER" "$STATE" \
+        "${JOB_ID:-}" "$HOLDER_ROOT" "$HOLDER_MODE" "$HOLDER_PID_ARG" \
+        "$HOLDER_MARKER_ONLY" <<'PYHOLDER' 6>&6 5>&- 7>&- 8>&- >/dev/null 2>&1 &
+import fcntl
+import hashlib
+import json
 import os
+import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
 
-pid_file, name, apptainer, marker, state_dir = sys.argv[1:6]
+(
+    pid_file,
+    name,
+    apptainer,
+    marker,
+    state_dir,
+    job_id,
+    sandbox,
+    wait_mode,
+    wait_pid_text,
+    marker_only_text,
+) = sys.argv[1:11]
+marker_only = marker_only_text == "1"
 stop_hold_file = os.path.join(state_dir, "writable-lock.stop-hold")
 
 try:
@@ -6469,7 +6859,7 @@ for signum in (signal.SIGTERM, signal.SIGINT):
 
 
 def _publish_pid():
-    tmp = "%s.tmp.%d" % (pid_file, os.getpid())
+    tmp = "%s.tmp.%d.%s" % (pid_file, os.getpid(), os.urandom(8).hex())
     try:
         with open(tmp, "w", encoding="utf-8") as handle:
             handle.write(str(os.getpid()) + "\n")
@@ -6495,6 +6885,219 @@ def _pid_alive(pid):
     except OSError:
         return False
     return True
+
+
+def _process_start_time(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        with open(
+            "/proc/%d/stat" % pid,
+            "r",
+            encoding="ascii",
+            errors="replace",
+        ) as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    index = data.rfind(")")
+    if index < 0:
+        return None
+    parts = data[index + 2 :].split()
+    if len(parts) < 20:
+        return None
+    try:
+        return int(parts[19])
+    except ValueError:
+        return None
+
+
+def _host_identity():
+    try:
+        with open(
+            "/proc/sys/kernel/random/boot_id", "r", encoding="utf-8"
+        ) as handle:
+            value = handle.read().strip()
+        if (
+            value
+            and len(value) <= 128
+            and all(32 <= ord(ch) < 127 for ch in value)
+        ):
+            return value
+    except OSError:
+        pass
+    return os.uname().nodename
+
+
+def _setup_marker_lock():
+    if not job_id or not sandbox:
+        return None
+    token = hashlib.sha256(
+        (job_id + "\0" + state_dir).encode("utf-8")
+    ).hexdigest()[:32]
+    marker_path = os.path.join(
+        state_dir, "data-mount-dirs.active." + token
+    )
+    try:
+        st = os.lstat(marker_path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise SystemExit(1)
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or stat.S_IMODE(st.st_mode) & 0o077
+        or st.st_size <= 0
+        or st.st_size > 4096
+    ):
+        raise SystemExit(1)
+    try:
+        fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise SystemExit(1)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size <= 0
+            or fst.st_size > 4096
+        ):
+            raise SystemExit(1)
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise SystemExit(1)
+    expected_keys = {
+        "version",
+        "job",
+        "sandbox",
+        "host",
+        "pid",
+        "start_time",
+    }
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != expected_keys
+        or type(doc.get("version")) is not int
+        or doc.get("version") != 2
+        or doc.get("job") != job_id
+        or doc.get("sandbox") != sandbox
+        or not isinstance(doc.get("host"), str)
+        or not doc.get("host")
+        or len(doc.get("host")) > 128
+        or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in doc.get("host")
+        )
+        or type(doc.get("pid")) is not int
+        or doc.get("pid") <= 0
+        or doc.get("pid") > 2**31 - 1
+        or type(doc.get("start_time")) is not int
+        or doc.get("start_time") < 0
+    ):
+        raise SystemExit(1)
+    lock_path = marker_path + ".lock"
+    try:
+        lst = os.lstat(lock_path)
+    except FileNotFoundError:
+        lst = None
+    except OSError:
+        raise SystemExit(1)
+    if lst is not None:
+        if (
+            stat.S_ISLNK(lst.st_mode)
+            or not stat.S_ISREG(lst.st_mode)
+            or lst.st_uid != os.getuid()
+            or stat.S_IMODE(lst.st_mode) & 0o077
+            or lst.st_size > 4096
+        ):
+            raise SystemExit(1)
+    try:
+        lock_fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError:
+        raise SystemExit(1)
+    try:
+        fst = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size > 4096
+        ):
+            raise SystemExit(1)
+        try:
+            os.fchmod(lock_fd, 0o600)
+        except OSError:
+            raise SystemExit(1)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit(1)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    if wait_mode == "instance":
+        start_time = _process_start_time(os.getpid())
+        if start_time is None:
+            os.close(lock_fd)
+            raise SystemExit(1)
+        new_doc = dict(doc)
+        new_doc["host"] = _host_identity()
+        new_doc["pid"] = os.getpid()
+        new_doc["start_time"] = start_time
+        data = (
+            json.dumps(
+                new_doc,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            )
+            + "\n"
+        ).encode("utf-8")
+        tmp = "%s.tmp.%d.%s" % (
+            marker_path,
+            os.getpid(),
+            os.urandom(8).hex(),
+        )
+        try:
+            mfd = os.open(
+                tmp,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                os.fchmod(mfd, 0o600)
+                view = memoryview(data)
+                while view:
+                    written = os.write(mfd, view)
+                    if written <= 0:
+                        raise OSError("short write")
+                    view = view[written:]
+                os.fsync(mfd)
+            finally:
+                os.close(mfd)
+            os.replace(tmp, marker_path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            os.close(lock_fd)
+            raise SystemExit(1)
+    return lock_fd
 
 
 def _stop_hold_active():
@@ -6567,6 +7170,47 @@ def _instance_listed():
     )
 
 
+marker_lock_fd = _setup_marker_lock()
+if wait_mode == "pid":
+    if marker_lock_fd is None:
+        raise SystemExit(0)
+    if not wait_pid_text.isdigit():
+        raise SystemExit(1)
+    target_pid = int(wait_pid_text)
+    expected_start = _process_start_time(target_pid)
+    if expected_start is None:
+        raise SystemExit(0)
+    _publish_pid()
+    try:
+        try:
+            pidfd = os.pidfd_open(target_pid, 0)
+        except (AttributeError, OSError):
+            pidfd = None
+        if pidfd is not None:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            while not stop.is_set():
+                if poller.poll(500):
+                    break
+            os.close(pidfd)
+        else:
+            while not stop.is_set():
+                if _process_start_time(target_pid) != expected_start:
+                    break
+                stop.wait(0.05)
+    finally:
+        try:
+            with open(pid_file, "r", encoding="utf-8") as handle:
+                current = handle.read().strip()
+            if current == str(os.getpid()):
+                os.unlink(pid_file)
+        except OSError:
+            pass
+    raise SystemExit(0)
+
+if marker_only and marker_lock_fd is None:
+    raise SystemExit(0)
+
 _publish_pid()
 seen_alive = False
 try:
@@ -6615,10 +7259,30 @@ finally:
         pass
 PYHOLDER
     local HOLDER_PID=$!
+    if [ "$HOLDER_MODE" = pid ]; then
+        local I
+        for (( I = 0; I < 50; I++ )); do
+            if [ -s "$PID_FILE" ] && kill -0 "$HOLDER_PID" 2>/dev/null; then
+                return 0
+            fi
+            if ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+                wait "$HOLDER_PID" 2>/dev/null
+                return $?
+            fi
+            sleep 0.02
+        done
+        kill -TERM "$HOLDER_PID" 2>/dev/null || true
+        rm -f -- "$PID_FILE"
+        return 1
+    fi
     local I
     for (( I = 0; I < 50; I++ )); do
         if [ -s "$PID_FILE" ] && kill -0 "$HOLDER_PID" 2>/dev/null; then
             return 0
+        fi
+        if [ "$HOLDER_MARKER_ONLY" = 1 ] && ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+            wait "$HOLDER_PID" 2>/dev/null
+            return $?
         fi
         sleep 0.1
     done
@@ -6634,7 +7298,7 @@ stop_writable_lock_holder() {
     local PID I
     PID="$(head -n 1 "$PID_FILE" 2>/dev/null || true)"
     if [[ "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null; then
-        if [ -n "${WRITABLE_SANDBOX:-}" ] && [ -r "/proc/$PID/cmdline" ] &&
+        if [ -r "/proc/$PID/cmdline" ] &&
             tr '\0' '\n' < "/proc/$PID/cmdline" | grep -Fxq -- "$MARKER"; then
             kill -TERM "$PID" 2>/dev/null || true
             for (( I = 0; I < 50; I++ )); do
@@ -7090,7 +7754,7 @@ v2_fakeroot_start() {
         exit 1
     }
     if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
-        if ! start_writable_lock_holder; then
+        if ! start_writable_lock_holder instance "" "$WRITABLE_SANDBOX"; then
             echo 'Failed to retain the writable sandbox lock for the running container.' >&2
             apptainer instance stop "$NAME" >/dev/null 2>&1 || true
             cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
