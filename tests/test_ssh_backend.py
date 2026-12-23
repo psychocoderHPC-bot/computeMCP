@@ -821,7 +821,7 @@ async def test_run_env_quotes_only_values_that_need_it():
     )
 
     command, _kwargs = conn.calls[0]
-    assert command == "export A=b; B='a b'\"'\"'c'; cmd"
+    assert command == "export A=b; export B='a b'\"'\"'c'; cmd"
     assert result.command == "cmd"
 
 
