@@ -802,6 +802,13 @@ def test_helper_rejects_arbitrary_argv_without_executing(tmp_path):
             "invalid_number",
         ),
         (
+            b'{"protocol_version":1,"request_id":"r1","op":"INSPECT",'
+            b'"kind":"partitions","filters":{},"timeout_s":1e400,'
+            b'"max_output_bytes":10}',
+            "rejected",
+            "invalid_number",
+        ),
+        (
             json.dumps(
                 {
                     **inspect_request("partitions"),

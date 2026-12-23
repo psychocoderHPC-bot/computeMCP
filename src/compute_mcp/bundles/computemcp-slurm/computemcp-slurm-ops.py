@@ -950,6 +950,7 @@ def parse_request_object(data):
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite,
         )
+        _check_finite(value)
     except DuplicateKeyError:
         raise RequestRejected("duplicate_key")
     except NonFiniteNumberError:
@@ -958,7 +959,6 @@ def parse_request_object(data):
         raise FrameError("invalid JSON")
     if not isinstance(value, dict):
         raise FrameError("request must be a JSON object")
-    _check_finite(value)
     return value
 
 
