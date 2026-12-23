@@ -191,7 +191,7 @@ async def _run_control(monkeypatch, argv, response, cfg=None):
     return calls, timeouts
 
 
-async def _run_control_local_error(monkeypatch, argv):
+async def _run_control_local_error(monkeypatch, argv, cfg=None):
     """Drive control._run expecting a local structured error, not HTTP."""
     import compute_mcp.control as control_mod
 
@@ -211,7 +211,9 @@ async def _run_control_local_error(monkeypatch, argv):
             calls.append((a, k))
             raise AssertionError("gateway must not be contacted")
 
-    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    if cfg is None:
+        cfg = make_config()
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: cfg)
     monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
     monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
     monkeypatch.setattr(control_mod, "Control", NoCall)
@@ -663,6 +665,53 @@ async def test_control_target_refresh_sends_no_factor(monkeypatch):
     assert calls == [
         ("POST", "/v1/targets/hal/refresh", {"set": {"nodes": 2}}),
     ]
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["target-connect", "rosi", "--set", "nodes=2"],
+        ["target-connect", "rosi", "--dry-run", "--set", "nodes=2"],
+        ["target-refresh", "rosi", "--set", "nodes=2"],
+        ["target-refresh", "rosi", "--dry-run", "--set", "nodes=2"],
+    ],
+)
+async def test_control_managed_connect_refresh_reject_set_locally(
+    monkeypatch, capsys, argv
+):
+    code, calls = await _run_control_local_error(
+        monkeypatch, argv, cfg=make_inherited_alias_config()
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    message = payload["message"]
+    assert "overrides are not permitted" in message
+    assert "managed target" in message
+    assert argv[0] in message
+    assert calls == []
+
+
+async def test_control_managed_connect_and_refresh_without_set_still_work(
+    monkeypatch,
+):
+    cfg = make_inherited_alias_config()
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-connect", "rosi", "--2fa"],
+        {"name": "rosi", "state": "connected", "active_route": "rosi"},
+        cfg=cfg,
+    )
+    assert calls == [
+        ("POST", "/v1/targets/rosi/connect", {"factor": "SECRET"}),
+    ]
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-refresh", "rosi"],
+        {"name": "rosi", "state": "connected", "active_route": "rosi"},
+        cfg=cfg,
+    )
+    assert calls == [("POST", "/v1/targets/rosi/refresh", None)]
+
 
 async def test_control_prints_gateway_warning(monkeypatch, capsys):
     await _run_control(
