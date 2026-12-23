@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -437,22 +438,48 @@ def test_lock_unavailable_proc_start_ticks_honors_expired_lease(
     assert store.lock_is_stale(job_id) is True
 
 
-def test_lock_renew_keeps_ownership(tmp_path):
+def test_lock_renew_keeps_ownership(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(jobs, "_now", lambda: clock[0])
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
     lock = store.acquire_lock(job_id, timeout=0.5, lease_seconds=0.05)
     try:
-        time.sleep(0.08)
-        # A live local holder is authoritative even after lease expiry.
-        assert store.lock_is_stale(job_id) is False
         before = json.loads(lock.path.read_text(encoding="utf-8"))
+        assert before["lease_until"] == clock[0] + 0.05
+        # A live local holder is authoritative even after lease expiry.
+        assert store.lock_is_stale(
+            job_id, now=before["lease_until"] + 1.0
+        ) is False
+        clock[0] += 5.0
         lock.renew(lease_seconds=60)
         after = json.loads(lock.path.read_text(encoding="utf-8"))
         assert after["token"] == before["token"]
+        assert after["lease_until"] == clock[0] + 60.0
         assert after["lease_until"] > before["lease_until"]
-        assert store.lock_is_stale(job_id) is False
+        assert store.lock_is_stale(
+            job_id, now=after["lease_until"] + 1.0
+        ) is False
     finally:
         lock.release()
+
+
+def test_lock_staleness_defaults_to_injected_clock(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(jobs, "_now", lambda: clock[0])
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    lock_path.write_text(
+        json.dumps(
+            _lock_payload(host="remote-host", lease_until=1000.5)
+        ),
+        encoding="utf-8",
+    )
+    assert store.lock_is_stale(job_id) is False
+    clock[0] = 1000.5
+    assert store.lock_is_stale(job_id) is True
 
 
 def test_lock_renew_and_release_fenced_against_replacement(tmp_path):
@@ -1677,28 +1704,124 @@ def test_stale_lock_cleanup_is_inode_safe_when_instance_replaced(tmp_path):
     )
     assert lock_path.exists()
 
-def test_shared_lock_renews_lease_while_held_and_release_stops_it(tmp_path):
+class _ControlledStopEvent(threading.Event):
+    """Stop event whose wait() blocks until the test grants a renewal tick."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cond = threading.Condition()
+        self._stopped = False
+        self._ticks = 0
+        self.wait_timeouts: list[float | None] = []
+
+    def is_set(self) -> bool:
+        with self._cond:
+            return self._stopped
+
+    def set(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        with self._cond:
+            self.wait_timeouts.append(timeout)
+            self._cond.notify_all()
+            while self._ticks == 0 and not self._stopped:
+                self._cond.wait()
+            if self._stopped:
+                return True
+            self._ticks -= 1
+            return False
+
+    def grant_renewal(self) -> None:
+        with self._cond:
+            self._ticks += 1
+            self._cond.notify_all()
+
+    def wait_for_waits(self, count: int) -> None:
+        with self._cond:
+            if not self._cond.wait_for(
+                lambda: len(self.wait_timeouts) >= count, timeout=5.0
+            ):
+                raise AssertionError(
+                    f"renewal thread reached {len(self.wait_timeouts)} "
+                    f"waits, expected at least {count}"
+                )
+
+
+def test_shared_lock_renews_lease_while_held_and_release_stops_it(
+    tmp_path, monkeypatch
+):
+    clock = [1000.0]
+    monkeypatch.setattr(jobs, "_now", lambda: clock[0])
     store = JobStore(tmp_path / "state")
     lock = store.shared_lock(
         "site",
         "owner-a",
         timeout=0.5,
         lease_seconds=0.3,
-        renew_interval=0.05,
+        auto_renew=False,
     )
+    stop_event = _ControlledStopEvent()
     try:
         initial = json.loads(lock.path.read_text(encoding="utf-8"))
-        time.sleep(0.4)
+        assert initial["lease_until"] == clock[0] + 0.3
+        lock.start_renewal(
+            lease_seconds=0.3,
+            interval=0.05,
+            stop_event=stop_event,
+        )
+        stop_event.wait_for_waits(1)
+        clock[0] = 1000.25
+        stop_event.grant_renewal()
+        stop_event.wait_for_waits(2)
         renewed = json.loads(lock.path.read_text(encoding="utf-8"))
         assert renewed["token"] == initial["token"]
-        assert renewed["lease_until"] > initial["lease_until"] + 0.1
-        assert renewed["lease_until"] > time.time() + 0.1
+        assert renewed["created_at"] == initial["created_at"]
+        assert renewed["identity"] == initial["identity"]
+        assert renewed["lease_until"] == clock[0] + 0.3
+        assert renewed["lease_until"] > initial["lease_until"]
+
+        clock[0] = 1000.6
+        stop_event.grant_renewal()
+        stop_event.wait_for_waits(3)
+        renewed_again = json.loads(lock.path.read_text(encoding="utf-8"))
+        assert renewed_again["token"] == initial["token"]
+        assert renewed_again["lease_until"] == clock[0] + 0.3
+        assert renewed_again["lease_until"] > renewed["lease_until"]
+        assert stop_event.wait_timeouts == [0.05, 0.05, 0.05]
+
+        thread = lock._renew_thread
+        assert thread is not None
+        assert thread.is_alive()
         path = lock.path
     finally:
         lock.release()
+    assert stop_event.is_set()
     assert not path.exists()
-    time.sleep(0.15)
-    assert not path.exists()
+    assert thread is not None
+    assert not thread.is_alive()
+    assert stop_event.wait_timeouts == [0.05, 0.05, 0.05]
+
+
+def test_shared_lock_auto_renew_starts_and_release_stops_thread(tmp_path):
+    store = JobStore(tmp_path / "state")
+    lock = store.shared_lock(
+        "site",
+        "owner-a",
+        timeout=0.5,
+        lease_seconds=0.3,
+        renew_interval=3600.0,
+    )
+    thread = lock._renew_thread
+    try:
+        assert thread is not None
+        assert thread.is_alive()
+    finally:
+        lock.release()
+    assert not thread.is_alive()
+    assert not store.shared_lock_path("site").exists()
 
 
 def test_snapshot_prunes_only_stale_tmp_staging_dirs(tmp_path):

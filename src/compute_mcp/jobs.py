@@ -3187,7 +3187,7 @@ def _owner_payload(
     *, lease_seconds: float, identity: str | None = None
 ) -> dict[str, Any]:
     pid = os.getpid()
-    now = time.time()
+    now = _now()
     payload = {
         "host": socket.gethostname(),
         "boot_id": _boot_id(),
@@ -3264,6 +3264,7 @@ class _FileLock:
         *,
         lease_seconds: float = 60.0,
         interval: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         """Keep the durable lease alive while a long operation holds the lock."""
         with self._state_lock:
@@ -3276,7 +3277,8 @@ class _FileLock:
                 if interval is None
                 else max(0.01, float(interval))
             )
-            stop = self._renew_stop
+            stop = self._renew_stop if stop_event is None else stop_event
+            self._renew_stop = stop
 
             def _loop() -> None:
                 while not stop.wait(wait):
@@ -3309,7 +3311,7 @@ class _FileLock:
                     self._released = True
                     raise JobError("lock ownership lost")
                 owner = dict(self.owner)
-                owner["lease_until"] = time.time() + float(lease_seconds)
+                owner["lease_until"] = _now() + float(lease_seconds)
                 _atomic_write_bytes(
                     self.path, json.dumps(owner).encode("utf-8")
                 )
@@ -3322,8 +3324,8 @@ class _FileLock:
                 self.owner = owner
 
     def release(self) -> None:
-        self._renew_stop.set()
         with self._state_lock:
+            self._renew_stop.set()
             if self._released:
                 return
             self._released = True
@@ -6207,7 +6209,7 @@ class JobStore:
             return True
         if not math.isfinite(float(lease)):
             return True
-        current = time.time() if now is None else now
+        current = _now() if now is None else float(now)
         host = payload.get("host")
         if host == socket.gethostname():
             boot = payload.get("boot_id")
