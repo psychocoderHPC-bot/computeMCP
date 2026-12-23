@@ -8180,6 +8180,117 @@ def test_v2_provision_direct_safe_home_fallback_and_overlap_rejection(
     assert "cannot derive a default home_base" in rejected_root.stderr
 
 
+def _select_workspace_source() -> str:
+    provision = PROVISION.read_text(encoding="utf-8")
+    start = provision.index("select_workspace() {")
+    end = provision.index("\n}\n", start) + 3
+    return provision[start:end]
+
+
+@pytest.mark.parametrize(
+    ("job_kind", "client_id", "scope", "rel_path"),
+    [
+        ("shared", "", "shared", ("workspaces", "shared")),
+        ("private", "A", "private", ("workspaces", "agents", "A")),
+    ],
+)
+def test_provision_select_workspace_creates_missing_target_root(
+    tmp_path, job_kind, client_id, scope, rel_path
+):
+    """A fresh v2 target workspace prepare creates a missing target home root."""
+    target_root = tmp_path / "fresh-homes" / "site"
+    home_base = target_root / "queues" / "q1" / "environments" / "dev"
+    storage = tmp_path / "storage" / "site"
+    environment_dir = storage / "queues" / "q1" / "environments" / "dev"
+    state_root = storage / "site" / "state" / "jobs" / "job-fresh"
+    host_home = (
+        home_base / "agents" / client_id if client_id else home_base / "shared"
+    )
+    workspace = target_root.joinpath(*rel_path)
+    assert not target_root.exists()
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "V2_ENV": "1",
+        "WORKSPACE_DIR": str(workspace),
+        "WORKSPACE_MODE": "rw",
+        "WORKSPACE_SCOPE": scope,
+        "JOB_KIND": job_kind,
+        "CLIENT_ID": client_id,
+        "QUEUE": "q1",
+        "ENVIRONMENT": "dev",
+        "COMPUTEMCP_HOME_BASE": str(home_base),
+        "STORAGE_ROOT": str(storage),
+        "ENVIRONMENT_DIR": str(environment_dir),
+        "STATE_ROOT": str(state_root),
+        "COMPUTEMCP_HOST_HOME": str(host_home),
+        "SYSTEM": "site",
+    }
+    script = (
+        "set -euo pipefail\n"
+        + _select_workspace_source()
+        + "\nselect_workspace\nprintf '%s\\n' \"$COMPUTEMCP_WORKSPACE_DIR\"\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(workspace)
+    assert target_root.is_dir() and not target_root.is_symlink()
+    assert (target_root.stat().st_mode & 0o777) == 0o700
+    assert workspace.is_dir() and not workspace.is_symlink()
+    assert (workspace.stat().st_mode & 0o777) == 0o700
+
+    marker = workspace / "keep.txt"
+    marker.write_text("keep\n", encoding="utf-8")
+    again = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert again.returncode == 0, again.stderr
+    assert marker.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_provision_select_workspace_rejects_symlink_in_missing_target_root(tmp_path):
+    """Creating a missing target root must not cross a symlinked component."""
+    real_root = tmp_path / "real"
+    real_root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_root, target_is_directory=True)
+    target_root = alias / "site"
+    home_base = target_root / "queues" / "q1" / "environments" / "dev"
+    storage = tmp_path / "storage" / "site"
+    environment_dir = storage / "queues" / "q1" / "environments" / "dev"
+    state_root = storage / "site" / "state" / "jobs" / "job-symlink"
+    workspace = target_root / "workspaces" / "shared"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "V2_ENV": "1",
+        "WORKSPACE_DIR": str(workspace),
+        "WORKSPACE_MODE": "rw",
+        "WORKSPACE_SCOPE": "shared",
+        "JOB_KIND": "shared",
+        "CLIENT_ID": "",
+        "QUEUE": "q1",
+        "ENVIRONMENT": "dev",
+        "COMPUTEMCP_HOME_BASE": str(home_base),
+        "STORAGE_ROOT": str(storage),
+        "ENVIRONMENT_DIR": str(environment_dir),
+        "STATE_ROOT": str(state_root),
+        "COMPUTEMCP_HOST_HOME": str(home_base / "shared"),
+        "SYSTEM": "site",
+    }
+    script = (
+        "set -euo pipefail\n"
+        + _select_workspace_source()
+        + "\nselect_workspace\nprintf '%s\\n' \"$COMPUTEMCP_WORKSPACE_DIR\"\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode != 0
+    assert "refusing symlink in target home root" in result.stderr
+    assert not (real_root / "site").exists()
+
+
 @pytest.mark.parametrize("action", ["prepare", "submit"])
 def test_v2_provision_lock_contention_leaves_fresh_clean_home_absent(
     tmp_path, stubs, fake_slurm_env, action
