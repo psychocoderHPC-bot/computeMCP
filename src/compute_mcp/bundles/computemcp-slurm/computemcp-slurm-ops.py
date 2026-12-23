@@ -105,6 +105,12 @@ INSPECT_COSTS = {
 # Request/response bounds.  The gateway applies the same limits before sending;
 # the helper repeats them so a direct caller cannot bypass them.
 MAX_REQUEST_BYTES = 65536
+#: Serialized helper response line bound; mirrors the mux and gateway
+#: MAX_TYPED_RESPONSE_BYTES/MAX_HELPER_RESPONSE_BYTES bounds.  JSON row
+#: expansion can exceed the raw scheduler stdout budget, so emit_result
+#: replaces any larger payload with a typed output_truncated result instead of
+#: letting the mux kill the helper mid-response.
+MAX_RESPONSE_BYTES = 256 * 1024
 MAX_SCRIPT_BYTES = 65536
 MAX_TIMEOUT_SECONDS = 120
 DEFAULT_TIMEOUT_SECONDS = 10
@@ -985,17 +991,38 @@ def make_result(
     return result
 
 
-def emit_result(result):
+def _encode_result(result):
     payload = json.dumps(
         result, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
+    return (payload + "\n").encode("utf-8")
+
+
+def _truncated_oversize_result(result):
+    return make_result(
+        "truncated",
+        "output_truncated",
+        parser_version=result.get("parser_version", PARSER_VERSION),
+        remote_cost=result.get("remote_cost", 0),
+    )
+
+
+def _bound_result(result):
+    if len(_encode_result(result)) <= MAX_RESPONSE_BYTES:
+        return result
+    return _truncated_oversize_result(result)
+
+
+def emit_result(result):
+    data = _encode_result(result)
+    if len(data) > MAX_RESPONSE_BYTES:
+        data = _encode_result(_truncated_oversize_result(result))
     stream = getattr(sys.stdout, "buffer", None)
-    data = (payload + "\n").encode("utf-8")
     if stream is not None:
         stream.write(data)
         stream.flush()
     else:  # pragma: no cover - exotic embedded stdout
-        sys.stdout.write(payload + "\n")
+        sys.stdout.write(data.decode("utf-8"))
         sys.stdout.flush()
 
 
@@ -3181,14 +3208,16 @@ def handle_inspect(obj):
             parser_version=parser,
             remote_cost=cost,
         )
-    return make_result(
-        "ok",
-        "ok",
-        records=rows,
-        observed_at=utc_now(),
-        parser_version=parser,
-        remote_cost=cost,
-        warnings=warnings,
+    return _bound_result(
+        make_result(
+            "ok",
+            "ok",
+            records=rows,
+            observed_at=utc_now(),
+            parser_version=parser,
+            remote_cost=cost,
+            warnings=warnings,
+        )
     )
 
 

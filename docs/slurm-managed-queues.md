@@ -1048,9 +1048,12 @@ Cache and pagination:
   lock, so a concurrent reload cannot change limits mid-decision. Draft
   TEST_ONLY consumption passes the caller policy snapshot explicitly on both
   consume paths under the same lock.
-- Remote record expansion is bounded separately from the raw helper stdout
-  budget: parsed records are accepted up to 8 MiB and 50000 records even when
-  escaping JSON expands well beyond the 256 KiB helper response line budget.
+- The helper bounds its serialized JSON response to the same 256 KiB
+  transport/mux response limit and returns a typed `truncated`/
+  `output_truncated` result with no partial rows when JSON row expansion would
+  exceed it, so an oversized inspection response never reaches the mux cap and
+  never forces the mux to kill the helper. The gateway also independently
+  bounds parsed records to 8 MiB and 50000 records for in-process adapters.
   Text fields reject C1 controls, bidi overrides/isolates and zero-width
   characters (inspection sanitizer and helper sanitizer). Stale `.tmp-*` job
   publication directories older than one hour are pruned during job-store
@@ -3114,7 +3117,7 @@ IDs without data contents, credentials or full sensitive environments.
 | Inspection concurrency per route / per principal | 4 / 2 |
 | TEST_ONLY concurrency per route | 1 (configurable; per-route semaphore) |
 | Transport lifecycle / inspect / test-only concurrency | Bounded semaphores: lifecycle 4, inspect 4, TEST_ONLY 1 per transport session/multiplexer |
-| Helper request / response / script bounds | 65536 / 256 KiB / 65536 bytes; parsed inspection records separately up to 8 MiB and 50000 records |
+| Helper request / response / script bounds | 65536 / 256 KiB / 65536 bytes; the helper returns a typed `truncated`/`output_truncated` result when JSON-expanded INSPECT records would exceed the response bound; parsed inspection records separately up to 8 MiB and 50000 records |
 | Process kill grace | Default 2 s; `process-kill-grace-seconds = 0` is honored exactly |
 | Rolling rate window | 60 s; future-dated events clamped to current clock after wall-clock step-back; dynamic per-principal fair share across active and waiting principals with aggregate cap (lone principal uses full limit when nobody else is active/waiting); waiting entries store their request cost and are recorded/refreshed only when it fits effective pool and fair-share principal limits; oversized requests denied without waiting or reserving capacity; dynamic lower limits prune unservable waiters; servable entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection and served removal (simultaneous denials share the oldest tier) |
 | Operator reserved rate capacity | 120 operations/min/pool |
