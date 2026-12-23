@@ -1437,7 +1437,7 @@ recover_jobid_by_job_name() {
     if command -v squeue >/dev/null 2>&1; then
         local SEP=$'\x1f' QFMT QARGS
         QFMT="%i${SEP}%j"
-        QARGS=(--noheader --user "$(id -un)" --format "$QFMT")
+        QARGS=(--noheader --user "$(id -un)" --format "$QFMT" --all)
         [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
         local QOUT QRC=0
         QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
