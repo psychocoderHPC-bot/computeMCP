@@ -57,6 +57,7 @@ class DataFakeTransport:
         self.pending_activation: dict | None = None
         self.pending_activation_by_job: dict[str, dict] = {}
         self.capability_calls = 0
+        self.capabilities_unavailable = False
         self.activate_fail: str | None = None
         self.default_nested_mounts = False
         self.default_parent_trusted = True
@@ -64,6 +65,26 @@ class DataFakeTransport:
 
     def capabilities(self, target=None) -> dict[str, object]:
         self.capability_calls += 1
+        if self.capabilities_unavailable:
+            return {
+                "available": False,
+                "reason": "route_not_connected",
+                "operations": [],
+                "inspect_kinds": [],
+                "protocol": None,
+                "helper_protocol": 1,
+                "min_helper_protocol": 1,
+                "mux_protocol": None,
+                "environment_support": False,
+                "job_name_binding_v1": False,
+                "stdout_stderr_separated": False,
+                "test_only_estimate": False,
+                "build_manifest_v2": False,
+                "headless_jobs_v1": False,
+                "target_workspace_v1": False,
+                "data_mounts_v1": False,
+                "parser_versions": {},
+            }
         return {
             "available": True,
             "operations": [
@@ -2008,3 +2029,179 @@ async def test_activation_foreign_job_id_does_not_poison_other_job(tmp_path):
         )
     finally:
         await close_gateway(gw, client)
+
+
+async def test_restart_replay_schema6_data_job_without_route_or_capability(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    replay_cases = {}
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/replay", access="ro"
+        )
+        handle = grant["handle"]
+        install_preset_alias(
+            gw,
+            alias="site-short",
+            target="site",
+            queue="q1",
+            environment="dev",
+            client_id="alice",
+        )
+        private_body = {
+            "queue": "q1",
+            "environment": "dev",
+            "request_id": "restart-replay-private",
+            "data_handles": [handle],
+        }
+        private_resp = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json=private_body,
+        )
+        assert private_resp.status == 200, await private_resp.text()
+        private_job = await private_resp.json()
+        replay_cases["private"] = (
+            "/v1/targets/site/sbatch",
+            private_body,
+            private_job,
+        )
+
+        headless_body = {
+            "queue": "q1",
+            "environment": "dev",
+            "request_id": "restart-replay-headless",
+            "run_mode": "headless",
+            "command": ["true"],
+            "cwd": "/project/replay",
+            "data_handles": [handle],
+        }
+        headless_resp = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json=headless_body,
+        )
+        assert headless_resp.status == 200, await headless_resp.text()
+        replay_cases["headless"] = (
+            "/v1/targets/site/sbatch",
+            headless_body,
+            await headless_resp.json(),
+        )
+
+        alias_body = {
+            "request_id": "restart-replay-alias",
+            "data_handles": [handle],
+        }
+        alias_resp = await client.post(
+            "/v1/targets/site-short/sbatch",
+            headers=auth("tok-alice"),
+            json=alias_body,
+        )
+        assert alias_resp.status == 200, await alias_resp.text()
+        replay_cases["alias"] = (
+            "/v1/targets/site-short/sbatch",
+            alias_body,
+            await alias_resp.json(),
+        )
+
+        shared_grants = {}
+        for name in ("alice", "bob", "carol"):
+            shared_grants[name] = await admin_grant(
+                transport,
+                client,
+                for_client=name,
+                path="/shared/replay",
+                access="ro",
+            )
+        shared_handle = shared_grants["alice"]["handle"]
+        shared_body = {
+            "environment": "dev",
+            "data_handles": [shared_handle],
+        }
+        shared_resp = await client.post(
+            "/v1/targets/site/shared",
+            headers=auth("tok-alice"),
+            json=shared_body,
+        )
+        assert shared_resp.status == 200, await shared_resp.text()
+        shared_result = await shared_resp.json()
+        replay_cases["shared"] = (
+            "/v1/targets/site/shared",
+            shared_body,
+            shared_result,
+        )
+    finally:
+        await close_gateway(gw, client)
+
+    # Restart with auto_connect=false: no route, no capability cache, and an
+    # opener that fails if replay ever tries to dial a route.
+    raw = make_raw(tmp_path)
+    cfg = parse_config(raw)
+    transport2 = DataFakeTransport()
+    transport2.capabilities_unavailable = True
+    gw2 = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=transport2,
+        job_poll_interval=3600.0,
+        job_poll_steady_interval=3600.0,
+        data_activation_interval=3600.0,
+    )
+
+    async def forbidden_opener(target, route, factor):
+        raise AssertionError("data replay must not open the route")
+
+    gw2.route_opener = forbidden_opener
+    install_preset_alias(
+        gw2,
+        alias="site-short",
+        target="site",
+        queue="q1",
+        environment="dev",
+        client_id="alice",
+    )
+    client2 = TestClient(TestServer(gw2.create_app()))
+    await client2.start_server()
+    try:
+        original_record = gw2._ensure_jobs().store.load_record(
+            replay_cases["private"][2]["job_id"]
+        )
+        for name, (url, body, expected) in replay_cases.items():
+            response = await client2.post(
+                url, headers=auth("tok-alice"), json=body
+            )
+            assert response.status == 200, (name, await response.text())
+            payload = await response.json()
+            if name == "shared":
+                assert payload["job_id"] == expected["job_id"]
+                assert (
+                    payload["job"]["data_mounts"]
+                    == expected["job"]["data_mounts"]
+                )
+            else:
+                assert payload["job_id"] == expected["job_id"]
+                assert payload["data_handles"] == expected["data_handles"]
+                assert payload["data_mounts"] == expected["data_mounts"]
+        assert transport2.submits == []
+        assert (
+            gw2._ensure_jobs().store.load_record(original_record.job_id)
+            .data_mounts
+            == original_record.data_mounts
+        )
+
+        # A genuinely new data submission with missing capability still fails
+        # closed, even though replay was allowed offline.
+        new_response = await client2.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "after-restart-new",
+                "data_handles": [replay_cases["private"][2]["data_handles"][0]],
+            },
+        )
+        assert new_response.status == 409, await new_response.text()
+        assert (await new_response.json())["code"] == "data_capability_missing"
+        assert transport2.submits == []
+    finally:
+        await close_gateway(gw2, client2)

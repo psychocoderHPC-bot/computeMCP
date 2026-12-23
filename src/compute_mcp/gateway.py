@@ -6143,6 +6143,33 @@ class Gateway:
             raise JobNotReady(record.job_id, record.state)
         return self._split_endpoint(endpoint)
 
+    def _has_existing_request_job(
+        self, client: Client, request_id: str | None, physical_target: str
+    ) -> bool:
+        """Whether this owner/target already has a durable job for request_id.
+
+        Used only to avoid requiring a live helper capability probe before
+        admission can replay an existing frozen job (or report an intent
+        conflict) after a gateway restart. New submissions still pass every
+        capability gate.
+        """
+        if not isinstance(request_id, str) or not request_id:
+            return False
+        if self.job_store is None:
+            try:
+                self._ensure_jobs()
+            except Exception:  # noqa: BLE001 - no state root, no replay
+                return False
+        try:
+            return any(
+                record.request_id == request_id
+                and record.owner_client_id == client.client_id
+                and record.target == physical_target
+                for record in self.job_store.scan()  # type: ignore[union-attr]
+            )
+        except Exception:  # noqa: BLE001 - fail closed to normal checks
+            return False
+
     async def _ensure_managed_route_connected(
         self, target_name: str, client: Client | None, action: str
     ) -> None:
@@ -10787,9 +10814,7 @@ class Gateway:
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
         normalized_data_handles = self._normalize_plan_data_handles(data_handles)
-        if normalized_data_handles:
-            await self._require_data_mount_capability(name)
-        else:
+        if not normalized_data_handles:
             normalized_data_handles = None
         override_map = self._managed_overrides_from_parameters(
             parameters=parameters,
@@ -10840,10 +10865,6 @@ class Gateway:
             raise
         if not self._shared_use_allowed(client, name):
             raise PolicyError("operation_denied", "shared access is not permitted")
-        try:
-            self._require_live_route(name, "target-shared")
-        except TunnelError as exc:
-            raise PolicyError("route_closed", str(exc)) from exc
         manager = self._ensure_jobs()
         async with self._shared_lock(name):
             acquire_task = asyncio.create_task(
@@ -10909,7 +10930,15 @@ class Gateway:
 
             renew_task = asyncio.create_task(_renew_shared_lock())
             try:
-                workspace_capable = await self._workspace_capability_for_target(name)
+                runtime = self.runtimes.get(name)
+                route_live = runtime is not None and self._target_connected_live(
+                    target, runtime
+                )
+                workspace_capable = (
+                    await self._workspace_capability_for_target(name)
+                    if route_live
+                    else True
+                )
                 existing = None
                 mismatched = None
                 for candidate in reversed(self._active_shared_records(name)):
@@ -10955,6 +10984,12 @@ class Gateway:
                     ):
                         conflict.reason = "data_selection_mismatch"
                     raise conflict
+                if normalized_data_handles:
+                    await self._require_data_mount_capability(name)
+                try:
+                    self._require_live_route(name, "target-shared")
+                except TunnelError as exc:
+                    raise PolicyError("route_closed", str(exc)) from exc
                 request_id = f"shared:{name}:{uuid.uuid4().hex}"
                 plan, plan_input, effective_request, snapshot, _resolution = (
                     self._managed_plan_resolved(
@@ -11128,20 +11163,26 @@ class Gateway:
                 text="private Slurm jobs are not available on this target"
             )
         normalized_data_handles = self._normalize_plan_data_handles(data_handles)
-        if normalized_data_handles:
-            await self._require_data_mount_capability(physical_name)
-        else:
+        if not normalized_data_handles:
             normalized_data_handles = None
-        try:
-            self._require_live_route(physical_name, "target-sbatch")
-        except TunnelError as exc:
-            raise PolicyError("route_closed", str(exc)) from exc
+        request_id_v = request_id or uuid.uuid4().hex
+        replay_candidate = self._has_existing_request_job(
+            client,
+            request_id if isinstance(request_id, str) and request_id else None,
+            physical_name,
+        )
+        if normalized_data_handles and not replay_candidate:
+            await self._require_data_mount_capability(physical_name)
+        if not replay_candidate:
+            try:
+                self._require_live_route(physical_name, "target-sbatch")
+            except TunnelError as exc:
+                raise PolicyError("route_closed", str(exc)) from exc
         override_map = self._managed_overrides_from_parameters(
             parameters=parameters,
             overrides=overrides,
             set_overrides=set_overrides,
         )
-        request_id_v = request_id or uuid.uuid4().hex
         plan, plan_input, effective_request, snapshot, resolution = (
             self._managed_plan_resolved(
                 name,
@@ -11168,14 +11209,15 @@ class Gateway:
                 data_handles=normalized_data_handles,
             )
         )
-        await self._require_environment_support(physical_name, plan)
-        await self._require_build_manifest_support(physical_name, plan)
-        await self._require_stdout_stderr_capability(physical_name)
-        if (
-            getattr(plan, "run_mode", None) == "headless"
-            or getattr(plan, "workspace_scope", None) is not None
-        ):
-            await self._require_headless_workspace_capability(physical_name)
+        if not replay_candidate:
+            await self._require_environment_support(physical_name, plan)
+            await self._require_build_manifest_support(physical_name, plan)
+            await self._require_stdout_stderr_capability(physical_name)
+            if (
+                getattr(plan, "run_mode", None) == "headless"
+                or getattr(plan, "workspace_scope", None) is not None
+            ):
+                await self._require_headless_workspace_capability(physical_name)
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
