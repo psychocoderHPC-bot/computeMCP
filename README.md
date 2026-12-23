@@ -1056,9 +1056,9 @@ mounts.
 
 Validation and runtime enforcement:
 
-- Sources must be existing absolute canonical directories with actual remote
-  account access; missing sources are never auto-created and permissions the
-  account lacks are never granted. Protected state, bundle, image,
+- Sources must be existing absolute canonical directories that are readable
+  and searchable (`R_OK`/`X_OK`) by the actual remote account; missing sources
+  are never auto-created and permissions the account lacks are never granted. Protected state, bundle, image,
   writable-root, identity, credential/control paths and `/` are rejected, as
   are whole-home grant roots, ancestors containing the configured target host
   home (`container.host_home`), and sources containing or under protected

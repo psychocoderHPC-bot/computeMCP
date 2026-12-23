@@ -2049,9 +2049,10 @@ success says nothing about data mounts. Request body examples:
 
 #### Source and destination validation
 
-Sources must be absolute canonical directories (not files) readable by the
-actual remote account, verified through the fixed typed `DATA_PROBE` helper
-operation over an existing authenticated route without shell interpolation.
+Sources must be absolute canonical directories (not files) readable and
+searchable (`R_OK`/`X_OK`) by the actual remote account, verified through the
+fixed typed `DATA_PROBE` helper operation over an existing authenticated route
+without shell interpolation.
 ComputeMCP never creates a missing source, chmods/chowns it or grants UNIX
 permissions the account lacks. Group-owned/group-writable research directories
 are accepted (workspace owner-only restrictions do not apply). Grant roots
@@ -2211,9 +2212,10 @@ use a pre-container activation gate:
   jobs. No instantaneous distributed revocation is claimed. Empty selections
   require no activation gate and retain baseline behavior.
 - Sources are rechecked on the compute node: real directory (not symlink,
-  file or missing), canonical path equal to plan, readable, trusted
-  non-symlink ancestry (root-owned sticky `/tmp` allowed; source root itself
-  may be group-owned/writable), no nested mountpoints. This narrows the
+  file or missing), canonical path equal to plan, readable and searchable
+  (`R_OK`/`X_OK`), trusted non-symlink ancestry (root-owned sticky `/tmp`
+  allowed; source root itself may be group-owned/writable), no nested
+  mountpoints. This narrows the
   mutable-storage race window but does not make mount roots race-free or
   snapshot files.
 
@@ -3277,7 +3279,7 @@ Operator-only site checklist, separate from automated tests:
   over both direct and mux transports and that old helpers fail closed on
   `data_mounts_v1` payloads.
 - Verify data-directory mounts on real site storage: source paths canonical,
-  readable and group-owned research directories accepted; files, missing
+  readable and searchable and group-owned research directories accepted; files, missing
   directories, nested mountpoints, protected/control paths, symlinked roots
   and unsafe ancestors rejected; destinations protected/managed-home/workspace
   overlaps rejected with `mount_path_conflict`; read-only writes fail under

@@ -931,8 +931,9 @@ route, contacts no helper and probes no filesystem, reports availability
 Helper capability and actual source checks happen at submission and job
 startup; startup rechecks current grants and actual storage availability on
 the compute node before any user command or container starts. A source that
-disappears, changes identity or becomes unreadable fails startup closed;
-computeMCP never auto-creates a missing source directory.
+disappears, changes identity or is no longer readable and searchable
+(`R_OK`/`X_OK`) fails startup closed; computeMCP never auto-creates a missing
+source directory.
 
 With a nonempty selection, the helper validates and writes `data-plan.json`
 before `sbatch`, and the compute-node gate validates the plan shape and digest
