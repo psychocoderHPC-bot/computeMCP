@@ -1520,6 +1520,40 @@ def test_slurm_inspect_rows_and_file_entries() -> None:
         },
     )
     assert diagnose.job_id == _JOB_ID
+    assert diagnose.state == "running" and diagnose.code is None
+
+    # Unavailable diagnose payloads carry state=null (optional code); see
+    # slurm_inspect._unavailable_diagnosis and gateway diagnose handler.
+    unavailable_diagnose = parse_response(
+        SlurmDiagnoseRow,
+        {
+            "job_id": _JOB_ID,
+            "state": None,
+            "reason": None,
+            "estimated_start": None,
+            "observed_at": None,
+            "suggestion": "Job diagnostics are unavailable.",
+            "unavailable": True,
+            "stale": False,
+            "code": "route_not_connected",
+        },
+    )
+    assert unavailable_diagnose.state is None
+    assert unavailable_diagnose.unavailable is True
+    assert unavailable_diagnose.code == "route_not_connected"
+
+    unavailable_without_code = parse_response(
+        SlurmDiagnoseRow,
+        {
+            "job_id": _JOB_ID,
+            "state": None,
+            "suggestion": "Job diagnostics are unavailable.",
+            "unavailable": True,
+            "stale": False,
+        },
+    )
+    assert unavailable_without_code.state is None
+    assert unavailable_without_code.code is None
 
     page = parse_response(
         SlurmInspectPage,
