@@ -11,6 +11,7 @@ Apptainer installation, network access or real dataset is required.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -795,6 +796,32 @@ def test_job_gate_revalidates_source_after_decision(tmp_path):
     )
     assert result.returncode != 0
     assert "data_source_missing" in result.stderr
+    assert not log.exists()
+
+
+def test_job_gate_fails_before_writable_sandbox_lock_contention(tmp_path):
+    source = tmp_path / "missing-data"
+    writable = tmp_path / "writable-sandbox"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result, _state, _request, log = _run_job_with_writer(
+                tmp_path,
+                _plan(_mount(1, source, "/mnt/computemcp/data")),
+                extra_env={
+                    "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+                    "COMPUTEMCP_ROOT_MODE": "fakeroot",
+                    "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+                    "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+                },
+            )
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    assert result.returncode != 0
+    assert "data_source_missing" in result.stderr
+    assert "Writable sandbox" not in result.stderr
     assert not log.exists()
 
 
@@ -1739,6 +1766,174 @@ def test_apptainer_headless_mounts_cwd_and_bind_env_stripping(tmp_path):
         "SINGULARITY_BINDPATH",
     ):
         assert not execs[0]["env"][key], (key, execs[0]["env"])
+
+
+def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
+    tmp_path,
+):
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    root = tmp_path / "runtime"
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    (state / "run.argv").write_bytes(b"/bin/true\x00")
+    (state / "run.env").write_bytes(
+        b"STATUS_FILE=/tmp/computemcp-status.json\x00"
+        b"STATUS_TOKEN=token-123\x00"
+        b"CUSTOM=hello world\x00"
+    )
+    (state / "run.cwd").write_text("/home/ubuntu\n", encoding="utf-8")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    entries = _runtime_log(log)
+    execs = [
+        entry
+        for entry in entries
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+    assert len(execs) == 1, entries
+    argv = execs[0]["argv"]
+    assert "--env" not in argv, argv
+    assert argv[-1] == "/bin/true", argv
+    image_index = argv.index(str(sandbox))
+    assert not [
+        item
+        for item in argv[:image_index]
+        if item.startswith(("HOME=", "STATUS_FILE=", "STATUS_TOKEN="))
+    ]
+    wrapper = argv[image_index + 1 : -1]
+    assert wrapper[0] == "env", wrapper
+    assert "-u" in wrapper and "FAKEROOTKEY" in wrapper
+    for item in (
+        "HOME=/home/ubuntu",
+        "USER=ubuntu",
+        "LOGNAME=ubuntu",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "STATUS_FILE=/tmp/computemcp-status.json",
+        "STATUS_TOKEN=token-123",
+        "CUSTOM=hello world",
+    ):
+        assert item in wrapper, (item, wrapper)
+    assert "APPTAINERENV_HOME" not in " ".join(argv)
+
+
+def test_apptainer_writable_sandbox_prepares_missing_data_destinations(tmp_path):
+    source_ro = tmp_path / "input source"
+    source_rw = tmp_path / "output source"
+    source_ro.mkdir()
+    source_rw.mkdir()
+    dest_ro = "/mnt/computemcp/input data"
+    dest_rw = "/cmcp/nested/result dir"
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(
+            _mount(1, source_ro, dest_ro, "ro"),
+            _mount(2, source_rw, dest_rw, "rw"),
+        ),
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    root = tmp_path / "runtime"
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    for run_index in range(2):
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (run_index, result.stderr)
+        assert (sandbox / dest_ro.lstrip("/")).is_dir()
+        assert (sandbox / dest_rw.lstrip("/")).is_dir()
+        assert not (sandbox / dest_ro.lstrip("/")).is_symlink()
+        assert list((sandbox / dest_ro.lstrip("/")).iterdir()) == []
+        assert list((sandbox / dest_rw.lstrip("/")).iterdir()) == []
+        for destination in (dest_ro, dest_rw):
+            assert stat.S_IMODE(
+                (sandbox / destination.lstrip("/")).stat().st_mode
+            ) == 0o755
+    execs = [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"]
+        and entry["argv"][0] == "exec"
+        and "computemcp-inspect" not in entry["argv"]
+    ]
+    assert len(execs) == 2, execs
+
+
+def test_apptainer_writable_destination_prep_rejects_symlink_ancestor(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = tmp_path / "runtime" / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    (sandbox / "mnt").symlink_to(outside, target_is_directory=True)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "mount_path_conflict" in result.stderr
+    assert list(outside.iterdir()) == []
+    assert not (sandbox / "mnt" / "computemcp").exists()
+    assert not [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
 
 
 def test_apptainer_sandbox_destination_conflict_rejected(tmp_path):

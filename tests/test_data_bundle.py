@@ -580,10 +580,11 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
         "_verify_submit_constraints",
     ):
         monkeypatch.setattr(helper, name, lambda *a, **k: None)
+    managed_settings = {"COMPUTEMCP_STATE_DIR": str(state_dir)}
     monkeypatch.setattr(
         helper,
         "_validate_managed_settings",
-        lambda raw, **kwargs: {"COMPUTEMCP_STATE_DIR": str(state_dir)},
+        lambda raw, **kwargs: dict(managed_settings),
     )
     monkeypatch.setattr(helper, "_expected_bound_script", lambda path: b"x")
     monkeypatch.setattr(helper, "_ensure_state_dir", lambda path: str(state_dir))
@@ -665,6 +666,7 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
     assert json.loads(observed[0][2].decode("utf-8")) == _helper()._validate_data_mounts(_wire_mounts())
     assert prepare_calls[-1][0][0] == "prepare"
     assert prepare_calls[-1][1].get("defer_docker_container") is True
+    assert prepare_calls[-1][1].get("defer_apptainer_writable") is False
 
     (state_dir / "data-plan.json").unlink()
     observed.clear()
@@ -674,6 +676,31 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
     assert observed and observed[0][1] is False
     assert prepare_calls[-1][0][0] == "prepare"
     assert prepare_calls[-1][1].get("defer_docker_container") is False
+    assert prepare_calls[-1][1].get("defer_apptainer_writable") is False
+
+    managed_settings.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        }
+    )
+    observed.clear()
+    prepare_calls.clear()
+    (state_dir / "data-plan.json").unlink(missing_ok=True)
+    result = submit(_wire_mounts())
+    assert result["status"] == "ok"
+    assert prepare_calls[-1][0][0] == "prepare"
+    assert prepare_calls[-1][1].get("defer_docker_container") is True
+    assert prepare_calls[-1][1].get("defer_apptainer_writable") is True
+
+    managed_settings["COMPUTEMCP_ROOT_MODE"] = "clean"
+    observed.clear()
+    prepare_calls.clear()
+    (state_dir / "data-plan.json").unlink(missing_ok=True)
+    result = submit(_wire_mounts())
+    assert result["status"] == "ok"
+    assert prepare_calls[-1][1].get("defer_apptainer_writable") is False
 
 
 def test_provision_environment_sets_defer_marker_only_when_requested():
@@ -687,15 +714,43 @@ def test_provision_environment_sets_defer_marker_only_when_requested():
         action="prepare",
         timeout_s=30,
         defer_docker_container=True,
+        defer_apptainer_writable=True,
     )
     assert deferred["COMPUTEMCP_DEFER_DOCKER_CONTAINER"] == "1"
+    assert deferred["COMPUTEMCP_DEFER_APPTAINER_WRITABLE"] == "1"
     baseline = helper._provision_environment(
         settings,
         action="prepare",
         timeout_s=30,
         defer_docker_container=False,
+        defer_apptainer_writable=False,
     )
     assert "COMPUTEMCP_DEFER_DOCKER_CONTAINER" not in baseline
+    assert "COMPUTEMCP_DEFER_APPTAINER_WRITABLE" not in baseline
+
+
+def test_defer_apptainer_writable_prepare_condition():
+    helper = _helper()
+    data_mounts = _wire_mounts()
+    settings = {
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_RUN_MODE": "headless",
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+    }
+    assert helper._defer_apptainer_writable_prepare(settings, data_mounts) is True
+    assert helper._defer_apptainer_writable_prepare(settings, None) is False
+    for overrides in (
+        {"COMPUTEMCP_CONTAINER_RUNTIME": "docker"},
+        {"COMPUTEMCP_RUN_MODE": None},
+        {"COMPUTEMCP_ROOT_MODE": "clean"},
+        {"COMPUTEMCP_ROOT_MODE": None},
+    ):
+        mutated = dict(settings)
+        mutated.update(overrides)
+        assert (
+            helper._defer_apptainer_writable_prepare(mutated, data_mounts)
+            is False
+        ), overrides
 
 
 def test_submit_lifecycle_payload_carries_bounded_data_mounts(tmp_path):

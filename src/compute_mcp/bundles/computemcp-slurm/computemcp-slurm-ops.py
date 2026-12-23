@@ -5881,6 +5881,22 @@ def _provision_path_for_child():
     return _configured_scheduler_path()
 
 
+def _defer_apptainer_writable_prepare(settings, data_mounts):
+    """True for login-side prepare of a headless Apptainer data job.
+
+    Such a job may be queued while another job holds the persistent writable
+    sandbox lock.  Only the immutable template is verified/built on login; the
+    compute node configures the shared writable sandbox after the activation
+    gate.
+    """
+    return (
+        data_mounts is not None
+        and settings.get("COMPUTEMCP_CONTAINER_RUNTIME") == "apptainer"
+        and settings.get("COMPUTEMCP_RUN_MODE") == "headless"
+        and settings.get("COMPUTEMCP_ROOT_MODE") == "fakeroot"
+    )
+
+
 def _provision_environment(
     settings,
     *,
@@ -5888,6 +5904,7 @@ def _provision_environment(
     timeout_s,
     frozen_settings=None,
     defer_docker_container=False,
+    defer_apptainer_writable=False,
 ):
     env = {
         "PATH": _provision_path_for_child(),
@@ -5918,6 +5935,12 @@ def _provision_environment(
         # creation and data mounts happen only on the compute node after the
         # activation gate in computemcp-job.sh.
         env["COMPUTEMCP_DEFER_DOCKER_CONTAINER"] = "1"
+    if defer_apptainer_writable:
+        # Headless Apptainer data jobs may be queued while another job for the
+        # same client/environment holds the persistent writable sandbox lock.
+        # Verify/build the immutable template on login; configuring the
+        # writable copy happens on the compute node after the activation gate.
+        env["COMPUTEMCP_DEFER_APPTAINER_WRITABLE"] = "1"
     if action == "attach" and not env.get("COMPUTEMCP_WAIT_SECONDS"):
         wait = max(1, int(timeout_s) - 5)
         env["COMPUTEMCP_WAIT_SECONDS"] = str(wait)
@@ -5947,6 +5970,7 @@ def _run_bundle_provision(
     timeout_s,
     frozen_settings=None,
     defer_docker_container=False,
+    defer_apptainer_writable=False,
 ):
     if action not in ("prepare", "attach", "detach"):
         raise RequestRejected("invalid_action")
@@ -5963,6 +5987,7 @@ def _run_bundle_provision(
             timeout_s=timeout_s,
             frozen_settings=frozen_settings,
             defer_docker_container=defer_docker_container,
+            defer_apptainer_writable=defer_apptainer_writable,
         )
     except ToolPathError:
         return CommandOutcome("exec_error", "tool_path_invalid")
@@ -6294,6 +6319,9 @@ def _handle_submit(obj, fields):
         settings,
         timeout_s=prepare_timeout_s,
         defer_docker_container=data_mounts is not None,
+        defer_apptainer_writable=_defer_apptainer_writable_prepare(
+            settings, data_mounts
+        ),
     )
     if outcome.status == "ok" and outcome.returncode == 0:
         pass

@@ -41,6 +41,7 @@ the wrong provisioning mode.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -54,6 +55,7 @@ import socket
 import stat
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -8850,3 +8852,163 @@ def test_install_authorized_key_replaces_regular_file_and_backs_up(tmp_path):
     assert sorted(path.name for path in ssh_dir.iterdir()) == sorted(
         ["authorized_keys", backups[0].name]
     )
+
+
+def test_headless_data_prepare_defers_apptainer_writable_mutation(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Login prepare of a queued headless data job must not contend for the
+    writable sandbox lock; it verifies the template only and leaves writable
+    and home trees for the compute node after the activation gate."""
+    system = "v2defer"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2defer-base"
+    )
+    generation = "e" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / "alpaka"
+        / "sandbox"
+    )
+    home_base = tmp_path / "v2defer-homes"
+    app_bin = tmp_path / "v2defer-apptainer"
+    app_bin.mkdir()
+    app_log = tmp_path / "apptainer.log"
+    apptainer = app_bin / "apptainer"
+    apptainer.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            printf 'apptainer %s\\n' "$*" >> {app_log}
+            case "$1" in
+              --version) echo "apptainer version 1.6.1"; exit 0 ;;
+              build)
+                SANDBOX_DIR=""
+                shift
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    --sandbox) SANDBOX_DIR="$2"; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                [ -n "$SANDBOX_DIR" ]
+                mkdir -p "$SANDBOX_DIR/usr/bin" "$SANDBOX_DIR/usr/sbin" \\
+                    "$SANDBOX_DIR/usr/lib/openssh" "$SANDBOX_DIR/etc/dropbear" \\
+                    "$SANDBOX_DIR/.singularity.d"
+                for rel in usr/bin/fakeroot usr/sbin/dropbear usr/lib/openssh/sftp-server; do
+                  printf '#!/bin/sh\\nexit 0\\n' > "$SANDBOX_DIR/$rel"
+                  chmod 755 "$SANDBOX_DIR/$rel"
+                done
+                printf 'not-a-real-key\\n' > "$SANDBOX_DIR/etc/dropbear/dropbear_ed25519_host_key"
+                printf 'root:x:0:0:root:/root:/bin/bash\\nubuntu:x:1000:1000:ubuntu:/home/ubuntu:/bin/bash\\n' > "$SANDBOX_DIR/etc/passwd"
+                printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
+                printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
+                printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                exit 0 ;;
+              exec) echo 1000; exit 0 ;;
+              instance) exit 0 ;;
+              *) exit 0 ;;
+            esac
+            """
+        ),
+        encoding="utf-8",
+    )
+    apptainer.chmod(0o755)
+    payload = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "alpaka",
+            "COMPUTEMCP_HOME_BASE": str(home_base),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_RUN_PAYLOAD": payload,
+            "COMPUTEMCP_LOCK_WAIT_SECONDS": "1",
+            "PATH": str(app_bin) + os.pathsep + env["PATH"],
+        }
+    )
+    baseline = _run_provision(env, workdir, "prepare", "v2defer-base")
+    assert baseline.returncode == 0, baseline.stderr
+    assert (sandbox / "etc/passwd").is_file()
+    assert (writable / "etc/passwd").is_file()
+    snapshot = {
+        rel: (writable / rel).read_bytes()
+        for rel in (
+            "etc/passwd",
+            "usr/local/bin/computemcp-ubuntu-shell",
+            ".singularity.d/startscript",
+        )
+        if (writable / rel).exists()
+    }
+    assert snapshot, list(writable.rglob("*"))
+    log_before = app_log.read_text(encoding="utf-8")
+    fresh_home = home_base / "agents" / "alpaka" / "deferred-fresh"
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deferred_env = dict(env)
+        deferred_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-deferred",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-fresh",
+                "COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1",
+            }
+        )
+        deferred = _run_provision(
+            deferred_env, workdir, "prepare", "v2defer-deferred"
+        )
+        assert deferred.returncode == 0, deferred.stderr
+        settings = _job_dir(storage, system, "v2defer-deferred") / (
+            f"srun-{system}.settings"
+        )
+        assert settings.is_file()
+        assert not fresh_home.exists(), list(home_base.rglob("*"))
+        assert {
+            rel: (writable / rel).read_bytes() for rel in snapshot
+        } == snapshot
+        assert app_log.read_text(encoding="utf-8") == log_before
+
+        refused_env = dict(env)
+        refused_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-refused",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-fresh",
+            }
+        )
+        refused = _run_provision(
+            refused_env, workdir, "prepare", "v2defer-refused"
+        )
+    assert refused.returncode == 75, (refused.returncode, refused.stderr)
+    assert "Writable sandbox" in refused.stderr and "busy" in refused.stderr
+    assert not fresh_home.exists(), list(home_base.rglob("*"))

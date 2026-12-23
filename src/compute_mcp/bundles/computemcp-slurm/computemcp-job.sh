@@ -204,63 +204,6 @@ for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
 done
 unset _STALE_FILE
 
-# Canonical fakeroot deployments serialize writers with an exclusive lifetime
-# lock on the job's selected private/shared writable sandbox.  A second job for
-# the same client/environment (or shared copy) is refused before any build or
-# container write; different clients have distinct lock paths and run safely in
-# parallel.  Clean deployments use disposable tmpfs writes and need no lock.
-if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; }; then
-    WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
-    WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
-    python3 - "$WRITABLE_LOCK" <<'PYLOCK'
-import os
-import re
-import stat
-import sys
-
-lock = sys.argv[1]
-parent = lock.rsplit("/", 1)[0]
-if (
-    not lock.startswith("/")
-    or lock.endswith("/")
-    or "//" in lock
-    or any(ch in lock for ch in "\x00\r\n")
-    or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", lock)
-):
-    raise SystemExit("invalid writable sandbox lock path")
-parts = lock.split("/")[1:]
-if any(part in ("", ".", "..") for part in parts):
-    raise SystemExit("invalid writable sandbox lock path")
-current = "/"
-for part in parts[:-1]:
-    current = os.path.join(current, part)
-    if os.path.islink(current):
-        raise SystemExit("refusing symlink in writable sandbox path: %s" % current)
-    try:
-        os.mkdir(current, 0o700)
-    except FileExistsError:
-        if os.path.islink(current) or not os.path.isdir(current):
-            raise SystemExit("invalid writable sandbox path component: %s" % current)
-final = os.path.join(current, parts[-1])
-try:
-    final_stat = os.lstat(final)
-except FileNotFoundError:
-    pass
-else:
-    if stat.S_ISLNK(final_stat.st_mode):
-        raise SystemExit("refusing symlink in writable sandbox path: %s" % final)
-    if not stat.S_ISREG(final_stat.st_mode):
-        raise SystemExit("invalid writable sandbox lock path component: %s" % final)
-os.chmod(parent, 0o700)
-PYLOCK
-    exec 7>"$WRITABLE_LOCK"
-    if ! flock -n 7; then
-        echo "Writable sandbox $WRITABLE_SANDBOX is already in use; refusing a concurrent writer." >&2
-        exit 75
-    fi
-    export COMPUTEMCP_WRITABLE_LOCK_HELD=1
-fi
-
 # Per-job readiness marker.  The batch job owns one state directory, so the
 # name need not carry the Slurm id (and must not collide across co-located jobs).
 READY="$STATE/ready"
@@ -318,6 +261,67 @@ elif [ -n "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" ] || [ -n "${COMPUTEMCP_DATA_A
     exit 2
 else
     unset COMPUTEMCP_DATA_PLAN_FILE
+fi
+
+# Canonical fakeroot deployments serialize writers with an exclusive lifetime
+# lock on the job's selected private/shared writable sandbox.  Acquire it after
+# the data activation gate so queued data jobs can fail closed or wait for their
+# activation decision without contending with an unrelated sandbox writer, and
+# before any runtime build, prepare-run, start or user command.  A second job
+# for the same client/environment (or shared copy) is refused before any
+# build/container write; different clients have distinct lock paths and run
+# safely in parallel.  Clean deployments use disposable tmpfs writes and need
+# no lock.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; }; then
+    WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
+    WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
+    python3 - "$WRITABLE_LOCK" <<'PYLOCK'
+import os
+import re
+import stat
+import sys
+
+lock = sys.argv[1]
+parent = lock.rsplit("/", 1)[0]
+if (
+    not lock.startswith("/")
+    or lock.endswith("/")
+    or "//" in lock
+    or any(ch in lock for ch in "\x00\r\n")
+    or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", lock)
+):
+    raise SystemExit("invalid writable sandbox lock path")
+parts = lock.split("/")[1:]
+if any(part in ("", ".", "..") for part in parts):
+    raise SystemExit("invalid writable sandbox lock path")
+current = "/"
+for part in parts[:-1]:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        raise SystemExit("refusing symlink in writable sandbox path: %s" % current)
+    try:
+        os.mkdir(current, 0o700)
+    except FileExistsError:
+        if os.path.islink(current) or not os.path.isdir(current):
+            raise SystemExit("invalid writable sandbox path component: %s" % current)
+final = os.path.join(current, parts[-1])
+try:
+    final_stat = os.lstat(final)
+except FileNotFoundError:
+    pass
+else:
+    if stat.S_ISLNK(final_stat.st_mode):
+        raise SystemExit("refusing symlink in writable sandbox path: %s" % final)
+    if not stat.S_ISREG(final_stat.st_mode):
+        raise SystemExit("invalid writable sandbox lock path component: %s" % final)
+os.chmod(parent, 0o700)
+PYLOCK
+    exec 7>"$WRITABLE_LOCK"
+    if ! flock -n 7; then
+        echo "Writable sandbox $WRITABLE_SANDBOX is already in use; refusing a concurrent writer." >&2
+        exit 75
+    fi
+    export COMPUTEMCP_WRITABLE_LOCK_HELD=1
 fi
 
 # True when this node already has the runtime artifact a compute-node build

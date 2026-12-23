@@ -2952,6 +2952,212 @@ PYDATA_MOUNTS
     validate_data_mount_destinations
 }
 
+# Prepare empty mountpoint directories inside a writable Apptainer sandbox.
+# Apptainer with --writable on a sandbox has no overlay/underlay layer and
+# refuses bind mounts whose destination is missing, so create only missing
+# empty directories (with their parents) after validation.  Traversal uses
+# directory file descriptors with O_NOFOLLOW; existing non-empty directories,
+# files and symlinks remain conflicts and are never modified.
+prepare_data_mount_destinations() {
+    local SANDBOX_ROOT="${1:-}"
+    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    [ -n "$SANDBOX_ROOT" ] || return 0
+    python3 - "$SANDBOX_ROOT" "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+destinations = sys.argv[2:]
+PROTECTED = (
+    "/computemcp",
+    "/computemcp/workspace",
+    "/computemcp-identity",
+    "/computemcp-runtime",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/run",
+    "/tmp",
+    "/boot",
+    "/var",
+    "/opt",
+    "/root",
+)
+
+
+def overlaps(first, second):
+    if first == second:
+        return True
+    if first == "/":
+        return True
+    return first.startswith(second + "/") or second.startswith(first + "/")
+
+
+def fail(code, message):
+    sys.stderr.write(
+        "data mount preparation failed [%s]: %s\n" % (code, message)
+    )
+    raise SystemExit(2)
+
+
+if (
+    not root
+    or not root.startswith("/")
+    or root == "/"
+    or root.endswith("/")
+    or "//" in root
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in root)
+    or any(part in ("", ".", "..") for part in root.split("/")[1:])
+):
+    fail("data_source_invalid", "invalid sandbox root")
+try:
+    root_stat = os.lstat(root)
+except OSError as exc:
+    fail("data_source_invalid", "sandbox root is inaccessible: %s (%s)" % (root, exc))
+if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+    fail("data_source_invalid", "sandbox root is not a real directory")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+try:
+    root_fd = os.open(root, flags)
+except OSError as exc:
+    fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
+try:
+    for destination in destinations:
+        if (
+            not destination
+            or not destination.startswith("/")
+            or destination == "/"
+            or destination.endswith("/")
+            or "//" in destination
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination)
+        ):
+            fail("data_source_invalid", "invalid mount destination")
+        parts = destination.split("/")[1:]
+        if any(part in ("", ".", "..") for part in parts):
+            fail("data_source_invalid", "invalid mount destination")
+        for protected in PROTECTED:
+            if overlaps(destination, protected):
+                fail(
+                    "mount_path_conflict",
+                    "destination overlaps protected container path %s"
+                    % protected,
+                )
+        fd = os.dup(root_fd)
+        try:
+            for index, part in enumerate(parts):
+                last = index == len(parts) - 1
+                try:
+                    st = os.lstat(part, dir_fd=fd)
+                except FileNotFoundError:
+                    st = None
+                except OSError as exc:
+                    fail(
+                        "mount_path_conflict",
+                        "cannot inspect destination %s: %s" % (destination, exc),
+                    )
+                if st is None:
+                    created = False
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                        created = True
+                    except FileExistsError:
+                        pass
+                    except OSError as exc:
+                        fail(
+                            "mount_path_conflict",
+                            "cannot create destination %s: %s"
+                            % (destination, exc),
+                        )
+                    try:
+                        next_fd = os.open(part, flags, dir_fd=fd)
+                    except OSError as exc:
+                        fail(
+                            "mount_path_conflict",
+                            "destination component is not a real directory: %s (%s)"
+                            % (destination, exc),
+                        )
+                    if created:
+                        # container.sh runs under umask 077; keep created
+                        # mountpoint directories traversable by the container
+                        # account (0755) without touching existing dirs.
+                        try:
+                            os.fchmod(next_fd, 0o755)
+                        except OSError as exc:
+                            os.close(next_fd)
+                            fail(
+                                "mount_path_conflict",
+                                "cannot set destination mode %s: %s"
+                                % (destination, exc),
+                            )
+                    if last:
+                        try:
+                            with os.scandir(next_fd) as entries:
+                                if next(entries, None) is not None:
+                                    fail(
+                                        "mount_path_conflict",
+                                        "destination exists and is not empty: %s"
+                                        % destination,
+                                    )
+                        except OSError as exc:
+                            fail(
+                                "mount_path_conflict",
+                                "cannot inspect destination %s: %s"
+                                % (destination, exc),
+                            )
+                else:
+                    if stat.S_ISLNK(st.st_mode):
+                        fail(
+                            "mount_path_conflict",
+                            "destination contains a symlink component: %s"
+                            % destination,
+                        )
+                    if not stat.S_ISDIR(st.st_mode):
+                        fail(
+                            "mount_path_conflict",
+                            "destination contains a non-directory component: %s"
+                            % destination,
+                        )
+                    try:
+                        next_fd = os.open(part, flags, dir_fd=fd)
+                    except OSError as exc:
+                        fail(
+                            "mount_path_conflict",
+                            "cannot open destination component safely: %s (%s)"
+                            % (destination, exc),
+                        )
+                    if last:
+                        try:
+                            with os.scandir(next_fd) as entries:
+                                if next(entries, None) is not None:
+                                    fail(
+                                        "mount_path_conflict",
+                                        "destination exists and is not empty: %s"
+                                        % destination,
+                                    )
+                        except OSError as exc:
+                            fail(
+                                "mount_path_conflict",
+                                "cannot inspect destination %s: %s"
+                                % (destination, exc),
+                            )
+                os.close(fd)
+                fd = next_fd
+        finally:
+            os.close(fd)
+finally:
+    os.close(root_fd)
+PYDATAPREP
+}
+
 load_run_spec() {
     RUN_ARGV=()
     RUN_ENV=()
@@ -3024,18 +3230,22 @@ apptainer_run() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
-    local ENV_ARGS=()
-    build_run_env_args
-    local ITEM
-    for ITEM in "${RUN_ENV_ARGS[@]}"; do
-        ENV_ARGS+=(--env "$ITEM")
-    done
-    local USER_CMD_ENV=(
-        env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
-        -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTFUID -u FAKEROOTFGID -u FAKEROOTSUID -u FAKEROOTSGID -u FAKEROOTDONTTRYCHOWN
-        -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE
-        -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
-    )
+    # Pass the explicit headless environment through the command wrapper
+    # instead of Apptainer --cleanenv/--env APPTAINERENV_ translation, which
+    # refuses HOME/PATH overrides and can drop user variables.  This preserves
+    # runtime-injected (e.g. GPU) container environment while stripping stale
+    # fakeroot state.
+    local USER_CMD_ENV=()
+    build_apptainer_user_cmd_env() {
+        build_run_env_args
+        USER_CMD_ENV=(
+            env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
+            -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTFUID -u FAKEROOTFGID -u FAKEROOTSUID -u FAKEROOTSGID -u FAKEROOTDONTTRYCHOWN
+            -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE
+            -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+            ${RUN_ENV_ARGS[@]+"${RUN_ENV_ARGS[@]}"}
+        )
+    }
     local BASE
     if [ "$V2_ENV" = 1 ]; then
         if [ "$ROOT_MODE" = clean ]; then
@@ -3054,7 +3264,11 @@ apptainer_run() {
             if declare -F load_data_mounts >/dev/null 2>&1; then
                 load_data_mounts
             fi
+            # Clean SIFs stay immutable: --writable-tmpfs selects Apptainer's
+            # overlay layer, which creates missing bind destinations inside the
+            # disposable overlay without touching the base image.
             load_run_spec
+            build_apptainer_user_cmd_env
             local RUNTIME_DIR="$STATE/runtime"
             mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
             cd /
@@ -3070,7 +3284,7 @@ apptainer_run() {
                 ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-                "${ENV_ARGS[@]}" "$BASE" "${RUN_ARGV[@]}"
+                "$BASE" "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
         else
             [ -d "$SANDBOX" ] && [ ! -L "$SANDBOX" ] || { echo 'Missing sandbox template.' >&2; exit 1; }
             [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || { echo 'Missing writable sandbox.' >&2; exit 1; }
@@ -3082,7 +3296,11 @@ apptainer_run() {
             if declare -F load_data_mounts >/dev/null 2>&1; then
                 load_data_mounts
             fi
+            if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
+                prepare_data_mount_destinations "$WRITABLE_SANDBOX"
+            fi
             load_run_spec
+            build_apptainer_user_cmd_env
             cd /
             exec 5>&- 6>&- 7>&- 8>&-
             exec apptainer exec --fakeroot --writable --containall --cleanenv \
@@ -3094,7 +3312,7 @@ apptainer_run() {
                 ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-                "${ENV_ARGS[@]}" "$WRITABLE_SANDBOX" \
+                "$WRITABLE_SANDBOX" \
                 "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
         fi
     else
@@ -3104,7 +3322,11 @@ apptainer_run() {
         if declare -F load_data_mounts >/dev/null 2>&1; then
             load_data_mounts
         fi
+        if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
+            prepare_data_mount_destinations "$SANDBOX"
+        fi
         load_run_spec
+        build_apptainer_user_cmd_env
         cd /
         exec 5>&- 6>&- 7>&- 8>&-
         exec apptainer exec --fakeroot --writable --containall --cleanenv \
@@ -3116,8 +3338,7 @@ apptainer_run() {
             ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
             ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
             ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-            "${ENV_ARGS[@]}" "$SANDBOX" \
-            "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
+            "$SANDBOX" "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
     fi
 }
 
@@ -3291,6 +3512,7 @@ apptainer_start() {
     fi
     workspace_start_mounts
     load_data_mounts
+    prepare_data_mount_destinations "$SANDBOX"
     # Start from a directory that exists on this node: an inherited batch CWD
     # may be a path that is absent on the compute node, which makes Apptainer
     # warn and fall back to '/'.  The bind set and instance-start arguments are
@@ -4943,6 +5165,10 @@ v2_ensure_manifest() {
 v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+    local DEFER_WRITABLE=0
+    if [ "${COMPUTEMCP_DEFER_APPTAINER_WRITABLE:-0}" = 1 ] && [ "${RUN_MODE:-}" = headless ]; then
+        DEFER_WRITABLE=1
+    fi
     # Serialize every writable-sandbox and persistent-home mutation (prepare,
     # configure/update and build) against a live job using the same private or
     # shared sandbox.  Take the writable lock BEFORE creating or chmodding the
@@ -4952,10 +5178,16 @@ v2_fakeroot_prepare() {
     # but share the generation, so generation contention must not leave a
     # fresh home behind either.  A job that already owns the writable lock
     # exports COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited
-    # descriptor open.
-    v2_lock_writable
-    v2_lock_generation
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    # descriptor open.  Headless data jobs defer writable-sandbox mutation to
+    # the compute node after the activation gate; login prepare only verifies
+    # or builds the immutable generation template.
+    if [ "$DEFER_WRITABLE" = 1 ]; then
+        v2_lock_generation
+    else
+        v2_lock_writable
+        v2_lock_generation
+        ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    fi
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"
     if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
@@ -5027,6 +5259,11 @@ v2_fakeroot_prepare() {
     else
         echo "Refusing symlink/invalid generation directory: $IMAGE_DIR" >&2
         exit 1
+    fi
+    if [ "$DEFER_WRITABLE" = 1 ]; then
+        # Immutable template is verified/built; the compute node configures the
+        # shared writable sandbox only after the activation gate.
+        return 0
     fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$WRITABLE_PARENT" 700 || exit 2
@@ -5214,6 +5451,8 @@ v2_clean_start() {
     fi
     workspace_start_mounts
     load_data_mounts
+    # Clean SIFs are immutable; --writable-tmpfs selects the overlay layer,
+    # which creates missing bind destinations inside the disposable overlay.
     cd /
     APPTAINERENV_COMPUTEMCP_CONTAINER_PORT="$CONTAINER_PORT" \
     APPTAINERENV_COMPUTEMCP_RUNTIME_DIR=/computemcp-runtime \
@@ -5296,6 +5535,7 @@ v2_fakeroot_start() {
     fi
     workspace_start_mounts
     load_data_mounts
+    prepare_data_mount_destinations "$WRITABLE_SANDBOX"
     # Keep the parent's writable-sandbox descriptor (6) open until the detached
     # holder inherits it; close it only in the apptainer child so the instance
     # does not inherit the lock itself.  Also strip the caller's job lock (7)

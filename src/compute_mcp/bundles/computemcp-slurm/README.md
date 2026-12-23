@@ -323,16 +323,26 @@ requests with no data selection have no plan file and keep the baseline
 startup path. For a data-enabled Docker interactive job with
 `build-location = login`, the login-side `prepare` stage builds only the
 derived image (`prepare-run`) and defers container creation and data mounts to
-the compute node after the activation gate in `computemcp-job.sh`.
-`COMPUTEMCP_DEPLOYMENT_GENERATION` and `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT`
-are validated and carried through the per-job settings file when present.
-Jobs without a data selection keep the existing login-side container build
-and configure behavior.
+the compute node after the activation gate in `computemcp-job.sh`. A
+data-enabled headless Apptainer fakeroot job similarly defers writable-sandbox
+and host-home mutation on login: the trusted helper marks the login-side
+prepare with `COMPUTEMCP_DEFER_APPTAINER_WRITABLE=1`, and the helper verifies or
+builds only the immutable generation template/manifest under the generation
+lock. The compute node configures the shared writable sandbox and home after
+the activation gate; login submission therefore does not contend with a live
+interactive job holding that writable-sandbox lock. Non-data jobs and
+non-headless data jobs keep the existing login-side writable lock and
+configure behavior. `COMPUTEMCP_DEPLOYMENT_GENERATION` and
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` are validated and carried through the
+per-job settings file when present.
 
 **Compute-node activation protocol.** `computemcp-job.sh` checks for
-`<job_state_dir>/data-plan.json` after state/lock setup and before any
-container runtime build, start, headless run or user command. When the file is
-present it calls the fixed internal `computemcp-container.sh data-gate` action
+`<job_state_dir>/data-plan.json` after per-job state/job-run lock setup and
+before the writable-sandbox lock, any container runtime build, start, headless
+run or user command. Queued data jobs therefore fail closed or wait for their
+activation decision without first contending for an unrelated writer's
+writable-sandbox lock. When the file is present it calls the fixed internal
+`computemcp-container.sh data-gate` action
 with the managed job state path as its only state argument; the action is
 dispatched before any runtime prerequisite and rejects a wrong argument count,
 a state directory outside `<storage-root>/<target>/state/jobs/<job_id>`, a
@@ -398,7 +408,14 @@ sandbox fails closed with `mount_path_conflict`. Docker images are inspected
 with a bounded `docker run --rm --network none --entrypoint /bin/sh` check;
 Apptainer sandbox trees are checked directly and clean SIFs with a bounded
 `apptainer exec` check. The helper never auto-relocates a conflicting
-destination.
+destination. After validation, a writable Apptainer sandbox (`--writable`,
+which uses Apptainer's default layer without an overlay) gets only missing
+empty mountpoint directories created (including missing parents) through
+directory file descriptors with `O_NOFOLLOW`; existing empty directories are
+accepted and existing non-empty directories, files and symlinks remain
+`mount_path_conflict`. Immutable clean SIFs are never modified: `--writable-tmpfs`
+selects Apptainer's disposable overlay, which creates missing bind destinations
+inside the overlay.
 
 The runtime argv is built as arrays, preserving spaces in paths without shell
 splitting or `eval`:
@@ -419,9 +436,14 @@ headless runs keep `--no-mount "home,cwd,hostfs,bind-paths"` and `--cleanenv`
 where present; inherited `APPTAINER_BIND`, `APPTAINER_BINDPATH`,
 `SINGULARITY_BIND` and `SINGULARITY_BINDPATH` are stripped before any
 Apptainer invocation, while required home, GPU, `/run`, `/tmp` and runtime
-mounts stay in place. No `nosymfollow` option or extra bind environment is
-added; ordinary symlinks inside the dataset keep their container-visible
-semantics.
+mounts stay in place. Headless Apptainer runs load the validated run spec
+before building the environment and pass `HOME`, `PATH`, `CUDA_VISIBLE_DEVICES`
+and all user `run.env` entries (for example `STATUS_FILE` and `STATUS_TOKEN`)
+through the in-container `env -u ... KEY=VALUE ...` command wrapper instead of
+Apptainer `--env`/`APPTAINERENV_` translation; this preserves explicit
+variables under `--cleanenv` and avoids Apptainer's refused `HOME`/`PATH`
+override warnings. No `nosymfollow` option or extra bind environment is added;
+ordinary symlinks inside the dataset keep their container-visible semantics.
 
 **Headless working directory.** `computemcp-container.sh run` accepts a
 headless `cwd` equal to or beneath `/home/<container_user>`,
@@ -512,6 +534,9 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   generation, build, configure or writable/home writes (honoring an inherited
   `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
   with a busy message and leaves writable, home and template files unchanged.
+  For a headless data job the login-side `prepare` acquires only the generation
+  lock and verifies/builds the immutable template; the writable copy and host
+  home are configured on the compute node after the activation gate.
   Direct v2 starts have no outer job process, so `container.sh start` spawns a
   detached lock holder that inherits the open lock descriptor, records its pid
   in `state/writable-lock.holder.pid`, and keeps the lock for the container
