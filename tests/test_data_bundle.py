@@ -694,6 +694,14 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
     assert prepare_calls[-1][1].get("defer_docker_container") is True
     assert prepare_calls[-1][1].get("defer_apptainer_writable") is True
 
+    managed_settings.pop("COMPUTEMCP_RUN_MODE", None)
+    observed.clear()
+    prepare_calls.clear()
+    (state_dir / "data-plan.json").unlink(missing_ok=True)
+    result = submit(_wire_mounts())
+    assert result["status"] == "ok"
+    assert prepare_calls[-1][1].get("defer_apptainer_writable") is True
+
     managed_settings["COMPUTEMCP_ROOT_MODE"] = "clean"
     observed.clear()
     prepare_calls.clear()
@@ -734,14 +742,14 @@ def test_defer_apptainer_writable_prepare_condition():
     data_mounts = _wire_mounts()
     settings = {
         "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
-        "COMPUTEMCP_RUN_MODE": "headless",
         "COMPUTEMCP_ROOT_MODE": "fakeroot",
     }
     assert helper._defer_apptainer_writable_prepare(settings, data_mounts) is True
+    headless = dict(settings, COMPUTEMCP_RUN_MODE="headless")
+    assert helper._defer_apptainer_writable_prepare(headless, data_mounts) is True
     assert helper._defer_apptainer_writable_prepare(settings, None) is False
     for overrides in (
         {"COMPUTEMCP_CONTAINER_RUNTIME": "docker"},
-        {"COMPUTEMCP_RUN_MODE": None},
         {"COMPUTEMCP_ROOT_MODE": "clean"},
         {"COMPUTEMCP_ROOT_MODE": None},
     ):

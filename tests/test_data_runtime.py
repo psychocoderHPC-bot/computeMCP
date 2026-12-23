@@ -735,6 +735,8 @@ def test_job_gate_exports_plan_to_headless_container(tmp_path):
     lines = log.read_text(encoding="utf-8").splitlines()
     assert f"prepare-run|{plan_path}" in lines
     assert f"run|{plan_path}" in lines
+    assert f"stop|{plan_path}" in lines
+    assert lines.index(f"run|{plan_path}") < lines.index(f"stop|{plan_path}")
     assert json.loads((state / "result.json").read_text(encoding="utf-8"))[
         "exit_code"
     ] == 0
@@ -823,6 +825,34 @@ def test_job_gate_fails_before_writable_sandbox_lock_contention(tmp_path):
     assert "data_source_missing" in result.stderr
     assert "Writable sandbox" not in result.stderr
     assert not log.exists()
+
+
+def test_job_gate_interactive_data_configures_compute_writable_sandbox(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    writable = tmp_path / "writable-sandbox"
+    plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+    result, state, request, log = _run_job_with_writer(
+        tmp_path,
+        plan,
+        make_decision=lambda request: _decision_for(request),
+        extra_env={
+            "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        },
+    )
+    assert result.returncode != 0  # stub publishes no container port
+    assert "data activation gate failed" not in result.stderr
+    assert request.exists()
+    lines = log.read_text(encoding="utf-8").splitlines()
+    plan_path = str(state / "data-plan.json")
+    configure_line = f"configure|{plan_path}"
+    start_line = f"start|{plan_path}"
+    assert configure_line in lines, (lines, result.stderr)
+    assert start_line in lines, (lines, result.stderr)
+    assert lines.index(configure_line) < lines.index(start_line)
 
 
 _HELPER_CACHE: dict[str, object] = {}
@@ -1934,6 +1964,303 @@ def test_apptainer_writable_destination_prep_rejects_symlink_ancestor(tmp_path):
         for entry in _runtime_log(log)
         if entry["argv"] and entry["argv"][0] == "exec"
     ]
+
+
+def _make_apptainer_headless_sandbox(root: Path) -> Path:
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    return sandbox
+
+
+def test_apptainer_data_mount_dirs_cleanup_on_stop_and_between_jobs(tmp_path):
+    source_one = tmp_path / "source-one"
+    source_two = tmp_path / "source-two"
+    source_three = tmp_path / "source-three"
+    for source in (source_one, source_two, source_three):
+        source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    preexisting = sandbox / "srv"
+    preexisting.mkdir(parents=True)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+
+    plan_one = _write_plan(
+        tmp_path / "plan-one.json",
+        _plan(_mount(1, source_one, "/srv/job-one/input", "ro")),
+    )
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_one),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created_one = sandbox / "srv" / "job-one" / "input"
+    assert created_one.is_dir()
+    assert sidecar.is_file() and not sidecar.is_symlink()
+    assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert not created_one.exists()
+    assert not (sandbox / "srv" / "job-one").exists()
+    assert preexisting.is_dir()
+    assert not sidecar.exists()
+    stop_again = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_again.returncode == 0, stop_again.stderr
+
+    plan_two = _write_plan(
+        tmp_path / "plan-two.json",
+        _plan(_mount(1, source_two, "/mnt/job-two/output", "rw")),
+    )
+    env["COMPUTEMCP_DATA_PLAN_FILE"] = str(plan_two)
+    run_two = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_two.returncode == 0, run_two.stderr
+    created_two = sandbox / "mnt" / "job-two" / "output"
+    assert created_two.is_dir()
+    assert not created_one.exists()
+    stop_two = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_two.returncode == 0, stop_two.stderr
+    assert not created_two.exists()
+    assert not (sandbox / "mnt").exists()
+
+    plan_three = _write_plan(
+        tmp_path / "plan-three.json",
+        _plan(_mount(1, source_three, "/data/job-three/input", "ro")),
+    )
+    env["COMPUTEMCP_DATA_PLAN_FILE"] = str(plan_three)
+    crashed = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert crashed.returncode == 0, crashed.stderr
+    created_three = sandbox / "data" / "job-three" / "input"
+    assert created_three.is_dir()
+    assert sidecar.exists()
+    # A later job with an empty selection must clean stale tracked dirs at start.
+    env.pop("COMPUTEMCP_DATA_PLAN_FILE", None)
+    empty_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert empty_run.returncode == 0, empty_run.stderr
+    assert not created_three.exists()
+    assert not (sandbox / "data").exists()
+    assert not sidecar.exists()
+    stop_empty = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_empty.returncode == 0, stop_empty.stderr
+
+
+def test_apptainer_data_mount_cleanup_preserves_content_and_rejects_tamper(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/nonempty/input", "ro")),
+    )
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    created = sandbox / "srv" / "nonempty" / "input"
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    (created / "keep.txt").write_text("persist\n", encoding="utf-8")
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert (created / "keep.txt").read_text(encoding="utf-8") == "persist\n"
+    assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
+
+    # A tracked component replaced by a symlink is never followed or removed.
+    sym_root = tmp_path / "symlink-case"
+    sym_env = _apptainer_env(sym_root, tmp_path / "sym.log")
+    sym_sandbox = _make_apptainer_headless_sandbox(sym_root)
+    sym_state = Path(sym_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(sym_state, "/home/ubuntu")
+    sym_plan = _write_plan(
+        sym_root / "plan.json",
+        _plan(_mount(1, source, "/srv/linkcase/input", "ro")),
+    )
+    outside = sym_root / "outside"
+    outside.mkdir()
+    sym_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sym_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(sym_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    sym_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=sym_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert sym_run.returncode == 0, sym_run.stderr
+    sym_created = sym_sandbox / "srv" / "linkcase" / "input"
+    sym_created.rmdir()
+    sym_created.symlink_to(outside, target_is_directory=True)
+    sym_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=sym_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert sym_stop.returncode == 0, sym_stop.stderr
+    assert sym_created.is_symlink()
+    assert list(outside.iterdir()) == []
+    assert not Path(str(sym_sandbox) + ".data-mount-dirs.json").exists()
+
+    # A symlinked tracking file is rejected fail-closed and never followed.
+    tamper_root = tmp_path / "tamper-case"
+    tamper_env = _apptainer_env(tamper_root, tmp_path / "tamper.log")
+    tamper_sandbox = _make_apptainer_headless_sandbox(tamper_root)
+    tamper_state = Path(tamper_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(tamper_state, "/home/ubuntu")
+    tamper_plan = _write_plan(
+        tamper_root / "plan.json",
+        _plan(_mount(1, source, "/srv/tamper/input", "ro")),
+    )
+    tamper_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(tamper_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(tamper_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    tamper_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=tamper_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert tamper_run.returncode == 0, tamper_run.stderr
+    tamper_created = tamper_sandbox / "srv" / "tamper" / "input"
+    tamper_sidecar = Path(str(tamper_sandbox) + ".data-mount-dirs.json")
+    outside_file = tamper_root / "sidecar-target.json"
+    outside_file.write_text("untouched\n", encoding="utf-8")
+    tamper_sidecar.unlink()
+    tamper_sidecar.symlink_to(outside_file)
+    tamper_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=tamper_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert tamper_stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in tamper_stop.stderr
+    assert outside_file.read_text(encoding="utf-8") == "untouched\n"
+    assert tamper_created.is_dir()
+    assert tamper_sidecar.is_symlink()
+
+
+def test_apptainer_start_failure_removes_created_mount_destinations(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/job/input", "ro")),
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert any(
+        entry["argv"][:2] == ["instance", "start"]
+        for entry in _runtime_log(log)
+    )
+    assert not (sandbox / "srv").exists()
+    assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
 
 
 def test_apptainer_sandbox_destination_conflict_rejected(tmp_path):

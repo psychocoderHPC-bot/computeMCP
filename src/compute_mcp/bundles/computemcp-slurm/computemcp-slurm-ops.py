@@ -5882,17 +5882,16 @@ def _provision_path_for_child():
 
 
 def _defer_apptainer_writable_prepare(settings, data_mounts):
-    """True for login-side prepare of a headless Apptainer data job.
+    """True for login-side prepare of any Apptainer data job.
 
-    Such a job may be queued while another job holds the persistent writable
-    sandbox lock.  Only the immutable template is verified/built on login; the
-    compute node configures the shared writable sandbox after the activation
-    gate.
+    Interactive private/shared and headless jobs may be queued while another
+    job holds the persistent writable sandbox lock.  Only the immutable
+    template is verified/built on login; the compute node configures the shared
+    writable sandbox and host home after the activation gate.
     """
     return (
         data_mounts is not None
         and settings.get("COMPUTEMCP_CONTAINER_RUNTIME") == "apptainer"
-        and settings.get("COMPUTEMCP_RUN_MODE") == "headless"
         and settings.get("COMPUTEMCP_ROOT_MODE") == "fakeroot"
     )
 

@@ -219,9 +219,11 @@ cleanup() {
     fi
     if [ "$STARTED" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop || true
-    elif [ "${HEADLESS_STARTED:-0}" = 1 ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+    elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
-        rm -f "$STATE/headless.cid" 2>/dev/null || true
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+            rm -f "$STATE/headless.cid" 2>/dev/null || true
+        fi
     fi
     rm -f "$STATE/container.port" "$STATE/container.endpoint" \
         "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
@@ -352,6 +354,7 @@ print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COM
     docker container inspect "$NAME" >/dev/null 2>&1
 }
 
+COMPUTE_RUNTIME_CONFIGURED=0
 # Compute-node build.  When the gateway configures ``build-location = compute``
 # (an architecture-mismatched partition, e.g. an ARM partition whose login nodes
 # are x86-64), the login node skipped the build and this batch script -- which
@@ -366,6 +369,7 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
         if ! docker_container_exists; then
             echo "Docker container missing; building and creating it on the compute node (build-location = compute)." >&2
             bash "$CONTAINER_SCRIPT" build
+            COMPUTE_RUNTIME_CONFIGURED=1
         fi
     else
         BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
@@ -378,11 +382,29 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
             # container script's build action ends in configure for both runtimes),
             # so the SSH key from the settings file is installed here too.
             bash "$CONTAINER_SCRIPT" build
+            COMPUTE_RUNTIME_CONFIGURED=1
         elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
             echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
             bash "$CONTAINER_SCRIPT" configure
+            COMPUTE_RUNTIME_CONFIGURED=1
         fi
     fi
+fi
+
+# Data-enabled interactive Apptainer jobs defer writable-sandbox and host-home
+# preparation on login to the compute node after the activation gate.  Prepare
+# the private/shared writable copy here while the inherited writable-sandbox
+# lock is held and before start mounts data or runs the container.  Headless
+# jobs prepare the same state through prepare-run in the branch below.
+if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
+    && [ "${COMPUTE_RUNTIME_CONFIGURED:-0}" != 1 ] \
+    && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] \
+    && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] \
+    && [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] \
+    && [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] \
+    && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ]; then
+    echo "Preparing Apptainer writable sandbox and home on the compute node after the data activation gate." >&2
+    bash "$CONTAINER_SCRIPT" configure
 fi
 
 # Headless one-shot execution: no sshd, no relay, no ready marker.  The
@@ -504,6 +526,9 @@ PYHEARTBEAT
             HEADLESS_RC=$?
             HEADLESS_CHILD_PID=""
             HEADLESS_STARTED=0
+            if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
+                bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
+            fi
         fi
         if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
             kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true

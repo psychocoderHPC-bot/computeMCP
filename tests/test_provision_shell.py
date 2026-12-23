@@ -9009,6 +9009,57 @@ def test_headless_data_prepare_defers_apptainer_writable_mutation(
         refused = _run_provision(
             refused_env, workdir, "prepare", "v2defer-refused"
         )
+
+        interactive_env = dict(env)
+        interactive_env.pop("COMPUTEMCP_RUN_MODE", None)
+        interactive_env.pop("COMPUTEMCP_RUN_PAYLOAD", None)
+        interactive_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-interactive",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-interactive",
+                "COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1",
+            }
+        )
+        interactive = _run_provision(
+            interactive_env, workdir, "prepare", "v2defer-interactive"
+        )
+        assert interactive.returncode == 0, interactive.stderr
+        assert (
+            _job_dir(storage, system, "v2defer-interactive")
+            / f"srun-{system}.settings"
+        ).is_file()
+        interactive_home = (
+            home_base / "agents" / "alpaka" / "deferred-interactive"
+        )
+        assert not interactive_home.exists(), list(home_base.rglob("*"))
+        assert {
+            rel: (writable / rel).read_bytes() for rel in snapshot
+        } == snapshot
+
+        interactive_refused_env = dict(env)
+        interactive_refused_env.pop("COMPUTEMCP_RUN_MODE", None)
+        interactive_refused_env.pop("COMPUTEMCP_RUN_PAYLOAD", None)
+        interactive_refused_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-interactive-refused",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-interactive",
+            }
+        )
+        interactive_refused = _run_provision(
+            interactive_refused_env,
+            workdir,
+            "prepare",
+            "v2defer-interactive-refused",
+        )
     assert refused.returncode == 75, (refused.returncode, refused.stderr)
     assert "Writable sandbox" in refused.stderr and "busy" in refused.stderr
     assert not fresh_home.exists(), list(home_base.rglob("*"))
+    assert interactive_refused.returncode == 75, (
+        interactive_refused.returncode,
+        interactive_refused.stderr,
+    )
+    assert (
+        "Writable sandbox" in interactive_refused.stderr
+        and "busy" in interactive_refused.stderr
+    )
+    assert not interactive_home.exists(), list(home_base.rglob("*"))

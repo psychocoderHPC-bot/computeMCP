@@ -2952,23 +2952,289 @@ PYDATA_MOUNTS
     validate_data_mount_destinations
 }
 
+# Track and clean mountpoint directories created inside a writable Apptainer
+# sandbox.  Tracking uses a sibling container-owned file next to the sandbox
+# (same directory as the writable lock) so it is shared by every job reusing
+# that sandbox and stays invisible inside the container.  The file carries the
+# sandbox device/inode identity, is opened with O_NOFOLLOW and validated
+# (owner, mode, size, strict path syntax); stale entries left by a failed or
+# crashed job are cleaned before the next start/run and on stop.
+cleanup_data_mount_destinations() {
+    local SANDBOX_ROOT="${1:-}"
+    [ -n "$SANDBOX_ROOT" ] || return 0
+    python3 - "$SANDBOX_ROOT" "${SSH_USER:-}" <<'PYDATACLEAN'
+import json
+import os
+import re
+import stat
+import sys
+
+root, ssh_user = sys.argv[1], sys.argv[2]
+SIDECAR_SUFFIX = ".data-mount-dirs.json"
+MAX_TRACKING_BYTES = 262144
+MAX_TRACKED_PATHS = 1024
+PROTECTED = (
+    "/computemcp",
+    "/computemcp/workspace",
+    "/computemcp-identity",
+    "/computemcp-runtime",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/run",
+    "/tmp",
+    "/boot",
+    "/var",
+    "/opt",
+    "/root",
+)
+
+
+def fail(code, message):
+    sys.stderr.write(
+        "data mount cleanup failed [%s]: %s\n" % (code, message)
+    )
+    raise SystemExit(2)
+
+
+def overlaps(first, second):
+    if first == second:
+        return True
+    if first == "/":
+        return True
+    return first.startswith(second + "/") or second.startswith(first + "/")
+
+
+if (
+    not root
+    or not root.startswith("/")
+    or root == "/"
+    or root.endswith("/")
+    or "//" in root
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in root)
+    or any(part in ("", ".", "..") for part in root.split("/")[1:])
+):
+    fail("data_source_invalid", "invalid sandbox root")
+if ssh_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", ssh_user):
+    fail("state_invalid", "invalid container user for cleanup")
+
+sidecar = root + SIDECAR_SUFFIX
+try:
+    st = os.lstat(sidecar)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    fail("state_invalid", "cannot inspect tracking file: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    fail("state_invalid", "tracking file is not a regular non-symlink file")
+if st.st_uid != os.getuid():
+    fail("state_invalid", "tracking file is not owned by the container user")
+if stat.S_IMODE(st.st_mode) & 0o077:
+    fail("state_invalid", "tracking file permissions are too broad")
+if st.st_size <= 0 or st.st_size > MAX_TRACKING_BYTES:
+    fail("state_invalid", "tracking file size is invalid")
+try:
+    fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    fail("state_invalid", "cannot open tracking file safely: %s" % exc)
+try:
+    fst = os.fstat(fd)
+    if (
+        not stat.S_ISREG(fst.st_mode)
+        or fst.st_uid != os.getuid()
+        or stat.S_IMODE(fst.st_mode) & 0o077
+        or fst.st_size <= 0
+        or fst.st_size > MAX_TRACKING_BYTES
+    ):
+        fail("state_invalid", "tracking file changed during validation")
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_TRACKING_BYTES:
+            fail("state_invalid", "tracking file is too large")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+finally:
+    os.close(fd)
+try:
+    text = raw.decode("utf-8")
+    doc = json.loads(text)
+except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+    fail("state_invalid", "tracking file is not valid JSON: %s" % exc)
+if not isinstance(doc, dict) or set(doc) != {
+    "version",
+    "sandbox_dev",
+    "sandbox_ino",
+    "entries",
+}:
+    fail("state_invalid", "tracking file has an invalid shape")
+if doc.get("version") != 1:
+    fail("state_invalid", "tracking file has an unsupported version")
+dev = doc.get("sandbox_dev")
+ino = doc.get("sandbox_ino")
+if type(dev) is not int or type(ino) is not int:
+    fail("state_invalid", "tracking file has invalid sandbox identity")
+entries = doc.get("entries")
+if not isinstance(entries, list) or len(entries) > MAX_TRACKED_PATHS:
+    fail("state_invalid", "tracking file has an invalid entry list")
+clean_entries = []
+seen = set()
+for entry in entries:
+    if not isinstance(entry, dict) or set(entry) != {"path", "dev", "ino"}:
+        fail("state_invalid", "tracking file has an invalid entry")
+    rel = entry.get("path")
+    entry_dev = entry.get("dev")
+    entry_ino = entry.get("ino")
+    if type(entry_dev) is not int or type(entry_ino) is not int:
+        fail("state_invalid", "tracking file has an invalid entry identity")
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or len(rel.encode("utf-8")) > 1024
+        or rel.startswith("/")
+        or rel.endswith("/")
+        or "//" in rel
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel)
+    ):
+        fail("state_invalid", "tracking file contains an invalid path")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        fail("state_invalid", "tracking file contains an invalid path")
+    destination = "/" + rel
+    for protected in PROTECTED:
+        if overlaps(destination, protected):
+            fail(
+                "state_invalid",
+                "tracking file path overlaps protected container path %s"
+                % protected,
+            )
+    if ssh_user and overlaps(destination, "/home/" + ssh_user):
+        fail(
+            "state_invalid",
+            "tracking file path overlaps managed container home",
+        )
+    if rel not in seen:
+        seen.add(rel)
+        clean_entries.append((rel, entry_dev, entry_ino))
+
+
+def remove_sidecar():
+    try:
+        os.unlink(sidecar)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        fail("state_invalid", "cannot remove tracking file: %s" % exc)
+
+
+try:
+    root_stat = os.lstat(root)
+except FileNotFoundError:
+    # The sandbox itself is gone; discard its stale tracking state without
+    # touching anything.
+    remove_sidecar()
+    raise SystemExit(0)
+except OSError as exc:
+    fail("data_source_invalid", "sandbox root is inaccessible: %s" % exc)
+if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+    fail("data_source_invalid", "sandbox root is not a real directory")
+if root_stat.st_dev != dev or root_stat.st_ino != ino:
+    # Tracking belongs to a previous sandbox incarnation at the same path;
+    # never remove directories from the replacement sandbox.
+    remove_sidecar()
+    raise SystemExit(0)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+try:
+    root_fd = os.open(root, flags)
+except OSError as exc:
+    fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
+try:
+    ordered = sorted(
+        clean_entries,
+        key=lambda item: (item[0].count("/") + 1, len(item[0])),
+        reverse=True,
+    )
+    for rel, entry_dev, entry_ino in ordered:
+        parts = rel.split("/")
+        fd = os.dup(root_fd)
+        try:
+            usable = True
+            for component in parts[:-1]:
+                try:
+                    next_fd = os.open(component, flags, dir_fd=fd)
+                except OSError:
+                    usable = False
+                    break
+                os.close(fd)
+                fd = next_fd
+            if not usable:
+                continue
+            leaf = parts[-1]
+            try:
+                leaf_stat = os.lstat(leaf, dir_fd=fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISDIR(
+                leaf_stat.st_mode
+            ):
+                continue
+            if (
+                leaf_stat.st_dev != entry_dev
+                or leaf_stat.st_ino != entry_ino
+            ):
+                # The path was replaced since this directory was created;
+                # never remove a pre-existing or externally replaced dir.
+                continue
+            try:
+                os.rmdir(leaf, dir_fd=fd)
+            except OSError:
+                # Never remove non-empty directories or entries we do not own.
+                continue
+        finally:
+            os.close(fd)
+finally:
+    os.close(root_fd)
+remove_sidecar()
+PYDATACLEAN
+}
+
 # Prepare empty mountpoint directories inside a writable Apptainer sandbox.
 # Apptainer with --writable on a sandbox has no overlay/underlay layer and
 # refuses bind mounts whose destination is missing, so create only missing
 # empty directories (with their parents) after validation.  Traversal uses
 # directory file descriptors with O_NOFOLLOW; existing non-empty directories,
-# files and symlinks remain conflicts and are never modified.
+# files and symlinks remain conflicts and are never modified.  Every directory
+# created here is recorded in the shared tracking file and removed by
+# cleanup_data_mount_destinations when it is still empty; pre-existing
+# directories are never tracked or removed.
 prepare_data_mount_destinations() {
     local SANDBOX_ROOT="${1:-}"
     [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
     [ -n "$SANDBOX_ROOT" ] || return 0
     python3 - "$SANDBOX_ROOT" "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
+import json
 import os
 import stat
 import sys
 
 root = sys.argv[1]
 destinations = sys.argv[2:]
+SIDECAR_SUFFIX = ".data-mount-dirs.json"
+MAX_TRACKING_BYTES = 262144
 PROTECTED = (
     "/computemcp",
     "/computemcp/workspace",
@@ -3030,7 +3296,73 @@ try:
     root_fd = os.open(root, flags)
 except OSError as exc:
     fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
+root_fstat = os.fstat(root_fd)
+sidecar = root + SIDECAR_SUFFIX
+created_entries = []
+
+
+def write_tracking():
+    if not created_entries:
+        return
+    try:
+        existing = os.lstat(sidecar)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        fail("state_invalid", "cannot inspect tracking file: %s" % exc)
+    if existing is not None:
+        fail("state_invalid", "tracking file already exists: %s" % sidecar)
+    unique_entries = {}
+    for entry in created_entries:
+        unique_entries.setdefault(entry["path"], entry)
+    entries = [unique_entries[key] for key in sorted(unique_entries)]
+    payload = {
+        "version": 1,
+        "sandbox_dev": int(root_fstat.st_dev),
+        "sandbox_ino": int(root_fstat.st_ino),
+        "entries": entries,
+    }
+    data = (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        + "\n"
+    ).encode("utf-8")
+    if len(data) > MAX_TRACKING_BYTES:
+        fail("state_invalid", "tracking file would be too large")
+    tmp = "%s.tmp.%d" % (sidecar, os.getpid())
+    fd = None
+    try:
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, sidecar)
+    except OSError as exc:
+        fail("state_invalid", "cannot write tracking file: %s" % exc)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 try:
+    try:
+        os.lstat(sidecar)
+    except FileNotFoundError:
+        pass
+    else:
+        fail("state_invalid", "tracking file already exists: %s" % sidecar)
     for destination in destinations:
         if (
             not destination
@@ -3066,9 +3398,11 @@ try:
                     )
                 if st is None:
                     created = False
+                    created_stat = None
                     try:
                         os.mkdir(part, 0o755, dir_fd=fd)
                         created = True
+                        created_stat = os.lstat(part, dir_fd=fd)
                     except FileExistsError:
                         pass
                     except OSError as exc:
@@ -3076,6 +3410,14 @@ try:
                             "mount_path_conflict",
                             "cannot create destination %s: %s"
                             % (destination, exc),
+                        )
+                    if created and created_stat is not None:
+                        created_entries.append(
+                            {
+                                "path": "/".join(parts[: index + 1]),
+                                "dev": int(created_stat.st_dev),
+                                "ino": int(created_stat.st_ino),
+                            }
                         )
                     try:
                         next_fd = os.open(part, flags, dir_fd=fd)
@@ -3155,6 +3497,8 @@ try:
             os.close(fd)
 finally:
     os.close(root_fd)
+    if created_entries:
+        write_tracking()
 PYDATAPREP
 }
 
@@ -3293,6 +3637,9 @@ apptainer_run() {
             check_sandbox_arch "$WRITABLE_SANDBOX"
             verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
             check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
+            if declare -F cleanup_data_mount_destinations >/dev/null 2>&1; then
+                cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
+            fi
             if declare -F load_data_mounts >/dev/null 2>&1; then
                 load_data_mounts
             fi
@@ -3319,6 +3666,9 @@ apptainer_run() {
         [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
         check_sandbox_arch "$SANDBOX"
         check_sandbox_runtime_contract "$SANDBOX" || exit 1
+        if declare -F cleanup_data_mount_destinations >/dev/null 2>&1; then
+            cleanup_data_mount_destinations "$SANDBOX"
+        fi
         if declare -F load_data_mounts >/dev/null 2>&1; then
             load_data_mounts
         fi
@@ -3510,6 +3860,7 @@ apptainer_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    cleanup_data_mount_destinations "$SANDBOX"
     workspace_start_mounts
     load_data_mounts
     prepare_data_mount_destinations "$SANDBOX"
@@ -3518,7 +3869,7 @@ apptainer_start() {
     # warn and fall back to '/'.  The bind set and instance-start arguments are
     # unchanged; only the invoking cwd is normalized.
     cd /
-    apptainer instance start "${COMMON[@]}" \
+    if ! apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
         --bind "$HOST_HOME:/home/$SSH_USER" \
         --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
@@ -3527,10 +3878,14 @@ apptainer_start() {
         ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
         ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
-        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"; then
+        cleanup_data_mount_destinations "$SANDBOX" || true
+        exit 1
+    fi
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        cleanup_data_mount_destinations "$SANDBOX" || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -3594,13 +3949,24 @@ clean_start() {
 
 apptainer_stop() {
     # Absence is harmless; failure to list or stop must preserve endpoint state.
-    local INSTANCES
+    local INSTANCES CLEANUP_ROOT="" CLEANUP_RC=0
     INSTANCES="$(apptainer instance list)"
     if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
         apptainer instance stop "$NAME"
     fi
     rm -f "$STATE/container.endpoint" "$STATE/container.port"
+    if [ "${ROOT_MODE:-fakeroot}" != clean ]; then
+        if [ -n "${WRITABLE_SANDBOX:-}" ]; then
+            CLEANUP_ROOT="$WRITABLE_SANDBOX"
+        else
+            CLEANUP_ROOT="${SANDBOX:-}"
+        fi
+    fi
+    if [ -n "$CLEANUP_ROOT" ]; then
+        cleanup_data_mount_destinations "$CLEANUP_ROOT" || CLEANUP_RC=$?
+    fi
     stop_writable_lock_holder
+    return "$CLEANUP_RC"
 }
 
 apptainer_shell() {
@@ -5166,7 +5532,7 @@ v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
     local DEFER_WRITABLE=0
-    if [ "${COMPUTEMCP_DEFER_APPTAINER_WRITABLE:-0}" = 1 ] && [ "${RUN_MODE:-}" = headless ]; then
+    if [ "${COMPUTEMCP_DEFER_APPTAINER_WRITABLE:-0}" = 1 ]; then
         DEFER_WRITABLE=1
     fi
     # Serialize every writable-sandbox and persistent-home mutation (prepare,
@@ -5178,15 +5544,19 @@ v2_fakeroot_prepare() {
     # but share the generation, so generation contention must not leave a
     # fresh home behind either.  A job that already owns the writable lock
     # exports COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited
-    # descriptor open.  Headless data jobs defer writable-sandbox mutation to
-    # the compute node after the activation gate; login prepare only verifies
-    # or builds the immutable generation template.
+    # descriptor open.  Every data-selection Apptainer job (interactive
+    # private/shared and headless) defers writable-sandbox/home mutation to the
+    # compute node after the activation gate; login prepare only verifies or
+    # builds the immutable generation template.
     if [ "$DEFER_WRITABLE" = 1 ]; then
         v2_lock_generation
     else
         v2_lock_writable
         v2_lock_generation
         ensure_safe_dir "$HOST_HOME" 700 || exit 2
+        # Under the writable-sandbox lock, clean tracked mountpoint dirs left
+        # by a failed/crashed prior job before configuring this job.
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
     fi
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"
@@ -5262,7 +5632,7 @@ v2_fakeroot_prepare() {
     fi
     if [ "$DEFER_WRITABLE" = 1 ]; then
         # Immutable template is verified/built; the compute node configures the
-        # shared writable sandbox only after the activation gate.
+        # shared writable sandbox and host home only after the activation gate.
         return 0
     fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
@@ -5533,6 +5903,7 @@ v2_fakeroot_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
     workspace_start_mounts
     load_data_mounts
     prepare_data_mount_destinations "$WRITABLE_SANDBOX"
@@ -5542,7 +5913,7 @@ v2_fakeroot_start() {
     # and any generation lock (5) from the child.
     exec 5>&- 7>&-
     cd /
-    apptainer instance start "${COMMON[@]}" \
+    if ! apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
         --bind "$HOST_HOME:/home/$SSH_USER" \
         --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
@@ -5551,16 +5922,21 @@ v2_fakeroot_start() {
         ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
         ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
-        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-; then
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
+        exit 1
+    fi
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
         exit 1
     }
     if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
         if ! start_writable_lock_holder; then
             echo 'Failed to retain the writable sandbox lock for the running container.' >&2
             apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
             exit 1
         fi
     fi

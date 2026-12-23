@@ -323,16 +323,18 @@ requests with no data selection have no plan file and keep the baseline
 startup path. For a data-enabled Docker interactive job with
 `build-location = login`, the login-side `prepare` stage builds only the
 derived image (`prepare-run`) and defers container creation and data mounts to
-the compute node after the activation gate in `computemcp-job.sh`. A
-data-enabled headless Apptainer fakeroot job similarly defers writable-sandbox
-and host-home mutation on login: the trusted helper marks the login-side
-prepare with `COMPUTEMCP_DEFER_APPTAINER_WRITABLE=1`, and the helper verifies or
-builds only the immutable generation template/manifest under the generation
-lock. The compute node configures the shared writable sandbox and home after
-the activation gate; login submission therefore does not contend with a live
-interactive job holding that writable-sandbox lock. Non-data jobs and
-non-headless data jobs keep the existing login-side writable lock and
-configure behavior. `COMPUTEMCP_DEPLOYMENT_GENERATION` and
+the compute node after the activation gate in `computemcp-job.sh`. Every
+data-enabled Apptainer fakeroot job (interactive private/shared and headless)
+similarly defers writable-sandbox and host-home mutation on login: the trusted
+helper marks the login-side prepare with
+`COMPUTEMCP_DEFER_APPTAINER_WRITABLE=1`, and the helper verifies or builds only
+the immutable generation template/manifest under the generation lock. The
+compute node configures the private/shared writable sandbox, host home and
+authorized key after the activation gate and before `start` (interactive) or
+through `prepare-run` (headless); login submission therefore does not contend
+with a live job holding that writable-sandbox lock. Non-data jobs keep the
+existing login-side writable lock and configure behavior; clean root mode is
+unchanged (no writable sandbox). `COMPUTEMCP_DEPLOYMENT_GENERATION` and
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` are validated and carried through the
 per-job settings file when present.
 
@@ -413,9 +415,18 @@ which uses Apptainer's default layer without an overlay) gets only missing
 empty mountpoint directories created (including missing parents) through
 directory file descriptors with `O_NOFOLLOW`; existing empty directories are
 accepted and existing non-empty directories, files and symlinks remain
-`mount_path_conflict`. Immutable clean SIFs are never modified: `--writable-tmpfs`
-selects Apptainer's disposable overlay, which creates missing bind destinations
-inside the overlay.
+`mount_path_conflict`. Created directories are recorded in a container-owned
+sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) carrying
+the sandbox device/inode identity and per-entry directory device/inode plus
+strictly validated relative paths. Cleanup on `stop`, after a headless run,
+and before the next start/run removes tracked directories only while they are
+still empty and match the recorded sandbox/directory identity; pre-existing
+directories, non-empty directories, files and symlinks are never removed or
+followed, and stale entries left by a failed or crashed job are cleaned at the
+next start/run or stop. Invalid, tampered or symlinked tracking state fails
+closed. Immutable clean SIFs are never modified:
+`--writable-tmpfs` selects Apptainer's disposable overlay, which creates
+missing bind destinations inside the overlay.
 
 The runtime argv is built as arrays, preserving spaces in paths without shell
 splitting or `eval`:
@@ -534,9 +545,10 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   generation, build, configure or writable/home writes (honoring an inherited
   `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
   with a busy message and leaves writable, home and template files unchanged.
-  For a headless data job the login-side `prepare` acquires only the generation
-  lock and verifies/builds the immutable template; the writable copy and host
-  home are configured on the compute node after the activation gate.
+  For every Apptainer data job the login-side `prepare` acquires only the
+  generation lock and verifies/builds the immutable template; the writable
+  copy, host home and authorized key are configured on the compute node after
+  the activation gate and before start/run.
   Direct v2 starts have no outer job process, so `container.sh start` spawns a
   detached lock holder that inherits the open lock descriptor, records its pid
   in `state/writable-lock.holder.pid`, and keeps the lock for the container
