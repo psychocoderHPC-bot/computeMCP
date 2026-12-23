@@ -4894,13 +4894,20 @@ class SlurmDraftService:
             raise PolicyError("stale_draft", "draft revision has been modified")
         if "trust_status" in payload and render.get("trust_status") != payload.get("trust_status"):
             raise PolicyError("stale_draft", "draft revision has been modified")
-        if render.get("policy_revision") != record.get("policy_revision"):
+        latest_revision = str(record.get("latest_revision"))
+        is_latest_revision = str(rev.get("revision")) == latest_revision
+        if is_latest_revision and render.get("policy_revision") != record.get(
+            "policy_revision"
+        ):
             raise PolicyError("stale_draft", "draft revision policy binding mismatch")
         if (
             render.get("source_target") != record.get("source_target")
             or render.get("partition") != record.get("partition")
             or render.get("target_name") != record.get("name")
-            or render.get("source_revision") != record.get("source_revision")
+            or (
+                is_latest_revision
+                and render.get("source_revision") != record.get("source_revision")
+            )
         ):
             raise PolicyError("stale_draft", "draft revision binding mismatch")
         if "source_queue" in payload and render.get("source_queue") != record.get("source_queue"):
