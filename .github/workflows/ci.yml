@@ -249,6 +249,7 @@ jobs:
             tests/test_handshake.py \
             tests/test_host_keys.py \
             tests/test_inspect_binding_projection.py \
+            tests/test_live_conftest_filter.py \
             tests/test_live_stack_helpers.py \
             tests/test_managed_binding_helpers.py \
             tests/test_minimal_target_add.py \
