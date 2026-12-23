@@ -66,6 +66,10 @@ MAX_SFTP_SESSIONS = 8
 # subsystem outright, so retrying and redialing cannot help.
 _SFTP_OPEN_PROHIBITED = asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
 
+# Bound combined stdout+stderr for one exec invocation so a noisy command that
+# runs until its timeout cannot grow gateway memory without limit.
+EXEC_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+
 
 class HostKeyError(SSHError):
     pass
@@ -1436,18 +1440,60 @@ def _target_dial_signature(target: TargetConfig) -> tuple:
     )
 
 
+class _CommandOutputExceeded(Exception):
+    """The combined stdout+stderr of one exec exceeded its byte budget."""
+
+
+_PENDING_PROCESS_CLEANUPS: set[asyncio.Task] = set()
+
+
+async def _close_created_process_when_done(create_task: asyncio.Future) -> None:
+    try:
+        late_process = await create_task
+    except BaseException:
+        return
+    if late_process is not None:
+        await close_process(late_process)
+
+
+def _defer_process_cleanup(create_task: asyncio.Future) -> None:
+    """Close a process whose shielded create task finishes after caller exit."""
+    task = asyncio.ensure_future(_close_created_process_when_done(create_task))
+    _PENDING_PROCESS_CLEANUPS.add(task)
+    task.add_done_callback(_PENDING_PROCESS_CLEANUPS.discard)
+
+
+async def _claim_or_defer_created_process(create_task: asyncio.Future) -> None:
+    """Close a process left behind by a failed or timed-out creation."""
+    if not create_task.done():
+        _defer_process_cleanup(create_task)
+        return
+    if create_task.cancelled():
+        return
+    if create_task.exception() is not None:
+        return
+    late_process = create_task.result()
+    if late_process is not None:
+        await close_process(late_process)
+
+
 async def _collect_process_result(
-    process, stdin: bytes | None, command: str | None = None
+    process,
+    stdin: bytes | None,
+    command: str | None = None,
+    max_output_bytes: int = EXEC_MAX_OUTPUT_BYTES,
 ) -> asyncssh.SSHCompletedProcess:
-    """Feed stdin and collect output without disabling receive-window pausing.
+    """Feed stdin and collect bounded output without disabling window pauses.
 
     ``conn.run`` delegates to ``SSHClientProcess.communicate``, which sets
     ``_limit = 0`` so a noisy remote command can grow gateway memory without
-    backpressure.  Read through the bounded stream readers instead; the caller
-    owns timeout/cancellation and always cleans the process up.
+    backpressure.  Read through the bounded stream readers instead and enforce
+    a combined output budget; the caller owns timeout/cancellation and always
+    cleans the process up.
     """
     stdout = bytearray()
     stderr = bytearray()
+    total = 0
 
     async def _write_stdin() -> None:
         writer = getattr(process, "stdin", None)
@@ -1470,6 +1516,7 @@ async def _collect_process_result(
             return
 
     async def _read_into(reader, target: bytearray) -> None:
+        nonlocal total
         if reader is None:
             return
         while True:
@@ -1478,7 +1525,14 @@ async def _collect_process_result(
                 return
             if isinstance(chunk, str):
                 chunk = chunk.encode("utf-8", errors="replace")
+            remaining = max_output_bytes - total
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    target.extend(chunk[:remaining])
+                    total += remaining
+                raise _CommandOutputExceeded()
             target.extend(chunk)
+            total += len(chunk)
 
     tasks = [
         asyncio.ensure_future(_read_into(getattr(process, "stdout", None), stdout)),
@@ -2309,11 +2363,14 @@ class SSHBackend:
             full = f"cd {_shquote(_cd_operand(cwd))} && {full}"
         if isinstance(stdin, str):
             stdin = stdin.encode()
+        if timeout is not None and timeout <= 0:
+            raise SSHError("remote command timed out")
+        max_output = EXEC_MAX_OUTPUT_BYTES
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         process = None
-
-        async def _run_process() -> asyncssh.SSHCompletedProcess:
-            nonlocal process
-            process = await conn.create_process(
+        create_task = asyncio.ensure_future(
+            conn.create_process(
                 full,
                 encoding=None,
                 request_pty=False,
@@ -2321,12 +2378,32 @@ class SSHBackend:
                 stdout=asyncssh.PIPE,
                 stderr=asyncssh.PIPE,
             )
-            return await _collect_process_result(process, stdin, full)
-
+        )
         try:
-            return await asyncio.wait_for(_run_process(), timeout=timeout)
+            # Creation is shielded because asyncssh's create()/_open() path has
+            # no cancellation cleanup; timing out during channel open would
+            # leave an open session channel.  Wait for the process handle first
+            # and close any late result from _claim_or_defer_created_process.
+            process = await asyncio.wait_for(
+                asyncio.shield(create_task), timeout=timeout
+            )
+            if timeout is None:
+                remaining = None
+            else:
+                remaining = timeout - (loop.time() - started)
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+            return await asyncio.wait_for(
+                _collect_process_result(process, stdin, full, max_output),
+                timeout=remaining,
+            )
         except asyncio.TimeoutError as exc:
             raise SSHError("remote command timed out") from exc
+        except _CommandOutputExceeded as exc:
+            raise SSHError(
+                f"{self._conn_slot(conn)}remote command output exceeded "
+                f"{max_output} bytes"
+            ) from exc
         except asyncssh.Error as exc:
             # ChannelOpenError (a subclass of asyncssh.Error) means the remote
             # sshd refused a new session channel on this connection, typically
@@ -2344,6 +2421,8 @@ class SSHBackend:
         finally:
             if process is not None:
                 await close_process(process)
+            else:
+                await _claim_or_defer_created_process(create_task)
 
     @contextlib.asynccontextmanager
     async def process_session(

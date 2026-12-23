@@ -748,25 +748,36 @@ async def test_run_timeout_maps_to_ssherror_without_result():
     class HangingConn:
         def __init__(self) -> None:
             self.cancelled = False
+            self.create_calls = 0
+            self.release = asyncio.Event()
+            self.process = _CollectProcess(exit_status=None)
 
         async def create_process(self, *args, **kwargs):
+            self.create_calls += 1
             try:
-                await asyncio.Event().wait()
+                await self.release.wait()
             except asyncio.CancelledError:
                 self.cancelled = True
                 raise
+            return self.process
 
     conn = HangingConn()
     started = time.monotonic()
     with pytest.raises(SSHError) as excinfo:
         await SSHBackend().run(conn, "true", timeout=0.01)
     assert "remote command timed out" in str(excinfo.value)
-    assert conn.cancelled is True
+    assert conn.cancelled is False
     assert time.monotonic() - started < 1.0
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert conn.process.calls.count("kill") == 1
+    assert conn.process.calls.count("close") == 1
 
     zero = HangingConn()
     with pytest.raises(SSHError, match="remote command timed out"):
         await SSHBackend().run(zero, "true", timeout=0)
+    assert zero.create_calls == 0
+    assert zero.cancelled is False
 
 
 async def test_run_collects_output_and_feeds_stdin_via_create_process():
@@ -828,6 +839,57 @@ async def test_run_cancellation_kills_and_closes_remote_process():
     assert process.calls.count("kill") == 1
     assert process.calls.count("close") == 1
     assert process.calls.count("wait_closed") >= 1
+    assert process.stdin.closed is True
+
+
+async def test_run_timeout_during_channel_open_closes_late_process():
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    process = _CollectProcess(exit_status=None)
+    conn = _DelayedCreateConn(process)
+    with pytest.raises(SSHError, match="remote command timed out"):
+        await SSHBackend().run(conn, "true", timeout=0.01)
+
+    assert conn.started.is_set()
+    assert "close" not in process.calls
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+
+
+async def test_run_cancellation_during_channel_open_closes_late_process():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    process = _CollectProcess(exit_status=None)
+    conn = _DelayedCreateConn(process)
+    task = asyncio.create_task(SSHBackend().run(conn, "true"))
+    await asyncio.wait_for(conn.started.wait(), 1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert "close" not in process.calls
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+
+
+async def test_run_output_limit_kills_process_and_raises(monkeypatch):
+    from compute_mcp import ssh_backend
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    monkeypatch.setattr(ssh_backend, "EXEC_MAX_OUTPUT_BYTES", 5)
+    process = _CollectProcess(
+        stdout_chunks=[b"abcd"], stderr_chunks=[b"ef"], exit_status=None
+    )
+    conn = _RunCommandConn(process)
+    with pytest.raises(SSHError, match="output exceeded"):
+        await SSHBackend().run(conn, "noisy", timeout=1.0)
+
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
     assert process.stdin.closed is True
 
 
@@ -1115,6 +1177,30 @@ class _CollectProcess:
 
     async def wait_closed(self):
         self.calls.append("wait_closed")
+
+
+async def _drain_pending_process_cleanups():
+    from compute_mcp import ssh_backend
+
+    while True:
+        pending = list(ssh_backend._PENDING_PROCESS_CLEANUPS)
+        if not pending:
+            return
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+class _DelayedCreateConn:
+    def __init__(self, process):
+        self.process = process
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = []
+
+    async def create_process(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        self.started.set()
+        await self.release.wait()
+        return self.process
 
 
 class _RunCommandConn:
