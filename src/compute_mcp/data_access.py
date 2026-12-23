@@ -2416,6 +2416,7 @@ class DataAccessService:
             raise DataAccessError("data_source_invalid", "activation request is invalid", 422)
         with self._locked():
             existing = self._load_activation_locked(req.job_id)
+            now = self._now()
             if existing is not None:
                 if existing.request != req:
                     raise DataAccessError(
@@ -2423,12 +2424,16 @@ class DataAccessService:
                         "conflicting activation request for job",
                         409,
                     )
-                if self._now() >= existing.decision.expires_at:
+                if now >= existing.decision.expires_at:
                     raise DataAccessError(
                         "data_activation_timeout",
                         "activation decision has expired",
                         504,
                     )
+            has_current_authorization = (
+                plan is not None and client is not None
+            ) or authorized is not None
+            if existing is not None and not has_current_authorization:
                 return existing.decision.allowed, existing.decision
             if plan is not None and client is not None:
                 use_target = target if target is not None else req.target
@@ -2456,9 +2461,35 @@ class DataAccessService:
                     "activation authorization is required",
                     403,
                 )
-            return self._persist_activation_locked(
-                req, allowed=allowed, reason_code=reason
-            )
+            if existing is None:
+                return self._persist_activation_locked(
+                    req, allowed=allowed, reason_code=reason
+                )
+            if bool(existing.decision.allowed) == bool(allowed):
+                # Current authorization agrees with the persisted decision: keep
+                # the one-use decision byte-for-byte stable across retries.
+                return existing.decision.allowed, existing.decision
+            if existing.decision.allowed:
+                # Never replay a pre-revocation allowed decision. Replace it with
+                # a denial bound to the same request so retries fail closed.
+                decision = DataActivationDecision(
+                    job_id=req.job_id,
+                    deployment_generation=req.deployment_generation,
+                    nonce=req.nonce,
+                    plan_digest=req.plan_digest,
+                    allowed=False,
+                    reason_code=reason if reason is not None else "data_access_denied",
+                    issued_at=now,
+                    expires_at=now + ACTIVATION_WINDOW_SECONDS,
+                )
+                state = _ActivationState(
+                    job_id=req.job_id, request=req, decision=decision
+                )
+                path = self._activation / f"{req.job_id}.json"
+                self._write_doc_locked(path, state)
+                return False, decision
+            # A persisted denial is never upgraded to an allowed decision.
+            return False, existing.decision
 
     def issue_activation_decision(
         self,
