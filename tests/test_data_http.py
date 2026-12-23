@@ -2415,6 +2415,202 @@ async def test_symbolic_host_home_fails_closed_without_route_account_home(
         await close_gateway(gw, client)
 
 
+async def _open_symbolic_max_sessions_mux_route(
+    gw, monkeypatch, *, home_result: str | None
+):
+    from compute_mcp import bundle as bundle_module
+    from compute_mcp.config import SSHConfig
+    from compute_mcp.tunnel import TunnelManager
+
+    target = gw.config.targets["site"]
+    commands: list[str] = []
+    after_start: list[str] = []
+
+    class RouteConn:
+        def __init__(self) -> None:
+            self._closed = False
+            self.mux_started = False
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if self.mux_started:
+                after_start.append(command)
+                raise RuntimeError("MaxSessions=1 route already has mux")
+            if command == bundle_module.HOME_COMMAND:
+                if home_result is None:
+                    return SimpleNamespace(
+                        exit_status=1, stdout=b"", stderr=b"probe failed"
+                    )
+                return SimpleNamespace(
+                    exit_status=0,
+                    stdout=(home_result + "\n").encode(),
+                    stderr=b"",
+                )
+            return SimpleNamespace(exit_status=1, stdout=b"", stderr=b"")
+
+    conn = RouteConn()
+
+    class FakeMux:
+        def __init__(self, connection, helper_argv, **kwargs) -> None:
+            self.connection = connection
+            self.helper_argv = helper_argv
+
+        async def start(self) -> int:
+            conn.mux_started = True
+            return 3
+
+        def is_alive(self) -> bool:
+            return not conn.is_closed()
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_deploy(connection, target_, **kwargs):
+        return target_.bundle.deploy_dir
+
+    async def fake_manifest(connection, deploy_dir):
+        return None
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", FakeMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.read_deployed_manifest", fake_manifest
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "site", connection=conn, provision=False
+    )
+    return tunnel, commands, after_start
+
+
+async def test_symbolic_host_home_mux_route_serves_existing_grant_without_probe(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import gateway_data as gd
+
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        target = gw.config.targets["site"]
+        existing = gw._data_access().create_grant(
+            actor="admin",
+            target="site",
+            path="/project/input",
+            client="alice",
+            access="ro",
+        )
+        tunnel, commands, after_start = await _open_symbolic_max_sessions_mux_route(
+            gw, monkeypatch, home_result="/home/rosi"
+        )
+        assert tunnel.account_home == "/home/rosi"
+        assert after_start == []
+        assert commands[0] == "cd -P -- \"$HOME\" && pwd -P"
+        assert commands.count("cd -P -- \"$HOME\" && pwd -P") == 1
+        gw.runtimes["site"].tunnel = tunnel
+        assert gw.runtimes["site"].tunnel.account_home == "/home/rosi"
+
+        plan = SimpleNamespace(
+            principal="alice",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            workspace_scope=None,
+            workspace_mode=None,
+        )
+        assert (
+            "/home/rosi/computemcp-homes/rosi/home",
+            "rw",
+        ) in gd.other_binds_for_plan(gw, target, plan)
+
+        probes_before = len(transport.probe_calls)
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "symbolic-mux-existing-grant",
+                "data_handles": [existing.resource_id],
+            },
+        )
+        assert start.status == 200, await start.text()
+        assert len(transport.probe_calls) == probes_before == 0
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_symbolic_host_home_mux_route_unresolved_fails_closed(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessError
+
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        target = gw.config.targets["site"]
+        existing = gw._data_access().create_grant(
+            actor="admin",
+            target="site",
+            path="/project/input",
+            client="alice",
+            access="ro",
+        )
+        tunnel, commands, after_start = await _open_symbolic_max_sessions_mux_route(
+            gw, monkeypatch, home_result=None
+        )
+        assert tunnel.account_home is None
+        assert after_start == []
+        assert commands.count("cd -P -- \"$HOME\" && pwd -P") == 1
+        gw.runtimes["site"].tunnel = tunnel
+
+        plan = SimpleNamespace(
+            principal="alice",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            workspace_scope=None,
+            workspace_mode=None,
+        )
+        with pytest.raises(DataAccessError) as excinfo:
+            gd.other_binds_for_plan(gw, target, plan)
+        assert excinfo.value.code == "data_source_protected"
+
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "symbolic-mux-unresolved-grant",
+                "data_handles": [existing.resource_id],
+            },
+        )
+        assert start.status == 422, await start.text()
+        assert (await start.json())["code"] == "data_source_protected"
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_symbolic_host_home_activation_and_other_binds_use_route_home(
     tmp_path,
 ):

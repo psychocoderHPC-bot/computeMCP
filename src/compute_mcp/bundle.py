@@ -2265,12 +2265,17 @@ async def ensure_deployed(
     *,
     sftp_factory=None,
     run=None,
+    remote_home: str | None = None,
 ) -> str:
     """Deploy the bundle when needed; return the resolved remote directory.
 
     ``conn`` is the live route connection.  The SFTP subsystem is the fast path;
     a base64 stream over ``run`` is the fallback.  Marker presence is checked
     first so a repeat connect transfers nothing.
+
+    ``remote_home`` optionally supplies the already-resolved physical remote
+    account home so deployment does not run a second HOME probe on the same
+    connection (which matters on ``MaxSessions=1`` login routes).
     """
     bundle_cfg = target.bundle
     if bundle_cfg is None:
@@ -2278,7 +2283,6 @@ async def ensure_deployed(
     contents = load_bundle(bundle_cfg.source)
     run = run or _run
     configured_deploy = resolve_deploy_dir(target)
-    remote_home: str | None = None
 
     async def _resolve_root(value: str | None, label: str) -> str | None:
         nonlocal remote_home

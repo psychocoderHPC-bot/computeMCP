@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import shutil
 import socket
@@ -38,6 +39,7 @@ from compute_mcp.bundle import (
 )
 from compute_mcp.config import (
     BundleConfig,
+    ContainerConfig,
     SSHConfig,
     TargetConfig,
     TransportConfig,
@@ -502,6 +504,60 @@ async def test_mux_bootstrap_deploys_bundle_and_runs_real_helper_at_max_sessions
             relay.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(relay.wait_closed(), 5.0)
+
+
+async def test_mux_bootstrap_resolves_symbolic_host_home_before_helper_at_max_sessions_one(
+    tmp_path, monkeypatch
+):
+    """Symbolic host_home must resolve before the single mux session opens."""
+    client_key = tmp_path / "route_client_key"
+    asyncssh.generate_private_key("ssh-ed25519").write_private_key(
+        str(client_key)
+    )
+    tools = _write_tools(tmp_path)
+    deploy_dir = tmp_path / "deploy"
+    expected_home = str(tmp_path.resolve())
+    async with _mux_login(
+        tmp_path,
+        monkeypatch,
+        client_key=client_key,
+        deploy_dir=deploy_dir,
+        tools=tools,
+    ) as (state, mgr, target, alias, _server):
+        target = dataclasses.replace(
+            target,
+            container=ContainerConfig(
+                runtime="apptainer",
+                host_home="$HOME/computemcp-homes/rosi/home",
+            ),
+        )
+        tunnel = await asyncio.wait_for(
+            mgr.open_job_route(
+                target,
+                alias,
+                provision=False,
+                limits=MuxLimits(handshake_timeout=10.0),
+            ),
+            CONNECT_TIMEOUT,
+        )
+        try:
+            assert tunnel.is_alive()
+            assert tunnel.account_home == expected_home
+            commands = state["commands"]
+            assert commands.count(bundle_module.HOME_COMMAND) == 1
+            helper_index = next(
+                index
+                for index, command in enumerate(commands)
+                if "computemcp-mux.py" in command
+            )
+            assert (
+                commands.index(bundle_module.HOME_COMMAND) < helper_index
+            )
+            assert state["process_errors"] == []
+            assert state["max_active"] == 1
+        finally:
+            await asyncio.wait_for(tunnel.stop(), RUN_TIMEOUT)
+        assert await _wait_until(lambda: state["active"] == 0)
 
 
 # ---------------------------------------------------------------------------
