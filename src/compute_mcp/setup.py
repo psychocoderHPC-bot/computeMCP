@@ -4035,7 +4035,7 @@ def _render_preset_definition_lines(
 def _normalize_client_presets_for_setup(
     client_id: str,
     client_presets: Mapping[str, object] | None,
-    definitions: Mapping[str, object] | None,
+    known_aliases: Mapping[str, object],
 ) -> list[tuple[str, int]]:
     from . import presets as presets_module
     from .config import MAX_POLICY_COUNT
@@ -4046,6 +4046,8 @@ def _normalize_client_presets_for_setup(
         raise ConfigError("client_presets must be a mapping")
     if not client_presets:
         return []
+    if not isinstance(known_aliases, Mapping):
+        raise ConfigError("preset aliases must be a mapping")
 
     def _grant_like(value: object) -> bool:
         if isinstance(value, presets_module.PresetGrant):
@@ -4085,7 +4087,7 @@ def _normalize_client_presets_for_setup(
         if not isinstance(raw_alias, str) or not raw_alias:
             raise ConfigError("client preset alias must be a non-empty string")
         alias = validate_target_name(raw_alias)
-        if definitions is not None and alias not in definitions:
+        if alias not in known_aliases:
             raise ConfigError(
                 f"clients.{client_id}.presets.{alias} references unknown preset alias"
             )
@@ -4212,6 +4214,7 @@ def render_gateway_config(
     client_admin: bool = False,
     preset_definitions: Mapping[str, object] | None = None,
     client_presets: Mapping[str, object] | None = None,
+    included_preset_aliases: Sequence[str] | None = None,
     preset_example_target: str | None = None,
     preset_example_queue: str | None = None,
     preset_example_environment: str | None = None,
@@ -4234,8 +4237,14 @@ def render_gateway_config(
 
     Optional keyword-only ``preset_definitions`` and ``client_presets`` render
     strict config v2 ``[presets.<alias>]`` definitions and
-    ``[clients.<id>.presets.<alias>]`` grants for an existing validated config;
-    omitted or malformed input is never synthesized or dropped.  Default output
+    ``[clients.<id>.presets.<alias>]`` grants for an existing validated config.
+    Omitted definitions count as empty, so grants for aliases not known from
+    either ``preset_definitions`` or ``included_preset_aliases`` are rejected
+    like the loader.  ``included_preset_aliases`` lists aliases declared only
+    in include files: they satisfy grant validation without being rendered into
+    the entry file, and aliases also rendered via ``preset_definitions`` are
+    rejected as duplicate preset aliases.  Omitted or malformed input is never
+    synthesized or dropped.  Default output
     without active presets is unchanged and bootstrap never creates active
     preset aliases automatically.  The optional ``preset_example_*`` names
     anchor the commented preset and client discovery examples to a real
@@ -4265,11 +4274,34 @@ def render_gateway_config(
         preset_defs, raw_preset_tables = (
             _normalize_preset_definitions_for_setup(preset_definitions)
         )
+    included_aliases: set[str] = set()
+    if included_preset_aliases is not None:
+        if isinstance(included_preset_aliases, (str, bytes)) or not isinstance(
+            included_preset_aliases, Sequence
+        ):
+            raise ConfigError(
+                "included_preset_aliases must be a sequence of preset aliases"
+            )
+        for raw_alias in included_preset_aliases:
+            if not isinstance(raw_alias, str) or not raw_alias:
+                raise ConfigError(
+                    "included preset alias must be a non-empty string"
+                )
+            alias = validate_target_name(raw_alias)
+            if alias in preset_defs:
+                raise ConfigError(
+                    f"presets.{alias} is rendered in the entry config and cannot "
+                    "also be declared by an included file (duplicate preset alias)"
+                )
+            included_aliases.add(alias)
+    known_preset_aliases: dict[str, object] = dict(preset_defs)
+    for alias in included_aliases:
+        known_preset_aliases[alias] = None
     if client_presets is not None:
         preset_grants = _normalize_client_presets_for_setup(
             client_id,
             client_presets,
-            preset_defs if preset_definitions is not None else None,
+            known_preset_aliases,
         )
     lines = [
         "# computeMCP gateway configuration.",
@@ -4376,6 +4408,7 @@ def render_gateway_config(
             environment_name=preset_example_environment or "development",
             reserved_aliases=(
                 *preset_defs,
+                *sorted(included_aliases),
                 *(alias for alias, _max_jobs in preset_grants),
             ),
         )
