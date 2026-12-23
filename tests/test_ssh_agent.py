@@ -433,6 +433,13 @@ async def test_proxyjump_uses_each_hops_agent_settings(agent, tmp_path, monkeypa
                 f"[{LOCALHOST}]:{jump_port} ".encode() + jump_host_key.export_public_key()
             )
 
+            ssh_config = tmp_path / "ssh_config"
+            ssh_config.write_text(
+                f"Host jump\n  IdentityAgent {path}\n"
+                "Host route\n  IdentityAgent SSH_AUTH_SOCK\n"
+            )
+            ssh = SSHConfig(config=str(ssh_config))
+
             async def config(alias, ssh):
                 is_jump = alias == "jump"
                 return "\n".join(
@@ -448,12 +455,12 @@ async def test_proxyjump_uses_each_hops_agent_settings(agent, tmp_path, monkeypa
                 )
 
             monkeypatch.setattr("compute_mcp.tunnel._ssh_g", config)
-            route = await _resolve_route("route", SSHConfig())
+            route = await _resolve_route("route", ssh)
             jump = route["jumps"][0]
             assert jump["agent_path"] == path
             assert route["agent_path"] == "SSH_AUTH_SOCK"
             options = {
-                "prompter": None, "ssh": SSHConfig(), "name": "test", "fallback_user": "tester",
+                "prompter": None, "ssh": ssh, "name": "test", "fallback_user": "tester",
                 "agent_path": "SSH_AUTH_SOCK",
             }
             async with await _dial_hop(

@@ -227,6 +227,117 @@ async def test_resolve_route_default_os_user_defers_to_target_fallback(
     assert seen["username"] == "alice"
 
 
+async def test_resolve_route_host_patterns_are_case_insensitive(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host LOGIN\n"
+        "  HostName login.example\n"
+        "  IdentityAgent SSH_AUTH_SOCK\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="gateway",
+            port="22",
+            identityagent="SSH_AUTH_SOCK",
+        )
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["agent_path"] == "SSH_AUTH_SOCK"
+
+
+async def test_resolve_route_match_user_tracks_earlier_user_directive(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n"
+        "  HostName login.example\n"
+        "  User bob\n"
+        "Match user bob\n"
+        "  IdentityAgent SSH_AUTH_SOCK\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="bob",
+            port="22",
+            identityagent="SSH_AUTH_SOCK",
+        )
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["user"] == "bob"
+    assert info["agent_path"] == "SSH_AUTH_SOCK"
+
+
+async def test_resolve_route_match_exec_identity_agent_default_is_not_explicit(
+    tmp_path, monkeypatch
+):
+    """A conditional explicit default must not override the target agent."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        'Match exec "false"\n'
+        "  IdentityAgent SSH_AUTH_SOCK\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="gateway",
+            port="22",
+            identityagent="SSH_AUTH_SOCK",
+        )
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["agent_path"] is None
+
+
+async def test_resolve_route_relative_include_uses_config_directory(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config_dir = tmp_path / "config"
+    include_dir = config_dir / "included"
+    include_dir.mkdir(parents=True)
+    (include_dir / "10-login.conf").write_text(
+        "Host login\n"
+        "  HostName login.example\n"
+        "  IdentityAgent SSH_AUTH_SOCK\n"
+    )
+    config = config_dir / "ssh_config"
+    config.write_text("Include included/*.conf\n")
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="gateway",
+            port="22",
+            identityagent="SSH_AUTH_SOCK",
+        )
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["agent_path"] == "SSH_AUTH_SOCK"
+
+
 async def test_resolve_route_explicit_alias_user_wins_over_fallback(
     tmp_path, monkeypatch
 ):
@@ -322,6 +433,120 @@ async def test_resolve_route_explicit_local_user_is_preserved(
         fallback_user="alice",
     )
     assert seen["username"] == "gateway"
+
+
+async def test_resolve_route_implicit_identity_agent_defers_to_target(
+    tmp_path, monkeypatch
+):
+    """Stock ``ssh -G`` emits ``identityagent SSH_AUTH_SOCK`` without config."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text("Host login\n  HostName login.example\n")
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="gateway",
+            port="22",
+            identityagent="SSH_AUTH_SOCK",
+        )
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["agent_path"] is None
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+        agent_path="none",
+    )
+    assert seen["agent_path"] == "none"
+
+
+async def test_resolve_route_explicit_identity_agent_wins_over_target(
+    tmp_path, monkeypatch
+):
+    """An explicit alias ``IdentityAgent SSH_AUTH_SOCK`` must be preserved."""
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n"
+        "  HostName login.example\n"
+        "  IdentityAgent SSH_AUTH_SOCK\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="gateway",
+            port="22",
+            identityagent="SSH_AUTH_SOCK",
+        )
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["agent_path"] == "SSH_AUTH_SOCK"
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+        agent_path="none",
+    )
+    assert seen["agent_path"] == "SSH_AUTH_SOCK"
+
+
+async def test_resolve_route_explicit_identity_agent_none_is_preserved(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        "Host login\n"
+        "  HostName login.example\n"
+        "  IdentityAgent none\n"
+    )
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(
+            hostname="login.example",
+            user="gateway",
+            port="22",
+            identityagent="none",
+        )
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["agent_path"] == "none"
 
 
 async def test_proxy_jump_explicit_local_user_is_preserved(
