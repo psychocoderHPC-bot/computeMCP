@@ -1436,6 +1436,81 @@ def _target_dial_signature(target: TargetConfig) -> tuple:
     )
 
 
+async def _collect_process_result(
+    process, stdin: bytes | None, command: str | None = None
+) -> asyncssh.SSHCompletedProcess:
+    """Feed stdin and collect output without disabling receive-window pausing.
+
+    ``conn.run`` delegates to ``SSHClientProcess.communicate``, which sets
+    ``_limit = 0`` so a noisy remote command can grow gateway memory without
+    backpressure.  Read through the bounded stream readers instead; the caller
+    owns timeout/cancellation and always cleans the process up.
+    """
+    stdout = bytearray()
+    stderr = bytearray()
+
+    async def _write_stdin() -> None:
+        writer = getattr(process, "stdin", None)
+        if writer is None:
+            return
+        try:
+            if stdin:
+                writer.write(stdin)
+                drain = getattr(writer, "drain", None)
+                if callable(drain):
+                    await drain()
+            write_eof = getattr(writer, "write_eof", None)
+            if callable(write_eof):
+                write_eof()
+            else:
+                close = getattr(writer, "close", None)
+                if callable(close):
+                    close()
+        except (OSError, BrokenPipeError, ConnectionError):
+            return
+
+    async def _read_into(reader, target: bytearray) -> None:
+        if reader is None:
+            return
+        while True:
+            chunk = await reader.read(4096)
+            if not chunk:
+                return
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            target.extend(chunk)
+
+    tasks = [
+        asyncio.ensure_future(_read_into(getattr(process, "stdout", None), stdout)),
+        asyncio.ensure_future(_read_into(getattr(process, "stderr", None), stderr)),
+        asyncio.ensure_future(_write_stdin()),
+    ]
+    try:
+        await asyncio.gather(tasks[0], tasks[1])
+        with contextlib.suppress(Exception):
+            await tasks[2]
+        wait_closed = getattr(process, "wait_closed", None)
+        if callable(wait_closed):
+            await wait_closed()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        with contextlib.suppress(Exception):
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    return asyncssh.SSHCompletedProcess(
+        env=None,
+        command=command if command is not None else getattr(process, "command", None),
+        subsystem=None,
+        exit_status=getattr(process, "exit_status", None),
+        exit_signal=getattr(process, "exit_signal", None),
+        returncode=getattr(process, "returncode", None),
+        stdout=bytes(stdout),
+        stderr=bytes(stderr),
+    )
+
+
 class SSHBackend:
     """Caches one live container SSH connection per target, keyed by endpoint.
 
@@ -2234,11 +2309,22 @@ class SSHBackend:
             full = f"cd {_shquote(_cd_operand(cwd))} && {full}"
         if isinstance(stdin, str):
             stdin = stdin.encode()
-        try:
-            return await asyncio.wait_for(
-                conn.run(full, check=False, encoding=None, input=stdin),
-                timeout=timeout,
+        process = None
+
+        async def _run_process() -> asyncssh.SSHCompletedProcess:
+            nonlocal process
+            process = await conn.create_process(
+                full,
+                encoding=None,
+                request_pty=False,
+                stdin=asyncssh.PIPE,
+                stdout=asyncssh.PIPE,
+                stderr=asyncssh.PIPE,
             )
+            return await _collect_process_result(process, stdin, full)
+
+        try:
+            return await asyncio.wait_for(_run_process(), timeout=timeout)
         except asyncio.TimeoutError as exc:
             raise SSHError("remote command timed out") from exc
         except asyncssh.Error as exc:
@@ -2255,6 +2341,9 @@ class SSHBackend:
                     )
                 ) from exc
             raise SSHError(f"{self._conn_slot(conn)}remote command failed: {exc}") from exc
+        finally:
+            if process is not None:
+                await close_process(process)
 
     @contextlib.asynccontextmanager
     async def process_session(
