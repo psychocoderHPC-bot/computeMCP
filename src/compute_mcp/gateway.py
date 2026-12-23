@@ -36,8 +36,11 @@ import asyncssh
 from aiohttp import web
 
 from . import __version__
+from . import gateway_data as gd
 from . import jobs as jobcore
 from .auth import AuthError, Authenticator, Client, ForbiddenTarget
+from .data_access import DataAccessError, DataAccessService
+from .data_activation import DataActivationCoordinator
 from .allocation import (
     compute_plan,
     plan_summary,
@@ -125,6 +128,21 @@ from .slurm_draft import (
 )
 from .slurm_inspect import SlurmInspectionService
 from .schemas.base import BoundaryError
+from .schemas.data import (
+    MAX_DATA_HANDLES,
+    DataApproveRequest,
+    DataDenyRequest,
+    DataGrantCreateRequest,
+    DataGrantListRequest,
+    DataListRequest,
+    DataRequestCancelRequest,
+    DataRequestCreateRequest,
+    DataRequestStatusRequest,
+    DataRequestsListRequest,
+    DataResolveRequest,
+    DataRevokeRequest,
+    normalize_handles,
+)
 from .schemas.gateway import (
     DraftConfirmRequest,
     DraftRevokeRequest,
@@ -168,6 +186,7 @@ from .slurm_policy import (
     policy_enables_managed_submit,
     queue_visible,
     resolve_effective_plan,
+    shared_data_audience,
     shared_use_granted,
     slurm_config_enables_managed_submit,
     verify_rendered_plan as slurm_verify_rendered_plan,
@@ -351,6 +370,7 @@ POLICY_STATUS_CODES = {
     "rate_state_unavailable": 503,
     "invalid_resources": 422,
     "route_closed": 409,
+    "route_not_connected": 409,
     "unresolved_artifact": 409,
     "digest_mismatch": 409,
     "stale_revision": 409,
@@ -371,6 +391,23 @@ POLICY_STATUS_CODES = {
     "apply_failed": 500,
     "shared_profile_conflict": 409,
     "cluster_mismatch": 409,
+    "data_not_found": 404,
+    "data_access_denied": 403,
+    "data_grant_revoked": 409,
+    "data_source_missing": 422,
+    "data_source_not_directory": 422,
+    "data_source_changed": 422,
+    "data_source_unavailable": 422,
+    "data_source_protected": 422,
+    "data_source_invalid": 422,
+    "mount_path_conflict": 409,
+    "shared_data_access_conflict": 409,
+    "data_activation_timeout": 504,
+    "data_capability_missing": 409,
+    "request_state_conflict": 409,
+    "route_required": 409,
+    "invalid_regex": 400,
+    "invalid_cursor": 400,
 }
 
 
@@ -385,6 +422,16 @@ def _correlation_for(request: web.Request) -> str:
 
 
 def _operation_from_path(path: str) -> str | None:
+    if path.startswith("/v1/data/"):
+        parts = path.strip("/").split("/")
+        if len(parts) >= 4:
+            suffix = parts[3]
+            if suffix in ("requests", "resources", "resolve", "grants"):
+                if len(parts) >= 5:
+                    action = parts[4]
+                    if action in ("cancel", "approve", "deny", "revoke"):
+                        return f"data-{action}"
+                return f"data-{suffix}"
     if path == "/v1/exec":
         return "exec"
     if path == "/v1/reload":
@@ -540,6 +587,28 @@ def _audit_request(
         "confirm_absent",
         "unsent_before_dispatch",
         "unsent",
+        "request_id",
+        "grant_id",
+        "resource_id",
+        "handle",
+        "revision",
+        "resource_revision",
+        "grant_revision",
+        "requested_access",
+        "approved_access",
+        "access",
+        "elevation",
+        "decision",
+        "matched_field",
+        "data_handles",
+        "data_mounts",
+        "data_audience",
+        "data_activation",
+        "allowed",
+        "nonce",
+        "sent",
+        "send_code",
+        "closed_shared_sessions",
     ):
         value = extra.get(key)
         if value is None:
@@ -548,6 +617,15 @@ def _audit_request(
             value = _sanitize_audit_scheduler_evidence(value)
         if value is not None and value != "":
             payload[key] = value
+    affected_value = extra.get("affected")
+    if affected_value is None:
+        affected_value = context.get("affected")
+    if isinstance(affected_value, Mapping):
+        payload["affected"] = {
+            str(key): list(value)
+            for key, value in affected_value.items()
+            if isinstance(value, (list, tuple))
+        }
     resources = _audit_resources(
         extra.get("resources")
         if extra.get("resources") is not None
@@ -1293,6 +1371,10 @@ class TargetRuntime:
     active_route: str | None = None
     local_port: int | None = None
     tunnel: Tunnel | None = None
+    # Remote route account home learned from a DATA_PROBE or the route-open
+    # HOME probe.  Cleared whenever the route is invalidated so a failed new
+    # probe cannot fall back to a stale home.
+    account_home: str | None = None
     last_error: str | None = None
     connected_since: datetime | None = None
     needs_refresh: bool = False
@@ -1689,6 +1771,7 @@ class Gateway:
         job_poll_interval: float = DEFAULT_JOB_POLL_INTERVAL,
         job_poll_steady_interval: float = DEFAULT_JOB_POLL_STEADY_INTERVAL,
         slurm_transport: Any = None,
+        data_activation_interval: float = 2.0,
     ):
         validate_config_allocations(config)
         self.config = config
@@ -1787,6 +1870,14 @@ class Gateway:
         self._job_monitor_task: asyncio.Task | None = None
         self._shared_locks: dict[str, asyncio.Lock] = {}
         self._detached_jobs: dict[str, int] = {}
+        # Durable directory-grant service and startup activation coordinator.
+        self._data_service: DataAccessService | None = None
+        self._data_synced_clients: tuple[str, ...] | None = None
+        self._data_evidence_by_digest: dict[
+            str, tuple[dict[str, Any], ...]
+        ] = {}
+        self.data_activation_interval = max(0.05, float(data_activation_interval))
+        self._data_activation: DataActivationCoordinator | None = None
 
     # Shutdown / target-stop detaches run concurrently under one short bound;
     # the shared-profile file lease is renewed while remote I/O holds it.
@@ -1818,6 +1909,47 @@ class Gateway:
             )
             new_targets[name] = dataclasses.replace(target, transport=transport)
         return dataclasses.replace(config, targets=new_targets)
+
+    def _data_state_root_available(self) -> bool:
+        if self.state_root is not None:
+            return True
+        try:
+            self._default_state_root()
+            return True
+        except ConfigError:
+            return False
+
+    def _data_access(self) -> DataAccessService:
+        """Lazily create the durable data-access service under state_root."""
+        if self._data_service is None:
+            root = self.state_root or self._default_state_root()
+            self.state_root = Path(root)
+            self._data_service = DataAccessService(self.state_root)
+        if self._data_synced_clients != tuple(
+            sorted(self.config.clients)
+        ):
+            self._sync_data_clients()
+        return self._data_service
+
+    def _sync_data_clients(self) -> None:
+        """Synchronize client identity generations; removal revokes grants."""
+        if self._data_service is None:
+            if not self._data_state_root_available():
+                return
+            root = self.state_root or self._default_state_root()
+            self.state_root = Path(root)
+            self._data_service = DataAccessService(self.state_root)
+        names = tuple(sorted(str(name) for name in self.config.clients))
+        self._data_service.sync_clients(names)
+        self._data_synced_clients = names
+
+    async def process_data_activations_once(self) -> list[dict[str, Any]]:
+        """Run one deterministic activation-coordinator pass (tests/ops)."""
+        if self._data_activation is None:
+            self._data_activation = DataActivationCoordinator(
+                self, interval=self.data_activation_interval
+            )
+        return await self._data_activation.process_data_activations_once()
 
     def _apply_transport_override(self) -> None:
         self.config = self._config_with_transport_override(self.config)
@@ -2579,6 +2711,8 @@ class Gateway:
         cwd: str | None = None,
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
+        data_handles: object = None,
+        data_plan: object = None,
     ) -> PlanInput:
         snapshot = snapshot or self._policy_snapshot()
         if resolution is None and self._selector_is_alias(snapshot, name):
@@ -2659,8 +2793,21 @@ class Gateway:
             run_cwd=cwd,
             workspace_scope=workspace_scope,
             workspace_mode=workspace_mode,
+            data_handles=data_handles,
+            data_plan=data_plan,
             **extra,
         )
+
+    def _normalize_plan_data_handles(self, value: object) -> list[str] | None:
+        if value is None:
+            return None
+        try:
+            normalized = normalize_handles(value)
+        except (TypeError, ValueError) as exc:
+            raise PolicyError(
+                "invalid_request", f"invalid data_handles: {exc}"
+            ) from None
+        return list(normalized) if normalized else None
 
     def _managed_plan_resolved(
         self,
@@ -2686,8 +2833,10 @@ class Gateway:
         cwd: str | None = None,
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
+        data_handles: object = None,
     ):
         snapshot = snapshot or self._policy_snapshot()
+        normalized_handles = self._normalize_plan_data_handles(data_handles)
         operation = "submit" if mode in ("submit", "shared_create") else "preview"
         if resolution is None and self._selector_is_alias(snapshot, name):
             resolution = self._resolve_alias_selector(
@@ -2719,15 +2868,82 @@ class Gateway:
             cwd=cwd,
             workspace_scope=workspace_scope,
             workspace_mode=workspace_mode,
+            data_handles=normalized_handles,
+        )
+        probe_request = (
+            dataclasses.replace(request, run_cwd=None)
+            if normalized_handles and getattr(request, "run_cwd", None) is not None
+            else request
         )
         plan, effective_request = self._resolve_plan_for_selector(
             snapshot,
-            request,
+            probe_request,
             mode,
             resolution,
             supplied_fields=supplied_fields,
             raw_supplied=raw_supplied,
         )
+        if normalized_handles:
+            physical_target = plan.target
+            target_cfg = self._require_known_target(physical_target)
+            gd.require_data_capable_target(self, target_cfg)
+            queue_value = getattr(plan, "queue", None)
+            environment_value = getattr(plan, "environment", None)
+            if not isinstance(queue_value, str) or not isinstance(
+                environment_value, str
+            ):
+                raise DataAccessError(
+                    "data_capability_missing",
+                    "data mounts require a managed queue-local environment",
+                    409,
+                )
+            shared_plan = kind == "shared"
+            audience = (
+                shared_data_audience(
+                    snapshot,
+                    physical_target,
+                    queue_value,
+                    environment_value,
+                )
+                if shared_plan
+                else ()
+            )
+            other_binds = gd.other_binds_for_plan(self, target_cfg, plan)
+            authorized = self._data_access().authorize_job_selection(
+                client=plan.principal,
+                target=physical_target,
+                handles=normalized_handles,
+                shared=shared_plan,
+                audience=audience,
+                other_binds=other_binds,
+            )
+            request_with_plan = dataclasses.replace(
+                request,
+                data_handles=list(authorized.handles),
+                data_plan=authorized,
+            )
+            plan, effective_request = self._resolve_plan_for_selector(
+                snapshot,
+                request_with_plan,
+                mode,
+                resolution,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
+            if (
+                getattr(plan, "data_plan_digest", None) != authorized.digest
+                or tuple(getattr(plan, "data_handles", ()) or ())
+                != authorized.handles
+            ):
+                raise PolicyError(
+                    "plan_invalid", "resolved data plan does not match authorization"
+                )
+            if authorized.audience_grants:
+                self._data_evidence_by_digest[authorized.digest] = tuple(
+                    item.model_dump(mode="json")
+                    for item in authorized.audience_grants
+                )
+            request = request_with_plan
         return plan, request, effective_request, snapshot, resolution
 
     def _managed_plan(
@@ -2754,6 +2970,7 @@ class Gateway:
         cwd: str | None = None,
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
+        data_handles: object = None,
     ):
         plan, _request, _effective, _snapshot, _resolution = (
             self._managed_plan_resolved(
@@ -2778,6 +2995,7 @@ class Gateway:
                 cwd=cwd,
                 workspace_scope=workspace_scope,
                 workspace_mode=workspace_mode,
+                data_handles=data_handles,
             )
         )
         return plan
@@ -2998,6 +3216,54 @@ class Gateway:
     ) -> bool:
         if not self._record_is_managed(record):
             return False
+        record_data_handles = tuple(
+            getattr(record, "data_handles", ()) or ()
+        )
+        plan_data_handles = tuple(
+            getattr(plan, "data_handles", ()) or ()
+        )
+        if record_data_handles != plan_data_handles:
+            return False
+        if record_data_handles:
+            record_mounts = tuple(
+                getattr(record, "data_mounts", ()) or ()
+            )
+            plan_mounts = tuple(
+                getattr(plan, "data_mounts", ()) or ()
+            )
+            if len(record_mounts) != len(plan_mounts):
+                return False
+            for record_mount, plan_mount in zip(
+                record_mounts, plan_mounts
+            ):
+                getter = (
+                    plan_mount.get
+                    if isinstance(plan_mount, Mapping)
+                    else lambda key, _item=plan_mount: getattr(
+                        _item, key, None
+                    )
+                )
+                for field_name in (
+                    "handle",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                ):
+                    if not isinstance(record_mount, Mapping) or (
+                        record_mount.get(field_name)
+                        != getter(field_name)
+                    ):
+                        return False
+            if (
+                getattr(record, "data_plan_digest", None)
+                != getattr(plan, "data_plan_digest", None)
+            ):
+                return False
+        elif not jobcore.shared_data_selection_matches(
+            record, (), None
+        ):
+            return False
         if record.queue != plan.queue:
             return False
         if getattr(record, "environment", None) != getattr(plan, "environment", None):
@@ -3215,7 +3481,7 @@ class Gateway:
                     if record.kind == "private"
                     and record.owner_client_id == principal
                     and record.target == plan.target
-                    and getattr(record, "schema_version", 0) in (4, 5)
+                    and getattr(record, "schema_version", 0) in (4, 5, 6)
                     and getattr(record, "preset_alias", None)
                     == preset_alias
                 )
@@ -3725,6 +3991,16 @@ class Gateway:
             settings["COMPUTEMCP_WORKSPACE_DIR"] = str(workspace_dir)
             settings["COMPUTEMCP_WORKSPACE_MODE"] = str(workspace_mode or "rw")
             settings["COMPUTEMCP_WORKSPACE_SCOPE"] = str(workspace_scope)
+        plan_data_handles = tuple(
+            getattr(plan, "data_handles", ()) or ()
+        )
+        if plan_data_handles:
+            settings["COMPUTEMCP_DEPLOYMENT_GENERATION"] = str(
+                int(getattr(record, "generation", 0) or 0)
+            )
+            settings["COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"] = str(
+                gd.DEFAULT_DATA_ACTIVATION_TIMEOUT
+            )
         run_mode = getattr(plan, "run_mode", None) or getattr(
             record, "run_mode", None
         )
@@ -3928,6 +4204,19 @@ class Gateway:
             }
         else:
             run_env_input = {}
+        record_data_handles = tuple(
+            getattr(record, "data_handles", ()) or ()
+        )
+        try:
+            record_data_plan = (
+                jobcore.data_plan_from_record(record)
+                if record_data_handles
+                else None
+            )
+        except Exception:  # noqa: BLE001 - corrupt frozen plan fails closed
+            return None
+        if record_data_handles and record_data_plan is None:
+            return None
         for overrides in override_variants:
             request = PlanInput(
                 principal=record.owner_client_id,
@@ -3954,6 +4243,10 @@ class Gateway:
                 run_cwd=getattr(record, "run_cwd", None),
                 workspace_scope=getattr(record, "workspace_scope", None),
                 workspace_mode=getattr(record, "workspace_mode", None),
+                data_handles=(
+                    list(record_data_handles) if record_data_handles else None
+                ),
+                data_plan=record_data_plan,
             )
             try:
                 candidate, _effective_request = self._resolve_plan_for_selector(
@@ -3991,6 +4284,20 @@ class Gateway:
                 != getattr(record, "workspace_mode", None)
                 or getattr(candidate, "workspace_dir", None)
                 != getattr(record, "workspace_dir", None)
+                or tuple(getattr(candidate, "data_handles", ()) or ())
+                != record_data_handles
+                or getattr(candidate, "data_plan_digest", None)
+                != getattr(record, "data_plan_digest", None)
+                or tuple(getattr(candidate, "data_audience", ()) or ())
+                != tuple(getattr(record, "data_audience", ()) or ())
+                or [
+                    dict(item)
+                    for item in (getattr(candidate, "data_mounts", ()) or ())
+                ]
+                != [
+                    dict(item)
+                    for item in (getattr(record, "data_mounts", ()) or ())
+                ]
             ):
                 continue
             if is_preset_record and (
@@ -4026,6 +4333,10 @@ class Gateway:
                                 root_mode=candidate.root_mode,
                                 container_user=candidate.container_user,
                                 home_base=candidate.home_base,
+                                data_handles=record_data_handles,
+                                data_plan_digest=getattr(
+                                    record, "data_plan_digest", None
+                                ),
                             )
                         )
                     except Exception:  # noqa: BLE001 - fail closed
@@ -4246,6 +4557,13 @@ class Gateway:
                 await self._require_build_manifest_support(
                     record.target, plan
                 )
+            if tuple(getattr(plan, "data_handles", ()) or ()) or tuple(
+                getattr(record, "data_handles", ()) or ()
+            ):
+                try:
+                    await self._require_data_mount_capability(record.target)
+                except DataAccessError as exc:
+                    raise jobcore.SchedulerRejected(exc.code) from exc
         except PolicyError as exc:
             raise jobcore.SchedulerRejected("operator_action_required") from exc
         try:
@@ -4291,15 +4609,39 @@ class Gateway:
         request_id = "submit-" + uuid.uuid4().hex
         try:
             submit_plan = getattr(transport, "submit_plan", None)
+            data_mounts_payload = gd.submit_data_mounts_payload(plan, record)
             if callable(submit_plan):
                 common = {
                     "managed_job_id": record.job_id,
                     "request_id": request_id,
                 }
-                call_kwargs = self._bind_transport_call(
-                    submit_plan,
-                    (target_cfg, plan),
-                    (
+                candidates: list[dict[str, Any]] = []
+                if data_mounts_payload is not None:
+                    candidates.extend(
+                        [
+                            {
+                                **common,
+                                "rendered": rendered,
+                                "settings": record.settings,
+                                "settings_path": record.settings_path,
+                                "timeout_s": timeout_s,
+                                "cluster": expected_cluster,
+                                "data_mounts": data_mounts_payload,
+                                "timeout": float(timeout_s) + 10.0,
+                            },
+                            {
+                                **common,
+                                "rendered": rendered,
+                                "settings": record.settings,
+                                "settings_path": record.settings_path,
+                                "timeout_s": timeout_s,
+                                "data_mounts": data_mounts_payload,
+                                "timeout": float(timeout_s) + 10.0,
+                            },
+                        ]
+                    )
+                candidates.extend(
+                    [
                         {
                             **common,
                             "rendered": rendered,
@@ -4318,10 +4660,20 @@ class Gateway:
                             "timeout": float(timeout_s) + 10.0,
                         },
                         common,
-                    ),
+                    ]
+                )
+                call_kwargs = self._bind_transport_call(
+                    submit_plan,
+                    (target_cfg, plan),
+                    tuple(candidates),
                 )
                 if call_kwargs is None:
                     raise jobcore.SchedulerRejected("unsupported")
+                if (
+                    data_mounts_payload is not None
+                    and "data_mounts" not in call_kwargs
+                ):
+                    raise jobcore.SchedulerRejected("data_capability_missing")
                 outcome = submit_plan(
                     target_cfg, plan, **call_kwargs
                 )
@@ -4349,6 +4701,7 @@ class Gateway:
                         timeout_s=timeout_s,
                         partition=getattr(plan, "partition", None),
                         cluster=expected_cluster,
+                        data_mounts=data_mounts_payload,
                     ),
                     timeout=float(timeout_s) + 10.0,
                 )
@@ -4827,9 +5180,15 @@ class Gateway:
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            return False
-        return str(getattr(outcome, "status", "")) == "ok"
+        except Exception as exc:  # noqa: BLE001 - surface real helper error
+            raise jobcore.JobError(
+                f"managed detach transport failed: {type(exc).__name__}"
+            ) from exc
+        if str(getattr(outcome, "status", "")) != "ok":
+            raise self._managed_outcome_error(
+                "detach", record.target, outcome
+            )
+        return True
 
     @staticmethod
     def _helper_supports(helper: Mapping[str, Any], key: str) -> bool:
@@ -5116,6 +5475,16 @@ class Gateway:
             return jobcore.SchedulerObservation(
                 status="inconclusive", code="invalid_scheduler_id"
             )
+        if self.slurm_transport is None and self._route_only_slurm_target(
+            target_cfg
+        ):
+            runtime = self.runtimes.get(record.target)
+            if runtime is None or not self._target_connected_live(
+                target_cfg, runtime
+            ):
+                return jobcore.SchedulerObservation(
+                    status="unavailable", code="route_not_connected"
+                )
         helper = await self._transport_capability_dict(target_cfg)
         if not self._managed_binding_helper_supported(helper):
             return jobcore.SchedulerObservation(
@@ -5252,6 +5621,18 @@ class Gateway:
             or not record.slurm_job_id
         ):
             raise jobcore.JobError("cancel refused: invalid_scheduler_id")
+        if self.slurm_transport is None and self._route_only_slurm_target(
+            target_cfg
+        ):
+            runtime = self.runtimes.get(record.target)
+            if runtime is None or not self._target_connected_live(
+                target_cfg, runtime
+            ):
+                raise PolicyError(
+                    "route_not_connected",
+                    f"target {record.target!r}: route is not connected; run "
+                    f"'target-open {record.target}' first",
+                )
         if not await self._managed_binding_capability(target_cfg):
             raise jobcore.JobError(
                 "cancel unavailable: unsupported_capability"
@@ -5315,6 +5696,12 @@ class Gateway:
         code = str(getattr(outcome, "code", "") or "")
         if status == "ok":
             return
+        if code == "route_not_connected":
+            raise PolicyError(
+                "route_not_connected",
+                f"target {record.target!r}: route is not connected; run "
+                f"'target-open {record.target}' first",
+            )
         raise jobcore.JobError(f"cancel {status or 'failed'}: {code}".strip())
 
     def _target(self, name: str) -> TargetConfig:
@@ -5342,13 +5729,29 @@ class Gateway:
         return True
 
     def _job_public(
-        self, record: "jobcore.JobRecord", *, include_owner: bool = False
+        self,
+        record: "jobcore.JobRecord",
+        *,
+        include_owner: bool = False,
+        client: Client | None = None,
+        admin_diagnostic: bool = False,
     ) -> dict[str, Any]:
-        return _public_job(
+        view = _public_job(
             record,
             include_owner=include_owner,
             detached=self._job_is_detached(record),
         )
+        data_fields = gd.job_data_fields(
+            self,
+            record,
+            client,
+            admin_diagnostic=admin_diagnostic and (
+                client is None or client.is_admin or include_owner
+            ),
+        )
+        if data_fields is not None:
+            view.update(data_fields)
+        return view
 
     # -- job state helpers -------------------------------------------------
     @staticmethod
@@ -5569,6 +5972,13 @@ class Gateway:
         ):
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         if record.kind == "shared":
+            gd.check_shared_data_access(
+                self,
+                client,
+                record,
+                explicit_job_id=True,
+                attach=True,
+            )
             return record
         if not client.is_admin and record.owner_client_id != client.client_id:
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
@@ -5697,6 +6107,13 @@ class Gateway:
         self._ensure_jobs()
         for shared in reversed(self._active_shared_records(target)):
             if self._job_record_visible(client, shared):
+                gd.check_shared_data_access(
+                    self,
+                    client,
+                    shared,
+                    explicit_job_id=False,
+                    require_attach=True,
+                )
                 return shared
         raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
 
@@ -5729,6 +6146,107 @@ class Gateway:
         if not endpoint:
             raise JobNotReady(record.job_id, record.state)
         return self._split_endpoint(endpoint)
+
+    def _has_existing_request_job(
+        self, client: Client, request_id: str | None, physical_target: str
+    ) -> bool:
+        """Whether this owner/target already has a durable job for request_id.
+
+        Used only to avoid requiring a live helper capability probe before
+        admission can replay an existing frozen job (or report an intent
+        conflict) after a gateway restart. New submissions still pass every
+        capability gate.
+        """
+        if not isinstance(request_id, str) or not request_id:
+            return False
+        if self.job_store is None:
+            try:
+                self._ensure_jobs()
+            except Exception:  # noqa: BLE001 - no state root, no replay
+                return False
+        try:
+            return any(
+                record.request_id == request_id
+                and record.owner_client_id == client.client_id
+                and record.target == physical_target
+                for record in self.job_store.scan()  # type: ignore[union-attr]
+            )
+        except Exception:  # noqa: BLE001 - fail closed to normal checks
+            return False
+
+    async def _ensure_managed_route_connected(
+        self, target_name: str, client: Client | None, action: str
+    ) -> None:
+        """Reconnect a managed route before an explicit helper dispatch.
+
+        Detach/cancel are explicit operator/client actions on durable jobs and
+        must work after a gateway restart with auto-connect disabled. Opening
+        the route performs no submission, container start or mount change.
+        Background observation deliberately does not call this helper; it
+        reports ``route_not_connected`` and waits for a route action/reconnect.
+        """
+        target = self.config.targets.get(target_name)
+        if target is None or not self._route_only_slurm_target(target):
+            return
+        runtime = self.runtimes.get(target_name)
+        if runtime is not None and self._target_connected_live(target, runtime):
+            return
+        token = None
+        if client is not None:
+            token = self._operation_client.set(client)
+        try:
+            try:
+                await self.open_target(target_name, client=client)
+            except InteractiveAuthRequired as exc:
+                factor = " --2fa" if getattr(target, "interactive_auth", False) else ""
+                raise PolicyError(
+                    "route_not_connected",
+                    f"target {target_name!r}: {action} requires a connected "
+                    f"route; run 'target-open {target_name}{factor}' first",
+                ) from exc
+            except (TunnelError, SSHError, HostKeyError) as exc:
+                factor = " --2fa" if getattr(target, "interactive_auth", False) else ""
+                raise PolicyError(
+                    "route_not_connected",
+                    f"target {target_name!r}: route reconnect failed for "
+                    f"{action} ({type(exc).__name__}); run 'target-open "
+                    f"{target_name}{factor}' first",
+                ) from exc
+        finally:
+            if token is not None:
+                self._operation_client.reset(token)
+        runtime = self.runtimes.get(target_name)
+        if runtime is None or not self._target_connected_live(target, runtime):
+            raise PolicyError(
+                "route_not_connected",
+                f"target {target_name!r}: route is not connected; run "
+                f"'target-open {target_name}' first",
+            )
+
+    @staticmethod
+    def _managed_outcome_error(
+        operation: str,
+        target_name: str,
+        outcome: Any,
+    ) -> Exception:
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if code == "route_not_connected":
+            return PolicyError(
+                "route_not_connected",
+                f"target {target_name!r}: route is not connected; run "
+                f"'target-open {target_name}' first",
+            )
+        if code == "unsupported_capability" or status == "unsupported":
+            return PolicyError(
+                "unsupported",
+                f"managed {operation} is not supported by the target helper "
+                f"({code or status})",
+            )
+        return jobcore.JobError(
+            f"managed {operation} failed: {status or 'failed'}: "
+            f"{code or 'unknown'}"
+        )
 
     async def _job_route_tunnel(self, target_name: str):
         """Ensure the route is open and return its job-route tunnel, if any.
@@ -6476,11 +6994,19 @@ class Gateway:
     # -- lifecycle ---------------------------------------------------------
     async def start(self) -> None:
         self.sessions.start()
+        with contextlib.suppress(Exception):
+            self._sync_data_clients()
         self._watch_task = asyncio.create_task(self._watch_tunnels())
         self._environment_task = asyncio.create_task(self._watch_environments())
         if any(self._is_multijob(target) for target in self.config.targets.values()):
             self._ensure_jobs()
             self._start_job_monitor()
+        if self._data_state_root_available():
+            if self._data_activation is None:
+                self._data_activation = DataActivationCoordinator(
+                    self, interval=self.data_activation_interval
+                )
+            self._data_activation.start()
         for name, target in self.config.targets.items():
             if target.auto_connect and not target.interactive_auth:
                 asyncio.create_task(self._safe_connect(name))
@@ -6494,6 +7020,10 @@ class Gateway:
     async def stop(self) -> None:
         self._stopping = True
         self._wake_job_monitor()
+        if self._data_activation is not None:
+            with contextlib.suppress(Exception):
+                await self._data_activation.stop()
+            self._data_activation = None
         if self._watch_task is not None:
             self._watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -6643,6 +7173,7 @@ class Gateway:
     def _clear_runtime_route(runtime: TargetRuntime) -> None:
         """Clear route-specific runtime fields without awaiting."""
         runtime.tunnel = None
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         runtime.provisioned_endpoint = None
@@ -7193,6 +7724,7 @@ class Gateway:
             # reference without stopping it would leak them across reconnects.
             asyncio.create_task(tunnel.stop())
         runtime.state = "disconnected"
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         # Drop the endpoint so a recovery that skips re-provision (static
@@ -7584,6 +8116,7 @@ class Gateway:
         log.warning("target %s: %s", name, message)
         runtime.state = "failed"
         runtime.last_error = message
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         runtime.provisioned_endpoint = None
@@ -7633,6 +8166,7 @@ class Gateway:
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
         workspace_capable: bool | None = True,
+        data_handles: object = None,
     ) -> dict:
         if kind not in ("private", "shared"):
             raise PolicyError("invalid_request", "kind must be 'private' or 'shared'")
@@ -7673,6 +8207,7 @@ class Gateway:
                 cwd=cwd,
                 workspace_scope=workspace_scope,
                 workspace_mode=workspace_mode,
+                data_handles=data_handles,
             )
         )
         if kind == "shared" and not self._shared_use_allowed_for_principal(
@@ -7681,6 +8216,18 @@ class Gateway:
             raise PolicyError("operation_denied", "shared access is not permitted")
         runtime = self.runtimes[physical_name]
         summary = dict(slurm_plan_summary(plan))
+        preview_data_mounts: list[dict[str, Any]] = []
+        if getattr(plan, "data_handles", ()):
+            evidence = self._data_evidence_by_digest.get(
+                getattr(plan, "data_plan_digest", None) or "", ()
+            )
+            preview_data_mounts = gd.project_preview_data_mounts(
+                self, plan, client, evidence
+            )
+            if "data_mounts" in summary:
+                summary["data_mounts"] = [
+                    dict(item) for item in preview_data_mounts
+                ]
         preset_alias = (
             getattr(resolution, "preset_alias", None)
             if resolution is not None
@@ -7881,6 +8428,11 @@ class Gateway:
                 "usage": usage,
             }
         )
+        if getattr(plan, "data_handles", ()):
+            result["data_handles"] = list(plan.data_handles)
+            result["data_mounts"] = [
+                dict(item) for item in preview_data_mounts
+            ]
         return result
 
     def preview_target(
@@ -7904,6 +8456,7 @@ class Gateway:
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
         workspace_capable: bool | None = True,
+        data_handles: object = None,
     ) -> dict:
         """Pure allocation preview: no connection, no allocation, no state change.
 
@@ -7936,6 +8489,7 @@ class Gateway:
                 workspace_scope=workspace_scope,
                 workspace_mode=workspace_mode,
                 workspace_capable=workspace_capable,
+                data_handles=data_handles,
             )
         target = self._target(name)
         runtime = self.runtimes[name]
@@ -7959,6 +8513,14 @@ class Gateway:
                 workspace_scope=workspace_scope,
                 workspace_mode=workspace_mode,
                 workspace_capable=workspace_capable,
+                data_handles=data_handles,
+            )
+        normalized_data_handles = self._normalize_plan_data_handles(data_handles)
+        if normalized_data_handles:
+            raise DataAccessError(
+                "data_capability_missing",
+                "data_handles require a managed Slurm container target",
+                409,
             )
         for key, value in (
             ("queue", queue),
@@ -8216,6 +8778,7 @@ class Gateway:
             self._release_tunnel(runtime.tunnel)
         runtime.tunnel = None
         runtime.state = "disconnected"
+        runtime.account_home = None
         runtime.active_route = None
         runtime.local_port = None
         # The allocation is gone, so the endpoint provisioned for it is stale.
@@ -8858,11 +9421,17 @@ class Gateway:
                         "binding_conflict",
                         "configured environment pin differs from fingerprint",
                     )
-            expected_identity = deployment_identity_for(
-                target, profile, environment
-            )
             manager = self._ensure_jobs()
             record = manager.store.load_record(job_id)
+            expected_identity = deployment_identity_for(
+                target,
+                profile,
+                environment,
+                data_handles=tuple(
+                    getattr(record, "data_handles", ()) or ()
+                ),
+                data_plan_digest=getattr(record, "data_plan_digest", None),
+            )
             if (
                 record.target != name
                 or record.queue != queue
@@ -9351,6 +9920,18 @@ class Gateway:
                 else None
             )
             status["sharing"] = target.sharing
+            data_supported = bool(
+                self._is_multijob(target)
+                and self._policy_enabled_target(target.name)
+            )
+            status["data"] = {
+                "supported": data_supported,
+                "request": data_supported,
+                "mounts": data_supported,
+                "job_kinds": ["private", "shared"] if data_supported else [],
+                "max_handles": MAX_DATA_HANDLES if data_supported else 0,
+                "capability": "data_mounts_v1",
+            }
             status["node_info"] = list(target.node_info)
             status["agent"] = [
                 {"agent": agent, "model": model} for agent, model in target.agent
@@ -9371,7 +9952,12 @@ class Gateway:
                 if (
                     shared is not None
                     and client is not None
-                    and not self._job_record_visible(client, shared)
+                    and (
+                        not self._job_record_visible(client, shared)
+                        or not gd.check_shared_visibility(
+                            self, client, shared
+                        )
+                    )
                 ):
                     shared = None
                 status["shared_job_id"] = shared.job_id if shared else None
@@ -9531,6 +10117,8 @@ class Gateway:
             self.sessions.set_config(prepared.sessions)
             self.policy_snapshot = snapshot
             self.auth.replace_clients(self.config.clients)
+            with contextlib.suppress(Exception):
+                self._sync_data_clients()
             for revoked_client in revoked_clients:
                 self._client_grant_epochs[revoked_client] = (
                     self._client_grant_epochs.get(revoked_client, 0) + 1
@@ -10085,6 +10673,7 @@ class Gateway:
             raise _RouteChangedDuringDial(
                 f"target {target.name!r} config changed during route open"
             )
+        runtime.account_home = None
         runtime.tunnel = tunnel
         runtime.active_route = getattr(tunnel, "route", chosen_route)
         runtime.local_port = getattr(tunnel, "local_port", None)
@@ -10227,11 +10816,15 @@ class Gateway:
         queue: str | None,
         environment: str | None = None,
         set_overrides: Mapping[str, Any] | None = None,
+        data_handles: object = None,
     ) -> dict:
         self._deny_alias_operation(name, client, "shared")
         target = self._require_known_target(name)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
+        normalized_data_handles = self._normalize_plan_data_handles(data_handles)
+        if not normalized_data_handles:
+            normalized_data_handles = None
         override_map = self._managed_overrides_from_parameters(
             parameters=parameters,
             overrides=overrides,
@@ -10247,23 +10840,40 @@ class Gateway:
                 "invalid_request",
                 "root_mode/clean_home overrides are not permitted for shared jobs",
             )
-        preview_plan = self._managed_plan(
-            name,
-            client,
-            kind="shared",
-            queue=queue,
-            environment=environment,
-            overrides={},
-            root_mode=None,
-            clean_home=None,
-            mode="preview",
-        )
+        try:
+            preview_plan = self._managed_plan(
+                name,
+                client,
+                kind="shared",
+                queue=queue,
+                environment=environment,
+                overrides={},
+                root_mode=None,
+                clean_home=None,
+                mode="preview",
+                data_handles=normalized_data_handles,
+            )
+        except DataAccessError as exc:
+            has_active_shared = False
+            if self.job_store is not None:
+                with contextlib.suppress(Exception):
+                    has_active_shared = bool(
+                        self._active_shared_records(name)
+                    )
+            if (
+                exc.code == "shared_data_access_conflict"
+                and has_active_shared
+            ):
+                conflict = PolicyError(
+                    "shared_profile_conflict",
+                    "shared job data selection or audience conflicts with the "
+                    "active shared job; only an operator may replace it",
+                )
+                conflict.reason = "data_access_conflict"
+                raise conflict from None
+            raise
         if not self._shared_use_allowed(client, name):
             raise PolicyError("operation_denied", "shared access is not permitted")
-        try:
-            self._require_live_route(name, "target-shared")
-        except TunnelError as exc:
-            raise PolicyError("route_closed", str(exc)) from exc
         manager = self._ensure_jobs()
         async with self._shared_lock(name):
             acquire_task = asyncio.create_task(
@@ -10329,7 +10939,15 @@ class Gateway:
 
             renew_task = asyncio.create_task(_renew_shared_lock())
             try:
-                workspace_capable = await self._workspace_capability_for_target(name)
+                runtime = self.runtimes.get(name)
+                route_live = runtime is not None and self._target_connected_live(
+                    target, runtime
+                )
+                workspace_capable = (
+                    await self._workspace_capability_for_target(name)
+                    if route_live
+                    else True
+                )
                 existing = None
                 mismatched = None
                 for candidate in reversed(self._active_shared_records(name)):
@@ -10346,31 +10964,56 @@ class Gateway:
                     if mismatched is None:
                         mismatched = current
                 if existing is not None:
+                    gd.check_shared_reuse_data(self, client, existing)
+                    if (
+                        getattr(existing, "data_handles", ())
+                        or normalized_data_handles
+                    ):
+                        refreshed = gd.record_shared_attach(
+                            self, existing.job_id, client.client_id
+                        )
+                        if isinstance(refreshed, jobcore.JobRecord):
+                            existing = refreshed
                     result = self.public_status(name, client=client)
-                    result["job"] = self._job_public(existing)
+                    result["job"] = self._job_public(existing, client=client)
                     result["job_id"] = existing.job_id
                     return result
                 if mismatched is not None:
-                    raise PolicyError(
+                    conflict = PolicyError(
                         "shared_profile_conflict",
                         "shared job settings differ from the active shared job; "
                         "it is not replaced automatically",
                     )
+                    plan_handles = tuple(
+                        getattr(preview_plan, "data_handles", ()) or ()
+                    )
+                    if (
+                        tuple(getattr(mismatched, "data_handles", ()) or ())
+                        != plan_handles
+                    ):
+                        conflict.reason = "data_selection_mismatch"
+                    raise conflict
+                if normalized_data_handles:
+                    await self._require_data_mount_capability(name)
+                try:
+                    self._require_live_route(name, "target-shared")
+                except TunnelError as exc:
+                    raise PolicyError("route_closed", str(exc)) from exc
                 request_id = f"shared:{name}:{uuid.uuid4().hex}"
-                plan_input = self._managed_plan_input(
-                    name,
-                    client,
-                    kind="shared",
-                    queue=queue,
-                    environment=environment,
-                    overrides={},
-                    root_mode=None,
-                    clean_home=None,
-                    request_id=request_id,
-                )
-                snapshot = self._policy_snapshot()
-                plan = resolve_effective_plan(
-                    snapshot, plan_input, mode="shared_create"
+                plan, plan_input, effective_request, snapshot, _resolution = (
+                    self._managed_plan_resolved(
+                        name,
+                        client,
+                        kind="shared",
+                        queue=queue,
+                        environment=environment,
+                        overrides={},
+                        root_mode=None,
+                        clean_home=None,
+                        mode="shared_create",
+                        request_id=request_id,
+                        data_handles=normalized_data_handles,
+                    )
                 )
                 await self._require_environment_support(name, plan)
                 await self._require_build_manifest_support(name, plan)
@@ -10384,11 +11027,15 @@ class Gateway:
                 )
                 self._register_managed_plan(key, plan)
                 try:
+                    evidence = self._data_evidence_by_digest.get(
+                        getattr(plan, "data_plan_digest", None) or ""
+                    )
                     record = await manager.submit_managed(
                         plan,
-                        plan_input,
+                        effective_request,
                         snapshot,
                         settings_factory=self._managed_settings_factory,
+                        data_audience_grants=evidence,
                     )
                 except jobcore.RequestIdConflict as exc:
                     raise PolicyError(
@@ -10425,8 +11072,14 @@ class Gateway:
                 finally:
                     self._unregister_managed_plan(key)
                 self._wake_job_monitor()
+                if getattr(record, "data_handles", ()):
+                    refreshed = gd.record_shared_attach(
+                        self, record.job_id, client.client_id
+                    )
+                    if isinstance(refreshed, jobcore.JobRecord):
+                        record = refreshed
                 result = self.public_status(name, client=client)
-                result["job"] = self._job_public(record)
+                result["job"] = self._job_public(record, client=client)
                 result["job_id"] = record.job_id
                 return result
             finally:
@@ -10451,6 +11104,7 @@ class Gateway:
         queue: str | None = None,
         environment: str | None = None,
         set_overrides: Mapping[str, Any] | None = None,
+        data_handles: object = None,
     ) -> dict:
         """Get-or-create the target's single shared job (no quota cost).
 
@@ -10471,6 +11125,7 @@ class Gateway:
             queue=queue,
             environment=environment,
             set_overrides=set_overrides,
+            data_handles=data_handles,
         )
 
     async def _target_sbatch_managed(
@@ -10495,6 +11150,7 @@ class Gateway:
         cwd: str | None = None,
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
+        data_handles: object = None,
     ) -> dict:
         snapshot = self._policy_snapshot()
         resolution = None
@@ -10515,54 +11171,62 @@ class Gateway:
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
             )
-        try:
-            self._require_live_route(physical_name, "target-sbatch")
-        except TunnelError as exc:
-            raise PolicyError("route_closed", str(exc)) from exc
+        normalized_data_handles = self._normalize_plan_data_handles(data_handles)
+        if not normalized_data_handles:
+            normalized_data_handles = None
+        request_id_v = request_id or uuid.uuid4().hex
+        replay_candidate = self._has_existing_request_job(
+            client,
+            request_id if isinstance(request_id, str) and request_id else None,
+            physical_name,
+        )
+        if normalized_data_handles and not replay_candidate:
+            await self._require_data_mount_capability(physical_name)
+        if not replay_candidate:
+            try:
+                self._require_live_route(physical_name, "target-sbatch")
+            except TunnelError as exc:
+                raise PolicyError("route_closed", str(exc)) from exc
         override_map = self._managed_overrides_from_parameters(
             parameters=parameters,
             overrides=overrides,
             set_overrides=set_overrides,
         )
-        request_id_v = request_id or uuid.uuid4().hex
-        plan_input = self._managed_plan_input(
-            name,
-            client,
-            kind="private",
-            queue=queue,
-            environment=environment,
-            walltime=walltime,
-            overrides=override_map,
-            root_mode=root_mode,
-            clean_home=clean_home,
-            request_id=request_id_v,
-            snapshot=snapshot,
-            resolution=resolution,
-            supplied_fields=supplied_fields,
-            raw_supplied=raw_supplied,
-            run_mode=run_mode,
-            command=command,
-            env=env,
-            cwd=cwd,
-            workspace_scope=workspace_scope,
-            workspace_mode=workspace_mode,
+        plan, plan_input, effective_request, snapshot, resolution = (
+            self._managed_plan_resolved(
+                name,
+                client,
+                kind="private",
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                overrides=override_map,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                mode="submit",
+                request_id=request_id_v,
+                snapshot=snapshot,
+                resolution=resolution,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+                run_mode=run_mode,
+                command=command,
+                env=env,
+                cwd=cwd,
+                workspace_scope=workspace_scope,
+                workspace_mode=workspace_mode,
+                data_handles=normalized_data_handles,
+            )
         )
-        plan, effective_request = self._resolve_plan_for_selector(
-            snapshot,
-            plan_input,
-            "submit",
-            resolution,
-            supplied_fields=supplied_fields,
-            raw_supplied=raw_supplied,
-        )
-        await self._require_environment_support(physical_name, plan)
-        await self._require_build_manifest_support(physical_name, plan)
-        await self._require_stdout_stderr_capability(physical_name)
-        if (
-            getattr(plan, "run_mode", None) == "headless"
-            or getattr(plan, "workspace_scope", None) is not None
-        ):
-            await self._require_headless_workspace_capability(physical_name)
+        if not replay_candidate:
+            await self._require_environment_support(physical_name, plan)
+            await self._require_build_manifest_support(physical_name, plan)
+            await self._require_stdout_stderr_capability(physical_name)
+            if (
+                getattr(plan, "run_mode", None) == "headless"
+                or getattr(plan, "workspace_scope", None) is not None
+            ):
+                await self._require_headless_workspace_capability(physical_name)
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
@@ -10575,11 +11239,15 @@ class Gateway:
         )
         self._register_managed_plan(key, plan)
         try:
+            evidence = self._data_evidence_by_digest.get(
+                getattr(plan, "data_plan_digest", None) or ""
+            )
             record = await manager.submit_managed(
                 plan,
                 effective_request,
                 snapshot,
                 settings_factory=self._managed_settings_factory,
+                data_audience_grants=evidence,
             )
         except jobcore.RequestIdConflict as exc:
             raise PolicyError(
@@ -10604,6 +11272,13 @@ class Gateway:
                         "scheduler cluster returned by sbatch does not match "
                         "the configured cluster_id",
                     ) from exc
+                if msg == "data_capability_missing":
+                    raise DataAccessError(
+                        "data_capability_missing",
+                        "target helper does not support structured data mounts; "
+                        "update the installed helper first",
+                        409,
+                    ) from exc
                 if msg.startswith("unsupported") or msg in (
                     "operator_action_required",
                     "managed_plan_unavailable",
@@ -10621,7 +11296,7 @@ class Gateway:
         finally:
             self._unregister_managed_plan(key)
         self._wake_job_monitor()
-        return self._job_public(record)
+        return self._job_public(record, client=client)
 
     async def target_sbatch(
         self,
@@ -10645,6 +11320,7 @@ class Gateway:
         cwd: str | None = None,
         workspace_scope: str | None = None,
         workspace_mode: str | None = None,
+        data_handles: object = None,
     ) -> dict:
         """Reserve a quota slot, submit one private job, return it as pending.
 
@@ -10673,9 +11349,16 @@ class Gateway:
                 cwd=cwd,
                 workspace_scope=workspace_scope,
                 workspace_mode=workspace_mode,
+                data_handles=data_handles,
             )
         target = self._target(name)
         if not self._is_multijob(target):
+            if self._normalize_plan_data_handles(data_handles):
+                raise DataAccessError(
+                    "data_capability_missing",
+                    "data_handles require a managed Slurm container target",
+                    409,
+                )
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
             )
@@ -10699,6 +11382,7 @@ class Gateway:
             cwd=cwd,
             workspace_scope=workspace_scope,
             workspace_mode=workspace_mode,
+            data_handles=data_handles,
         )
 
     def list_jobs(
@@ -10759,10 +11443,16 @@ class Gateway:
                 if not self._job_record_visible(client, record):
                     continue
             if record.kind == "shared":
-                visible.append(self._job_public(record))
+                if not gd.check_shared_visibility(self, client, record):
+                    continue
+                visible.append(self._job_public(record, client=client))
             elif client.is_admin or record.owner_client_id == client.client_id:
                 visible.append(
-                    self._job_public(record, include_owner=client.is_admin)
+                    self._job_public(
+                        record,
+                        include_owner=client.is_admin,
+                        client=client,
+                    )
                 )
         visible.sort(key=lambda item: item["created_at"])
         if filter_selector is not None and require_visible_record and not visible:
@@ -11053,6 +11743,9 @@ class Gateway:
                 text=f"job {job_id!r} is not ready (state {record.state})"
             )
         if self._record_is_managed(record):
+            await self._ensure_managed_route_connected(
+                record.target, client, "detach"
+            )
             if not await self._managed_detach_dispatch(record):
                 raise jobcore.JobError("managed detach is unavailable")
         else:
@@ -11062,12 +11755,20 @@ class Gateway:
         )
         current = self.job_store.load_record(record.job_id)
         self._detached_jobs[current.job_id] = current.generation
-        return self._job_public(current)
+        return self._job_public(current, client=client)
 
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
         record = self._authorized_job(client, job_id, admin_control=True)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
+        if (
+            self._record_is_managed(record)
+            and isinstance(record.slurm_job_id, str)
+            and record.slurm_job_id
+        ):
+            await self._ensure_managed_route_connected(
+                record.target, client, "cancel"
+            )
         manager = self._ensure_jobs()
         try:
             updated = await manager.stop(record.job_id)
@@ -11078,7 +11779,7 @@ class Gateway:
         await self._cleanup_job_resources(updated.job_id, reason="job stopped")
         self._detached_jobs.pop(updated.job_id, None)
         self._wake_job_monitor()
-        return self._job_public(updated)
+        return self._job_public(updated, client=client)
 
     # -- HTTP handlers -----------------------------------------------------
     @staticmethod
@@ -11215,6 +11916,7 @@ class Gateway:
             "build_manifest_v2": False,
             "headless_jobs_v1": False,
             "target_workspace_v1": False,
+            "data_mounts_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -11278,6 +11980,8 @@ class Gateway:
                     caps, "target_workspace_v1", False
                 )
                 is True,
+                "data_mounts_v1": getattr(caps, "data_mounts_v1", False)
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -11307,7 +12011,11 @@ class Gateway:
             raw["environment_support"] = bool(
                 getattr(caps, "environment_support", False)
             )
-        for capability_key in ("headless_jobs_v1", "target_workspace_v1"):
+        for capability_key in (
+            "headless_jobs_v1",
+            "target_workspace_v1",
+            "data_mounts_v1",
+        ):
             if capability_key not in raw:
                 raw[capability_key] = (
                     getattr(caps, capability_key, False) is True
@@ -11391,6 +12099,24 @@ class Gateway:
                 "workspaces; update the installed helper first",
             )
 
+    async def _require_data_mount_capability(self, name: str) -> None:
+        """Require the deployed helper to advertise ``data_mounts_v1``."""
+        target = self.config.targets.get(name)
+        if target is None:
+            raise DataAccessError(
+                "data_capability_missing",
+                "target is no longer configured",
+                409,
+            )
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "data_mounts_v1"):
+            raise DataAccessError(
+                "data_capability_missing",
+                "target helper does not support structured data mounts; "
+                "update the installed helper first",
+                409,
+            )
+
     @staticmethod
     def _settings_require_build_manifest_v2(
         settings: Mapping[str, Any] | None,
@@ -11444,6 +12170,21 @@ class Gateway:
             "environment_support": bool(helper.get("environment_support")),
             "headless_jobs_v1": bool(helper.get("headless_jobs_v1")),
             "target_workspace_v1": bool(helper.get("target_workspace_v1")),
+            "data_mounts_v1": bool(helper.get("data_mounts_v1")),
+        }
+        payload["data"] = {
+            "supported": bool(
+                self._is_multijob(self.config.targets[name])
+                and self._policy_enabled_target(name)
+            ),
+            "request": bool(
+                self._is_multijob(self.config.targets[name])
+                and self._policy_enabled_target(name)
+            ),
+            "mounts": bool(helper.get("data_mounts_v1")),
+            "job_kinds": ["private", "shared"],
+            "max_handles": MAX_DATA_HANDLES,
+            "capability": "data_mounts_v1",
         }
         return payload
 
@@ -11801,8 +12542,28 @@ class Gateway:
                     "env",
                     "cwd",
                     "workspace",
+                    "data_handles",
                 },
             )
+            data_handles = gd.parse_data_handles_field(body)
+            if data_handles:
+                snapshot_name = name
+                if is_alias:
+                    resolved_preview = self._resolve_alias_selector(
+                        snapshot,
+                        client,
+                        name,
+                        kind="private",
+                        mode="preview",
+                        operation="preview",
+                    )
+                    snapshot_name = resolved_preview.physical_target
+                target_preview = self.config.targets.get(snapshot_name)
+                if target_preview is None:
+                    raise PolicyError(
+                        "not_found", "the requested object is not available"
+                    )
+                gd.require_data_capable_target(self, target_preview)
             overrides = self._parse_managed_overrides(body)
             supplied_fields, raw_supplied = self._managed_request_presence(body)
             queue = body.get("queue")
@@ -11841,7 +12602,7 @@ class Gateway:
                 )
             run_fields = self._parse_run_body(body)
             workspace_capable: bool | None = True
-            if kind == "shared":
+            if kind == "shared" and not data_handles:
                 workspace_capable = await self._workspace_capability_for_target(name)
             result = self.preview_target(
                 name,
@@ -11856,6 +12617,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 workspace_capable=workspace_capable,
+                data_handles=data_handles,
                 **run_fields,
             )
             audit_run_mode = result.get("run_mode")
@@ -11880,12 +12642,21 @@ class Gateway:
                 resources=result.get("resources"),
                 run_mode=audit_run_mode,
                 workspace=audit_workspace,
+                data_handles=result.get("data_handles"),
+                data_mounts=result.get("data_mounts"),
             )
             return _bounded_json_response(
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
         self._reject_unsupported_policy_body(body)
+        legacy_handles = gd.parse_data_handles_field(body)
+        if legacy_handles:
+            raise DataAccessError(
+                "data_capability_missing",
+                "data_handles require a managed Slurm container target",
+                409,
+            )
         overrides = self._body_overrides(body)
         return web.json_response(
             self.preview_target(
@@ -11960,8 +12731,10 @@ class Gateway:
                     "environment",
                     "root_mode",
                     "clean_home",
+                    "data_handles",
                 },
             )
+            data_handles = gd.parse_data_handles_field(body)
             overrides = self._parse_managed_overrides(body)
             environment = self._body_environment(body)
             root_mode = body.get("root_mode")
@@ -11987,6 +12760,7 @@ class Gateway:
                 clean_home=clean_home,
                 queue=None,
                 environment=environment,
+                data_handles=data_handles,
             )
             job = result.get("job") if isinstance(result.get("job"), Mapping) else {}
             audit_workspace = None
@@ -12015,6 +12789,13 @@ class Gateway:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on target-shared; run "
                 "target-open first to establish a connection"
+            )
+        legacy_handles = gd.parse_data_handles_field(body)
+        if legacy_handles:
+            raise DataAccessError(
+                "data_capability_missing",
+                "data_handles require a managed Slurm container target",
+                409,
             )
         overrides = self._body_overrides(body)
         return web.json_response(
@@ -12074,8 +12855,10 @@ class Gateway:
                     "env",
                     "cwd",
                     "workspace",
+                    "data_handles",
                 },
             )
+            data_handles = gd.parse_data_handles_field(body)
             overrides = self._parse_managed_overrides(body)
             supplied_fields, raw_supplied = self._managed_request_presence(body)
             queue = body.get("queue")
@@ -12120,6 +12903,7 @@ class Gateway:
                 environment=environment,
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
+                data_handles=data_handles,
                 **run_fields,
             )
             audit_run_mode = result.get("run_mode")
@@ -12147,6 +12931,8 @@ class Gateway:
                 job_id=result.get("job_id"),
                 run_mode=audit_run_mode,
                 workspace=audit_workspace,
+                data_handles=result.get("data_handles"),
+                data_mounts=result.get("data_mounts"),
             )
             return _bounded_json_response(
                 result, correlation_id=request.get("correlation_id")
@@ -12157,6 +12943,13 @@ class Gateway:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on target-sbatch; run "
                 "target-open first to establish a connection"
+            )
+        legacy_handles = gd.parse_data_handles_field(body)
+        if legacy_handles:
+            raise DataAccessError(
+                "data_capability_missing",
+                "data_handles require a managed Slurm container target",
+                409,
             )
         return web.json_response(
             await self.target_sbatch(
@@ -12738,8 +13531,17 @@ class Gateway:
             deployment_id=getattr(record, "deployment_id", None),
             job_id=record.job_id,
         )
+        diagnostic = dict(mapping)
+        data_fields = gd.job_data_fields(
+            self,
+            record,
+            client,
+            admin_diagnostic=bool(client.is_admin),
+        )
+        if data_fields is not None:
+            diagnostic.update(data_fields)
         return _bounded_json_response(
-            dict(mapping), correlation_id=request.get("correlation_id")
+            diagnostic, correlation_id=request.get("correlation_id")
         )
 
     async def h_list_jobs(self, request: web.Request) -> web.Response:
@@ -12788,7 +13590,11 @@ class Gateway:
             record = await self.wait_job(record.job_id, timeout=timeout)
         else:
             record = await self.refresh_job_if_stale(record.job_id)
-        return web.json_response(self._job_public(record))
+        return web.json_response(
+            self._job_public(
+                record, client=client, admin_diagnostic=client.is_admin
+            )
+        )
 
     async def h_cancel_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -12923,7 +13729,7 @@ class Gateway:
             unsent_before_dispatch=unsent_before_dispatch,
             unsent=unsent_before_dispatch,
         )
-        return web.json_response(self._job_public(released))
+        return web.json_response(self._job_public(released, client=client))
 
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -13582,6 +14388,8 @@ class Gateway:
             # the request returns to a clean pending state.
             self.enrollments.release_claim(request_id)
         pending.token = token
+        with contextlib.suppress(Exception):
+            self._sync_data_clients()
         log.info(
             "approved enrollment %s: client %r -> targets %s",
             request_id,
@@ -14128,6 +14936,598 @@ class Gateway:
         async with self._sftp_session(client, request) as sftp:
             return web.json_response(await files_chmod(sftp, path, mode))
 
+    # -- data directory grant endpoints -----------------------------------
+    def _project_data_item_target(
+        self,
+        client: Client,
+        item: dict[str, Any],
+        *,
+        selector_hint: str | None = None,
+    ) -> dict[str, Any]:
+        physical = item.get("target")
+        if isinstance(physical, str) and physical:
+            projected = gd.project_target_selector(
+                self,
+                client,
+                physical,
+                selector_hint=selector_hint,
+                admin=client.is_admin,
+            )
+            item["target"] = projected
+            if client.is_admin:
+                item["physical_target"] = physical
+        return item
+
+    @staticmethod
+    def _require_data_list_scope(
+        client: Client, parsed: Any
+    ) -> None:
+        if client.is_admin:
+            return
+        if parsed.for_client not in (None, client.client_id):
+            raise DataAccessError(
+                "data_access_denied",
+                "cannot filter other clients' data records",
+                403,
+            )
+        if parsed.client_regex is not None or parsed.approved_by is not None:
+            raise DataAccessError(
+                "data_access_denied",
+                "administrator privileges are required for this filter",
+                403,
+            )
+
+    async def h_data_request_create(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        self._begin_audit(request, client, None, "data-request")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(
+            DataRequestCreateRequest, body, "data.request"
+        )
+        physical, _target = gd.resolve_target_selector(
+            self, client, parsed.target
+        )
+        _set_audit_context(request, target=physical)
+        service = self._data_access()
+        record = service.create_request(
+            client=client.client_id,
+            target=physical,
+            path=parsed.path,
+            access=parsed.access,
+            reason=parsed.reason,
+            label=parsed.label,
+            request_id=parsed.request_id,
+            requested_selector=parsed.target,
+        )
+        projection = service.request_projection(record)
+        projection = gd.project_request_view(
+            self,
+            client,
+            projection,
+            record,
+            admin=client.is_admin,
+        )
+        _set_audit_context(
+            request,
+            request_id=record.request_id,
+            handle=record.resource_id,
+            grant_id=record.grant_id,
+            requested_access=record.requested_access,
+            decision=record.state,
+        )
+        self._audit_success(request)
+        return _bounded_json_response(
+            projection, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_requests_list(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        self._begin_audit(request, client, None, "data-requests")
+        parsed = gd.parse_query_model(
+            request,
+            DataRequestsListRequest,
+            {
+                "status",
+                "target",
+                "for_client",
+                "client_regex",
+                "path",
+                "path_regex",
+                "approved_by",
+                "cursor",
+                "limit",
+            },
+            "data.requests",
+        )
+        self._require_data_list_scope(client, parsed)
+        target_filter = None
+        selector_hint = None
+        if parsed.target is not None:
+            physical, _target = gd.resolve_target_selector(
+                self, client, parsed.target, admin=client.is_admin
+            )
+            target_filter = physical
+            if parsed.target != physical:
+                selector_hint = parsed.target
+        result = self._data_access().list_requests(
+            caller=client.client_id,
+            admin=client.is_admin,
+            status=parsed.status,
+            target=target_filter,
+            for_client=parsed.for_client,
+            client_regex=parsed.client_regex,
+            path=parsed.path,
+            path_regex=parsed.path_regex,
+            approved_by=parsed.approved_by,
+            cursor=parsed.cursor,
+            limit=parsed.limit,
+        )
+        items = []
+        for item in result.get("items", ()):
+            if not isinstance(item, dict):
+                continue
+            projected = self._project_data_item_target(
+                client,
+                dict(item),
+                selector_hint=selector_hint or item.get("requested_selector"),
+            )
+            if client.is_admin and isinstance(item.get("target"), str):
+                projected["physical_target"] = item.get("target")
+            items.append(projected)
+        self._audit_success(request)
+        return _bounded_json_response(
+            {"items": items, "next_cursor": result.get("next_cursor")},
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_data_request_get(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        request_id = request.match_info["id"]
+        self._begin_audit(request, client, None, "data-request-detail")
+        service = self._data_access()
+        record = service.get_request(
+            request_id, caller=client.client_id, admin=client.is_admin
+        )
+        projection = service.request_projection(record)
+        projection = gd.project_request_view(
+            self, client, projection, record, admin=client.is_admin
+        )
+        _set_audit_context(
+            request,
+            request_id=record.request_id,
+            grant_id=record.grant_id,
+            handle=record.resource_id,
+            decision=record.state,
+        )
+        self._audit_success(request)
+        return _bounded_json_response(
+            projection, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_request_cancel(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        request_id = request.match_info["id"]
+        self._begin_audit(request, client, None, "data-request-cancel")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(
+            DataDenyRequest, body, "data.request.cancel"
+        )
+        service = self._data_access()
+        record = service.cancel_request(
+            request_id,
+            caller=client.client_id,
+            admin=client.is_admin,
+            reason=parsed.reason,
+        )
+        projection = service.request_projection(record)
+        projection = gd.project_request_view(
+            self, client, projection, record, admin=client.is_admin
+        )
+        _set_audit_context(
+            request,
+            request_id=record.request_id,
+            decision=record.state,
+            reason=parsed.reason,
+        )
+        self._audit_success(request)
+        return _bounded_json_response(
+            projection, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_request_approve(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        gd.require_data_admin(client)
+        request_id = request.match_info["id"]
+        self._begin_audit(request, client, None, "data-approve")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(
+            DataApproveRequest, body, "data.request.approve"
+        )
+        service = self._data_access()
+        record = service.get_request(
+            request_id, caller=client.client_id, admin=True
+        )
+        target_name = record.target
+        _set_audit_context(request, target=target_name)
+        target = self.config.targets.get(target_name)
+        if target is None:
+            raise DataAccessError(
+                "data_capability_missing",
+                "target is no longer configured",
+                409,
+            )
+        gd.require_data_capable_target(self, target)
+        if record.state != "pending":
+            approved = service.approve_request(
+                record.request_id,
+                actor=client.client_id,
+                access=parsed.access,
+                path=parsed.path,
+                mount_at=parsed.mount_at,
+                label=parsed.label,
+                reason=parsed.reason,
+            )
+            projection = service.request_projection(approved)
+            projection = gd.project_request_view(
+                self, client, projection, approved, admin=True
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                projection, correlation_id=request.get("correlation_id")
+            )
+        raw_source = (
+            parsed.path if parsed.path is not None else record.requested_path
+        )
+        effective_access = (
+            parsed.access
+            if parsed.access is not None
+            else record.requested_access
+        )
+        canonical, metadata = await gd.probe_source_directory(
+            self, target_name, raw_source, access=effective_access
+        )
+        destination_candidate = (
+            parsed.mount_at if parsed.mount_at is not None else canonical
+        )
+        gd.validate_destination_for_target(
+            self, target, destination_candidate, source=canonical
+        )
+        try:
+            approved = service.approve_request(
+                record.request_id,
+                actor=client.client_id,
+                access=parsed.access,
+                path=canonical,
+                mount_at=parsed.mount_at,
+                label=parsed.label,
+                reason=parsed.reason,
+                source_metadata=metadata,
+                protected_paths=gd.target_protected_source_paths(
+                    self, target
+                ),
+                other_binds=gd.other_binds_for_target_approval(
+                    self,
+                    target,
+                    account_home=metadata.get("route_account_home"),
+                ),
+            )
+        except DataAccessError as exc:
+            raise gd.suggest_mount_conflict(exc, destination_candidate) from None
+        projection = service.request_projection(approved)
+        projection = gd.project_request_view(
+            self, client, projection, approved, admin=True
+        )
+        elevated = (
+            approved.requested_access == "ro"
+            and approved.approved_access == "rw"
+        )
+        _set_audit_context(
+            request,
+            request_id=approved.request_id,
+            handle=approved.resource_id,
+            grant_id=approved.grant_id,
+            requested_access=approved.requested_access,
+            approved_access=approved.approved_access,
+            decision=approved.state,
+            reason=parsed.reason,
+        )
+        if elevated:
+            _set_audit_context(request, elevation=True)
+        self._audit_success(
+            request,
+            request_id=approved.request_id,
+            grant_id=approved.grant_id,
+            resource_id=approved.resource_id,
+            requested_access=approved.requested_access,
+            approved_access=approved.approved_access,
+            decision="approved",
+            elevation=elevated,
+        )
+        return _bounded_json_response(
+            projection, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_request_deny(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        gd.require_data_admin(client)
+        request_id = request.match_info["id"]
+        self._begin_audit(request, client, None, "data-deny")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(DataDenyRequest, body, "data.request.deny")
+        service = self._data_access()
+        record = service.deny_request(
+            request_id,
+            actor=client.client_id,
+            reason=parsed.reason,
+            caller=client.client_id,
+            admin=client.is_admin,
+        )
+        projection = service.request_projection(record)
+        projection = gd.project_request_view(
+            self, client, projection, record, admin=True
+        )
+        _set_audit_context(
+            request,
+            request_id=record.request_id,
+            decision=record.state,
+            reason=parsed.reason,
+        )
+        self._audit_success(request)
+        return _bounded_json_response(
+            projection, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_resources_list(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        self._begin_audit(request, client, None, "data-resources")
+        parsed = gd.parse_query_model(
+            request,
+            DataListRequest,
+            {"target", "path", "cursor", "limit"},
+            "data.resources",
+        )
+        physical, _target = gd.resolve_target_selector(
+            self, client, parsed.target, admin=client.is_admin
+        )
+        selector_hint = parsed.target if parsed.target != physical else None
+        result = self._data_access().list_resources(
+            client=client.client_id,
+            target=physical,
+            path=parsed.path,
+            cursor=parsed.cursor,
+            limit=parsed.limit,
+        )
+        items = []
+        for item in result.get("items", ()):
+            if not isinstance(item, dict):
+                continue
+            projected = self._project_data_item_target(
+                client, dict(item), selector_hint=selector_hint
+            )
+            if client.is_admin and isinstance(item.get("target"), str):
+                projected["physical_target"] = item.get("target")
+            items.append(projected)
+        self._audit_success(request)
+        return _bounded_json_response(
+            {"items": items, "next_cursor": result.get("next_cursor")},
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_data_resolve(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        self._begin_audit(request, client, None, "data-resolve")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(DataResolveRequest, body, "data.resolve")
+        physical, _target = gd.resolve_target_selector(
+            self, client, parsed.target, admin=client.is_admin
+        )
+        result = dict(
+            self._data_access().resolve(
+                client=client.client_id,
+                target=physical,
+                path=parsed.path,
+                access=parsed.access,
+            )
+        )
+        result["target"] = gd.project_target_selector(
+            self, client, physical, admin=client.is_admin
+        )
+        if client.is_admin:
+            result["physical_target"] = physical
+        self._audit_success(request)
+        return _bounded_json_response(
+            result, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_grants_list(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        self._begin_audit(request, client, None, "data-grants")
+        parsed = gd.parse_query_model(
+            request,
+            DataGrantListRequest,
+            {
+                "status",
+                "target",
+                "for_client",
+                "client_regex",
+                "path",
+                "path_regex",
+                "approved_by",
+                "cursor",
+                "limit",
+            },
+            "data.grants",
+        )
+        self._require_data_list_scope(client, parsed)
+        target_filter = None
+        selector_hint = None
+        if parsed.target is not None:
+            physical, _target = gd.resolve_target_selector(
+                self, client, parsed.target, admin=client.is_admin
+            )
+            target_filter = physical
+            if parsed.target != physical:
+                selector_hint = parsed.target
+        result = self._data_access().list_grants(
+            caller=client.client_id,
+            admin=client.is_admin,
+            status=parsed.status,
+            target=target_filter,
+            for_client=parsed.for_client,
+            client_regex=parsed.client_regex,
+            path=parsed.path,
+            path_regex=parsed.path_regex,
+            approved_by=parsed.approved_by,
+            cursor=parsed.cursor,
+            limit=parsed.limit,
+        )
+        items = []
+        for item in result.get("items", ()):
+            if not isinstance(item, dict):
+                continue
+            projected = self._project_data_item_target(
+                client, dict(item), selector_hint=selector_hint
+            )
+            if client.is_admin and isinstance(item.get("target"), str):
+                projected["physical_target"] = item.get("target")
+            items.append(projected)
+        self._audit_success(request)
+        return _bounded_json_response(
+            {"items": items, "next_cursor": result.get("next_cursor")},
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_data_grants_create(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        gd.require_data_admin(client)
+        self._begin_audit(request, client, None, "data-grant")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(
+            DataGrantCreateRequest, body, "data.grant.create"
+        )
+        physical, target = gd.resolve_target_selector(
+            self, client, parsed.target, admin=True
+        )
+        _set_audit_context(request, target=physical)
+        canonical, metadata = await gd.probe_source_directory(
+            self, physical, parsed.path, access=parsed.access
+        )
+        destination_candidate = (
+            parsed.mount_at if parsed.mount_at is not None else canonical
+        )
+        gd.validate_destination_for_target(
+            self, target, destination_candidate, source=canonical
+        )
+        service = self._data_access()
+        try:
+            grant = service.create_grant(
+                actor=client.client_id,
+                target=physical,
+                path=canonical,
+                client=parsed.for_client,
+                access=parsed.access,
+                mount_at=parsed.mount_at,
+                label=parsed.label,
+                reason=parsed.reason,
+                source_metadata=metadata,
+                protected_paths=gd.target_protected_source_paths(
+                    self, target
+                ),
+                other_binds=gd.other_binds_for_target_approval(
+                    self,
+                    target,
+                    account_home=metadata.get("route_account_home"),
+                ),
+            )
+        except DataAccessError as exc:
+            raise gd.suggest_mount_conflict(exc, destination_candidate) from None
+        projection = service.grant_projection(grant)
+        projection = self._project_data_item_target(
+            client, projection, selector_hint=parsed.target
+        )
+        _set_audit_context(
+            request,
+            grant_id=grant.grant_id,
+            handle=grant.resource_id,
+            revision=grant.revision,
+            resource_revision=grant.resource_revision,
+            approved_access=grant.access,
+            decision="granted",
+            reason=parsed.reason,
+        )
+        self._audit_success(
+            request,
+            grant_id=grant.grant_id,
+            resource_id=grant.resource_id,
+            revision=grant.revision,
+            resource_revision=grant.resource_revision,
+            access=grant.access,
+            decision="granted",
+        )
+        return _bounded_json_response(
+            projection, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_data_grant_revoke(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        grant_id = request.match_info["id"]
+        self._begin_audit(request, client, None, "data-revoke")
+        body = await _read_closed_json(request)
+        parsed = _parse_gateway_body(
+            DataRevokeRequest, body, "data.grant.revoke"
+        )
+        service = self._data_access()
+        grant = service.revoke_grant(
+            grant_id,
+            actor=client.client_id,
+            caller=client.client_id,
+            admin=client.is_admin,
+            reason=parsed.reason,
+        )
+        projection = service.grant_projection(grant)
+        projection = self._project_data_item_target(client, projection)
+        affected, shared_jobs = gd.revoked_job_effects(self, grant)
+        closed_sessions = 0
+        if shared_jobs:
+            closed_sessions = await gd.close_revoked_shared_sessions(
+                self, grant.client, shared_jobs
+            )
+        notice = (
+            "Revocation blocks new submissions and pre-activation startup; "
+            "already-mounted private jobs keep their mounts until they end or "
+            "are cancelled, and running processes in a shared container may "
+            "retain access until the shared container stops."
+        )
+        response = {
+            "grant": projection,
+            "affected": affected,
+            "notice": notice,
+            "closed_shared_sessions": closed_sessions,
+        }
+        _set_audit_context(
+            request,
+            target=grant.target if hasattr(grant, "target") else None,
+            grant_id=grant.grant_id,
+            handle=grant.resource_id,
+            revision=grant.revision,
+            resource_revision=grant.resource_revision,
+            decision="revoked",
+            reason=parsed.reason,
+        )
+        self._audit_success(
+            request,
+            grant_id=grant.grant_id,
+            resource_id=grant.resource_id,
+            revision=grant.revision,
+            resource_revision=grant.resource_revision,
+            decision="revoked",
+            affected=affected,
+            closed_shared_sessions=closed_sessions,
+        )
+        return _bounded_json_response(
+            response, correlation_id=request.get("correlation_id")
+        )
+
     async def h_health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "version": __version__})
 
@@ -14195,6 +15595,27 @@ class Gateway:
         router.add_post("/v1/jobs/{job_id}/release", self.h_release_job)
         router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
         router.add_get("/v1/jobs/{job_id}/logs", self.h_job_logs)
+        router.add_post("/v1/data/requests", self.h_data_request_create)
+        router.add_get("/v1/data/requests", self.h_data_requests_list)
+        router.add_get(
+            "/v1/data/requests/{id}", self.h_data_request_get
+        )
+        router.add_post(
+            "/v1/data/requests/{id}/cancel", self.h_data_request_cancel
+        )
+        router.add_post(
+            "/v1/data/requests/{id}/approve", self.h_data_request_approve
+        )
+        router.add_post(
+            "/v1/data/requests/{id}/deny", self.h_data_request_deny
+        )
+        router.add_get("/v1/data/resources", self.h_data_resources_list)
+        router.add_post("/v1/data/resolve", self.h_data_resolve)
+        router.add_get("/v1/data/grants", self.h_data_grants_list)
+        router.add_post("/v1/data/grants", self.h_data_grants_create)
+        router.add_post(
+            "/v1/data/grants/{id}/revoke", self.h_data_grant_revoke
+        )
         router.add_post("/v1/exec", self.h_exec)
         router.add_post("/v1/sessions", self.h_session_create)
         router.add_get("/v1/sessions", self.h_session_list)
@@ -14650,6 +16071,8 @@ def _is_new_structured_route(request: web.Request) -> bool:
     path = getattr(request, "path", "") or ""
     if not isinstance(path, str):
         return False
+    if path.startswith("/v1/data/"):
+        return True
     if path.startswith("/v1/targets/"):
         parts = path.strip("/").split("/")
         if len(parts) >= 4:
@@ -14758,6 +16181,15 @@ async def _error_middleware(request: web.Request, handler):
                 code="",
                 http_status=getattr(response, "status", 200),
             )
+        return response
+    except DataAccessError as exc:
+        response = _structured_error(
+            code=exc.code,
+            message=exc.message,
+            status=int(exc.status),
+            correlation_id=correlation_id,
+        )
+        _audit_error(exc.code, int(exc.status))
         return response
     except PolicyError as exc:
         status = _policy_status(exc.code)

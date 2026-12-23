@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import os
+import re
 import shlex
 import sys
 import urllib.parse
@@ -841,6 +842,72 @@ def _validate_request_id_namespace(
     args.request_id = option if positional is None else positional
 
 
+_DATA_REQUEST_STATUSES = ("pending", "approved", "denied", "cancelled", "all")
+_DATA_GRANT_STATUSES = ("active", "revoked", "all")
+
+
+def _data_limit_type(value: str) -> int:
+    """Argparse type for bounded data-list page sizes (1..200)."""
+    try:
+        parsed = int(value, 10)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            "limit must be an integer from 1 to 200"
+        ) from None
+    if not 1 <= parsed <= 200:
+        raise argparse.ArgumentTypeError("limit must be between 1 and 200")
+    return parsed
+
+
+def _add_data_filter_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    statuses: tuple[str, ...],
+    default_status: str,
+) -> None:
+    """Attach the shared data request/grant list filters to a subparser."""
+    parser.add_argument(
+        "--status",
+        choices=statuses,
+        default=default_status,
+        help=f"filter by state (default: {default_status})",
+    )
+    parser.add_argument(
+        "--target", default=None, metavar="TARGET",
+        help="filter by target selector",
+    )
+    client_group = parser.add_mutually_exclusive_group()
+    client_group.add_argument(
+        "--for-client", dest="for_client", default=None, metavar="CLIENT",
+        help="filter by requester/client identity (exact match)",
+    )
+    client_group.add_argument(
+        "--client-regex", dest="client_regex", default=None, metavar="REGEX",
+        help="filter client identity by case-sensitive regular expression",
+    )
+    path_group = parser.add_mutually_exclusive_group()
+    path_group.add_argument(
+        "--path", default=None, metavar="PATH",
+        help="filter by exact native path",
+    )
+    path_group.add_argument(
+        "--path-regex", dest="path_regex", default=None, metavar="REGEX",
+        help="filter native path by case-sensitive regular expression",
+    )
+    parser.add_argument(
+        "--approved-by", dest="approved_by", default=None, metavar="CLIENT",
+        help="filter by approving operator identity",
+    )
+    parser.add_argument(
+        "--cursor", default=None, metavar="CURSOR",
+        help="opaque pagination cursor from a previous page",
+    )
+    parser.add_argument(
+        "--limit", type=_data_limit_type, default=50, metavar="N",
+        help="maximum entries to return (default: 50, range 1..200)",
+    )
+
+
 class _TrackedTimeoutAction(argparse.Action):
     """Record that a subcommand ``--timeout`` was explicitly supplied."""
 
@@ -1031,6 +1098,134 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
 
+    p = sub.add_parser(
+        "data-requests",
+        allow_abbrev=False,
+        help="list data access requests (pending by default; admin sees all)",
+    )
+    _add_data_filter_arguments(
+        p, statuses=_DATA_REQUEST_STATUSES, default_status="pending"
+    )
+
+    p = sub.add_parser(
+        "data-request",
+        allow_abbrev=False,
+        help="show one data access request (caller or admin)",
+    )
+    p.add_argument("request_id", metavar="REQUEST_ID", help="exact request id")
+
+    p = sub.add_parser(
+        "data-approve",
+        allow_abbrev=False,
+        help="approve a data access request (admin)",
+    )
+    p.add_argument("request_id", metavar="REQUEST_ID", help="exact request id")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--read-only", dest="read_only", action="store_true",
+        help="approve read-only access (default: inherit request mode)",
+    )
+    mode.add_argument(
+        "--read-write", dest="read_write", action="store_true",
+        help="approve read-write access; an explicit elevation if requested ro",
+    )
+    p.add_argument(
+        "--path", default=None, metavar="PATH",
+        help="corrected target-side source path (default: requested path)",
+    )
+    p.add_argument(
+        "--mount-at", dest="mount_at", default=None, metavar="PATH",
+        help="container destination path (default: approved native path)",
+    )
+    p.add_argument(
+        "--label", default=None, metavar="TEXT",
+        help="optional resource label",
+    )
+    p.add_argument(
+        "--reason", default=None, metavar="TEXT",
+        help="optional decision reason",
+    )
+
+    p = sub.add_parser(
+        "data-request-cancel",
+        allow_abbrev=False,
+        help="cancel a pending data access request (caller or admin)",
+    )
+    p.add_argument("request_id", metavar="REQUEST_ID", help="exact request id")
+    p.add_argument(
+        "--reason", default=None, metavar="TEXT",
+        help="optional cancellation reason",
+    )
+
+    p = sub.add_parser(
+        "data-deny",
+        allow_abbrev=False,
+        help="deny a data access request (admin)",
+    )
+    p.add_argument("request_id", metavar="REQUEST_ID", help="exact request id")
+    p.add_argument(
+        "--reason", default=None, metavar="TEXT",
+        help="optional denial reason",
+    )
+
+    p = sub.add_parser(
+        "data-revoke",
+        allow_abbrev=False, help="revoke a data access grant (admin or owner)"
+    )
+    p.add_argument("grant_id", metavar="GRANT_ID", help="exact grant id")
+    p.add_argument(
+        "--reason", default=None, metavar="TEXT",
+        help="optional revocation reason",
+    )
+
+    p = sub.add_parser(
+        "data-grant",
+        allow_abbrev=False,
+        help="proactively grant a directory to a client (admin)",
+    )
+    p.add_argument(
+        "target", metavar="TARGET",
+        help="physical target name (admin policy is enforced by the gateway)",
+    )
+    p.add_argument(
+        "--for-client", dest="for_client", required=True, metavar="CLIENT",
+        help="recipient client id",
+    )
+    p.add_argument(
+        "--path", required=True, metavar="PATH",
+        help="absolute directory path on the target",
+    )
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--read-only", dest="read_only", action="store_true",
+        help="grant read-only access",
+    )
+    mode.add_argument(
+        "--read-write", dest="read_write", action="store_true",
+        help="grant read-write access",
+    )
+    p.add_argument(
+        "--mount-at", dest="mount_at", default=None, metavar="PATH",
+        help="container destination path (default: native path)",
+    )
+    p.add_argument(
+        "--label", default=None, metavar="TEXT",
+        help="optional resource label",
+    )
+    p.add_argument(
+        "--reason", default=None, metavar="TEXT",
+        help="optional grant reason",
+    )
+
+    p = sub.add_parser(
+        "data-grants",
+        allow_abbrev=False,
+        help="list data access grants (active by default; admin sees all)",
+    )
+    _add_data_filter_arguments(
+        p, statuses=_DATA_GRANT_STATUSES, default_status="active"
+    )
+
     p = sub.add_parser("client", help="show one client")
     p.add_argument("name")
 
@@ -1135,6 +1330,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="home subdirectory used as HOME (relative to the client home)",
     )
     p.add_argument(
+        "--data-handle", dest="data_handles", action="append", default=None,
+        metavar="HANDLE",
+        help="select an approved data resource handle (repeatable; "
+        "normalized to sorted unique order)",
+    )
+    p.add_argument(
         "--dry-run", action="store_true",
         help="preview the allocation without starting or reusing the shared job",
     )
@@ -1177,6 +1378,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--request-id", default=None, metavar="ID",
         help="idempotency id; reusing it with different settings is rejected",
+    )
+    p.add_argument(
+        "--data-handle", dest="data_handles", action="append", default=None,
+        metavar="HANDLE",
+        help="select an approved data resource handle (repeatable; "
+        "normalized to sorted unique order)",
     )
     p.add_argument(
         "--dry-run", action="store_true",
@@ -1719,6 +1926,133 @@ def _checked_selector(value: object, field: str = "target") -> str:
         _fail_structured(exc.to_dict(), code=2)
 
 
+_DATA_EXACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _data_exact_id(value: object, field: str) -> str:
+    """Require a literal data request/grant id; regex/wildcard syntax fails."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or _DATA_EXACT_ID_RE.match(value) is None
+    ):
+        _fail_structured(
+            {
+                "code": "invalid_request",
+                "message": f"{field} must be a non-empty exact id",
+            },
+            code=2,
+        )
+    return value
+
+
+def _data_validate_regex(flag: str, value: object) -> str | None:
+    """Bounded, compilable case-sensitive regex validation for CLI filters."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not 1 <= len(value) <= 256:
+        _fail_structured(
+            {
+                "code": "invalid_regex",
+                "message": (
+                    f"{flag} must be a non-empty regular expression of at "
+                    "most 256 characters"
+                ),
+            },
+            code=2,
+        )
+    try:
+        re.compile(value)
+    except (re.error, RecursionError, OverflowError):
+        _fail_structured(
+            {
+                "code": "invalid_regex",
+                "message": f"{flag} is not a valid regular expression",
+            },
+            code=2,
+        )
+    return value
+
+
+def _data_filter_query(
+    args: argparse.Namespace,
+    *,
+    statuses: tuple[str, ...],
+    default_status: str,
+) -> str:
+    """Validate shared list filters and build the encoded query string."""
+    for_client = getattr(args, "for_client", None)
+    client_regex = getattr(args, "client_regex", None)
+    path = getattr(args, "path", None)
+    path_regex = getattr(args, "path_regex", None)
+    if for_client is not None and client_regex is not None:
+        _fail_structured(
+            {
+                "code": "invalid_request",
+                "message": "--for-client and --client-regex are mutually exclusive",
+            },
+            code=2,
+        )
+    if path is not None and path_regex is not None:
+        _fail_structured(
+            {
+                "code": "invalid_request",
+                "message": "--path and --path-regex are mutually exclusive",
+            },
+            code=2,
+        )
+    _data_validate_regex("--client-regex", client_regex)
+    _data_validate_regex("--path-regex", path_regex)
+    status = getattr(args, "status", None) or default_status
+    if status not in statuses:
+        _fail_structured(
+            {
+                "code": "invalid_request",
+                "message": "invalid --status value",
+            },
+            code=2,
+        )
+    target = getattr(args, "target", None)
+    if target is not None:
+        target = _checked_selector(target)
+    limit = getattr(args, "limit", 50)
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= 200
+    ):
+        _fail_structured(
+            {
+                "code": "invalid_request",
+                "message": "--limit must be between 1 and 200",
+            },
+            code=2,
+        )
+    params: list[tuple[str, str]] = [("status", status)]
+    if target is not None:
+        params.append(("target", target))
+    for key, value in (
+        ("for_client", for_client),
+        ("client_regex", client_regex),
+        ("path", path),
+        ("path_regex", path_regex),
+        ("approved_by", getattr(args, "approved_by", None)),
+        ("cursor", getattr(args, "cursor", None)),
+    ):
+        if value is not None:
+            params.append((key, str(value)))
+    params.append(("limit", str(limit)))
+    return urllib.parse.urlencode(params)
+
+
+def _suggested_data_approve_command(request_id: object) -> str:
+    """Shell-quoted approval command for pending data request guidance."""
+    return (
+        "computeMCP-gatewayctl data-approve "
+        + shlex.quote(str(request_id))
+    )
+
+
 async def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config, token_file=args.token_file)
     base = _resolve_gateway(config, args.gateway)
@@ -1928,6 +2262,7 @@ async def _run(args: argparse.Namespace) -> int:
                 client_id=getattr(args, "client", None),
             )
             overrides = _parse_overrides(args.overrides)
+            data_handles = getattr(args, "data_handles", None)
             try:
                 if args.dry_run:
                     shared_preview = _preview_body(
@@ -1938,6 +2273,7 @@ async def _run(args: argparse.Namespace) -> int:
                             if _is_managed_v2_target(config, target)
                             else None
                         ),
+                        data_handles=data_handles,
                     )
                     shared_submit = None
                 else:
@@ -1945,6 +2281,7 @@ async def _run(args: argparse.Namespace) -> int:
                     shared_submit = _submit_body(
                         None, overrides, args.root_mode, args.clean_home, None,
                         environment=getattr(args, "environment", None),
+                        data_handles=data_handles,
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
@@ -1969,6 +2306,7 @@ async def _run(args: argparse.Namespace) -> int:
         elif cmd == "target-sbatch":
             target = _checked_selector(args.target)
             overrides = _parse_overrides(args.overrides)
+            data_handles = getattr(args, "data_handles", None)
             try:
                 if args.dry_run:
                     payload = _preview_body(
@@ -1976,6 +2314,7 @@ async def _run(args: argparse.Namespace) -> int:
                         queue=args.queue,
                         environment=getattr(args, "environment", None),
                         walltime=args.walltime,
+                        data_handles=data_handles,
                     )
                 else:
                     payload = _submit_body(
@@ -1983,6 +2322,7 @@ async def _run(args: argparse.Namespace) -> int:
                         args.request_id, queue=args.queue,
                         environment=getattr(args, "environment", None),
                         walltime=args.walltime,
+                        data_handles=data_handles,
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
@@ -1993,7 +2333,7 @@ async def _run(args: argparse.Namespace) -> int:
                 # Alias previews use the structured error path so a
                 # preset_locked conflict surfaces its code/path; non-alias
                 # calls keep their historical error text.
-                if alias_target:
+                if alias_target or data_handles is not None:
                     body = await _structured_request(control,
                         "POST", f"/v1/targets/{_quote_path(target)}/preview",
                         json_body=payload,
@@ -2012,6 +2352,7 @@ async def _run(args: argparse.Namespace) -> int:
                 # or an alias selector.
                 if (
                     alias_target
+                    or data_handles is not None
                     or args.queue is not None
                     or getattr(args, "environment", None) is not None
                     or args.walltime is not None
@@ -2187,6 +2528,127 @@ async def _run(args: argparse.Namespace) -> int:
                 print(json.dumps(body, indent=2))
             else:
                 print(render_diagnosis(body))
+        elif cmd == "data-requests":
+            query = _data_filter_query(
+                args,
+                statuses=_DATA_REQUEST_STATUSES,
+                default_status="pending",
+            )
+            body = await _structured_request(
+                control, "GET", f"/v1/data/requests?{query}"
+            )
+            _emit(args, body, _render_data_requests)
+        elif cmd == "data-request":
+            request_id = _data_exact_id(args.request_id, "request_id")
+            body = await _structured_request(
+                control,
+                "GET",
+                f"/v1/data/requests/{_quote_path(request_id)}",
+            )
+            _emit(args, body, _render_data_request_detail)
+        elif cmd == "data-approve":
+            request_id = _data_exact_id(args.request_id, "request_id")
+            if getattr(args, "read_only", False) and getattr(
+                args, "read_write", False
+            ):
+                _fail_structured(
+                    {
+                        "code": "invalid_request",
+                        "message": "--read-only and --read-write are mutually exclusive",
+                    },
+                    code=2,
+                )
+            payload: dict = {}
+            if getattr(args, "read_only", False):
+                payload["access"] = "ro"
+            elif getattr(args, "read_write", False):
+                payload["access"] = "rw"
+            for key in ("path", "mount_at", "label", "reason"):
+                value = getattr(args, key, None)
+                if value is not None:
+                    payload[key] = value
+            body = await _structured_request(
+                control,
+                "POST",
+                f"/v1/data/requests/{_quote_path(request_id)}/approve",
+                json_body=payload,
+            )
+            _emit(args, body, lambda b: _render_data_approve(args, b))
+        elif cmd in ("data-request-cancel", "data-deny"):
+            request_id = _data_exact_id(args.request_id, "request_id")
+            payload = {}
+            reason = getattr(args, "reason", None)
+            if reason is not None:
+                payload["reason"] = reason
+            action = "cancel" if cmd == "data-request-cancel" else "deny"
+            body = await _structured_request(
+                control,
+                "POST",
+                f"/v1/data/requests/{_quote_path(request_id)}/{action}",
+                json_body=payload,
+            )
+            _emit(args, body, _render_data_request_detail)
+        elif cmd == "data-revoke":
+            grant_id = _data_exact_id(args.grant_id, "grant_id")
+            payload = {}
+            reason = getattr(args, "reason", None)
+            if reason is not None:
+                payload["reason"] = reason
+            body = await _structured_request(
+                control,
+                "POST",
+                f"/v1/data/grants/{_quote_path(grant_id)}/revoke",
+                json_body=payload,
+            )
+            _emit(args, body, _render_data_revoke)
+        elif cmd == "data-grant":
+            target = _checked_selector(args.target)
+            if getattr(args, "read_only", False) and getattr(
+                args, "read_write", False
+            ):
+                _fail_structured(
+                    {
+                        "code": "invalid_request",
+                        "message": "--read-only and --read-write are mutually exclusive",
+                    },
+                    code=2,
+                )
+            if getattr(args, "read_only", False):
+                access = "ro"
+            elif getattr(args, "read_write", False):
+                access = "rw"
+            else:
+                _fail_structured(
+                    {
+                        "code": "invalid_request",
+                        "message": "data-grant requires --read-only or --read-write",
+                    },
+                    code=2,
+                )
+            payload = {
+                "target": target,
+                "for_client": args.for_client,
+                "path": args.path,
+                "access": access,
+            }
+            for key in ("mount_at", "label", "reason"):
+                value = getattr(args, key, None)
+                if value is not None:
+                    payload[key] = value
+            body = await _structured_request(
+                control, "POST", "/v1/data/grants", json_body=payload
+            )
+            _emit(args, body, _render_data_grant_detail)
+        elif cmd == "data-grants":
+            query = _data_filter_query(
+                args,
+                statuses=_DATA_GRANT_STATUSES,
+                default_status="active",
+            )
+            body = await _structured_request(
+                control, "GET", f"/v1/data/grants?{query}"
+            )
+            _emit(args, body, _render_data_grants)
         elif cmd.startswith("client-"):
             await _client_action(args, control, config, cmd[len("client-"):])
         else:
@@ -2264,6 +2726,33 @@ def _target_body(factor: str | None, overrides: dict | None) -> dict | None:
     return body or None
 
 
+def _normalized_data_handles(value: object) -> list[str] | None:
+    """Validate CLI ``--data-handle`` values and return the sorted list.
+
+    ``None`` means the flag was absent and preserves the pre-existing body
+    without a ``data_handles`` field.  Duplicate, malformed or oversize
+    selections fail locally with the structured ``invalid_request`` error.
+    """
+    if value is None:
+        return None
+    try:
+        from .schemas.data import normalize_handles
+
+        return list(normalize_handles(value))
+    except (ValueError, TypeError) as exc:
+        raise InterfaceError("invalid_request", str(exc)) from None
+
+
+def _build_job_plan_body(
+    *,
+    data_handles: object = None,
+    **kwargs: object,
+) -> dict | None:
+    """Build a plan body and forward normalized ``data_handles`` when set."""
+    normalized = _normalized_data_handles(data_handles)
+    return build_plan_body(data_handles=normalized, **kwargs)
+
+
 def _submit_body(
     factor: str | None,
     overrides: dict | None,
@@ -2274,13 +2763,14 @@ def _submit_body(
     queue: str | None = None,
     environment: str | None = None,
     walltime: str | None = None,
+    data_handles: object = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
 
     Shared and private submits carry the same allocation-selecting fields; only
     the private sbatch passes a submit idempotency ``request_id``.
     """
-    body = build_plan_body(
+    body = _build_job_plan_body(
         overrides=overrides,
         root_mode=root_mode,
         clean_home=clean_home,
@@ -2288,6 +2778,7 @@ def _submit_body(
         environment=environment,
         walltime=walltime,
         request_id=request_id,
+        data_handles=data_handles,
     )
     result = dict(body) if body else {}
     if factor is not None:
@@ -2304,6 +2795,7 @@ def _preview_body(
     environment: str | None = None,
     walltime: str | None = None,
     kind: str | None = None,
+    data_handles: object = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
@@ -2313,7 +2805,7 @@ def _preview_body(
     submit idempotency id are never part of a preview. Managed shared dry-runs
     carry ``kind = "shared"``; calls without selectors keep the base body.
     """
-    return build_plan_body(
+    return _build_job_plan_body(
         overrides=overrides,
         root_mode=root_mode,
         clean_home=clean_home,
@@ -2321,6 +2813,7 @@ def _preview_body(
         environment=environment,
         walltime=walltime,
         kind=kind,
+        data_handles=data_handles,
     )
 
 
@@ -2894,6 +3387,426 @@ def _emit_status_detail(args, body: dict) -> None:
             seen.add(key)
     for key in sorted(key for key in body if key not in seen):
         print(f"{key}: {_status_detail_value(body.get(key))}")
+
+
+def _data_text(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (Mapping, list, tuple)):
+        rendered = json.dumps(value, sort_keys=True, default=str)
+        return _display_text(rendered) or "-"
+    return _display_text(value) or "-"
+
+
+def _data_get(mapping: object, *keys: str) -> object:
+    if not isinstance(mapping, Mapping):
+        return None
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def _data_nested(mapping: object, key: str) -> Mapping:
+    if not isinstance(mapping, Mapping):
+        return {}
+    value = mapping.get(key)
+    return value if isinstance(value, Mapping) else {}
+
+
+def _data_table(
+    headers: Sequence[str], rows: Sequence[Sequence[object]]
+) -> list[str]:
+    rendered = [[_data_text(cell) for cell in row] for row in rows]
+    widths = [len(header) for header in headers]
+    for row in rendered:
+        for index, cell in enumerate(row):
+            if index < len(widths):
+                widths[index] = max(widths[index], len(cell))
+    lines = [
+        "  ".join(
+            header.ljust(widths[index])
+            for index, header in enumerate(headers)
+        ).rstrip()
+    ]
+    for row in rendered:
+        lines.append(
+            "  ".join(
+                (row[index] if index < len(row) else "-").ljust(widths[index])
+                for index in range(len(headers))
+            ).rstrip()
+        )
+    return lines
+
+
+def _data_request_state(item: object) -> object:
+    return _data_get(item, "state", "request_state", "status")
+
+
+def _data_request_client(item: object) -> object:
+    return _data_get(item, "client", "client_id", "requester", "for_client")
+
+
+def _data_request_target_label(item: object) -> str:
+    target = _data_get(item, "target", "physical_target")
+    selector = _data_get(item, "requested_selector", "selector")
+    if target is not None and selector is not None and str(target) != str(selector):
+        return f"{_data_text(selector)} (target={_data_text(target)})"
+    return _data_text(selector if selector is not None else target)
+
+
+def _data_request_requested_text(item: object) -> str:
+    path = _data_get(item, "requested_path", "requested_native_path")
+    access = _data_get(item, "requested_access", "requested_mode")
+    if path is None and access is None:
+        return "-"
+    return f"{_data_text(path)} ({_data_text(access)})"
+
+
+def _data_request_effective_text(item: object) -> str:
+    approved_path = _data_get(item, "approved_path", "effective_path")
+    approved_access = _data_get(
+        item, "approved_access", "effective_access"
+    )
+    mount = _data_get(
+        item, "approved_mount_path", "mount_path", "destination"
+    )
+    if approved_path is None and approved_access is None and mount is None:
+        return "-"
+    parts: list[str] = []
+    if approved_path is not None:
+        path_text = _data_text(approved_path)
+        if approved_access is not None:
+            path_text += f" ({_data_text(approved_access)})"
+        parts.append(path_text)
+    elif approved_access is not None:
+        parts.append(f"({_data_text(approved_access)})")
+    if mount is not None and str(mount) != str(approved_path):
+        parts.append(f"-> {_data_text(mount)}")
+    return " ".join(parts) if parts else "-"
+
+
+def _data_request_destination(item: object) -> object:
+    mount = _data_get(
+        item, "approved_mount_path", "mount_path", "destination"
+    )
+    if mount is not None:
+        return mount
+    return _data_get(item, "approved_path", "effective_path")
+
+
+def _data_request_resource_id(item: object) -> object:
+    value = _data_get(item, "resource_id", "resource_handle", "handle")
+    if value is not None:
+        return value
+    resource = _data_nested(item, "resource")
+    return _data_get(resource, "resource_id", "handle")
+
+
+def _data_request_grant_id(item: object) -> object:
+    value = _data_get(item, "grant_id", "linked_grant_id")
+    if value is not None:
+        return value
+    grant = _data_nested(item, "grant")
+    return _data_get(grant, "grant_id")
+
+
+def _data_request_grant_state(item: object) -> object:
+    value = _data_get(item, "grant_state", "linked_grant_state")
+    if value is not None:
+        return value
+    for key in ("grant", "linked_grant", "grant_record"):
+        nested = _data_nested(item, key)
+        value = _data_get(nested, "state", "grant_state")
+        if value is not None:
+            return value
+    return None
+
+
+def _render_data_requests(body: dict) -> str:
+    items = body.get("items") if isinstance(body, Mapping) else None
+    if not isinstance(items, list):
+        items = []
+    if not items:
+        lines = ["no data requests"]
+    else:
+        rows: list[list[object]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            rows.append(
+                [
+                    _data_get(item, "request_id"),
+                    _data_request_state(item),
+                    _data_request_client(item),
+                    _data_request_target_label(item),
+                    _data_request_requested_text(item),
+                    _data_request_effective_text(item),
+                    _data_request_destination(item),
+                    _data_get(item, "reason"),
+                    _data_get(item, "created_at"),
+                ]
+            )
+        lines = _data_table(
+            (
+                "REQUEST",
+                "STATE",
+                "CLIENT",
+                "TARGET",
+                "REQUESTED",
+                "EFFECTIVE",
+                "DESTINATION",
+                "REASON",
+                "CREATED",
+            ),
+            rows,
+        ) if rows else ["no data requests"]
+    next_cursor = body.get("next_cursor") if isinstance(body, Mapping) else None
+    if next_cursor:
+        lines.append(f"next_cursor: {_data_text(next_cursor)}")
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if str(_data_request_state(item) or "") == "pending":
+            request_id = _data_get(item, "request_id")
+            if request_id is not None:
+                lines.append(
+                    "approve: " + _suggested_data_approve_command(request_id)
+                )
+    return "\n".join(lines)
+
+
+def _render_data_request_detail(body: dict) -> str:
+    if not isinstance(body, Mapping):
+        body = {}
+    target = _data_get(body, "target", "physical_target")
+    selector = _data_get(body, "requested_selector", "selector")
+    approved_path = _data_get(body, "approved_path", "effective_path")
+    approved_access = _data_get(body, "approved_access", "effective_access")
+    lines = [
+        f"request_id: {_data_text(_data_get(body, 'request_id'))}",
+        f"state: {_data_text(_data_request_state(body))}",
+        f"client: {_data_text(_data_request_client(body))}",
+        f"target: {_data_text(target if target is not None else selector)}",
+        f"selector: {_data_text(selector if selector is not None else target)}",
+        f"requested_path: "
+        f"{_data_text(_data_get(body, 'requested_path', 'requested_native_path'))}",
+        f"requested_access: "
+        f"{_data_text(_data_get(body, 'requested_access', 'requested_mode'))}",
+        f"effective_path: {_data_text(approved_path)}",
+        f"effective_access: {_data_text(approved_access)}",
+        f"destination: {_data_text(_data_request_destination(body))}",
+        f"reason: {_data_text(_data_get(body, 'reason'))}",
+        f"decision_actor: "
+        f"{_data_text(_data_get(body, 'decision_actor', 'decided_by'))}",
+        f"decision_reason: {_data_text(_data_get(body, 'decision_reason'))}",
+        f"resource_id: {_data_text(_data_request_resource_id(body))}",
+        f"grant_id: {_data_text(_data_request_grant_id(body))}",
+        f"grant_state: {_data_text(_data_request_grant_state(body))}",
+        f"label: {_data_text(_data_get(body, 'label'))}",
+        f"created_at: {_data_text(_data_get(body, 'created_at'))}",
+        f"updated_at: {_data_text(_data_get(body, 'updated_at'))}",
+        f"decided_at: {_data_text(_data_get(body, 'decided_at'))}",
+    ]
+    matched_field = _data_get(body, "matched_field")
+    if matched_field is not None:
+        lines.append(f"matched_field: {_data_text(matched_field)}")
+    return "\n".join(lines)
+
+
+def _render_data_approve(args: argparse.Namespace, body: dict) -> str:
+    lines = _render_data_request_detail(body).splitlines()
+    requested_access = _data_get(body, "requested_access", "requested_mode")
+    effective_access = _data_get(body, "approved_access", "effective_access")
+    if effective_access is None:
+        if getattr(args, "read_only", False):
+            effective_access = "ro"
+        elif getattr(args, "read_write", False):
+            effective_access = "rw"
+    if (
+        str(requested_access) == "ro"
+        and str(effective_access) == "rw"
+    ):
+        lines.insert(
+            0,
+            "elevation: requested ro -> approved rw "
+            "(explicit operator elevation)",
+        )
+    return "\n".join(lines)
+
+
+def _as_grant(body: object) -> Mapping:
+    if not isinstance(body, Mapping):
+        return {}
+    if _data_get(body, "grant_id") is not None:
+        return body
+    nested = body.get("grant")
+    if isinstance(nested, Mapping):
+        return nested
+    return body
+
+
+def _data_grant_field(grant: Mapping, *keys: str) -> object:
+    value = _data_get(grant, *keys)
+    if value is not None:
+        return value
+    resource = _data_nested(grant, "resource")
+    if resource:
+        return _data_get(resource, *keys)
+    return None
+
+
+def _data_grant_target(grant: Mapping) -> object:
+    return _data_grant_field(grant, "target", "physical_target", "selector")
+
+
+def _data_grant_client(grant: Mapping) -> object:
+    return _data_grant_field(grant, "client", "client_id", "for_client")
+
+
+def _data_grant_native_path(grant: Mapping) -> object:
+    return _data_grant_field(grant, "native_path", "path", "source_path")
+
+
+def _data_grant_mount_path(grant: Mapping) -> object:
+    return _data_grant_field(
+        grant, "mount_path", "destination", "container_path"
+    )
+
+
+def _data_grant_access(grant: Mapping) -> object:
+    return _data_grant_field(
+        grant, "access", "mode", "effective_access"
+    )
+
+
+def _data_grant_state(grant: Mapping) -> object:
+    return _data_get(grant, "state", "grant_state", "status")
+
+
+def _data_grant_resource_id(grant: Mapping) -> object:
+    return _data_grant_field(
+        grant, "resource_id", "resource_handle", "handle"
+    )
+
+
+def _render_data_grants(body: dict) -> str:
+    items = body.get("items") if isinstance(body, Mapping) else None
+    if not isinstance(items, list):
+        items = []
+    if not items:
+        lines = ["no data grants"]
+    else:
+        rows: list[list[object]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            grant = _as_grant(item)
+            rows.append(
+                [
+                    _data_get(grant, "grant_id"),
+                    _data_grant_client(grant),
+                    _data_grant_target(grant),
+                    _data_grant_native_path(grant),
+                    _data_grant_mount_path(grant),
+                    _data_grant_access(grant),
+                    _data_grant_state(grant),
+                    _data_grant_resource_id(grant),
+                    _data_grant_field(
+                        grant, "approved_by", "actor", "decision_actor"
+                    ),
+                    _data_grant_field(
+                        grant,
+                        "provenance_request",
+                        "provenance",
+                        "source_request",
+                        "request_id",
+                    ),
+                ]
+            )
+        lines = _data_table(
+            (
+                "GRANT",
+                "CLIENT",
+                "TARGET",
+                "NATIVE_PATH",
+                "MOUNT_PATH",
+                "ACCESS",
+                "STATE",
+                "RESOURCE",
+                "APPROVED_BY",
+                "REQUEST",
+            ),
+            rows,
+        ) if rows else ["no data grants"]
+    next_cursor = body.get("next_cursor") if isinstance(body, Mapping) else None
+    if next_cursor:
+        lines.append(f"next_cursor: {_data_text(next_cursor)}")
+    return "\n".join(lines)
+
+
+def _render_data_grant_detail(body: dict) -> str:
+    grant = _as_grant(body)
+    lines = [
+        f"grant_id: {_data_text(_data_get(grant, 'grant_id'))}",
+        f"state: {_data_text(_data_grant_state(grant))}",
+        f"client: {_data_text(_data_grant_client(grant))}",
+        f"target: {_data_text(_data_grant_target(grant))}",
+        f"native_path: {_data_text(_data_grant_native_path(grant))}",
+        f"mount_path: {_data_text(_data_grant_mount_path(grant))}",
+        f"access: {_data_text(_data_grant_access(grant))}",
+        f"resource_id: {_data_text(_data_grant_resource_id(grant))}",
+        f"approved_by: "
+        f"{_data_text(_data_grant_field(grant, 'approved_by', 'actor'))}",
+        f"provenance_request: "
+        f"{_data_text(_data_grant_field(grant, 'provenance_request', 'provenance', 'source_request'))}",
+        f"reason: {_data_text(_data_get(grant, 'reason'))}",
+        f"label: {_data_text(_data_grant_field(grant, 'label'))}",
+        f"revision: {_data_text(_data_get(grant, 'revision'))}",
+        f"resource_revision: "
+        f"{_data_text(_data_get(grant, 'resource_revision'))}",
+        f"approved_at: {_data_text(_data_get(grant, 'approved_at'))}",
+        f"updated_at: {_data_text(_data_get(grant, 'updated_at'))}",
+        f"revoked_by: {_data_text(_data_get(grant, 'revoked_by'))}",
+        f"revoked_at: {_data_text(_data_get(grant, 'revoked_at'))}",
+    ]
+    return "\n".join(lines)
+
+
+def _data_job_ids(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, Mapping):
+        job_id = _data_get(value, "job_id", "managed_job_id", "id")
+        return [str(job_id)] if job_id is not None else []
+    if isinstance(value, (list, tuple)):
+        result: list[str] = []
+        for item in value:
+            if isinstance(item, Mapping):
+                job_id = _data_get(item, "job_id", "managed_job_id", "id")
+                if job_id is not None:
+                    result.append(str(job_id))
+            elif item is not None:
+                result.append(str(item))
+        return result
+    return [str(value)]
+
+
+def _render_data_revoke(body: dict) -> str:
+    grant = _as_grant(body)
+    grant_id = _data_get(grant, "grant_id")
+    lines = [f"revoked_grant: {_data_text(grant_id)}"]
+    lines.extend(_render_data_grant_detail(grant).splitlines()[1:])
+    affected = body.get("affected") if isinstance(body, Mapping) else None
+    if not isinstance(affected, Mapping):
+        affected = {}
+    for key in ("queued", "in_flight", "running"):
+        jobs = _data_job_ids(affected.get(key))
+        rendered = ", ".join(_data_text(job) for job in jobs) or "(none)"
+        lines.append(f"affected.{key}: {rendered}")
+    return "\n".join(lines)
 
 
 def _render_enrollments(body: dict) -> str:

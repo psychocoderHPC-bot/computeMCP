@@ -534,6 +534,19 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
     token = ctx.token("live")
     marker = f"direct-status-{uuid.uuid4().hex}"
     stopped = False
+    pre_connect_config = tomllib.loads(
+        ctx.config_file.read_text(encoding="utf-8")
+    )
+    pre_connect_direct = pre_connect_config["targets"]["direct"]
+    assert pre_connect_direct.get("route_host_key_sha256", "").startswith(
+        "SHA256:"
+    )
+    if ctx.host_key_mode == "secured":
+        assert pre_connect_direct.get("host_key_check") == "accept-new"
+        assert "host_key_sha256" not in pre_connect_direct
+    else:
+        assert pre_connect_direct.get("host_key_check") == "off"
+        assert "host_key_sha256" not in pre_connect_direct
     try:
         await connect_target(ctx, http, "live", "direct")
         status = require_ok(
@@ -578,18 +591,27 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
         config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
         live_cfg = config["targets"]["live"]
         direct_cfg = config["targets"]["direct"]
+        live_direct_cfg = config["targets"]["live_direct"]
+        live_direct_env_cfg = live_direct_cfg["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]
         assert live_cfg.get("route_host_key_sha256", "").startswith("SHA256:")
         assert direct_cfg.get("route_host_key_sha256", "").startswith("SHA256:")
         if ctx.host_key_mode == "secured":
             assert live_cfg.get("host_key_check") == "on"
             env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
             assert env_cfg.get("host_key_sha256", "").startswith("SHA256:")
+            assert live_direct_cfg.get("host_key_check") == "accept-new"
+            assert live_direct_env_cfg.get("host_key_sha256", "").startswith(
+                "SHA256:"
+            )
             assert direct_cfg.get("host_key_check") == "accept-new"
             assert direct_cfg.get("host_key_sha256", "").startswith("SHA256:")
         else:
             assert live_cfg.get("host_key_check") == "off"
             env_cfg = live_cfg["queues"]["cpu"]["environments"]["ubuntu"]
             assert "host_key_sha256" not in env_cfg
+            assert "host_key_sha256" not in live_direct_env_cfg
             assert direct_cfg.get("host_key_check") == "off"
             assert "host_key_sha256" not in direct_cfg
 
@@ -1025,16 +1047,42 @@ async def test_audit_log_records_and_no_secret_leak(
         await asyncio.sleep(0.2)
     operations = {record.get("operation") for record in records}
     assert {"preview", "slurm", "sbatch-test"} <= operations, records
+
+    # Target-bound audit records may name either a configured physical target
+    # or a configured preset alias (for example the live-private aliases used
+    # by data-handle jobs). Derive the allowed selector set from the live
+    # config rather than accepting arbitrary names.
+    raw_config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
+    configured_targets = set((raw_config.get("targets") or {}).keys())
+    presets = raw_config.get("presets") or {}
+    assert isinstance(presets, dict), presets
+    configured_aliases = set(presets)
+    assert {"live", "direct"} <= configured_targets, configured_targets
+    for alias, definition in presets.items():
+        assert isinstance(definition, dict), alias
+        if "target" in definition:
+            assert definition["target"] in configured_targets, (
+                alias,
+                definition,
+            )
+        else:
+            assert definition.get("inherits") in configured_aliases, (
+                alias,
+                definition,
+            )
+    configured_selectors = configured_targets | configured_aliases
+    assert configured_aliases, "expected at least one configured preset alias"
+
     target_records = [record for record in records if record.get("target") == "live"]
     assert target_records, records
     for record in records:
         assert record.get("event") == "slurm_audit"
         # Global pre-resolution denials (for example a cancel authorization
         # denial) legitimately carry target=null; target-bound records must
-        # still name a configured target (live or the non-Slurm direct target)
+        # still name a configured physical target or configured preset alias
         # and a configured principal.
         if record.get("target") is not None:
-            assert record.get("target") in {"live", "direct"}
+            assert record.get("target") in configured_selectors, record
             assert record.get("principal") in ctx.tokens
             assert "http_status" in record
     success_ops = {

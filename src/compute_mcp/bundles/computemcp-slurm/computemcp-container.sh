@@ -5,7 +5,7 @@
 #
 # computeMCP container runtime dispatcher.
 #
-# Actions: build | configure | prepare-run | update | start | stop | shell | fingerprint | endpoint | run
+# Actions: build | configure | prepare-run | update | start | stop | shell | fingerprint | endpoint | run | data-gate
 #
 # The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker).
 # Every path, name and resource comes from the COMPUTEMCP_* environment that
@@ -43,12 +43,572 @@ export PATH
 ACTION="${1:-start}"
 
 case "$ACTION" in
-    build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run) ;;
+    build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run|data-gate) ;;
     *)
-        echo "Usage: bash $0 [build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run]" >&2
+        echo "Usage: bash $0 [build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run|data-gate]" >&2
         exit 2
         ;;
 esac
+
+# Data-directory activation gate.  Invoked by computemcp-job.sh before any
+# compute-node build, container start or user command when the per-job mount
+# plan exists.  This fixed internal action takes exactly six arguments and runs
+# only embedded Python; it must be dispatched before any runtime prerequisite
+# or environment-driven runtime action.
+if [ "$ACTION" = data-gate ]; then
+    shift || true
+    if [ "$#" -ne 6 ]; then
+        echo "Usage: bash $0 data-gate STATE PLAN JOB_ID GENERATION TARGET TIMEOUT" >&2
+        exit 2
+    fi
+    python3 - "$1" "$2" "$3" "$4" "$5" "$6" <<'PYDATAACTIVATE'
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+import unicodedata
+
+state, plan_path, job_id, generation_text, target, timeout_text = sys.argv[1:7]
+
+MAX_PLAN_BYTES = 65536
+MAX_DECISION_BYTES = 65536
+MAX_MOUNTS = 32
+PATH_MAX_BYTES = 1024
+DATA_ID_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}\Z")
+GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}\Z")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+MOUNT_KEYS = frozenset(
+    {
+        "handle",
+        "grant_id",
+        "native_path",
+        "mount_path",
+        "access",
+        "resource_revision",
+        "grant_revision",
+    }
+)
+PLAN_KEYS = frozenset({"plan_digest", "shared", "mounts", "handles", "audience"})
+DECISION_KEYS = frozenset(
+    {
+        "job_id",
+        "deployment_generation",
+        "nonce",
+        "plan_digest",
+        "allowed",
+        "reason_code",
+        "issued_at",
+        "expires_at",
+    }
+)
+
+
+def die(code, message):
+    sys.stderr.write("data activation gate failed [%s]: %s\n" % (code, message))
+    raise SystemExit(2)
+
+
+def has_control(value):
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            return True
+        if unicodedata.category(ch) == "Cc":
+            return True
+    return False
+
+
+def normalize_path(value, what):
+    if not isinstance(value, str) or not value:
+        die("data_source_invalid", "%s must be a non-empty string" % what)
+    if value[0] == "-" or value[0].isspace():
+        die("data_source_invalid", "%s must not start with whitespace or an option marker" % what)
+    if has_control(value):
+        die("data_source_invalid", "%s contains control characters" % what)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        die("data_source_invalid", "%s is not valid UTF-8" % what)
+    if len(encoded) > PATH_MAX_BYTES:
+        die("data_source_invalid", "%s is too long" % what)
+    if not value.startswith("/"):
+        die("data_source_invalid", "%s must be absolute" % what)
+    if "//" in value:
+        die("data_source_invalid", "%s contains duplicate separators" % what)
+    if "," in value or ":" in value:
+        die("data_source_invalid", "%s contains bind delimiter characters" % what)
+    if value == "/":
+        die("data_source_invalid", "%s must not be the root path" % what)
+    if value.endswith("/"):
+        value = value[:-1]
+    if "//" in value:
+        die("data_source_invalid", "%s contains duplicate separators" % what)
+    for component in value[1:].split("/"):
+        if component in ("", ".", ".."):
+            die("data_source_invalid", "%s contains an invalid component" % what)
+    return value
+
+
+def contains_path(base, path):
+    if base == "/":
+        return path.startswith("/") and path != "/"
+    return path == base or path.startswith(base + "/")
+
+
+def paths_overlap(first, second):
+    if first == second:
+        return True
+    return contains_path(first, second) or contains_path(second, first)
+
+
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def load_json_bytes(raw):
+    try:
+        text = raw.decode("utf-8")
+        return json.loads(
+            text,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        die("data_source_invalid", "invalid JSON document: %s" % exc)
+
+
+def read_regular_bounded(path, limit, missing_code, missing_message, invalid_code, label):
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        die(missing_code, missing_message)
+    except OSError as exc:
+        die(invalid_code, "%s is inaccessible: %s" % (label, exc))
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        die(invalid_code, "%s is not a regular file" % label)
+    if lst.st_size > limit:
+        die(invalid_code, "%s is too large" % label)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        die(missing_code, missing_message)
+    except OSError as exc:
+        die(invalid_code, "%s cannot be opened safely: %s" % (label, exc))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > limit:
+            die(invalid_code, "%s is not a bounded regular file" % label)
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                die(invalid_code, "%s is too large" % label)
+            chunks.append(chunk)
+        return b"".join(chunks), fst
+    finally:
+        os.close(fd)
+
+
+def decode_mountinfo_field(value):
+    def repl(match):
+        return chr(int(match.group(1), 8))
+
+    return re.sub(r"\\([0-7]{3})", repl, value)
+
+
+def nested_mountpoints(source):
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as stream:
+            lines = stream.read(4 * 1024 * 1024).splitlines()
+    except OSError as exc:
+        die("data_source_unavailable", "cannot read /proc/self/mountinfo: %s" % exc)
+    found = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        mount_point = os.path.normpath(decode_mountinfo_field(fields[4]))
+        if mount_point == source:
+            continue
+        if contains_path(source, mount_point):
+            found.append(mount_point)
+    return found
+
+
+def validate_source(source, access):
+    try:
+        lst = os.lstat(source)
+    except FileNotFoundError:
+        die("data_source_missing", "source directory is missing: %s" % source)
+    except OSError as exc:
+        die("data_source_unavailable", "source directory is inaccessible: %s (%s)" % (source, exc))
+    if stat.S_ISLNK(lst.st_mode):
+        die("data_source_changed", "source root must not be a symlink: %s" % source)
+    if not stat.S_ISDIR(lst.st_mode):
+        die("data_source_not_directory", "source is not a directory: %s" % source)
+    try:
+        real = os.path.realpath(source)
+    except OSError as exc:
+        die("data_source_changed", "source canonical path cannot be resolved: %s" % source)
+    if real != source:
+        die("data_source_changed", "source is not canonical: %s" % source)
+    if not os.access(source, os.R_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
+    if access == "rw" and not os.access(source, os.W_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not writable and searchable for rw access: %s" % source)
+    # Intermediate ancestors may be owned by other users, use permissive
+    # modes or contain symlinks; on shared HPC storage path replacement risk is
+    # accepted.  Only the final canonical source root is validated here.
+    nested = nested_mountpoints(source)
+    if nested:
+        die("data_source_unavailable", "source contains a nested mountpoint: %s" % nested[0])
+
+
+def validate_plan(plan):
+    if not isinstance(plan, dict):
+        die("data_source_invalid", "data plan must be a JSON object")
+    if set(plan) != PLAN_KEYS:
+        die("data_source_invalid", "data plan has unexpected or missing fields")
+    plan_digest = plan["plan_digest"]
+    if not isinstance(plan_digest, str) or not DIGEST_RE.fullmatch(plan_digest):
+        die("data_source_invalid", "plan_digest must be a sha256 digest")
+    shared = plan["shared"]
+    if not isinstance(shared, bool):
+        die("data_source_invalid", "shared must be a boolean")
+    mounts = plan["mounts"]
+    if not isinstance(mounts, list) or not (1 <= len(mounts) <= MAX_MOUNTS):
+        die("data_source_invalid", "plan mounts must contain 1..32 entries")
+    normalized = []
+    for index, mount in enumerate(mounts):
+        if not isinstance(mount, dict) or set(mount) != MOUNT_KEYS:
+            die("data_source_invalid", "mount %d has unexpected or missing fields" % index)
+        handle = mount["handle"]
+        grant_id = mount["grant_id"]
+        if not isinstance(handle, str) or not DATA_ID_RE.fullmatch(handle):
+            die("data_source_invalid", "mount %d has an invalid handle" % index)
+        if not isinstance(grant_id, str) or not GRANT_ID_RE.fullmatch(grant_id):
+            die("data_source_invalid", "mount %d has an invalid grant_id" % index)
+        access = mount["access"]
+        if access not in ("ro", "rw"):
+            die("data_source_invalid", "mount %d has an invalid access mode" % index)
+        native = normalize_path(mount["native_path"], "native_path")
+        destination = normalize_path(mount["mount_path"], "mount_path")
+        resource_revision = mount["resource_revision"]
+        grant_revision = mount["grant_revision"]
+        for label, value in (
+            ("resource_revision", resource_revision),
+            ("grant_revision", grant_revision),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+                or value > 2**63 - 1
+            ):
+                die("data_source_invalid", "mount %d has an invalid %s" % (index, label))
+        normalized.append(
+            {
+                "handle": handle,
+                "grant_id": grant_id,
+                "native_path": native,
+                "mount_path": destination,
+                "access": access,
+                "resource_revision": resource_revision,
+                "grant_revision": grant_revision,
+            }
+        )
+    handles = [item["handle"] for item in normalized]
+    if handles != sorted(handles) or len(set(handles)) != len(handles):
+        die("data_source_invalid", "plan handles must be sorted and unique")
+    declared = plan["handles"]
+    if (
+        not isinstance(declared, list)
+        or any(not isinstance(item, str) for item in declared)
+        or declared != handles
+    ):
+        die("data_source_invalid", "plan handles do not match mounts")
+    audience = plan["audience"]
+    if (
+        not isinstance(audience, list)
+        or any(
+            not isinstance(item, str) or not item or len(item) > 256
+            for item in audience
+        )
+        or audience != sorted(audience)
+        or len(set(audience)) != len(audience)
+    ):
+        die("data_source_invalid", "plan audience must be sorted and unique")
+    if not shared and audience:
+        die("data_source_invalid", "private plan must not carry an audience")
+    mount_payloads = []
+    for item in normalized:
+        if shared:
+            mount_payloads.append(
+                {
+                    "handle": item["handle"],
+                    "native_path": item["native_path"],
+                    "mount_path": item["mount_path"],
+                    "access": item["access"],
+                    "resource_revision": item["resource_revision"],
+                }
+            )
+        else:
+            mount_payloads.append(item)
+    payload = {
+        "handles": handles,
+        "mounts": mount_payloads,
+        "shared": shared,
+        "audience": audience,
+    }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if plan_digest != expected:
+        die("data_source_invalid", "plan_digest does not match the plan contents")
+    for i, first in enumerate(normalized):
+        for second in normalized[i + 1:]:
+            if paths_overlap(first["mount_path"], second["mount_path"]):
+                die("mount_path_conflict", "selected mount destinations overlap")
+            if (
+                paths_overlap(first["native_path"], second["native_path"])
+                and first["access"] != second["access"]
+            ):
+                die("mount_path_conflict", "overlapping sources use contradictory access modes")
+    return plan_digest, shared, handles, normalized
+
+
+def atomic_write(path, payload):
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), secrets.token_hex(4))
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        data = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8") + b"\n"
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+    die("data_activation_invalid", "COMPUTEMCP_JOB_ID is missing or invalid for a data-enabled job")
+if not isinstance(target, str) or not TARGET_RE.fullmatch(target):
+    die("data_activation_invalid", "COMPUTEMCP_SYSTEM is missing or invalid for a data-enabled job")
+if not re.fullmatch(r"[0-9]{1,18}", generation_text or ""):
+    die("data_activation_invalid", "COMPUTEMCP_DEPLOYMENT_GENERATION must be a non-negative integer")
+deployment_generation = int(generation_text)
+if not re.fullmatch(r"[0-9]{1,4}", timeout_text or ""):
+    die("data_activation_invalid", "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT must be an integer")
+timeout = int(timeout_text)
+if timeout < 1 or timeout > 3600:
+    die("data_activation_invalid", "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT must be between 1 and 3600")
+storage_root = os.environ.get("COMPUTEMCP_STORAGE_ROOT", "")
+system_env = os.environ.get("COMPUTEMCP_SYSTEM", "")
+if not isinstance(storage_root, str) or not storage_root:
+    die("data_activation_invalid", "COMPUTEMCP_STORAGE_ROOT is required for data-gate")
+storage_root = normalize_path(storage_root, "storage root")
+if not isinstance(system_env, str) or system_env != target:
+    die("data_activation_invalid", "COMPUTEMCP_SYSTEM does not match the data-gate target")
+if not isinstance(state, str) or not state:
+    die("data_activation_invalid", "data-gate state directory is invalid")
+state = normalize_path(state, "state directory")
+expected_state = "%s/%s/state/jobs/%s" % (storage_root, target, job_id)
+if state != expected_state:
+    die("data_activation_invalid", "data-gate state directory is outside the managed job state path")
+try:
+    state_stat = os.lstat(state)
+except OSError as exc:
+    die("data_activation_invalid", "data-gate state directory is inaccessible: %s" % exc)
+if stat.S_ISLNK(state_stat.st_mode) or not stat.S_ISDIR(state_stat.st_mode):
+    die("data_activation_invalid", "data-gate state directory is not a real directory")
+if state_stat.st_uid != os.getuid() or (state_stat.st_mode & 0o022):
+    die("data_activation_invalid", "data-gate state directory has unsafe ownership or permissions")
+if not isinstance(plan_path, str) or not plan_path:
+    die("data_source_invalid", "data plan path is invalid")
+plan_path = normalize_path(plan_path, "data plan path")
+if plan_path != os.path.join(state, "data-plan.json"):
+    die("data_source_invalid", "data plan path is outside the managed job state directory")
+
+raw_plan, _plan_stat = read_regular_bounded(
+    plan_path,
+    MAX_PLAN_BYTES,
+    "data_source_missing",
+    "data plan file is missing",
+    "data_source_invalid",
+    "data plan",
+)
+plan = load_json_bytes(raw_plan)
+plan_digest, shared, handles, mounts = validate_plan(plan)
+for mount in mounts:
+    validate_source(mount["native_path"], mount["access"])
+
+decision_path = os.path.join(state, "data-activation-decision.json")
+try:
+    os.unlink(decision_path)
+except FileNotFoundError:
+    pass
+except OSError as exc:
+    die("data_activation_invalid", "cannot clear stale activation decision: %s" % exc)
+
+request = {
+    "job_id": job_id,
+    "deployment_generation": deployment_generation,
+    "nonce": secrets.token_hex(16),
+    "plan_digest": plan_digest,
+    "target": target,
+    "shared": shared,
+    "handles": handles,
+    "requested_at": time.time(),
+}
+request_path = os.path.join(state, "data-activation-request.json")
+try:
+    atomic_write(request_path, request)
+except OSError as exc:
+    die("data_activation_invalid", "cannot publish activation request: %s" % exc)
+
+deadline = time.monotonic() + timeout
+while True:
+    if os.path.lexists(decision_path):
+        try:
+            lst = os.lstat(decision_path)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None:
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                die("data_activation_mismatch", "activation decision is not a regular file")
+            raw_decision, fst = read_regular_bounded(
+                decision_path,
+                MAX_DECISION_BYTES,
+                "data_activation_mismatch",
+                "activation decision disappeared",
+                "data_activation_mismatch",
+                "activation decision",
+            )
+            decision = load_json_bytes(raw_decision)
+            if not isinstance(decision, dict):
+                die("data_activation_mismatch", "activation decision must be a JSON object")
+            if set(decision) - DECISION_KEYS or not (
+                DECISION_KEYS - {"reason_code"}
+            ) <= set(decision):
+                die("data_activation_mismatch", "activation decision has unexpected or missing fields")
+            reason_code = decision.get("reason_code")
+            if (
+                not isinstance(decision.get("job_id"), str)
+                or not isinstance(decision.get("deployment_generation"), int)
+                or isinstance(decision.get("deployment_generation"), bool)
+                or decision["deployment_generation"] < 0
+                or not isinstance(decision.get("nonce"), str)
+                or not 1 <= len(decision["nonce"]) <= 256
+                or not isinstance(decision.get("plan_digest"), str)
+                or not DIGEST_RE.fullmatch(decision["plan_digest"])
+                or not isinstance(decision.get("allowed"), bool)
+                or (
+                    reason_code is not None
+                    and (
+                        not isinstance(reason_code, str)
+                        or not 1 <= len(reason_code) <= 128
+                        or has_control(reason_code)
+                    )
+                )
+                or isinstance(decision.get("issued_at"), bool)
+                or not isinstance(decision.get("issued_at"), (int, float))
+                or not math.isfinite(decision["issued_at"])
+                or isinstance(decision.get("expires_at"), bool)
+                or not isinstance(decision.get("expires_at"), (int, float))
+                or not math.isfinite(decision["expires_at"])
+            ):
+                die("data_activation_mismatch", "activation decision is malformed")
+            if decision["expires_at"] < decision["issued_at"]:
+                die("data_activation_mismatch", "activation decision expiry precedes issuance")
+            if decision["allowed"] and reason_code is not None:
+                die("data_activation_mismatch", "allowed activation decision carries a reason code")
+            if decision["job_id"] != job_id:
+                die("data_activation_mismatch", "activation decision job id does not match")
+            if decision["deployment_generation"] != deployment_generation:
+                die("data_activation_mismatch", "activation decision deployment generation does not match")
+            if decision["nonce"] != request["nonce"]:
+                die("data_activation_mismatch", "activation decision nonce does not match")
+            if decision["plan_digest"] != plan_digest:
+                die("data_activation_mismatch", "activation decision plan digest does not match")
+            if not decision["allowed"]:
+                die(
+                    "data_activation_denied",
+                    "activation denied: %s" % (reason_code or "denied"),
+                )
+            if decision["expires_at"] < time.time():
+                die("data_activation_expired", "activation decision has expired")
+            consumed = "%s.consumed.%d.%s" % (
+                decision_path,
+                os.getpid(),
+                secrets.token_hex(4),
+            )
+            try:
+                os.rename(decision_path, consumed)
+            except FileNotFoundError:
+                die("data_activation_mismatch", "activation decision disappeared before consumption")
+            except OSError as exc:
+                die("data_activation_mismatch", "cannot consume activation decision: %s" % exc)
+            try:
+                cst = os.lstat(consumed)
+            except OSError as exc:
+                die("data_activation_mismatch", "cannot verify consumed activation decision: %s" % exc)
+            if (cst.st_dev, cst.st_ino) != (fst.st_dev, fst.st_ino):
+                try:
+                    os.unlink(consumed)
+                except OSError:
+                    pass
+                die("data_activation_mismatch", "activation decision was replaced during validation")
+            try:
+                os.unlink(consumed)
+            except OSError as exc:
+                die("data_activation_mismatch", "cannot finalize consumed activation decision: %s" % exc)
+            break
+    now = time.monotonic()
+    if now >= deadline:
+        die("data_activation_timeout", "timed out waiting for activation decision")
+    time.sleep(min(0.2, max(0.01, deadline - now)))
+
+for mount in mounts:
+    validate_source(mount["native_path"], mount["access"])
+PYDATAACTIVATE
+    exit $?
+fi
 
 # --- Configuration from the gateway environment ---------------------------
 SYSTEM="${COMPUTEMCP_SYSTEM:-computemcp}"
@@ -250,6 +810,11 @@ JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 WORKSPACE_DIR="${COMPUTEMCP_WORKSPACE_DIR:-}"
 WORKSPACE_MODE="${COMPUTEMCP_WORKSPACE_MODE:-rw}"
+DATA_START_BIND=()
+DATA_DOCKER_MOUNT=()
+DATA_MOUNT_PATHS=()
+DATA_MOUNT_SOURCES=()
+DATA_MOUNT_ACCESS=()
 RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
@@ -1777,6 +2342,1333 @@ workspace_start_mounts() {
     fi
 }
 
+# Data-directory mounts.  The trusted provisioning helper writes the validated
+# mount plan; this loader re-validates the plan, every source directory and
+# every destination immediately before the runtime argv is constructed.  It is
+# intentionally separate from validate_workspace_mount: research directories
+# may be group-owned or group-writable.  Paths are transported as argv arrays
+# (never eval or whitespace splitting), and Docker binds use ``--mount`` rather
+# than ``-v`` so a missing source is never auto-created.
+inspect_data_destinations_with_runtime() {
+    local KIND="$1" IMAGE="$2"
+    local INSPECT_SCRIPT
+    INSPECT_SCRIPT='
+for p in "$@"; do
+  rest="${p#/}"
+  cur=""
+  conflict=""
+  while [ -n "$rest" ]; do
+    comp="${rest%%/*}"
+    if [ "$comp" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+    cur="$cur/$comp"
+    if [ -L "$cur" ]; then conflict=symlink; break; fi
+    if [ -e "$cur" ]; then
+      if [ ! -d "$cur" ]; then conflict=not_directory; break; fi
+      if [ -z "$rest" ]; then
+        found=0
+        for item in "$cur"/* "$cur"/.[!.]* "$cur"/..?*; do
+          if [ -e "$item" ] || [ -L "$item" ]; then found=1; break; fi
+        done
+        [ "$found" = 0 ] || conflict=non_empty_directory
+      fi
+    else
+      break
+    fi
+  done
+  if [ -n "$conflict" ]; then printf "%s\t%s\n" "$conflict" "$p"; fi
+done
+'
+    local TIMEOUT="${COMPUTEMCP_DATA_INSPECT_TIMEOUT:-30}"
+    if ! { [[ "$TIMEOUT" =~ ^[0-9]+$ ]] && (( TIMEOUT >= 1 && TIMEOUT <= 300 )); }; then
+        TIMEOUT=30
+    fi
+    local OUTPUT RC=0
+    if [ "$KIND" = docker ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            OUTPUT="$(timeout "$TIMEOUT" "${DOCKER_CMD[@]}" run --rm --network none \
+                --entrypoint /bin/sh "$IMAGE" -c "$INSPECT_SCRIPT" \
+                computemcp-inspect "${DATA_MOUNT_PATHS[@]}")" || RC=$?
+        else
+            OUTPUT="$("${DOCKER_CMD[@]}" run --rm --network none \
+                --entrypoint /bin/sh "$IMAGE" -c "$INSPECT_SCRIPT" \
+                computemcp-inspect "${DATA_MOUNT_PATHS[@]}")" || RC=$?
+        fi
+    else
+        if command -v timeout >/dev/null 2>&1; then
+            OUTPUT="$(timeout "$TIMEOUT" apptainer exec --fakeroot \
+                --no-mount "home,cwd,hostfs,bind-paths" --cleanenv \
+                "$IMAGE" /bin/sh -c "$INSPECT_SCRIPT" \
+                computemcp-inspect "${DATA_MOUNT_PATHS[@]}")" || RC=$?
+        else
+            OUTPUT="$(apptainer exec --fakeroot \
+                --no-mount "home,cwd,hostfs,bind-paths" --cleanenv \
+                "$IMAGE" /bin/sh -c "$INSPECT_SCRIPT" \
+                computemcp-inspect "${DATA_MOUNT_PATHS[@]}")" || RC=$?
+        fi
+    fi
+    if [ "$RC" -ne 0 ]; then
+        echo "data mount rejected [mount_path_conflict]: could not verify container destinations in $IMAGE" >&2
+        exit 2
+    fi
+    local CONFLICT DEST
+    while IFS=$'\t' read -r CONFLICT DEST; do
+        [ -n "$CONFLICT" ] || continue
+        echo "data mount rejected [mount_path_conflict]: destination $DEST conflicts with existing image content ($CONFLICT)" >&2
+        exit 2
+    done <<< "$OUTPUT"
+}
+
+validate_data_mount_destinations() {
+    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    if [ "${RUNTIME:-}" = apptainer ]; then
+        if [ "${ROOT_MODE:-fakeroot}" = clean ]; then
+            local INSPECT_IMAGE=""
+            if [ "${V2_ENV:-0}" = 1 ]; then
+                if [ -n "${IMAGE_DIR:-}" ] && [ -f "$IMAGE_DIR/base.sif" ] && [ ! -L "$IMAGE_DIR/base.sif" ]; then
+                    INSPECT_IMAGE="$IMAGE_DIR/base.sif"
+                fi
+            elif [ -n "${CLEAN_IMAGE:-}" ] && [ -f "$CLEAN_IMAGE" ] && [ ! -L "$CLEAN_IMAGE" ]; then
+                INSPECT_IMAGE="$CLEAN_IMAGE"
+            fi
+            if [ -n "$INSPECT_IMAGE" ]; then
+                inspect_data_destinations_with_runtime apptainer "$INSPECT_IMAGE"
+            fi
+            return 0
+        fi
+        local SURFACES=()
+        local SURFACE
+        for SURFACE in "${SANDBOX:-}" "${WRITABLE_SANDBOX:-}"; do
+            [ -n "$SURFACE" ] || continue
+            if [ -d "$SURFACE" ] && [ ! -L "$SURFACE" ]; then
+                SURFACES+=("$SURFACE")
+            fi
+        done
+        if [ "${#SURFACES[@]}" -eq 0 ]; then
+            return 0
+        fi
+        python3 - "${#SURFACES[@]}" "${SURFACES[@]}" "${DATA_MOUNT_PATHS[@]}" <<'PYDATASURFACE'
+import os
+import stat
+import sys
+
+count = int(sys.argv[1])
+surfaces = sys.argv[2:2 + count]
+destinations = sys.argv[2 + count:]
+
+
+def fail(conflict, destination, surface):
+    sys.stderr.write(
+        "data mount rejected [mount_path_conflict]: destination %s conflicts "
+        "with existing sandbox content (%s in %s)\n"
+        % (destination, conflict, surface)
+    )
+    raise SystemExit(2)
+
+
+for destination in destinations:
+    parts = destination.split("/")[1:]
+    for surface in surfaces:
+        current = surface
+        for index, part in enumerate(parts):
+            current = current + "/" + part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                break
+            except OSError:
+                fail("unreadable", destination, surface)
+            if stat.S_ISLNK(st.st_mode):
+                fail("symlink", destination, surface)
+            if not stat.S_ISDIR(st.st_mode):
+                fail("not_directory", destination, surface)
+            if index == len(parts) - 1:
+                try:
+                    with os.scandir(current) as entries:
+                        if next(entries, None) is not None:
+                            fail("non_empty_directory", destination, surface)
+                except OSError:
+                    fail("unreadable", destination, surface)
+PYDATASURFACE
+        return 0
+    fi
+    if [ "${RUNTIME:-}" = docker ]; then
+        if "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+            inspect_data_destinations_with_runtime docker "$DOCKER_IMAGE"
+        fi
+    fi
+}
+
+load_data_mounts() {
+    DATA_START_BIND=()
+    DATA_DOCKER_MOUNT=()
+    DATA_MOUNT_PATHS=()
+    DATA_MOUNT_SOURCES=()
+    DATA_MOUNT_ACCESS=()
+    local PLAN_FILE="${COMPUTEMCP_DATA_PLAN_FILE:-}"
+    [ -n "$PLAN_FILE" ] || return 0
+    local MOUNT_LINES
+    MOUNT_LINES="$(python3 - "$PLAN_FILE" "$SSH_USER" "${WORKSPACE_DIR:-}" \
+        "${WORKSPACE_MODE:-rw}" "${HOST_HOME:-}" <<'PYDATA_MOUNTS'
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import unicodedata
+
+plan_path, ssh_user, workspace_dir, workspace_mode, host_home = sys.argv[1:6]
+
+MAX_PLAN_BYTES = 65536
+MAX_MOUNTS = 32
+PATH_MAX_BYTES = 1024
+DATA_ID_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}\Z")
+GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}\Z")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+MOUNT_KEYS = frozenset(
+    {
+        "handle",
+        "grant_id",
+        "native_path",
+        "mount_path",
+        "access",
+        "resource_revision",
+        "grant_revision",
+    }
+)
+PLAN_KEYS = frozenset({"plan_digest", "shared", "mounts", "handles", "audience"})
+PROTECTED_DESTINATIONS = (
+    "/computemcp",
+    "/computemcp/workspace",
+    "/computemcp-identity",
+    "/computemcp-runtime",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/run",
+    "/tmp",
+    "/boot",
+    "/var",
+    "/opt",
+    "/root",
+)
+
+
+def die(code, message):
+    sys.stderr.write("data mount rejected [%s]: %s\n" % (code, message))
+    raise SystemExit(2)
+
+
+def has_control(value):
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            return True
+        if unicodedata.category(ch) == "Cc":
+            return True
+    return False
+
+
+def normalize_path(value, what, allow_root=False):
+    if not isinstance(value, str) or not value:
+        die("data_source_invalid", "%s must be a non-empty string" % what)
+    if value[0] == "-" or value[0].isspace():
+        die("data_source_invalid", "%s must not start with whitespace or an option marker" % what)
+    if has_control(value):
+        die("data_source_invalid", "%s contains control characters" % what)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        die("data_source_invalid", "%s is not valid UTF-8" % what)
+    if len(encoded) > PATH_MAX_BYTES:
+        die("data_source_invalid", "%s is too long" % what)
+    if not value.startswith("/"):
+        die("data_source_invalid", "%s must be absolute" % what)
+    if "//" in value:
+        die("data_source_invalid", "%s contains duplicate separators" % what)
+    if "," in value or ":" in value:
+        die("data_source_invalid", "%s contains bind delimiter characters" % what)
+    if value == "/":
+        if allow_root:
+            return "/"
+        die("data_source_invalid", "%s must not be the root path" % what)
+    if value.endswith("/"):
+        value = value[:-1]
+    if "//" in value:
+        die("data_source_invalid", "%s contains duplicate separators" % what)
+    for component in value[1:].split("/"):
+        if component in ("", ".", ".."):
+            die("data_source_invalid", "%s contains an invalid component" % what)
+    return value
+
+
+def contains_path(base, path):
+    if base == "/":
+        return path.startswith("/") and path != "/"
+    return path == base or path.startswith(base + "/")
+
+
+def paths_overlap(first, second):
+    if first == second:
+        return True
+    return contains_path(first, second) or contains_path(second, first)
+
+
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def load_json_bytes(raw):
+    try:
+        text = raw.decode("utf-8")
+        return json.loads(
+            text,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        die("data_source_invalid", "invalid JSON document: %s" % exc)
+
+
+def read_plan(path):
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        die("data_source_missing", "data plan file is missing")
+    except OSError as exc:
+        die("data_source_invalid", "data plan is inaccessible: %s" % exc)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        die("data_source_invalid", "data plan is not a regular file")
+    if lst.st_size > MAX_PLAN_BYTES:
+        die("data_source_invalid", "data plan is too large")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        die("data_source_invalid", "data plan cannot be opened safely: %s" % exc)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_PLAN_BYTES:
+            die("data_source_invalid", "data plan is not a bounded regular file")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, MAX_PLAN_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_PLAN_BYTES:
+                die("data_source_invalid", "data plan is too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def decode_mountinfo_field(value):
+    def repl(match):
+        return chr(int(match.group(1), 8))
+
+    return re.sub(r"\\([0-7]{3})", repl, value)
+
+
+def nested_mountpoints(source):
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as stream:
+            lines = stream.read(4 * 1024 * 1024).splitlines()
+    except OSError as exc:
+        die("data_source_unavailable", "cannot read /proc/self/mountinfo: %s" % exc)
+    found = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        mount_point = os.path.normpath(decode_mountinfo_field(fields[4]))
+        if mount_point == source:
+            continue
+        if contains_path(source, mount_point):
+            found.append(mount_point)
+    return found
+
+
+def validate_source(source, access):
+    try:
+        lst = os.lstat(source)
+    except FileNotFoundError:
+        die("data_source_missing", "source directory is missing: %s" % source)
+    except OSError as exc:
+        die("data_source_unavailable", "source directory is inaccessible: %s (%s)" % (source, exc))
+    if stat.S_ISLNK(lst.st_mode):
+        die("data_source_changed", "source root must not be a symlink: %s" % source)
+    if not stat.S_ISDIR(lst.st_mode):
+        die("data_source_not_directory", "source is not a directory: %s" % source)
+    try:
+        real = os.path.realpath(source)
+    except OSError:
+        die("data_source_changed", "source canonical path cannot be resolved: %s" % source)
+    if real != source:
+        die("data_source_changed", "source is not canonical: %s" % source)
+    if not os.access(source, os.R_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not readable and searchable: %s" % source)
+    if access == "rw" and not os.access(source, os.W_OK | os.X_OK):
+        die("data_source_unavailable", "source directory is not writable and searchable for rw access: %s" % source)
+    # Intermediate ancestors may be owned by other users, use permissive
+    # modes or contain symlinks; on shared HPC storage path replacement risk is
+    # accepted.  Only the final canonical source root is validated here.
+    nested = nested_mountpoints(source)
+    if nested:
+        die("data_source_unavailable", "source contains a nested mountpoint: %s" % nested[0])
+
+
+def validate_plan(plan):
+    if not isinstance(plan, dict):
+        die("data_source_invalid", "data plan must be a JSON object")
+    if set(plan) != PLAN_KEYS:
+        die("data_source_invalid", "data plan has unexpected or missing fields")
+    plan_digest = plan["plan_digest"]
+    if not isinstance(plan_digest, str) or not DIGEST_RE.fullmatch(plan_digest):
+        die("data_source_invalid", "plan_digest must be a sha256 digest")
+    shared = plan["shared"]
+    if not isinstance(shared, bool):
+        die("data_source_invalid", "shared must be a boolean")
+    mounts = plan["mounts"]
+    if not isinstance(mounts, list) or not (1 <= len(mounts) <= MAX_MOUNTS):
+        die("data_source_invalid", "plan mounts must contain 1..32 entries")
+    normalized = []
+    for index, mount in enumerate(mounts):
+        if not isinstance(mount, dict) or set(mount) != MOUNT_KEYS:
+            die("data_source_invalid", "mount %d has unexpected or missing fields" % index)
+        handle = mount["handle"]
+        grant_id = mount["grant_id"]
+        if not isinstance(handle, str) or not DATA_ID_RE.fullmatch(handle):
+            die("data_source_invalid", "mount %d has an invalid handle" % index)
+        if not isinstance(grant_id, str) or not GRANT_ID_RE.fullmatch(grant_id):
+            die("data_source_invalid", "mount %d has an invalid grant_id" % index)
+        access = mount["access"]
+        if access not in ("ro", "rw"):
+            die("data_source_invalid", "mount %d has an invalid access mode" % index)
+        native = normalize_path(mount["native_path"], "native_path")
+        destination = normalize_path(mount["mount_path"], "mount_path")
+        resource_revision = mount["resource_revision"]
+        grant_revision = mount["grant_revision"]
+        for label, value in (
+            ("resource_revision", resource_revision),
+            ("grant_revision", grant_revision),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+                or value > 2**63 - 1
+            ):
+                die("data_source_invalid", "mount %d has an invalid %s" % (index, label))
+        normalized.append(
+            {
+                "handle": handle,
+                "grant_id": grant_id,
+                "native_path": native,
+                "mount_path": destination,
+                "access": access,
+                "resource_revision": resource_revision,
+                "grant_revision": grant_revision,
+            }
+        )
+    handles = [item["handle"] for item in normalized]
+    if handles != sorted(handles) or len(set(handles)) != len(handles):
+        die("data_source_invalid", "plan handles must be sorted and unique")
+    declared = plan["handles"]
+    if (
+        not isinstance(declared, list)
+        or any(not isinstance(item, str) for item in declared)
+        or declared != handles
+    ):
+        die("data_source_invalid", "plan handles do not match mounts")
+    audience = plan["audience"]
+    if (
+        not isinstance(audience, list)
+        or any(
+            not isinstance(item, str) or not item or len(item) > 256
+            for item in audience
+        )
+        or audience != sorted(audience)
+        or len(set(audience)) != len(audience)
+    ):
+        die("data_source_invalid", "plan audience must be sorted and unique")
+    if not shared and audience:
+        die("data_source_invalid", "private plan must not carry an audience")
+    mount_payloads = []
+    for item in normalized:
+        if shared:
+            mount_payloads.append(
+                {
+                    "handle": item["handle"],
+                    "native_path": item["native_path"],
+                    "mount_path": item["mount_path"],
+                    "access": item["access"],
+                    "resource_revision": item["resource_revision"],
+                }
+            )
+        else:
+            mount_payloads.append(item)
+    payload = {
+        "handles": handles,
+        "mounts": mount_payloads,
+        "shared": shared,
+        "audience": audience,
+    }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    if plan_digest != expected:
+        die("data_source_invalid", "plan_digest does not match the plan contents")
+    for i, first in enumerate(normalized):
+        for second in normalized[i + 1:]:
+            if paths_overlap(first["mount_path"], second["mount_path"]):
+                die("mount_path_conflict", "selected mount destinations overlap")
+            if (
+                paths_overlap(first["native_path"], second["native_path"])
+                and first["access"] != second["access"]
+            ):
+                die("mount_path_conflict", "overlapping sources use contradictory access modes")
+    return plan_digest, shared, normalized
+
+
+if not plan_path or not plan_path.startswith("/") or has_control(plan_path):
+    die("data_source_invalid", "data plan path is invalid")
+if not isinstance(ssh_user, str) or not USER_RE.fullmatch(ssh_user) or ssh_user == "root":
+    die("data_source_invalid", "container user is invalid")
+
+_plan_digest, _shared, mounts = validate_plan(load_json_bytes(read_plan(plan_path)))
+
+other_binds = []
+if host_home:
+    other_binds.append((normalize_path(host_home, "host home", allow_root=True), "rw"))
+if workspace_dir:
+    if workspace_mode not in ("ro", "rw"):
+        die("data_source_invalid", "workspace access mode is invalid")
+    other_binds.append(
+        (normalize_path(workspace_dir, "workspace dir", allow_root=True), workspace_mode)
+    )
+
+managed_homes = ("/root", "/home/" + ssh_user)
+for mount in mounts:
+    destination = mount["mount_path"]
+    for protected in PROTECTED_DESTINATIONS:
+        if paths_overlap(destination, protected):
+            die("mount_path_conflict", "destination overlaps protected container path %s" % protected)
+    for home in managed_homes:
+        if paths_overlap(destination, home):
+            die("mount_path_conflict", "destination overlaps managed container home %s" % home)
+    for source, access in other_binds:
+        if paths_overlap(mount["native_path"], source) and (
+            mount["access"] != access
+            or (mount["access"] == "ro" and access == "rw")
+        ):
+            die("mount_path_conflict", "mount source overlaps another bind with a contradictory mode")
+
+for mount in mounts:
+    validate_source(mount["native_path"], mount["access"])
+    sys.stdout.write(
+        "%s\t%s\t%s\n"
+        % (mount["access"], mount["native_path"], mount["mount_path"])
+    )
+PYDATA_MOUNTS
+)"
+    local ACCESS SRC DST
+    while IFS=$'\t' read -r ACCESS SRC DST; do
+        [ -n "$ACCESS" ] || continue
+        case "$ACCESS" in
+            ro)
+                DATA_START_BIND+=(--bind "$SRC:$DST:ro")
+                DATA_DOCKER_MOUNT+=(--mount "type=bind,src=$SRC,dst=$DST,readonly")
+                ;;
+            rw)
+                DATA_START_BIND+=(--bind "$SRC:$DST")
+                DATA_DOCKER_MOUNT+=(--mount "type=bind,src=$SRC,dst=$DST")
+                ;;
+            *)
+                echo "data mount rejected [data_source_invalid]: invalid mount mode" >&2
+                exit 2
+                ;;
+        esac
+        DATA_MOUNT_PATHS+=("$DST")
+        DATA_MOUNT_SOURCES+=("$SRC")
+        DATA_MOUNT_ACCESS+=("$ACCESS")
+    done <<< "$MOUNT_LINES"
+    if [ "${#DATA_MOUNT_PATHS[@]}" -eq 0 ]; then
+        echo "data mount rejected [data_source_invalid]: data plan contains no mounts" >&2
+        exit 2
+    fi
+    validate_data_mount_destinations
+}
+
+# Track and clean mountpoint directories created inside a writable Apptainer
+# sandbox.  Tracking uses a sibling container-owned file next to the sandbox
+# (same directory as the writable lock) so it is shared by every job reusing
+# that sandbox and stays invisible inside the container.  The file carries the
+# sandbox device/inode identity, is opened with O_NOFOLLOW and validated
+# (owner, mode, size, strict path syntax); stale entries left by a failed or
+# crashed job are cleaned before the next start/run and on stop.
+cleanup_data_mount_destinations() {
+    local SANDBOX_ROOT="${1:-}"
+    [ -n "$SANDBOX_ROOT" ] || return 0
+    local GENERATION_ID=""
+    if [ -n "${IMAGE_DIR:-}" ]; then
+        GENERATION_ID="${IMAGE_DIR##*/}"
+    fi
+    python3 - "$SANDBOX_ROOT" "${SSH_USER:-}" "${DEPLOYMENT_ID:-}" \
+        "$GENERATION_ID" <<'PYDATACLEAN'
+import json
+import os
+import re
+import stat
+import sys
+
+root, ssh_user, deployment_id, generation = sys.argv[1:5]
+SIDECAR_SUFFIX = ".data-mount-dirs.json"
+MAX_TRACKING_BYTES = 262144
+MAX_TRACKED_PATHS = 1024
+PROTECTED = (
+    "/computemcp",
+    "/computemcp/workspace",
+    "/computemcp-identity",
+    "/computemcp-runtime",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/run",
+    "/tmp",
+    "/boot",
+    "/var",
+    "/opt",
+    "/root",
+)
+
+
+def fail(code, message):
+    sys.stderr.write(
+        "data mount cleanup failed [%s]: %s\n" % (code, message)
+    )
+    raise SystemExit(2)
+
+
+def overlaps(first, second):
+    if first == second:
+        return True
+    if first == "/":
+        return True
+    return first.startswith(second + "/") or second.startswith(first + "/")
+
+
+if (
+    not root
+    or not root.startswith("/")
+    or root == "/"
+    or root.endswith("/")
+    or "//" in root
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in root)
+    or any(part in ("", ".", "..") for part in root.split("/")[1:])
+):
+    fail("data_source_invalid", "invalid sandbox root")
+if ssh_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", ssh_user):
+    fail("state_invalid", "invalid container user for cleanup")
+for label, value in (
+    ("deployment id", deployment_id),
+    ("generation", generation),
+):
+    if len(value) > 1024 or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        fail("state_invalid", "invalid %s for cleanup" % label)
+
+sidecar = root + SIDECAR_SUFFIX
+try:
+    st = os.lstat(sidecar)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    fail("state_invalid", "cannot inspect tracking file: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    fail("state_invalid", "tracking file is not a regular non-symlink file")
+if st.st_uid != os.getuid():
+    fail("state_invalid", "tracking file is not owned by the container user")
+if stat.S_IMODE(st.st_mode) & 0o077:
+    fail("state_invalid", "tracking file permissions are too broad")
+if st.st_size <= 0 or st.st_size > MAX_TRACKING_BYTES:
+    fail("state_invalid", "tracking file size is invalid")
+try:
+    fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    fail("state_invalid", "cannot open tracking file safely: %s" % exc)
+try:
+    fst = os.fstat(fd)
+    if (
+        not stat.S_ISREG(fst.st_mode)
+        or fst.st_uid != os.getuid()
+        or stat.S_IMODE(fst.st_mode) & 0o077
+        or fst.st_size <= 0
+        or fst.st_size > MAX_TRACKING_BYTES
+    ):
+        fail("state_invalid", "tracking file changed during validation")
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_TRACKING_BYTES:
+            fail("state_invalid", "tracking file is too large")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+finally:
+    os.close(fd)
+try:
+    text = raw.decode("utf-8")
+    doc = json.loads(text)
+except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+    fail("state_invalid", "tracking file is not valid JSON: %s" % exc)
+REQUIRED_KEYS = {
+    "version",
+    "sandbox",
+    "deployment_id",
+    "generation",
+    "entries",
+}
+OPTIONAL_KEYS = {"sandbox_dev", "sandbox_ino"}
+if (
+    not isinstance(doc, dict)
+    or not REQUIRED_KEYS.issubset(doc)
+    or not set(doc).issubset(REQUIRED_KEYS | OPTIONAL_KEYS)
+):
+    fail("state_invalid", "tracking file has an invalid shape")
+if doc.get("version") != 1:
+    fail("state_invalid", "tracking file has an unsupported version")
+if doc.get("sandbox") != root:
+    fail("state_invalid", "tracking file belongs to a different sandbox path")
+if doc.get("deployment_id") != deployment_id:
+    fail("state_invalid", "tracking file deployment identity mismatch")
+if doc.get("generation") != generation:
+    fail("state_invalid", "tracking file generation identity mismatch")
+for optional_int in ("sandbox_dev", "sandbox_ino"):
+    if optional_int in doc and type(doc[optional_int]) is not int:
+        fail("state_invalid", "tracking file has invalid sandbox metadata")
+entries = doc.get("entries")
+if not isinstance(entries, list) or len(entries) > MAX_TRACKED_PATHS:
+    fail("state_invalid", "tracking file has an invalid entry list")
+clean_entries = []
+seen = set()
+for entry in entries:
+    if (
+        not isinstance(entry, dict)
+        or "path" not in entry
+        or not set(entry).issubset({"path", "dev", "ino"})
+    ):
+        fail("state_invalid", "tracking file has an invalid entry")
+    for optional_int in ("dev", "ino"):
+        if optional_int in entry and type(entry[optional_int]) is not int:
+            fail("state_invalid", "tracking file has an invalid entry metadata")
+    rel = entry.get("path")
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or len(rel.encode("utf-8")) > 1024
+        or rel.startswith("/")
+        or rel.endswith("/")
+        or "//" in rel
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel)
+    ):
+        fail("state_invalid", "tracking file contains an invalid path")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        fail("state_invalid", "tracking file contains an invalid path")
+    destination = "/" + rel
+    for protected in PROTECTED:
+        if overlaps(destination, protected):
+            fail(
+                "state_invalid",
+                "tracking file path overlaps protected container path %s"
+                % protected,
+            )
+    if ssh_user and overlaps(destination, "/home/" + ssh_user):
+        fail(
+            "state_invalid",
+            "tracking file path overlaps managed container home",
+        )
+    if rel not in seen:
+        seen.add(rel)
+        clean_entries.append(rel)
+
+
+def remove_sidecar():
+    try:
+        os.unlink(sidecar)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        fail("state_invalid", "cannot remove tracking file: %s" % exc)
+
+
+try:
+    root_stat = os.lstat(root)
+except FileNotFoundError:
+    # The sandbox itself is gone; discard its stale tracking state without
+    # touching anything.
+    remove_sidecar()
+    raise SystemExit(0)
+except OSError as exc:
+    fail("data_source_invalid", "sandbox root is inaccessible: %s" % exc)
+if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+    fail("data_source_invalid", "sandbox root is not a real directory")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+try:
+    root_fd = os.open(root, flags)
+except OSError as exc:
+    fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
+try:
+    ordered = sorted(
+        clean_entries,
+        key=lambda item: (item.count("/") + 1, len(item)),
+        reverse=True,
+    )
+    for rel in ordered:
+        parts = rel.split("/")
+        fd = os.dup(root_fd)
+        try:
+            usable = True
+            for component in parts[:-1]:
+                try:
+                    next_fd = os.open(component, flags, dir_fd=fd)
+                except OSError:
+                    usable = False
+                    break
+                os.close(fd)
+                fd = next_fd
+            if not usable:
+                continue
+            leaf = parts[-1]
+            try:
+                leaf_stat = os.lstat(leaf, dir_fd=fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISDIR(
+                leaf_stat.st_mode
+            ):
+                continue
+            try:
+                os.rmdir(leaf, dir_fd=fd)
+            except OSError:
+                # Never remove non-empty directories or entries we do not own.
+                continue
+        finally:
+            os.close(fd)
+finally:
+    os.close(root_fd)
+remove_sidecar()
+PYDATACLEAN
+}
+
+# Prepare empty mountpoint directories inside a writable Apptainer sandbox.
+# Apptainer with --writable on a sandbox has no overlay/underlay layer and
+# refuses bind mounts whose destination is missing, so create only missing
+# empty directories (with their parents) after validation.  Traversal uses
+# directory file descriptors with O_NOFOLLOW; existing non-empty directories,
+# files and symlinks remain conflicts and are never modified.  Every directory
+# created here is recorded in the shared tracking file and removed by
+# cleanup_data_mount_destinations when it is still empty; pre-existing
+# directories are never tracked or removed.
+prepare_data_mount_destinations() {
+    local SANDBOX_ROOT="${1:-}"
+    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    [ -n "$SANDBOX_ROOT" ] || return 0
+    local GENERATION_ID=""
+    if [ -n "${IMAGE_DIR:-}" ]; then
+        GENERATION_ID="${IMAGE_DIR##*/}"
+    fi
+    python3 - "$SANDBOX_ROOT" "${DEPLOYMENT_ID:-}" "$GENERATION_ID" \
+        "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
+import json
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+deployment_id = sys.argv[2]
+generation = sys.argv[3]
+destinations = sys.argv[4:]
+SIDECAR_SUFFIX = ".data-mount-dirs.json"
+MAX_TRACKING_BYTES = 262144
+MAX_TRACKED_PATHS = 1024
+MAX_INT_PLACEHOLDER = 99999999999999999999
+PROTECTED = (
+    "/computemcp",
+    "/computemcp/workspace",
+    "/computemcp-identity",
+    "/computemcp-runtime",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/run",
+    "/tmp",
+    "/boot",
+    "/var",
+    "/opt",
+    "/root",
+)
+
+
+def overlaps(first, second):
+    if first == second:
+        return True
+    if first == "/":
+        return True
+    return first.startswith(second + "/") or second.startswith(first + "/")
+
+
+def fail(code, message):
+    sys.stderr.write(
+        "data mount preparation failed [%s]: %s\n" % (code, message)
+    )
+    raise SystemExit(2)
+
+
+def validate_tracking_identity(value, label):
+    if len(value) > 1024 or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        fail("state_invalid", "invalid %s" % label)
+
+
+if (
+    not root
+    or not root.startswith("/")
+    or root == "/"
+    or root.endswith("/")
+    or "//" in root
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in root)
+    or any(part in ("", ".", "..") for part in root.split("/")[1:])
+):
+    fail("data_source_invalid", "invalid sandbox root")
+validate_tracking_identity(deployment_id, "deployment identity")
+validate_tracking_identity(generation, "generation identity")
+try:
+    root_stat = os.lstat(root)
+except OSError as exc:
+    fail("data_source_invalid", "sandbox root is inaccessible: %s (%s)" % (root, exc))
+if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+    fail("data_source_invalid", "sandbox root is not a real directory")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+try:
+    root_fd = os.open(root, flags)
+except OSError as exc:
+    fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
+root_fstat = os.fstat(root_fd)
+sidecar = root + SIDECAR_SUFFIX
+
+
+def validate_destination(destination):
+    if (
+        not destination
+        or not destination.startswith("/")
+        or destination == "/"
+        or destination.endswith("/")
+        or "//" in destination
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination)
+    ):
+        fail("data_source_invalid", "invalid mount destination")
+    parts = destination.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        fail("data_source_invalid", "invalid mount destination")
+    for protected in PROTECTED:
+        if overlaps(destination, protected):
+            fail(
+                "mount_path_conflict",
+                "destination overlaps protected container path %s" % protected,
+            )
+    return parts
+
+
+def preflight_destination(parts, destination):
+    filename = []
+    fd = os.dup(root_fd)
+    try:
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            try:
+                st = os.lstat(part, dir_fd=fd)
+            except FileNotFoundError:
+                for remaining in range(index, len(parts)):
+                    rel = "/".join(parts[: remaining + 1])
+                    if rel not in planned_seen:
+                        planned_seen.add(rel)
+                        planned_paths.append(rel)
+                return
+            except OSError as exc:
+                fail(
+                    "mount_path_conflict",
+                    "cannot inspect destination %s: %s" % (destination, exc),
+                )
+            if stat.S_ISLNK(st.st_mode):
+                fail(
+                    "mount_path_conflict",
+                    "destination contains a symlink component: %s" % destination,
+                )
+            if not stat.S_ISDIR(st.st_mode):
+                fail(
+                    "mount_path_conflict",
+                    "destination contains a non-directory component: %s"
+                    % destination,
+                )
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                fail(
+                    "mount_path_conflict",
+                    "cannot open destination component safely: %s (%s)"
+                    % (destination, exc),
+                )
+            os.close(fd)
+            fd = next_fd
+            if last:
+                try:
+                    with os.scandir(fd) as entries:
+                        if next(entries, None) is not None:
+                            fail(
+                                "mount_path_conflict",
+                                "destination exists and is not empty: %s"
+                                % destination,
+                            )
+                except OSError as exc:
+                    fail(
+                        "mount_path_conflict",
+                        "cannot inspect destination %s: %s"
+                        % (destination, exc),
+                    )
+    finally:
+        os.close(fd)
+
+
+def rollback_created(entries):
+    ordered = sorted(
+        entries.keys(),
+        key=lambda item: (item.count("/") + 1, len(item)),
+        reverse=True,
+    )
+    for rel in ordered:
+        parts = rel.split("/")
+        fd = os.dup(root_fd)
+        try:
+            usable = True
+            for component in parts[:-1]:
+                try:
+                    next_fd = os.open(component, flags, dir_fd=fd)
+                except OSError:
+                    usable = False
+                    break
+                os.close(fd)
+                fd = next_fd
+            if not usable:
+                continue
+            leaf = parts[-1]
+            try:
+                leaf_stat = os.lstat(leaf, dir_fd=fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISDIR(
+                leaf_stat.st_mode
+            ):
+                continue
+            try:
+                os.rmdir(leaf, dir_fd=fd)
+            except OSError:
+                continue
+        finally:
+            os.close(fd)
+
+
+def write_tracking(created_entries):
+    entries = [created_entries[key] for key in sorted(created_entries)]
+    if len(entries) > MAX_TRACKED_PATHS:
+        fail("state_invalid", "too many tracked mountpoint directories")
+    payload = {
+        "version": 1,
+        "sandbox": root,
+        "deployment_id": deployment_id,
+        "generation": generation,
+        "sandbox_dev": int(root_fstat.st_dev),
+        "sandbox_ino": int(root_fstat.st_ino),
+        "entries": entries,
+    }
+    data = (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        + "\n"
+    ).encode("utf-8")
+    if len(data) > MAX_TRACKING_BYTES:
+        fail("state_invalid", "tracking state exceeds size limit")
+    try:
+        existing = os.lstat(sidecar)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        fail("state_invalid", "cannot inspect tracking file: %s" % exc)
+    if existing is not None:
+        fail("state_invalid", "tracking file already exists: %s" % sidecar)
+    tmp = "%s.tmp.%d" % (sidecar, os.getpid())
+    fd = None
+    try:
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, sidecar)
+    except OSError as exc:
+        fail("state_invalid", "cannot write tracking file: %s" % exc)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+try:
+    try:
+        os.lstat(sidecar)
+    except FileNotFoundError:
+        pass
+    else:
+        fail("state_invalid", "tracking file already exists: %s" % sidecar)
+
+    planned_paths = []
+    planned_seen = set()
+    for destination in destinations:
+        parts = validate_destination(destination)
+        preflight_destination(parts, destination)
+
+    if planned_paths:
+        if len(planned_paths) > MAX_TRACKED_PATHS:
+            fail(
+                "state_invalid",
+                "too many tracked mountpoint directories (%d > %d)"
+                % (len(planned_paths), MAX_TRACKED_PATHS),
+            )
+        placeholder_entries = [
+            {
+                "path": rel,
+                "dev": MAX_INT_PLACEHOLDER,
+                "ino": MAX_INT_PLACEHOLDER,
+            }
+            for rel in sorted(planned_paths)
+        ]
+        preview = {
+            "version": 1,
+            "sandbox": root,
+            "deployment_id": deployment_id,
+            "generation": generation,
+            "sandbox_dev": MAX_INT_PLACEHOLDER,
+            "sandbox_ino": MAX_INT_PLACEHOLDER,
+            "entries": placeholder_entries,
+        }
+        preview_size = len(
+            (
+                json.dumps(
+                    preview,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        if preview_size > MAX_TRACKING_BYTES:
+            fail(
+                "state_invalid",
+                "tracking state would exceed size limit (%d > %d)"
+                % (preview_size, MAX_TRACKING_BYTES),
+            )
+
+    created_entries = {}
+    try:
+        for destination in destinations:
+            parts = destination.split("/")[1:]
+            fd = os.dup(root_fd)
+            try:
+                for index, part in enumerate(parts):
+                    last = index == len(parts) - 1
+                    try:
+                        st = os.lstat(part, dir_fd=fd)
+                    except FileNotFoundError:
+                        st = None
+                    except OSError as exc:
+                        fail(
+                            "mount_path_conflict",
+                            "cannot inspect destination %s: %s"
+                            % (destination, exc),
+                        )
+                    if st is None:
+                        created = False
+                        created_stat = None
+                        try:
+                            os.mkdir(part, 0o755, dir_fd=fd)
+                            created = True
+                            created_stat = os.lstat(part, dir_fd=fd)
+                        except FileExistsError:
+                            pass
+                        except OSError as exc:
+                            fail(
+                                "mount_path_conflict",
+                                "cannot create destination %s: %s"
+                                % (destination, exc),
+                            )
+                        if created and created_stat is not None:
+                            rel = "/".join(parts[: index + 1])
+                            created_entries.setdefault(
+                                rel,
+                                {
+                                    "path": rel,
+                                    "dev": int(created_stat.st_dev),
+                                    "ino": int(created_stat.st_ino),
+                                },
+                            )
+                        try:
+                            next_fd = os.open(part, flags, dir_fd=fd)
+                        except OSError as exc:
+                            fail(
+                                "mount_path_conflict",
+                                "destination component is not a real directory: %s (%s)"
+                                % (destination, exc),
+                            )
+                        if created:
+                            # container.sh runs under umask 077; keep created
+                            # mountpoint directories traversable by the
+                            # container account (0755) without touching
+                            # existing dirs.
+                            try:
+                                os.fchmod(next_fd, 0o755)
+                            except OSError as exc:
+                                os.close(next_fd)
+                                fail(
+                                    "mount_path_conflict",
+                                    "cannot set destination mode %s: %s"
+                                    % (destination, exc),
+                                )
+                        if last:
+                            try:
+                                with os.scandir(next_fd) as entries:
+                                    if next(entries, None) is not None:
+                                        fail(
+                                            "mount_path_conflict",
+                                            "destination exists and is not empty: %s"
+                                            % destination,
+                                        )
+                            except OSError as exc:
+                                fail(
+                                    "mount_path_conflict",
+                                    "cannot inspect destination %s: %s"
+                                    % (destination, exc),
+                                )
+                    else:
+                        if stat.S_ISLNK(st.st_mode):
+                            fail(
+                                "mount_path_conflict",
+                                "destination contains a symlink component: %s"
+                                % destination,
+                            )
+                        if not stat.S_ISDIR(st.st_mode):
+                            fail(
+                                "mount_path_conflict",
+                                "destination contains a non-directory component: %s"
+                                % destination,
+                            )
+                        try:
+                            next_fd = os.open(part, flags, dir_fd=fd)
+                        except OSError as exc:
+                            fail(
+                                "mount_path_conflict",
+                                "cannot open destination component safely: %s (%s)"
+                                % (destination, exc),
+                            )
+                        if last:
+                            try:
+                                with os.scandir(next_fd) as entries:
+                                    if next(entries, None) is not None:
+                                        fail(
+                                            "mount_path_conflict",
+                                            "destination exists and is not empty: %s"
+                                            % destination,
+                                        )
+                            except OSError as exc:
+                                fail(
+                                    "mount_path_conflict",
+                                    "cannot inspect destination %s: %s"
+                                    % (destination, exc),
+                                )
+                    os.close(fd)
+                    fd = next_fd
+            finally:
+                os.close(fd)
+
+        if created_entries:
+            write_tracking(created_entries)
+    except BaseException:
+        if created_entries:
+            rollback_created(created_entries)
+        raise
+finally:
+    os.close(root_fd)
+PYDATAPREP
+}
+
 load_run_spec() {
     RUN_ARGV=()
     RUN_ENV=()
@@ -1796,9 +3688,11 @@ load_run_spec() {
     mapfile -d '' -t RUN_ENV < "$ENV_FILE" || true
     RUN_CWD="$(head -n 1 "$CWD_FILE" 2>/dev/null || true)"
     [ -n "$RUN_CWD" ] || RUN_CWD="/home/$SSH_USER"
-    python3 - "$RUN_CWD" "$SSH_USER" "${WORKSPACE_DIR:-}" <<'PYCWD'
+    python3 - "$RUN_CWD" "$SSH_USER" "${WORKSPACE_DIR:-}" \
+        ${DATA_MOUNT_PATHS[@]+"${DATA_MOUNT_PATHS[@]}"} <<'PYCWD'
 import sys
 cwd, user, workspace = sys.argv[1:4]
+data_roots = [item for item in sys.argv[4:] if item]
 if (
     not cwd.startswith("/")
     or cwd.endswith("/")
@@ -1810,6 +3704,7 @@ if (
 allowed = ["/home/" + user]
 if workspace:
     allowed.append("/computemcp/workspace")
+allowed.extend(data_roots)
 if not any(cwd == p or cwd.startswith(p + "/") for p in allowed):
     raise SystemExit("run cwd is outside the allowed mounts")
 PYCWD
@@ -1832,7 +3727,6 @@ build_run_env_args() {
 apptainer_run() {
     command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
     [ "${RUN_MODE:-}" = headless ] || { echo 'run requires COMPUTEMCP_RUN_MODE=headless' >&2; exit 2; }
-    load_run_spec
     validate_workspace_mount
     setup_gpu_args
     local WS_BIND=()
@@ -1847,18 +3741,22 @@ apptainer_run() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
-    local ENV_ARGS=()
-    build_run_env_args
-    local ITEM
-    for ITEM in "${RUN_ENV_ARGS[@]}"; do
-        ENV_ARGS+=(--env "$ITEM")
-    done
-    local USER_CMD_ENV=(
-        env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
-        -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTFUID -u FAKEROOTFGID -u FAKEROOTSUID -u FAKEROOTSGID -u FAKEROOTDONTTRYCHOWN
-        -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE
-        -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
-    )
+    # Pass the explicit headless environment through the command wrapper
+    # instead of Apptainer --cleanenv/--env APPTAINERENV_ translation, which
+    # refuses HOME/PATH overrides and can drop user variables.  This preserves
+    # runtime-injected (e.g. GPU) container environment while stripping stale
+    # fakeroot state.
+    local USER_CMD_ENV=()
+    build_apptainer_user_cmd_env() {
+        build_run_env_args
+        USER_CMD_ENV=(
+            env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
+            -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTFUID -u FAKEROOTFGID -u FAKEROOTSUID -u FAKEROOTSGID -u FAKEROOTDONTTRYCHOWN
+            -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE
+            -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+            ${RUN_ENV_ARGS[@]+"${RUN_ENV_ARGS[@]}"}
+        )
+    }
     local BASE
     if [ "$V2_ENV" = 1 ]; then
         if [ "$ROOT_MODE" = clean ]; then
@@ -1874,6 +3772,14 @@ apptainer_run() {
                 exit 1
             fi
             v2_clean_verify_account "$BASE" || exit 1
+            if declare -F load_data_mounts >/dev/null 2>&1; then
+                load_data_mounts
+            fi
+            # Clean SIFs stay immutable: --writable-tmpfs selects Apptainer's
+            # overlay layer, which creates missing bind destinations inside the
+            # disposable overlay without touching the base image.
+            load_run_spec
+            build_apptainer_user_cmd_env
             local RUNTIME_DIR="$STATE/runtime"
             mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
             cd /
@@ -1886,9 +3792,10 @@ apptainer_run() {
                 --bind "$RUNTIME_DIR/run:/run" \
                 --bind "$RUNTIME_DIR/tmp:/tmp" \
                 ${WS_BIND[@]+"${WS_BIND[@]}"} \
+                ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-                "${ENV_ARGS[@]}" "$BASE" "${RUN_ARGV[@]}"
+                "$BASE" "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
         else
             [ -d "$SANDBOX" ] && [ ! -L "$SANDBOX" ] || { echo 'Missing sandbox template.' >&2; exit 1; }
             [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || { echo 'Missing writable sandbox.' >&2; exit 1; }
@@ -1897,6 +3804,17 @@ apptainer_run() {
             check_sandbox_arch "$WRITABLE_SANDBOX"
             verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
             check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
+            if declare -F cleanup_data_mount_destinations >/dev/null 2>&1; then
+                cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
+            fi
+            if declare -F load_data_mounts >/dev/null 2>&1; then
+                load_data_mounts
+            fi
+            if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
+                prepare_data_mount_destinations "$WRITABLE_SANDBOX"
+            fi
+            load_run_spec
+            build_apptainer_user_cmd_env
             cd /
             exec 5>&- 6>&- 7>&- 8>&-
             exec apptainer exec --fakeroot --writable --containall --cleanenv \
@@ -1905,15 +3823,27 @@ apptainer_run() {
                 --bind "$HOST_HOME:/root" \
                 --bind "$HOST_HOME:/home/$SSH_USER" \
                 ${WS_BIND[@]+"${WS_BIND[@]}"} \
+                ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-                "${ENV_ARGS[@]}" "$WRITABLE_SANDBOX" \
+                "$WRITABLE_SANDBOX" \
                 "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
         fi
     else
         [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
         check_sandbox_arch "$SANDBOX"
         check_sandbox_runtime_contract "$SANDBOX" || exit 1
+        if declare -F cleanup_data_mount_destinations >/dev/null 2>&1; then
+            cleanup_data_mount_destinations "$SANDBOX"
+        fi
+        if declare -F load_data_mounts >/dev/null 2>&1; then
+            load_data_mounts
+        fi
+        if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
+            prepare_data_mount_destinations "$SANDBOX"
+        fi
+        load_run_spec
+        build_apptainer_user_cmd_env
         cd /
         exec 5>&- 6>&- 7>&- 8>&-
         exec apptainer exec --fakeroot --writable --containall --cleanenv \
@@ -1922,21 +3852,24 @@ apptainer_run() {
             --bind "$HOST_HOME:/root" \
             --bind "$HOST_HOME:/home/$SSH_USER" \
             ${WS_BIND[@]+"${WS_BIND[@]}"} \
+            ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
             ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
             ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-            "${ENV_ARGS[@]}" "$SANDBOX" \
-            "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
+            "$SANDBOX" "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
     fi
 }
 
 docker_run() {
-    load_run_spec
     validate_workspace_mount
     if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
     "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
         echo 'Missing derived Docker image; run build first.' >&2
         exit 1
     }
+    if declare -F load_data_mounts >/dev/null 2>&1; then
+        load_data_mounts
+    fi
+    load_run_spec
     local AGENT_UID AGENT_GID CPUS
     CPUS="$(docker_cpu_limit)" || exit 2
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
@@ -1970,6 +3903,9 @@ docker_run() {
         else
             ARGS+=(--mount "type=bind,src=$WORKSPACE_DIR,dst=/computemcp/workspace")
         fi
+    fi
+    if [ "${#DATA_DOCKER_MOUNT[@]}" -gt 0 ]; then
+        ARGS+=("${DATA_DOCKER_MOUNT[@]}")
     fi
     build_run_env_args
     local ENV_FILE="$STATE/headless-env"
@@ -2091,24 +4027,32 @@ apptainer_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    cleanup_data_mount_destinations "$SANDBOX"
     workspace_start_mounts
+    load_data_mounts
+    prepare_data_mount_destinations "$SANDBOX"
     # Start from a directory that exists on this node: an inherited batch CWD
     # may be a path that is absent on the compute node, which makes Apptainer
     # warn and fall back to '/'.  The bind set and instance-start arguments are
     # unchanged; only the invoking cwd is normalized.
     cd /
-    apptainer instance start "${COMMON[@]}" \
+    if ! apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
         --bind "$HOST_HOME:/home/$SSH_USER" \
         --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
+        ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
-        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"; then
+        cleanup_data_mount_destinations "$SANDBOX" || true
+        exit 1
+    fi
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        cleanup_data_mount_destinations "$SANDBOX" || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -2143,6 +4087,7 @@ clean_start() {
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
     workspace_start_mounts
+    load_data_mounts
     # An immutable base is never modified: the instance gets ephemeral writable
     # overlays for /run and /tmp plus the per-job runtime directory.  The
     # prepared base's startscript reads /computemcp-runtime/container.port.
@@ -2157,6 +4102,7 @@ clean_start() {
         --bind "$RUNTIME_DIR/run:/run" \
         --bind "$RUNTIME_DIR/tmp:/tmp" \
         ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
+        ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$CLEAN_IMAGE" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
@@ -2170,13 +4116,81 @@ clean_start() {
 
 apptainer_stop() {
     # Absence is harmless; failure to list or stop must preserve endpoint state.
-    local INSTANCES
-    INSTANCES="$(apptainer instance list)"
-    if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
-        apptainer instance stop "$NAME"
+    local INSTANCES CLEANUP_ROOT="" CLEANUP_RC=0
+    local STOP_HOLD_FILE="$STATE/writable-lock.stop-hold"
+    local STOP_HOLD_ACTIVE=0
+    if [ "${ROOT_MODE:-fakeroot}" != clean ]; then
+        if [ -n "${WRITABLE_SANDBOX:-}" ]; then
+            CLEANUP_ROOT="$WRITABLE_SANDBOX"
+        else
+            CLEANUP_ROOT="${SANDBOX:-}"
+        fi
     fi
-    rm -f "$STATE/container.endpoint" "$STATE/container.port"
-    stop_writable_lock_holder
+    if [ -n "$CLEANUP_ROOT" ] && [ -s "$STATE/writable-lock.holder.pid" ]; then
+        # Direct starts release the writable-sandbox lock from a detached
+        # holder that can notice the stopped instance before cleanup finishes.
+        # Record this stop process as live so the holder retains the lock until
+        # cleanup completes; a crashed stop process leaves a dead-PID marker
+        # that the holder ignores, so this cannot deadlock.
+        if ! python3 - "$STOP_HOLD_FILE" "$$" <<'PYSTOPHOLD'
+import os
+import sys
+
+path, pid = sys.argv[1], sys.argv[2]
+tmp = "%s.tmp.%d" % (path, os.getpid())
+try:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (pid + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+except OSError as exc:
+    sys.stderr.write("cannot create stop lock hold marker: %s\n" % exc)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise SystemExit(1)
+PYSTOPHOLD
+        then
+            return 1
+        fi
+        STOP_HOLD_ACTIVE=1
+    fi
+    local LIST_RC=0
+    INSTANCES="$(apptainer instance list)" || LIST_RC=$?
+    if [ "$LIST_RC" -ne 0 ]; then
+        if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
+            rm -f -- "$STOP_HOLD_FILE" || true
+        fi
+        return "$LIST_RC"
+    fi
+    if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
+        local INSTANCE_RC=0
+        apptainer instance stop "$NAME" || INSTANCE_RC=$?
+        if [ "$INSTANCE_RC" -ne 0 ]; then
+            if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
+                rm -f -- "$STOP_HOLD_FILE" || true
+            fi
+            return "$INSTANCE_RC"
+        fi
+    fi
+    rm -f "$STATE/container.endpoint" "$STATE/container.port" || true
+    if [ -n "$CLEANUP_ROOT" ]; then
+        cleanup_data_mount_destinations "$CLEANUP_ROOT" || CLEANUP_RC=$?
+    fi
+    if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
+        rm -f -- "$STOP_HOLD_FILE" || true
+    fi
+    stop_writable_lock_holder || true
+    return "$CLEANUP_RC"
 }
 
 apptainer_shell() {
@@ -2719,6 +4733,7 @@ docker_create_container() {
         exit 1
     }
     workspace_start_mounts
+    load_data_mounts
     install_authorized_key
     local ARGS AGENT_UID AGENT_GID CPUS
     CPUS="$(docker_cpu_limit)" || exit 2
@@ -2738,6 +4753,9 @@ docker_create_container() {
     fi
     if [ "${#WORKSPACE_DOCKER_MOUNT[@]}" -gt 0 ]; then
         ARGS+=("${WORKSPACE_DOCKER_MOUNT[@]}")
+    fi
+    if [ "${#DATA_DOCKER_MOUNT[@]}" -gt 0 ]; then
+        ARGS+=("${DATA_DOCKER_MOUNT[@]}")
     fi
     if [ -n "$CONTAINER_MEMORY_MIB" ]; then
         [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
@@ -2849,13 +4867,37 @@ docker_workspace_mount_current() {
     esac
 }
 
+docker_data_mounts_current() {
+    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    local MOUNTS
+    MOUNTS="$("${DOCKER_CMD[@]}" container inspect --format $'{{range .Mounts}}{{.Destination}}\t{{.Source}}\t{{.RW}}\n{{end}}' "$NAME" 2>/dev/null)" || return 1
+    local IDX DST SRC ACCESS EXPECTED_RW FOUND M_DST M_SRC M_RW
+    for ((IDX = 0; IDX < ${#DATA_MOUNT_PATHS[@]}; IDX++)); do
+        DST="${DATA_MOUNT_PATHS[$IDX]}"
+        SRC="${DATA_MOUNT_SOURCES[$IDX]}"
+        ACCESS="${DATA_MOUNT_ACCESS[$IDX]}"
+        EXPECTED_RW="true"
+        [ "$ACCESS" = ro ] && EXPECTED_RW="false"
+        FOUND=0
+        while IFS=$'\t' read -r M_DST M_SRC M_RW; do
+            if [ "$M_DST" = "$DST" ] && [ "$M_SRC" = "$SRC" ] && [ "$M_RW" = "$EXPECTED_RW" ]; then
+                FOUND=1
+                break
+            fi
+        done <<< "$MOUNTS"
+        [ "$FOUND" = 1 ] || return 1
+    done
+    return 0
+}
+
 docker_ensure_started() {
     if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
+    load_data_mounts
     local EXISTED=false STARTED_NOW=false
     if docker_exists; then
         docker_check_owner
-        if ! docker_workspace_mount_current; then
-            echo "Existing container $NAME has a different workspace mount; recreating it." >&2
+        if ! docker_workspace_mount_current || ! docker_data_mounts_current; then
+            echo "Existing container $NAME has different mounts; recreating it." >&2
             "${DOCKER_CMD[@]}" rm -f "$NAME" >&2 || return 1
         else
             docker_update_limits
@@ -3505,6 +5547,7 @@ import sys
 import threading
 
 pid_file, name, apptainer, marker, state_dir = sys.argv[1:6]
+stop_hold_file = os.path.join(state_dir, "writable-lock.stop-hold")
 
 try:
     os.setsid()
@@ -3555,6 +5598,25 @@ def _pid_alive(pid):
     except OSError:
         return False
     return True
+
+
+def _stop_hold_active():
+    try:
+        with open(stop_hold_file, "r", encoding="utf-8") as handle:
+            value = handle.read(64).strip()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if not value.isdigit():
+        return False
+    if _pid_alive(int(value)):
+        return True
+    try:
+        os.unlink(stop_hold_file)
+    except OSError:
+        pass
+    return False
 
 
 def _runtime_pid_state():
@@ -3639,6 +5701,11 @@ try:
         if alive is True:
             seen_alive = True
         elif alive is False and (seen_alive or runtime_dead):
+            if _stop_hold_active():
+                # The stop process is cleaning tracked mountpoint dirs while
+                # this holder retains the writable-sandbox lock.
+                stop.wait(1.0)
+                continue
             break
         stop.wait(1.0)
 finally:
@@ -3713,6 +5780,10 @@ v2_ensure_manifest() {
 v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+    local DEFER_WRITABLE=0
+    if [ "${COMPUTEMCP_DEFER_APPTAINER_WRITABLE:-0}" = 1 ]; then
+        DEFER_WRITABLE=1
+    fi
     # Serialize every writable-sandbox and persistent-home mutation (prepare,
     # configure/update and build) against a live job using the same private or
     # shared sandbox.  Take the writable lock BEFORE creating or chmodding the
@@ -3722,10 +5793,20 @@ v2_fakeroot_prepare() {
     # but share the generation, so generation contention must not leave a
     # fresh home behind either.  A job that already owns the writable lock
     # exports COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited
-    # descriptor open.
-    v2_lock_writable
-    v2_lock_generation
-    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    # descriptor open.  Every data-selection Apptainer job (interactive
+    # private/shared and headless) defers writable-sandbox/home mutation to the
+    # compute node after the activation gate; login prepare only verifies or
+    # builds the immutable generation template.
+    if [ "$DEFER_WRITABLE" = 1 ]; then
+        v2_lock_generation
+    else
+        v2_lock_writable
+        v2_lock_generation
+        ensure_safe_dir "$HOST_HOME" 700 || exit 2
+        # Under the writable-sandbox lock, clean tracked mountpoint dirs left
+        # by a failed/crashed prior job before configuring this job.
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
+    fi
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"
     if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
@@ -3752,7 +5833,18 @@ v2_fakeroot_prepare() {
             rm -rf -- "$STAGE"
             exit 1
         fi
-        if ! SANDBOX="$STAGE_TEMPLATE" apptainer_configure; then
+        # Deferred login prepare must not create or mutate HOST_HOME before the
+        # activation gate; configure the immutable template account/startscript
+        # while skipping host authorized-key installation.  The compute node
+        # configures the writable sandbox and installs the key after the gate.
+        local CONFIGURE_RC=0
+        if [ "$DEFER_WRITABLE" = 1 ]; then
+            COMPUTEMCP_SKIP_SSH_KEY=1 SANDBOX="$STAGE_TEMPLATE" \
+                apptainer_configure || CONFIGURE_RC=$?
+        else
+            SANDBOX="$STAGE_TEMPLATE" apptainer_configure || CONFIGURE_RC=$?
+        fi
+        if [ "$CONFIGURE_RC" -ne 0 ]; then
             rm -rf -- "$STAGE"
             exit 1
         fi
@@ -3797,6 +5889,11 @@ v2_fakeroot_prepare() {
     else
         echo "Refusing symlink/invalid generation directory: $IMAGE_DIR" >&2
         exit 1
+    fi
+    if [ "$DEFER_WRITABLE" = 1 ]; then
+        # Immutable template is verified/built; the compute node configures the
+        # shared writable sandbox and host home only after the activation gate.
+        return 0
     fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$WRITABLE_PARENT" 700 || exit 2
@@ -3983,6 +6080,9 @@ v2_clean_start() {
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
     workspace_start_mounts
+    load_data_mounts
+    # Clean SIFs are immutable; --writable-tmpfs selects the overlay layer,
+    # which creates missing bind destinations inside the disposable overlay.
     cd /
     APPTAINERENV_COMPUTEMCP_CONTAINER_PORT="$CONTAINER_PORT" \
     APPTAINERENV_COMPUTEMCP_RUNTIME_DIR=/computemcp-runtime \
@@ -3994,6 +6094,7 @@ v2_clean_start() {
         --bind "$RUNTIME_DIR/run:/run" \
         --bind "$RUNTIME_DIR/tmp:/tmp" \
         ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
+        ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$BASE" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
@@ -4062,31 +6163,40 @@ v2_fakeroot_start() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
+    cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
     workspace_start_mounts
+    load_data_mounts
+    prepare_data_mount_destinations "$WRITABLE_SANDBOX"
     # Keep the parent's writable-sandbox descriptor (6) open until the detached
     # holder inherits it; close it only in the apptainer child so the instance
     # does not inherit the lock itself.  Also strip the caller's job lock (7)
     # and any generation lock (5) from the child.
     exec 5>&- 7>&-
     cd /
-    apptainer instance start "${COMMON[@]}" \
+    if ! apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
         --bind "$HOST_HOME:/home/$SSH_USER" \
         --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
+        ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
-        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-; then
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
+        exit 1
+    fi
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
         exit 1
     }
     if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
         if ! start_writable_lock_holder; then
             echo 'Failed to retain the writable sandbox lock for the running container.' >&2
             apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
             exit 1
         fi
     fi

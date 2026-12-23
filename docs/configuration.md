@@ -1262,6 +1262,10 @@ Global flags:
 Subcommands: `target-add` (local target addition; accepts `--minimal`),
 `status`, `targets`, `clients`, `sessions`, `reload`,
 `enrollments`, `approve <request_id>`, `deny <request_id>`,
+`data-requests`, `data-request <request_id>`,
+`data-approve <request_id>`, `data-request-cancel <request_id>`,
+`data-deny <request_id>`, `data-revoke <grant_id>`, `data-grant <target>`,
+`data-grants`,
 `client <name>`, `target-connect <target>`, `target-refresh <target>`,
 `target-stop <target>`, `target-open <target>`, `target-shared <target>`,
 `target-sbatch <target>`, `slurm-inspect <target> <operation>`,
@@ -1275,6 +1279,28 @@ Subcommands: `target-add` (local target addition; accepts `--minimal`),
 optional at parse time; `main` errors if neither a command nor `--add-target`
 is given. The new managed commands and their flags are documented in section 23
 and [slurm-managed-queues.md](slurm-managed-queues.md#71-computemcp-gatewayctl).
+
+Data-directory commands use the same global flags: `--client` selects the
+caller's credentials (root flag, before the subcommand), `--for-client` is the
+list filter for the data entity's client, and `--json` must precede the
+subcommand. `data-requests` defaults to `pending` and accepts `--status all`,
+`--target`, `--for-client`/`--client-regex`, `--path`/`--path-regex`,
+`--approved-by`, `--cursor` and `--limit` (default 50, range 1..200);
+`data-grants` defaults to `active` and accepts the same filters with
+`active`/`revoked`/`all`. Exact and regex variants of the same field are
+mutually exclusive; different filters combine with AND; invalid regexes fail
+locally with structured `invalid_regex` exit 2. `data-approve` accepts
+mutually exclusive `--read-only`/`--read-write` (omitting both inherits the
+request), optional `--path`, `--mount-at`, `--label`, `--reason`;
+`data-grant TARGET` requires `--for-client`, `--path` and exactly one of
+`--read-only`/`--read-write`; `data-request-cancel`/`data-deny`/`data-revoke`
+accept an exact ID and optional `--reason` (no regex or bulk mutation).
+`--path` without `--mount-at` on approval makes the corrected source path the
+destination; approval never creates missing sources or changes host
+permissions. Pending listings print a suggested `data-approve ID` command.
+There are no new TOML keys for data grants: grants and requests live in the
+gateway state root under `<state-root>/data/`, and helper capability
+`data_mounts_v1` gates application.
 
 `target-connect` and `target-open` accept:
 
@@ -1307,15 +1333,24 @@ and [slurm-managed-queues.md](slurm-managed-queues.md#71-computemcp-gatewayctl).
 `target-shared` also accepts `--environment ENVIRONMENT` for config v2
 canonical targets (the fixed shared queue/default environment is pinned; a
 different environment, overrides, root/home changes or downgrade are rejected),
-`--root-mode {fakeroot,clean}` and `--clean-home PATH`. A shared job always
-mounts the shared home, so `--clean-home` changes the recorded request, not the
-shared-home mount. `target-shared` requires an already open route
-(`target-open` first) and never opens a connection.
+`--root-mode {fakeroot,clean}`, `--clean-home PATH` and repeatable
+`--data-handle HANDLE` (explicit normalized sorted selection, at most 32
+unique `data_...` handles; omitted/empty selects no data mounts). A shared job
+always mounts the shared home, so `--clean-home` changes the recorded request,
+not the shared-home mount. Nonempty shared data selection requires compatible
+grants for every eligible non-admin shared-use client and exactly matching
+mounts on reuse; conflicts never replace the running shared job.
+`target-shared` requires an already open route (`target-open` first) and never
+opens a connection.
 
 `target-sbatch` also accepts `--queue QUEUE`, `--environment ENVIRONMENT` and
 `--walltime HH:MM:SS` for config v2 queues and queue-local environments,
-`--root-mode {fakeroot,clean}`, `--clean-home PATH`, and `--request-id ID` (an
-idempotency key; reusing it with different settings is rejected). It requires
+`--root-mode {fakeroot,clean}`, `--clean-home PATH`, repeatable
+`--data-handle HANDLE` (explicit normalized sorted selection, at most 32
+unique `data_...` handles; omitted/empty selects no data mounts; included in
+submission idempotency so the same request id with different mounts conflicts),
+and `--request-id ID` (an idempotency key; reusing it with different settings
+is rejected). It requires
 an already open route (`target-open` first) and never opens a connection.
 On a canonical config v2 target, managed submission also requires the target's
 `[bundle]` and `[container]` `storage-root`. The gateway checks for an open
@@ -1328,9 +1363,10 @@ preview/submit (there is no `--preset` flag); aliases are denied on shared,
 test, inspection, draft, connect/open/refresh/stop and admin commands. Other
 v2-aware selectors: `target-sbatch-test --environment`,
 `target-draft --environment`, `slurm-inspect --environment` and
-`job-diagnose --environment` (schema-3/schema-4 records; schema-4 alias
-diagnosis requires current direct visibility or an active preset grant, and
-revoked/no-grant callers receive the hidden 404). The `job-wait` timeout is
+`job-diagnose --environment` (schema-3/schema-4 records remain readable and
+the current reader also matches schema 5/6; schema-4 alias diagnosis requires
+current direct visibility or an active preset grant, and revoked/no-grant
+callers receive the hidden 404). The `job-wait` timeout is
 finite 0..86400 seconds (default 30; subcommand overrides global).
 
 `job-release` is an admin/operator-only command for a proven-unsent or
@@ -1520,6 +1556,24 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_PROVISION_ENV` | `bundle.provision_env` lines joined by newline. Emitted **only** when a bundle block is present. An empty tuple yields `""`. |
 
 ### Job stage environment
+
+Data-mount feature settings are per-job protected settings, not ambient
+operator environment variables: when the deployed helper advertises capability
+`data_mounts_v1`, the gateway may include `COMPUTEMCP_DEPLOYMENT_GENERATION`
+(non-negative decimal deployment generation) and
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, range 1..3600 s) in the
+job settings; the helper validates and rejects invalid values. The typed
+helper operation `DATA_PROBE` observes a directory on the route node without
+shell interpolation, and `DATA_ACTIVATE` writes the one-use activation decision
+file (`data-activation-decision.json`, mode 0600) into the protected job state
+directory. Typed `OBSERVE` with `include_data_activation=true` returns the well-formed
+compute-node `data_activation_request` object when present and omits/flags a
+malformed request fail closed. The compute-node batch script exports the
+validated plan path as `COMPUTEMCP_DATA_PLAN_FILE` to the runtime dispatcher. Older helpers reject
+unknown operations/settings keys, so the gateway sends data payloads and these
+keys only after capability negotiation. No TOML configuration keys control
+data grants or mounts; grants remain gateway state and explicit per-job
+`data_handles` input.
 
 For a durable multi-job target, the bundle stage adapter adds these values to
 the same `COMPUTEMCP_*` environment for each job. They are per job and are not
@@ -1771,7 +1825,7 @@ New `computeMCP-gatewayctl` commands:
 | `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, v2 `--environment`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
 | `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
 | `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
-| `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
+| `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
 | `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for a non-unsent `submission_unknown`; refuses scheduler ids and runs a fresh binding check. |
 | `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
 | `installer-preview` / `installer-apply` | Local offline install; `--fragment`, `--target`, `--include-entry`, `--expected-revision`, `--expected-digest`; apply also requires `--confirm-digest`; optional `--redacted`. |
@@ -1845,6 +1899,35 @@ closed with 409 `job ... is not ready (state cluster_mismatch)`, and managed
 attach is refused without transport. The residual verify-to-cancel race is
 documented in [slurm-managed-queues.md](slurm-managed-queues.md#531-managed-job-lifecycle-settings-attach-execptyfiles-detach).
 
+Data-directory tools and fields are additive to the managed surface:
+`computeMCP_data_request`, `computeMCP_data_requests`,
+`computeMCP_data_request_status`, `computeMCP_data_request_cancel`,
+`computeMCP_data_list`, `computeMCP_data_resolve` and
+`computeMCP_data_release`, plus optional `data_handles` on
+`computeMCP_job_start` and `computeMCP_job_preview` for both private
+(interactive/headless) and shared jobs. Job responses and previews add
+bounded `data_handles`/`data_mounts` metadata with handle, grant ID, native and
+mount path, mode, revisions and availability. Preview is offline (no route,
+helper contact or filesystem probe) and shared preview exposes caller-specific
+grant IDs, never another participant's. Approval rejects `/`, protected
+credential/control/state/bundle/image/writable/identity storage, whole-home
+roots/ancestors containing the configured target host home
+(`container.host_home`; symbolic `$HOME`/`~` host homes resolve against the
+route account home reported by `DATA_PROBE` or cached from the route-open HOME
+probe, cleared on route invalidation, and fail closed when unresolved) and
+credential/control components, while allowing
+research subdirectories under a home that do not expose protected credentials
+or contradict a home/workspace bind; protected
+destinations include `/computemcp`, `/computemcp/workspace`,
+`/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
+`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,
+`/boot`, `/var`, `/opt`, `/root`, managed homes and workspace. Data requests
+are closed-schema and validated at the MCP boundary; no raw mount path, mount
+option or mode override is accepted in a job request, and `computeMCP-slurm`
+remains read-only with no data-handle option. Operators use the `data-*` gatewayctl
+commands and `/v1/data/*` routes documented in
+[slurm-managed-queues.md](slurm-managed-queues.md#56-operator-approved-data-directories-and-job-mounts).
+
 ## 24. Config v2 (queue-local environments)
 
 Config v2 is selected only by `config-version = 2` in the entry file and is
@@ -1895,7 +1978,7 @@ native normalization; different values or unsupported precision fail with
 draft, connect/open/refresh/stop, provisioning, enrollment and admin surfaces.
 Preview adds `selector`, `physical_target`, `preset`, `preset_locks`,
 binding/lock digests and budgets/`preset_slots`; discovery lists only granted
-aliases. Alias jobs are durable schema-4 records with stored selector/binding
+aliases. Alias jobs are durable schema-4 or newer records with stored selector/binding
 identity, and job-scoped alias operations require an explicit matching job id.
 Deploy the new gateway before installing preset tables; writers preserve or
 explicitly reject them, drafts deny alias selectors, and installer fragments

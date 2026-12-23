@@ -1845,6 +1845,12 @@ class PlanInput:
     run_cwd: str | None = None
     workspace_scope: str | None = None
     workspace_mode: str | None = None
+    # Additive explicit data-mount selection (independent of presets/--set).
+    # ``data_handles`` is the caller's normalized/sorted handle list; the
+    # optional ``data_plan`` carries the already-authorized DataMountPlan from
+    # the data-access service (mounts, effective mode, audience, digest).
+    data_handles: object = None
+    data_plan: object = None
 
 
 @dataclass(frozen=True)
@@ -1961,11 +1967,169 @@ class EffectivePlan:
     workspace_scope: str | None = None
     workspace_mode: str | None = None
     workspace_dir: str | None = None
+    # Additive explicit data-mount selection.  Empty/None defaults preserve
+    # existing plan/intent digests for requests without data handles.
+    data_handles: tuple[str, ...] = ()
+    data_mounts: tuple[Mapping[str, object], ...] = ()
+    data_audience: tuple[str, ...] = ()
+    data_plan_digest: str | None = None
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+_DATA_MOUNT_FIELDS = (
+    "handle",
+    "grant_id",
+    "native_path",
+    "mount_path",
+    "access",
+    "resource_revision",
+    "grant_revision",
+)
+_DATA_PLAN_DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+_DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}$")
+
+
+def normalize_data_handles(value: object) -> tuple[str, ...]:
+    """Validate/normalize the explicit data-handle selection contract-wise."""
+    if value is None:
+        return ()
+    try:
+        from .schemas.data import normalize_handles
+    except ImportError as exc:  # pragma: no cover
+        raise _invalid_request("data_handles are not supported") from exc
+    try:
+        normalized = normalize_handles(value)
+    except (ValueError, TypeError) as exc:
+        raise _invalid_request("invalid data_handles") from exc
+    if not isinstance(normalized, tuple) or any(
+        not isinstance(item, str) or not item for item in normalized
+    ):
+        raise _invalid_request("invalid data_handles")
+    return normalized
+
+
+def _mount_field(spec: object, name: str, default: object = None) -> object:
+    if isinstance(spec, Mapping):
+        return spec.get(name, default)
+    return getattr(spec, name, default)
+
+
+def _plan_mount_payload(spec: object) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    for name in _DATA_MOUNT_FIELDS:
+        value = _mount_field(spec, name)
+        if name in ("native_path", "mount_path"):
+            if (
+                not isinstance(value, str)
+                or not value.startswith("/")
+                or ".." in value.split("/")
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+            ):
+                raise _invalid_request("data_plan mount path is invalid")
+        elif name == "access":
+            if value not in ("ro", "rw"):
+                raise _invalid_request("data_plan mount access is invalid")
+        elif name in ("resource_revision", "grant_revision"):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+            ):
+                raise _invalid_request("data_plan mount revision is invalid")
+        elif name == "handle":
+            if not isinstance(value, str) or not value:
+                raise _invalid_request("data_plan mount handle is invalid")
+        elif name == "grant_id":
+            if not isinstance(value, str) or not _DATA_GRANT_ID_RE.match(value):
+                raise _invalid_request("data_plan mount grant_id is invalid")
+        payload[name] = value
+    availability = _mount_field(spec, "availability", "unchecked")
+    if availability not in ("unchecked", "verified_on_route", "verified_at_start"):
+        raise _invalid_request("data_plan mount availability is invalid")
+    payload["availability"] = availability
+    label = _mount_field(spec, "label", None)
+    if label is not None:
+        if not isinstance(label, str):
+            raise _invalid_request("data_plan mount label is invalid")
+        payload["label"] = label
+    return payload
+
+
+def _normalize_data_plan_selection(
+    raw_plan: object, handles: tuple[str, ...]
+) -> dict[str, object]:
+    if raw_plan is None:
+        return {
+            "data_mounts": (),
+            "data_audience": (),
+            "data_plan_digest": None,
+        }
+    try:
+        from .schemas.data import DataMountPlan
+    except ImportError as exc:  # pragma: no cover
+        raise _invalid_request("data plan validation is unavailable") from exc
+    if not isinstance(raw_plan, DataMountPlan) and not (
+        hasattr(raw_plan, "handles") and hasattr(raw_plan, "mounts")
+    ):
+        raise _invalid_request("data_plan must be a DataMountPlan")
+    plan_handles_raw = getattr(raw_plan, "handles", ())
+    plan_handles = tuple(plan_handles_raw or ())
+    if plan_handles != handles:
+        raise _invalid_request("data_plan handles do not match data_handles")
+    if not handles:
+        return {
+            "data_mounts": (),
+            "data_audience": (),
+            "data_plan_digest": None,
+        }
+    raw_mounts = tuple(getattr(raw_plan, "mounts", ()) or ())
+    mounts = tuple(_plan_mount_payload(spec) for spec in raw_mounts)
+    if tuple(str(item["handle"]) for item in mounts) != handles:
+        raise _invalid_request("data_plan mounts do not match data_handles")
+    raw_audience = tuple(getattr(raw_plan, "audience", ()) or ())
+    if any(not isinstance(item, str) or not item for item in raw_audience):
+        raise _invalid_request("data_plan audience is invalid")
+    audience = tuple(sorted(set(raw_audience)))
+    digest = getattr(raw_plan, "digest", None)
+    if digest is not None:
+        if not isinstance(digest, str) or not _DATA_PLAN_DIGEST_RE.match(digest):
+            raise _invalid_request("data_plan digest is invalid")
+    return {
+        "data_mounts": tuple(
+            MappingProxyType(dict(item)) for item in mounts
+        ),
+        "data_audience": audience,
+        "data_plan_digest": digest,
+    }
+
+
+def _normalize_data_selection(request: PlanInput) -> dict[str, object]:
+    handles = normalize_data_handles(request.data_handles)
+    if not handles:
+        if request.data_plan is not None:
+            plan_handles = tuple(
+                getattr(request.data_plan, "handles", ()) or ()
+            )
+            plan_mounts = tuple(
+                getattr(request.data_plan, "mounts", ()) or ()
+            )
+            if plan_handles or plan_mounts:
+                raise _invalid_request(
+                    "data_plan must be empty when data_handles is empty"
+                )
+        return {
+            "data_handles": (),
+            "data_mounts": (),
+            "data_audience": (),
+            "data_plan_digest": None,
+        }
+    plan_fields = _normalize_data_plan_selection(
+        request.data_plan, handles
+    )
+    return {"data_handles": handles, **plan_fields}
 
 def _bundle_digest(source: str) -> str:
     root = importlib.resources.files("compute_mcp.bundles").joinpath(
@@ -2185,6 +2349,8 @@ def request_supplied_fields(request: PlanInput) -> frozenset[str]:
         inferred.add("environment")
     if request.walltime is not None:
         inferred.add("walltime")
+    if getattr(request, "data_handles", None) is not None:
+        inferred.add("data_handles")
     if isinstance(request.overrides, Mapping):
         for key in request.overrides:
             if isinstance(key, str):
@@ -2193,7 +2359,7 @@ def request_supplied_fields(request: PlanInput) -> frozenset[str]:
 
 
 _ALLOWED_SUPPLIED_NAMES = frozenset(
-    {"queue", "environment", "walltime"}
+    {"queue", "environment", "walltime", "data_handles"}
     | {f"overrides.{key}" for key in _ALLOWED_OVERRIDE_KEYS}
     | set(_ALLOWED_OVERRIDE_KEYS)
 )
@@ -3189,6 +3355,9 @@ def _intent_digest_for(
     execution = _run_features_payload(request)
     if execution is not None:
         payload["execution"] = execution
+    data_handles = tuple(getattr(request, "data_handles", ()) or ())
+    if data_handles:
+        payload["data_handles"] = list(data_handles)
     if include_environment:
         payload["environment"] = _selector_for(request.environment)
     if preset_alias is not None:
@@ -3237,6 +3406,8 @@ def _plan_digest_for(
     workspace_scope: str | None = None,
     workspace_mode: str | None = None,
     workspace_dir: str | None = None,
+    data_handles: tuple[str, ...] = (),
+    data_plan_digest: str | None = None,
 ) -> str:
     payload = {
         "intent_digest": intent_digest,
@@ -3302,6 +3473,11 @@ def _plan_digest_for(
             "workspace_scope": workspace_scope,
             "workspace_mode": workspace_mode,
             "workspace_dir": workspace_dir,
+        }
+    if data_handles or data_plan_digest is not None:
+        payload["data_selection"] = {
+            "handles": list(data_handles),
+            "plan_digest": data_plan_digest,
         }
     return _digest(payload)
 
@@ -4486,6 +4662,8 @@ def deployment_identity_for(
     root_mode: str | None = None,
     container_user: str | None = None,
     home_base: str | None = None,
+    data_handles: tuple[str, ...] = (),
+    data_plan_digest: str | None = None,
 ) -> Mapping[str, object]:
     """Frozen, sanitized deployment identity for one queue environment."""
     if not isinstance(profile, QueueProfile):
@@ -4555,6 +4733,10 @@ def deployment_identity_for(
     # and remain fail-closed when the queue-local environment has no pin.
     if target_config.host_key_check == "off":
         identity["host_key_check"] = "off"
+    normalized_handles = tuple(data_handles or ())
+    if normalized_handles or data_plan_digest is not None:
+        identity["data_handles"] = list(normalized_handles)
+        identity["data_plan_digest"] = data_plan_digest
     return MappingProxyType(identity)
 
 
@@ -4579,6 +4761,8 @@ def deployment_digest_for(
     root_mode: str | None = None,
     container_user: str | None = None,
     home_base: str | None = None,
+    data_handles: tuple[str, ...] = (),
+    data_plan_digest: str | None = None,
 ) -> str:
     identity = deployment_identity_for(
         target_config,
@@ -4587,6 +4771,8 @@ def deployment_digest_for(
         root_mode=root_mode,
         container_user=container_user,
         home_base=home_base,
+        data_handles=data_handles,
+        data_plan_digest=data_plan_digest,
     )
     return _digest(dict(identity))
 
@@ -4730,6 +4916,60 @@ def shared_use_granted(
 ) -> bool:
     entry = queue_access(policy, target, queue)
     return bool(entry is not None and entry.shared_use)
+
+
+def shared_data_audience(
+    snapshot_or_config: object,
+    target: str,
+    queue: str,
+    environment: str,
+) -> tuple[str, ...]:
+    """Sorted eligible non-admin shared-use clients for one pinned queue/env.
+
+    Accepts a frozen :class:`PolicySnapshot` or a :class:`GatewayConfig`.
+    Administrators are excluded because their personal grants must never
+    expose data to ordinary shared-job users.  Only clients with an explicit
+    ``shared-use`` queue grant covering the pinned environment are returned.
+    """
+    snapshot: PolicySnapshot
+    if isinstance(snapshot_or_config, PolicySnapshot):
+        snapshot = snapshot_or_config
+    else:
+        from .config import GatewayConfig
+
+        if not isinstance(snapshot_or_config, GatewayConfig):
+            raise _invalid_request(
+                "shared_data_audience requires a PolicySnapshot or GatewayConfig"
+            )
+        snapshot = load_policy_snapshot(snapshot_or_config)
+    if (
+        not isinstance(target, str)
+        or not target
+        or not isinstance(queue, str)
+        or not queue
+        or not isinstance(environment, str)
+        or not environment
+    ):
+        return ()
+    target_policy = snapshot.targets.get(target)
+    if target_policy is None or queue not in target_policy.queues:
+        return ()
+    audience: list[str] = []
+    for client_id in sorted(snapshot.config.clients):
+        client_cfg = snapshot.config.clients[client_id]
+        if getattr(client_cfg, "admin", False) is True:
+            continue
+        client_policy = snapshot.clients.get(client_id)
+        if client_policy is None:
+            continue
+        if target not in client_policy.access:
+            continue
+        if not shared_use_granted(client_policy, target, queue):
+            continue
+        if not environment_granted(client_policy, target, queue, environment):
+            continue
+        audience.append(client_id)
+    return tuple(sorted(audience))
 
 
 def shared_create_granted(
@@ -5856,6 +6096,8 @@ def _canonical_environment_fields(
     explicit_overrides: Mapping[str, object],
     requested_minutes: int | None,
     request_root_mode: str | None,
+    data_handles: tuple[str, ...] = (),
+    data_plan_digest: str | None = None,
 ) -> dict[str, object]:
     try:
         _validate_environment_defaults_for(profile, environment)
@@ -5959,6 +6201,8 @@ def _canonical_environment_fields(
         root_mode=effective_root,
         container_user=container_user,
         home_base=home_base,
+        data_handles=data_handles,
+        data_plan_digest=data_plan_digest,
     )
     return {
         "queue": profile.name,
@@ -6002,6 +6246,12 @@ def _resolve_canonical_plan(
     principal = request.principal
     overrides = dict(normalized["overrides"])
     requested_minutes = normalized["walltime_minutes"]
+    data_handles = tuple(normalized.get("data_handles", ()) or ())
+    data_plan_digest = normalized.get("data_plan_digest")
+    if mode == "test" and data_handles:
+        raise _invalid_request(
+            "data_handles are not supported for scheduler tests"
+        )
     is_alias_scope = scope is not None and scope.preset_alias is not None
     if is_alias_scope and (
         request.kind != "private" or mode not in ("preview", "submit")
@@ -6041,6 +6291,8 @@ def _resolve_canonical_plan(
             explicit_overrides=overrides,
             requested_minutes=requested_minutes,
             request_root_mode=request.root_mode,
+            data_handles=data_handles,
+            data_plan_digest=data_plan_digest,
         )
         return fields, False
     if request.kind == "shared":
@@ -6122,6 +6374,8 @@ def _resolve_canonical_plan(
             explicit_overrides={},
             requested_minutes=None,
             request_root_mode=None,
+            data_handles=data_handles,
+            data_plan_digest=data_plan_digest,
         )
         return fields, True
 
@@ -6161,6 +6415,10 @@ def _resolve_canonical_plan(
             raise PolicyDenied("scheduler testing is not permitted")
         if queue.test is None:
             raise PolicyDenied("scheduler testing is not enabled")
+        if data_handles:
+            raise _invalid_request(
+                "data_handles are not supported for scheduler tests"
+            )
         fields = _stub_test_probe_fields(
             target_config, queue, overrides, requested_minutes
         )
@@ -6210,6 +6468,8 @@ def _resolve_canonical_plan(
         explicit_overrides=overrides,
         requested_minutes=requested_minutes,
         request_root_mode=request.root_mode,
+        data_handles=data_handles,
+        data_plan_digest=data_plan_digest,
     )
     if mode == "test":
         _check_test_policy_common(
@@ -6280,6 +6540,8 @@ def resolve_effective_plan(
         scope = None
         effective_request = request
 
+    data_selection = _normalize_data_selection(effective_request)
+    normalized = {**normalized, **data_selection}
     effective_request = replace(
         effective_request,
         run_mode=normalized.get("run_mode"),
@@ -6288,6 +6550,8 @@ def resolve_effective_plan(
         run_cwd=normalized.get("run_cwd"),
         workspace_scope=normalized.get("workspace_scope"),
         workspace_mode=normalized.get("workspace_mode"),
+        data_handles=data_selection["data_handles"],
+        data_plan=None,
     )
 
     # Authorize the resolved physical target before any resolution/default.
@@ -6413,6 +6677,10 @@ def resolve_effective_plan(
         allowed = ["/home/" + str(container_user_value)]
         if workspace_scope_value is not None:
             allowed.append(WORKSPACE_MOUNT_PATH)
+        for mount_spec in normalized.get("data_mounts", ()) or ():
+            mount_path = mount_spec.get("mount_path") if isinstance(mount_spec, Mapping) else None
+            if isinstance(mount_path, str) and mount_path:
+                allowed.append(mount_path)
         cwd = effective_request.run_cwd
         if not any(cwd == prefix or cwd.startswith(prefix + "/") for prefix in allowed):
             raise _invalid_request("cwd must be inside the home or mounted workspace")
@@ -6459,6 +6727,8 @@ def resolve_effective_plan(
         workspace_scope=workspace_scope_value,
         workspace_mode=workspace_mode_value,
         workspace_dir=workspace_dir_value,
+        data_handles=tuple(normalized.get("data_handles", ()) or ()),
+        data_plan_digest=normalized.get("data_plan_digest"),
     )
     effective = EffectivePlan(
         principal=request.principal,
@@ -6513,6 +6783,10 @@ def resolve_effective_plan(
         workspace_scope=workspace_scope_value,
         workspace_mode=workspace_mode_value,
         workspace_dir=workspace_dir_value,
+        data_handles=tuple(normalized.get("data_handles", ()) or ()),
+        data_mounts=tuple(normalized.get("data_mounts", ()) or ()),
+        data_audience=tuple(normalized.get("data_audience", ()) or ()),
+        data_plan_digest=normalized.get("data_plan_digest"),
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -7169,6 +7443,8 @@ def _validated_plan_render_inputs(
         workspace_scope=plan.workspace_scope,
         workspace_mode=plan.workspace_mode,
         workspace_dir=plan.workspace_dir,
+        data_handles=tuple(plan.data_handles or ()),
+        data_plan_digest=plan.data_plan_digest,
     )
     if expected_digest != plan.plan_digest:
         raise PlanInvalid("effective plan digest does not match the plan fields")
@@ -8485,6 +8761,16 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
             "mode": plan.workspace_mode,
             "mount_path": WORKSPACE_MOUNT_PATH,
         }
+    if plan.data_handles:
+        summary["data_handles"] = list(plan.data_handles)
+    if plan.data_mounts:
+        summary["data_mounts"] = [
+            dict(_jsonable(item)) for item in plan.data_mounts
+        ]
+    if plan.data_audience:
+        summary["data_audience"] = list(plan.data_audience)
+    if plan.data_plan_digest is not None:
+        summary["data_plan_digest"] = plan.data_plan_digest
     if plan.queue_limits is not None:
         summary["queue_limits"] = dict(_jsonable(plan.queue_limits))
     if plan.preset_alias is not None:

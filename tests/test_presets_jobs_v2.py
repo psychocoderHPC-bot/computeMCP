@@ -401,8 +401,13 @@ def test_schema4_roundtrip_restart_old_reader_and_malformed_rejected(
     bad_parameters["parameters"] = {"wrap": "true"}
     with pytest.raises(jobs.JobError):
         JobRecord.from_dict(bad_parameters)
+    # Schema 6 is the current readable data-mount record schema; schema 7 is
+    # still an unsupported future version and must fail closed.
+    current = copy.deepcopy(payload)
+    current["schema_version"] = 6
+    assert JobRecord.from_dict(current).schema_version == 6
     future = copy.deepcopy(payload)
-    future["schema_version"] = 6
+    future["schema_version"] = 7
     with pytest.raises(jobs.JobError):
         JobRecord.from_dict(future)
     with pytest.raises(jobs.JobError):

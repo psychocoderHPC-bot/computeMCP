@@ -13,6 +13,7 @@ import pytest
 from compute_mcp.config import (
     BundleConfig,
     ConfigError,
+    ContainerConfig,
     SSHConfig,
     TargetConfig,
     TransportConfig,
@@ -2928,6 +2929,239 @@ async def test_open_job_route_runs_the_helper_from_the_resolved_bundle_dir(
     assert started == [("python3", "/data/home2/agent/cmcp/computemcp-mux.py")]
     command = shlex.join(started[0])
     assert "$HOME" not in command
+
+
+async def test_open_job_route_resolves_symbolic_host_home_before_max_sessions_one_mux(
+    monkeypatch,
+):
+    """Resolve symbolic host_home on the route before the helper occupies it."""
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        job_transport="mux",
+        container=ContainerConfig(
+            runtime="apptainer",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+        bundle=BundleConfig(
+            source="computemcp-container", deploy_dir="/scratch/operator/bundle"
+        ),
+    )
+    from compute_mcp import bundle as bundle_module
+
+    home_command = bundle_module.HOME_COMMAND
+    commands = []
+    after_start = []
+    deployed = []
+
+    class MaxSessionsOneConn(_FakeConn):
+        def __init__(self, addr):
+            super().__init__(addr)
+            self.mux_started = False
+
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if self.mux_started:
+                after_start.append(command)
+                raise RuntimeError("MaxSessions=1 route already has mux")
+            if command == home_command:
+                return _FakeRunResult(0, b"/home/rosi\n", b"")
+            return _FakeRunResult(1, b"", b"")
+
+    conn = MaxSessionsOneConn(("login", 22))
+
+    class FakeMux:
+        def __init__(self, connection, helper_argv, **kwargs):
+            self.connection = connection
+            self.helper_argv = helper_argv
+
+        async def start(self):
+            conn.mux_started = True
+            return 3
+
+        def is_alive(self):
+            return True
+
+        async def close(self):
+            pass
+
+    async def fake_deploy(connection, target_, **kwargs):
+        deployed.append((connection, kwargs.get("remote_home")))
+        return "/scratch/operator/bundle"
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", FakeMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert tunnel.account_home == "/home/rosi"
+    assert commands[0] == home_command
+    assert commands.count(home_command) == 1
+    assert deployed == [(conn, "/home/rosi")]
+    assert after_start == []
+
+
+async def test_open_job_route_symbolic_host_home_probe_failure_stays_unresolved(
+    monkeypatch,
+):
+    """A failed route home probe keeps the tunnel fail-closed (None)."""
+    from compute_mcp import bundle as bundle_module
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        job_transport="mux",
+        container=ContainerConfig(
+            runtime="apptainer",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+        bundle=BundleConfig(
+            source="computemcp-container", deploy_dir="$HOME/cmcp"
+        ),
+    )
+
+    class FailingHomeConn(_FakeConn):
+        async def run(self, command, **kwargs):
+            if command == bundle_module.HOME_COMMAND:
+                return _FakeRunResult(1, b"", b"probe failed")
+            return _FakeRunResult(1, b"", b"")
+
+    conn = FailingHomeConn(("login", 22))
+
+    class FakeMux:
+        def __init__(self, connection, helper_argv, **kwargs):
+            pass
+
+        async def start(self):
+            return 3
+
+        def is_alive(self):
+            return True
+
+        async def close(self):
+            pass
+
+    async def fake_deploy(connection, target_, **kwargs):
+        return "/home/rosi/cmcp"
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", FakeMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert tunnel.account_home is None
+
+
+async def test_open_job_route_provision_symbolic_host_home_passes_resolved_home(
+    monkeypatch,
+):
+    """provision=True forwards the route HOME into provision/bundle deploy."""
+    from compute_mcp import bundle as bundle_module
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        provision_command=("provision",),
+        container=ContainerConfig(
+            runtime="apptainer",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+        bundle=BundleConfig(
+            source="computemcp-container", deploy_dir="$HOME/cmcp"
+        ),
+    )
+    commands = []
+
+    class ProvisionConn(_FakeConn):
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if command == bundle_module.HOME_COMMAND:
+                return _FakeRunResult(0, b"/home/rosi\n", b"")
+            if command.startswith("test -f "):
+                return _FakeRunResult(0, b"", b"")
+            if command.endswith("bash -c provision"):
+                return _FakeRunResult(0, b"cn7:4321\n", b"")
+            return _FakeRunResult(1, b"", b"")
+
+    conn = ProvisionConn(("login", 22))
+    mgr = TunnelManager(SSHConfig())
+    original_provision = mgr._provision_on_connection
+    seen = {}
+
+    async def provision_spy(*args, **kwargs):
+        seen.update(kwargs)
+        return await original_provision(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "_provision_on_connection", provision_spy)
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=True
+    )
+    try:
+        assert seen.get("resolved_home") == "/home/rosi"
+        assert tunnel.account_home == "/home/rosi"
+        assert tunnel.deploy_dir == "/home/rosi/cmcp"
+        assert tunnel.provisioned_endpoint == ("cn7", 4321)
+        # The route-open probe is reused by production ensure_deployed.
+        assert commands.count(bundle_module.HOME_COMMAND) == 1
+        provision_index = next(
+            index
+            for index, command in enumerate(commands)
+            if command.endswith("bash -c provision")
+        )
+        assert commands.index(bundle_module.HOME_COMMAND) < provision_index
+    finally:
+        await tunnel.stop(close_connection=False)
+
+
+async def test_open_job_route_provision_symbolic_home_probe_failure_aborts_early(
+    monkeypatch,
+):
+    """Unresolved symbolic HOME aborts in production deploy before remote ops."""
+    from compute_mcp import bundle as bundle_module
+
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        provision_command=("provision",),
+        container=ContainerConfig(
+            runtime="apptainer",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+        bundle=BundleConfig(
+            source="computemcp-container", deploy_dir="$HOME/cmcp"
+        ),
+    )
+    commands = []
+
+    class FailingHomeConn(_FakeConn):
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            if command == bundle_module.HOME_COMMAND:
+                return _FakeRunResult(1, b"", b"probe failed")
+            raise AssertionError(f"unexpected remote operation: {command!r}")
+
+    sftp_calls = []
+
+    def forbidden_sftp(*args, **kwargs):
+        sftp_calls.append(args)
+        raise AssertionError("probe failure must abort before SFTP")
+
+    monkeypatch.setattr(bundle_module, "_sftp_client", forbidden_sftp)
+    conn = FailingHomeConn(("login", 22))
+    mgr = TunnelManager(SSHConfig())
+    with pytest.raises(
+        TunnelError, match="could not resolve the remote home directory"
+    ):
+        await mgr.open_job_route(
+            target, "route", connection=conn, provision=True
+        )
+    assert commands == [
+        bundle_module.HOME_COMMAND,
+        bundle_module.HOME_COMMAND,
+    ]
+    assert sftp_calls == []
 
 
 async def test_open_job_route_direct_deploys_bundle_without_helper(monkeypatch):

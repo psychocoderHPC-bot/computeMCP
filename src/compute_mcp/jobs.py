@@ -177,9 +177,32 @@ _HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
 #: Schema versions supported by this reader.  Schema 3 is the canonical
 #: config-v2 queue/env record; schema 4 adds locked preset provenance.  Legacy
 #: version-1/2 records are rejected instead of being migrated.
-SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({3, 4, 5})
+SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({3, 4, 5, 6})
 _PRESET_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PRESET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DATA_PLAN_DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+_DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}$")
+_DATA_MOUNT_KEYS = frozenset(
+    {
+        "handle",
+        "grant_id",
+        "native_path",
+        "mount_path",
+        "access",
+        "resource_revision",
+        "grant_revision",
+    }
+)
+_DATA_AUDIENCE_GRANT_KEYS = frozenset(
+    {
+        "handle",
+        "client",
+        "grant_id",
+        "grant_revision",
+        "access",
+        "resource_revision",
+    }
+)
 #: Upper bound for how long a persisted dispatch lease without a live local
 #: owner pid is considered in flight.  A local live pid with the same
 #: process start ticks is authoritative regardless of wall-clock drift.
@@ -732,14 +755,390 @@ def _resources_from_payload(raw: Any) -> Any:
     )
 
 
+def _normalize_handle_selection(
+    value: object, *, what: str = "data_handles", require_sorted: bool = True
+) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, list):
+        value = tuple(value)
+    if not isinstance(value, tuple) or any(
+        not isinstance(item, str) or not item for item in value
+    ):
+        raise JobError(f"{what} must be a tuple of strings")
+    if not value:
+        return ()
+    try:
+        from .schemas.data import normalize_handles
+    except ImportError as exc:  # pragma: no cover
+        raise JobError("data_handles validation is unavailable") from exc
+    try:
+        normalized = normalize_handles(list(value))
+    except (ValueError, TypeError) as exc:
+        raise JobError("invalid data_handles") from exc
+    if require_sorted and normalized != value:
+        raise JobError("data_handles must be sorted, unique valid handles")
+    return normalized
+
+
+def _normalize_data_mount_records(
+    value: object, handles: tuple[str, ...]
+) -> tuple[dict[str, Any], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise JobError("data_mounts must be a tuple of mount objects")
+    mounts: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise JobError("data_mounts entries must be objects")
+        if set(item.keys()) != _DATA_MOUNT_KEYS:
+            raise JobError("data_mounts entries have unexpected fields")
+        cleaned = _plain_json_value(dict(item), what="data_mounts")
+        if not isinstance(cleaned, dict):
+            raise JobError("data_mounts entries must be objects")
+        handle = cleaned.get("handle")
+        grant_id = cleaned.get("grant_id")
+        native_path = cleaned.get("native_path")
+        mount_path = cleaned.get("mount_path")
+        access = cleaned.get("access")
+        resource_revision = cleaned.get("resource_revision")
+        grant_revision = cleaned.get("grant_revision")
+        if not isinstance(handle, str) or not handle:
+            raise JobError("data_mounts handle is invalid")
+        if not isinstance(grant_id, str) or not _DATA_GRANT_ID_RE.match(grant_id):
+            raise JobError("data_mounts grant_id is invalid")
+        for path_value in (native_path, mount_path):
+            if (
+                not isinstance(path_value, str)
+                or not path_value.startswith("/")
+                or ".." in path_value.split("/")
+                or any(
+                    ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path_value
+                )
+            ):
+                raise JobError("data_mounts path is invalid")
+        if access not in ("ro", "rw"):
+            raise JobError("data_mounts access is invalid")
+        for revision in (resource_revision, grant_revision):
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 1
+            ):
+                raise JobError("data_mounts revision is invalid")
+        mounts.append(cleaned)
+    if mounts:
+        mount_handles = tuple(str(item["handle"]) for item in mounts)
+        if mount_handles != handles:
+            raise JobError("data_mounts must match data_handles")
+    return tuple(mounts)
+
+
+def _normalize_name_tuple(value: object, *, what: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, list):
+        value = tuple(value)
+    if not isinstance(value, tuple) or any(
+        not isinstance(item, str) or not item for item in value
+    ):
+        raise JobError(f"{what} must be a tuple of non-empty strings")
+    return tuple(sorted(set(value)))
+
+
+def _normalize_data_audience_grants(
+    value: object, handles: tuple[str, ...]
+) -> tuple[dict[str, Any], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise JobError("data_audience_grants must be a tuple of objects")
+    entries: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise JobError("data_audience_grants entries must be objects")
+        if set(item.keys()) != _DATA_AUDIENCE_GRANT_KEYS:
+            raise JobError("data_audience_grants entries have unexpected fields")
+        cleaned = _plain_json_value(dict(item), what="data_audience_grants")
+        if not isinstance(cleaned, dict):
+            raise JobError("data_audience_grants entries must be objects")
+        handle = cleaned.get("handle")
+        client = cleaned.get("client")
+        grant_id = cleaned.get("grant_id")
+        access = cleaned.get("access")
+        grant_revision = cleaned.get("grant_revision")
+        resource_revision = cleaned.get("resource_revision")
+        if not isinstance(handle, str) or not handle:
+            raise JobError("data_audience_grants handle is invalid")
+        if not isinstance(client, str) or not client:
+            raise JobError("data_audience_grants client is invalid")
+        if not isinstance(grant_id, str) or not _DATA_GRANT_ID_RE.match(grant_id):
+            raise JobError("data_audience_grants grant_id is invalid")
+        if access not in ("ro", "rw"):
+            raise JobError("data_audience_grants access is invalid")
+        for revision in (grant_revision, resource_revision):
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 1
+            ):
+                raise JobError("data_audience_grants revision is invalid")
+        entries.append(cleaned)
+    entries.sort(key=lambda entry: (str(entry["handle"]), str(entry["client"])))
+    keys = [(entry["handle"], entry["client"]) for entry in entries]
+    if len(set(keys)) != len(keys):
+        raise JobError("data_audience_grants must be unique by handle/client")
+    for entry in entries:
+        if entry["handle"] not in handles:
+            raise JobError("data_audience_grants handle must be selected")
+    return tuple(entries)
+
+
+def _normalize_job_data_fields(
+    *,
+    schema_version: int,
+    data_handles: object,
+    data_mounts: object,
+    data_audience: object,
+    data_plan_digest: object,
+    data_attached_clients: object,
+    data_activated_at: object,
+    data_audience_grants: object = None,
+) -> dict[str, Any]:
+    handles = _normalize_handle_selection(data_handles)
+    mounts = _normalize_data_mount_records(data_mounts, handles)
+    audience = _normalize_name_tuple(data_audience, what="data_audience")
+    attached = _normalize_name_tuple(
+        data_attached_clients, what="data_attached_clients"
+    )
+    audience_grants = _normalize_data_audience_grants(
+        data_audience_grants, handles
+    )
+    if data_plan_digest is not None:
+        if not isinstance(data_plan_digest, str) or not _DATA_PLAN_DIGEST_RE.match(
+            data_plan_digest
+        ):
+            raise JobError("data_plan_digest is invalid")
+    if data_activated_at is not None:
+        if isinstance(data_activated_at, bool) or not isinstance(
+            data_activated_at, (int, float)
+        ):
+            raise JobError("data_activated_at must be a timestamp or null")
+    if schema_version != 6 and (
+        handles
+        or mounts
+        or audience
+        or audience_grants
+        or data_plan_digest is not None
+        or attached
+        or data_activated_at is not None
+    ):
+        raise JobError("data selection fields require schema_version 6")
+    return {
+        "data_handles": handles,
+        "data_mounts": mounts,
+        "data_audience": audience,
+        "data_audience_grants": audience_grants,
+        "data_plan_digest": data_plan_digest,
+        "data_attached_clients": attached,
+        "data_activated_at": data_activated_at,
+    }
+
+
+def _field_from(value: object, name: str, default: object = None) -> object:
+    if isinstance(value, Mapping):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _plan_data_selection(plan: Any) -> dict[str, Any]:
+    """Extract and normalize the frozen data selection from an EffectivePlan."""
+    raw_handles = getattr(plan, "data_handles", ()) or ()
+    handles = _normalize_handle_selection(raw_handles)
+    if not handles:
+        return {
+            "data_handles": (),
+            "data_mounts": (),
+            "data_audience": (),
+            "data_audience_grants": (),
+            "data_plan_digest": None,
+        }
+    raw_mounts = getattr(plan, "data_mounts", ()) or ()
+    mounts: list[dict[str, Any]] = []
+    for spec in raw_mounts:
+        entry = {
+            key: _field_from(spec, key)
+            for key in (
+                "handle",
+                "grant_id",
+                "native_path",
+                "mount_path",
+                "access",
+                "resource_revision",
+                "grant_revision",
+            )
+        }
+        mounts.append(entry)
+    audience = getattr(plan, "data_audience", ()) or ()
+    digest = getattr(plan, "data_plan_digest", None)
+    normalized = _normalize_job_data_fields(
+        schema_version=6,
+        data_handles=handles,
+        data_mounts=tuple(mounts),
+        data_audience=audience,
+        data_plan_digest=digest,
+        data_attached_clients=(),
+        data_activated_at=None,
+        data_audience_grants=getattr(plan, "data_audience_grants", ()),
+    )
+    return normalized
+
+
+def _data_selection_matches(
+    record: "JobRecord",
+    handles: tuple[str, ...],
+    plan_digest: str | None,
+    audience_grants: tuple[dict[str, Any], ...] = (),
+) -> bool:
+    record_handles = tuple(getattr(record, "data_handles", ()) or ())
+    record_mounts = tuple(getattr(record, "data_mounts", ()) or ())
+    record_digest = getattr(record, "data_plan_digest", None)
+    if not handles:
+        return record_handles == () and not record_mounts
+    if record_handles != handles:
+        return False
+    if record_digest != plan_digest:
+        return False
+    if audience_grants:
+        record_evidence = tuple(
+            dict(item) for item in getattr(record, "data_audience_grants", ()) or ()
+        )
+        if record_evidence != tuple(dict(item) for item in audience_grants):
+            return False
+    if record_mounts:
+        mount_handles = tuple(
+            str(item.get("handle")) if isinstance(item, Mapping) else ""
+            for item in record_mounts
+        )
+        if mount_handles != handles:
+            return False
+    return True
+
+
+def shared_data_selection_matches(
+    record: "JobRecord",
+    handles: object,
+    plan_digest: str | None,
+) -> bool:
+    """Whether *record* carries exactly the requested normalized data selection.
+
+    Old records without data fields match only an empty selection.  Raw
+    handle order is irrelevant because validation normalizes to sorted order;
+    invalid selections never match.
+    """
+    try:
+        normalized = _normalize_handle_selection(handles, require_sorted=False)
+    except JobError:
+        return False
+    return _data_selection_matches(record, normalized, plan_digest)
+
+
+def shared_client_attached(record: "JobRecord", client: object) -> bool:
+    """Whether *client* has an explicit attach/selection ledger entry."""
+    if not isinstance(client, str) or not client:
+        return False
+    return client in tuple(getattr(record, "data_attached_clients", ()) or ())
+
+
+def record_shared_attach(record: "JobRecord", client: str) -> "JobRecord":
+    """Record an explicit shared-job selection/attach for one client.
+
+    The ledger is sorted and unique; an old record is upgraded to schema 6
+    when a ledger entry is added so the write stays readable by this gateway.
+    """
+    if not isinstance(client, str) or not client:
+        raise JobError("shared attach client must be a non-empty string")
+    existing = tuple(getattr(record, "data_attached_clients", ()) or ())
+    if client in existing:
+        return record
+    updated = tuple(sorted(set(existing) | {client}))
+    schema_version = max(int(record.schema_version), 6)
+    return replace(
+        record,
+        schema_version=schema_version,
+        data_attached_clients=updated,
+    )
+
+
+def data_plan_from_record(record: "JobRecord") -> Any:
+    """Reconstruct and validate the frozen DataMountPlan from a job record."""
+    handles = tuple(getattr(record, "data_handles", ()) or ())
+    if not handles:
+        return None
+    try:
+        from .schemas.data import (
+            AudienceGrantEvidence,
+            DataMountPlan,
+            DataMountSpec,
+            compute_digest,
+        )
+    except ImportError as exc:  # pragma: no cover
+        raise JobError("data plan validation is unavailable") from exc
+    mounts = []
+    for item in getattr(record, "data_mounts", ()) or ():
+        try:
+            mounts.append(
+                DataMountSpec(
+                    handle=item["handle"],
+                    grant_id=item["grant_id"],
+                    native_path=item["native_path"],
+                    mount_path=item["mount_path"],
+                    access=item["access"],
+                    resource_revision=item["resource_revision"],
+                    grant_revision=item["grant_revision"],
+                    availability="unchecked",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - corrupt frozen mount
+            raise JobError("frozen data mount is invalid") from exc
+    audience = tuple(getattr(record, "data_audience", ()) or ())
+    shared = str(getattr(record, "kind", "")) == "shared"
+    digest = compute_digest(
+        handles=handles,
+        mounts=tuple(mounts),
+        shared=shared,
+        audience=audience,
+    )
+    stored_digest = getattr(record, "data_plan_digest", None)
+    if stored_digest != digest:
+        raise JobError("frozen data plan digest mismatch")
+    evidence = []
+    for item in getattr(record, "data_audience_grants", ()) or ():
+        try:
+            evidence.append(AudienceGrantEvidence(**dict(item)))
+        except Exception as exc:  # noqa: BLE001 - corrupt frozen evidence
+            raise JobError("frozen data audience evidence is invalid") from exc
+    return DataMountPlan(
+        handles=handles,
+        mounts=tuple(mounts),
+        shared=shared,
+        audience=audience,
+        digest=digest,
+        audience_grants=tuple(evidence),
+    )
+
+
 @dataclass
 class JobRecord:
-    """Durable description of one computeMCP job (schema v3/v4).
+    """Durable description of one computeMCP job (schema v3/v4/v5/v6).
 
     The dataclass is deliberately plain: :meth:`to_dict` / :meth:`from_dict`
     are the on-disk contract.  Only the current schema versions load: schema 3
-    carries the config-v2 queue/environment identity and schema 4 adds locked
-    preset provenance.  Legacy schema-1/2 snapshots are rejected.
+    carries the config-v2 queue/environment identity, schema 4 adds locked
+    preset provenance, schema 5 adds headless/workspace fields and schema 6
+    adds frozen explicit data-mount selection and shared attach state.  Legacy
+    schema-1/2 snapshots are rejected.
     """
 
     job_id: str
@@ -812,6 +1211,14 @@ class JobRecord:
     workspace_scope: str | None = None
     workspace_mode: str | None = None
     workspace_dir: str | None = None
+    # -- additive schema v6 data-mount selection/ledger fields --------------
+    data_handles: tuple[str, ...] = ()
+    data_mounts: tuple[dict[str, Any], ...] = ()
+    data_audience: tuple[str, ...] = ()
+    data_audience_grants: tuple[dict[str, Any], ...] = ()
+    data_plan_digest: str | None = None
+    data_attached_clients: tuple[str, ...] = ()
+    data_activated_at: float | None = None
     # -- additive scheduler conflict tracking fields ------------------------
     conflicting_slurm_job_ids: tuple[str, ...] = ()
     resolved_slurm_job_ids: tuple[str, ...] = ()
@@ -885,7 +1292,7 @@ class JobRecord:
                 "preset provenance fields require schema_version 4"
             )
         if self.schema_version == 4 or (
-            self.schema_version == 5 and preset_present
+            self.schema_version in (5, 6) and preset_present
         ):
             if self.kind != "private":
                 raise JobError("preset records must be private jobs")
@@ -1029,8 +1436,25 @@ class JobRecord:
             or self.workspace_mode is not None
             or self.workspace_dir is not None
         )
-        if has_execution_fields and self.schema_version != 5:
+        if has_execution_fields and self.schema_version not in (5, 6):
             raise JobError("headless/workspace fields require schema_version 5")
+        data_fields = _normalize_job_data_fields(
+            schema_version=self.schema_version,
+            data_handles=self.data_handles,
+            data_mounts=self.data_mounts,
+            data_audience=self.data_audience,
+            data_audience_grants=getattr(self, "data_audience_grants", ()),
+            data_plan_digest=self.data_plan_digest,
+            data_attached_clients=self.data_attached_clients,
+            data_activated_at=self.data_activated_at,
+        )
+        self.data_handles = data_fields["data_handles"]
+        self.data_mounts = data_fields["data_mounts"]
+        self.data_audience = data_fields["data_audience"]
+        self.data_audience_grants = data_fields["data_audience_grants"]
+        self.data_plan_digest = data_fields["data_plan_digest"]
+        self.data_attached_clients = data_fields["data_attached_clients"]
+        self.data_activated_at = data_fields["data_activated_at"]
         if not isinstance(self.walltime_minutes, int) or isinstance(
             self.walltime_minutes, bool
         ) or self.walltime_minutes < 0:
@@ -1288,6 +1712,15 @@ class JobRecord:
             "workspace_scope": self.workspace_scope,
             "workspace_mode": self.workspace_mode,
             "workspace_dir": self.workspace_dir,
+            "data_handles": list(self.data_handles),
+            "data_mounts": [dict(item) for item in self.data_mounts],
+            "data_audience": list(self.data_audience),
+            "data_audience_grants": [
+                dict(item) for item in self.data_audience_grants
+            ],
+            "data_plan_digest": self.data_plan_digest,
+            "data_attached_clients": list(self.data_attached_clients),
+            "data_activated_at": self.data_activated_at,
             "revision": self.revision,
             "scheduler_status": self.scheduler_status,
             "scheduler_code": self.scheduler_code,
@@ -1401,6 +1834,13 @@ class JobRecord:
             "workspace_scope": payload.get("workspace_scope"),
             "workspace_mode": payload.get("workspace_mode"),
             "workspace_dir": payload.get("workspace_dir"),
+            "data_handles": payload.get("data_handles") or (),
+            "data_mounts": payload.get("data_mounts") or (),
+            "data_audience": payload.get("data_audience") or (),
+            "data_audience_grants": payload.get("data_audience_grants") or (),
+            "data_plan_digest": payload.get("data_plan_digest"),
+            "data_attached_clients": payload.get("data_attached_clients") or (),
+            "data_activated_at": payload.get("data_activated_at"),
         }
         return cls(
             job_id=str(payload["job_id"]),
@@ -2399,7 +2839,7 @@ def _preset_record_identity_valid(record: "JobRecord") -> bool:
     """Whether a record carries complete, well-formed schema-4 provenance."""
     if not isinstance(record, JobRecord):
         return False
-    if record.schema_version not in (4, 5) or record.kind != "private":
+    if record.schema_version not in (4, 5, 6) or record.kind != "private":
         return False
     if not _valid_preset_selector(record.selector):
         return False
@@ -2993,7 +3433,7 @@ def usage_report(
             used = sum(
                 1
                 for record in records_list
-                if record.schema_version in (4, 5)
+                if record.schema_version in (4, 5, 6)
                 and record.preset_alias == alias
                 and record.kind == "private"
                 and record.state != TERMINAL
@@ -3471,6 +3911,11 @@ def _immutable_record_identity(record: JobRecord) -> tuple[Any, ...]:
         record.preset_binding_digest,
         record.preset_lock_digest,
         record.preset_parent_chain,
+        record.data_handles,
+        record.data_mounts,
+        record.data_audience,
+        record.data_audience_grants,
+        record.data_plan_digest,
     )
 
 
@@ -4168,6 +4613,15 @@ class JobStore:
             "preset_binding_digest": record.preset_binding_digest,
             "preset_lock_digest": record.preset_lock_digest,
             "preset_parent_chain": list(record.preset_parent_chain),
+            "data_handles": list(record.data_handles),
+            "data_mounts": [dict(item) for item in record.data_mounts],
+            "data_audience": list(record.data_audience),
+            "data_audience_grants": [
+                dict(item) for item in record.data_audience_grants
+            ],
+            "data_plan_digest": record.data_plan_digest,
+            "data_attached_clients": list(record.data_attached_clients),
+            "data_activated_at": record.data_activated_at,
             "updated_at": now,
         }
 
@@ -4212,6 +4666,15 @@ class JobStore:
                 "preset_binding_digest": record.preset_binding_digest,
                 "preset_lock_digest": record.preset_lock_digest,
                 "preset_parent_chain": list(record.preset_parent_chain),
+                "data_handles": list(record.data_handles),
+                "data_mounts": [dict(item) for item in record.data_mounts],
+                "data_audience": list(record.data_audience),
+                "data_audience_grants": [
+                    dict(item) for item in record.data_audience_grants
+                ],
+                "data_plan_digest": record.data_plan_digest,
+                "data_attached_clients": list(record.data_attached_clients),
+                "data_activated_at": record.data_activated_at,
                 "updated_at": now,
             }
         )
@@ -4615,6 +5078,7 @@ class JobStore:
         *,
         now: float | None = None,
         settings_factory: Callable[[JobRecord, Any], Mapping[str, str]] | None = None,
+        data_audience_grants: object = None,
     ) -> Admission:
         """Atomically validate, reserve and persist a managed job intent.
 
@@ -4723,6 +5187,26 @@ class JobStore:
             return Admission(ADMISSION_DENIED, code="operation_denied")
         if getattr(plan, "environment", None) is None:
             return Admission(ADMISSION_DENIED, code="invalid_request")
+        try:
+            plan_data = _plan_data_selection(plan)
+        except JobError:
+            return Admission(ADMISSION_DENIED, code="plan_invalid")
+        plan_handles: tuple[str, ...] = plan_data["data_handles"]
+        plan_mounts: tuple[dict[str, Any], ...] = plan_data["data_mounts"]
+        plan_audience: tuple[str, ...] = plan_data["data_audience"]
+        plan_data_digest: str | None = plan_data["data_plan_digest"]
+        if data_audience_grants is not None:
+            try:
+                plan_data["data_audience_grants"] = (
+                    _normalize_data_audience_grants(
+                        data_audience_grants, plan_handles
+                    )
+                )
+            except JobError:
+                return Admission(ADMISSION_DENIED, code="plan_invalid")
+        plan_audience_grants = tuple(
+            plan_data.get("data_audience_grants", ()) or ()
+        )
         pool_id = (
             getattr(target_policy, "resource_pool", None)
             if target_policy is not None
@@ -4771,7 +5255,7 @@ class JobStore:
             if incoming_alias is not None or existing_alias_records:
                 for existing_match in matching_request_records:
                     if (
-                        existing_match.schema_version not in (4, 5)
+                        existing_match.schema_version not in (4, 5, 6)
                         or existing_match.preset_alias is None
                     ):
                         return Admission(
@@ -4792,6 +5276,12 @@ class JobStore:
                         != plan_parent_chain
                         or existing_match.target != physical_target
                         or existing_match.intent_digest != plan.intent_digest
+                        or not _data_selection_matches(
+                            existing_match,
+                            plan_handles,
+                            plan_data_digest,
+                            plan_audience_grants,
+                        )
                     ):
                         return Admission(
                             ADMISSION_CONFLICT, code="request_id_conflict"
@@ -4878,7 +5368,12 @@ class JobStore:
                     return Admission(
                         ADMISSION_DENIED, code="unsupported_history"
                     )
-                if existing.intent_digest == plan.intent_digest:
+                if existing.intent_digest == plan.intent_digest and _data_selection_matches(
+                    existing,
+                    plan_handles,
+                    plan_data_digest,
+                    plan_audience_grants,
+                ):
                     return Admission(ADMISSION_REPLAY, record=existing)
                 return Admission(
                     ADMISSION_CONFLICT, code="request_id_conflict"
@@ -5140,7 +5635,7 @@ class JobStore:
                     alias_used = sum(
                         1
                         for rec in active_records
-                        if rec.schema_version in (4, 5)
+                        if rec.schema_version in (4, 5, 6)
                         and rec.preset_alias == incoming_alias
                         and rec.kind == "private"
                         and rec.owner_client_id == principal
@@ -5160,7 +5655,16 @@ class JobStore:
                 or getattr(plan, "workspace_scope", None) is not None
                 or getattr(plan, "workspace_dir", None) is not None
             )
-            if has_execution_fields:
+            has_data_fields = bool(
+                plan_handles
+                or plan_mounts
+                or plan_audience
+                or plan_audience_grants
+                or plan_data_digest is not None
+            )
+            if has_data_fields:
+                schema_version = 6
+            elif has_execution_fields:
                 schema_version = 5
             elif incoming_alias is not None:
                 schema_version = 4
@@ -5221,6 +5725,8 @@ class JobStore:
                         root_mode=getattr(plan, "root_mode", None),
                         container_user=getattr(plan, "container_user", None),
                         home_base=getattr(plan, "home_base", None),
+                        data_handles=plan_handles,
+                        data_plan_digest=plan_data_digest,
                     )
                     plan_identity = _plain_json_value(
                         identity, what="deployment_identity"
@@ -5305,6 +5811,11 @@ class JobStore:
                 workspace_scope=getattr(plan, "workspace_scope", None),
                 workspace_mode=getattr(plan, "workspace_mode", None),
                 workspace_dir=getattr(plan, "workspace_dir", None),
+                data_handles=plan_handles,
+                data_mounts=plan_mounts,
+                data_audience=plan_audience,
+                data_audience_grants=plan_audience_grants,
+                data_plan_digest=plan_data_digest,
                 selector=incoming_alias,
                 preset_alias=incoming_alias,
                 preset_binding_digest=(
@@ -8100,6 +8611,7 @@ class JobManager:
         snapshot: Any,
         *,
         settings_factory: Callable[[JobRecord, Any], Mapping[str, str]] | None = None,
+        data_audience_grants: object = None,
     ) -> JobRecord:
         """Managed submission: reserve, authorize and dispatch exactly once.
 
@@ -8111,13 +8623,21 @@ class JobManager:
         request_id = getattr(request, "request_id", None)
         # Store admission takes the pool/job locks and scans the durable
         # registry; keep that blocking work off the event loop.
+        reserve_kwargs: dict[str, Any] = {
+            "now": self._now(),
+            "settings_factory": settings_factory,
+        }
+        # Keep the historical reserve_intent signature for jobs without data
+        # evidence (existing wrappers/hooks may only accept the original
+        # keyword set).
+        if data_audience_grants is not None:
+            reserve_kwargs["data_audience_grants"] = data_audience_grants
         admission = await asyncio.to_thread(
             self.store.reserve_intent,
             snapshot,
             request,
             plan,
-            now=self._now(),
-            settings_factory=settings_factory,
+            **reserve_kwargs,
         )
         if admission.status == ADMISSION_REPLAY:
             if admission.record is None:  # pragma: no cover - defensive

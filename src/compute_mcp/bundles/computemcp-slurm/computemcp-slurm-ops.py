@@ -36,6 +36,8 @@ Supported operations:
                    loopback endpoint (never a new login and never a legacy
                    target-default stage)
 * ``DETACH``     - fixed relay stop; never cancels the scheduler job
+* ``DATA_PROBE`` - pure-Python source-directory observation on the route node
+* ``DATA_ACTIVATE`` - bounded one-use data-activation decision file write
 
 ``--version`` prints the helper protocol version, ``--capabilities`` prints a
 JSON capability document and ``--help`` documents the fixed interface.
@@ -49,6 +51,7 @@ import base64
 import binascii
 import datetime
 import errno
+import fcntl
 import fractions
 import hashlib
 import json
@@ -79,6 +82,8 @@ OPERATIONS = (
     "CANCEL",
     "ATTACH",
     "DETACH",
+    "DATA_PROBE",
+    "DATA_ACTIVATE",
 )
 INSPECT_KINDS = (
     "partitions",
@@ -223,6 +228,8 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_WORKSPACE_SCOPE",
         "COMPUTEMCP_RUN_MODE",
         "COMPUTEMCP_RUN_PAYLOAD",
+        "COMPUTEMCP_DEPLOYMENT_GENERATION",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
     }
 )
 MANAGED_SETTINGS_REQUIRED = frozenset(
@@ -343,6 +350,15 @@ _JOB_NAME_TOKEN_RE = re.compile(r"^[0-9a-f]{20}$")
 _JOB_NAME_TOKEN_DOMAIN = b"computemcp-job-name-v1:"
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_DATA_ID_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}$")
+_DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}$")
+_DATA_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DATA_MAX_HANDLES = 32
+_DATA_MAX_REVISION = 2 ** 31 - 1
+_DATA_NONCE_MAX = 256
+_DATA_TARGET_MAX = 256
+_DATA_REASON_MAX = 128
+_DATA_PATH_MAX_BYTES = 1024
 _OPTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@+,=%+-]{1,512}$")
 _SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
@@ -2462,6 +2478,42 @@ def _configured_child_home():
     return None
 
 
+def _route_account_home():
+    """Return the physical home directory of the route account, or None.
+
+    ``DATA_PROBE`` reports this so the gateway can resolve symbolic
+    ``container.host_home`` spellings against the remote route account home
+    instead of expanding the gateway process environment's ``$HOME``.
+    """
+    home = _configured_child_home()
+    if not isinstance(home, str):
+        return None
+    try:
+        resolved = os.path.realpath(home)
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(resolved, str)
+        or not resolved.startswith("/")
+        or resolved == "/"
+        or resolved.endswith("/")
+        or "//" in resolved
+        or any(
+            part in ("", ".", "..")
+            for part in resolved.split("/")[1:]
+        )
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resolved)
+    ):
+        return None
+    try:
+        encoded = resolved.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > 1024:
+        return None
+    return resolved
+
+
 def build_clean_environment():
     """Return the fixed child environment allowlist.
 
@@ -2648,8 +2700,13 @@ def run_fixed_command(
         raise RequestRejected("invalid_arguments")
     try:
         child_env = build_clean_environment()
+        tools_dir = _configured_tools_dir()
     except ToolPathError:
         return CommandOutcome("exec_error", "tool_path_invalid")
+    if tools_dir is not None:
+        candidate = os.path.join(tools_dir, executable)
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            return CommandOutcome("exec_error", "tool_unavailable")
     return _run_subprocess(
         [executable] + list(args),
         env=child_env,
@@ -4233,8 +4290,21 @@ _LOG_RESULT_BYTES = 4096
 _SETTINGS_BASENAME_RE = re.compile(r"^srun-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.settings$")
 
 
-def _validate_workspace_and_run_settings(settings):
+def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
     """Validate additive workspace/headless keys in managed settings."""
+    data_cwd_roots = []
+    if data_mounts is not None:
+        validated_mounts = _validate_data_mounts(data_mounts)
+        for mount in validated_mounts["mounts"]:
+            mount_path = mount["mount_path"]
+            if (
+                not isinstance(mount_path, str)
+                or not mount_path.startswith("/")
+                or ".." in mount_path.split("/")
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in mount_path)
+            ):
+                raise RequestRejected("invalid_data_mounts")
+            data_cwd_roots.append(mount_path)
     workspace_dir = settings.get("COMPUTEMCP_WORKSPACE_DIR", "")
     workspace_mode = settings.get("COMPUTEMCP_WORKSPACE_MODE", "")
     workspace_scope = settings.get("COMPUTEMCP_WORKSPACE_SCOPE", "")
@@ -4374,6 +4444,7 @@ def _validate_workspace_and_run_settings(settings):
             allowed_cwd = ["/home/" + ssh_user]
             if workspace_dir:
                 allowed_cwd.append("/computemcp/workspace")
+            allowed_cwd.extend(data_cwd_roots)
             if not any(
                 cwd == prefix or cwd.startswith(prefix + "/")
                 for prefix in allowed_cwd
@@ -4571,7 +4642,28 @@ def _validate_srun_args_text(value):
             raise RequestRejected("forbidden_option")
 
 
-def _validate_managed_settings(raw, *, managed_job_id, settings_path):
+def _read_persisted_data_plan(state_dir):
+    """Return the validated persisted data plan for a job, or None if absent."""
+    path = os.path.join(state_dir, "data-plan.json")
+    exists, raw = _read_bounded_state_file(path, 65536)
+    if not exists:
+        return None
+    if raw is None:
+        raise RequestRejected("invalid_data_mounts")
+    doc = _load_strict_json_object(raw)
+    if doc is None:
+        raise RequestRejected("invalid_data_mounts")
+    return _validate_data_mounts(doc)
+
+
+def _validate_managed_settings(
+    raw,
+    *,
+    managed_job_id,
+    settings_path,
+    data_mounts=None,
+    load_persisted_plan=False,
+):
     if not isinstance(raw, dict) or not raw:
         raise RequestRejected("invalid_settings")
     result = {}
@@ -4633,8 +4725,35 @@ def _validate_managed_settings(raw, *, managed_job_id, settings_path):
         if result["COMPUTEMCP_BUNDLE_DIR"] != bundle_dir:
             raise RequestRejected("constraint_mismatch")
     result["COMPUTEMCP_BUNDLE_DIR"] = bundle_dir
+    if "COMPUTEMCP_DEPLOYMENT_GENERATION" in result:
+        if not re.match(
+            r"^[0-9]{1,12}$", result["COMPUTEMCP_DEPLOYMENT_GENERATION"]
+        ):
+            raise RequestRejected("invalid_settings")
+    if "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" in result:
+        activation_timeout = result["COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"]
+        if not re.match(r"^[0-9]{1,5}$", activation_timeout):
+            raise RequestRejected("invalid_settings")
+        if not 1 <= int(activation_timeout) <= 3600:
+            raise RequestRejected("invalid_settings")
     _validate_v2_settings(result)
-    _validate_workspace_and_run_settings(result)
+    data_selected = (
+        "COMPUTEMCP_DEPLOYMENT_GENERATION" in result
+        or "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" in result
+    )
+    validated_data_mounts = None
+    if data_mounts is not None:
+        validated_data_mounts = _validate_data_mounts(data_mounts)
+    elif load_persisted_plan:
+        validated_data_mounts = _read_persisted_data_plan(state_dir)
+    if data_selected:
+        if validated_data_mounts is None:
+            raise RequestRejected("invalid_data_mounts")
+    elif validated_data_mounts is not None:
+        raise RequestRejected("invalid_data_mounts")
+    _validate_workspace_and_run_settings(
+        result, data_mounts=validated_data_mounts
+    )
     if "COMPUTEMCP_SRUN_ARGS" in result:
         _validate_srun_args_text(result["COMPUTEMCP_SRUN_ARGS"])
     return result
@@ -4883,6 +5002,745 @@ def _write_state_file(state_dir, name, data):
         raise RequestRejected("state_write_failed")
 
 
+def _data_control_free(value, max_length):
+    if not isinstance(value, str) or not value or len(value) > max_length:
+        return False
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            return False
+        if unicodedata.category(ch) == "Cc":
+            return False
+    return True
+
+
+def _validate_data_path(value, code="invalid_target_path"):
+    if not isinstance(value, str) or not value:
+        raise RequestRejected(code)
+    if value[0] == "-" or value[0].isspace():
+        raise RequestRejected(code)
+    if len(value) > _DATA_PATH_MAX_BYTES * 4:
+        raise RequestRejected(code)
+    if not _data_control_free(value, len(value)):
+        raise RequestRejected(code)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestRejected(code)
+    if len(encoded) > _DATA_PATH_MAX_BYTES:
+        raise RequestRejected(code)
+    if not value.startswith("/") or "//" in value:
+        raise RequestRejected(code)
+    if "," in value or ":" in value:
+        raise RequestRejected(code)
+    if value == "/":
+        raise RequestRejected(code)
+    if value.endswith("/"):
+        value = value[:-1]
+    if "//" in value:
+        raise RequestRejected(code)
+    for part in value[1:].split("/"):
+        if part in ("", ".", ".."):
+            raise RequestRejected(code)
+    return value
+
+
+def _data_plan_digest(*, handles, mounts, shared, audience):
+    """Canonical mount-plan digest matching schemas.data.compute_digest.
+
+    Private plans include the full mount spec (grant identity and revision).
+    Shared plans hash client-independent frozen facts only: handle, paths,
+    effective access and resource revision; per-client grant identity/revision
+    stays outside the digest as audience evidence.
+    """
+    mount_payloads = []
+    for mount in mounts:
+        if shared:
+            entry = {
+                "handle": mount["handle"],
+                "native_path": mount["native_path"],
+                "mount_path": mount["mount_path"],
+                "access": mount["access"],
+                "resource_revision": mount["resource_revision"],
+            }
+        else:
+            entry = {
+                "handle": mount["handle"],
+                "grant_id": mount["grant_id"],
+                "native_path": mount["native_path"],
+                "mount_path": mount["mount_path"],
+                "access": mount["access"],
+                "resource_revision": mount["resource_revision"],
+                "grant_revision": mount["grant_revision"],
+            }
+        mount_payloads.append(entry)
+    payload = {
+        "handles": list(handles),
+        "mounts": mount_payloads,
+        "shared": bool(shared),
+        "audience": list(audience),
+    }
+    return "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _validate_data_mounts(raw):
+    if not isinstance(raw, dict):
+        raise RequestRejected("invalid_data_mounts")
+    allowed = {"plan_digest", "shared", "mounts", "handles", "audience"}
+    keys = set(raw)
+    if keys - allowed:
+        raise RequestRejected("unknown_field")
+    if not {"plan_digest", "shared", "mounts"} <= keys:
+        raise RequestRejected("invalid_data_mounts")
+    plan_digest = raw.get("plan_digest")
+    if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(plan_digest):
+        raise RequestRejected("invalid_data_mounts")
+    shared = raw.get("shared")
+    if type(shared) is not bool:
+        raise RequestRejected("invalid_data_mounts")
+    raw_mounts = raw.get("mounts")
+    if not isinstance(raw_mounts, list):
+        raise RequestRejected("invalid_data_mounts")
+    if not 1 <= len(raw_mounts) <= _DATA_MAX_HANDLES:
+        raise RequestRejected("invalid_data_mounts")
+    mount_keys = {
+        "handle",
+        "grant_id",
+        "native_path",
+        "mount_path",
+        "access",
+        "resource_revision",
+        "grant_revision",
+    }
+    mounts = []
+    previous_handle = None
+    destinations = []
+    for item in raw_mounts:
+        if not isinstance(item, dict):
+            raise RequestRejected("invalid_data_mounts")
+        item_keys = set(item)
+        if item_keys - mount_keys:
+            raise RequestRejected("unknown_field")
+        if item_keys != mount_keys:
+            raise RequestRejected("invalid_data_mounts")
+        handle = item.get("handle")
+        if not isinstance(handle, str) or not _DATA_ID_RE.match(handle):
+            raise RequestRejected("invalid_data_mounts")
+        grant_id = item.get("grant_id")
+        if not isinstance(grant_id, str) or not _DATA_GRANT_ID_RE.match(grant_id):
+            raise RequestRejected("invalid_data_mounts")
+        if previous_handle is not None and handle <= previous_handle:
+            raise RequestRejected("invalid_data_mounts")
+        previous_handle = handle
+        native_path = _validate_data_path(
+            item.get("native_path"), "invalid_data_mounts"
+        )
+        mount_path = _validate_data_path(
+            item.get("mount_path"), "invalid_data_mounts"
+        )
+        for existing in destinations:
+            if (
+                mount_path == existing
+                or mount_path.startswith(existing + "/")
+                or existing.startswith(mount_path + "/")
+            ):
+                raise RequestRejected("invalid_data_mounts")
+        destinations.append(mount_path)
+        access = item.get("access")
+        if access not in ("ro", "rw"):
+            raise RequestRejected("invalid_data_mounts")
+        resource_revision = item.get("resource_revision")
+        grant_revision = item.get("grant_revision")
+        for revision in (resource_revision, grant_revision):
+            if (
+                not _is_int(revision)
+                or not 1 <= revision <= _DATA_MAX_REVISION
+            ):
+                raise RequestRejected("invalid_data_mounts")
+        mounts.append(
+            {
+                "handle": handle,
+                "grant_id": grant_id,
+                "native_path": native_path,
+                "mount_path": mount_path,
+                "access": access,
+                "resource_revision": resource_revision,
+                "grant_revision": grant_revision,
+            }
+        )
+    derived_handles = [item["handle"] for item in mounts]
+    if "handles" in raw:
+        declared_handles = raw.get("handles")
+        if (
+            not isinstance(declared_handles, list)
+            or any(not isinstance(item, str) for item in declared_handles)
+            or declared_handles != derived_handles
+        ):
+            raise RequestRejected("invalid_data_mounts")
+        handles = declared_handles
+    else:
+        handles = derived_handles
+    if "audience" in raw:
+        audience = raw.get("audience")
+        if (
+            not isinstance(audience, list)
+            or any(
+                not isinstance(item, str) or not item or len(item) > 256
+                for item in audience
+            )
+            or audience != sorted(audience)
+            or len(set(audience)) != len(audience)
+        ):
+            raise RequestRejected("invalid_data_mounts")
+    else:
+        audience = []
+    if not shared and audience:
+        raise RequestRejected("invalid_data_mounts")
+    expected_digest = _data_plan_digest(
+        handles=handles,
+        mounts=mounts,
+        shared=shared,
+        audience=audience,
+    )
+    if plan_digest != expected_digest:
+        raise RequestRejected("invalid_data_mounts")
+    return {
+        "plan_digest": plan_digest,
+        "shared": shared,
+        "handles": list(handles),
+        "audience": list(audience),
+        "mounts": mounts,
+    }
+
+
+def _write_data_plan(state_dir, data_mounts):
+    raw = {
+        "plan_digest": data_mounts["plan_digest"],
+        "shared": data_mounts["shared"],
+        "mounts": data_mounts["mounts"],
+    }
+    if "handles" in data_mounts:
+        raw["handles"] = data_mounts["handles"]
+    if "audience" in data_mounts:
+        raw["audience"] = data_mounts["audience"]
+    normalized = _validate_data_mounts(raw)
+    payload = {
+        "plan_digest": normalized["plan_digest"],
+        "shared": normalized["shared"],
+        "handles": normalized["handles"],
+        "audience": normalized["audience"],
+        "mounts": normalized["mounts"],
+    }
+    data = (
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    _write_state_file(state_dir, "data-plan.json", data)
+
+
+def _read_bounded_state_file(path, max_bytes):
+    """Return (existed, bytes_or_None) for a regular owner file, no symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    if (
+        os.path.islink(path)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or st.st_size > max_bytes
+    ):
+        return True, None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError:
+        return True, None
+    if len(data) > max_bytes:
+        return True, None
+    return True, data
+
+
+def _load_strict_json_object(data):
+    try:
+        text = data.decode("utf-8")
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite,
+        )
+    except Exception:
+        return None
+    if not isinstance(value, dict):
+        return None
+    try:
+        _check_finite(value)
+    except Exception:
+        return None
+    return value
+
+
+def _validate_activation_request_document(doc, expected_job_id=None):
+    allowed = {
+        "job_id",
+        "deployment_generation",
+        "nonce",
+        "plan_digest",
+        "target",
+        "shared",
+        "handles",
+        "requested_at",
+    }
+    if not isinstance(doc, dict) or set(doc) != allowed:
+        return None
+    job_id = doc.get("job_id")
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        return None
+    if expected_job_id is not None and job_id != expected_job_id:
+        return None
+    generation = doc.get("deployment_generation")
+    if not _is_int(generation) or not 0 <= generation <= _DATA_MAX_REVISION:
+        return None
+    nonce = doc.get("nonce")
+    if not _data_control_free(nonce, _DATA_NONCE_MAX):
+        return None
+    plan_digest = doc.get("plan_digest")
+    if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(plan_digest):
+        return None
+    target = doc.get("target")
+    if not _data_control_free(target, _DATA_TARGET_MAX):
+        return None
+    shared = doc.get("shared")
+    if type(shared) is not bool:
+        return None
+    handles = doc.get("handles")
+    if not isinstance(handles, list) or not 1 <= len(handles) <= _DATA_MAX_HANDLES:
+        return None
+    previous = None
+    for handle in handles:
+        if not isinstance(handle, str) or not _DATA_ID_RE.match(handle):
+            return None
+        if previous is not None and handle <= previous:
+            return None
+        previous = handle
+    requested_at = doc.get("requested_at")
+    if (
+        isinstance(requested_at, bool)
+        or not isinstance(requested_at, (int, float))
+        or not math.isfinite(float(requested_at))
+        or requested_at < 0
+    ):
+        return None
+    return {
+        "job_id": job_id,
+        "deployment_generation": generation,
+        "nonce": nonce,
+        "plan_digest": plan_digest,
+        "target": target,
+        "shared": shared,
+        "handles": list(handles),
+        "requested_at": float(requested_at),
+    }
+
+
+def _read_activation_request(state_dir, expected_job_id):
+    exists, data = _read_bounded_state_file(
+        os.path.join(state_dir, "data-activation-request.json"), 65536
+    )
+    if not exists or data is None:
+        return None
+    doc = _load_strict_json_object(data)
+    if doc is None:
+        return None
+    return _validate_activation_request_document(doc, expected_job_id)
+
+
+def _validate_decision_document(doc, expected_job_id=None):
+    allowed = {
+        "job_id",
+        "deployment_generation",
+        "nonce",
+        "plan_digest",
+        "allowed",
+        "reason_code",
+        "issued_at",
+        "expires_at",
+    }
+    if not isinstance(doc, dict) or set(doc) != allowed:
+        return None
+    job_id = doc.get("job_id")
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        return None
+    if expected_job_id is not None and job_id != expected_job_id:
+        return None
+    generation = doc.get("deployment_generation")
+    if not _is_int(generation) or not 0 <= generation <= _DATA_MAX_REVISION:
+        return None
+    nonce = doc.get("nonce")
+    if not _data_control_free(nonce, _DATA_NONCE_MAX):
+        return None
+    plan_digest = doc.get("plan_digest")
+    if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(plan_digest):
+        return None
+    allowed_decision = doc.get("allowed")
+    if type(allowed_decision) is not bool:
+        return None
+    reason_code = doc.get("reason_code")
+    if reason_code is not None and not _data_control_free(
+        reason_code, _DATA_REASON_MAX
+    ):
+        return None
+    if allowed_decision and reason_code is not None:
+        return None
+    issued_at = doc.get("issued_at")
+    expires_at = doc.get("expires_at")
+    for timestamp in (issued_at, expires_at):
+        if (
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, (int, float))
+            or not math.isfinite(float(timestamp))
+            or timestamp < 0
+        ):
+            return None
+    if expires_at < issued_at:
+        return None
+    return {
+        "job_id": job_id,
+        "deployment_generation": generation,
+        "nonce": nonce,
+        "plan_digest": plan_digest,
+        "allowed": allowed_decision,
+        "reason_code": reason_code,
+        "issued_at": float(issued_at),
+        "expires_at": float(expires_at),
+    }
+
+
+def _validate_data_activation_payload(obj):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "job_id",
+        "deployment_generation",
+        "nonce",
+        "plan_digest",
+        "allowed",
+        "reason_code",
+        "issued_at",
+        "expires_at",
+        "settings_path",
+    }
+    _require_keys(
+        obj,
+        allowed,
+        required=(
+            "request_id",
+            "job_id",
+            "deployment_generation",
+            "nonce",
+            "plan_digest",
+            "allowed",
+            "reason_code",
+            "issued_at",
+            "expires_at",
+            "settings_path",
+        ),
+    )
+    _validate_request_id(obj)
+    job_id = obj.get("job_id")
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        raise RequestRejected("invalid_managed_job_id")
+    generation = obj.get("deployment_generation")
+    if not _is_int(generation) or not 0 <= generation <= _DATA_MAX_REVISION:
+        raise RequestRejected("invalid_data_activation")
+    nonce = obj.get("nonce")
+    if not _data_control_free(nonce, _DATA_NONCE_MAX):
+        raise RequestRejected("invalid_data_activation")
+    plan_digest = obj.get("plan_digest")
+    if not isinstance(plan_digest, str) or not _DATA_DIGEST_RE.match(plan_digest):
+        raise RequestRejected("invalid_data_activation")
+    allowed_decision = obj.get("allowed")
+    if type(allowed_decision) is not bool:
+        raise RequestRejected("invalid_data_activation")
+    reason_code = obj.get("reason_code")
+    if reason_code is not None and not _data_control_free(
+        reason_code, _DATA_REASON_MAX
+    ):
+        raise RequestRejected("invalid_data_activation")
+    if allowed_decision and reason_code is not None:
+        raise RequestRejected("invalid_data_activation")
+    issued_at = obj.get("issued_at")
+    expires_at = obj.get("expires_at")
+    for timestamp in (issued_at, expires_at):
+        if (
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, (int, float))
+            or not math.isfinite(float(timestamp))
+            or timestamp < 0
+        ):
+            raise RequestRejected("invalid_data_activation")
+    if expires_at < issued_at:
+        raise RequestRejected("invalid_data_activation")
+    state_dir = _validate_log_state_dir(obj.get("settings_path"), job_id)
+    decision = {
+        "job_id": job_id,
+        "deployment_generation": generation,
+        "nonce": nonce,
+        "plan_digest": plan_digest,
+        "allowed": allowed_decision,
+        "reason_code": reason_code,
+        "issued_at": float(issued_at),
+        "expires_at": float(expires_at),
+    }
+    return state_dir, decision
+
+
+def _decision_bytes(decision):
+    return (
+        json.dumps(
+            decision,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def handle_data_activate(obj):
+    state_dir, decision = _validate_data_activation_payload(obj)
+    try:
+        dir_fd = os.open(
+            state_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+    except OSError:
+        raise RequestRejected("invalid_settings_path")
+    try:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        except OSError:
+            raise RequestRejected("state_write_failed")
+        decision_path = os.path.join(
+            state_dir, "data-activation-decision.json"
+        )
+        exists, existing_raw = _read_bounded_state_file(
+            decision_path, 65536
+        )
+        if exists:
+            if existing_raw is None:
+                raise RequestRejected("data_activation_conflict")
+            doc = _load_strict_json_object(existing_raw)
+            if doc is None:
+                raise RequestRejected("data_activation_conflict")
+            existing = _validate_decision_document(doc, decision["job_id"])
+            if existing is None or existing != decision:
+                raise RequestRejected("data_activation_conflict")
+        else:
+            _write_state_file(
+                state_dir,
+                "data-activation-decision.json",
+                _decision_bytes(decision),
+            )
+    finally:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(dir_fd)
+    return make_result(
+        "ok",
+        "ok",
+        records=[decision],
+        observed_at=utc_now(),
+        parser_version="computemcp-data-activation-v1",
+        remote_cost=0,
+    )
+
+
+def _parent_chain_trusted(path):
+    """Compatibility flag for DATA_PROBE source ancestry.
+
+    HPC intermediate directories may be owned by other users, use permissive
+    modes or contain symlinks; path replacement risk is accepted on shared
+    storage.  Path syntax is validated by the caller and the final source
+    checks determine existence, type and accessibility, so any absolute path
+    is reported as trusted here.
+    """
+    return isinstance(path, str) and path.startswith("/")
+
+
+def _decode_mountinfo_field(field):
+    out = []
+    index = 0
+    length = len(field)
+    while index < length:
+        ch = field[index]
+        if (
+            ch == "\\"
+            and index + 3 < length
+            and all(c in "01234567" for c in field[index + 1:index + 4])
+        ):
+            out.append(chr(int(field[index + 1:index + 4], 8)))
+            index += 4
+        else:
+            out.append(ch)
+            index += 1
+    return "".join(out)
+
+
+def _mountpoints_from_mountinfo(text):
+    mountpoints = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        mountpoints.append(_decode_mountinfo_field(fields[4]))
+    return mountpoints
+
+
+def _has_nested_mounts(root):
+    try:
+        with open("/proc/self/mountinfo", "rb") as handle:
+            raw = handle.read(4 * 1024 * 1024 + 1)
+    except OSError:
+        return True
+    if len(raw) > 4 * 1024 * 1024:
+        return True
+    text = raw.decode("utf-8", "surrogateescape")
+    if root == "/":
+        return True
+    prefix = root + "/"
+    for mountpoint in _mountpoints_from_mountinfo(text):
+        if mountpoint != mountpoint.rstrip("/") and mountpoint != "/":
+            mountpoint = mountpoint.rstrip("/")
+        if mountpoint.startswith(prefix):
+            return True
+    return False
+
+
+def handle_data_probe(obj):
+    allowed = {"protocol_version", "request_id", "op", "target_path"}
+    _require_keys(obj, allowed, required=("request_id", "target_path"))
+    _validate_request_id(obj)
+    target_path = _validate_data_path(obj.get("target_path"))
+    record = {
+        "exists": False,
+        "is_directory": False,
+        "is_symlink": False,
+        "canonical_path": None,
+        "account_home": _route_account_home(),
+        "readable": False,
+        "writable": False,
+        "parent_chain_trusted": False,
+        "nested_mounts": False,
+        "uid": None,
+        "gid": None,
+        "mode": None,
+        "code": None,
+    }
+    try:
+        lst = os.lstat(target_path)
+    except FileNotFoundError:
+        record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
+        record["code"] = "data_source_missing"
+        return make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version="computemcp-data-probe-v1",
+            remote_cost=0,
+        )
+    except OSError:
+        record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
+        record["code"] = "data_source_unavailable"
+        return make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version="computemcp-data-probe-v1",
+            remote_cost=0,
+        )
+    record["exists"] = True
+    record["is_symlink"] = stat.S_ISLNK(lst.st_mode)
+    try:
+        st = os.stat(target_path)
+    except FileNotFoundError:
+        record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
+        record["code"] = "data_source_missing"
+        return make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version="computemcp-data-probe-v1",
+            remote_cost=0,
+        )
+    except OSError:
+        record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
+        record["code"] = "data_source_unavailable"
+        return make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version="computemcp-data-probe-v1",
+            remote_cost=0,
+        )
+    record["is_directory"] = stat.S_ISDIR(st.st_mode)
+    canonical = os.path.realpath(target_path)
+    record["canonical_path"] = canonical
+    if record["is_directory"]:
+        # A grant root must be both readable and searchable (executable) like
+        # the compute-node mount validators require; a read-only directory
+        # cannot be traversed by the container helper.  Writability is based
+        # on actual access and is required for rw approval.
+        record["readable"] = os.access(target_path, os.R_OK | os.X_OK)
+        record["writable"] = os.access(target_path, os.W_OK | os.X_OK)
+    else:
+        record["readable"] = os.access(target_path, os.R_OK)
+        record["writable"] = os.access(target_path, os.W_OK)
+    record["uid"] = st.st_uid
+    record["gid"] = st.st_gid
+    record["mode"] = format(stat.S_IMODE(st.st_mode), "04o")
+    trusted = _parent_chain_trusted(target_path)
+    if record["is_symlink"] and canonical != target_path:
+        trusted = trusted and _parent_chain_trusted(canonical)
+    record["parent_chain_trusted"] = trusted
+    if record["is_directory"]:
+        record["nested_mounts"] = _has_nested_mounts(canonical)
+    else:
+        record["code"] = "data_source_not_directory"
+    return make_result(
+        "ok",
+        "ok",
+        records=[record],
+        observed_at=utc_now(),
+        parser_version="computemcp-data-probe-v1",
+        remote_cost=0,
+    )
+
+
 def _unquote_bash_printf_q(encoded):
     """Decode one bash ``printf %q`` word as written by provision.sh."""
     if not isinstance(encoded, str) or not encoded:
@@ -5056,7 +5914,30 @@ def _provision_path_for_child():
     return _configured_scheduler_path()
 
 
-def _provision_environment(settings, *, action, timeout_s, frozen_settings=None):
+def _defer_apptainer_writable_prepare(settings, data_mounts):
+    """True for login-side prepare of any Apptainer data job.
+
+    Interactive private/shared and headless jobs may be queued while another
+    job holds the persistent writable sandbox lock.  Only the immutable
+    template is verified/built on login; the compute node configures the shared
+    writable sandbox and host home after the activation gate.
+    """
+    return (
+        data_mounts is not None
+        and settings.get("COMPUTEMCP_CONTAINER_RUNTIME") == "apptainer"
+        and settings.get("COMPUTEMCP_ROOT_MODE") == "fakeroot"
+    )
+
+
+def _provision_environment(
+    settings,
+    *,
+    action,
+    timeout_s,
+    frozen_settings=None,
+    defer_docker_container=False,
+    defer_apptainer_writable=False,
+):
     env = {
         "PATH": _provision_path_for_child(),
         "LANG": "C",
@@ -5081,6 +5962,17 @@ def _provision_environment(settings, *, action, timeout_s, frozen_settings=None)
     if slurm_conf is not None:
         env["SLURM_CONF"] = slurm_conf
     env["COMPUTEMCP_BUNDLE_DIR"] = _bundle_dir()
+    if defer_docker_container:
+        # Login-side prepare may build the derived Docker image, but container
+        # creation and data mounts happen only on the compute node after the
+        # activation gate in computemcp-job.sh.
+        env["COMPUTEMCP_DEFER_DOCKER_CONTAINER"] = "1"
+    if defer_apptainer_writable:
+        # Headless Apptainer data jobs may be queued while another job for the
+        # same client/environment holds the persistent writable sandbox lock.
+        # Verify/build the immutable template on login; configuring the
+        # writable copy happens on the compute node after the activation gate.
+        env["COMPUTEMCP_DEFER_APPTAINER_WRITABLE"] = "1"
     if action == "attach" and not env.get("COMPUTEMCP_WAIT_SECONDS"):
         wait = max(1, int(timeout_s) - 5)
         env["COMPUTEMCP_WAIT_SECONDS"] = str(wait)
@@ -5103,7 +5995,14 @@ def _validate_attach_state_file(path, pattern, code):
 
 
 def _run_bundle_provision(
-    action, job_id, settings, *, timeout_s, frozen_settings=None
+    action,
+    job_id,
+    settings,
+    *,
+    timeout_s,
+    frozen_settings=None,
+    defer_docker_container=False,
+    defer_apptainer_writable=False,
 ):
     if action not in ("prepare", "attach", "detach"):
         raise RequestRejected("invalid_action")
@@ -5119,6 +6018,8 @@ def _run_bundle_provision(
             action=action,
             timeout_s=timeout_s,
             frozen_settings=frozen_settings,
+            defer_docker_container=defer_docker_container,
+            defer_apptainer_writable=defer_apptainer_writable,
         )
     except ToolPathError:
         return CommandOutcome("exec_error", "tool_path_invalid")
@@ -5341,6 +6242,7 @@ def _handle_submit(obj, fields):
         "cluster",
         "site_user",
         "accounting_lookback_seconds",
+        "data_mounts",
     }
     _require_keys(
         obj,
@@ -5355,6 +6257,9 @@ def _handle_submit(obj, fields):
         ),
     )
     _validate_request_id(obj)
+    data_mounts = None
+    if "data_mounts" in obj:
+        data_mounts = _validate_data_mounts(obj.get("data_mounts"))
     renderer_revision = obj.get("renderer_revision")
     if not isinstance(renderer_revision, str) or not renderer_revision:
         raise RequestRejected("invalid_renderer_revision")
@@ -5407,6 +6312,7 @@ def _handle_submit(obj, fields):
         obj.get("settings"),
         managed_job_id=fields["managed_job_id"],
         settings_path=settings_path,
+        data_mounts=data_mounts,
     )
     _validate_submit_render_args(argv, settings)
     _validate_submit_settings_match(options, settings, fields)
@@ -5444,6 +6350,10 @@ def _handle_submit(obj, fields):
         fields["managed_job_id"],
         settings,
         timeout_s=prepare_timeout_s,
+        defer_docker_container=data_mounts is not None,
+        defer_apptainer_writable=_defer_apptainer_writable_prepare(
+            settings, data_mounts
+        ),
     )
     if outcome.status == "ok" and outcome.returncode == 0:
         pass
@@ -5493,6 +6403,16 @@ def _handle_submit(obj, fields):
             parser_version="computemcp-provision-prepare-v1",
             remote_cost=1,
         )
+    if data_mounts is not None:
+        try:
+            _write_data_plan(state_dir, data_mounts)
+        except RequestRejected as exc:
+            return make_result(
+                "rejected",
+                exc.code,
+                parser_version="computemcp-provision-prepare-v1",
+                remote_cost=0,
+            )
     remaining = submit_deadline - time.monotonic()
     sbatch_timeout_s = min(
         DEFAULT_TIMEOUT_SECONDS,
@@ -5653,6 +6573,7 @@ def _handle_attach(obj, fields):
         obj.get("settings"),
         managed_job_id=fields["managed_job_id"],
         settings_path=settings_path,
+        load_persisted_plan=True,
     )
     manifest_error = _verify_environment_manifest(
         settings, require_exists=True
@@ -5800,6 +6721,7 @@ def _handle_detach(obj, fields):
         obj.get("settings"),
         managed_job_id=fields["managed_job_id"],
         settings_path=settings_path,
+        load_persisted_plan=True,
     )
     try:
         _settings_digest, frozen_settings = _verify_settings_file(
@@ -6417,25 +7339,50 @@ def _handle_observe(obj, fields):
         "site_user",
         "accounting_lookback_seconds",
         "include_logs",
+        "include_data_activation",
         "settings_path",
     }
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
     include_logs = obj.get("include_logs", False)
-    if type(include_logs) is not bool:
+    include_data_activation = obj.get("include_data_activation", False)
+    if type(include_logs) is not bool or type(include_data_activation) is not bool:
         raise RequestRejected("invalid_request")
     user = _current_user()
     _require_current_site_user(fields, user)
-    if include_logs:
-        return _handle_logs_read(obj, fields)
-    if "settings_path" in obj:
-        raise RequestRejected("unknown_field")
     scheduler_id = fields["scheduler_id"]
     managed_job_id = fields["managed_job_id"]
+    state_dir = None
+    if include_logs or include_data_activation:
+        if "settings_path" not in obj or managed_job_id is None:
+            raise RequestRejected("missing_required_filter")
+        state_dir = _validate_log_state_dir(
+            obj.get("settings_path"), managed_job_id
+        )
+    elif "settings_path" in obj:
+        raise RequestRejected("unknown_field")
+    if include_logs:
+        result = _handle_logs_read(obj, fields)
+        if (
+            result.get("status") == "ok"
+            and result.get("records")
+            and isinstance(result["records"][0], dict)
+        ):
+            activation = (
+                _read_activation_request(state_dir, managed_job_id)
+                if include_data_activation
+                else None
+            )
+            if activation is not None:
+                record = dict(result["records"][0])
+                record["data_activation_request"] = activation
+                result = dict(result)
+                result["records"] = [record]
+        return result
     if scheduler_id is None:
         if managed_job_id is None:
             raise RequestRejected("missing_required_filter")
-        return _observe_by_binding(
+        result = _observe_by_binding(
             managed_job_id,
             expected_partition=fields["partition"],
             expected_cluster=fields["cluster"],
@@ -6444,24 +7391,38 @@ def _handle_observe(obj, fields):
                 "accounting_lookback_seconds"
             ],
         )
-    if managed_job_id is None or fields["partition"] is None:
-        raise RequestRejected("missing_required_filter")
-    failure, verified = _resolve_known_id_binding(
-        fields, user=user, scheduler_id=scheduler_id
-    )
-    if failure is not None:
-        return failure
-    row, parser_version = verified
-    record = dict(row)
-    record["managed_job_id"] = managed_job_id
-    return make_result(
-        "ok",
-        "ok",
-        records=[record],
-        observed_at=utc_now(),
-        parser_version=parser_version,
-        remote_cost=1,
-    )
+    else:
+        if managed_job_id is None or fields["partition"] is None:
+            raise RequestRejected("missing_required_filter")
+        failure, verified = _resolve_known_id_binding(
+            fields, user=user, scheduler_id=scheduler_id
+        )
+        if failure is not None:
+            return failure
+        row, parser_version = verified
+        record = dict(row)
+        record["managed_job_id"] = managed_job_id
+        result = make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version=parser_version,
+            remote_cost=1,
+        )
+    if (
+        include_data_activation
+        and result.get("status") == "ok"
+        and result.get("records")
+        and isinstance(result["records"][0], dict)
+    ):
+        activation = _read_activation_request(state_dir, managed_job_id)
+        if activation is not None:
+            record = dict(result["records"][0])
+            record["data_activation_request"] = activation
+            result = dict(result)
+            result["records"] = [record]
+    return result
 
 
 def _handle_cancel(obj, fields):
@@ -6574,6 +7535,7 @@ def handle_lifecycle(obj):
         "use_site_account",
         "use_site_qos",
         "renderer_revision",
+        "data_mounts",
     }
     managed_extra = {"settings", "settings_path", "timeout_s"}
     op = obj.get("op")
@@ -6582,7 +7544,11 @@ def handle_lifecycle(obj):
     elif op in ("ATTACH", "DETACH"):
         allowed = common | managed_extra | binding_extra | observe_extra
     elif op == "OBSERVE":
-        allowed = common | binding_extra | observe_extra | {"include_logs", "settings_path"}
+        allowed = common | binding_extra | observe_extra | {
+            "include_logs",
+            "include_data_activation",
+            "settings_path",
+        }
     elif op == "CANCEL":
         allowed = common | binding_extra | observe_extra
     else:
@@ -6641,6 +7607,7 @@ def capabilities_payload():
         "build_manifest_v2": True,
         "headless_jobs_v1": True,
         "target_workspace_v1": True,
+        "data_mounts_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 
@@ -6667,6 +7634,10 @@ def run_request(raw):
             return handle_inspect(obj)
         if op == "TEST_ONLY":
             return handle_test_only(obj)
+        if op == "DATA_PROBE":
+            return handle_data_probe(obj)
+        if op == "DATA_ACTIVATE":
+            return handle_data_activate(obj)
         return handle_lifecycle(obj)
     except Unsupported as exc:
         return make_result("unsupported", exc.code)
@@ -6684,7 +7655,8 @@ def main(argv=None):
             "--capabilities or --help is given."
         ),
         epilog=(
-            "Operations: INSPECT, TEST_ONLY, SUBMIT, OBSERVE, CANCEL, ATTACH, DETACH. "
+            "Operations: INSPECT, TEST_ONLY, SUBMIT, OBSERVE, CANCEL, ATTACH, "
+            "DETACH, DATA_PROBE, DATA_ACTIVATE. "
             "No generic EXEC and no arbitrary scheduler argv."
         ),
     )

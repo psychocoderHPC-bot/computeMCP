@@ -1367,6 +1367,37 @@ def slurm_ops_helper_argv(
     return bundle_module.slurm_ops_helper_argv(deploy_dir, python=python)
 
 
+def _target_has_symbolic_host_home(target: TargetConfig) -> bool:
+    container = getattr(target, "container", None)
+    value = (
+        getattr(container, "host_home", None)
+        if container is not None
+        else None
+    )
+    return isinstance(value, str) and (
+        value == "$HOME"
+        or value.startswith("$HOME/")
+        or value == "~"
+        or value.startswith("~/")
+    )
+
+
+async def _resolve_route_account_home(
+    connection: asyncssh.SSHClientConnection | None,
+    target: TargetConfig,
+) -> str | None:
+    """Resolve the remote route account home only when a target needs it."""
+    if connection is None or not _target_has_symbolic_host_home(target):
+        return None
+    try:
+        resolved = await bundle_module.resolve_remote_dir(connection, "$HOME")
+    except Exception:  # noqa: BLE001 - callers fail closed when unresolved
+        return None
+    if isinstance(resolved, str) and resolved.startswith("/"):
+        return resolved
+    return None
+
+
 @dataclass
 class JobRouteTunnel:
     """A route connection plus the per-job transport that rides on it.
@@ -1388,6 +1419,7 @@ class JobRouteTunnel:
     provisioned_endpoint: tuple[str, int] | None = None
     deploy_dir: str | None = None
     deployed_manifest: object | None = None
+    account_home: str | None = None
     _forwards: dict[tuple[str, int], RouteTunnel] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1850,6 +1882,7 @@ class TunnelManager:
         direct_jobs = target.job_transport == "direct"
         owns_connection = connection is None
         mux_transport: RouteMuxTransport | None = None
+        account_home: str | None = None
         try:
             if connection is None:
                 if prompter is None and factor is not None:
@@ -1866,19 +1899,41 @@ class TunnelManager:
             provisioned: tuple[str, int] | None = None
             deploy_dir: str | None = None
             deployed_manifest: object | None = None
+            # Resolve the physical remote account home before any persistent
+            # MaxSessions=1 mux channel occupies the route.  The resolved value
+            # is reused by bundle deploy so a symbolic host_home does not need
+            # a second HOME probe, and it stays fail-closed (None) when the
+            # probe cannot resolve.
+            account_home = await _resolve_route_account_home(
+                connection, target
+            )
             if provision and (target.provision_command or target.bundle):
+                provision_kwargs: dict[str, str] = {}
+                if account_home is not None:
+                    provision_kwargs["resolved_home"] = account_home
                 _, _, provisioned = await self._provision_on_connection(
-                    target, route, connection, target.transport, provision_env
+                    target,
+                    route,
+                    connection,
+                    target.transport,
+                    provision_env,
+                    **provision_kwargs,
                 )
             if direct_jobs:
                 if target.bundle is not None:
                     deploy_dir = await self._deploy_bundle(
-                        target, route, connection
+                        target,
+                        route,
+                        connection,
+                        resolved_home=account_home,
                     )
             else:
                 if helper_argv is None:
                     deploy_dir = await self._deploy_bundle(
-                        target, route, connection
+                        target,
+                        route,
+                        connection,
+                        resolved_home=account_home,
                     )
                     helper_argv = mux_helper_argv(target, deploy_dir)
                 if deploy_dir:
@@ -1940,6 +1995,7 @@ class TunnelManager:
                 provisioned_endpoint=provisioned,
                 deploy_dir=deploy_dir,
                 deployed_manifest=deployed_manifest,
+                account_home=account_home,
                 _allocate_port=lambda: allocate_loopback_port(
                     self.ssh, self._reserved
                 ),
@@ -1959,6 +2015,7 @@ class TunnelManager:
             provisioned_endpoint=provisioned,
             deploy_dir=deploy_dir,
             deployed_manifest=deployed_manifest,
+            account_home=account_home,
         )
 
     async def _deploy_bundle(
@@ -1966,6 +2023,8 @@ class TunnelManager:
         target: TargetConfig,
         route: str,
         connection: asyncssh.SSHClientConnection,
+        *,
+        resolved_home: str | None = None,
     ) -> str:
         """Deploy the target's bundle on ``connection`` and return its dir."""
         if target.bundle is None:
@@ -1973,8 +2032,13 @@ class TunnelManager:
                 f"target {target.name!r}: the mux helper needs a bundle"
             )
         try:
+            kwargs: dict[str, str] = {}
+            if resolved_home is not None:
+                kwargs["remote_home"] = resolved_home
             async with self._deploy_lock(target):
-                return await bundle_module.ensure_deployed(connection, target)
+                return await bundle_module.ensure_deployed(
+                    connection, target, **kwargs
+                )
         except (bundle_module.BundleError, asyncssh.Error, OSError) as exc:
             raise TunnelError(
                 f"target {target.name!r} bundle deploy on route "
@@ -2191,6 +2255,8 @@ class TunnelManager:
         connection: asyncssh.SSHClientConnection,
         transport: TransportConfig,
         provision_env: dict[str, str] | None,
+        *,
+        resolved_home: str | None = None,
     ) -> tuple[str, int, tuple[str, int] | None]:
         """Deploy/provision on ``connection``; never close it on error."""
         dest_host = transport.remote_host
@@ -2205,9 +2271,12 @@ class TunnelManager:
             # content marker matches; explicit provision_command or
             # close_command still take precedence over the bundle.
             try:
+                deploy_kwargs: dict[str, str] = {}
+                if resolved_home is not None:
+                    deploy_kwargs["remote_home"] = resolved_home
                 async with self._deploy_lock(target):
                     resolved_dir = await bundle_module.ensure_deployed(
-                        connection, target
+                        connection, target, **deploy_kwargs
                     )
             except (bundle_module.BundleError, asyncssh.Error, OSError) as exc:
                 raise TunnelError(

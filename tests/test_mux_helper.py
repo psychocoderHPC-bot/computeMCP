@@ -644,6 +644,8 @@ async def test_v3_typed_operations_dispatch_to_fixed_sibling_helper_with_clean_e
             "CANCEL",
             "ATTACH",
             "DETACH",
+            "DATA_PROBE",
+            "DATA_ACTIVATE",
         ]
         for op in expected_ops:
             rid = "req-" + op.lower()

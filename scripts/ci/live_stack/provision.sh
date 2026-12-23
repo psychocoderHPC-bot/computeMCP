@@ -144,28 +144,77 @@ sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
     "$LIVE_DIRECT_HOMES/shared" \
     "$LIVE_DIRECT_BUNDLE" \
     "$LIVE_STORAGE/live" \
-    "$LIVE_STORAGE/live/state"
+    "$LIVE_STORAGE/live/state" \
+    "$LIVE_STORAGE/live_direct" \
+    "$LIVE_STORAGE/live_direct/state"
 sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0755 "$LIVE_DIRECT_BIN"
 # Queue-local environment workspaces live under <home_base>/<target>/workspaces
 # and select_workspace rejects a missing target home root before any container
 # prepare can create it. Pre-create the target root/workspace parents owned by
 # the route user so the first shared-job prepare cannot fail on a missing
 # directory (a private prepare would otherwise create them only later).
+# GNU install -d only applies ownership/mode to each named leaf, so name every
+# intermediate queue/environment directory explicitly to keep the whole home
+# tree route-user owned and private rather than root-owned 0755 parents.
 sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
     "$LIVE_HOMES/live" \
     "$LIVE_HOMES/live/workspaces" \
     "$LIVE_HOMES/live/workspaces/shared" \
     "$LIVE_HOMES/live/workspaces/agents" \
-    "$LIVE_HOMES/live/queues/cpu/environments/ubuntu"
+    "$LIVE_HOMES/live/queues" \
+    "$LIVE_HOMES/live/queues/cpu" \
+    "$LIVE_HOMES/live/queues/cpu/environments" \
+    "$LIVE_HOMES/live/queues/cpu/environments/ubuntu" \
+    "$LIVE_HOMES/live_direct" \
+    "$LIVE_HOMES/live_direct/workspaces" \
+    "$LIVE_HOMES/live_direct/workspaces/shared" \
+    "$LIVE_HOMES/live_direct/workspaces/agents" \
+    "$LIVE_HOMES/live_direct/queues" \
+    "$LIVE_HOMES/live_direct/queues/cpu" \
+    "$LIVE_HOMES/live_direct/queues/cpu/environments" \
+    "$LIVE_HOMES/live_direct/queues/cpu/environments/ubuntu"
+# Neutral CI-owned data fixture tree: outside home/workspace/state/Apptainer
+# default binds.  Root permissions are 0755 owned by the route user; the
+# fixture contents are deliberately world-writable so ro-mount assertions test
+# the bind mode rather than host permission bits.
+DATA_RUN_ID="${COMPUTEMCP_LIVE_DATA_RUN_ID:-$(date -u +%Y%m%d%H%M%S)-$$}"
+case "$DATA_RUN_ID" in
+    *[!A-Za-z0-9._-]*) die "invalid data run id: ${DATA_RUN_ID}" ;;
+esac
+LIVE_DATA_ROOT="/cmcp-live-data-${DATA_RUN_ID}"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
+FOREIGN_UID=65534
+FOREIGN_GID=65534
+[ "$(id -u "$ROUTE_USER")" != "$FOREIGN_UID" ] || FOREIGN_UID=0
+[ "$(id -g "$ROUTE_USER")" != "$FOREIGN_GID" ] || FOREIGN_GID=0
+FOREIGN_OWNER="${FOREIGN_UID}:${FOREIGN_GID}"
+sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0755 "$LIVE_DATA_ROOT"
+printf '%s\n' "$LIVE_DATA_ROOT" > "${LIVE_ROOT}/data-root.txt"
+as_route_user "$ROUTE_USER" python3 "${REPO_ROOT}/tests_live/data_fixtures.py" \
+    create --root "$LIVE_DATA_ROOT" --foreign-owner "$FOREIGN_OWNER" \
+    || die "failed to create data fixtures under ${LIVE_DATA_ROOT}"
+as_route_user "$ROUTE_USER" python3 "${REPO_ROOT}/tests_live/data_fixtures.py" \
+    verify --root "$LIVE_DATA_ROOT" --foreign-owner "$FOREIGN_OWNER" \
+    || die "data fixture verification failed under ${LIVE_DATA_ROOT}"
+log "data fixtures ready under ${LIVE_DATA_ROOT}"
 for dir in \
     "$LIVE_SSH/client" \
     "$LIVE_STORAGE" \
     "$LIVE_STORAGE/live" \
     "$LIVE_STORAGE/live/state" \
+    "$LIVE_STORAGE/live_direct" \
+    "$LIVE_STORAGE/live_direct/state" \
     "$LIVE_HOMES/live" \
     "$LIVE_HOMES/live/workspaces/shared" \
     "$LIVE_HOMES/live/workspaces/agents" \
+    "$LIVE_HOMES/live/queues/cpu/environments" \
     "$LIVE_HOMES/live/queues/cpu/environments/ubuntu" \
+    "$LIVE_HOMES/live_direct" \
+    "$LIVE_HOMES/live_direct/workspaces/shared" \
+    "$LIVE_HOMES/live_direct/workspaces/agents" \
+    "$LIVE_HOMES/live_direct/queues/cpu/environments" \
+    "$LIVE_HOMES/live_direct/queues/cpu/environments/ubuntu" \
+    "$LIVE_DATA_ROOT" \
     "$LIVE_HOST_HOME" \
     "$LIVE_BUNDLE" \
     "$LIVE_DIRECT_STORAGE" \
@@ -598,12 +647,24 @@ log "container runtime probe passed"
     as_route_user "$ROUTE_USER" env SLURM_CONF="$SLURM_CONF" sinfo -a 2>&1 || true
 } > "${LIVE_LOGS}/versions.txt" 2>&1 || true
 
+CLEAN_IMAGE_PATH="${LIVE_ROOT}/clean/ubuntu-clean.sif"
+CLEAN_IMAGE_DIGEST=""
+CLEAN_HOST_KEY_PIN=""
+
 render_gateway_config() {
     local container_pin="$1"
+    local direct_container_pin="${2:-}"
+    local clean_args=()
+    if [ "$RUNTIME" = "apptainer" ]; then
+        local digest="${CLEAN_IMAGE_DIGEST:-sha256:0000000000000000000000000000000000000000000000000000000000000000}"
+        local pin="${CLEAN_HOST_KEY_PIN:-SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}"
+        clean_args=(--clean-image "$CLEAN_IMAGE_PATH" --clean-image-digest "$digest" --clean-host-key-pin "$pin")
+    fi
     python3 "${SCRIPT_DIR}/render_config.py" \
         --runtime "$RUNTIME" \
         --host-key-mode "$HOST_KEY_MODE" \
         --container-host-key-pin "$container_pin" \
+        --direct-container-host-key-pin "$direct_container_pin" \
         --config-file "${LIVE_GATEWAY}/config.toml" \
         --tokens-file "${LIVE_GATEWAY}/tokens.toml" \
         --env-file "$LIVE_ENV_FILE" \
@@ -622,17 +683,82 @@ render_gateway_config() {
         --direct-storage-root "$LIVE_DIRECT_STORAGE" \
         --direct-home-base "$LIVE_DIRECT_HOMES" \
         --direct-bundle-dir "$LIVE_DIRECT_BUNDLE" \
-        --direct-bin "$LIVE_DIRECT_BIN"
+        --direct-bin "$LIVE_DIRECT_BIN" \
+        --data-root "$LIVE_DATA_ROOT" \
+        "${clean_args[@]}"
+}
+
+create_configured_environment_dirs() {
+    local env_dirs=()
+    local dir
+    mapfile -t env_dirs < <(python3 - "$LIVE_GATEWAY/config.toml" "$LIVE_HOMES" <<'PYCONFIGENVS'
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+config_path = Path(sys.argv[1])
+home_root = Path(sys.argv[2])
+name_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+for target_name, target in sorted(config.get("targets", {}).items()):
+    queues = target.get("queues")
+    if not isinstance(queues, dict) or not queues:
+        continue
+    if target.get("home_base") != str(home_root):
+        raise SystemExit(
+            f"target {target_name!r} does not use expected home_base {home_root}"
+        )
+    if not name_re.fullmatch(target_name):
+        raise SystemExit(f"invalid target name: {target_name!r}")
+    workspaces = home_root / target_name / "workspaces"
+    for path in (workspaces, workspaces / "shared", workspaces / "agents"):
+        print(path)
+    for queue_name, queue in sorted(queues.items()):
+        if not name_re.fullmatch(queue_name):
+            raise SystemExit(f"invalid queue name: {queue_name!r}")
+        environments = queue.get("environments")
+        if not isinstance(environments, dict):
+            continue
+        for env_name in sorted(environments):
+            if not name_re.fullmatch(env_name):
+                raise SystemExit(f"invalid environment name: {env_name!r}")
+            print(
+                home_root
+                / target_name
+                / "queues"
+                / queue_name
+                / "environments"
+                / env_name
+            )
+PYCONFIGENVS
+)
+    [ "${#env_dirs[@]}" -gt 0 ] \
+        || die "rendered config has no queue-local environments to provision"
+    local route_group
+    route_group="$(id -gn "$ROUTE_USER")"
+    for dir in "${env_dirs[@]}"; do
+        sudo install -d -o "$ROUTE_USER" -g "$route_group" -m 0700 "$dir"
+    done
+    for dir in "${env_dirs[@]}"; do
+        sudo -u "$ROUTE_USER" test -d "$dir" \
+            || die "required directory missing: $dir"
+        sudo -u "$ROUTE_USER" test -w "$dir" \
+            || die "route user ${ROUTE_USER} cannot write ${dir}"
+    done
 }
 
 log "rendering runtime-only gateway configuration"
 if [ "$HOST_KEY_MODE" = "secured" ]; then
     # The prebuild helper resolves the environment through config v2, so render
-    # a placeholder valid pin first and replace it with the real fingerprint.
-    render_gateway_config "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    # placeholder valid pins first and replace them with the real fingerprints.
+    render_gateway_config \
+        "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+        "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 else
-    render_gateway_config ""
+    render_gateway_config "" ""
 fi
+create_configured_environment_dirs
 
 log "prebuilding ${RUNTIME} runtime environment and container host identity"
 PYTHON_BIN="$(command -v python3)"
@@ -653,8 +779,207 @@ case "$PREBUILD_PIN" in
     *) die "prebuild produced an invalid host key fingerprint: ${PREBUILD_PIN}" ;;
 esac
 log "prebuilt container host key fingerprint: ${PREBUILD_PIN}"
-if [ "$HOST_KEY_MODE" = "secured" ]; then
-    render_gateway_config "$PREBUILD_PIN"
+
+DIRECT_PREBUILD_PIN="$(as_route_user "$ROUTE_USER" env \
+    PYTHONPATH="${REPO_ROOT}/src" \
+    "$PYTHON_BIN" - \
+    "${LIVE_GATEWAY}/config.toml" \
+    "${REPO_ROOT}/src/compute_mcp/bundles/computemcp-slurm" \
+    "${LIVE_SSH}/client/container_client_ed25519.pub" \
+    "${LIVE_LOGS}/direct-prebuild-runtime.log" \
+    "${SCRIPT_DIR}/prebuild_runtime.py" <<'PYDIRECTPREBUILD'
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from compute_mcp.bundle import environment_settings_for_plan
+from compute_mcp.config import load_config
+from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+
+config_file, bundle_source, public_key_file, log_file, helper_file = (
+    Path(value) for value in sys.argv[1:6]
+)
+spec = importlib.util.spec_from_file_location(
+    "live_stack_prebuild_runtime", helper_file
+)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"cannot load prebuild helper: {helper_file}")
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+
+config = load_config(config_file)
+target = config.targets["live_direct"]
+snapshot = config.policy_snapshot
+if snapshot is None:
+    raise SystemExit("config has no policy snapshot")
+plan = resolve_effective_plan(
+    snapshot,
+    PlanInput(
+        principal="live",
+        target="live_direct",
+        kind="private",
+        queue="cpu",
+        environment="ubuntu",
+    ),
+    mode="submit",
+)
+settings = dict(
+    environment_settings_for_plan(
+        target,
+        plan,
+        principal=None,
+        kind="private",
+    )
+)
+public_key = public_key_file.read_text(encoding="utf-8").strip()
+if not public_key:
+    raise SystemExit("container public key file is empty")
+storage_root = settings["COMPUTEMCP_STORAGE_ROOT"]
+home_base = settings["COMPUTEMCP_HOME_BASE"]
+settings.update(
+    {
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "live",
+        "COMPUTEMCP_STATE_DIR": f"{storage_root}/live_direct/state",
+        "COMPUTEMCP_HOST_HOME": f"{home_base}/shared",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": public_key,
+        "COMPUTEMCP_BUNDLE_DIR": str(bundle_source),
+    }
+)
+runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME")
+if runtime not in ("docker", "apptainer"):
+    raise SystemExit(f"unsupported container runtime: {runtime!r}")
+image_dir = Path(settings["COMPUTEMCP_IMAGE_DIR"])
+if runtime == "docker":
+    writable = settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR")
+    print(
+        helper._ensure_docker_host_key(
+            image_dir, Path(writable) if writable else None
+        )
+    )
+    raise SystemExit(0)
+script = bundle_source / "computemcp-container.sh"
+if not script.is_file():
+    raise SystemExit(f"container helper missing: {script}")
+log_file.parent.mkdir(parents=True, exist_ok=True)
+env = os.environ.copy()
+env.update(settings)
+env.setdefault("HOME", str(Path.home()))
+with log_file.open("ab") as log:
+    result = subprocess.run(
+        ["bash", str(script), "build"],
+        cwd=str(bundle_source),
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+if result.returncode != 0:
+    raise SystemExit(
+        f"direct target prebuild failed with exit {result.returncode}; "
+        f"see {log_file}"
+    )
+key_path = image_dir / "identity" / "dropbear_ed25519_host_key"
+if not key_path.is_file():
+    raise SystemExit(f"protected direct host identity missing: {key_path}")
+print(helper._fingerprint_dropbear(key_path))
+PYDIRECTPREBUILD
+)" || {
+    tail -n 80 "${LIVE_LOGS}/direct-prebuild-runtime.log" 2>/dev/null || true
+    die "direct target prebuild failed (see ${LIVE_LOGS}/direct-prebuild-runtime.log)"
+}
+case "$DIRECT_PREBUILD_PIN" in
+    SHA256:*) ;;
+    *) die "direct prebuild produced an invalid host key fingerprint: ${DIRECT_PREBUILD_PIN}" ;;
+esac
+log "prebuilt direct container host key fingerprint: ${DIRECT_PREBUILD_PIN}"
+
+build_clean_sif() {
+    local template stage clean_digest
+    template="$(sudo -u "$ROUTE_USER" find \
+        "${LIVE_STORAGE}/live/queues/cpu/environments/ubuntu/images" \
+        -mindepth 2 -maxdepth 4 -type d -name sandbox -print -quit 2>/dev/null || true)"
+    [ -n "$template" ] || die "prebuilt Apptainer sandbox template not found for clean SIF"
+    sudo install -d -o "$ROUTE_USER" -g "$(id -gn "$ROUTE_USER")" -m 0700 \
+        "${LIVE_ROOT}/clean"
+    sudo rm -rf "${LIVE_ROOT}/clean/stage"
+    stage="${LIVE_ROOT}/clean/stage"
+    as_route_user "$ROUTE_USER" install -d -m 0700 "$stage"
+    as_route_user "$ROUTE_USER" cp -a "$template" "${stage}/sandbox"
+    as_route_user "$ROUTE_USER" python3 - "${stage}/sandbox" <<'PYCLEANPREP'
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+workspace = root / "computemcp" / "workspace"
+workspace.mkdir(parents=True, exist_ok=True)
+start = root / ".singularity.d" / "startscript"
+text = start.read_text(encoding="utf-8")
+old = "/computemcp-identity/dropbear_ed25519_host_key"
+new = "/etc/dropbear/dropbear_ed25519_host_key"
+if old in text:
+    text = text.replace(old, new)
+elif new not in text:
+    raise SystemExit("clean startscript lacks a recognized host key path")
+start.write_text(text, encoding="utf-8")
+os.chmod(start, 0o755)
+key_dir = root / "etc" / "dropbear"
+key_dir.mkdir(parents=True, exist_ok=True)
+for stale in key_dir.iterdir():
+    if stale.is_file() or stale.is_symlink():
+        stale.unlink()
+PYCLEANPREP
+    as_route_user "$ROUTE_USER" dropbearkey -t ed25519 \
+        -f "${stage}/sandbox/etc/dropbear/dropbear_ed25519_host_key" >/dev/null
+    as_route_user "$ROUTE_USER" chmod 600 \
+        "${stage}/sandbox/etc/dropbear/dropbear_ed25519_host_key"
+    local clean_pub_line
+    clean_pub_line="$(as_route_user "$ROUTE_USER" dropbearkey -y \
+        -f "${stage}/sandbox/etc/dropbear/dropbear_ed25519_host_key" \
+        | grep '^ssh-ed25519 ' | head -n 1 || true)"
+    [ -n "$clean_pub_line" ] || die "cannot derive clean SIF host public key"
+    CLEAN_HOST_KEY_PIN="$(printf '%s\n' "$clean_pub_line" \
+        | ssh-keygen -lf - -E sha256 | awk '{print $2}')"
+    case "$CLEAN_HOST_KEY_PIN" in
+        SHA256:*) ;;
+        *) die "failed to compute clean SIF host key fingerprint: ${CLEAN_HOST_KEY_PIN}" ;;
+    esac
+    log "clean SIF host key fingerprint: ${CLEAN_HOST_KEY_PIN}"
+    log "building prepared clean-root Apptainer SIF (${CLEAN_IMAGE_PATH})"
+    if ! as_route_user "$ROUTE_USER" env \
+        APPTAINER_TMPDIR="${LIVE_ROOT}/clean/tmp" \
+        TMPDIR="${LIVE_ROOT}/clean/tmp" \
+        timeout 900 apptainer build --fakeroot "$CLEAN_IMAGE_PATH" \
+        "${stage}/sandbox" > "${LIVE_LOGS}/clean-sif.log" 2>&1; then
+        tail -n 100 "${LIVE_LOGS}/clean-sif.log" >&2 || true
+        die "clean SIF build failed (see ${LIVE_LOGS}/clean-sif.log)"
+    fi
+    as_route_user "$ROUTE_USER" test -f "$CLEAN_IMAGE_PATH" \
+        || die "clean SIF was not created at ${CLEAN_IMAGE_PATH}"
+    # The SUID Apptainer --fakeroot build path creates the SIF as root, so the
+    # route user cannot chmod it even when the mode is already permissive.
+    sudo chmod 0644 "$CLEAN_IMAGE_PATH" \
+        || die "cannot set permissions on clean SIF ${CLEAN_IMAGE_PATH}"
+    as_route_user "$ROUTE_USER" test -r "$CLEAN_IMAGE_PATH" \
+        || die "clean SIF is not readable by route user at ${CLEAN_IMAGE_PATH}"
+    clean_digest="$(as_route_user "$ROUTE_USER" sha256sum "$CLEAN_IMAGE_PATH" \
+        | awk '{print $1}')"
+    [ -n "$clean_digest" ] || die "cannot hash clean SIF ${CLEAN_IMAGE_PATH}"
+    CLEAN_IMAGE_DIGEST="sha256:${clean_digest}"
+    log "prepared clean SIF digest ${CLEAN_IMAGE_DIGEST}"
+    sudo rm -rf "${LIVE_ROOT}/clean/stage" "${LIVE_ROOT}/clean/tmp"
+}
+
+if [ "$RUNTIME" = "apptainer" ]; then
+    as_route_user "$ROUTE_USER" install -d -m 0700 "${LIVE_ROOT}/clean/tmp"
+    build_clean_sif
+fi
+if [ "$HOST_KEY_MODE" = "secured" ] || [ "$RUNTIME" = "apptainer" ]; then
+    render_gateway_config "$PREBUILD_PIN" "$DIRECT_PREBUILD_PIN"
 fi
 
 set -a
@@ -669,21 +994,31 @@ if [ -z "$GATEWAY_BIN" ]; then
     die "computeMCP-gateway not found on PATH; install the project with pip install -e '.[test]'"
 fi
 
+GATEWAY_CMD_FILE="${LIVE_GATEWAY}/gateway.cmd"
+GATEWAY_PID_FILE="${LIVE_GATEWAY}/gateway.pid"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'cd %q\n' "$LIVE_ROOT"
+    printf 'export COMPUTEMCP_SLURM_CONF=%q\n' "$SLURM_CONF"
+    printf 'for token_var in $(compgen -v COMPUTEMCP_LIVE_TOKEN_ 2>/dev/null || true); do\n'
+    printf '    [ -z "$token_var" ] || unset "$token_var"\n'
+    printf 'done\n'
+    printf 'unset COMPUTEMCP_TOKEN\n'
+    printf 'exec %q --config %q --state-dir %q --no-console --log-level INFO\n' \
+        "$GATEWAY_BIN" "${LIVE_GATEWAY}/config.toml" "$LIVE_STATE"
+} > "$GATEWAY_CMD_FILE"
+chmod 0700 "$GATEWAY_CMD_FILE"
+
 log "starting computeMCP-gateway on 127.0.0.1:${GATEWAY_PORT}"
 (
     cd "$LIVE_ROOT"
-    export COMPUTEMCP_SLURM_CONF="$SLURM_CONF"
-    # The gateway authenticates through the hashed token file; never expose
-    # plaintext bearer tokens in its process environment.
-    unset_live_tokens
-    exec nohup "$GATEWAY_BIN" \
-        --config "${LIVE_GATEWAY}/config.toml" \
-        --state-dir "$LIVE_STATE" \
-        --no-console \
-        --log-level INFO
-) > "${LIVE_LOGS}/gateway.log" 2>&1 &
+    # The gateway authenticates through the hashed token file; the launch
+    # wrapper clears plaintext bearer tokens from its process environment.
+    exec nohup "$GATEWAY_CMD_FILE"
+) > "${LIVE_LOGS}/gateway.log" 2>&1 < /dev/null &
 GATEWAY_PID=$!
-printf '%s\n' "$GATEWAY_PID" > "${LIVE_GATEWAY}/gateway.pid"
+printf '%s\n' "$GATEWAY_PID" > "$GATEWAY_PID_FILE"
 
 health_ok=0
 for _ in $(seq 1 100); do

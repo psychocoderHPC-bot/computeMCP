@@ -204,11 +204,76 @@ for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
 done
 unset _STALE_FILE
 
+# Per-job readiness marker.  The batch job owns one state directory, so the
+# name need not carry the Slurm id (and must not collide across co-located jobs).
+READY="$STATE/ready"
+STARTED=0
+HEADLESS_STARTED=0
+cleanup() {
+    rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
+        "$STATE/container.endpoint" 2>/dev/null || true
+    if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
+        kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
+        wait "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
+        HEADLESS_HEARTBEAT_PID=""
+    fi
+    if [ "$STARTED" = 1 ]; then
+        bash "$CONTAINER_SCRIPT" stop || true
+    elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
+        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+            rm -f "$STATE/headless.cid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$STATE/container.port" "$STATE/container.endpoint" \
+        "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
+}
+cleanup_and_result() {
+    local RC=$?
+    trap - EXIT
+    cleanup || true
+    if [ "${HEADLESS_RESULT_WRITTEN:-0}" != 1 ]; then
+        write_headless_result "$RC" || true
+    fi
+    exit "$RC"
+}
+if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
+    trap cleanup_and_result EXIT
+else
+    trap cleanup EXIT
+    trap 'exit 0' TERM INT
+fi
+rm -f "$READY" 2>/dev/null || true
+
+# Data-directory activation gate.  Jobs submitted with a nonempty data
+# selection have a validated mount plan written to ``$STATE/data-plan.json`` by
+# the trusted provisioning helper.  On the allocated compute node the deployed
+# container helper validates sources, publishes the bounded activation request,
+# waits for the one-use gateway decision, consumes it and re-validates sources
+# before any build, container start or user command.  Jobs without a plan file
+# keep the unchanged baseline startup path.
+DATA_PLAN_FILE="$STATE/data-plan.json"
+if [ -e "$DATA_PLAN_FILE" ] || [ -L "$DATA_PLAN_FILE" ]; then
+    bash "$CONTAINER_SCRIPT" data-gate "$STATE" "$DATA_PLAN_FILE" \
+        "${COMPUTEMCP_JOB_ID:-}" "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" \
+        "${COMPUTEMCP_SYSTEM:-}" "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-600}"
+    export COMPUTEMCP_DATA_PLAN_FILE="$DATA_PLAN_FILE"
+elif [ -n "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" ] || [ -n "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-}" ]; then
+    echo "Data-enabled job is missing its mount plan: $DATA_PLAN_FILE" >&2
+    exit 2
+else
+    unset COMPUTEMCP_DATA_PLAN_FILE
+fi
+
 # Canonical fakeroot deployments serialize writers with an exclusive lifetime
-# lock on the job's selected private/shared writable sandbox.  A second job for
-# the same client/environment (or shared copy) is refused before any build or
-# container write; different clients have distinct lock paths and run safely in
-# parallel.  Clean deployments use disposable tmpfs writes and need no lock.
+# lock on the job's selected private/shared writable sandbox.  Acquire it after
+# the data activation gate so queued data jobs can fail closed or wait for their
+# activation decision without contending with an unrelated sandbox writer, and
+# before any runtime build, prepare-run, start or user command.  A second job
+# for the same client/environment (or shared copy) is refused before any
+# build/container write; different clients have distinct lock paths and run
+# safely in parallel.  Clean deployments use disposable tmpfs writes and need
+# no lock.
 if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; }; then
     WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
     WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
@@ -261,45 +326,6 @@ PYLOCK
     export COMPUTEMCP_WRITABLE_LOCK_HELD=1
 fi
 
-# Per-job readiness marker.  The batch job owns one state directory, so the
-# name need not carry the Slurm id (and must not collide across co-located jobs).
-READY="$STATE/ready"
-STARTED=0
-HEADLESS_STARTED=0
-cleanup() {
-    rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
-        "$STATE/container.endpoint" 2>/dev/null || true
-    if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
-        kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
-        wait "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
-        HEADLESS_HEARTBEAT_PID=""
-    fi
-    if [ "$STARTED" = 1 ]; then
-        bash "$CONTAINER_SCRIPT" stop || true
-    elif [ "${HEADLESS_STARTED:-0}" = 1 ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
-        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
-        rm -f "$STATE/headless.cid" 2>/dev/null || true
-    fi
-    rm -f "$STATE/container.port" "$STATE/container.endpoint" \
-        "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
-}
-cleanup_and_result() {
-    local RC=$?
-    trap - EXIT
-    cleanup || true
-    if [ "${HEADLESS_RESULT_WRITTEN:-0}" != 1 ]; then
-        write_headless_result "$RC" || true
-    fi
-    exit "$RC"
-}
-if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
-    trap cleanup_and_result EXIT
-else
-    trap cleanup EXIT
-    trap 'exit 0' TERM INT
-fi
-rm -f "$READY" 2>/dev/null || true
-
 # True when this node already has the runtime artifact a compute-node build
 # would create.  Apptainer tracks its sandbox template directory; Docker
 # containers live in the daemon and never create COMPUTEMCP_SANDBOX_DIR, so
@@ -328,6 +354,7 @@ print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COM
     docker container inspect "$NAME" >/dev/null 2>&1
 }
 
+COMPUTE_RUNTIME_CONFIGURED=0
 # Compute-node build.  When the gateway configures ``build-location = compute``
 # (an architecture-mismatched partition, e.g. an ARM partition whose login nodes
 # are x86-64), the login node skipped the build and this batch script -- which
@@ -342,6 +369,7 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
         if ! docker_container_exists; then
             echo "Docker container missing; building and creating it on the compute node (build-location = compute)." >&2
             bash "$CONTAINER_SCRIPT" build
+            COMPUTE_RUNTIME_CONFIGURED=1
         fi
     else
         BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
@@ -354,11 +382,29 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
             # container script's build action ends in configure for both runtimes),
             # so the SSH key from the settings file is installed here too.
             bash "$CONTAINER_SCRIPT" build
+            COMPUTE_RUNTIME_CONFIGURED=1
         elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
             echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
             bash "$CONTAINER_SCRIPT" configure
+            COMPUTE_RUNTIME_CONFIGURED=1
         fi
     fi
+fi
+
+# Data-enabled interactive Apptainer jobs defer writable-sandbox and host-home
+# preparation on login to the compute node after the activation gate.  Prepare
+# the private/shared writable copy here while the inherited writable-sandbox
+# lock is held and before start mounts data or runs the container.  Headless
+# jobs prepare the same state through prepare-run in the branch below.
+if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
+    && [ "${COMPUTE_RUNTIME_CONFIGURED:-0}" != 1 ] \
+    && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] \
+    && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] \
+    && [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] \
+    && [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] \
+    && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ]; then
+    echo "Preparing Apptainer writable sandbox and home on the compute node after the data activation gate." >&2
+    bash "$CONTAINER_SCRIPT" configure
 fi
 
 # Headless one-shot execution: no sshd, no relay, no ready marker.  The
@@ -480,6 +526,9 @@ PYHEARTBEAT
             HEADLESS_RC=$?
             HEADLESS_CHILD_PID=""
             HEADLESS_STARTED=0
+            if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
+                bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
+            fi
         fi
         if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
             kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true

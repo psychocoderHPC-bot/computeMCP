@@ -879,6 +879,32 @@ async def test_ensure_deployed_expands_home_for_sftp(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_ensure_deployed_reuses_supplied_remote_home(tmp_path):
+    from dataclasses import replace
+    from compute_mcp.bundle import ensure_deployed
+
+    target = _bundle_target(tmp_path, deploy_dir="/scratch/operator/bundle")
+    target = replace(
+        target,
+        container=replace(
+            target.container,
+            storage_root="/scratch/operator/store",
+            host_home="$HOME/computemcp-homes/rosi/home",
+        ),
+    )
+    store: dict[str, bytes] = {}
+    conn = _HomeConn("/home/remote")
+    resolved = await ensure_deployed(
+        conn,
+        target,
+        sftp_factory=_sftp_factory(store),
+        remote_home="/home/remote",
+    )
+    assert resolved == "/scratch/operator/bundle"
+    assert bundle_module.HOME_COMMAND not in conn.commands
+
+
+@pytest.mark.asyncio
 async def test_ensure_deployed_accepts_symbolic_direct_roots(tmp_path):
     from dataclasses import replace
 
@@ -1364,6 +1390,8 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
             "CANCEL",
             "ATTACH",
             "DETACH",
+            "DATA_PROBE",
+            "DATA_ACTIVATE",
         }
     )
     assert set(manifest.files) == set(files)

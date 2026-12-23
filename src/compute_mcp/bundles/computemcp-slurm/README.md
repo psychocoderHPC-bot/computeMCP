@@ -16,7 +16,7 @@ and starts the container directly on the route node.
 | File | Role |
 | --- | --- |
 | `computemcp-provision.sh` | Login-node entry point: `prepare`, `submit`, `observe`, `attach`, `cancel`, `detach`, `stop`, `shell`, `status` (no synchronous `provision`, `teardown` or `close` actions) |
-| `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker` |
+| `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker`; also hosts the fixed internal `data-gate` action called by the batch script before runtime startup |
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy (protocol 3, minimum 3; typed operations including `ATTACH`/`DETACH`); dials the relay registered for a `job_id` |
@@ -313,6 +313,164 @@ render `--output`/`--error` into `slurm-%j.out`/`slurm-%j.err` under the
 protected job state directory; `OBSERVE` with `include_logs=true` returns
 bounded sanitized tails plus the `result.json` summary for `job_logs`.
 
+## Data-directory mounts and activation gate
+
+The bundle advertises the `data_mounts_v1` capability. A managed Slurm job
+submitted with a nonempty `data_handles` selection carries a validated mount
+plan in the `SUBMIT` `data_mounts` field. The provisioning helper writes
+`<job_state_dir>/data-plan.json` atomically at mode 0600 before `sbatch`;
+requests with no data selection have no plan file and keep the baseline
+startup path. For a data-enabled Docker interactive job with
+`build-location = login`, the login-side `prepare` stage builds only the
+derived image (`prepare-run`) and defers container creation and data mounts to
+the compute node after the activation gate in `computemcp-job.sh`. Every
+data-enabled Apptainer fakeroot job (interactive private/shared and headless)
+similarly defers writable-sandbox and host-home mutation on login: the trusted
+helper marks the login-side prepare with
+`COMPUTEMCP_DEFER_APPTAINER_WRITABLE=1`, and the helper verifies or builds only
+the immutable generation template/manifest under the generation lock. Deferred
+template configuration skips host authorized-key installation, so login never
+creates or mutates `HOST_HOME` even when the template is built from scratch.
+The compute node configures the private/shared writable sandbox, host home and
+authorized key after the activation gate and before `start` (interactive) or
+through `prepare-run` (headless); login submission therefore does not contend
+with a live job holding that writable-sandbox lock. Non-data jobs keep the
+existing login-side writable lock and configure behavior; clean root mode is
+unchanged (no writable sandbox). `COMPUTEMCP_DEPLOYMENT_GENERATION` and
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` are validated and carried through the
+per-job settings file when present.
+
+**Compute-node activation protocol.** `computemcp-job.sh` checks for
+`<job_state_dir>/data-plan.json` after per-job state/job-run lock setup and
+before the writable-sandbox lock, any container runtime build, start, headless
+run or user command. Queued data jobs therefore fail closed or wait for their
+activation decision without first contending for an unrelated writer's
+writable-sandbox lock. When the file is present it calls the fixed internal
+`computemcp-container.sh data-gate` action
+with the managed job state path as its only state argument; the action is
+dispatched before any runtime prerequisite and rejects a wrong argument count,
+a state directory outside `<storage-root>/<target>/state/jobs/<job_id>`, a
+mismatched `COMPUTEMCP_SYSTEM`, a plan path outside that state directory or an
+unsafe state directory before running its embedded validator. When data
+settings (`COMPUTEMCP_DEPLOYMENT_GENERATION` or
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT`) are present but the expected plan file is
+missing, the job fails closed before starting the container or user command;
+baseline jobs without a data selection keep the unchanged startup path. The
+provisioning helper writes the canonical plan fields `plan_digest`, `shared`,
+`handles`, `audience` and `mounts`; the validator requires all of them,
+strictly checks the plan (bounded size, at most 32 mounts, sorted unique
+handles, unique/non-overlapping destinations, `ro`/`rw`, safe absolute paths
+without control characters, `.`/`..`, duplicate separators, `,` or `:`),
+recomputes the `sha256:<64hex>` digest for both private plans (full mount spec
+including grant identity/revision) and shared plans (client-independent mount
+facts plus the frozen audience) exactly as the Python mount-plan schema does,
+and fails closed on a missing, stale or mismatched digest. It validates every
+source on the allocated compute node, writes
+`<job_state_dir>/data-activation-request.json` atomically at mode 0600 with
+`job_id` (`COMPUTEMCP_JOB_ID`), `deployment_generation`
+(`COMPUTEMCP_DEPLOYMENT_GENERATION`), a random `nonce`, `plan_digest`,
+`target` (`COMPUTEMCP_SYSTEM`), `shared`, `handles` and `requested_at`, then
+polls `<job_state_dir>/data-activation-decision.json`. The decision must carry
+the exact `job_id`, `deployment_generation`, `nonce` and `plan_digest`, have
+`allowed: true` and a live `expires_at`. The wait is bounded by
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s).
+A denied, expired, malformed, mismatched or timed-out decision exits nonzero
+before any container runtime or user command. An accepted decision is consumed
+atomically (rename + inode check + unlink) before continuing; the source
+directories are validated again immediately before the runtime starts. The
+gateway observes the request through `OBSERVE` and answers through the typed
+`DATA_ACTIVATE` helper operation.
+
+**Source checks on the compute node.** After gateway approval canonicalizes
+a target root symlink and stores the canonical path, every source must exist,
+be a real directory, have `realpath` equal to the planned native path, be
+readable and searchable (`R_OK | X_OK`), and contain no nested mountpoints
+(strictly below the source in `/proc/self/mountinfo`, with octal escapes
+decoded). An `rw` approval also requires actual write access on the final
+source directory (`W_OK | X_OK` for directories; file probes report `W_OK`
+for consistency) via the helper's `writable` field; `ro` accepts readable but
+non-writable directories. Intermediate ancestors may be owned by other users, have any
+permissions (including non-setgid group-writable or world-writable modes) and
+may be symlinks. The final source directory may be owned by another user and
+accessed through group/other permissions or ACLs; workspace owner-only
+restrictions do not apply to data sources. The helper never creates a missing
+source directory. This is a point-in-time check of mutable shared HPC storage:
+path-component replacement or permission changes after validation are accepted
+residual risks, and paths remain mutable live directories, not snapshots.
+
+**Runtime argv and destination validation.** `computemcp-job.sh` exports the
+validated plan path as `COMPUTEMCP_DATA_PLAN_FILE` to
+`computemcp-container.sh` for interactive start and headless paths. Container
+startup revalidates the plan, sources and destinations immediately before
+constructing argv arrays. Destinations must be safe absolute paths and must
+not overlap `/root`, `/home/<container_user>`, `/computemcp`,
+`/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
+`/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/run`,
+`/tmp`, `/boot`, `/var`, `/opt` or the managed home. Overlapping or duplicate
+destinations are rejected, as are selected sources overlapping each other or
+the home/workspace binds in contradictory modes (a read-only mount is not
+weakened by an overlapping read-write bind). A destination that already exists
+as a symlink, file, symlink ancestor or non-empty directory in the image or
+sandbox fails closed with `mount_path_conflict`. Docker images are inspected
+with a bounded `docker run --rm --network none --entrypoint /bin/sh` check;
+Apptainer sandbox trees are checked directly and clean SIFs with a bounded
+`apptainer exec` check. The helper never auto-relocates a conflicting
+destination. After validation, a writable Apptainer sandbox (`--writable`,
+which uses Apptainer's default layer without an overlay) gets only missing
+empty mountpoint directories created (including missing parents) through
+directory file descriptors with `O_NOFOLLOW`; existing empty directories are
+accepted and existing non-empty directories, files and symlinks remain
+`mount_path_conflict`. Created directories are recorded in a container-owned
+sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) bound to
+the sandbox path, deployment identity and generation, with strictly validated
+relative paths, owner/mode/size/shape checks and directory-fd `O_NOFOLLOW`
+traversal. Local `st_dev`/`st_ino` values are recorded only as metadata and
+are not compared for equality, so valid tracking state remains usable across
+NFS or different login/compute nodes. Entry-count and byte bounds are enforced
+before any directory is created, and any tracking failure rolls back all
+directories created by that prepare. Cleanup on `stop`, after a headless run,
+and before the next start/run removes tracked directories only while they are
+still empty; pre-existing directories, non-empty directories, files and
+symlinks are never removed or followed, and stale entries left by a failed or
+crashed job are cleaned at the next start/run or stop. Invalid, tampered or
+symlinked tracking state fails closed. Immutable clean SIFs are never modified:
+`--writable-tmpfs` selects Apptainer's disposable overlay, which creates
+missing bind destinations inside the overlay.
+
+The runtime argv is built as arrays, preserving spaces in paths without shell
+splitting or `eval`:
+
+```sh
+# Docker: --mount never auto-creates a missing source; rw omits readonly.
+docker create --mount "type=bind,src=/project/plasma/input,dst=/project/plasma/input,readonly" ...
+docker create --mount "type=bind,src=/project/plasma/output,dst=/project/plasma/output" ...
+# Apptainer: ro adds the :ro suffix; rw has no suffix.
+apptainer instance start --no-mount "home,cwd,hostfs,bind-paths" \
+  --bind "/project/plasma/input:/project/plasma/input:ro" \
+  --bind "/project/plasma/output:/project/plasma/output" ...
+```
+
+Read-only access is enforced by the runtime bind (`readonly` for Docker,
+`:ro` for Apptainer), not only by API checks. Apptainer data-enabled starts and
+headless runs keep `--no-mount "home,cwd,hostfs,bind-paths"` and `--cleanenv`
+where present; inherited `APPTAINER_BIND`, `APPTAINER_BINDPATH`,
+`SINGULARITY_BIND` and `SINGULARITY_BINDPATH` are stripped before any
+Apptainer invocation, while required home, GPU, `/run`, `/tmp` and runtime
+mounts stay in place. Headless Apptainer runs load the validated run spec
+before building the environment and pass `HOME`, `PATH`, `CUDA_VISIBLE_DEVICES`
+and all user `run.env` entries (for example `STATUS_FILE` and `STATUS_TOKEN`)
+through the in-container `env -u ... KEY=VALUE ...` command wrapper instead of
+Apptainer `--env`/`APPTAINERENV_` translation; this preserves explicit
+variables under `--cleanenv` and avoids Apptainer's refused `HOME`/`PATH`
+override warnings. No `nosymfollow` option or extra bind environment is added;
+ordinary symlinks inside the dataset keep their container-visible semantics.
+
+**Headless working directory.** `computemcp-container.sh run` accepts a
+headless `cwd` equal to or beneath `/home/<container_user>`,
+`/computemcp/workspace` (when a workspace is mounted), or any selected data
+mount destination, using component-boundary checks. Other host paths and `..`
+remain rejected. Mount validation completes before the user command executes.
+
 Homes live outside `D`.  When the target `home_base` is unset, the environment
 home base is the disjoint sibling
 `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
@@ -396,6 +554,14 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   generation, build, configure or writable/home writes (honoring an inherited
   `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
   with a busy message and leaves writable, home and template files unchanged.
+  For every Apptainer data job the login-side `prepare` acquires only the
+  generation lock and verifies/builds the immutable template without touching
+  `HOST_HOME`; the writable copy, host home and authorized key are configured
+  on the compute node after the activation gate and before start/run.
+  Direct-v2 `stop` keeps a live detached holder's writable-sandbox lock during
+  mountpoint cleanup via a PID-checked stop-hold marker (stale markers from a
+  dead stop process are ignored), avoiding a cleanup/start race without
+  deadlock.
   Direct v2 starts have no outer job process, so `container.sh start` spawns a
   detached lock holder that inherits the open lock descriptor, records its pid
   in `state/writable-lock.holder.pid`, and keeps the lock for the container

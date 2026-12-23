@@ -13,7 +13,9 @@
     "OBSERVE",
     "CANCEL",
     "ATTACH",
-    "DETACH"
+    "DETACH",
+    "DATA_PROBE",
+    "DATA_ACTIVATE"
   ],
   "inspect_kinds": [
     "partitions",
@@ -35,7 +37,9 @@
     "OBSERVE": 1,
     "CANCEL": 1,
     "ATTACH": 1,
-    "DETACH": 1
+    "DETACH": 1,
+    "DATA_PROBE": 0,
+    "DATA_ACTIVATE": 0
   },
   "fixed_tools": [
     "sbatch",
@@ -71,5 +75,6 @@
     "squeue_binding": "squeue-binding-v4",
     "sacct_binding": "sacct-binding-v4",
     "sbatch": "sbatch-delimited-v1"
-  }
+  },
+  "data_mounts_v1": true
 }

@@ -1,0 +1,556 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Startup activation coordinator for data-mounted managed Slurm jobs.
+
+Slurm jobs may wait a long time before a compute node starts the container.
+For jobs with a nonempty frozen data selection the compute-node helper
+publishes a bounded activation request; this coordinator observes that request
+through the existing authenticated route, rechecks the durable grants and the
+shared audience atomically with the persisted one-use decision, and sends the
+typed ``DATA_ACTIVATE`` helper decision.  Jobs without a data selection are
+never touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import inspect
+import time
+import uuid
+from typing import Any
+
+from . import gateway_data as gd
+from . import jobs as jobcore
+from .bundle import DataActivateRequest, DataProbeRequest, LifecycleRequest
+from .data_access import ACTIVATION_WINDOW_SECONDS, DataAccessError
+from .schemas.data import DataActivationRequest
+
+ACTIVATION_DECISION_GRACE_SECONDS = 5.0
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+class DataActivationCoordinator:
+    """Background, restart-safe activation decision loop."""
+
+    def __init__(self, gateway: Any, *, interval: float = 2.0) -> None:
+        self.gateway = gateway
+        self.interval = max(0.05, float(interval))
+        self._task: asyncio.Task | None = None
+        self._stopping = False
+        self._sent_decisions: dict[str, tuple[str, bool]] = {}
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stopping = False
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        self._stopping = True
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _loop(self) -> None:
+        try:
+            while not self._stopping:
+                with contextlib.suppress(Exception):
+                    await self.process_data_activations_once()
+                try:
+                    await asyncio.sleep(self.interval)
+                except asyncio.CancelledError:
+                    raise
+        except asyncio.CancelledError:
+            raise
+
+    # -- helpers -----------------------------------------------------------
+
+    def _route_live(self, target_name: str, target: Any) -> bool:
+        runtime = self.gateway.runtimes.get(target_name)
+        if runtime is None:
+            return False
+        try:
+            return bool(self.gateway._target_connected_live(target, runtime))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _activation_timeout(self, record: Any) -> float:
+        raw = None
+        settings = getattr(record, "settings", None)
+        if isinstance(settings, dict):
+            raw = settings.get("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT")
+        timeout = float(gd.DEFAULT_DATA_ACTIVATION_TIMEOUT)
+        if isinstance(raw, str) and raw.isdigit():
+            timeout = float(int(raw))
+        # Keep each coordinator transport call bounded and short enough to
+        # retry within the helper's poll deadline.
+        return max(1.0, min(30.0, timeout))
+
+    async def _observe_request(
+        self, target: Any, record: Any
+    ) -> dict[str, Any] | None:
+        transport = self.gateway._slurm_transport()
+        request_id = "observe-data-" + uuid.uuid4().hex
+        timeout = self._activation_timeout(record)
+        observe = getattr(transport, "observe_job", None)
+        if callable(observe):
+            outcome = await _maybe_await(
+                observe(
+                    target,
+                    request_id=request_id,
+                    managed_job_id=record.job_id,
+                    scheduler_id=record.slurm_job_id,
+                    plan_digest=record.plan_digest,
+                    partition=record.partition,
+                    cluster=record.cluster,
+                    settings_path=record.settings_path,
+                    include_data_activation=True,
+                    timeout=timeout,
+                )
+            )
+        else:
+            lifecycle = getattr(transport, "lifecycle", None)
+            if not callable(lifecycle):
+                return None
+            outcome = await _maybe_await(
+                lifecycle(
+                    target,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="OBSERVE",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        partition=record.partition,
+                        cluster=record.cluster,
+                        settings_path=record.settings_path,
+                        include_data_activation=True,
+                    ),
+                    timeout=timeout,
+                )
+            )
+        if str(getattr(outcome, "status", "") or "") != "ok":
+            return None
+        records = getattr(outcome, "records", ()) or ()
+        if not records or not isinstance(records[0], dict):
+            return None
+        raw = records[0].get("data_activation_request")
+        return raw if isinstance(raw, dict) else None
+
+    def _request_matches_record(
+        self, record: Any, req: DataActivationRequest
+    ) -> bool:
+        if req.job_id != record.job_id:
+            return False
+        if req.deployment_generation != int(record.generation):
+            return False
+        settings = getattr(record, "settings", None)
+        if isinstance(settings, dict):
+            raw_gen = settings.get("COMPUTEMCP_DEPLOYMENT_GENERATION")
+            if raw_gen is not None and str(raw_gen) != str(record.generation):
+                return False
+        if req.plan_digest != record.data_plan_digest:
+            return False
+        if tuple(req.handles) != tuple(record.data_handles):
+            return False
+        if req.target != record.target:
+            return False
+        if bool(req.shared) != (record.kind == "shared"):
+            return False
+        return True
+
+    async def _send_decision(
+        self,
+        target: Any,
+        record: Any,
+        decision: Any,
+    ) -> tuple[bool, str]:
+        transport = self.gateway._slurm_transport()
+        activate = getattr(transport, "data_activate", None)
+        if not callable(activate):
+            return False, "data_capability_missing"
+        request = DataActivateRequest(
+            request_id="activate-" + uuid.uuid4().hex,
+            job_id=decision.job_id,
+            deployment_generation=int(decision.deployment_generation),
+            nonce=decision.nonce,
+            plan_digest=decision.plan_digest,
+            allowed=bool(decision.allowed),
+            reason_code=decision.reason_code,
+            issued_at=float(decision.issued_at),
+            expires_at=float(decision.expires_at),
+            settings_path=record.settings_path or "",
+        )
+        timeout = self._activation_timeout(record)
+        try:
+            outcome = await _maybe_await(
+                activate(target, request, timeout=timeout)
+            )
+        except asyncio.TimeoutError:
+            return False, "timeout"
+        except Exception as exc:  # noqa: BLE001
+            return False, type(exc).__name__
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status == "ok":
+            return True, "ok"
+        return False, code or status or "failed"
+
+    def _mark_activated(self, record: Any, issued_at: float) -> Any:
+        manager = self.gateway._ensure_jobs()
+        store = manager.store
+
+        def mutate(current: Any) -> Any | None:
+            if current.state == jobcore.TERMINAL:
+                return None
+            if getattr(current, "data_activated_at", None) is not None:
+                return None
+            return dataclasses.replace(
+                current, data_activated_at=float(issued_at)
+            )
+
+        update = store.mutate_record(
+            record.job_id,
+            expected_revision=None,
+            mutate=mutate,
+            now=time.time(),
+        )
+        return update.record
+
+    async def _probe_sources(
+        self, target: Any, record: Any
+    ) -> str | None:
+        for item in getattr(record, "data_mounts", ()) or ():
+            if not isinstance(item, dict):
+                return "data_source_changed"
+            native_path = item.get("native_path")
+            if not isinstance(native_path, str):
+                return "data_source_changed"
+            access = item.get("access")
+            if access not in ("ro", "rw"):
+                return "data_source_changed"
+            try:
+                canonical, _meta = await gd.probe_source_directory(
+                    self.gateway,
+                    record.target,
+                    native_path,
+                    timeout=self._activation_timeout(record),
+                    access=access,
+                )
+            except DataAccessError as exc:
+                if exc.code == "route_required":
+                    return None
+                if exc.code in (
+                    "data_source_missing",
+                    "data_source_not_directory",
+                    "data_source_changed",
+                    "data_source_unavailable",
+                    "data_source_protected",
+                    "data_source_invalid",
+                ):
+                    return exc.code
+                return "data_source_unavailable"
+            except Exception:  # noqa: BLE001
+                return "data_source_unavailable"
+            if canonical != native_path:
+                return "data_source_changed"
+        return ""
+
+    async def process_data_activations_once(self) -> list[dict[str, Any]]:
+        """Process one deterministic pass; safe to call repeatedly."""
+        results: list[dict[str, Any]] = []
+        gw = self.gateway
+        if gw.job_store is None:
+            try:
+                if not any(
+                    gw._is_multijob(target)
+                    for target in gw.config.targets.values()
+                ):
+                    return results
+            except Exception:  # noqa: BLE001
+                return results
+            try:
+                gw._ensure_jobs()
+            except Exception:  # noqa: BLE001
+                return results
+        try:
+            records = list(gw.job_store.scan())  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            return results
+        service = gw._data_access()
+        for record in records:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not tuple(getattr(record, "data_handles", ()) or ()):
+                continue
+            if getattr(record, "data_activated_at", None) is not None:
+                continue
+            if not isinstance(getattr(record, "slurm_job_id", None), str):
+                continue
+            target = gw.config.targets.get(record.target)
+            if target is None:
+                continue
+            if not self._route_live(record.target, target):
+                continue
+            try:
+                raw_request = await self._observe_request(target, record)
+            except Exception:  # noqa: BLE001 - transient transport failure
+                continue
+            if not isinstance(raw_request, dict):
+                continue
+            try:
+                activation = DataActivationRequest.model_validate(raw_request)
+            except Exception:  # noqa: BLE001 - malformed/omitted request
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="data_activation_mismatch",
+                    job_id=record.job_id,
+                )
+                continue
+            if activation.job_id != record.job_id:
+                # Never persist or send a decision keyed by an untrusted job id
+                # that does not match the observed record: that would allow one
+                # job's state directory to poison another job's activation.
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="data_activation_mismatch",
+                    job_id=record.job_id,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "rejected",
+                        "reason_code": "data_activation_mismatch",
+                    }
+                )
+                continue
+            if not self._request_matches_record(record, activation):
+                try:
+                    allowed, decision = service.record_activation_request(
+                        activation,
+                        authorized=False,
+                        reason_code="data_access_denied",
+                    )
+                except DataAccessError as exc:
+                    results.append(
+                        {
+                            "job_id": record.job_id,
+                            "outcome": "error",
+                            "reason_code": exc.code,
+                        }
+                    )
+                    continue
+                ok, code = await self._send_decision(
+                    target, record, decision
+                )
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="data_access_denied",
+                    job_id=record.job_id,
+                    allowed=False,
+                    sent=ok,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "denied",
+                        "reason_code": "data_access_denied",
+                        "sent": ok,
+                        "send_code": code,
+                    }
+                )
+                continue
+            # Verify route-visible source state before making a decision.
+            source_failure = await self._probe_sources(target, record)
+            if source_failure is None:
+                continue
+            if source_failure:
+                try:
+                    allowed, decision = service.record_activation_request(
+                        activation,
+                        authorized=False,
+                        reason_code=source_failure,
+                    )
+                except DataAccessError as exc:
+                    results.append(
+                        {
+                            "job_id": record.job_id,
+                            "outcome": "error",
+                            "reason_code": exc.code,
+                        }
+                    )
+                    continue
+                ok, code = await self._send_decision(
+                    target, record, decision
+                )
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code=source_failure,
+                    job_id=record.job_id,
+                    allowed=False,
+                    sent=ok,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "denied",
+                        "reason_code": source_failure,
+                        "sent": ok,
+                        "send_code": code,
+                    }
+                )
+                continue
+            try:
+                plan = gd.reconstruct_record_plan(record)
+                audience = (
+                    gd.current_shared_audience(gw, record)
+                    if record.kind == "shared"
+                    else ()
+                )
+                allowed, decision = service.record_activation_request(
+                    activation,
+                    plan=plan,
+                    client=record.owner_client_id,
+                    target=record.target,
+                    audience=audience,
+                )
+            except DataAccessError as exc:
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code=exc.code,
+                    job_id=record.job_id,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "error",
+                        "reason_code": exc.code,
+                    }
+                )
+                continue
+            if decision is None:
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "error",
+                        "reason_code": "state_corrupt",
+                    }
+                )
+                continue
+            if (
+                decision.job_id != record.job_id
+                or decision.plan_digest != activation.plan_digest
+            ):
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="data_activation_mismatch",
+                    job_id=record.job_id,
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "error",
+                        "reason_code": "data_activation_mismatch",
+                    }
+                )
+                continue
+            sent_key = (decision.nonce, bool(decision.allowed))
+            if self._sent_decisions.get(record.job_id) == sent_key:
+                continue
+            ok, code = await self._send_decision(target, record, decision)
+            if ok:
+                self._sent_decisions[record.job_id] = sent_key
+                if allowed:
+                    self._mark_activated(record, decision.issued_at)
+                    gd.audit_data_event(
+                        operation="data-activation",
+                        actor="gateway",
+                        target=record.target,
+                        outcome="success",
+                        job_id=record.job_id,
+                        allowed=True,
+                        plan_digest=decision.plan_digest,
+                        nonce=decision.nonce,
+                    )
+                    results.append(
+                        {
+                            "job_id": record.job_id,
+                            "outcome": "activated",
+                            "allowed": True,
+                        }
+                    )
+                else:
+                    gd.audit_data_event(
+                        operation="data-activation",
+                        actor="gateway",
+                        target=record.target,
+                        outcome="rejected",
+                        code=decision.reason_code or "data_access_denied",
+                        job_id=record.job_id,
+                        allowed=False,
+                        plan_digest=decision.plan_digest,
+                        nonce=decision.nonce,
+                    )
+                    results.append(
+                        {
+                            "job_id": record.job_id,
+                            "outcome": "denied",
+                            "allowed": False,
+                            "reason_code": decision.reason_code,
+                        }
+                    )
+            else:
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome=(
+                        "timeout" if code == "timeout" else "unavailable"
+                    ),
+                    code=code,
+                    job_id=record.job_id,
+                    allowed=bool(decision.allowed),
+                )
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "error",
+                        "reason_code": code,
+                        "allowed": bool(decision.allowed),
+                    }
+                )
+        return results
+
+
+__all__ = ["DataActivationCoordinator"]

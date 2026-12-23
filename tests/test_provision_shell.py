@@ -41,6 +41,7 @@ the wrong provisioning mode.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -54,6 +55,7 @@ import socket
 import stat
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -1610,6 +1612,107 @@ def test_slurm_mode_settings_roundtrip_preserves_hook(tmp_path, stubs):
         ), marker_b.read_text(encoding="utf-8", errors="replace")
     finally:
         teardown()
+
+
+def test_slurm_settings_roundtrip_data_activation_keys(tmp_path, stubs):
+    """write_settings transports the data-activation settings when present."""
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmgen", container_port
+    )
+    env["COMPUTEMCP_DEPLOYMENT_GENERATION"] = "42"
+    env["COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"] = "600"
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        settings = state_dir / "srun-slurmgen.settings"
+        assert settings.exists()
+        check = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"source {settings}; printf '%s|%s' "
+                '"$COMPUTEMCP_DEPLOYMENT_GENERATION" '
+                '"$COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert check.returncode == 0, check.stderr
+        assert check.stdout == "42|600"
+    finally:
+        _cleanup()
+
+
+def test_slurm_settings_omits_data_activation_keys_when_unset(tmp_path, stubs):
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmnoactivation", container_port
+    )
+    env.pop("COMPUTEMCP_DEPLOYMENT_GENERATION", None)
+    env.pop("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", None)
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        settings = state_dir / "srun-slurmnoactivation.settings"
+        text = settings.read_text()
+        assert "COMPUTEMCP_DEPLOYMENT_GENERATION" not in text
+        assert "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" not in text
+    finally:
+        _cleanup()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "-1"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "abc"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "1; touch /tmp/injected"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", "1000000000000"),
+        ("COMPUTEMCP_DEPLOYMENT_GENERATION", ""),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "0"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "3601"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "abc"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "1; touch /tmp/injected"),
+        ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", ""),
+    ],
+)
+def test_slurm_settings_rejects_unsafe_data_activation_values(
+    tmp_path, stubs, variable, value
+):
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmbadactivation", container_port
+    )
+    env[variable] = value
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        assert "Invalid COMPUTEMCP_" in result.stderr
+        assert not (state_dir / "srun-slurmbadactivation.settings").exists()
+    finally:
+        _cleanup()
+
+
+def test_prepare_defers_docker_container_creation_for_data_jobs(tmp_path, stubs):
+    """A data-enabled prepare builds the image but never creates the container."""
+    container_port = _free_port()
+    workdir, _storage, state_dir, env = _slurm_env(
+        tmp_path, stubs, "slurmdefer", container_port
+    )
+    env["COMPUTEMCP_DEFER_DOCKER_CONTAINER"] = "1"
+    docker_log = workdir / "docker.log"
+    docker_state = workdir / "dockerstate"
+    try:
+        result = _raw_run_provision(env, workdir, "prepare")
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        assert (state_dir / "srun-slurmdefer.settings").exists()
+        log = docker_log.read_text(encoding="utf-8")
+        assert "docker build --build-arg" in log, log
+        assert "\ndocker create" not in log and not log.startswith("docker create"), log
+        assert not list(docker_state.glob("ctr-*")), list(docker_state.iterdir())
+    finally:
+        _cleanup()
 
 
 # --- Build location: login vs compute node ---------------------------------
@@ -6456,6 +6559,8 @@ def test_slurm_ops_helper_is_python38_compatible_and_fixed_interface():
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     ]
     assert "EXEC" not in payload["operations"]
 
@@ -8747,3 +8852,304 @@ def test_install_authorized_key_replaces_regular_file_and_backs_up(tmp_path):
     assert sorted(path.name for path in ssh_dir.iterdir()) == sorted(
         ["authorized_keys", backups[0].name]
     )
+
+
+def _write_v2_defer_apptainer_stub(app_bin: Path, app_log: Path) -> None:
+    app_bin.mkdir(parents=True, exist_ok=True)
+    apptainer = app_bin / "apptainer"
+    apptainer.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            printf 'apptainer %s\\n' "$*" >> {app_log}
+            case "$1" in
+              --version) echo "apptainer version 1.6.1"; exit 0 ;;
+              build)
+                SANDBOX_DIR=""
+                shift
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    --sandbox) SANDBOX_DIR="$2"; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                [ -n "$SANDBOX_DIR" ]
+                mkdir -p "$SANDBOX_DIR/usr/bin" "$SANDBOX_DIR/usr/sbin" \\
+                    "$SANDBOX_DIR/usr/lib/openssh" "$SANDBOX_DIR/etc/dropbear" \\
+                    "$SANDBOX_DIR/.singularity.d"
+                for rel in usr/bin/fakeroot usr/sbin/dropbear usr/lib/openssh/sftp-server; do
+                  printf '#!/bin/sh\\nexit 0\\n' > "$SANDBOX_DIR/$rel"
+                  chmod 755 "$SANDBOX_DIR/$rel"
+                done
+                printf 'not-a-real-key\\n' > "$SANDBOX_DIR/etc/dropbear/dropbear_ed25519_host_key"
+                printf 'root:x:0:0:root:/root:/bin/bash\\nubuntu:x:1000:1000:ubuntu:/home/ubuntu:/bin/bash\\n' > "$SANDBOX_DIR/etc/passwd"
+                printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
+                printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
+                printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                exit 0 ;;
+              exec) echo 1000; exit 0 ;;
+              instance) exit 0 ;;
+              *) exit 0 ;;
+            esac
+            """
+        ),
+        encoding="utf-8",
+    )
+    apptainer.chmod(0o755)
+
+
+def test_headless_data_prepare_defers_apptainer_writable_mutation(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Login prepare of a queued headless data job must not contend for the
+    writable sandbox lock; it verifies the template only and leaves writable
+    and home trees for the compute node after the activation gate."""
+    system = "v2defer"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2defer-base"
+    )
+    generation = "e" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / "alpaka"
+        / "sandbox"
+    )
+    home_base = tmp_path / "v2defer-homes"
+    app_bin = tmp_path / "v2defer-apptainer"
+    app_log = tmp_path / "apptainer.log"
+    _write_v2_defer_apptainer_stub(app_bin, app_log)
+    payload = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "alpaka",
+            "COMPUTEMCP_HOME_BASE": str(home_base),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_RUN_PAYLOAD": payload,
+            "COMPUTEMCP_LOCK_WAIT_SECONDS": "1",
+            "PATH": str(app_bin) + os.pathsep + env["PATH"],
+        }
+    )
+    baseline = _run_provision(env, workdir, "prepare", "v2defer-base")
+    assert baseline.returncode == 0, baseline.stderr
+    assert (sandbox / "etc/passwd").is_file()
+    assert (writable / "etc/passwd").is_file()
+    snapshot = {
+        rel: (writable / rel).read_bytes()
+        for rel in (
+            "etc/passwd",
+            "usr/local/bin/computemcp-ubuntu-shell",
+            ".singularity.d/startscript",
+        )
+        if (writable / rel).exists()
+    }
+    assert snapshot, list(writable.rglob("*"))
+    log_before = app_log.read_text(encoding="utf-8")
+    fresh_home = home_base / "agents" / "alpaka" / "deferred-fresh"
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deferred_env = dict(env)
+        deferred_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-deferred",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-fresh",
+                "COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1",
+            }
+        )
+        deferred = _run_provision(
+            deferred_env, workdir, "prepare", "v2defer-deferred"
+        )
+        assert deferred.returncode == 0, deferred.stderr
+        settings = _job_dir(storage, system, "v2defer-deferred") / (
+            f"srun-{system}.settings"
+        )
+        assert settings.is_file()
+        assert not fresh_home.exists(), list(home_base.rglob("*"))
+        assert {
+            rel: (writable / rel).read_bytes() for rel in snapshot
+        } == snapshot
+        assert app_log.read_text(encoding="utf-8") == log_before
+
+        refused_env = dict(env)
+        refused_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-refused",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-fresh",
+            }
+        )
+        refused = _run_provision(
+            refused_env, workdir, "prepare", "v2defer-refused"
+        )
+
+        interactive_env = dict(env)
+        interactive_env.pop("COMPUTEMCP_RUN_MODE", None)
+        interactive_env.pop("COMPUTEMCP_RUN_PAYLOAD", None)
+        interactive_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-interactive",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-interactive",
+                "COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1",
+            }
+        )
+        interactive = _run_provision(
+            interactive_env, workdir, "prepare", "v2defer-interactive"
+        )
+        assert interactive.returncode == 0, interactive.stderr
+        assert (
+            _job_dir(storage, system, "v2defer-interactive")
+            / f"srun-{system}.settings"
+        ).is_file()
+        interactive_home = (
+            home_base / "agents" / "alpaka" / "deferred-interactive"
+        )
+        assert not interactive_home.exists(), list(home_base.rglob("*"))
+        assert {
+            rel: (writable / rel).read_bytes() for rel in snapshot
+        } == snapshot
+
+        interactive_refused_env = dict(env)
+        interactive_refused_env.pop("COMPUTEMCP_RUN_MODE", None)
+        interactive_refused_env.pop("COMPUTEMCP_RUN_PAYLOAD", None)
+        interactive_refused_env.update(
+            {
+                "COMPUTEMCP_JOB_ID": "v2defer-interactive-refused",
+                "COMPUTEMCP_CLEAN_HOME": "deferred-interactive",
+            }
+        )
+        interactive_refused = _run_provision(
+            interactive_refused_env,
+            workdir,
+            "prepare",
+            "v2defer-interactive-refused",
+        )
+    assert refused.returncode == 75, (refused.returncode, refused.stderr)
+    assert "Writable sandbox" in refused.stderr and "busy" in refused.stderr
+    assert not fresh_home.exists(), list(home_base.rglob("*"))
+    assert interactive_refused.returncode == 75, (
+        interactive_refused.returncode,
+        interactive_refused.stderr,
+    )
+    assert (
+        "Writable sandbox" in interactive_refused.stderr
+        and "busy" in interactive_refused.stderr
+    )
+    assert not interactive_home.exists(), list(home_base.rglob("*"))
+
+
+def test_interactive_data_prepare_without_template_defers_home_mutation(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A deferred interactive data job with a missing template must not create
+    or mutate HOST_HOME on login; compute-node configure prepares it after the
+    activation gate."""
+    system = "v2deferfresh"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2defer-fresh-login"
+    )
+    generation = "f" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / "alpaka"
+        / "sandbox"
+    )
+    home_base = tmp_path / "v2defer-fresh-homes"
+    app_bin = tmp_path / "v2defer-fresh-apptainer"
+    app_log = tmp_path / "fresh-apptainer.log"
+    _write_v2_defer_apptainer_stub(app_bin, app_log)
+    env.pop("COMPUTEMCP_RUN_MODE", None)
+    env.pop("COMPUTEMCP_RUN_PAYLOAD", None)
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "alpaka",
+            "COMPUTEMCP_HOME_BASE": str(home_base),
+            "COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1",
+            "COMPUTEMCP_LOCK_WAIT_SECONDS": "1",
+            "PATH": str(app_bin) + os.pathsep + env["PATH"],
+        }
+    )
+    writable.parent.mkdir(parents=True, mode=0o700)
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        login = _run_provision(
+            env, workdir, "prepare", "v2defer-fresh-login"
+        )
+    assert login.returncode == 0, login.stderr
+    assert (sandbox / "etc/passwd").is_file()
+    assert (sandbox / "etc/computemcp/runtime-contract").is_file()
+    assert (sandbox / ".singularity.d/startscript").is_file()
+    assert "computemcp-ubuntu-shell" in (
+        sandbox / "etc/passwd"
+    ).read_text(encoding="utf-8")
+    assert not writable.exists()
+    assert not home_base.exists(), list(home_base.rglob("*"))
+
+    compute_env = dict(env)
+    compute_env.pop("COMPUTEMCP_DEFER_APPTAINER_WRITABLE", None)
+    compute_env["COMPUTEMCP_JOB_ID"] = "v2defer-fresh-compute"
+    compute = _run_provision(
+        compute_env, workdir, "prepare", "v2defer-fresh-compute"
+    )
+    assert compute.returncode == 0, compute.stderr
+    assert (writable / "etc/computemcp/runtime-contract").is_file()
+    authorized_keys = (
+        home_base / "agents" / "alpaka" / ".ssh" / "authorized_keys"
+    )
+    assert authorized_keys.is_file()
+    assert "ssh-ed25519" in authorized_keys.read_text(encoding="utf-8")

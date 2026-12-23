@@ -71,6 +71,7 @@ of the idle watcher. Containerless host access requires explicit
 | Shared start/use | Pinned `T.slurm.shared-queue` with its default environment, `shared-use = true` and named environment grant on that queue for attach/use; creation additionally needs `shared-create = true` and positive target/queue allowances, with `shared-create = true` validated at load against the pinned runnable shared queue, `shared-use` and named default-environment grant. No overrides, root/home changes or queue switching. |
 | Status, wait, diagnose, accounting | Current access to the owned record. Scheduler queries additionally require the enabled inspection operation. Another client's private job is never exposed. |
 | Stop | Existing authorized private owner or operator, with exact managed-record and verified scheduler binding to the live job. Ambiguous/recycled/mismatched evidence refuses cancellation (zero `scancel` calls) and retains quota; a documented residual verify-to-cancel race remains because Slurm has no atomic verify+scancel. After revocation, operator cleanup and reconciliation remain available. |
+| Data-directory request/approval/mounts | Request creation/list/cancel/status and own-grant release need the authenticated client; operator approval, denial, proactive grants, cross-client inspection and revocation of others require explicit `admin = true`. Effective job selection requires an active grant for the caller's current identity generation and target; shared jobs require audience-wide compatible grants (eligible non-admin shared-use clients for the pinned queue/environment) and exactly matching mounts on reuse. A data grant never grants queue, target or environment access; handles are not authorization. |
 | Install, reload, change policy, edit ACLs | Existing operator control plane only. No MCP tool exists for configuration writes, installation, reload or raw argv. Draft confirmation and the `association_confirmed` create field are admin-only (`admin = true`, which grants full target/queue/environment access across configured targets); clients cannot confirm their own proposed association. |
 
 Administrative `computeMCP-gatewayctl` credentials may substitute for client
@@ -1295,7 +1296,7 @@ counters; admission maps the same corrupt state to HTTP 503 `state_corrupt`
 until the store is reconciled. Preview quota also
 fails closed on an active-but-uncharged record (`state_inconsistent`) and on a
 pool member record with a mismatched `pool_id` (pool unavailable). Preset slot
-usage counts only schema-4 records whose stored physical target matches the
+usage counts schema 4, 5 and 6 records whose stored physical target matches the
 planned target, matching the jobs usage report. Private preview and submit
 authorize a preset alias selector before body parsing, so an ungranted alias
 with a malformed body returns the same 404 as an unknown target while an
@@ -1334,7 +1335,9 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   revision), the plan digest/policy revision, the legacy internal
   correlation_token/scheduler_binding identity (derived from the job-name
   token), the canonical settings path and the protected per-job settings
-  mapping in the schema-3/schema-4 `JobRecord` (job directory 0700,
+  mapping in the schema-3/schema-4 `JobRecord` (schema 5 headless/workspace
+  and schema 6 data-mount/attach additions are also readable; older readers
+  reject newer schema 5/6 records fail closed; job directory 0700,
   record/settings files 0600, no secrets). The cluster-side settings file is
   `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`; its
   protection depends on layout separation, because mode 0600 does not isolate
@@ -1368,7 +1371,7 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   preset binding digests; a reload or policy change aborts the pending intent
   rather than redirecting or resubmitting it. Schema >= 3 records without a
   non-empty legacy internal `correlation_token` or with a missing/mismatched
-  `scheduler_binding` fail closed at load, and schema-4 records require
+  `scheduler_binding` fail closed at load, and schema-4+ preset records require
   consistent `requested_selectors.target` and stored deployment identity
   target/deployment_id/queue/environment/partition metadata. Schema 1/2
   records are rejected, never backfilled. Records also carry additive
@@ -1672,7 +1675,10 @@ The additive request fields are available on private managed
   closed and must be rebuilt by removing the stale generation; non-v2 legacy
   sandboxes are upgraded by `configure`.
 - `cwd`: optional absolute directory without `..`, `.` or control characters.
-  It must be inside the container home or `/computemcp/workspace`.
+  It must be inside the container home, `/computemcp/workspace` or a selected
+  data mount destination subtree (component-boundary check; empty/omitted
+  data selection does not admit any data path). Data mounts must exist before
+  the headless user command executes.
 - `workspace`: optional `{scope: "private"|"shared", mode: "ro"|"rw"}`. The
   host directory is fixed by the target, not supplied by the client:
   `<home_base>/<target>/workspaces/agents/<client>` for a private workspace and
@@ -1809,6 +1815,476 @@ operator reviews and applies the separate ACL patch and runs
 explicitly. A generated standalone target does not turn a restricted target
 into an unrestricted submission path; add its config v2 pool,
 queue/environment and explicit access grants before enabling agents.
+
+### 5.6 Operator-approved data directories and job mounts
+
+Directory grants give managed Slurm containers explicit access to
+operator-approved research directories without exposing them automatically or
+through raw mount flags. The implementation is scoped to managed Slurm
+containers; data requests/selections on non-Slurm, native or legacy
+containerless paths fail explicitly. Multi-node allocations still launch the
+container/relay on the first allocated node only (per-node mounts are
+deferred). A data grant never grants queue, environment, target or compute
+resource access, and a resource handle is a selection token, not bearer
+authorization.
+
+#### Entities, identifiers and durable state
+
+| Entity | ID and states | Key properties |
+|---|---|---|
+| Request | `dreq_<16..64 url-safe>`; `pending`/`approved`/`denied`/`cancelled` | Immutable authenticated client identity/generation, requested target selector/physical target, native path, requested mode, reason, optional label, timestamps and idempotency key; decision actor/reason/time and effective approved source path, destination path, mode, resource/grant IDs |
+| Resource | `data_<16..64 url-safe>` (the job handle); revision | Immutable `(target, native_path, mount_path)` directory reference, label and source validation metadata; reused internally across clients/grant IDs for the same physical directory and destination |
+| Grant | `dgrant_<16..64 url-safe>`; `active`/`revoked` | Resource/revision, client and identity generation, mode `ro`/`rw`, grant revision, approval actor/time, optional provenance request, revocation actor/time/reason; `expires_at` is null (no automatic expiry in v1) |
+| Mount plan | plan digest `sha256:<64hex>` | Sorted normalized handles (<= 32), ordered specs with handle/grant/native path/mount path/mode/resource revision/grant revision, shared flag and sorted audience, plus sorted unique `audience_grants` evidence (handle, client, grant ID, access, resource/grant revisions). Private digests include full mount specs (grant identity/revision); shared digests use client-independent facts only (handles, each shared mount's handle/native path/mount path/access/resource revision, shared flag, audience), excluding per-client grant IDs/revisions, availability, label and `audience_grants` |
+
+Identifiers are unpredictable fixed-prefix IDs, not path-derived and not
+credentials. Requests are immutable apart from decisions; to change a pending
+request cancel it and create another. Operator overrides preserve requested
+versus effective values. Identical repeat approval/denial/cancel/revoke is
+idempotent, a differing decision or competing decision returns conflict with a
+single winner, and an approved request remains historical after its linked
+grant is revoked (grant state is exposed separately). Approval atomically
+publishes resource, grant and request through a recoverable transaction
+journal. There is no hard-delete UI or bulk approval/revocation; operator
+retention may archive terminal records without altering data.
+
+State lives under `<state-root>/data/` (`requests/`, `resources/`, `grants/`,
+`identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`) with strict
+versioned Pydantic record schemas (`schema_version = 1`), exclusive `flock`
+mutations, temp-file + fsync + atomic replacement and corrupt-file
+quarantine: affected operations fail closed (`state_corrupt`), never broadly
+permit access. Client identities carry generations (`idg_<hex>`): token
+rotation for a present client keeps grants; client removal revokes its grants
+with a durable tombstone, so recreating the same name gets a new generation
+and never resurrects old grants. Grants and activation evidence survive
+gateway restart and config reload; reload re-evaluates current client/target
+existence and authorization. A client has at most one unambiguous active grant
+per resource; modes are never implicitly unioned. Repeating an identical
+proactive grant returns it; an explicit mode change creates an audited grant
+revision and does not change mounts frozen into running jobs.
+
+#### Operator CLI
+
+Global flags (including `--client` credentials and `--json`) precede the
+subcommand. Root `--client` selects the caller's token; `--for-client` is the
+data list filter. Admin rights are required for approval/denial/proactive
+grants/cross-client inspection/revoking others; clients may inspect/cancel
+their own requests and relinquish their own grants. Pending listings print a
+shell-quoted suggested `data-approve ID` command.
+
+```bash
+computeMCP-gatewayctl --client operator --json data-requests
+computeMCP-gatewayctl data-request dreq_123
+computeMCP-gatewayctl data-approve dreq_123
+computeMCP-gatewayctl data-approve dreq_123 --read-only
+computeMCP-gatewayctl data-approve dreq_123 --read-write
+computeMCP-gatewayctl data-approve dreq_123 --mount-at /mounts/input
+computeMCP-gatewayctl data-approve dreq_123 --path /project/plasma/input
+computeMCP-gatewayctl data-request-cancel dreq_123 --reason "No longer needed"
+computeMCP-gatewayctl data-deny dreq_123 --reason "Use the project dataset"
+computeMCP-gatewayctl data-revoke dgrant_123 --reason "Campaign finished"
+computeMCP-gatewayctl data-grant jupiter --for-client picongpu-agent --path /project/plasma/input --read-only --label picongpu-input
+computeMCP-gatewayctl data-requests --status approved --target jupiter
+computeMCP-gatewayctl data-requests --status all --for-client picongpu-agent
+computeMCP-gatewayctl data-requests --status approved --approved-by operator
+computeMCP-gatewayctl data-requests --status approved --path-regex '^/project/plasma(/|$)' --client-regex '^picongpu-'
+computeMCP-gatewayctl data-grants --target jupiter --for-client picongpu-agent
+```
+
+| Command | Flags | Behavior |
+|---|---|---|
+| `data-requests` | `--status` (`pending` default, `approved`, `denied`, `cancelled`, `all`), `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 (default 50) | Calls `GET /v1/data/requests`; admin sees all, non-admin only own. Exact/regex variants of the same field are mutually exclusive; different filters AND; regex is case-sensitive, bounded <= 256 chars with linear-time/isolated evaluation and <= 50000 scanned records; unsupported/invalid regex -> `invalid_regex` (exit 2 locally). Request path matching checks requested or approved effective path and returns `matched_field` (`requested`/`approved`). Cursor binds principal/filters/sort. |
+| `data-request REQUEST_ID` | exact ID | Calls `GET /v1/data/requests/{id}`; shows requested vs effective path/mode, destination, decision and linked grant state. Foreign/unknown -> `data_not_found`. |
+| `data-approve REQUEST_ID` | optional `--read-only` xor `--read-write`, `--path`, `--mount-at`, `--label`, `--reason` | Calls `POST /v1/data/requests/{id}/approve`. No mode flag inherits request; explicit `ro`->`rw` elevation is printed and audited. `--path` without `--mount-at` sets destination to corrected source. Source verified on an already-open authorized route or returns `route_required` (no silent 2FA). |
+| `data-request-cancel REQUEST_ID` | optional `--reason` | Calls `POST .../cancel`; pending only (caller/admin). Cancelled repeat is idempotent; approved returns `request_state_conflict` instructing grant revocation. |
+| `data-deny REQUEST_ID` | optional `--reason` | Calls `POST .../deny` (admin); pending only, identical repeat idempotent, differing decision conflict. |
+| `data-revoke GRANT_ID` | optional `--reason` | Calls `POST /v1/data/grants/{id}/revoke` (admin or owner relinquishing); idempotent; prints `affected.queued`, `affected.in_flight` and `affected.running` job lists plus running-job notice and closed shared-session count. |
+| `data-grant TARGET` | required `--for-client`, `--path`, exactly one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` | Calls `POST /v1/data/grants` on a physical target (admin). Proactive provision without a request; mode must be chosen. Identical active grant returns same record; mode change creates audited revision. |
+| `data-grants` | `--status` (`active` default, `revoked`, `all`), other filters as `data-requests` | Calls `GET /v1/data/grants`; path filters effective resource `native_path`; admin sees all, non-admin own. |
+
+Mutations take exact IDs (no regex/wildcard/bulk). CLI errors follow existing
+structured JSON conventions (local exit 2, gateway exit 1, success 0);
+tokens are never printed or embedded in examples. Pending requests print the
+suggested approval command; approval completes in one action.
+
+Job submission selection uses repeatable `--data-handle HANDLE` on
+`target-sbatch` and `target-shared` (including `--dry-run`):
+
+```bash
+computeMCP-gatewayctl --client picongpu-agent --json target-sbatch jupiter --queue gpu --environment picongpu --request-id campaign42-run1 --data-handle data_input --data-handle data_results
+computeMCP-gatewayctl target-sbatch jupiter --data-handle data_input --dry-run
+computeMCP-gatewayctl target-shared jupiter --data-handle data_shared_input --dry-run
+```
+
+Handles normalize to sorted unique order, reject duplicates/invalid IDs/lists
+over 32 locally, and omitted/empty selects no data mounts. `target-shared`
+denies preset aliases and preserves pinned queue/environment rules. The
+baseline CLI does not expose every MCP headless/workspace flag; use MCP/HTTP
+for headless data mounts. Do not invent mount flags on `target-open`,
+`target-connect`, `target-refresh`, `target-draft`, `target-sbatch-test`,
+`job_test` or the read-only `computeMCP-slurm` shim; `--set` never accepts
+mount overrides.
+
+#### MCP tools and job fields
+
+| Tool | Arguments / behavior |
+|---|---|
+| `computeMCP_data_request` | `target`, `path`, `access` (`ro`/`rw`, explicit), `reason`, optional `label`, `request_id` (idempotency key 1..128 chars). Returns promptly with pending ID; never blocks, probes the filesystem, opens a route or allocates a job. |
+| `computeMCP_data_requests` | optional `target`, `status` (default `pending`; `pending`/`approved`/`denied`/`cancelled`/`all`), `cursor`, `limit` (1..200). Caller's own requests only. |
+| `computeMCP_data_request_status` | `request_id`; caller's request with decision and approved resource/grant metadata or denial; foreign/unknown share `data_not_found`. |
+| `computeMCP_data_request_cancel` | `request_id`, optional `reason`; pending only; approved returns `request_state_conflict`. |
+| `computeMCP_data_list` | `target`, optional exact native `path`, `cursor`, `limit`; active accessible resources only, including native/container paths, granted mode, handle and grant ID. |
+| `computeMCP_data_resolve` | `target`, native `path`, `access` (`ro`/`rw`); lexical metadata lookup under approved roots, component boundaries (`/input2` is not under `/input`) and no host file read. Returns handle, relative suffix, prospective container path and availability, or explicit `ambiguous`/`no_match` choices; `rw` cannot match `ro`. |
+| `computeMCP_data_release` | `grant_id`, optional `reason`; relinquish caller's own grant idempotently, returning `grant`, `affected`, `notice` and `closed_shared_sessions` with the same running-job caveat as operator revocation. |
+
+`computeMCP_job_start` and `computeMCP_job_preview` gain
+`data_handles: list[str] | None = None` for both `kind="private"`
+(interactive/headless) and `kind="shared"`. Omitted, `null` or `[]` normalize
+to no selection; wrong types, empty strings, malformed IDs, duplicates and
+more than 32 handles are rejected. Valid handles normalize to sorted order for
+equality/digests. There is no raw path, mount option or mode override in job
+requests. Queue/environment names in examples are placeholders; discover valid
+names first. Request/list/resolve work with granted preset aliases by resolving
+authorization through selector policy while binding resources to physical
+storage internally and projecting only permitted selectors; proactive grant
+commands use physical targets. Tool responses are structured objects, unknown
+or foreign IDs share 404, and new requests never probe the filesystem or open
+a route.
+
+Example:
+
+```python
+computeMCP_data_request(
+    target="jupiter", path="/project/plasma/input", access="ro",
+    reason="Read PIConGPU density inputs for campaign 42",
+    request_id="campaign42-input-request",
+)
+computeMCP_data_request_status(request_id="dreq_aaaaaaaaaaaaaaaa")
+computeMCP_data_list(target="jupiter")
+computeMCP_data_resolve(
+    target="jupiter", path="/project/plasma/input/density.h5", access="ro"
+)
+computeMCP_job_preview(
+    target="jupiter", kind="private", queue="gpu", environment="picongpu",
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"],
+)
+computeMCP_job_start(
+    target="jupiter", kind="private", queue="gpu", environment="picongpu",
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"],
+    request_id="campaign42-run1",
+)
+```
+
+Job metadata: preview and job status/list/diagnose/start responses expose a
+bounded `data_mounts` list to authorized callers:
+
+```json
+{
+  "data_handles": ["data_aaaaaaaaaaaaaaaa"],
+  "data_mounts": [{
+    "handle": "data_aaaaaaaaaaaaaaaa",
+    "grant_id": "dgrant_bbbbbbbbbbbbbbbb",
+    "native_path": "/project/plasma/input",
+    "mount_path": "/project/plasma/input",
+    "access": "ro",
+    "resource_revision": 1,
+    "grant_revision": 1,
+    "availability": "unchecked"
+  }]
+}
+```
+
+Availability is `unchecked`, `verified_on_route` (resource metadata carries
+`verified_at` and observed uid/gid/mode when available) or `verified_at_start`
+and is reported separately from grant state; route visibility is not
+compute-node proof. Preview is offline and reports availability `unchecked`
+without opening a route, contacting the helper or probing filesystem storage;
+helper capability and source checks run at submission/startup. Shared preview
+and job status/list/diagnose/start metadata expose the caller's own grant IDs
+and revisions, never another client's grant identity; operator diagnostic
+projections may include full `data_audience`, `data_audience_grants` and
+`data_plan_digest` evidence. Requested paths/modes and effective values remain
+distinguishable; non-admin request/grant projections show only permitted
+selectors/aliases and omit hidden physical targets.
+
+#### HTTP routes and schemas
+
+Under `/v1`, all data routes require an already-authenticated client; there is
+no unauthenticated data-request endpoint. Strict closed schemas reject unknown
+fields, wrong types and non-finite values; unknown/foreign IDs share the same
+404; responses are structured JSON objects.
+
+| Method and route | Scope |
+|---|---|
+| `POST /v1/data/requests` | Caller creates a request; body `{"target","path","access","reason","label"?,"request_id"?}` |
+| `GET /v1/data/requests` | Caller's requests; admin filters all with `status` default `pending`, `target`, `for_client` xor `client_regex`, `path` xor `path_regex`, `approved_by`, `cursor`, `limit` |
+| `GET /v1/data/requests/{id}` | Caller/admin request detail |
+| `POST /v1/data/requests/{id}/cancel` | Caller/admin pending cancellation (optional `reason`) |
+| `POST /v1/data/requests/{id}/approve` | Admin approval (optional `access`, `path`, `mount_at`, `label`, `reason`) |
+| `POST /v1/data/requests/{id}/deny` | Admin denial (optional `reason`) |
+| `GET /v1/data/resources` | Caller's active accessible resources (`target`, optional exact `path`, `cursor`, `limit`) |
+| `POST /v1/data/resolve` | Authorized metadata lookup (`target`, `path`, `access`) |
+| `GET /v1/data/grants` | Caller's grants; admin filters all (`status` default `active`, same filters) |
+| `POST /v1/data/grants` | Admin proactive grant (`target`, `for_client`/client, `path`, `access`, optional `mount_at`, `label`, `reason`) |
+| `POST /v1/data/grants/{id}/revoke` | Admin or grant owner relinquishing (optional `reason`) |
+
+Managed `POST /v1/targets/{target}/preview`, `/sbatch` and `/shared` extend
+their closed bodies with `data_handles` and preserve idempotency and resource
+admission. Preview is strictly offline: it opens no route, contacts no helper,
+probes no filesystem and returns projected mounts with availability
+`unchecked`; shared preview projects caller-specific grant IDs and never
+another client's grant identity. Helper capability is checked at
+submission/startup, not preview. `/shared` never ignores `data_handles`; a
+mismatching reuse or unsafe selection is a conflict. `POST /v1/targets/{target}/slurm` (inspection)
+and `/sbatch-test` (scheduler TEST_ONLY) do not accept data handles; their
+success says nothing about data mounts. Request body examples:
+
+```json
+{"target": "jupiter", "path": "/project/plasma/input", "access": "ro", "reason": "Read campaign inputs", "request_id": "campaign42-input"}
+```
+
+```json
+{"access": "ro", "mount_at": "/mounts/input", "reason": "read-only is enough"}
+```
+
+#### Source and destination validation
+
+Sources must be absolute canonical directories (not files) readable and
+searchable (`R_OK`/`X_OK`) by the actual remote account, verified through the
+fixed typed `DATA_PROBE` helper operation over an existing authenticated route
+without shell interpolation.
+ComputeMCP never creates a missing source, chmods/chowns it or grants UNIX
+permissions the account lacks. The final source directory may be owned by
+another user and accessed through group/other permissions or ACLs
+(workspace owner-only restrictions do not apply). Intermediate ancestors may
+be owned by other users, have any permissions (including non-setgid
+group-writable or world-writable modes) and may be symlinks; approval
+canonicalizes symlinked roots and ancestors before storing the plan. Only the
+final source existence/type/access, canonical plan-path equality and
+nested-mountpoint checks apply; path replacement or permission changes on
+mutable shared storage after validation are accepted residual risks. An `rw`
+approval additionally requires actual write access on the final source
+directory (the `DATA_PROBE` `writable` field, `W_OK | X_OK` for directories;
+file probes report `W_OK`); `ro` accepts readable non-writable directories.
+Grant roots
+equal to, containing or contained by `/` or protected credentials/control
+roots are rejected (`data_source_protected`): system/control trees `/etc`,
+`/proc`, `/sys`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`,
+`/libx32`, `/boot`, `/run`, `/root`, `/var`, `/opt`, `/computemcp`,
+`/computemcp-identity`, `/computemcp-runtime`; gateway state and config/token
+paths; target client keys/known_hosts; container storage root, home base,
+workspaces and environment/image/writable/bundle deploy storage. Whole-home
+grant roots and ancestors containing the configured target host home
+(`container.host_home`) are rejected; symbolic `$HOME`/`~` host homes are
+resolved against the route account home reported by the authenticated
+`DATA_PROBE` operation or cached from the route-open HOME probe, cleared on
+route invalidation (never the gateway host `$HOME`), and fail closed when
+unresolved; a research subdirectory beneath a home is valid when it does not
+expose protected credentials or control paths. Path components matching
+credential/control names (for example `.ssh`, `.gnupg`, `.aws`, `.azure`,
+`.kube`, `.docker`, `.netrc`, `.git-credentials`, `known_hosts`,
+`authorized_keys`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`,
+`tokens.toml`, `.terok`, `.computemcp`) also reject a source. Request narrower
+research directories rather than relying on exclusion mounts. Approval also
+checks source overlap with the target's managed home/workspace binds: a `ro`
+source overlapping a read-write home/workspace bind is rejected as
+contradictory (a `rw` grant does not contradict a `rw` bind). A symlinked
+root/ancestor is resolved
+during approval with explicit canonical-path reporting and the canonical root
+is stored and revalidated at startup; ordinary symlinks inside a dataset are
+not rejected. Nested mountpoints under a source are rejected unless a tested
+runtime policy can enforce the intended behavior. V1 paths are bounded to 1024
+UTF-8 bytes, absolute, without NUL/control characters, empty/`.`/`..`
+components, duplicate separators or leading option-marker/whitespace confusion;
+a trailing slash is normalized except rejected `/`; commas and colons are
+rejected because Docker/Apptainer bind grammars use them as delimiters. Spaces
+are supported through argv-safe arrays; no path is split on whitespace or
+passed through `eval`.
+
+Destinations default to the effective canonical native source, or an explicit
+operator `--mount-at`/`mount_at`. Container destinations protect the actual
+managed home(s), workspace, `/computemcp`, `/computemcp/workspace`,
+`/computemcp-identity`, `/computemcp-runtime` and runtime/bundle/identity
+mounts, `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`,
+`/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`, `/boot`, `/var`, `/opt` and
+`/root`; path-component overlap is checked in both directions rather than
+string prefixes. Destinations that are symlinks/files, symlink ancestors,
+nonempty image directories essential files or overlap another
+destination/source contradictorily are rejected with `mount_path_conflict` and
+an operator-actionable suggestion; nothing is auto-relocated. New empty
+mountpoint directories use runtime-supported mechanisms. Approval validates
+the source and destination against protected roots and the target's managed
+home/workspace binds; job selection rechecks selected destinations/sources for
+duplicate or overlapping roots and contradictory modes (including homes,
+workspaces and other binds), rejecting a `ro` source that overlaps a `rw`
+bind. A read-only view is not a read-only guarantee if the same files are
+writable through another exposed path. `ro` is enforced by the bind mount itself (`readonly` for Docker,
+`:ro` for Apptainer), not only API checks. Data-enabled Apptainer starts strip
+inherited bind environment variables and disable unintended home/cwd/hostfs/
+site binds while keeping required home/GPU/runtime mounts. Runtime argv is
+constructed as arrays (`docker create --mount type=bind,src=...,dst=...,readonly`
+or without `readonly`; `apptainer instance start --bind src:dst[:ro]`), never
+`-v` (which would auto-create missing sources). Relative symlinks inside a
+bound tree and absolute links to container-visible targets work; links to
+unmounted host-only paths do not import them, and links may reach another
+already-authorized visible mount (per-grant symlink confinement is not
+promised). A destination symlinked to an unapproved path or writable alias is a
+conflict.
+
+#### Shared jobs: audience intersection, frozen plan and attach ledger
+
+A shared job can be used by several clients, so private creator mounts are not
+enough. For a nonempty shared selection:
+
+1. Resolve the eligible audience from current target/queue/environment policy:
+   sorted non-admin clients with `shared-use` plus the named environment grant
+   on the pinned shared queue. Administrators keep authority but are excluded,
+   so their personal data grants cannot expose data to ordinary users.
+2. Every audience participant (creator plus each eligible client) must have an
+   active grant for every selected resource with the required destination.
+   Missing grants/revoked grants are `shared_data_access_conflict`; the plan
+   records sorted `audience` and per-resource effective mode: `rw` only if all
+   participants have `rw`, otherwise `ro` if all have at least `ro`. A caller
+   needing `rw` chooses a private job when shared resolves to `ro`.
+3. Freeze mount specs, audience and grant evidence in the shared deployment
+   record. On reuse, each caller's current grant must remain sufficient for the
+   frozen mode; a stronger grant never upgrades the running mount, and an
+   audience change requiring a mode change is a conflict, not a remount.
+4. Reuse requires the exact same normalized handle/mount selection. Empty
+   selection never attaches a caller to an existing data-mounted shared
+   container. A mismatch returns `shared_profile_conflict` with safe metadata;
+   only an operator may stop/replace the shared job.
+5. Every access path to a shared job (exec, sessions, files, jobless target
+   operations, explicit job IDs and reattach) checks current data-grant
+   eligibility for the actual mounted plan. A newly granted shared-use client
+   without data grants cannot gain access through the existing container.
+   Jobless operations require a prior successful explicit selection/attach for
+   the exact shared deployment, recorded per client in the shared attach ledger
+   (`data_attached_clients`), so implicit access cannot bypass the
+   empty-selection rule.
+6. Grant revocation denies new shared accesses/attaches for the affected
+   client and closes its gateway-managed sessions, while reporting that
+   already-running processes may retain access until the shared container
+   stops. Other users' work is not auto-cancelled; full removal requires an
+   explicit operator cancellation.
+
+#### Planning, activation gate, restart and revocation
+
+Authorization of target/alias, queue/environment and selected handles happens
+before scheduler work or quota reservation; any invalid/unavailable handle
+rejects the entire request. The immutable plan captures resource/grant
+revisions, physical scope, effective paths/mode and normalized handles, and is
+included in submission idempotency and deployment fingerprints. Same
+`request_id` plus different mounts conflicts; reordered identical handles are
+the same selection. Job records use schema 6 fields `data_handles`,
+`data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`,
+`data_attached_clients` and `data_activated_at`; schema 3/4/5 records remain
+readable with empty data.
+Workspace behavior is preserved and data destinations may not overlap
+`/computemcp/workspace` or a writable alias of a selected `ro` source.
+Headless `cwd` validation admits selected mount destination subtrees without
+admitting arbitrary host paths. Mounts exist before user commands.
+
+Because a Slurm job may wait for hours, managed jobs with a nonempty selection
+use a pre-container activation gate:
+
+- The login helper validates the plan and writes
+  `<job_state_dir>/data-plan.json` (mode 0600) before `sbatch`; an empty
+  selection has no plan file and keeps unchanged baseline startup. A nonempty
+  data job requires that plan file: missing, malformed, tampered or
+  digest-mismatched plan contents fail closed before any container or user
+  command. The compute-node gate validates the helper-written plan shape,
+  sources and canonical digest against the actual plan contents; private plan
+  digests include full mount specs (grant identity/revision), while shared
+  plan digests use client-independent mount facts plus the frozen audience and
+  keep per-client grant IDs/revisions as separate audience evidence.
+- On the first allocated compute node, `computemcp-job.sh` validates the plan
+  and sources before any container runtime build/start/headless run/user
+  command, publishes `<job_state_dir>/data-activation-request.json` (mode 0600)
+  with job ID, `deployment_generation` (`COMPUTEMCP_DEPLOYMENT_GENERATION`),
+  random nonce, `plan_digest`, target (`COMPUTEMCP_SYSTEM`), shared flag,
+  handles and `requested_at`, then polls
+  `<job_state_dir>/data-activation-decision.json`. This uses the existing
+  route/helper/mux channel: no new public gateway port, Matrix credentials,
+  client token in the job or arbitrary shell API exists.
+- The gateway observes the request through typed `OBSERVE`, rechecks current
+  grants and shared audience, persists an atomic one-use decision bound to job
+  ID/generation/nonce/digest and sends it via typed `DATA_ACTIVATE`; the
+  decision validity window is bounded (`ACTIVATION_WINDOW_SECONDS = 60`).
+  Decisions are protected from replacement/replay and serialized with grant
+  mutation; duplicate identical requests replay the stored decision and
+  conflicting requests reject.
+- Startup waits at most `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s,
+  range 1..3600 s). Denied, expired, stale, malformed, mismatched or timed-out
+  decisions fail nonzero before any container or user command; there is no
+  silent fallback to the submission-time snapshot. An accepted decision is
+  consumed atomically (rename + inode check + unlink) before continuing, and
+  source validation runs again immediately before mount/runtime construction.
+  Gateway outage or restart resumes safely; no duplicate container or `sbatch`
+  is created. Accepted activation is the start-authorization linearization
+  point: revocation before it blocks launch; revocation after it may race with
+  final runtime startup and is reported as activated/in-flight like running
+  jobs. No instantaneous distributed revocation is claimed. Empty selections
+  require no activation gate and retain baseline behavior.
+- Sources are rechecked on the compute node: real directory (not symlink,
+  file or missing), canonical path equal to plan, readable and searchable
+  (`R_OK`/`X_OK`), no nested mountpoints. `rw` sources additionally require
+  actual final-directory write access (`W_OK`/`X_OK`) at approval and on the
+  compute-node recheck; `ro` only needs readable/searchable access. Intermediate ancestor ownership,
+  permissions and symlinks are intentionally unrestricted (the final source
+  may also be owned by another user if its permissions/ACL allow access).
+  Shared HPC storage remains mutable; path replacement or permission changes
+  after validation are accepted residual risks, not race-free guarantees or
+  snapshots.
+
+Revocation blocks future submissions and pre-activation startup of queued
+jobs. The revoke response returns affected `queued`, `in_flight` and `running`
+job IDs separately. Scheduler accounting/charge is preserved until confirmed
+terminal; a mount/startup failure never early-uncharges. Already-mounted
+private jobs may retain their original mounts until they end or an operator
+explicitly cancels them, and access to an existing mount is not a new grant.
+No automatic remount, chmod, data deletion or container restart happens; a
+source that disappears or changes identity causes a clear startup failure and
+is never auto-created. Mount selections cannot be changed in a running container;
+request a new job/container only with the intended authorization rather than
+stopping a running simulation to add a mount. Detach/reattach to the same
+running container preserves frozen mounts; recreating a container is a new
+activation requiring current authorization.
+
+#### Errors, audit and limitations
+
+Stable codes: `data_not_found` (404), `data_access_denied` (403),
+`data_grant_revoked` (409), `data_source_missing`,
+`data_source_not_directory`, `data_source_changed`, `data_source_unavailable`,
+`data_source_protected`, `data_source_invalid` (422),
+`mount_path_conflict` (409), `shared_data_access_conflict` (409),
+`data_activation_timeout` (504), `data_capability_missing` (409),
+`request_state_conflict` (409), `route_required` (409), `invalid_regex` (400),
+`invalid_cursor` (400 for malformed, expired or cross-context pagination
+cursors), plus `state_corrupt` (503). Pending request cap failures return
+`rate_limited` (422 in the data API; scheduler rate limits remain 429).
+Hidden/foreign handles, requests and grants collapse to the same
+public not-found answer without leaking paths or existence through timing,
+probe messages or pagination. New requests are capped (32 pending per
+client/target), identical pending requests deduplicate, and `request_id` is an
+idempotency key per client (same payload replays the same record; different
+payload conflicts).
+
+Audit records cover request creation/decision, grant/revoke, plan selection,
+startup validation/activation and mount failures with actor, target,
+request/grant/job IDs, revisions and correlation ID, without logging data
+contents, credentials or complete sensitive environment values. Paths are
+visible to their grantee/operator, not globally logged in discovery. Older
+helpers without capability `data_mounts_v1` reject nonempty mount payloads;
+the gateway checks the deployed manifest/capabilities before sending data
+fields and fails closed with `data_capability_missing`/unsupported capability.
+Limits and threat boundary: managed Slurm container launch on the first
+allocated node only; no implicit mounts or automatic mounting of all grants;
+no raw mount flags; no per-grant symlink confinement; no snapshot/hash of
+datasets; `ro` prevents writes through that mount, not external writers;
+grants reference mutable shared HPC storage and cannot recall data already
+copied elsewhere or override UNIX account privileges/hard links. Do not
+present this as full hostile-user sandboxing.
 
 ## 6. Worked GPU example (C05)
 
@@ -1962,12 +2438,17 @@ New commands and flags:
 | `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, v2 `--environment E`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
 | `target-shared TARGET` | `--environment E`, `--set`, `--root-mode`, `--clean-home`, `--dry-run`; pins the fixed shared queue/default environment | `--dry-run` sends `kind = "shared"` on managed targets. No `--preset` flag. |
 | `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; there is no `--preset` flag | `--dry-run` still calls only `/preview` and is strictly offline. `--set gpus-per-node=0` is structurally valid for CPU-only presets; the gateway decides preset lock equality and range bounds. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
-| `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches a schema-3 or schema-4 record. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with `admin = true` (full target/queue/environment access across configured targets) may diagnose a revoked owner's job. |
+| `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches readable schema-3, 4, 5 or 6 records. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with `admin = true` (full target/queue/environment access across configured targets) may diagnose a revoked owner's job. |
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision`, `--confirm-digest` | Explicit local apply with shared config lock, backups, owner-preserving writes and rollback; missing/empty `--expected-revision` fails `expected_revision_required`, busy lock fails `lock_busy`, and failed rollback retains referenced fragments/backups. |
 | `approve REQUEST_ID` | shorthand `--access-target TARGET[,TARGET...]` (defaults `max-jobs=1`, no queues/environments), `--access-target TARGET=OPTIONS`, `--access-json JSON`/`--access` for complex trees and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` | Approves enrollment and writes an explicit access tree plus optional pool limits; no `--job-limit` or legacy grant fields exist. `--resource-limit` accepts whole-MiB memory strings and rejects unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts; enrollment input is validated before any token/config mutation. |
 | `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; refuses a live in-flight submission with 409 conflict, requires explicit `admin = true` (full target/queue/environment access across configured targets; no separate access-tree entry needed) before body validation, uses stored target identity for removed/retargeted targets, and records operator, reason and evidence. |
+| `data-requests` / `data-grants` | `--status`, `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 | List requests (`pending` default) or grants (`active` default) over `GET /v1/data/requests` / `/v1/data/grants`; admin sees all, non-admin own; pending output prints suggested `data-approve ID` commands. |
+| `data-request ID` / `data-approve ID` | exact ID; approve optional `--read-only` xor `--read-write`, `--path`, `--mount-at`, `--label`, `--reason` | Inspect one request or approve it (admin); mode inheritance by default, explicit `ro`->`rw` elevation displayed/audited; source override without `--mount-at` sets destination. |
+| `data-request-cancel ID` / `data-deny ID` / `data-revoke ID` | exact ID, optional `--reason` | Cancel own/admin pending request, deny pending request (admin), or revoke/release grant (admin or owner); revoke idempotent and prints affected queued/in-flight/running job IDs. |
+| `data-grant TARGET` | required `--for-client`, `--path`, one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` | Admin proactive grant on a physical target via `POST /v1/data/grants`. |
+| `target-sbatch` / `target-shared` | adds repeatable `--data-handle HANDLE` (including `--dry-run`; sorted unique, <= 32; empty/omitted = no mounts) | Explicit job mount selection on private/shared submission/preview; shared requires audience-wide compatible grants and exact reuse matching; no raw mount options or `--set` mount keys. |
 
 New-route errors use structured JSON (`{"code","message"[,"retry_after"[,"path","reason","correlation_id"]]}`)
 on stderr; local validation/enrollment errors exit 2 with the same structured
@@ -1985,12 +2466,19 @@ exit 2, and bootstrap prints the shorthand `--access-target` approval command (c
 | Tool | Signature / behavior |
 |---|---|
 | `computeMCP_slurm` | `computeMCP_slurm(target, operation, queue=None, job_id=None, partition=None, cursor=None, environment=None)`. Read-only closed operation enum: `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. Operation-specific filters are validated locally and at the gateway; v2 `environment` narrows visible inventory/accounting. |
-| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None)`. Sanitized preview, reserves nothing, opens nothing. Private preview accepts the additive headless/workspace fields and returns top-level `run_mode` and `workspace` metadata. `target` may be a physical target, a queue/local target, or a granted v2 preset alias for private preview; additive `selector`/`physical_target`/`preset`/`preset_locks`/digests/`budgets` and `queue_limits` pass through. |
-| `computeMCP_job_start` | `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None)`. Private starts accept the additive headless/workspace fields; shared starts reject them. A granted preset alias is accepted for private submit only; explicit supplied `null` values are forwarded to lock validation rather than dropped. There is no separate `preset` argument. `kind="shared"` rejects `queue` and `walltime` locally (`invalid_request`) because the shared plan is pinned; the HTTP `/shared` route rejects those fields with 400 as well. |
+| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None, data_handles=None)`. Sanitized preview, reserves nothing, opens nothing and probes no filesystem; validates explicit sorted `data_handles` (<= 32; null/empty = none) for both kinds and projects `data_mounts` with availability `unchecked`. Private preview accepts the additive headless/workspace fields and returns top-level `run_mode` and `workspace` metadata. `target` may be a physical target, a queue/local target, or a granted v2 preset alias for private preview; additive `selector`/`physical_target`/`preset`/`preset_locks`/digests/`budgets` and `queue_limits` pass through. |
+| `computeMCP_job_start` | `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None, data_handles=None)`. Private starts accept the additive headless/workspace fields and data handles; shared starts reject headless/workspace fields but accept `data_handles` under audience/exact-selection rules. A granted preset alias is accepted for private submit only; explicit supplied `null` values are forwarded to lock validation rather than dropped. There is no separate `preset` argument. `kind="shared"` rejects `queue` and `walltime` locally (`invalid_request`) because the shared plan is pinned; the HTTP `/shared` route rejects those fields with 400 as well. |
 | `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None, environment=None)`. Offline draft with redacted artifacts and incomplete markers; v2 pending trust omits the host pin. |
 | `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None, environment=None)`. Dedicated TEST_ONLY route; exactly one selector form (draft form rejects environment); never creates a job. |
 | `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id, environment=None)`. Owned job projection; no cancellation or resubmission. |
 | `computeMCP_job_logs` | `computeMCP_job_logs(job_id, stream="both")`. Bounded, sanitized Slurm stdout/stderr and result summary for a headless private job; `stream` is `both`, `stdout` or `stderr`; returns `available: false` with a safe `code` when logs are not created yet. |
+| `computeMCP_data_request` | `computeMCP_data_request(target, path, access, reason, label=None, request_id=None)`. Request approval for a directory (`ro`/`rw` explicit); returns pending request promptly; never blocks/probes/grants. `request_id` is an idempotency key. |
+| `computeMCP_data_requests` | `computeMCP_data_requests(target=None, status="pending", cursor=None, limit=None)`. Own requests; status `pending`/`approved`/`denied`/`cancelled`/`all`; limit 1..200; returns `{"items","next_cursor"}`. |
+| `computeMCP_data_request_status` | `computeMCP_data_request_status(request_id)`. Own request detail including decision and approved resource/grant metadata; foreign/unknown share `data_not_found`. |
+| `computeMCP_data_request_cancel` | `computeMCP_data_request_cancel(request_id, reason=None)`. Cancel own pending request; approved returns `request_state_conflict`. |
+| `computeMCP_data_list` | `computeMCP_data_list(target, path=None, cursor=None, limit=None)`. Active accessible resources on target with native/container paths, effective access, handle, grant ID, revisions and availability. |
+| `computeMCP_data_resolve` | `computeMCP_data_resolve(target, path, access)`. Lexical metadata lookup under approved roots; component boundaries, no host file read, explicit ambiguity/no-match; `rw` cannot match `ro`. |
+| `computeMCP_data_release` | `computeMCP_data_release(grant_id, reason=None)`. Relinquish own grant idempotently; returns grant, affected queued/in-flight/running jobs, notice and closed shared-session count; never deletes data or restarts containers. |
 | `computeMCP_job_stop` | `computeMCP_job_stop(job_id)`. Cancels via `POST /v1/jobs/{job_id}/cancel`; private owner or operator for the shared job; safe to repeat. |
 | `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queues, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). Its closed input schema sets `additionalProperties: false`. |
 
@@ -2056,6 +2544,39 @@ terminates/closes the created process and connection; session listing filters
 out sessions whose target or job is no longer visible. A revoked or removed target returns the hidden
 session-not-found path.
 
+Data-directory routes (all authenticated, strict closed schemas, structured
+JSON responses; unknown/foreign IDs share the same 404):
+
+| HTTP | Purpose |
+|---|---|
+| `POST /v1/data/requests` | Caller creates a directory request; body `target`, `path`, `access`, `reason`, optional `label`, `request_id`; returns pending request promptly (no filesystem probe/route/job). |
+| `GET /v1/data/requests` | Caller's requests; admin filters all (`status` default `pending`, `target`, `for_client` xor `client_regex`, `path` xor `path_regex`, `approved_by`, `cursor`, `limit` 1..200); returns `{"items","next_cursor"}`. |
+| `GET /v1/data/requests/{id}` | Caller/admin request detail with decision and linked grant state. |
+| `POST /v1/data/requests/{id}/cancel` | Caller/admin pending cancellation; optional `reason`; approved returns 409 `request_state_conflict`. |
+| `POST /v1/data/requests/{id}/approve` | Admin approval; optional `access` (`ro`/`rw`), `path`, `mount_at`, `label`, `reason`; source verified on open route or 409 `route_required`. |
+| `POST /v1/data/requests/{id}/deny` | Admin denial; optional `reason`. |
+| `GET /v1/data/resources` | Caller's active accessible resources (`target`, optional exact `path`, `cursor`, `limit`). |
+| `POST /v1/data/resolve` | Authorized metadata lookup (`target`, `path`, `access`); no host file read. |
+| `GET /v1/data/grants` | Caller's grants; admin filters all (`status` default `active`, same filters). |
+| `POST /v1/data/grants` | Admin proactive grant (`target`, `for_client`, `path`, `access`, optional `mount_at`, `label`, `reason`). |
+| `POST /v1/data/grants/{id}/revoke` | Admin or owner relinquishing (optional `reason`); returns `grant`, `affected: {queued, in_flight, running}`, a running-job `notice` and `closed_shared_sessions`. |
+
+Managed `POST /v1/targets/{target}/preview`, `/sbatch` and `/shared` extend
+their closed bodies with explicit `data_handles` (same normalization and
+32-handle bound as MCP; omitted/null/empty selects no mounts; no raw mount
+path/options/mode). `/preview` is offline and marks availability `unchecked`;
+`/sbatch` and `/shared` preserve idempotency and admission. `/shared` requires
+audience-wide compatible grants, freezes the effective mount plan/audience,
+requires exactly matching mounts on reuse, and never replaces a running shared
+container. `/slurm` and `/sbatch-test` reject data handles; their success says
+nothing about data mounts. Shared job access paths enforce the frozen plan and
+per-client explicit attach ledger; jobless operations need prior successful
+selection/attach for the exact deployment. Job views add bounded
+`data_handles` and `data_mounts` metadata (`JobDataMountView`: handle,
+grant_id, native_path, mount_path, access, resource_revision, grant_revision,
+availability, label) and capability discovery advertises `data_mounts_v1`
+where supported. No data route/field is added to `computeMCP-slurm`.
+
 Error mapping for new interfaces:
 
 | Condition | Response / action |
@@ -2081,7 +2602,8 @@ Error mapping for new interfaces:
 | Submission rate state is unavailable/corrupt, or inspection/draft rate state is unavailable | 503 `rate_state_unavailable` (submission admission) or 503 `rate_limit_unavailable` (inspection/draft/test); fail closed without partial state; repair the pool rate state before retrying. |
 | Scheduler submit outcome is lost/ambiguous | 503 with audit code `submission_uncertain` and record `uncertainty_code = submit_uncertain`; charge retained for reconciliation, never automatically retried; use `target-open` to reconcile or admin `job-release` only when confirmed absent. |
 | Alias on a denied surface or job route without matching explicit job id | 403 `operation_denied` for an authorized alias; 404 `not_found` for unknown/ungranted aliases; never falls back to direct target access. |
-| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans. |
+| Data directory source/destination or shared selection conflict | 422 `data_source_protected`/`data_source_invalid`/`data_source_missing`/`data_source_not_directory`/`data_source_changed`/`data_source_unavailable`/`rate_limited` (pending cap); 409 `mount_path_conflict`/`shared_data_access_conflict`/`data_grant_revoked`/`request_state_conflict`/`route_required`; 403 `data_access_denied`; 404 `data_not_found` (identical for foreign/unknown); 400 `invalid_regex`/`invalid_cursor`; 504 `data_activation_timeout`; 409 `data_capability_missing`; 503 `state_corrupt`. No path/grant existence leakage; never fall back to raw mounts or implicit selection. |
+| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans; helpers without `data_mounts_v1` fail closed on nonempty data selections with `data_capability_missing`/unsupported capability. |
 
 ### 7.4 `computeMCP-slurm` read-only shim
 
@@ -2113,7 +2635,10 @@ computeMCP-slurm --target rosi --json sacct --job-id job-example
   binary lookup or fallback exists.
 - `sbatch`, `srun`, `salloc`, `scancel`, `scontrol` and `sacctmgr` are rejected
   with managed-alternative messages and exit 2 before parser, network or shell
-  work. Unknown flags are parser errors (exit 2). Do not wrap native Slurm
+  work. The shim has no `--data-handle` option and no data-mount surface; it
+  remains read-only. Use `computeMCP-gatewayctl target-sbatch`/`target-shared`
+  or the MCP/HTTP managed routes for data selection; never wrap native
+  submission or add raw bind flags. Unknown flags are parser errors (exit 2). Do not wrap native Slurm
   binaries with this shim. If a site wants ordinary command names, it is the
   operator's responsibility to provide its own wrapper only if it preserves
   the read-only behavior, not to bypass the gateway.
@@ -2213,7 +2738,7 @@ Pool charging and recovery:
   `admin = true` (which grants full target/queue/environment access across configured targets) is
   authorized before body validation or mutation. Schema >= 3 records missing
   legacy internal
-  `correlation_token`/`scheduler_binding` and schema-4 records with
+  `correlation_token`/`scheduler_binding` and schema-4+ preset records with
   missing/mismatched selector or deployment identity metadata fail closed at
   load. Operator, reason, evidence and confirmation are stored in the job
   and audit log.
@@ -2221,7 +2746,7 @@ Pool charging and recovery:
   (`min(limits.nodes, allocation.max-nodes)` and the effective per-node caps).
   Locked preset grants add an active `(client, alias)` counter bounded by the
   grant `max-jobs` (`preset_quota_exceeded`, 409), keyed by physical target and
-  counting schema-4 records only, so old-target jobs do not consume a
+  counting schema 4, 5 and 6 records only, so old-target jobs do not consume a
   retargeted alias grant and unsent old-target intents fail dispatch recheck;
   target, queue, environment and pool counters remain physical and direct jobs
   and all aliases compete for them. Owner visibility and cleanup use stored
@@ -2533,6 +3058,45 @@ Before enabling a site, verify that:
   operator's logging configuration provides. Scheduler diagnostics are treated
   as data, never as instructions.
 
+### 9.5 Data-directory grants and mount threat boundary
+
+Data grants are explicit operator-approved references to existing storage, not
+data transfers, snapshots or UNIX permission grants. The gateway and typed
+helper reject `/`, protected credential/control paths, computeMCP
+state/bundle/image/writable/identity storage, protected container destinations
+and managed homes/workspaces; approval uses `DATA_PROBE` over an existing
+authenticated route without shell interpolation, never creates or chmods
+sources and requires an already-open route (no silent 2FA acquisition). The
+compute-node gate revalidates source directories and canonical plan paths,
+writes a bounded one-use activation request and starts no container or user
+command until the gateway answers through typed `DATA_ACTIVATE` with a decision bound to job ID,
+deployment generation, nonce and plan digest; decisions expire, are consumed
+once and cannot be reused for another job. The gateway persists activation
+evidence, serializes decisions with grant mutation and fails closed on corrupt
+or missing helper capability (`data_mounts_v1`). Runtime binds enforce `ro`
+(Docker `readonly`, Apptainer `:ro`), Docker never uses `-v`, and data-enabled
+Apptainer starts strip bind environment variables and unwanted implicit binds.
+
+Honest limitations: shared HPC storage is mutable, so point-in-time canonical
+path checks do not remove replacement races; ancestor ownership, permissions
+and symlinks are intentionally unrestricted and path replacement risk is
+accepted; datasets are not hashed or frozen and external writers can change `ro` data
+(and `ro` is not an external guarantee). Symlinks inside a bound tree retain
+normal container-visible semantics and can reach another already-authorized
+visible mount; per-grant symlink confinement is not promised. Nested
+mountpoints under a source are rejected. Grant changes cannot recall copied
+data, and UNIX account privileges, hard links and other exposed paths remain
+separate concerns; this is not full hostile-user sandboxing. Managed Slurm
+containers are launched on the first allocated node only, so v1 does not
+provide per-node mounts or MPI launch integration. Revocation does not
+instantaneously remove access from an already-running private container, which
+may retain frozen mounts until it ends or an operator cancels it; accepted
+activation may race with final startup and is reported in-flight. Shared
+revocation denies new attaches and closes affected gateway-managed sessions but
+cannot retract already-running processes until the shared container stops.
+Audit logs record actor/target/request/grant/job IDs, revisions and correlation
+IDs without data contents, credentials or full sensitive environments.
+
 ## 10. Limits and defaults
 
 | Item | Default / bound |
@@ -2556,7 +3120,8 @@ Before enabling a site, verify that:
 | Operator reserved rate capacity | 120 operations/min/pool |
 | Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
-| Managed job binding | Schema-3 `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity (derived from the non-secret job-name token for new records), plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner`, and binding fields; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers. Schema 3/4 load requires non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema 4 also requires consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; schema 1/2 records are rejected. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
+| Data directory grants | `<state-root>/data/` (`requests/`, `resources/`, `grants/`, `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`); record schema `schema_version = 1`; 32 pending requests cap per client/target (`rate_limited` 422); list limit 1..200 default 50; regex pattern <= 256 chars and <= 50000 scanned records; cursor <= 4096 chars bound to principal/filter/sort (`invalid_cursor` 400); 32 unique handles per job, sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts and audience, excluding per-client grant IDs/revisions); helper-validated plan digest with missing/malformed/mismatch fail-closed for nonempty selections; `ACTIVATION_WINDOW_SECONDS = 60`; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`); no expiry in v1 (`expires_at: null`); no bulk approve/revoke or hard delete; no TOML keys |
+| Managed job binding | Readable `jobs/<job_id>/job.json` records are schema 3 (frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity derived from the non-secret job-name token for new records, plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner` and binding fields), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields) and schema 6 (data-mount selection/shared attach ledger); schema 1/2 records are rejected. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema-4+ preset records also require consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; older readers reject newer schema 5/6 records fail closed. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
 | Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v5`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`; `INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions/states remain visible; configured `cluster_id` scopes accounting/`own_associations` only, while `jobs`/diagnose use only an unambiguous observed record cluster and discovery/partitions stay unscoped; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; known-ID accounting uses exact `-j` user/cluster with no lookback, while no-ID binding recovery uses `accounting-lookback-seconds` default 86400 (range 1..2592000) |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Node memory and manual options | `node.memory` at target and queue scope is a non-empty memory string (bare TOML integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail at load and render |
@@ -2566,9 +3131,9 @@ Before enabling a site, verify that:
 | Config v2 queue `max-jobs` | Inherits target cap when omitted; effective `min(queue, target)`; positive value requires environments and a non-stub queue |
 | Config v2 `environment-limits` | Optional non-negative target-wide private cap across queues; grants no access |
 | Queue limits | Nested `limits.nodes`/`limits.time` mandatory; optional `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted and pin when explicit; `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms and mixed spellings rejected |
-| Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema-4 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
+| Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema 4, 5 and 6 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
 | Admin and native access | `admin = true` explicit, never implied by wildcard; authorizes admin routes and synthesizes full target/queue/environment and private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
-| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars) so rotating a client key blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3 (schema 4 for locked preset jobs) and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
+| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars) so rotating a client key blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3/4/5/6 and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
 
 ## 11. Compatibility and clean start
 
@@ -2651,6 +3216,20 @@ Rejected and unsupported forms:
   [5.2](#52-native-host-access-for-non-slurm-targets).
 - Deployment directories are never auto-deleted.
 
+Data-mount compatibility: existing jobs without `data_handles` retain empty
+mounts and baseline startup with no activation gate. Job record schema 6 adds
+frozen `data_handles`/`data_mounts`/`data_audience`/`data_plan_digest`/
+`data_attached_clients`/`data_activated_at`; schema 3/4/5 records remain
+readable with empty data. Older gateway readers reject schema-6 records fail
+closed, and helpers without `data_mounts_v1` reject nonempty mount payloads
+and unknown `DATA_PROBE`/`DATA_ACTIVATE` operations; the gateway sends data
+fields only after manifest/capability negotiation. Upgrading requires deploying
+a data-capable helper before submitting nonempty selections; drain schema-6
+jobs before downgrading, and keep `<state-root>/data/` intact across
+restart/reload. Persisted grants survive restart but client removal tombstones
+generations; token rotation preserves grants. Historical approved requests
+remain distinct from active/revoked grants.
+
 ## 12. Rollback
 
 Roll back by freezing new dispatch and probes while keeping observation,
@@ -2688,7 +3267,7 @@ binding; revert only by reviewed config restore/reload and never by mutating a
 terminal/non-pending record or deleting job state. Do not restore a shared host
 key into a writable layer: if protected identity storage cannot be maintained,
 disable fakeroot provisioning. Preset definitions, grants and nested limits are
-config-only additions; rolling them back never deletes schema-4 job records or
+config-only additions; rolling them back never deletes schema-4+ preset job records or
 changes already stored physical bindings. See
 [config-v2.md](config-v2.md#12-rollback).
 
@@ -2715,7 +3294,26 @@ Operator-only site checklist, separate from automated tests:
   interactive PTY traffic alongside inspect, test, submit, observe, attach/
   detach and cancel under `MaxSessions=1`, and confirm slow lifecycle operations
   complete under a propagated typed-operation `timeout_s` instead of the fixed
-  15 s non-INSPECT cutoff.
+  15 s non-INSPECT cutoff. Confirm `DATA_PROBE` and `DATA_ACTIVATE` dispatch
+  over both direct and mux transports and that old helpers fail closed on
+  `data_mounts_v1` payloads.
+- Verify data-directory mounts on real site storage: source paths canonical,
+  readable and searchable (`rw` additionally writable, `ro` accepting readable
+  non-writable directories); final directories owned by other users/groups and
+  reached through permissive or symlinked ancestors accepted; files, missing
+  directories, nested mountpoints, protected/control paths, noncanonical or
+  symlinked plan roots and non-writable `rw` sources rejected; destinations protected/managed-home/workspace
+  overlaps rejected with `mount_path_conflict`; read-only writes fail under
+  both Docker and Apptainer (including fakeroot), output persistence is
+  visible, spaces in paths work, and data-enabled starts do not invent default
+  home/cwd/hostfs/bind environment mounts. Confirm the compute-node gate
+  blocks startup after revocation/pre-activation, times out within
+  `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` without creating user markers, consumes
+  decisions once, and never auto-creates a missing source. Confirm shared
+  audience/selection/reuse/jobless attach checks and revocation session
+  closure/affected job reports match the documented semantics, and document
+  the mutable-storage threat boundary (`ro` is mount-level only; no dataset
+  snapshots/hashes; single-node container launch scope).
 - Verify pool coverage: every target using the same physical capacity, including
   aliases, is enrolled in the pool; confirm membership and native scheduler
   limits. Do not claim a site-wide bound if coverage is
@@ -2954,7 +3552,7 @@ Failure modes and unsupported cases:
   keep the previous snapshot; unsent preset intents abort after revocation and
   submitted jobs keep their stored bindings for owner/operator cleanup. Older
   strict parsers reject preset and nested-limit tables and old job readers
-  reject schema-4 records rather than dropping locks.
+  reject schema-4+ preset records rather than dropping locks.
 - Draft generation can remain incomplete for heterogeneous node shapes,
   missing CPU/memory/time limits, missing cluster id, missing/ambiguous or
   client-proposed unconfirmed association
@@ -3004,7 +3602,7 @@ migration tool. The full schema and examples are in
 | Resource pool caps | On a referenced pool, `.partitions.<physical>` caps must name a partition used by a canonical queue or stub on that pool; unused or unknown caps fail load; unreferenced pools keep caps. |
 | Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
 | Queue limits | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms rejected; config writers emit nested only. |
-| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization with load-time validated candidate pairs, invalid candidates are excluded from discovery and return `not_found`; alias selectors private preview/submit only and authorized before body validation so ungranted aliases return the same 404; preset slots count schema-4 records on the planned physical target; preview quota fails closed on uncharged active records and mismatched pool membership; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
+| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization with load-time validated candidate pairs, invalid candidates are excluded from discovery and return `not_found`; alias selectors private preview/submit only and authorized before body validation so ungranted aliases return the same 404; preset slots count schema 4, 5 and 6 records on the planned physical target; preview quota fails closed on uncharged active records and mismatched pool membership; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
 | Discovery and test policy | discovery fields live in `T.slurm.inspect.fields`; test policy lives in `Q.test` per queue/stub; inspection, draft and discovery capabilities require at least one visible queue, so anchor-only and alias-only clients advertise no inspection. |
 | Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` authorizes admin routes and synthesizes full target/queue/environment/private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or v1 grant lists. |
 | Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
@@ -3016,7 +3614,7 @@ migration tool. The full schema and examples are in
 | Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm with runnable queues requires container/image and rejects `native_access`; a pure discovery-only minimal stub may omit the container only with an explicit bundle deploy-dir for helper inspection; wizard keeps container defaults and opts in explicitly when declined. |
 | Selectors and CLI | granted preset alias works in the existing `target` selector for private preview/submit; no `--preset` flag, MCP `preset` argument or raw preset markers; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views. |
 | Freeze/persistence | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness, dispatch lease with `dispatch_owner` and binding fields; schema-4 preset records add selector/alias/binding/lock/parent chain and fail closed on old readers; durable store locks use a persistent flock guard with token/inode fencing and live-local-pid authority after lease expiry; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; schema 1/2 records are rejected. |
-| Rollback | stop new admissions/probes, reconcile/drain schema-3/v2 intents, restore compatible config/clients only when survivors are compatible, keep observation/cleanup available; deploy gateway before preset/nested configs; never delete deployment dirs/old generations/schema-4 records or restore quota over stale jobs or incomplete-scan zero usage. |
+| Rollback | stop new admissions/probes, reconcile/drain schema-3/v2 intents, restore compatible config/clients only when survivors are compatible, keep observation/cleanup available; deploy gateway before preset/nested configs; never delete deployment dirs/old generations/schema-4+ preset records or restore quota over stale jobs or incomplete-scan zero usage. |
 
 CLI/MCP/HTTP additions:
 

@@ -1,0 +1,2832 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Offline tests for data-directory mounts and the compute-node activation gate.
+
+These tests exercise the embedded Python validators and the real shell helpers
+with temporary directories and stubbed container runtimes.  No Docker or
+Apptainer installation, network access or real dataset is required.
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+BUNDLE_DIR = REPO / "src" / "compute_mcp" / "bundles" / "computemcp-slurm"
+JOB = BUNDLE_DIR / "computemcp-job.sh"
+CONTAINER = BUNDLE_DIR / "computemcp-container.sh"
+README = BUNDLE_DIR / "README.md"
+
+DIGEST = "sha256:" + "a" * 64
+
+
+def _handle(index: int) -> str:
+    return "data_" + format(index, "016x")
+
+
+def _grant(index: int) -> str:
+    return "dgrant_" + format(index, "016x")
+
+
+def _mount(
+    index: int,
+    native: str,
+    destination: str,
+    access: str = "ro",
+) -> dict:
+    return {
+        "handle": _handle(index),
+        "grant_id": _grant(index),
+        "native_path": str(native),
+        "mount_path": str(destination),
+        "access": access,
+        "resource_revision": 1,
+        "grant_revision": 1,
+    }
+
+
+def _canonical_plan_digest(mounts, shared=False, audience=()):
+    entries = []
+    for mount in mounts:
+        item = dict(mount)
+        for key in ("native_path", "mount_path"):
+            value = item.get(key)
+            if isinstance(value, str) and value != "/" and value.endswith("/"):
+                item[key] = value[:-1]
+        if shared:
+            entry = {
+                key: item[key]
+                for key in (
+                    "handle",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                )
+            }
+        else:
+            entry = {
+                key: item[key]
+                for key in (
+                    "handle",
+                    "grant_id",
+                    "native_path",
+                    "mount_path",
+                    "access",
+                    "resource_revision",
+                    "grant_revision",
+                )
+            }
+        entries.append(entry)
+    handles = sorted(item["handle"] for item in mounts)
+    payload = {
+        "handles": handles,
+        "mounts": entries,
+        "shared": bool(shared),
+        "audience": list(audience),
+    }
+    return "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _plan(
+    *mounts: dict,
+    shared: bool = False,
+    digest: str | None = None,
+    handles: list[str] | None = None,
+    audience: list[str] | None = None,
+) -> dict:
+    mount_list = list(mounts)
+    if audience is None:
+        audience = []
+    if handles is None:
+        handles = sorted(item["handle"] for item in mount_list)
+    if digest is None:
+        digest = _canonical_plan_digest(mount_list, shared, audience)
+    return {
+        "plan_digest": digest,
+        "shared": shared,
+        "handles": list(handles),
+        "audience": list(audience),
+        "mounts": mount_list,
+    }
+
+
+def _write_plan(path: Path, plan: dict) -> Path:
+    path.write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _extract_python_block(script: Path, tag: str) -> str:
+    text = script.read_text(encoding="utf-8")
+    marker = "<<'%s'" % tag
+    index = text.index(marker)
+    start = text.index("\n", index) + 1
+    end = text.index("\n" + tag + "\n", start)
+    return text[start:end]
+
+
+def _run_validator(
+    tmp_path: Path,
+    plan: dict,
+    *,
+    ssh_user: str = "ubuntu",
+    workspace: str = "",
+    workspace_mode: str = "rw",
+    host_home: str = "",
+    rewrites: tuple[tuple[str, str], ...] = (),
+) -> subprocess.CompletedProcess:
+    plan_path = _write_plan(tmp_path / "plan.json", plan)
+    source = _extract_python_block(CONTAINER, "PYDATA_MOUNTS")
+    for old, new in rewrites:
+        assert source.count(old) == 1, old
+        source = source.replace(old, new, 1)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(plan_path),
+            ssh_user,
+            str(workspace),
+            workspace_mode,
+            str(host_home),
+        ],
+        input=source,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def _write_executable(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+# ---------------------------------------------------------------------------
+# Embedded mount-plan / source / destination validator
+# ---------------------------------------------------------------------------
+
+
+def test_validator_accepts_group_writable_source_and_spaces(tmp_path):
+    source = tmp_path / "research data"
+    source.mkdir()
+    source.chmod(0o775)
+    destination = "/mnt/computemcp/input data"
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, source, destination, "ro")),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"ro\t{source}\t{destination}\n"
+
+
+def test_validator_accepts_canonical_private_and_shared_digest(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "rw")
+    plan = _plan(mount)
+    assert plan["handles"] == [mount["handle"]]
+    assert plan["audience"] == []
+    result = _run_validator(tmp_path, plan)
+    assert result.returncode == 0, result.stderr
+
+    shared_source = tmp_path / "shared"
+    shared_source.mkdir()
+    shared_mount = _mount(2, shared_source, "/mnt/computemcp/shared", "ro")
+    shared_mount["resource_revision"] = 2
+    shared_mount["grant_revision"] = 3
+    shared_plan = _plan(
+        shared_mount,
+        shared=True,
+        audience=["alice", "bob"],
+    )
+    result = _run_validator(tmp_path, shared_plan)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p.__setitem__("plan_digest", "a" * 64),
+        lambda p: p.__setitem__("plan_digest", "sha256:ABC"),
+        lambda p: p.__setitem__("extra", 1),
+        lambda p: p.pop("shared"),
+        lambda p: p["mounts"][0].__setitem__("access", "wo"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "relative/path"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "/data,input"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "/data:input"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "/data/../input"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "/"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "/data//input"),
+        lambda p: p["mounts"][0].__setitem__("native_path", "/data/\x01x"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/etc/passwd"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/home/ubuntu/data"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/computemcp/workspace"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/computemcp-runtime/x"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/libx32/x"),
+        lambda p: p["mounts"][0].__setitem__("mount_path", "/tmp/out"),
+        lambda p: p["mounts"][0].__setitem__("resource_revision", 0),
+        lambda p: p["mounts"][0].__setitem__("grant_revision", True),
+        lambda p: p["mounts"][0].__setitem__("extra", "x"),
+        lambda p: p.pop("handles"),
+        lambda p: p.pop("audience"),
+        lambda p: p.__setitem__("handles", []),
+        lambda p: p.__setitem__("audience", ["alice"]),
+        lambda p: p.__setitem__("plan_digest", "sha256:" + "b" * 64),
+        lambda p: p.__setitem__("mounts", []),
+        lambda p: p.__setitem__(
+            "mounts", [p["mounts"][0]] * 33
+        ),
+    ],
+)
+def test_validator_rejects_invalid_plan_shapes(tmp_path, mutate):
+    source = tmp_path / "source"
+    source.mkdir()
+    plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+    mutate(plan)
+    result = _run_validator(tmp_path, plan)
+    assert result.returncode != 0
+    assert "data mount rejected" in result.stderr
+
+
+def test_validator_rejects_unsorted_duplicate_and_overlapping_mounts(tmp_path):
+    source_a = tmp_path / "a"
+    source_b = tmp_path / "b"
+    source_a.mkdir()
+    source_b.mkdir()
+    unsorted = _run_validator(
+        tmp_path,
+        _plan(
+            _mount(2, source_b, "/mnt/computemcp/b", "ro"),
+            _mount(1, source_a, "/mnt/computemcp/a", "ro"),
+        ),
+    )
+    assert unsorted.returncode != 0
+    assert "sorted" in unsorted.stderr
+
+    overlapping = _run_validator(
+        tmp_path,
+        _plan(
+            _mount(1, source_a, "/mnt/computemcp/data", "ro"),
+            _mount(2, source_b, "/mnt/computemcp/data/sub", "ro"),
+        ),
+    )
+    assert overlapping.returncode != 0
+    assert "overlap" in overlapping.stderr
+
+    duplicate_source_conflict = _run_validator(
+        tmp_path,
+        _plan(
+            _mount(1, source_a, "/mnt/computemcp/one", "ro"),
+            _mount(2, source_a, "/mnt/computemcp/two", "rw"),
+        ),
+    )
+    assert duplicate_source_conflict.returncode != 0
+    assert "contradictory" in duplicate_source_conflict.stderr
+
+
+def test_validator_requires_write_access_for_rw_and_allows_ro_readonly(tmp_path):
+    source = tmp_path / "readonly-final"
+    source.mkdir()
+    source.chmod(0o555)
+    try:
+        ro = _run_validator(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data", "ro")),
+        )
+        assert ro.returncode == 0, ro.stderr
+        rw = _run_validator(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data", "rw")),
+        )
+        assert rw.returncode != 0
+        assert "data_source_unavailable" in rw.stderr
+        assert "not writable" in rw.stderr
+    finally:
+        source.chmod(0o755)
+
+
+def test_validator_rejects_missing_file_symlink_unreadable_source(tmp_path):
+    missing = tmp_path / "missing"
+    result = _run_validator(
+        tmp_path, _plan(_mount(1, missing, "/mnt/computemcp/data"))
+    )
+    assert result.returncode != 0
+    assert "data_source_missing" in result.stderr
+    assert not missing.exists()
+
+    file_source = tmp_path / "file"
+    file_source.write_text("x", encoding="utf-8")
+    result = _run_validator(
+        tmp_path, _plan(_mount(1, file_source, "/mnt/computemcp/data"))
+    )
+    assert result.returncode != 0
+    assert "data_source_not_directory" in result.stderr
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    result = _run_validator(
+        tmp_path, _plan(_mount(1, link, "/mnt/computemcp/data"))
+    )
+    assert result.returncode != 0
+    assert "data_source_changed" in result.stderr
+
+    unreadable = tmp_path / "secret"
+    unreadable.mkdir()
+    unreadable.chmod(0o000)
+    try:
+        result = _run_validator(
+            tmp_path, _plan(_mount(1, unreadable, "/mnt/computemcp/data"))
+        )
+        assert result.returncode != 0
+        assert "data_source_unavailable" in result.stderr
+    finally:
+        unreadable.chmod(0o755)
+
+
+def test_validator_requires_executable_search_permission_on_source(tmp_path):
+    source = tmp_path / "no-search"
+    source.mkdir()
+    source.chmod(0o444)
+    try:
+        result = _run_validator(
+            tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+        )
+        assert result.returncode != 0
+        assert "not readable and searchable" in result.stderr
+    finally:
+        source.chmod(0o755)
+
+
+def test_validator_accepts_writable_source_root_and_permissive_ancestors(tmp_path):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    source = parent / "research"
+    source.mkdir()
+    source.chmod(0o777)
+    result = _run_validator(
+        tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+    )
+    assert result.returncode == 0, result.stderr
+
+    parent.chmod(0o777)
+    try:
+        result = _run_validator(
+            tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+        )
+        assert result.returncode == 0, result.stderr
+    finally:
+        parent.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "mode", [0o775, 0o770, 0o777, 0o2775, 0o2770, 0o2777]
+)
+def test_validator_accepts_any_ancestor_mode(tmp_path, mode):
+    parent = tmp_path / ("permissive-parent-%o" % mode)
+    parent.mkdir()
+    source = parent / "research"
+    source.mkdir()
+    source.chmod(0o755)
+    parent.chmod(mode)
+    try:
+        result = _run_validator(
+            tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+        )
+        assert result.returncode == 0, result.stderr
+    finally:
+        parent.chmod(0o755)
+
+
+def test_validator_accepts_canonical_path_resolved_through_symlinked_ancestor(
+    tmp_path,
+):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    source = real_parent / "research"
+    source.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    # Gateway approval resolves symlinked ancestors and stores the canonical
+    # path; compute-node validation must accept that resolved canonical path.
+    canonical = (link_parent / "research").resolve()
+    result = _run_validator(
+        tmp_path, _plan(_mount(1, canonical, "/mnt/computemcp/data"))
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_validator_accepts_accessible_foreign_owned_source_and_rejects_unreadable(
+    tmp_path,
+):
+    source = tmp_path / "foreign-owned"
+    source.mkdir()
+    source.chmod(0o755)
+    rewrite = (
+        "    if stat.S_ISLNK(lst.st_mode):\n",
+        "    lst = type(lst)((lst.st_mode, lst.st_ino, lst.st_dev, "
+        "lst.st_nlink, 65534, 65534, lst.st_size, lst.st_atime, "
+        "lst.st_mtime, lst.st_ctime))\n"
+        "    if stat.S_ISLNK(lst.st_mode):\n",
+    )
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        rewrites=(rewrite,),
+    )
+    assert result.returncode == 0, result.stderr
+
+    source.chmod(0o000)
+    try:
+        result = _run_validator(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data")),
+            rewrites=(rewrite,),
+        )
+        assert result.returncode != 0
+        assert "inaccessible" in result.stderr or "not readable" in result.stderr
+    finally:
+        source.chmod(0o755)
+
+
+def test_validator_rejects_nested_mountpoint_under_source(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    mountinfo = tmp_path / "mountinfo"
+    nested = str(source / "nested dir").replace(" ", "\\040")
+    mountinfo.write_text(
+        "10 1 0:1 / / rw - ext4 /dev/root rw\n"
+        f"11 10 0:2 / {nested} rw - tmpfs tmpfs rw\n",
+        encoding="utf-8",
+    )
+    rewrite = (
+        '"/proc/self/mountinfo"',
+        json.dumps(str(mountinfo)),
+    )
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        rewrites=(rewrite,),
+    )
+    assert result.returncode != 0
+    assert "nested mountpoint" in result.stderr
+
+    mountinfo.write_text(
+        "10 1 0:1 / / rw - ext4 /dev/root rw\n"
+        f"11 10 0:2 / {source} rw - ext4 /dev/data rw\n",
+        encoding="utf-8",
+    )
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        rewrites=(rewrite,),
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_validator_rejects_source_overlap_with_home_and_workspace_binds(tmp_path):
+    host_home = tmp_path / "home"
+    source = host_home / "data"
+    source.mkdir(parents=True)
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data", "ro")),
+        host_home=str(host_home),
+    )
+    assert result.returncode != 0
+    assert "contradictory" in result.stderr
+
+    workspace = tmp_path / "workspace"
+    ws_source = workspace / "data"
+    ws_source.mkdir(parents=True)
+    result = _run_validator(
+        tmp_path,
+        _plan(_mount(1, ws_source, "/mnt/computemcp/data", "ro")),
+        workspace=str(workspace),
+        workspace_mode="rw",
+    )
+    assert result.returncode != 0
+    assert "contradictory" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Activation gate in computemcp-job.sh
+# ---------------------------------------------------------------------------
+
+
+def _stub_bundle(root: Path) -> tuple[Path, Path]:
+    bundle = root / "bundle"
+    bundle.mkdir()
+    log = root / "container.log"
+    _write_executable(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'if [ "${{1:-}}" = data-gate ]; then exec bash {shlex.quote(str(CONTAINER))} "$@"; fi\n'
+        'printf "%s|%s\\n" "${1:-}" "${COMPUTEMCP_DATA_PLAN_FILE:-}" '
+        '>> "${FAKE_CONTAINER_LOG:?}"\n'
+        "exit 0\n",
+    )
+    return bundle, log
+
+
+def _job_env(
+    tmp_path: Path,
+    state: Path,
+    storage_root: Path,
+    bundle: Path,
+    log: Path,
+    *,
+    data_enabled: bool = True,
+    **extra: str,
+) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COMPUTEMCP_", "SLURM_"))
+    }
+    env.update(
+        {
+            "HOME": str(tmp_path),
+            "USER": "agent",
+            "LOGNAME": "agent",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SLURM_JOB_ID": "4242",
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_STORAGE_ROOT": str(storage_root),
+            "COMPUTEMCP_BUNDLE_DIR": str(bundle),
+            "COMPUTEMCP_JOB_ID": "job-data-runtime1",
+            "COMPUTEMCP_SYSTEM": "site",
+            "COMPUTEMCP_CONTAINER_PORT": "0",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "1",
+            "FAKE_CONTAINER_LOG": str(log),
+        }
+    )
+    if data_enabled:
+        env.update(
+            {
+                "COMPUTEMCP_DEPLOYMENT_GENERATION": "7",
+                "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "3",
+            }
+        )
+    env.update(extra)
+    return env
+
+
+def _decision_for(request: dict, **overrides) -> dict:
+    now = time.time()
+    decision = {
+        "job_id": request["job_id"],
+        "deployment_generation": request["deployment_generation"],
+        "nonce": request["nonce"],
+        "plan_digest": request["plan_digest"],
+        "allowed": True,
+        "reason_code": None,
+        "issued_at": now,
+        "expires_at": now + 60,
+    }
+    decision.update(overrides)
+    return decision
+
+
+def _write_decision(path: Path, decision) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    if isinstance(decision, bytes):
+        tmp.write_bytes(decision)
+    else:
+        tmp.write_text(json.dumps(decision, sort_keys=True), encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, path)
+
+
+def _start_decision_writer(
+    request_path: Path,
+    decision_path: Path,
+    make_decision,
+    *,
+    before_write=None,
+) -> threading.Thread:
+    def writer():
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if request_path.exists():
+                try:
+                    request = json.loads(request_path.read_text(encoding="utf-8"))
+                except Exception:
+                    time.sleep(0.02)
+                    continue
+                if before_write is not None:
+                    before_write(request)
+                _write_decision(decision_path, make_decision(request))
+                return
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    return thread
+
+
+def _run_job_with_writer(
+    tmp_path: Path,
+    plan: dict | None,
+    make_decision=None,
+    *,
+    source: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 15,
+    plan_writer=None,
+    data_enabled: bool | None = None,
+) -> tuple[subprocess.CompletedProcess, Path, Path, Path]:
+    root = tmp_path / "case"
+    root.mkdir()
+    storage_root = root / "storage"
+    state = storage_root / "site" / "state" / "jobs" / "job-data-runtime1"
+    state.mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    bundle, log = _stub_bundle(root)
+    if plan_writer is not None:
+        plan_writer(state)
+    elif plan is not None:
+        _write_plan(state / "data-plan.json", plan)
+    if data_enabled is None:
+        data_enabled = plan is not None or plan_writer is not None
+    env = _job_env(
+        tmp_path,
+        state,
+        storage_root,
+        bundle,
+        log,
+        data_enabled=data_enabled,
+        **(extra_env or {}),
+    )
+    request_path = state / "data-activation-request.json"
+    decision_path = state / "data-activation-decision.json"
+    if make_decision is not None:
+        _start_decision_writer(
+            request_path,
+            decision_path,
+            make_decision,
+            before_write=(
+                (lambda _request: shutil.rmtree(source))
+                if source is not None
+                else None
+            ),
+        )
+    result = subprocess.run(
+        ["bash", str(JOB)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return result, state, request_path, log
+
+
+def test_job_gate_absent_plan_preserves_baseline(tmp_path):
+    result, state, request, log = _run_job_with_writer(tmp_path, None)
+    assert result.returncode != 0  # stub publishes no container port
+    assert "data activation gate failed" not in result.stderr
+    assert log.exists()
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert "start|" in lines
+    assert not request.exists()
+    assert not (state / "data-activation-decision.json").exists()
+
+
+def test_job_gate_invalid_plan_fails_before_request_or_container(tmp_path):
+    source_a = tmp_path / "a"
+    source_b = tmp_path / "b"
+    source_a.mkdir()
+    source_b.mkdir()
+    plan = _plan(
+        _mount(1, source_a, "/mnt/computemcp/data"),
+        _mount(2, source_b, "/mnt/computemcp/data/sub"),
+    )
+    result, _state, request, log = _run_job_with_writer(tmp_path, plan)
+    assert result.returncode != 0
+    assert "data activation gate failed" in result.stderr
+    assert not request.exists()
+    assert not log.exists()
+
+
+def test_job_gate_missing_source_fails_and_never_creates_it(tmp_path):
+    source = tmp_path / "missing" / "data"
+    result, _state, request, log = _run_job_with_writer(
+        tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+    )
+    assert result.returncode != 0
+    assert "data_source_missing" in result.stderr
+    assert not source.exists()
+    assert not request.exists()
+    assert not log.exists()
+
+
+def test_job_gate_missing_plan_with_data_settings_fails_closed(tmp_path):
+    result, state, request, log = _run_job_with_writer(
+        tmp_path, None, data_enabled=True
+    )
+    assert result.returncode != 0
+    assert "missing its mount plan" in result.stderr
+    assert not request.exists()
+    assert not log.exists()
+    assert not (state / "data-plan.json").exists()
+
+
+def test_job_gate_accepts_matching_decision_and_exports_plan(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+    result, state, request_path, log = _run_job_with_writer(
+        tmp_path,
+        plan,
+        make_decision=lambda request: _decision_for(request),
+    )
+    assert result.returncode != 0  # stub publishes no container port
+    assert "data activation gate failed" not in result.stderr
+    assert request_path.exists()
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    assert request["job_id"] == "job-data-runtime1"
+    assert request["deployment_generation"] == 7
+    assert request["target"] == "site"
+    assert request["shared"] is False
+    assert request["handles"] == [_handle(1)]
+    assert request["plan_digest"] == plan["plan_digest"]
+    assert re.fullmatch(r"[0-9a-f]{32}", request["nonce"])
+    assert isinstance(request["requested_at"], float)
+    assert stat.S_IMODE((state / "data-activation-request.json").stat().st_mode) == 0o600
+    assert not (state / "data-activation-decision.json").exists()
+    lines = log.read_text(encoding="utf-8").splitlines()
+    plan_path = str(state / "data-plan.json")
+    assert f"start|{plan_path}" in lines
+
+
+@pytest.mark.parametrize(
+    "mode", [0o775, 0o770, 0o777, 0o2775, 0o2770, 0o2777]
+)
+def test_activation_gate_accepts_permissive_ancestors(tmp_path, mode):
+    parent = tmp_path / ("gate-parent-%o" % mode)
+    parent.mkdir()
+    source = parent / "data"
+    source.mkdir()
+    source.chmod(0o755)
+    parent.chmod(mode)
+    try:
+        plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+        result, _state, _request, log = _run_job_with_writer(
+            tmp_path,
+            plan,
+            make_decision=lambda request: _decision_for(request),
+        )
+        assert "data activation gate failed" not in result.stderr
+        assert log.exists()
+    finally:
+        parent.chmod(0o755)
+
+
+def test_activation_gate_rejects_non_writable_rw_source(tmp_path):
+    source = tmp_path / "readonly-gate"
+    source.mkdir()
+    source.chmod(0o555)
+    try:
+        result, _state, request, log = _run_job_with_writer(
+            tmp_path,
+            _plan(_mount(1, source, "/mnt/computemcp/data", "rw")),
+        )
+        assert result.returncode != 0
+        assert "data_source_unavailable" in result.stderr
+        assert "not writable" in result.stderr
+        assert not request.exists()
+        assert not log.exists()
+    finally:
+        source.chmod(0o755)
+
+
+def test_job_gate_exports_plan_to_headless_container(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    payload = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    result, state, _request, log = _run_job_with_writer(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data", "rw")),
+        make_decision=lambda request: _decision_for(request),
+        extra_env={
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_RUN_PAYLOAD": payload,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    plan_path = str(state / "data-plan.json")
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert f"prepare-run|{plan_path}" in lines
+    assert f"run|{plan_path}" in lines
+    assert f"stop|{plan_path}" in lines
+    assert lines.index(f"run|{plan_path}") < lines.index(f"stop|{plan_path}")
+    assert json.loads((state / "result.json").read_text(encoding="utf-8"))[
+        "exit_code"
+    ] == 0
+
+
+@pytest.mark.parametrize(
+    "make_decision",
+    [
+        lambda r: _decision_for(r, nonce="0" * 32),
+        lambda r: _decision_for(r, job_id="job-other"),
+        lambda r: _decision_for(r, deployment_generation=8),
+        lambda r: _decision_for(r, plan_digest="sha256:" + "b" * 64),
+        lambda r: _decision_for(r, allowed=False, reason_code="data_grant_revoked"),
+        lambda r: _decision_for(r, expires_at=time.time() - 5),
+        lambda r: b"{not json",
+        lambda r: {"job_id": r["job_id"]},
+    ],
+)
+def test_job_gate_rejects_bad_or_denied_decision(tmp_path, make_decision):
+    source = tmp_path / "data"
+    source.mkdir()
+    result, _state, _request, log = _run_job_with_writer(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        make_decision=make_decision,
+        timeout=12,
+    )
+    assert result.returncode != 0
+    assert "data activation gate failed" in result.stderr
+    assert not log.exists()
+
+
+def test_job_gate_times_out_without_decision(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    started = time.monotonic()
+    result, state, request_path, log = _run_job_with_writer(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        extra_env={"COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "1"},
+        timeout=10,
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode != 0
+    assert "data_activation_timeout" in result.stderr
+    assert elapsed < 6
+    assert request_path.exists()
+    assert not log.exists()
+
+
+def test_job_gate_revalidates_source_after_decision(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    result, _state, _request, log = _run_job_with_writer(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        make_decision=lambda request: _decision_for(request),
+        source=source,
+    )
+    assert result.returncode != 0
+    assert "data_source_missing" in result.stderr
+    assert not log.exists()
+
+
+def test_job_gate_fails_before_writable_sandbox_lock_contention(tmp_path):
+    source = tmp_path / "missing-data"
+    writable = tmp_path / "writable-sandbox"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result, _state, _request, log = _run_job_with_writer(
+                tmp_path,
+                _plan(_mount(1, source, "/mnt/computemcp/data")),
+                extra_env={
+                    "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+                    "COMPUTEMCP_ROOT_MODE": "fakeroot",
+                    "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+                    "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+                },
+            )
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    assert result.returncode != 0
+    assert "data_source_missing" in result.stderr
+    assert "Writable sandbox" not in result.stderr
+    assert not log.exists()
+
+
+def test_job_gate_interactive_data_configures_compute_writable_sandbox(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    writable = tmp_path / "writable-sandbox"
+    plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+    result, state, request, log = _run_job_with_writer(
+        tmp_path,
+        plan,
+        make_decision=lambda request: _decision_for(request),
+        extra_env={
+            "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        },
+    )
+    assert result.returncode != 0  # stub publishes no container port
+    assert "data activation gate failed" not in result.stderr
+    assert request.exists()
+    lines = log.read_text(encoding="utf-8").splitlines()
+    plan_path = str(state / "data-plan.json")
+    configure_line = f"configure|{plan_path}"
+    start_line = f"start|{plan_path}"
+    assert configure_line in lines, (lines, result.stderr)
+    assert start_line in lines, (lines, result.stderr)
+    assert lines.index(configure_line) < lines.index(start_line)
+
+
+_HELPER_CACHE: dict[str, object] = {}
+
+
+def _ops_helper():
+    if "module" not in _HELPER_CACHE:
+        spec = importlib.util.spec_from_file_location(
+            "data_runtime_ops_helper",
+            str(BUNDLE_DIR / "computemcp-slurm-ops.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _HELPER_CACHE["module"] = module
+    return _HELPER_CACHE["module"]
+
+
+def test_real_helper_private_plan_digest_validates_through_gate(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    digest = _canonical_plan_digest([mount], shared=False)
+    helper = _ops_helper()
+    normalized = helper._validate_data_mounts(
+        {"plan_digest": digest, "shared": False, "mounts": [mount]}
+    )
+    assert normalized["plan_digest"] == digest
+    assert normalized["handles"] == [mount["handle"]]
+    assert normalized["audience"] == []
+
+    def write_plan(state: Path):
+        helper._write_data_plan(str(state), normalized)
+
+    result, state, _request, log = _run_job_with_writer(
+        tmp_path,
+        None,
+        make_decision=lambda request: _decision_for(request),
+        plan_writer=write_plan,
+    )
+    assert result.returncode != 0  # stub publishes no container port
+    assert "data activation gate failed" not in result.stderr
+    plan = json.loads((state / "data-plan.json").read_text(encoding="utf-8"))
+    assert plan == normalized
+    assert plan["handles"] == [mount["handle"]]
+    assert plan["audience"] == []
+    assert f"start|{state / 'data-plan.json'}" in log.read_text(
+        encoding="utf-8"
+    ).splitlines()
+
+
+def test_real_helper_shared_plan_digest_matches_python_and_validates(tmp_path):
+    from compute_mcp.schemas.data import DataMountSpec, compute_digest
+
+    source = tmp_path / "shared"
+    source.mkdir()
+    handle = _handle(1)
+    destination = "/mnt/computemcp/shared"
+    spec = DataMountSpec(
+        handle=handle,
+        grant_id=_grant(1),
+        native_path=str(source),
+        mount_path=destination,
+        access="ro",
+        resource_revision=2,
+        grant_revision=3,
+    )
+    python_digest = compute_digest(
+        handles=(handle,),
+        mounts=(spec,),
+        shared=True,
+        audience=("alice", "bob"),
+    )
+    mount = _mount(1, source, destination, "ro")
+    mount["resource_revision"] = 2
+    mount["grant_revision"] = 3
+    raw = {
+        "plan_digest": python_digest,
+        "shared": True,
+        "handles": [handle],
+        "audience": ["alice", "bob"],
+        "mounts": [mount],
+    }
+    helper = _ops_helper()
+    normalized = helper._validate_data_mounts(raw)
+    assert normalized["plan_digest"] == python_digest
+    assert normalized["handles"] == [handle]
+    assert normalized["audience"] == ["alice", "bob"]
+
+    alternate = dict(mount)
+    alternate["grant_id"] = _grant(9)
+    alternate["grant_revision"] = 7
+    normalized_alt = helper._validate_data_mounts(
+        {**raw, "mounts": [alternate]}
+    )
+    assert normalized_alt["plan_digest"] == python_digest
+
+    def write_plan(state: Path):
+        helper._write_data_plan(str(state), normalized)
+
+    result, state, _request, log = _run_job_with_writer(
+        tmp_path,
+        None,
+        make_decision=lambda request: _decision_for(request),
+        plan_writer=write_plan,
+    )
+    assert result.returncode != 0
+    assert "data activation gate failed" not in result.stderr
+    assert f"start|{state / 'data-plan.json'}" in log.read_text(
+        encoding="utf-8"
+    ).splitlines()
+
+
+def test_helper_rejects_private_and_shared_digest_mismatches(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    helper = _ops_helper()
+    bad_private = {
+        "plan_digest": "sha256:" + "b" * 64,
+        "shared": False,
+        "mounts": [mount],
+    }
+    with pytest.raises(helper.RequestRejected):
+        helper._validate_data_mounts(bad_private)
+    private_digest = _canonical_plan_digest([mount], shared=False)
+    bad_shared = {
+        "plan_digest": private_digest,
+        "shared": True,
+        "handles": [mount["handle"]],
+        "audience": ["alice", "bob"],
+        "mounts": [mount],
+    }
+    with pytest.raises(helper.RequestRejected):
+        helper._validate_data_mounts(bad_shared)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["digest", "mount_path", "access", "audience", "shared_flag", "handles"],
+)
+def test_tampered_plan_fails_closed_before_container(tmp_path, tamper):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    if tamper == "shared_flag":
+        plan = _plan(mount, shared=False)
+        plan["shared"] = True
+    else:
+        plan = _plan(mount, shared=True, audience=["alice", "bob"])
+        if tamper == "digest":
+            plan["plan_digest"] = "sha256:" + "b" * 64
+        elif tamper == "mount_path":
+            plan["mounts"][0]["mount_path"] = "/mnt/computemcp/other"
+        elif tamper == "access":
+            plan["mounts"][0]["access"] = "rw"
+        elif tamper == "audience":
+            plan["audience"] = ["alice", "carol"]
+        elif tamper == "handles":
+            plan["handles"] = []
+    result, _state, _request, log = _run_job_with_writer(tmp_path, plan)
+    assert result.returncode != 0
+    assert "data activation gate failed" in result.stderr
+    assert not log.exists()
+
+
+def test_container_validator_rejects_tampered_digest_audience_and_shared(tmp_path):
+    source = tmp_path / "data"
+    source.mkdir()
+    mount = _mount(1, source, "/mnt/computemcp/data", "ro")
+    plan = _plan(mount, shared=True, audience=["alice", "bob"])
+    cases = []
+    bad_digest = json.loads(json.dumps(plan))
+    bad_digest["plan_digest"] = "sha256:" + "b" * 64
+    cases.append(bad_digest)
+    bad_audience = json.loads(json.dumps(plan))
+    bad_audience["audience"] = ["alice", "carol"]
+    cases.append(bad_audience)
+    bad_shared = json.loads(json.dumps(plan))
+    bad_shared["shared"] = False
+    cases.append(bad_shared)
+    bad_mount = json.loads(json.dumps(plan))
+    bad_mount["mounts"][0]["access"] = "rw"
+    cases.append(bad_mount)
+    for case in cases:
+        result = _run_validator(tmp_path, case)
+        assert result.returncode != 0
+        assert "data_source_invalid" in result.stderr
+
+
+def _headless_payload(cwd: str) -> str:
+    return base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": cwd,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+
+
+def _workspace_only_headless_settings(cwd: str) -> dict[str, str]:
+    return {
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "A",
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_HOME_BASE": (
+            "/scratch/operator/homes/site/queues/q1/environments/dev"
+        ),
+        "COMPUTEMCP_STORAGE_ROOT": "/scratch/storage",
+        "COMPUTEMCP_SSH_USER": "ubuntu",
+        "COMPUTEMCP_STATE_DIR": (
+            "/scratch/storage/site/state/jobs/job-test"
+        ),
+        "COMPUTEMCP_ENVIRONMENT_DIR": (
+            "/scratch/storage/site/queues/q1/environments/dev"
+        ),
+        "COMPUTEMCP_IMAGE_DIR": (
+            "/scratch/storage/site/queues/q1/environments/dev/images/gen"
+        ),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": (
+            "/scratch/storage/site/queues/q1/environments/dev/writable/"
+            "gen/agents/A/sandbox"
+        ),
+        "COMPUTEMCP_HOST_HOME": (
+            "/scratch/operator/homes/site/queues/q1/environments/dev/agents/A"
+        ),
+        "COMPUTEMCP_WORKSPACE_DIR": (
+            "/scratch/operator/homes/site/workspaces/agents/A"
+        ),
+        "COMPUTEMCP_WORKSPACE_MODE": "rw",
+        "COMPUTEMCP_WORKSPACE_SCOPE": "private",
+        "COMPUTEMCP_RUN_MODE": "headless",
+        "COMPUTEMCP_RUN_PAYLOAD": _headless_payload(cwd),
+    }
+
+
+def _managed_headless_settings(tmp_path: Path, cwd: str) -> dict[str, str]:
+    storage = tmp_path / "storage"
+    state = storage / "site" / "state" / "jobs" / "job-1"
+    generation = "a" * 16
+    environment_dir = storage / "site" / "queues" / "q1" / "environments" / "dev"
+    image_dir = environment_dir / "images" / generation
+    return {
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_STATE_DIR": str(state),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "agent",
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": (
+            "site/queues/q1/environments/dev"
+        ),
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+            environment_dir
+            / "writable"
+            / generation
+            / "agents"
+            / "agent"
+            / "sandbox"
+        ),
+        "COMPUTEMCP_HOME_BASE": str(
+            tmp_path / "homes" / "site" / "queues" / "q1" / "environments" / "dev"
+        ),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+        "COMPUTEMCP_SSH_USER": "ubuntu",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_RUN_MODE": "headless",
+        "COMPUTEMCP_RUN_PAYLOAD": _headless_payload(cwd),
+        "COMPUTEMCP_DEPLOYMENT_GENERATION": "2",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "600",
+    }
+
+
+def test_helper_headless_cwd_accepts_data_mount_destinations(tmp_path):
+    helper = _ops_helper()
+    ro_mount = _mount(1, "/project/input", "/project/input", "ro")
+    rw_mount = _mount(2, "/project/output", "/project/output", "rw")
+    plan = _plan(ro_mount, rw_mount)
+    for cwd in ("/project/input", "/project/input/sub", "/project/output/run"):
+        settings = _workspace_only_headless_settings(cwd)
+        helper._validate_workspace_and_run_settings(
+            settings, data_mounts=plan
+        )
+    for cwd in (
+        "/project/input2",
+        "/project/input/../output",
+        "/project",
+        "/project/other",
+        "/etc/passwd",
+    ):
+        settings = _workspace_only_headless_settings(cwd)
+        with pytest.raises(helper.RequestRejected) as excinfo:
+            helper._validate_workspace_and_run_settings(
+                settings, data_mounts=plan
+            )
+        assert excinfo.value.code == "invalid_settings"
+    # No data mounts: a cwd under a data destination is rejected.
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_workspace_and_run_settings(
+            _workspace_only_headless_settings("/project/input/sub")
+        )
+    assert excinfo.value.code == "invalid_settings"
+    # Baseline home and workspace cwd rules stay accepted.
+    helper._validate_workspace_and_run_settings(
+        _workspace_only_headless_settings("/home/ubuntu/work")
+    )
+    helper._validate_workspace_and_run_settings(
+        _workspace_only_headless_settings("/computemcp/workspace/run")
+    )
+
+
+def test_helper_managed_settings_headless_cwd_data_and_persisted_plan(tmp_path):
+    helper = _ops_helper()
+    storage = tmp_path / "storage"
+    state = storage / "site" / "state" / "jobs" / "job-1"
+    state.mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    settings_path = state / "srun-site.settings"
+    plan = _plan(
+        _mount(1, "/project/input", "/project/input", "ro"),
+        _mount(2, "/project/output", "/project/output", "rw"),
+    )
+    for cwd in ("/project/input/sub", "/project/output"):
+        settings = _managed_headless_settings(tmp_path, cwd)
+        validated = helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            data_mounts=plan,
+        )
+        assert validated["COMPUTEMCP_RUN_MODE"] == "headless"
+    # Persisted plan supports ATTACH/DETACH-style validation.
+    _write_plan(state / "data-plan.json", plan)
+    settings = _managed_headless_settings(tmp_path, "/project/output/run")
+    helper._validate_managed_settings(
+        settings,
+        managed_job_id="job-1",
+        settings_path=str(settings_path),
+        load_persisted_plan=True,
+    )
+    # Missing persisted plan with data settings fails closed.
+    (state / "data-plan.json").unlink()
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            load_persisted_plan=True,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+    # Missing data_mounts on SUBMIT with data settings fails closed.
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            data_mounts=None,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+    # Data mounts without data settings also fail closed.
+    no_data_keys = {
+        key: value
+        for key, value in settings.items()
+        if key
+        not in (
+            "COMPUTEMCP_DEPLOYMENT_GENERATION",
+            "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
+        )
+    }
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            no_data_keys,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            data_mounts=plan,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+    # Tampered persisted plan fails closed.
+    tampered = json.loads(json.dumps(plan))
+    tampered["plan_digest"] = "sha256:" + "b" * 64
+    _write_plan(state / "data-plan.json", tampered)
+    with pytest.raises(helper.RequestRejected) as excinfo:
+        helper._validate_managed_settings(
+            settings,
+            managed_job_id="job-1",
+            settings_path=str(settings_path),
+            load_persisted_plan=True,
+        )
+    assert excinfo.value.code == "invalid_data_mounts"
+
+
+def test_data_gate_action_fixed_contract_and_state_validation(tmp_path):
+    root = tmp_path / "gate"
+    storage = root / "storage"
+    job_id = "job-data-runtime1"
+    state = storage / "site" / "state" / "jobs" / job_id
+    state.mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(root),
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_SYSTEM": "site",
+    }
+    base_argv = ["bash", str(CONTAINER), "data-gate"]
+
+    wrong_args = subprocess.run(
+        base_argv + [str(state)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert wrong_args.returncode == 2
+    assert "Usage:" in wrong_args.stderr
+
+    outside_state = root / "elsewhere"
+    outside_state.mkdir(mode=0o700)
+    result = subprocess.run(
+        base_argv
+        + [
+            str(outside_state),
+            str(outside_state / "data-plan.json"),
+            job_id,
+            "7",
+            "site",
+            "5",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "outside the managed job state path" in result.stderr
+
+    wrong_target_env = dict(env)
+    wrong_target_env["COMPUTEMCP_SYSTEM"] = "other"
+    result = subprocess.run(
+        base_argv
+        + [str(state), str(state / "data-plan.json"), job_id, "7", "site", "5"],
+        env=wrong_target_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "does not match the data-gate target" in result.stderr
+
+    result = subprocess.run(
+        base_argv
+        + [str(state), str(state / "other.json"), job_id, "7", "site", "5"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "outside the managed job state directory" in result.stderr
+
+    state.chmod(0o777)
+    try:
+        result = subprocess.run(
+            base_argv
+            + [
+                str(state),
+                str(state / "data-plan.json"),
+                job_id,
+                "7",
+                "site",
+                "5",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode != 0
+        assert "unsafe ownership or permissions" in result.stderr
+    finally:
+        state.chmod(0o700)
+
+
+def test_job_script_stays_small_enough_for_managed_submit_payload():
+    assert JOB.stat().st_size <= 30000
+    assert "PYDATAACTIVATE" not in JOB.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Runtime argv construction and headless cwd rules
+# ---------------------------------------------------------------------------
+
+
+DOCKER_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_RUNTIME_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\n")
+cmd = args[0] if args else ""
+if cmd == "info":
+    raise SystemExit(0)
+if cmd == "image":
+    raise SystemExit(0)
+if cmd == "container":
+    sub = args[1] if len(args) > 1 else ""
+    if sub == "inspect":
+        if "--format" in args:
+            fmt = args[args.index("--format") + 1]
+            if "owner-uid" in fmt:
+                print(os.getuid())
+                raise SystemExit(0)
+            if "org.computemcp.system" in fmt:
+                print(os.environ.get("COMPUTEMCP_SYSTEM", ""))
+                raise SystemExit(0)
+            if "State.Running" in fmt:
+                print("true")
+                raise SystemExit(0)
+            if "NanoCpus" in fmt:
+                print("0 0")
+                raise SystemExit(0)
+        raise SystemExit(1)
+    if sub == "port":
+        print("127.0.0.1:2222")
+        raise SystemExit(0)
+if cmd in ("build", "create", "cp", "rm", "start", "stop", "logs"):
+    raise SystemExit(0)
+if cmd == "run":
+    if "--network" in args and "none" in args:
+        output = os.environ.get("FAKE_DOCKER_INSPECT_OUTPUT", "")
+        if output:
+            sys.stdout.write(output)
+        raise SystemExit(int(os.environ.get("FAKE_DOCKER_INSPECT_RC", "0")))
+    raise SystemExit(0)
+raise SystemExit(0)
+'''
+
+APPTAINER_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+keys = (
+    "APPTAINER_BIND",
+    "APPTAINER_BINDPATH",
+    "SINGULARITY_BIND",
+    "SINGULARITY_BINDPATH",
+)
+with open(os.environ["FAKE_RUNTIME_LOG"], "a", encoding="utf-8") as log:
+    log.write(
+        json.dumps({"argv": args, "env": {key: os.environ.get(key) for key in keys}})
+        + "\n"
+    )
+if args and args[0] == "--version":
+    print("apptainer version 1.3.0")
+    raise SystemExit(0)
+if args and args[0] == "instance":
+    if len(args) > 1 and args[1] == "list":
+        raise SystemExit(0)
+    if len(args) > 1 and args[1] == "stop":
+        raise SystemExit(0)
+    raise SystemExit(0)
+if args and args[0] == "exec":
+    if "computemcp-inspect" in args:
+        output = os.environ.get("FAKE_APPTAINER_INSPECT_OUTPUT", "")
+        if output:
+            sys.stdout.write(output)
+        raise SystemExit(int(os.environ.get("FAKE_APPTAINER_INSPECT_RC", "0")))
+    raise SystemExit(0)
+raise SystemExit(0)
+'''
+
+
+def _runtime_log(path: Path) -> list:
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _container_env(
+    tmp_path: Path,
+    runtime: str,
+    stub_bin: Path,
+    log: Path,
+    **extra: str,
+) -> dict[str, str]:
+    root = tmp_path / "runtime"
+    root.mkdir(exist_ok=True)
+    home = root / "hosthome"
+    (home / ".ssh").mkdir(parents=True, exist_ok=True)
+    auth = home / ".ssh" / "authorized_keys"
+    auth.write_text("ssh-ed25519 AAAA fixture@test\n", encoding="utf-8")
+    auth.chmod(0o600)
+    storage = root / "storage"
+    storage.mkdir(exist_ok=True)
+    state = root / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COMPUTEMCP_", "SLURM_"))
+    }
+    env.update(
+        {
+            "HOME": str(root),
+            "PATH": str(stub_bin) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+            "COMPUTEMCP_SYSTEM": "site",
+            "COMPUTEMCP_STORAGE_ROOT": str(storage),
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_JOB_ID": "job-runtime1",
+            "COMPUTEMCP_CONTAINER_RUNTIME": runtime,
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+            "COMPUTEMCP_CONTAINER_PORT": "2222",
+            "COMPUTEMCP_SSH_USER": "ubuntu",
+            "COMPUTEMCP_HOST_HOME": str(home),
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
+            "COMPUTEMCP_GPU_VENDORS": "",
+            "COMPUTEMCP_CPUS_PER_NODE": "",
+            "COMPUTEMCP_GPUS_PER_NODE": "",
+            "COMPUTEMCP_MEMORY_PER_NODE_MIB": "",
+            "FAKE_RUNTIME_LOG": str(log),
+        }
+    )
+    if runtime == "apptainer":
+        env.update(
+            {
+                "COMPUTEMCP_APPTAINER_PROBE": "/bin/true",
+                "COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE": "/bin/true",
+                "COMPUTEMCP_SSH_WAIT_SECONDS": "1",
+            }
+        )
+    env.update(extra)
+    return env
+
+
+def _docker_build_env(tmp_path: Path, log: Path, plan_path: Path | None, **extra):
+    stub_bin = tmp_path / "docker-bin"
+    _write_executable(stub_bin / "docker", DOCKER_STUB)
+    base = _container_env(tmp_path, "docker", stub_bin, log, **extra)
+    if plan_path is not None:
+        base["COMPUTEMCP_DATA_PLAN_FILE"] = str(plan_path)
+    return base
+
+
+def _docker_invocations(log: Path) -> list[list[str]]:
+    return [entry if isinstance(entry, list) else entry["argv"] for entry in _runtime_log(log)]
+
+
+def _arg_after(argv: list[str], flag: str) -> list[str]:
+    return [argv[i + 1] for i, token in enumerate(argv[:-1]) if token == flag]
+
+
+def test_docker_create_argv_ro_rw_with_spaces(tmp_path):
+    source_ro = tmp_path / "in put"
+    source_rw = tmp_path / "out put"
+    source_ro.mkdir()
+    source_rw.mkdir()
+    dest_ro = "/mnt/computemcp/input data"
+    dest_rw = "/mnt/computemcp/result data"
+    plan = _plan(
+        _mount(1, source_ro, dest_ro, "ro"),
+        _mount(2, source_rw, dest_rw, "rw"),
+    )
+    plan_path = _write_plan(tmp_path / "plan.json", plan)
+    log = tmp_path / "docker.log"
+    env = _docker_build_env(tmp_path, log, plan_path)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    invocations = _docker_invocations(log)
+    creates = [argv for argv in invocations if argv and argv[0] == "create"]
+    assert len(creates) == 1, invocations
+    create = creates[0]
+    mounts = _arg_after(create, "--mount")
+    assert f"type=bind,src={source_ro},dst={dest_ro},readonly" in mounts
+    assert f"type=bind,src={source_rw},dst={dest_rw}" in mounts
+    assert not any(
+        token == "-v" or token == "--volume" or token.startswith("--volume=")
+        for token in create
+    )
+    inspect_calls = [
+        argv
+        for argv in invocations
+        if argv and argv[0] == "run" and "--network" in argv and "none" in argv
+    ]
+    assert len(inspect_calls) == 1
+    assert _arg_after(inspect_calls[0], "--entrypoint") == ["/bin/sh"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "non_empty_directory\t/mnt/computemcp/data\n",
+        "not_directory\t/mnt/computemcp/data\n",
+        "symlink\t/mnt/computemcp/data\n",
+    ],
+)
+def test_docker_create_rejects_destination_conflict_before_create(tmp_path, output):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest))
+    )
+    log = tmp_path / "docker.log"
+    env = _docker_build_env(
+        tmp_path, log, plan_path, FAKE_DOCKER_INSPECT_OUTPUT=output
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "mount_path_conflict" in result.stderr
+    invocations = _docker_invocations(log)
+    assert not [argv for argv in invocations if argv and argv[0] == "create"]
+
+
+def test_docker_inspection_failure_fails_closed(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+    )
+    log = tmp_path / "docker.log"
+    env = _docker_build_env(
+        tmp_path, log, plan_path, FAKE_DOCKER_INSPECT_RC="1"
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "mount_path_conflict" in result.stderr
+    invocations = _docker_invocations(log)
+    assert not [argv for argv in invocations if argv and argv[0] == "create"]
+
+
+def _write_headless_spec(state: Path, cwd: str) -> None:
+    (state / "run.argv").write_bytes(b"/bin/true\x00")
+    (state / "run.env").write_bytes(b"")
+    (state / "run.cwd").write_text(cwd + "\n", encoding="utf-8")
+
+
+def test_docker_headless_mounts_and_cwd_under_destination(tmp_path):
+    source = tmp_path / "in put"
+    source.mkdir()
+    dest = "/mnt/computemcp/input data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    log = tmp_path / "docker.log"
+    env = _docker_build_env(tmp_path, log, plan_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, dest + "/subdir")
+    env.update(
+        {
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    invocations = _docker_invocations(log)
+    user_runs = [argv for argv in invocations if "--name" in argv]
+    assert len(user_runs) == 1, invocations
+    run = user_runs[0]
+    assert _arg_after(run, "--workdir") == [dest + "/subdir"]
+    assert f"type=bind,src={source},dst={dest},readonly" in _arg_after(
+        run, "--mount"
+    )
+    assert not any(token in ("-v", "--volume") for token in run)
+
+
+def test_docker_headless_cwd_outside_data_destinations_rejected(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest))
+    )
+    log = tmp_path / "docker.log"
+    env = _docker_build_env(tmp_path, log, plan_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    env.update(
+        {
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    for cwd in ("/mnt/computemcp/data2", "/project/elsewhere"):
+        _write_headless_spec(state, cwd)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode != 0, cwd
+        assert "run cwd is outside the allowed mounts" in result.stderr
+        invocations = _docker_invocations(log)
+        assert not [argv for argv in invocations if "--name" in argv]
+
+
+def test_docker_build_without_plan_does_not_inspect_or_mount_data(tmp_path):
+    log = tmp_path / "docker.log"
+    env = _docker_build_env(tmp_path, log, None)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "build"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    invocations = _docker_invocations(log)
+    assert not [
+        argv for argv in invocations if argv and argv[0] == "run"
+    ]
+    creates = [argv for argv in invocations if argv and argv[0] == "create"]
+    assert len(creates) == 1
+    mounts = _arg_after(creates[0], "--mount")
+    assert len(mounts) == 1
+    assert mounts[0].endswith("dst=/home/ubuntu")
+
+
+def _apptainer_env(tmp_path: Path, log: Path, **extra: str) -> dict[str, str]:
+    stub_bin = tmp_path / "apptainer-bin"
+    _write_executable(stub_bin / "apptainer", APPTAINER_STUB)
+    return _container_env(tmp_path, "apptainer", stub_bin, log, **extra)
+
+
+def _make_legacy_sandbox(root: Path) -> Path:
+    sandbox = root / "sandbox"
+    shell = sandbox / "usr/local/bin/computemcp-ubuntu-shell"
+    _write_executable(shell, "#!/bin/sh\nexit 0\n")
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    identity = root / "identity"
+    identity.mkdir(mode=0o700)
+    key = identity / "dropbear_ed25519_host_key"
+    key.write_text("key\n", encoding="utf-8")
+    key.chmod(0o600)
+    return sandbox
+
+
+def test_apptainer_headless_mounts_cwd_and_bind_env_stripping(tmp_path):
+    source = tmp_path / "in put"
+    source.mkdir()
+    dest = "/mnt/computemcp/input data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    root = tmp_path / "runtime"
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, dest + "/subdir")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "APPTAINER_BIND": "/evil/path:/etc:ro",
+            "APPTAINER_BINDPATH": "/evil/bin",
+            "SINGULARITY_BIND": "/evil/singularity",
+            "SINGULARITY_BINDPATH": "/evil/singularity-bin",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    entries = _runtime_log(log)
+    execs = [
+        entry
+        for entry in entries
+        if entry["argv"] and entry["argv"][0] == "exec" and "computemcp-inspect" not in entry["argv"]
+    ]
+    assert len(execs) == 1, entries
+    argv = execs[0]["argv"]
+    assert _arg_after(argv, "--no-mount") == ["home,cwd,hostfs,bind-paths"]
+    assert "--cleanenv" in argv
+    assert _arg_after(argv, "--pwd") == [dest + "/subdir"]
+    binds = _arg_after(argv, "--bind")
+    assert f"{source}:{dest}:ro" in binds
+    assert f"{env['COMPUTEMCP_HOST_HOME']}:/home/ubuntu" in binds
+    assert "/evil" not in " ".join(argv)
+    for key in (
+        "APPTAINER_BIND",
+        "APPTAINER_BINDPATH",
+        "SINGULARITY_BIND",
+        "SINGULARITY_BINDPATH",
+    ):
+        assert not execs[0]["env"][key], (key, execs[0]["env"])
+
+
+def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
+    tmp_path,
+):
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    root = tmp_path / "runtime"
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    (state / "run.argv").write_bytes(b"/bin/true\x00")
+    (state / "run.env").write_bytes(
+        b"STATUS_FILE=/tmp/computemcp-status.json\x00"
+        b"STATUS_TOKEN=token-123\x00"
+        b"CUSTOM=hello world\x00"
+    )
+    (state / "run.cwd").write_text("/home/ubuntu\n", encoding="utf-8")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    entries = _runtime_log(log)
+    execs = [
+        entry
+        for entry in entries
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+    assert len(execs) == 1, entries
+    argv = execs[0]["argv"]
+    assert "--env" not in argv, argv
+    assert argv[-1] == "/bin/true", argv
+    image_index = argv.index(str(sandbox))
+    assert not [
+        item
+        for item in argv[:image_index]
+        if item.startswith(("HOME=", "STATUS_FILE=", "STATUS_TOKEN="))
+    ]
+    wrapper = argv[image_index + 1 : -1]
+    assert wrapper[0] == "env", wrapper
+    assert "-u" in wrapper and "FAKEROOTKEY" in wrapper
+    for item in (
+        "HOME=/home/ubuntu",
+        "USER=ubuntu",
+        "LOGNAME=ubuntu",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "STATUS_FILE=/tmp/computemcp-status.json",
+        "STATUS_TOKEN=token-123",
+        "CUSTOM=hello world",
+    ):
+        assert item in wrapper, (item, wrapper)
+    assert "APPTAINERENV_HOME" not in " ".join(argv)
+
+
+def test_apptainer_writable_sandbox_prepares_missing_data_destinations(tmp_path):
+    source_ro = tmp_path / "input source"
+    source_rw = tmp_path / "output source"
+    source_ro.mkdir()
+    source_rw.mkdir()
+    dest_ro = "/mnt/computemcp/input data"
+    dest_rw = "/cmcp/nested/result dir"
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(
+            _mount(1, source_ro, dest_ro, "ro"),
+            _mount(2, source_rw, dest_rw, "rw"),
+        ),
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    root = tmp_path / "runtime"
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    for run_index in range(2):
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (run_index, result.stderr)
+        assert (sandbox / dest_ro.lstrip("/")).is_dir()
+        assert (sandbox / dest_rw.lstrip("/")).is_dir()
+        assert not (sandbox / dest_ro.lstrip("/")).is_symlink()
+        assert list((sandbox / dest_ro.lstrip("/")).iterdir()) == []
+        assert list((sandbox / dest_rw.lstrip("/")).iterdir()) == []
+        for destination in (dest_ro, dest_rw):
+            assert stat.S_IMODE(
+                (sandbox / destination.lstrip("/")).stat().st_mode
+            ) == 0o755
+    execs = [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"]
+        and entry["argv"][0] == "exec"
+        and "computemcp-inspect" not in entry["argv"]
+    ]
+    assert len(execs) == 2, execs
+
+
+def test_apptainer_writable_destination_prep_rejects_symlink_ancestor(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = tmp_path / "runtime" / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    (sandbox / "mnt").symlink_to(outside, target_is_directory=True)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "mount_path_conflict" in result.stderr
+    assert list(outside.iterdir()) == []
+    assert not (sandbox / "mnt" / "computemcp").exists()
+    assert not [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+
+
+def _make_apptainer_headless_sandbox(root: Path) -> Path:
+    sandbox = root / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    return sandbox
+
+
+def test_apptainer_data_mount_dirs_cleanup_on_stop_and_between_jobs(tmp_path):
+    source_one = tmp_path / "source-one"
+    source_two = tmp_path / "source-two"
+    source_three = tmp_path / "source-three"
+    for source in (source_one, source_two, source_three):
+        source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    preexisting = sandbox / "srv"
+    preexisting.mkdir(parents=True)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+
+    plan_one = _write_plan(
+        tmp_path / "plan-one.json",
+        _plan(_mount(1, source_one, "/srv/job-one/input", "ro")),
+    )
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_one),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created_one = sandbox / "srv" / "job-one" / "input"
+    assert created_one.is_dir()
+    assert sidecar.is_file() and not sidecar.is_symlink()
+    assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert not created_one.exists()
+    assert not (sandbox / "srv" / "job-one").exists()
+    assert preexisting.is_dir()
+    assert not sidecar.exists()
+    stop_again = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_again.returncode == 0, stop_again.stderr
+
+    plan_two = _write_plan(
+        tmp_path / "plan-two.json",
+        _plan(_mount(1, source_two, "/mnt/job-two/output", "rw")),
+    )
+    env["COMPUTEMCP_DATA_PLAN_FILE"] = str(plan_two)
+    run_two = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_two.returncode == 0, run_two.stderr
+    created_two = sandbox / "mnt" / "job-two" / "output"
+    assert created_two.is_dir()
+    assert not created_one.exists()
+    stop_two = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_two.returncode == 0, stop_two.stderr
+    assert not created_two.exists()
+    assert not (sandbox / "mnt").exists()
+
+    plan_three = _write_plan(
+        tmp_path / "plan-three.json",
+        _plan(_mount(1, source_three, "/data/job-three/input", "ro")),
+    )
+    env["COMPUTEMCP_DATA_PLAN_FILE"] = str(plan_three)
+    crashed = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert crashed.returncode == 0, crashed.stderr
+    created_three = sandbox / "data" / "job-three" / "input"
+    assert created_three.is_dir()
+    assert sidecar.exists()
+    # A later job with an empty selection must clean stale tracked dirs at start.
+    env.pop("COMPUTEMCP_DATA_PLAN_FILE", None)
+    empty_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert empty_run.returncode == 0, empty_run.stderr
+    assert not created_three.exists()
+    assert not (sandbox / "data").exists()
+    assert not sidecar.exists()
+    stop_empty = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_empty.returncode == 0, stop_empty.stderr
+
+
+def test_apptainer_data_mount_cleanup_preserves_content_and_rejects_tamper(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/nonempty/input", "ro")),
+    )
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    created = sandbox / "srv" / "nonempty" / "input"
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    (created / "keep.txt").write_text("persist\n", encoding="utf-8")
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert (created / "keep.txt").read_text(encoding="utf-8") == "persist\n"
+    assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
+
+    # A tracked component replaced by a symlink is never followed or removed.
+    sym_root = tmp_path / "symlink-case"
+    sym_env = _apptainer_env(sym_root, tmp_path / "sym.log")
+    sym_sandbox = _make_apptainer_headless_sandbox(sym_root)
+    sym_state = Path(sym_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(sym_state, "/home/ubuntu")
+    sym_plan = _write_plan(
+        sym_root / "plan.json",
+        _plan(_mount(1, source, "/srv/linkcase/input", "ro")),
+    )
+    outside = sym_root / "outside"
+    outside.mkdir()
+    sym_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sym_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(sym_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    sym_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=sym_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert sym_run.returncode == 0, sym_run.stderr
+    sym_created = sym_sandbox / "srv" / "linkcase" / "input"
+    sym_created.rmdir()
+    sym_created.symlink_to(outside, target_is_directory=True)
+    sym_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=sym_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert sym_stop.returncode == 0, sym_stop.stderr
+    assert sym_created.is_symlink()
+    assert list(outside.iterdir()) == []
+    assert not Path(str(sym_sandbox) + ".data-mount-dirs.json").exists()
+
+    # A symlinked tracking file is rejected fail-closed and never followed.
+    tamper_root = tmp_path / "tamper-case"
+    tamper_env = _apptainer_env(tamper_root, tmp_path / "tamper.log")
+    tamper_sandbox = _make_apptainer_headless_sandbox(tamper_root)
+    tamper_state = Path(tamper_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(tamper_state, "/home/ubuntu")
+    tamper_plan = _write_plan(
+        tamper_root / "plan.json",
+        _plan(_mount(1, source, "/srv/tamper/input", "ro")),
+    )
+    tamper_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(tamper_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(tamper_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    tamper_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=tamper_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert tamper_run.returncode == 0, tamper_run.stderr
+    tamper_created = tamper_sandbox / "srv" / "tamper" / "input"
+    tamper_sidecar = Path(str(tamper_sandbox) + ".data-mount-dirs.json")
+    outside_file = tamper_root / "sidecar-target.json"
+    outside_file.write_text("untouched\n", encoding="utf-8")
+    tamper_sidecar.unlink()
+    tamper_sidecar.symlink_to(outside_file)
+    tamper_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=tamper_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert tamper_stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in tamper_stop.stderr
+    assert outside_file.read_text(encoding="utf-8") == "untouched\n"
+    assert tamper_created.is_dir()
+    assert tamper_sidecar.is_symlink()
+
+
+def test_apptainer_start_failure_removes_created_mount_destinations(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/job/input", "ro")),
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert any(
+        entry["argv"][:2] == ["instance", "start"]
+        for entry in _runtime_log(log)
+    )
+    assert not (sandbox / "srv").exists()
+    assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
+
+
+def test_apptainer_sandbox_destination_conflict_rejected(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = tmp_path / "runtime" / "sandbox"
+    contract = sandbox / "etc/computemcp/runtime-contract"
+    contract.parent.mkdir(parents=True, exist_ok=True)
+    contract.write_text("2\n", encoding="utf-8")
+    occupied = sandbox / dest.lstrip("/")
+    occupied.mkdir(parents=True)
+    (occupied / "existing.txt").write_text("x", encoding="utf-8")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "mount_path_conflict" in result.stderr
+    assert not [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"] and entry["argv"][0] == "exec" and "computemcp-inspect" not in entry["argv"]
+    ]
+
+
+def test_apptainer_fakeroot_start_includes_rw_and_ro_binds(tmp_path):
+    source_ro = tmp_path / "in put"
+    source_rw = tmp_path / "out put"
+    source_ro.mkdir()
+    source_rw.mkdir()
+    dest_ro = "/mnt/computemcp/input data"
+    dest_rw = "/mnt/computemcp/result data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(
+            _mount(1, source_ro, dest_ro, "ro"),
+            _mount(2, source_rw, dest_rw, "rw"),
+        ),
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+        }
+    )
+    subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    entries = _runtime_log(log)
+    starts = [
+        entry
+        for entry in entries
+        if entry["argv"][:2] == ["instance", "start"]
+    ]
+    assert len(starts) == 1, entries
+    argv = starts[0]["argv"]
+    assert _arg_after(argv, "--no-mount") == ["home,cwd,hostfs,bind-paths"]
+    assert "--fakeroot" in argv and "--writable" in argv
+    binds = _arg_after(argv, "--bind")
+    assert f"{source_ro}:{dest_ro}:ro" in binds
+    assert f"{source_rw}:{dest_rw}" in binds
+    assert f"{env['COMPUTEMCP_HOST_HOME']}:/root" in binds
+    assert f"{env['COMPUTEMCP_HOST_HOME']}:/home/ubuntu" in binds
+
+
+def test_apptainer_clean_start_includes_data_binds(tmp_path):
+    source = tmp_path / "in put"
+    source.mkdir()
+    dest = "/mnt/computemcp/input data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    clean_image = tmp_path / "base.sif"
+    clean_image.write_bytes(b"image")
+    env.update(
+        {
+            "COMPUTEMCP_ROOT_MODE": "clean",
+            "COMPUTEMCP_CLEAN_IMAGE": str(clean_image),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    entries = _runtime_log(log)
+    # Clean destination inspection runs in the image before instance start.
+    assert any(
+        entry["argv"] and entry["argv"][0] == "exec" and "computemcp-inspect" in entry["argv"]
+        for entry in entries
+    ), entries
+    starts = [
+        entry for entry in entries if entry["argv"][:2] == ["instance", "start"]
+    ]
+    assert len(starts) == 1, (entries, result.stderr)
+    argv = starts[0]["argv"]
+    assert "--writable-tmpfs" in argv
+    assert _arg_after(argv, "--no-mount") == ["home,cwd,hostfs,bind-paths"]
+    binds = _arg_after(argv, "--bind")
+    assert f"{source}:{dest}:ro" in binds
+    assert f"{env['COMPUTEMCP_HOST_HOME']}:/home/ubuntu" in binds
+
+
+def test_all_runtime_mount_sites_use_data_argv_arrays():
+    container = CONTAINER.read_text(encoding="utf-8")
+    assert container.count('${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"}') >= 7
+    assert container.count('${DATA_DOCKER_MOUNT[@]}') >= 2
+    assert container.count('--mount "type=bind,src=$HOST_HOME') >= 2
+    assert not re.search(r"ARGS\+=\(-v\b|ARGS\+=\(--volume\b", container)
+    assert "--volume " not in container
+    assert "nosymfollow" not in container
+    assert "APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH" in container
+
+
+def test_readme_documents_data_mounts_and_activation():
+    text = README.read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    for needle in (
+        "data_mounts_v1",
+        "data-plan.json",
+        "data-activation-request.json",
+        "data-activation-decision.json",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
+        "COMPUTEMCP_DATA_PLAN_FILE",
+        "mount_path_conflict",
+        '--mount "type=bind',
+        "--bind",
+        "nested mountpoint",
+        "headless",
+    ):
+        assert needle in text or needle in flat, needle
+
+
+def test_apptainer_tracking_ignores_cross_node_dev_ino_and_rejects_tamper(
+    tmp_path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/nodecase/input", "ro")),
+    )
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "nodecase" / "input"
+    assert created.is_dir()
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert doc["sandbox"] == str(sandbox)
+    assert len(doc["entries"]) == 3
+    # Simulate cleanup on another node/mount where local dev/ino values differ:
+    # dev/ino fields are informational and must not invalidate valid state.
+    doc["sandbox_dev"] += 123456
+    doc["sandbox_ino"] += 654321
+    for entry in doc["entries"]:
+        entry["dev"] += 777
+        entry["ino"] += 888
+    sidecar.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+    sidecar.chmod(0o600)
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert not created.exists()
+    assert not (sandbox / "srv").exists()
+    assert not sidecar.exists()
+
+    # Tampered relative path is rejected before any removal.
+    path_case = tmp_path / "path-tamper"
+    path_env = _apptainer_env(path_case, tmp_path / "path.log")
+    path_sandbox = _make_apptainer_headless_sandbox(path_case)
+    path_state = Path(path_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(path_state, "/home/ubuntu")
+    path_plan = _write_plan(
+        path_case / "plan.json",
+        _plan(_mount(1, source, "/srv/pathcase/input", "ro")),
+    )
+    path_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(path_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(path_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    path_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=path_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert path_run.returncode == 0, path_run.stderr
+    path_sidecar = Path(str(path_sandbox) + ".data-mount-dirs.json")
+    path_doc = json.loads(path_sidecar.read_text(encoding="utf-8"))
+    path_doc["entries"][0]["path"] = "../escape"
+    path_sidecar.write_text(json.dumps(path_doc, sort_keys=True), encoding="utf-8")
+    path_sidecar.chmod(0o600)
+    path_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=path_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert path_stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in path_stop.stderr
+    assert (path_sandbox / "srv" / "pathcase" / "input").is_dir()
+    assert path_sidecar.exists()
+
+    # Overly broad tracking-file mode is rejected, directories stay untouched.
+    mode_case = tmp_path / "mode-tamper"
+    mode_env = _apptainer_env(mode_case, tmp_path / "mode.log")
+    mode_sandbox = _make_apptainer_headless_sandbox(mode_case)
+    mode_state = Path(mode_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(mode_state, "/home/ubuntu")
+    mode_plan = _write_plan(
+        mode_case / "plan.json",
+        _plan(_mount(1, source, "/srv/modecase/input", "ro")),
+    )
+    mode_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(mode_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(mode_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    mode_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=mode_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert mode_run.returncode == 0, mode_run.stderr
+    mode_sidecar = Path(str(mode_sandbox) + ".data-mount-dirs.json")
+    mode_sidecar.chmod(0o644)
+    mode_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=mode_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert mode_stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in mode_stop.stderr
+    assert (mode_sandbox / "srv" / "modecase" / "input").is_dir()
+
+    if os.geteuid() == 0:
+        mode_sidecar.chmod(0o600)
+        os.chown(mode_sidecar, 1, 1)
+        owner_stop = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=mode_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert owner_stop.returncode != 0
+        assert "data mount cleanup failed [state_invalid]" in owner_stop.stderr
+        assert (mode_sandbox / "srv" / "modecase" / "input").is_dir()
+
+
+def test_apptainer_mountpoint_tracking_entry_boundary_and_rollback(tmp_path):
+    def build_plan(root: Path, depth: int) -> tuple[Path, list[str]]:
+        mounts = []
+        destinations = []
+        for index in range(32):
+            source = root / f"source-{index:02d}"
+            source.mkdir(parents=True, exist_ok=True)
+            components = [f"d{index:02d}"] + ["x"] * (depth - 1)
+            destination = "/" + "/".join(components)
+            mounts.append(_mount(index + 1, source, destination, "ro"))
+            destinations.append(destination)
+        return _write_plan(root / f"plan-{depth}.json", _plan(*mounts)), destinations
+
+    # Exact maximum accepted tracked-entry count: 32 mounts x 32 components.
+    max_case = tmp_path / "max-entries"
+    max_case.mkdir()
+    max_plan, max_destinations = build_plan(max_case, 32)
+    max_env = _apptainer_env(max_case, max_case / "apptainer.log")
+    max_sandbox = _make_apptainer_headless_sandbox(max_case)
+    max_state = Path(max_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(max_state, "/home/ubuntu")
+    max_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(max_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(max_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    max_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=max_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert max_run.returncode == 0, max_run.stderr
+    max_sidecar = Path(str(max_sandbox) + ".data-mount-dirs.json")
+    assert len(json.loads(max_sidecar.read_text(encoding="utf-8"))["entries"]) == 1024
+    assert (max_sandbox / max_destinations[0].lstrip("/")).is_dir()
+    max_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=max_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert max_stop.returncode == 0, max_stop.stderr
+    assert not max_sidecar.exists()
+    assert not (max_sandbox / "d00").exists()
+
+    # One entry above the limit fails before creating any directory.
+    over_case = tmp_path / "over-entries"
+    over_case.mkdir()
+    over_plan, over_destinations = build_plan(over_case, 33)
+    over_env = _apptainer_env(over_case, over_case / "apptainer.log")
+    over_sandbox = _make_apptainer_headless_sandbox(over_case)
+    over_state = Path(over_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(over_state, "/home/ubuntu")
+    over_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(over_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(over_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    over_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=over_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert over_run.returncode != 0
+    assert "too many tracked mountpoint directories" in over_run.stderr
+    assert not (over_sandbox / over_destinations[0].lstrip("/")).exists()
+    assert not Path(str(over_sandbox) + ".data-mount-dirs.json").exists()
+
+    # Rollback removes already-created dirs when tracking write fails.
+    if os.geteuid() != 0:
+        rollback_case = tmp_path / "rollback-track"
+        rollback_case.mkdir()
+        source = rollback_case / "source"
+        source.mkdir()
+        rollback_plan = _write_plan(
+            rollback_case / "plan.json",
+            _plan(_mount(1, source, "/srv/rollback/input", "ro")),
+        )
+        rollback_env = _apptainer_env(
+            rollback_case, rollback_case / "apptainer.log"
+        )
+        rollback_sandbox = _make_apptainer_headless_sandbox(rollback_case)
+        rollback_state = Path(rollback_env["COMPUTEMCP_STATE_DIR"])
+        _write_headless_spec(rollback_state, "/home/ubuntu")
+        rollback_env.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(rollback_sandbox),
+                "COMPUTEMCP_DATA_PLAN_FILE": str(rollback_plan),
+                "COMPUTEMCP_RUN_MODE": "headless",
+                "COMPUTEMCP_JOB_KIND": "private",
+            }
+        )
+        os.chmod(rollback_case, 0o500)
+        try:
+            rollback_run = subprocess.run(
+                ["bash", str(CONTAINER), "run"],
+                env=rollback_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.chmod(rollback_case, 0o700)
+        assert rollback_run.returncode != 0
+        assert "cannot write tracking file" in rollback_run.stderr
+        assert not (rollback_sandbox / "srv").exists()
+        assert not Path(str(rollback_sandbox) + ".data-mount-dirs.json").exists()

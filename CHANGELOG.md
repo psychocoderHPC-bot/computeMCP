@@ -64,6 +64,51 @@ semantic versioning.
 
 ### Added
 
+- Operator-approved research-directory grants and explicit per-job data mounts
+  for managed Slurm containers. Durable state under `<state-root>/data/` uses
+  strict versioned Pydantic records (`schemas/data.py`: requests `dreq_`,
+  resources/handles `data_`, grants `dgrant_`, client identity generations,
+  mount plans with `sha256:<64hex>` digests and one-use activation records),
+  exclusive locking, atomic replacement, a recoverable approval transaction
+  journal, corruption fail-closed handling and bounded pagination/regex
+  filtering. Request states are `pending`/`approved`/`denied`/`cancelled` and
+  grant states are `active`/`revoked`; approved history survives revocation,
+  client removal revokes/tombstones generations while token rotation preserves
+  grants, and there is no automatic expiry or data deletion. Operator CLI adds
+  `data-requests`, `data-request`, `data-approve`, `data-request-cancel`,
+  `data-deny`, `data-revoke`, `data-grant` and `data-grants` (root `--client`
+  selects credentials, `--for-client` is the list filter, `--json` is global)
+  plus repeatable `--data-handle` on `target-sbatch`/`target-shared`. MCP adds
+  seven `computeMCP_data_*` tools and optional `data_handles` on
+  `computeMCP_job_start`/`computeMCP_job_preview` for private
+  interactive/headless and shared jobs (at most 32 unique handles, normalized
+  sorted order; omitted/null/empty means no mounts; no implicit mounts or raw
+  mount options). HTTP adds the authenticated `/v1/data/*` routes and extends
+  managed `/preview`, `/sbatch` and `/shared` bodies with `data_handles`; the
+  read-only `computeMCP-slurm` shim, scheduler TEST_ONLY paths and drafts gain
+  no data-mount surface. Pure path validation rejects files, protected
+  roots/control/state/identity paths, bind delimiters, unsafe/overlong paths
+  and protected/overlapping destinations while accepting group-owned research
+  directories. Jobs freeze plans and audience in schema-6 records; shared jobs
+  require compatible grants for the eligible non-admin shared-use audience,
+  exact reuse matching and a per-client explicit attach ledger for jobless
+  paths (`shared_data_access_conflict`/`shared_profile_conflict`). The shipped
+  bundle advertises capability `data_mounts_v1` and typed helper operations
+  `DATA_PROBE`/`DATA_ACTIVATE`; a compute-node activation gate revalidates
+  sources and waits for a bounded one-use gateway decision before any
+  container/user command, Docker/Apptainer argv arrays enforce `ro` without
+  `-v` or unintended implicit binds, and headless `cwd` may lie under selected
+  destinations. Revocation/release blocks future submissions and pre-activation
+  queued jobs, reports affected `queued`/`in_flight`/`running` IDs, never
+  deletes data or auto-remounts/restarts, and leaves already-running private
+  mounts until they end or are explicitly cancelled; shared revocation denies
+  new attaches and closes affected gateway sessions. Grants reference mutable
+  storage, not snapshots: `ro` is enforced by the mount, not an external-writer
+  guarantee; copied data/UNIX privileges/hard links remain outside the grant, and multi-node allocations
+  still launch one container on the first allocated node. Unit/boundary,
+  documentation-contract, live-stack fixture/scenario and skill updates are
+  included; live-stack coverage exercises all Docker/Apptainer × off/secured
+  cells plus direct/mux transport and restart/activation/revocation flows.
 - Persistent PTY session foreground completion detection. Bash >= 4.4
   sessions are launched with a per-session rcfile on `/dev/fd/3` that emits
   private OSC 6973 markers (prompt/start/complete) parsed and stripped by

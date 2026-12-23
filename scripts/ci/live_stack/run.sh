@@ -57,6 +57,28 @@ copy_matching_job_logs() {
     )
 }
 
+copy_data_activation_artifacts() {
+    local label="$1"
+    local root="$2"
+    local dest="${log_dir}/state/data-artifacts/${label}"
+    [ -d "$root" ] || return 0
+    mkdir -p "$dest" 2>/dev/null || true
+    while IFS= read -r -d '' file; do
+        local rel="${file#"$root"/}"
+        local target="${dest}/${rel}"
+        mkdir -p "$(dirname "$target")" 2>/dev/null || true
+        sudo cp -f "$file" "$target" 2>/dev/null \
+            || cp -f "$file" "$target" 2>/dev/null \
+            || true
+    done < <(
+        sudo find "$root" -maxdepth 10 -type f \
+            \( -name 'data-plan.json' \
+               -o -name 'data-activation-request.json' \
+               -o -name 'data-activation-decision.json' \) \
+            -print0 2>/dev/null || true
+    )
+}
+
 collect_diagnostics() {
     local route_user="${COMPUTEMCP_LIVE_ROUTE_USER:-runner}"
     local log_dir="$LIVE_LOGS"
@@ -65,18 +87,41 @@ collect_diagnostics() {
     curl -fsS --max-time 5 "${COMPUTEMCP_LIVE_GATEWAY}/v1/health" \
         > "${log_dir}/gateway-health.json" 2>&1 || true
 
-    if [ -d "$LIVE_STATE" ]; then
-        cp -a "$LIVE_STATE/." "${log_dir}/state/gateway-state" 2>/dev/null || true
+    local gateway_state="${COMPUTEMCP_LIVE_GATEWAY_STATE:-$LIVE_STATE}"
+    if [ -d "$gateway_state" ]; then
+        cp -a "$gateway_state/." "${log_dir}/state/gateway-state" 2>/dev/null || true
+    fi
+    if [ -d "${gateway_state}/data" ]; then
+        mkdir -p "${log_dir}/state/data-store"
+        cp -a "${gateway_state}/data/." "${log_dir}/state/data-store/" \
+            2>/dev/null || true
     fi
     if [ -d "${COMPUTEMCP_LIVE_STORAGE}/live/state" ]; then
         mkdir -p "${log_dir}/state/target-state"
         cp -a "${COMPUTEMCP_LIVE_STORAGE}/live/state/." \
             "${log_dir}/state/target-state" 2>/dev/null || true
     fi
+    if [ -d "${COMPUTEMCP_LIVE_STORAGE}/live_direct/state" ]; then
+        mkdir -p "${log_dir}/state/live-direct-target-state"
+        cp -a "${COMPUTEMCP_LIVE_STORAGE}/live_direct/state/." \
+            "${log_dir}/state/live-direct-target-state" 2>/dev/null || true
+    fi
     if [ -d "${COMPUTEMCP_LIVE_DIRECT_STORAGE}/direct/state" ]; then
         mkdir -p "${log_dir}/state/direct-target-state"
         cp -a "${COMPUTEMCP_LIVE_DIRECT_STORAGE}/direct/state/." \
             "${log_dir}/state/direct-target-state" 2>/dev/null || true
+    fi
+    copy_data_activation_artifacts gateway "$gateway_state"
+    copy_data_activation_artifacts storage "${COMPUTEMCP_LIVE_STORAGE:-/nonexistent}"
+    copy_data_activation_artifacts direct-storage "${COMPUTEMCP_LIVE_DIRECT_STORAGE:-/nonexistent}"
+    # Fixture metadata only (paths, modes, sizes and symlink targets); never
+    # copy dataset file contents into uploaded diagnostics.
+    if [ -n "${COMPUTEMCP_LIVE_DATA_ROOT:-}" ] && [ -d "${COMPUTEMCP_LIVE_DATA_ROOT}" ]; then
+        {
+            printf 'data_root=%s\n' "${COMPUTEMCP_LIVE_DATA_ROOT}"
+            sudo find "${COMPUTEMCP_LIVE_DATA_ROOT}" -maxdepth 4 \
+                -printf '%M %u %g %s %p -> %l\n' 2>/dev/null || true
+        } > "${log_dir}/state/data-fixtures.txt" 2>&1 || true
     fi
     # Capture Slurm job stdout/stderr wherever they landed (bundle cwd,
     # target state/storage, gateway state, route home) before cleanup removes
@@ -84,7 +129,7 @@ collect_diagnostics() {
     mkdir -p "${log_dir}/state/job-logs" || true
     copy_matching_job_logs bundle "$LIVE_BUNDLE" 4
     copy_matching_job_logs storage "${COMPUTEMCP_LIVE_STORAGE:-/nonexistent}" 8
-    copy_matching_job_logs gateway-state "$LIVE_STATE" 8
+    copy_matching_job_logs gateway-state "$gateway_state" 8
     route_home="$(getent passwd "$route_user" | cut -d: -f6 || true)"
     if [ -n "$route_home" ]; then
         copy_matching_job_logs route-home "$route_home" 2

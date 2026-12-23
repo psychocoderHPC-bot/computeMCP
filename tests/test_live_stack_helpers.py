@@ -28,7 +28,16 @@ REDACT_TOKENS = REPO / "scripts" / "ci" / "live_stack" / "redact_tokens.py"
 RENDER_CONFIG = REPO / "scripts" / "ci" / "live_stack" / "render_config.py"
 COMMON = REPO / "scripts" / "ci" / "live_stack" / "common.sh"
 PYTEST_CAPTURE = REPO / "scripts" / "ci" / "live_stack" / "pytest_capture.sh"
-CLIENTS = ("live", "live2", "quota", "conc1", "conc2", "viewer", "operator")
+CLIENTS = (
+    "live",
+    "live2",
+    "late",
+    "quota",
+    "conc1",
+    "conc2",
+    "viewer",
+    "operator",
+)
 
 
 def _load_module(name: str, path: Path):
@@ -78,6 +87,11 @@ def test_live_stack_repr_hides_all_tokens(monkeypatch):
         "COMPUTEMCP_LIVE_SLURM_CONF": "/tmp/cmcp-live-slurm/slurm.conf",
         "COMPUTEMCP_LIVE_STORAGE": "/tmp/cmcp-live-storage",
         "COMPUTEMCP_LIVE_HOMES": "/tmp/cmcp-live-homes",
+        "COMPUTEMCP_LIVE_DATA_ROOT": "/cmcp-live-data-test",
+        "COMPUTEMCP_LIVE_GATEWAY_STATE": "/tmp/cmcp-live-gateway/state",
+        "COMPUTEMCP_LIVE_GATEWAY_PID_FILE": "/tmp/cmcp-live-gateway/gateway.pid",
+        "COMPUTEMCP_LIVE_GATEWAY_CMD_FILE": "/tmp/cmcp-live-gateway/gateway.cmd",
+        "COMPUTEMCP_LIVE_ROUTE_USER": "runner",
         "COMPUTEMCP_LIVE_DIRECT_STORAGE": "/tmp/cmcp-live-direct-storage",
         "COMPUTEMCP_LIVE_DIRECT_HOMES": "/tmp/cmcp-live-direct-homes",
         "COMPUTEMCP_LIVE_DIRECT_BUNDLE": "/tmp/cmcp-live-direct-bundle",
@@ -206,6 +220,8 @@ def test_render_config_writes_private_files_atomically(tmp_path):
         str(tmp_path / "direct-bundle"),
         "--direct-bin",
         str(tmp_path / "direct-bin"),
+        "--data-root",
+        "/cmcp-live-data-test",
     ]
     result = subprocess.run(
         command, check=False, capture_output=True, text=True, timeout=30
@@ -214,13 +230,221 @@ def test_render_config_writes_private_files_atomically(tmp_path):
     for path in (config_file, tokens_file, env_file):
         assert path.is_file()
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
-    assert "COMPUTEMCP_LIVE_TOKEN_LIVE=" in env_file.read_text(encoding="utf-8")
+    rendered_env = env_file.read_text(encoding="utf-8")
+    assert "COMPUTEMCP_LIVE_TOKEN_LIVE=" in rendered_env
+    assert "COMPUTEMCP_LIVE_TOKEN_LATE=" in rendered_env
+    assert "COMPUTEMCP_LIVE_DATA_ROOT=/cmcp-live-data-test" in rendered_env
+    assert "COMPUTEMCP_LIVE_GATEWAY_PID_FILE=" in rendered_env
+    assert "COMPUTEMCP_LIVE_GATEWAY_CMD_FILE=" in rendered_env
     leftovers = [
         path
         for path in tmp_path.rglob("*")
         if path.is_file() and path.name.endswith(".tmp")
     ]
     assert leftovers == []
+
+
+def _render_live_config(
+    tmp_path: Path,
+    *,
+    host_key_mode: str,
+    container_pin: str = "",
+    direct_pin: str = "",
+    runtime: str = "docker",
+    extra_args=(),
+):
+    config_file = tmp_path / "gateway" / "config.toml"
+    command = [
+        sys.executable,
+        str(RENDER_CONFIG),
+        "--runtime",
+        runtime,
+        "--host-key-mode",
+        host_key_mode,
+        "--container-host-key-pin",
+        container_pin,
+        "--direct-container-host-key-pin",
+        direct_pin,
+        "--config-file",
+        str(config_file),
+        "--tokens-file",
+        str(tmp_path / "gateway" / "tokens.toml"),
+        "--env-file",
+        str(tmp_path / "stack" / "state.env"),
+        "--route-user",
+        "runner",
+        "--route-pin",
+        "SHA256:" + "A" * 43,
+        "--ssh-config",
+        str(tmp_path / "ssh_config"),
+        "--container-key",
+        str(tmp_path / "container_key"),
+        "--gateway-port",
+        "2222",
+        "--root",
+        str(tmp_path / "root"),
+        "--logs",
+        str(tmp_path / "logs"),
+        "--storage-root",
+        str(tmp_path / "storage"),
+        "--home-base",
+        str(tmp_path / "homes"),
+        "--host-home",
+        str(tmp_path / "host-home"),
+        "--bundle-dir",
+        str(tmp_path / "bundle"),
+        "--slurm-conf",
+        str(tmp_path / "slurm.conf"),
+        "--direct-storage-root",
+        str(tmp_path / "direct-storage"),
+        "--direct-home-base",
+        str(tmp_path / "direct-homes"),
+        "--direct-bundle-dir",
+        str(tmp_path / "direct-bundle"),
+        "--direct-bin",
+        str(tmp_path / "direct-bin"),
+        "--data-root",
+        "/cmcp-live-data-test",
+        *extra_args,
+    ]
+    return command, config_file
+
+
+def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
+    import tomllib
+
+    live_pin = "SHA256:" + "L" * 43
+    direct_pin = "SHA256:" + "D" * 43
+
+    secured_command, secured_config = _render_live_config(
+        tmp_path / "secured",
+        host_key_mode="secured",
+        container_pin=live_pin,
+        direct_pin=direct_pin,
+    )
+    secured = subprocess.run(
+        secured_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert secured.returncode == 0, secured.stderr
+    secured_data = tomllib.loads(secured_config.read_text(encoding="utf-8"))
+    assert (
+        secured_data["targets"]["live"]["queues"]["cpu"]["environments"]["ubuntu"][
+            "host_key_sha256"
+        ]
+        == live_pin
+    )
+    assert (
+        secured_data["targets"]["live_direct"]["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]["host_key_sha256"]
+        == direct_pin
+    )
+    assert secured_data["targets"]["live_direct"]["host_key_check"] == "accept-new"
+    assert secured_data["targets"]["direct"]["host_key_check"] == "accept-new"
+    assert "host_key_sha256" not in secured_data["targets"]["direct"]
+
+    off_command, off_config = _render_live_config(
+        tmp_path / "off", host_key_mode="off"
+    )
+    off = subprocess.run(
+        off_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert off.returncode == 0, off.stderr
+    off_data = tomllib.loads(off_config.read_text(encoding="utf-8"))
+    assert (
+        "host_key_sha256"
+        not in off_data["targets"]["live"]["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]
+    )
+    assert (
+        "host_key_sha256"
+        not in off_data["targets"]["live_direct"]["queues"]["cpu"][
+            "environments"
+        ]["ubuntu"]
+    )
+    assert off_data["targets"]["direct"]["host_key_check"] == "off"
+    assert "host_key_sha256" not in off_data["targets"]["direct"]
+
+    missing_command, _ = _render_live_config(
+        tmp_path / "missing",
+        host_key_mode="secured",
+        container_pin=live_pin,
+    )
+    missing = subprocess.run(
+        missing_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert missing.returncode != 0
+    assert "--direct-container-host-key-pin" in missing.stderr
+
+    from compute_mcp.config import ConfigError, load_config, pin_host_key
+
+    secured_loaded = load_config(secured_config)
+    direct_target = secured_loaded.targets["direct"]
+    assert direct_target.needs_host_key
+    assert direct_target.host_key_sha256 is None
+    tofu_pin = "SHA256:" + "T" * 43
+    pinned = pin_host_key(secured_loaded, direct_target, tofu_pin)
+    assert pinned.targets["direct"].host_key_sha256 == tofu_pin
+    written = tomllib.loads(secured_config.read_text(encoding="utf-8"))
+    assert written["targets"]["direct"]["host_key_check"] == "accept-new"
+    assert written["targets"]["direct"]["host_key_sha256"] == tofu_pin
+    assert (
+        written["targets"]["live_direct"]["queues"]["cpu"]["environments"][
+            "ubuntu"
+        ]["host_key_sha256"]
+        == direct_pin
+    )
+    off_loaded = load_config(off_config)
+    assert not off_loaded.targets["direct"].needs_host_key
+    with pytest.raises(ConfigError):
+        pin_host_key(off_loaded, off_loaded.targets["direct"], tofu_pin)
+
+
+def test_provision_derives_home_dirs_for_all_rendered_environments(tmp_path):
+    provision = (
+        REPO / "scripts" / "ci" / "live_stack" / "provision.sh"
+    ).read_text(encoding="utf-8")
+    marker = "<<'PYCONFIGENVS'\n"
+    start = provision.index(marker) + len(marker)
+    end = provision.index("\nPYCONFIGENVS\n", start)
+    snippet = provision[start:end]
+
+    render_root = tmp_path / "render"
+    command, config_file = _render_live_config(
+        render_root,
+        runtime="apptainer",
+        host_key_mode="secured",
+        container_pin="SHA256:" + "L" * 43,
+        direct_pin="SHA256:" + "D" * 43,
+        extra_args=[
+            "--clean-image",
+            "/tmp/cmcp-live-stack/clean/ubuntu-clean.sif",
+            "--clean-image-digest",
+            "sha256:" + "0" * 64,
+            "--clean-host-key-pin",
+            "SHA256:" + "C" * 43,
+        ],
+    )
+    rendered = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    homes = render_root / "homes"
+    derived = subprocess.run(
+        [sys.executable, "-c", snippet, str(config_file), str(homes)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert derived.returncode == 0, derived.stderr
+    paths = set(derived.stdout.splitlines())
+    assert str(homes / "live/queues/cpu/environments/ubuntu") in paths
+    assert str(homes / "live/queues/cpu/environments/ubuntu-clean") in paths
+    assert str(homes / "live/workspaces/shared") in paths
+    assert str(homes / "live/workspaces/agents") in paths
+    assert str(homes / "live_direct/workspaces/agents") in paths
 
 
 FAKE_PYTEST_PYTHON = r"""#!/usr/bin/env bash
@@ -475,3 +699,41 @@ def test_unset_live_tokens_removes_exported_tokens():
     assert "COMPUTEMCP_LIVE_TOKEN_LIVE=" not in result.stdout
     assert "COMPUTEMCP_LIVE_TOKEN_OPERATOR=" not in result.stdout
     assert "COMPUTEMCP_LIVE_RUNTIME=docker" in result.stdout
+
+
+def test_data_fixtures_create_deterministic_layout(tmp_path):
+    module = _load_module(
+        "live_data_fixtures_test", REPO / "tests_live" / "data_fixtures.py"
+    )
+    root = tmp_path / "tree"
+    tree = module.create_fixtures(root)
+    assert tree.input.is_dir() and tree.output.is_dir()
+    assert tree.foreign.is_dir() and tree.ungranted.is_dir()
+    assert tree.group_research.is_dir() and tree.relocated.is_dir()
+    assert tree.permissive_world_research.is_dir()
+    assert tree.permissive_group_research.is_dir()
+    assert tree.foreign_owned_research.is_dir()
+    assert tree.symlink_parent.is_symlink()
+    assert tree.symlinked_research.resolve() == tree.symlinked_research_canonical.resolve()
+    assert tree.headless.is_dir()
+    assert tree.ordinary_file.is_file()
+    # Host permissions deliberately allow writing so ro-mount failures test
+    # the bind mode instead of UNIX permissions.
+    assert stat.S_IMODE(tree.input.stat().st_mode) & 0o002
+    assert stat.S_IMODE(tree.input_readme.stat().st_mode) & 0o002
+    assert stat.S_IMODE(tree.group_research.stat().st_mode) & 0o020
+    assert stat.S_IMODE(tree.permissive_world_parent.stat().st_mode) == 0o777
+    assert stat.S_IMODE(tree.permissive_group_parent.stat().st_mode) == 0o775
+    assert tree.permissive_world_file.is_file()
+    assert tree.permissive_group_file.is_file()
+    assert tree.foreign_owned_file.is_file()
+    assert tree.symlinked_research_file.is_file()
+    assert os.readlink(tree.relative_link) == "README.txt"
+    assert os.readlink(tree.absolute_link) == str(tree.input_readme)
+    assert os.readlink(tree.external_link) == str(tree.ungranted_secret)
+    assert os.readlink(tree.relocated_relative_link) == "note.txt"
+    assert os.readlink(tree.relocated_absolute_link) == str(
+        tree.relocated_note
+    )
+    assert os.access(tree.headless_script, os.X_OK)
+    assert module.main(["verify", "--root", str(root)]) == 0

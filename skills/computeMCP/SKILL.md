@@ -1,6 +1,6 @@
 ---
 name: computeMCP
-description: Use the Terok `compute` MCP to work on remote development/compute containers and native host targets. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queues, config v2 queue-local environments, nested queue limits, locked presets and access trees, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
+description: Use the Terok `compute` MCP to work on remote development/compute containers and native host targets. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queues, config v2 queue-local environments, nested queue limits, locked presets and access trees, operator-approved research-directory requests, preflight checks for a user-provided folder or directory path, and explicit per-job data mounts, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, data directory request, user-provided folder or directory path, check directory access before submitting, approved research directory, data handle or mount, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_data_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
 ---
 
 # computeMCP
@@ -41,6 +41,7 @@ example, under **opencode**:
 | `computeMCP_targets` | `compute_computeMCP_targets` |
 | `computeMCP_file_upload` | `compute_computeMCP_file_upload` |
 | `computeMCP_session_read` | `compute_computeMCP_session_read` |
+| `computeMCP_data_request` | `compute_computeMCP_data_request` |
 
 The leading `compute_` is only the client's server-name prefix; the tool itself
 is called `computeMCP_*`. Call whatever name the client exposes. Clients that
@@ -53,6 +54,13 @@ Call `computeMCP_targets()` (or `computeMCP_targets(detail="minimal")` for a
 cheap target pick) before anything else. It lists the systems this task is
 allowed to use, with their state. Use **only** target names it returns -
 targets are ACL-scoped and any other name is rejected.
+
+Before preparing or submitting a job that needs a directory the user named,
+run the directory access check in section 1.5. If the directory is outside the
+job home or an available workspace mount and `computeMCP_data_list` does not
+show an active grant for it, request access and wait for approval before
+calling `computeMCP_job_preview` or `computeMCP_job_start`. Never submit a job
+to test whether a user-provided directory exists.
 
 ```
 computeMCP_targets(detail="minimal")
@@ -195,8 +203,8 @@ Job states: `submitting`, `pending`, `starting`, `ready`, `stopping`,
 Tools:
 
 ```
-computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?)
-computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?)
+computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)
+computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)
 computeMCP_job_list(target?)                  # own private jobs + each shared job
 computeMCP_job_status(job_id)                 # state, slurm_job_id, root_mode, home, base_digest, node
 computeMCP_job_logs(job_id, stream="both")    # bounded Slurm stdout/stderr and result.json
@@ -328,6 +336,11 @@ Headless private jobs and workspaces:
   path; shared jobs always mount the shared target workspace read-write. A
   helper without `headless_jobs_v1` and `target_workspace_v1` fails closed
   before submission or dispatch.
+- Private interactive and headless jobs both accept explicit `data_handles`
+  for operator-approved research directories (see section 1.5). Data mounts
+  coexist with `workspace`; a headless `cwd` may also be inside a selected
+  data mount destination. Omitted/empty handles mount no data, and handles do
+  not select queues, environments or extra compute resources.
 - A headless job has no SSH endpoint: `job_wait` waits for scheduler terminal
   state, exec/PTY/files/detach return `headless_no_endpoint`, and the result is
   in `result.json` under the job state directory. Use
@@ -784,7 +797,10 @@ Rules:
   rendered argv fingerprint/association/stage or `COMPUTEMCP_PROVISION_ENV`/
   `COMPUTEMCP_COMPUTE_PROVISION_ENV` hook after reload), the result carries
   `settings_conflict` and the existing `job_id`; the gateway does not replace
-  it and reports `shared_profile_conflict` on creation attempts.
+  it and reports `shared_profile_conflict` on creation attempts. Shared jobs
+  also accept explicit `data_handles` only when the eligible shared audience
+  all holds compatible grants and the selection is exactly identical on reuse;
+  see section 1.5.
 - `kind="private"` submits a private Slurm job owned by your client and
   consumes one quota slot. It is rejected on a non-Slurm Docker target.
 - `clean_home` selects the private job's home. Your value wins over the
@@ -814,7 +830,11 @@ Rules:
   Omitting it never selects your only private job. A `job_id` is valid only on
   a job-enabled Slurm target; a non-Slurm target rejects it with `400`
   `'job_id' is only valid on a Slurm job target` rather than silently using its
-  container. Durable job records are schema 3/4 only; older schemas fail closed. On session operations, a supplied `job_id` must match the
+  container. Older v2-only docs described durable job records as schema 3/4
+  only; the current reader accepts schema 3, 4, 5 and 6 (schema 5 adds
+  headless/workspace fields, schema 6 adds explicit data-mount selection and
+  shared attach state). Schema 1/2 records fail closed, and older readers
+  reject newer schemas including schema 6 fail closed. On session operations, a supplied `job_id` must match the
   session's job; `computeMCP_sessions(..., job_id=...)` filters the list.
   Every session/PTY operation resolves the live client/config snapshot and
   revalidates current target and queue grants (and job ownership/target for
@@ -848,6 +868,275 @@ computeMCP_file_upload(target="hal", local_path="/tmp/run.sh", remote_path="/wor
 
 `computeMCP_job_start(target="hal", kind="shared")` returns
 `target does not use Slurm jobs`.
+
+### 1.5 Operator-approved research directories
+
+Before you prepare or submit a job that needs a user-provided directory, check
+access first. Use the tool names your MCP client exposes (section 0), discover
+the target and its capabilities with `computeMCP_targets()` and
+`computeMCP_status(target)`, then call
+`computeMCP_data_list(target=..., path?, cursor?, limit?)`. It returns
+`{"items": [...], "next_cursor": ...}` with this client's active resources on
+that target; each item has `handle` (`data_...`), `grant_id`, `native_path`,
+`mount_path`, `access` (`ro`/`rw`), revisions, `label` and `availability`
+(`verified_on_route` after a successful approval/proactive-grant probe,
+otherwise `unchecked`). `path` is an optional exact native resource-root
+filter; `limit` is 1..200. A handle is a selection token, not authorization,
+and does not select a queue, environment or extra compute resources.
+
+Use `computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` to map a
+user-provided native path under an approved root to a handle and prospective
+container path. It uses path-component boundaries and returns `matched: true`
+with `handle`, `grant_id`, `native_path`, `mount_path`, `container_path`,
+`relative_suffix`, `access` and availability, or `matched: false` with
+`reason: "no_match"` and empty `choices`, or `reason: "ambiguous"` and
+candidate `choices` to resolve explicitly. `access="rw"` never matches a `ro`
+grant. `data_list` and `data_resolve` are lexical and never read the target
+filesystem, and `data_request` never probes it either. An unknown or ungranted
+path therefore returns `no_match`, which does not prove the directory is
+missing; a missing, non-directory or unreadable source is detected when the
+approval/proactive-grant probe or the job activation gate checks it. If the
+path is inside the job home or an available workspace mount, no data grant is
+needed.
+
+If no active grant covers the path, ask the user to confirm the exact native
+directory path exists on the target. Before creating a duplicate, list your
+requests with `computeMCP_data_requests(target?, status="pending", cursor?, limit?)`
+(default `pending`; use `approved`/`denied`/`cancelled`/`all` for history) and
+inspect one with `computeMCP_data_request_status(request_id=...)`. The request
+object reports `request_id`, `state`, requested and approved paths and access,
+`decision_actor`/`decision_reason`, `approved_mount_path`, and any
+`handle`/`grant_id`/`grant_state`; unknown or foreign IDs return
+`data_not_found`. Then call
+`computeMCP_data_request(target=..., path=..., access=..., reason=..., label?, request_id?)`
+for a DIRECTORY, with a specific research purpose. Request `"ro"` for inputs
+and `"rw"` only when the workflow needs writes. `label` is optional;
+`request_id` is an optional 1..128 character idempotency key distinct from the
+issued `dreq_...` ID (the same key with different parameters returns
+`request_state_conflict`; an identical pending request is deduplicated). The
+call returns a pending request promptly and never probes the remote filesystem,
+opens a route or grants access. Return the pending request ID and requested
+path/mode to the user, tell the user the request grants nothing until an
+operator approves it, and give the operator the commands below. Do not call
+`job_preview` or `job_start` for work that depends on the directory until
+approval succeeds; a job with omitted or empty `data_handles` starts with no
+data mounts and fails later inside the container when the path is missing.
+Continue independent work, then poll `computeMCP_data_request_status` and
+`computeMCP_data_requests`.
+
+Operator commands (admin token; global flags such as `--client` and `--json`
+go before the subcommand):
+
+- `computeMCP-gatewayctl data-request <ID>` shows one request;
+  `computeMCP-gatewayctl data-requests` lists pending requests (filters
+  `--status`, `--target`, `--for-client`, `--path` and pagination
+  `--cursor`/`--limit`).
+- `computeMCP-gatewayctl data-approve <ID>` approves it and inherits the
+  requested mode by default. Optional mutually exclusive `--read-only` or
+  `--read-write` sets the mode; `--path PATH` corrects the source path
+  (without `--mount-at PATH`, the destination defaults to the corrected
+  source), `--mount-at PATH` relocates the container destination,
+  `--label TEXT` names the resource, and `--reason TEXT` records the decision
+  reason.
+- `computeMCP-gatewayctl data-deny <ID>` denies it (optional `--reason TEXT`);
+  `computeMCP-gatewayctl data-request-cancel <ID>` cancels a pending request
+  (optional `--reason TEXT`); `computeMCP-gatewayctl data-revoke <GRANT_ID>`
+  revokes a grant (optional `--reason TEXT`).
+- The operator may instead grant proactively with
+  `computeMCP-gatewayctl data-grant <target> --for-client <client> --path PATH --read-only`
+  (or `--read-write`), with optional `--mount-at PATH`, `--label TEXT` and
+  `--reason TEXT`; list grants with `computeMCP-gatewayctl data-grants`
+  (active by default; `--status all` includes revoked; filters as above).
+
+Approval and proactive `data-grant` require a managed Slurm container target
+and probe the source over an already-open authorized route. They fail closed
+with `route_required` when no route is open, `data_capability_missing` when
+the target or helper lacks data support, `data_source_protected` or
+`data_source_invalid` for rejected paths, `data_source_missing` or
+`data_source_not_directory` for a missing or non-directory source,
+`data_source_unavailable` for an unreadable or non-writable (for `rw`), or
+nested-mount source,
+and `mount_path_conflict` for a protected or conflicting destination. If
+approval is denied or fails, report the error to the user and do not submit the
+job or retry around it. If approval returns `route_required`, the operator must
+first run `computeMCP-gatewayctl target-open <target>` for the physical target
+(with `--2fa` when required), then re-run `data-approve <ID>`. Do not assume
+approval, request repeatedly, probe unapproved host paths, or try another mount
+method. After approval re-run `computeMCP_data_list`/`computeMCP_data_resolve`,
+use the EFFECTIVE mode and container path, and only then pass the handles to
+preview and start.
+
+MCP exposes no approve, deny, proactive-grant or cross-client grant-list tool.
+An MCP client with `admin = true` can use `computeMCP_data_requests` and
+`computeMCP_data_request_status` to inspect all clients' requests, and
+`computeMCP_data_request_cancel` and `computeMCP_data_release` accept exact IDs
+with admin authorization, but `computeMCP_data_list` still lists only its own
+active resources. Use the admin CLI above or the admin HTTP routes for
+approvals, denials, proactive grants and cross-client grant listing.
+
+For each job, explicitly pass only the necessary `data_handles=[...]` to BOTH
+`computeMCP_job_preview` and `computeMCP_job_start`. Omitted, `null` or empty
+means no extra data mounts: there are no implicit mounts and no automatic
+mounting of all your grants. Selection accepts at most 32 unique `data_...`
+handles (the bound); valid handles are normalized to sorted order, so selection
+order does not change semantics. Invalid IDs, duplicates and oversize lists are
+rejected locally; no raw path, mount option or mode override is accepted in a
+job request. Data mounts apply to private interactive/headless jobs and shared
+jobs. Shared jobs additionally require compatible grants for every currently
+eligible non-admin shared-use client in the pinned queue/environment audience
+(effective mode is `rw` only if all have `rw`, otherwise `ro`; a missing grant
+is a conflict), and reuse requires exactly matching normalized mounts and plan;
+choose a private job if that policy cannot be met. Never omit or alter handles
+to bypass a shared-profile conflict; the gateway returns
+`shared_profile_conflict`/`shared_data_access_conflict` and never remounts a
+running shared container. Shared previews and job metadata expose your own
+grant IDs, never another client's grant identity; operator diagnostics may
+show full audience evidence.
+
+Approval source validation accepts a research subdirectory under a home when
+it does not expose protected credentials or control paths. Final source
+directories may be owned by another user and accessed through group/other
+permissions or ACLs; intermediate ancestors may have any ownership,
+permissions and symlinks (approval canonicalizes symlinked paths), with
+mutable shared-storage path replacement accepted as a residual risk. An `rw`
+request/approval requires actual write access on the final source directory;
+`ro` accepts readable non-writable directories. Whole-home grant
+roots, ancestors containing the configured target host home
+(`container.host_home`), and sources containing or under protected
+credential/control components (for example `.ssh`, `.gnupg`, `tokens.toml`)
+are rejected. Protected destinations include `/computemcp`,
+`/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
+`/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
+`/lib32`, `/libx32`, `/run`, `/tmp`, `/boot`, `/var`, `/opt`, `/root` and the
+actual managed home(s)/workspace; destination collisions reject instead of
+relocating. Approval and job selection reject duplicate or overlapping
+destinations and contradictory overlapping source modes, including overlap
+with the target's read-write home/workspace binds (`ro` over a `rw` bind is
+rejected).
+
+Use returned container mount paths inside commands, `cwd` and file operations.
+Do not assume they equal native paths; `computeMCP_data_list` and
+`computeMCP_data_resolve` show both native and container paths. A read-only
+grant is mounted read-only and is not writable; `ro` prevents writes through
+that mount rather than preventing external writers, and grants reference
+mutable live directories, not snapshots. Preview is offline: it opens no
+route, contacts no helper and probes no filesystem, reports availability
+`unchecked`, and does not prove a directory exists on the allocated node.
+Approval and proactive `data-grant` probe the source once over an already-open
+authorized route and reject a missing or non-directory source with
+`data_source_missing` or `data_source_not_directory`; a queued job also fails
+closed at the activation gate if the source vanished after approval.
+Submission validates helper capability and the mount plan; preview is offline,
+so it cannot prove the source still exists or is usable. Startup runs a
+compute-node activation gate that rechecks current grants, shared audience and
+actual storage availability before any user command or container starts. A
+source that disappears (`data_source_missing`), is no longer a directory
+(`data_source_not_directory`), changes canonical path or identity
+(`data_source_changed`), is not readable and searchable (`R_OK`/`X_OK`), is
+not writable for `rw` (`W_OK`/`X_OK`) or contains nested mountpoints
+(`data_source_unavailable`) fails startup closed;
+revoked or changed grants
+fail with `data_grant_revoked`, `data_access_denied`,
+`shared_data_access_conflict` or `data_not_found`. ComputeMCP never creates a
+missing source directory or changes its permissions. The gate waits up to
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s)
+for the gateway decision; denial, expiry, mismatch or timeout fails closed
+before any container or user command, and sources are revalidated immediately
+before runtime startup. Startup checks narrow but do not eliminate races on
+mutable shared storage.
+
+With a nonempty selection, the helper validates and writes `data-plan.json`
+before `sbatch`, and the compute-node gate validates the plan shape and digest
+against the actual plan contents. Private plan digests include grant
+identity/revision; shared plan digests use client-independent mount facts plus
+the frozen audience, while per-client grant IDs/revisions stay separate
+audience evidence. A nonempty data job with a missing, malformed or
+digest-mismatched plan file fails closed before any container or user command;
+an empty selection has no plan file and keeps baseline startup.
+
+Mount selections cannot be changed in a running container. Request a new
+job/container only with the intended resource authorization; do not stop a
+running simulation to add a mount. Reuse an existing submission's `request_id`
+after a timeout only with IDENTICAL parameters (a matching replay returns the
+original job; changed handles or selection need a new request ID and conflict
+on the same key). A modified selection needs a new request ID. Detach/reattach
+preserves the frozen mounts; recreating a container needs current authorization.
+
+Cancel an unnecessary pending request with
+`computeMCP_data_request_cancel`. Relinquish your approved access with
+`computeMCP_data_release(grant_id=...)` (idempotent). Neither deletes the
+underlying directory or any copied data. Operator `data-revoke` and client
+release block future submissions and pre-activation queued jobs (listed under
+`affected.queued`), report activated/in-flight jobs separately
+(`affected.in_flight`) and list already-running jobs (`affected.running`).
+Already-running private jobs may retain their frozen mounts until they end or
+an operator explicitly cancels them; revocation does not guarantee removal
+from running processes, erase copied data, or close unrelated users' work.
+For shared jobs, revocation denies new accesses/attaches and closes the
+affected client's gateway-managed sessions, while reporting that running
+processes may retain access until the shared container stops; only an explicit
+operator cancellation removes it fully. `computeMCP-slurm`, `job_test`,
+target tests, drafts and open/connect/refresh are not data-mount surfaces.
+
+```python
+# 1. Discover and request access to a directory (never a file).
+computeMCP_data_list(target="jupiter")
+computeMCP_data_request(
+    target="jupiter", path="/project/plasma/input", access="ro",
+    reason="Read PIConGPU density inputs for campaign 42",
+    request_id="campaign42-input-request",
+)
+# Returns pending dreq ID promptly; tell the user to ask the operator:
+#   computeMCP-gatewayctl data-approve <pending request ID>
+# Continue independent work, then poll:
+computeMCP_data_request_status(request_id="dreq_example")
+
+# 2. After approval inspect the effective grant and resolve a native path.
+computeMCP_data_list(target="jupiter")
+computeMCP_data_resolve(
+    target="jupiter", path="/project/plasma/input/density.h5", access="ro"
+)
+
+# 3. Private interactive job: explicit handles on BOTH preview and start.
+computeMCP_job_preview(
+    target="jupiter", kind="private", queue="gpu", environment="picongpu",
+    data_handles=["data_input", "data_results"],
+)
+computeMCP_job_start(
+    target="jupiter", kind="private", queue="gpu", environment="picongpu",
+    data_handles=["data_input", "data_results"], request_id="campaign42-run1",
+)
+
+# 4. Private headless job: same explicit selection; cwd may be under an
+# approved mount destination (for example data_results mounted at
+# /scratch/widera/campaign42 containing analysis.py).
+computeMCP_job_preview(
+    target="jupiter", kind="private", queue="gpu", environment="picongpu",
+    run_mode="headless", command=["python3", "analysis.py"],
+    cwd="/scratch/widera/campaign42",
+    data_handles=["data_input", "data_results"],
+)
+computeMCP_job_start(
+    target="jupiter", kind="private", queue="gpu", environment="picongpu",
+    run_mode="headless", command=["python3", "analysis.py"],
+    cwd="/scratch/widera/campaign42",
+    data_handles=["data_input", "data_results"], request_id="campaign42-analysis",
+)
+
+# 5. Shared job: only with audience-wide compatible grants and exact reuse.
+computeMCP_job_preview(
+    target="jupiter", kind="shared", environment="picongpu",
+    data_handles=["data_shared_input"],
+)
+computeMCP_job_start(
+    target="jupiter", kind="shared", environment="picongpu",
+    data_handles=["data_shared_input"],
+)
+
+# 6. Cancel pending request or relinquish a grant (never deletes data).
+computeMCP_data_request_cancel(request_id="dreq_example")
+computeMCP_data_release(grant_id="dgrant_example")
+```
 
 ## 2. Run a command
 
@@ -1142,9 +1431,9 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_targets(detail="full" or "minimal")` | List available systems; default full rows include `sharing`/`node_info`/`agent`, `detail="minimal"` returns only `name`/`state`/`sharing`/`remaining_jobs`/`connected` (do this first) |
 | `computeMCP_status(target)` | State/route/clients/`sharing`/`node_info`/`agent`/errors for one system |
 | `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command (synchronous; default 900 s timeout; partial output discarded on timeout; use sessions for multi-minute work) |
-| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime, config v2 queue-local environment and private headless/workspace fields; response adds readiness booleans and, for multi-node, `multi_node_scope` |
+| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime, config v2 queue-local environment, private headless/workspace fields and explicit sorted `data_handles` (at most 32; omitted/empty = no data mounts); response adds readiness booleans, data mount metadata and, for multi-node, `multi_node_scope` |
 | `computeMCP_job_logs(job_id, stream="both")` | Bounded, sanitized Slurm stdout/stderr and result summary for a headless job; safe unavailable code when logs are not created yet |
-| `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets and v2 `queue_limits` additively; never reserves, opens or submits |
+| `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets, v2 `queue_limits` and projected `data_mounts` additively; validates the same explicit `data_handles` as start; never reserves, opens, probes or submits |
 | `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`); v2 environment narrows scope |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?, environment?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete; v2 pending trust omits pins/hooks/secrets |
 | `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); never submits or returns a job id |
@@ -1153,6 +1442,13 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_job_status(job_id)` | One job's state, effective settings and additive readiness fields (`scheduler_running`/`endpoint_published`/`authenticated_ready`), never internal correlation state |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal; leaves the job intact |
 | `computeMCP_job_stop(job_id)` | Cancel one job (operator-only for the shared job) |
+| `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request operator approval for a directory (`access="ro"` or `"rw"`); returns pending request promptly; never blocks, probes or grants access |
+| `computeMCP_data_requests(target?, status?, cursor?, limit?)` | List your own requests (`status` default `pending`; `approved`/`denied`/`cancelled`/`all`; limit 1..200) |
+| `computeMCP_data_request_status(request_id)` | Inspect your request, decision and linked grant status; foreign/unknown return the same `data_not_found` |
+| `computeMCP_data_request_cancel(request_id, reason?)` | Cancel your pending request; approved requests require release/revoke and return `request_state_conflict` |
+| `computeMCP_data_list(target, path?, cursor?, limit?)` | List active accessible resources on a target with native/container paths, effective mode, handle and grant ID |
+| `computeMCP_data_resolve(target, path, access)` | Lexical lookup under approved roots; returns handle, suffix and container path or explicit ambiguity/no match; never reads host files |
+| `computeMCP_data_release(grant_id, reason?)` | Relinquish your own grant; idempotent; never deletes data; reports affected queued/in-flight/running jobs |
 | `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | New PTY session |
 | `computeMCP_session_write(session_id, data, job_id?)` | Send input to a session |
 | `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Read+clear output; response adds `running`, `command_exit_status`, `shell_integration`; `wait` blocks for output, close, or foreground command completion; `clean=True` adds cleaned `text` alongside raw `data` |
@@ -1248,6 +1544,40 @@ computeMCP_exec(target="frontier", command="hostname")
 computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi")
 ```
 
+## 6.2 Research-directory data example
+
+The full private interactive, private headless and shared patterns are in
+section 1.5. In short:
+
+```
+# Native path is what the user/operator names; container path is what the
+# job must use. Discover both with data_list/data_resolve after approval.
+computeMCP_data_list(target="frontier")
+computeMCP_data_resolve(target="frontier", path="/data/campaign/input", access="ro")
+
+# Example native /data/campaign/input is granted ro and mounted at
+# /mnt/campaign/input, while /data/campaign/output is granted rw at
+# /data/campaign/output. Pass handles explicitly to preview AND start.
+computeMCP_job_preview(
+    target="frontier", kind="private",
+    overrides={"gpus-per-node": 1},
+    data_handles=["data_input", "data_output"],
+)
+job = computeMCP_job_start(
+    target="frontier", kind="private",
+    overrides={"gpus-per-node": 1},
+    data_handles=["data_input", "data_output"], request_id="campaign-run1",
+)
+computeMCP_job_wait(job["job_id"], timeout=3600)
+computeMCP_exec(
+    target="frontier", job_id=job["job_id"],
+    command="cat /mnt/campaign/input/density.h5 > /data/campaign/output/summary.txt",
+)
+# Without data_handles, start/preview select no data mounts at all.
+# Shared jobs need compatible grants for every eligible shared-use client and
+# exactly matching handles on reuse; never drop handles to bypass a conflict.
+```
+
 ## 7. Rules
 
 - Read this skill before the first `computeMCP_*` call; loading is mandatory
@@ -1314,6 +1644,26 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   privileges of the non-root `container_user`; there is no container sandbox.
   Use only operator-granted target access and report errors instead of trying
   to bypass key/host-key checks.
+- Research-directory access is operator-approved and separate from jobs:
+  before preparing or submitting a job that uses a user-provided directory,
+  check access with `computeMCP_data_list`/`computeMCP_data_resolve`; if it is
+  not already granted, confirm the exact directory with the user, request it,
+  and wait for approval before any preview or start. Never submit a job to test
+  whether a directory exists. Request only a directory with explicit `ro`/`rw`
+  and a specific reason, pass the pending ID to the user
+  (`computeMCP-gatewayctl data-approve ID`), poll status, and honor the
+  effective path/mode the operator approved. A handle is
+  not authorization; never omit `data_handles` to bypass shared selection
+  rules and never mount all grants implicitly. Pass the same explicit
+  `data_handles` (at most 32 unique, normalized to sorted order; omitted/empty
+  means no mounts) to both preview and start for private interactive/headless
+  and shared jobs, and use returned container paths. Running containers cannot
+  gain mounts; recreate with current authorization instead. Cancel pending
+  requests or release your own grant; revoke/release never deletes data,
+  blocks queued/in-flight activation, may leave running jobs with their frozen
+  mounts and closes affected shared sessions while reporting affected jobs.
+  Grants reference mutable live storage: `ro` prevents writes through that
+  mount, not external changes, and copied data is not recalled.
 - Administrator actions (`clients`, `reload`, `enrollments`/`approve`,
   `job-release`, cross-client views) require the operator's explicit
   `admin = true`; a wildcard client or enrollment is not admin. Admin identity

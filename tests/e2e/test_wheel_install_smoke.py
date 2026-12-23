@@ -62,7 +62,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         timeout=180,
     )
     assert build.returncode == 0, build.stdout + build.stderr
-    wheels = list(dist.glob("computemcp_gateway-*.whl"))
+    wheels = list(dist.glob("*.whl"))
     assert len(wheels) == 1
     wheel = wheels[0]
     with zipfile.ZipFile(wheel) as archive:
@@ -168,9 +168,14 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         "CANCEL",
         "ATTACH",
         "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
     ]
     assert manifest["remote_costs"]["ATTACH"] == 1
     assert manifest["remote_costs"]["DETACH"] == 1
+    assert manifest["remote_costs"]["DATA_PROBE"] == 0
+    assert manifest["remote_costs"]["DATA_ACTIVATE"] == 0
+    assert manifest["data_mounts_v1"] is True
     for filename in manifest["files"]:
         assert (bundle_dir / filename).is_file(), filename
     assert "legacy_actions" not in manifest
@@ -181,6 +186,14 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     assert "PROTOCOL_VERSION = 1" in helper_text
     mux_text = (bundle_dir / "computemcp-mux.py").read_text(encoding="utf-8")
     assert "PROTOCOL_VERSION = 3" in mux_text
+    # The packaged helper advertises the same contract as the manifest.
+    caps = _run([vpython, bundle_dir / "computemcp-slurm-ops.py", "--capabilities"])
+    assert caps.returncode == 0, caps.stderr
+    helper_caps = json.loads(caps.stdout)
+    assert helper_caps["protocol_version"] == manifest["helper_protocol"]
+    assert helper_caps["operations"] == manifest["operations"]
+    assert {"DATA_PROBE", "DATA_ACTIVATE"} <= set(helper_caps["operations"])
+    assert helper_caps["data_mounts_v1"] is True
     # Installed MCP server module exposes the new closed tools.
     tools = _run(
         [

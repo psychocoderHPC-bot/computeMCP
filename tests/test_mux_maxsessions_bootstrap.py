@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import shutil
 import socket
@@ -38,6 +39,7 @@ from compute_mcp.bundle import (
 )
 from compute_mcp.config import (
     BundleConfig,
+    ContainerConfig,
     SSHConfig,
     TargetConfig,
     TransportConfig,
@@ -205,6 +207,7 @@ class _MuxProcessFactory:
     async def __call__(self, process) -> None:
         command = process.command or ""
         self.state["commands"].append(command)
+        self.state["events"].append(("exec", command))
         self.state["active"] += 1
         self.state["max_active"] = max(
             self.state["max_active"], self.state["active"]
@@ -284,6 +287,7 @@ async def _mux_login(
         "connections": 0,
         "auths": 0,
         "commands": [],
+        "events": [],
         "active": 0,
         "max_active": 0,
         "sessions_started": 0,
@@ -305,6 +309,7 @@ async def _mux_login(
 
     def sftp_factory(chan):
         state["sftp_opened"] += 1
+        state["events"].append(("sftp", None))
         return asyncssh.SFTPServer(chan)
 
     server = await asyncssh.listen(
@@ -502,6 +507,81 @@ async def test_mux_bootstrap_deploys_bundle_and_runs_real_helper_at_max_sessions
             relay.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(relay.wait_closed(), 5.0)
+
+
+async def test_mux_bootstrap_resolves_symbolic_host_home_before_helper_at_max_sessions_one(
+    tmp_path, monkeypatch
+):
+    """Symbolic host_home must resolve before the single mux session opens."""
+    client_key = tmp_path / "route_client_key"
+    asyncssh.generate_private_key("ssh-ed25519").write_private_key(
+        str(client_key)
+    )
+    tools = _write_tools(tmp_path)
+    deploy_dir = tmp_path / "deploy"
+    expected_home = str(tmp_path.resolve())
+    async with _mux_login(
+        tmp_path,
+        monkeypatch,
+        client_key=client_key,
+        deploy_dir=deploy_dir,
+        tools=tools,
+    ) as (state, mgr, target, alias, _server):
+        target = dataclasses.replace(
+            target,
+            container=ContainerConfig(
+                runtime="apptainer",
+                host_home="$HOME/computemcp-homes/rosi/home",
+            ),
+        )
+        tunnel = await asyncio.wait_for(
+            mgr.open_job_route(
+                target,
+                alias,
+                provision=False,
+                limits=MuxLimits(handshake_timeout=10.0),
+            ),
+            CONNECT_TIMEOUT,
+        )
+        try:
+            assert tunnel.is_alive()
+            assert tunnel.account_home == expected_home
+            commands = state["commands"]
+            assert commands.count(bundle_module.HOME_COMMAND) == 1
+            home_index = commands.index(bundle_module.HOME_COMMAND)
+            helper_index = next(
+                index
+                for index, command in enumerate(commands)
+                if "computemcp-mux.py" in command
+            )
+            mkdir_index = next(
+                index
+                for index, command in enumerate(commands)
+                if command.startswith("mkdir -p ")
+            )
+            manifest_index = next(
+                index
+                for index, command in enumerate(commands)
+                if command.startswith("head -c ")
+            )
+            assert home_index < mkdir_index < manifest_index < helper_index
+            # The HOME probe also preceded every SFTP subsystem session.
+            events = state["events"]
+            home_event = events.index(
+                ("exec", bundle_module.HOME_COMMAND)
+            )
+            sftp_events = [
+                index
+                for index, (kind, _detail) in enumerate(events)
+                if kind == "sftp"
+            ]
+            assert sftp_events
+            assert all(home_event < index for index in sftp_events)
+            assert state["process_errors"] == []
+            assert state["max_active"] == 1
+        finally:
+            await asyncio.wait_for(tunnel.stop(), RUN_TIMEOUT)
+        assert await _wait_until(lambda: state["active"] == 0)
 
 
 # ---------------------------------------------------------------------------

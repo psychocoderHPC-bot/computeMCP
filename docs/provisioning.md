@@ -256,7 +256,8 @@ protocol 1, renderer revision `computemcp-slurm-renderer-v2`, parser version
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
 `sinfo-delimited-v2`), `inspect_kinds`, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
-`test_only_estimate` and `build_manifest_v2`; it participates in the bundle
+`test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+`target_workspace_v1` and `data_mounts_v1`; it participates in the bundle
 content digest so an upgraded bundle is redeployed on the next connect. Parser
 v5 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
 job names/comments cannot shift fields, isolates malformed ordinary rows with
@@ -274,14 +275,30 @@ manifests fail closed without unbounded buffering) and applies
 operation-specific capability/parser gates (`job_name_binding_v1` for managed
 known-ID observe/cancel, `stdout_stderr_separated` for typed
 inspection/TEST_ONLY/managed results, `test_only_estimate` for TEST_ONLY,
-`build_manifest_v2` for new builds, `renderer_revision` and `inspect_kinds`
-equality, and `parser_version`/`parser_versions` plus response parser versions
-where applicable); helper `--capabilities` remains an operator diagnostic. An
+`build_manifest_v2` for new builds, `data_mounts_v1` for data-mount plans,
+probes, activation decisions and `COMPUTEMCP_DEPLOYMENT_GENERATION`/
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` settings, `renderer_revision` and
+`inspect_kinds` equality, and `parser_version`/`parser_versions` plus response
+parser versions where applicable); helper `--capabilities` remains an operator
+diagnostic. The helper exposes typed `DATA_PROBE` (pure-Python route-node
+directory observation without shell interpolation) and `DATA_ACTIVATE`
+(atomic mode-0600 one-use activation decision write); `SUBMIT` carries an
+additive `data_mounts` plan only when nonempty and supported, the provisioning
+helper validates the plan and writes protected `<job_state_dir>/data-plan.json`
+before `sbatch` (private digest includes full mount specs; shared digest uses
+client-independent mount facts plus audience, with per-client grant
+IDs/revisions as separate audience evidence), and `computemcp-job.sh` runs the
+compute-node activation gate before any container or user command. The gate
+validates the helper-written plan shape, sources and digest; a nonempty data
+job with a missing, malformed, tampered or digest-mismatched plan file fails
+closed, while an empty selection keeps baseline startup (see the bundle README's
+data-directory section for source/destination checks and argv encoding). An
 explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
 widens it. A helper without parser v5 or `job_name_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
 the typed streams `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`,
-`ATTACH` and `DETACH` on the existing single channel; protocol 2 peers and
+`DATA_PROBE`, `DATA_ACTIVATE`, `ATTACH` and `DETACH` on the existing single
+channel; protocol 2 peers and
 legacy mux aliases/actions are rejected. The helper drains stdout/stderr
 concurrently under one byte/time budget, parses machine records only from
 stdout and sanitizes stderr into bounded diagnostics. The gateway's state root
