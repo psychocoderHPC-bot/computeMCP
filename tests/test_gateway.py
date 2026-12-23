@@ -5074,6 +5074,107 @@ async def test_console_2fa_prompt_cancel_lets_shutdown_complete(monkeypatch):
         release.set()
 
 
+async def test_console_2fa_prompt_cancel_restores_terminal_echo(monkeypatch):
+    import threading
+    import termios
+
+    import compute_mcp.factor as factor_mod
+
+    def clone_attrs(value):
+        return [
+            value[0],
+            value[1],
+            value[2],
+            value[3],
+            value[4],
+            value[5],
+            list(value[6]),
+        ]
+
+    attrs = clone_attrs(
+        [0, 0, 0, termios.ECHO | termios.ECHONL | termios.ICANON, 0, 0, []]
+    )
+    writes = []
+    closed = []
+    read_fds = []
+    read_state = {"wake_drained": False}
+    blocking_state = {"blocking": True}
+    tcset_whens = []
+    wake = threading.Event()
+
+    def fake_write(fd, data):
+        if fd == 41:
+            writes.append(data)
+        elif fd == 101:
+            wake.set()
+        return len(data)
+
+    def fake_read(fd, size):
+        read_fds.append(fd)
+        if fd == 100:
+            if read_state["wake_drained"]:
+                raise BlockingIOError
+            read_state["wake_drained"] = True
+            return b"\0"
+        if fd == 41:
+            raise AssertionError("cancelled prompt must not read the tty")
+        raise AssertionError(f"unexpected read from fd {fd}")
+
+    def fake_select(rlist, wlist, xlist, timeout=None):
+        if 41 in wlist:
+            return [], [41], []
+        if 41 in rlist:
+            assert wake.wait(timeout=5)
+            assert 100 in rlist
+            return [100], [], []
+        if 100 in rlist and wake.is_set():
+            return [100], [], []
+        return [], [], []
+
+    def fake_tcsetattr(fd, when, new_attrs):
+        assert fd == 41
+        tcset_whens.append(when)
+        attrs[:] = clone_attrs(new_attrs)
+
+    def fake_get_blocking(fd):
+        assert fd == 41
+        return blocking_state["blocking"]
+
+    def fake_set_blocking(fd, blocking):
+        assert fd == 41
+        blocking_state["blocking"] = blocking
+
+    monkeypatch.setattr(factor_mod, "_open_controlling_terminal", lambda: 41)
+    monkeypatch.setattr(factor_mod.os, "pipe", lambda: (100, 101))
+    monkeypatch.setattr(factor_mod.os, "write", fake_write)
+    monkeypatch.setattr(factor_mod.os, "read", fake_read)
+    monkeypatch.setattr(factor_mod.os, "close", lambda fd: closed.append(fd))
+    monkeypatch.setattr(factor_mod.os, "get_blocking", fake_get_blocking)
+    monkeypatch.setattr(factor_mod.os, "set_blocking", fake_set_blocking)
+    monkeypatch.setattr(factor_mod.select, "select", fake_select)
+    monkeypatch.setattr(factor_mod.termios, "tcgetattr", lambda fd: clone_attrs(attrs))
+    monkeypatch.setattr(factor_mod.termios, "tcsetattr", fake_tcsetattr)
+
+    gw = make_gateway()
+    task = asyncio.create_task(gw._console_command("connect --2fa t"))
+    for _ in range(200):
+        if not attrs[3] & termios.ECHO:
+            break
+        await asyncio.sleep(0.005)
+    assert not attrs[3] & termios.ECHO
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    assert attrs[3] & termios.ECHO
+    assert 41 not in read_fds
+    assert read_state["wake_drained"] is True
+    assert tcset_whens[-1] == termios.TCSANOW
+    assert blocking_state["blocking"] is True
+    assert set(closed) == {41, 100, 101}
+
+
 async def test_factor_never_in_status_or_logs(monkeypatch, caplog):
     gw, _ = _interactive_gateway()
     rec = {"calls": []}

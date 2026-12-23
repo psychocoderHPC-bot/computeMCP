@@ -84,7 +84,12 @@ from .enrollment import (
     PendingEnrollment,
     normalize_enrollment_grants,
 )
-from .factor import FactorPromptError, prompt_factor
+from .factor import (
+    FactorPromptCancellation,
+    FactorPromptError,
+    prompt_cancellation,
+    prompt_factor,
+)
 from .files import (
     JOB_ACCESS_DENIED_MESSAGE,
     REMOTE_PATH_NOT_FOUND_MESSAGE,
@@ -15687,14 +15692,20 @@ class Gateway:
             self._interactive = False
 
     async def _console_blocking(
-        self, func: Callable[..., Any], *args: Any, thread_name: str
+        self,
+        func: Callable[..., Any],
+        *args: Any,
+        thread_name: str,
+        cancel: Callable[[], None] | None = None,
     ) -> Any:
         """Run a blocking callable on an abandonable daemon worker thread.
 
         A blocked call in a default-executor worker keeps ``asyncio.run``'s
         executor shutdown waiting until the call returns.  A daemon worker
         thread hands its result back to the event loop and can be abandoned
-        when the awaiting task is cancelled.
+        when the awaiting task is cancelled.  Callers whose worker owns external
+        resources pass ``cancel`` so the resource is released before
+        cancellation propagates and the process can exit.
         """
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
@@ -15722,7 +15733,25 @@ class Gateway:
             name=thread_name,
             daemon=True,
         ).start()
-        return await future
+        try:
+            return await future
+        except asyncio.CancelledError:
+            if cancel is not None:
+                cancel()
+            raise
+
+    async def _console_factor_prompt(self) -> str:
+        cancellation = FactorPromptCancellation()
+
+        def _prompt() -> str:
+            with prompt_cancellation(cancellation):
+                return prompt_factor()
+
+        return await self._console_blocking(
+            _prompt,
+            thread_name="computeMCP-console-2fa",
+            cancel=cancellation.cancel,
+        )
 
     async def _read_console_line(self) -> str:
         """Read one console line without occupying the default executor."""
@@ -15774,9 +15803,7 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = await self._console_blocking(
-                        prompt_factor, thread_name="computeMCP-console-2fa"
-                    )
+                    factor = await self._console_factor_prompt()
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
@@ -15794,9 +15821,7 @@ class Gateway:
             factor = None
             if use_2fa:
                 try:
-                    factor = await self._console_blocking(
-                        prompt_factor, thread_name="computeMCP-console-2fa"
-                    )
+                    factor = await self._console_factor_prompt()
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
