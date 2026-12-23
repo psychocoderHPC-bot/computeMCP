@@ -5680,7 +5680,13 @@ def handle_data_probe(obj):
     record["is_directory"] = stat.S_ISDIR(st.st_mode)
     canonical = os.path.realpath(target_path)
     record["canonical_path"] = canonical
-    record["readable"] = os.access(target_path, os.R_OK)
+    if record["is_directory"]:
+        # A grant root must be both readable and searchable (executable) like
+        # the compute-node mount validators require; a read-only directory
+        # cannot be traversed by the container helper.
+        record["readable"] = os.access(target_path, os.R_OK | os.X_OK)
+    else:
+        record["readable"] = os.access(target_path, os.R_OK)
     record["uid"] = st.st_uid
     record["gid"] = st.st_gid
     record["mode"] = format(stat.S_IMODE(st.st_mode), "04o")

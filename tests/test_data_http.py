@@ -578,6 +578,11 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
             **transport.default_probe("/project/untrusted"),
             "parent_chain_trusted": False,
         }
+        transport.probe_responses["/project/unsearchable"] = {
+            **transport.default_probe("/project/unsearchable"),
+            "readable": False,
+            "mode": "0444",
+        }
         # Protected source paths are rejected before any probe/route call.
         protected = await client.post(
             "/v1/data/requests",
@@ -600,6 +605,7 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
             ("/project/file", "data_source_not_directory"),
             ("/project/nested", "data_source_unavailable"),
             ("/project/untrusted", "data_source_unavailable"),
+            ("/project/unsearchable", "data_source_unavailable"),
         ):
             created = await client.post(
                 "/v1/data/requests",

@@ -5497,6 +5497,63 @@ def test_job_name_token_format_length_and_gateway_helper_parity():
     assert _jobs.job_name_token("job-1") != _jobs.job_name_token("job-2")
 
 
+def test_data_probe_directory_requires_read_and_search_permission(tmp_path):
+    helper = _load_helper_module()
+
+    def probe(path):
+        result = helper.run_request(
+            json.dumps(
+                {
+                    "protocol_version": 1,
+                    "request_id": "probe-perms",
+                    "op": "DATA_PROBE",
+                    "target_path": str(path),
+                }
+            ).encode("utf-8")
+        )
+        assert result["status"] == "ok", result
+        return result["records"][0]
+
+    searchable = tmp_path / "searchable"
+    searchable.mkdir()
+    searchable.chmod(0o755)
+    try:
+        record = probe(searchable)
+        assert record["is_directory"] is True
+        assert record["readable"] is True
+        assert record["mode"] == "0755"
+
+        for mode in (0o444, 0o644):
+            searchable.chmod(mode)
+            record = probe(searchable)
+            assert record["is_directory"] is True
+            assert record["readable"] is False, (oct(mode), record)
+            assert record["mode"] == format(mode, "04o")
+    finally:
+        searchable.chmod(0o755)
+
+    regular = tmp_path / "regular.txt"
+    regular.write_text("data", encoding="utf-8")
+    regular.chmod(0o644)
+    record = probe(regular)
+    assert record["is_directory"] is False
+    assert record["readable"] is True
+    assert record["code"] == "data_source_not_directory"
+
+    link = tmp_path / "link"
+    link.symlink_to(searchable, target_is_directory=True)
+    record = probe(link)
+    assert record["is_directory"] is True
+    assert record["is_symlink"] is True
+    assert record["readable"] is True
+    assert record["canonical_path"] == str(searchable)
+
+    missing = tmp_path / "missing"
+    record = probe(missing)
+    assert record["exists"] is False
+    assert record["code"] == "data_source_missing"
+
+
 def test_lifecycle_rejects_old_token_field_and_token_setting():
     import importlib.util as _ilu
     import json as _json
