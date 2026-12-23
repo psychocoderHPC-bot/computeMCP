@@ -536,8 +536,12 @@ async def test_exec_timeout_semantics_documented_in_tool_description():
         assert anchor in instructions, anchor
 
 
-async def test_exec_timeout_error_propagates_as_unstructured_tool_failure():
-    from compute_mcp.mcp_server import GatewayRequestError, build_server
+async def test_exec_timeout_error_surfaces_structured_tool_failure():
+    from compute_mcp.mcp_server import (
+        GatewayRequestError,
+        GatewayToolError,
+        build_server,
+    )
 
     class TimedOutClient(RecordingClient):
         async def request(self, method, path, *, json=None, params=None, timeout=None):
@@ -553,14 +557,61 @@ async def test_exec_timeout_error_propagates_as_unstructured_tool_failure():
         )
     text = str(excinfo.value)
     assert text.startswith("Error executing tool computeMCP_exec"), text
-    assert "http_502" not in text, text
-    assert "remote command timed out" not in text, text
+    assert "http_502" in text, text
+    assert "remote command timed out" in text, text
     for field in ("exit_status", "stdout", "stderr"):
         assert field not in text, text
     cause = excinfo.value.__cause__
-    assert isinstance(cause, GatewayRequestError)
-    assert cause.status == 502
-    assert cause.text.strip() == "remote command timed out"
+    assert isinstance(cause, GatewayToolError)
+    assert cause.code == "http_502"
+    assert cause.message == "remote command timed out"
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    (
+        ("computeMCP_targets", {}),
+        ("computeMCP_status", {"target": "hal"}),
+        ("computeMCP_exec", {"target": "hal", "command": "true"}),
+        ("computeMCP_job_list", {"target": "hal"}),
+        ("computeMCP_session_create", {"target": "hal"}),
+        ("computeMCP_session_write", {"session_id": "s1", "data": "x"}),
+        ("computeMCP_session_read", {"session_id": "s1"}),
+        (
+            "computeMCP_session_resize",
+            {"session_id": "s1", "columns": 80, "rows": 24},
+        ),
+        ("computeMCP_session_close", {"session_id": "s1"}),
+        ("computeMCP_sessions", {"target": "hal"}),
+    ),
+)
+async def test_gateway_tools_surface_structured_gateway_errors(tool, arguments):
+    from compute_mcp.mcp_server import (
+        GatewayRequestError,
+        GatewayToolError,
+        build_server,
+    )
+
+    class FailingClient(RecordingClient):
+        async def request(self, method, path, *, json=None, params=None, timeout=None):
+            raise GatewayRequestError(
+                method,
+                path,
+                403,
+                '{"code":"operation_denied","message":"forbidden"}',
+            )
+
+    server = build_server(FailingClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(tool, arguments)
+    text = str(excinfo.value)
+    assert text.startswith(f"Error executing tool {tool}"), text
+    assert "operation_denied" in text, text
+    assert "forbidden" in text, text
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, GatewayToolError)
+    assert cause.code == "operation_denied"
+    assert cause.message == "forbidden"
 
 
 async def test_session_create_and_file_tools_forward_job_id():
@@ -1270,6 +1321,158 @@ async def test_file_upload_surfaces_request_too_large(tmp_path):
     assert "Traceback" not in text
     assert str(local_file) not in text
     assert len(text) < 512
+
+
+async def test_file_tools_surface_local_validation_and_io_errors(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import mcp_server as mcp_server_module
+    from compute_mcp.mcp_server import build_server
+
+    def error_payload(text):
+        return json.loads(text[text.index("{"):])
+
+    client = RecordingClient({"ok": True})
+    server = build_server(client)
+
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload",
+            {
+                "target": "hal",
+                "local_path": str(tmp_path / "missing.bin"),
+                "remote_path": "/remote/x",
+            },
+        )
+    payload = error_payload(str(excinfo.value))
+    assert payload["code"] == "invalid_request"
+    assert "local path not found" in payload["message"]
+
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload_tree",
+            {
+                "target": "hal",
+                "local_path": str(tmp_path / "missing-dir"),
+                "remote_path": "/remote/x",
+            },
+        )
+    payload = error_payload(str(excinfo.value))
+    assert payload["code"] == "invalid_request"
+    assert "local directory not found" in payload["message"]
+    assert client.calls == []
+
+    local_file = tmp_path / "upload.bin"
+    local_file.write_bytes(b"data")
+    real_open = open
+
+    def fail_open(path, *args, **kwargs):
+        if str(path) == str(local_file):
+            raise OSError("simulated local open failure")
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_server_module, "open", fail_open, raising=False)
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(
+                "computeMCP_file_upload",
+                {
+                    "target": "hal",
+                    "local_path": str(local_file),
+                    "remote_path": "/remote/x",
+                },
+            )
+    payload = error_payload(str(excinfo.value))
+    assert payload["code"] == "invalid_request"
+    assert "local file operation failed" in payload["message"]
+    assert "simulated local open failure" in payload["message"]
+
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(b"x")
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_download",
+            {
+                "target": "hal",
+                "remote_path": "/remote/x",
+                "local_path": str(blocker / "out.bin"),
+            },
+        )
+    payload = error_payload(str(excinfo.value))
+    assert payload["code"] == "invalid_request"
+    assert "local file operation failed" in payload["message"]
+    assert client.calls == []
+
+
+async def test_file_upload_tree_surfaces_gateway_error(tmp_path):
+    from compute_mcp.mcp_server import (
+        GatewayRequestError,
+        GatewayToolError,
+        build_server,
+    )
+
+    class FailingClient(RecordingClient):
+        async def request(self, method, path, *, json=None, params=None, timeout=None):
+            raise GatewayRequestError(
+                method,
+                path,
+                403,
+                '{"code":"operation_denied","message":"forbidden"}',
+            )
+
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "a.txt").write_text("A")
+    server = build_server(FailingClient())
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload_tree",
+            {
+                "target": "hal",
+                "local_path": str(root),
+                "remote_path": "/remote/tree",
+            },
+        )
+    text = str(excinfo.value)
+    assert "operation_denied" in text
+    assert "forbidden" in text
+    assert isinstance(excinfo.value.__cause__, GatewayToolError)
+
+
+async def test_download_wraps_aiohttp_client_error(tmp_path):
+    import io
+
+    import aiohttp
+    from compute_mcp.mcp_server import GatewayClient, build_server
+
+    class FailingSession:
+        def get(self, *args, **kwargs):
+            raise aiohttp.ClientConnectionError("connection reset")
+
+    class FailingDownloadClient(GatewayClient):
+        async def session(self):
+            return FailingSession()
+
+    client = FailingDownloadClient("http://unused", "token")
+    with pytest.raises(RuntimeError) as excinfo:
+        await client.download("hal", "/remote/x", io.BytesIO())
+    assert "gateway download failed" in str(excinfo.value)
+    assert "connection reset" in str(excinfo.value)
+
+    server = build_server(FailingDownloadClient("http://unused", "token"))
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_download",
+            {
+                "target": "hal",
+                "remote_path": "/remote/x",
+                "local_path": str(tmp_path / "out.bin"),
+            },
+        )
+    text = str(excinfo.value)
+    assert text.startswith("Error executing tool computeMCP_file_download"), text
+    assert "gateway_unavailable" in text
+    assert "gateway request failed" in text
 
 
 async def test_status_passthrough_includes_slurm_capabilities():
