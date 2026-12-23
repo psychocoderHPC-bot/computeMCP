@@ -1739,10 +1739,11 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
   grant fields and `admin` are rejected before any write. Denying an approved
   but uncollected request removes the appended client block and token hash
   atomically under the enrollment/config lock and reloads, so the token is
-  revoked (401) and no partial client remains. TTL expiry moves a
-  live request to EXPIRED and clears its token; no token is delivered after
-  expiry or denial. The unauthenticated `/v1/enroll` route returns one uniform
-  unknown-target error with no target inventory or selector echo.
+  revoked (401) and no partial client remains. TTL expiry moves a PENDING
+  request to EXPIRED and clears its token; approved requests do not expire with
+  the pending TTL and remain collectible or deniable, and no token is delivered
+  after denial or pending expiry. The unauthenticated `/v1/enroll` route returns
+  one uniform unknown-target error with no target inventory or selector echo.
 - **One-shot token delivery**: on approval the gateway mints the token,
   appends `[clients.<id>]` to `config.toml`, writes the hash to `tokens.toml`,
   reloads, and returns the plaintext token to the waiting handshake exactly
@@ -1760,12 +1761,15 @@ unauthenticated `/v1/enroll` endpoint only queues bounded requests and approval
 stays manual, and enrollment can be declined or disabled now or later via
 `[server] allow_enrollment`. `enroll_ttl` (default 600 s) and
 `enroll_max_pending` (default 32) bound the unauthenticated surface: the cap
-limits concurrent PENDING requests and bounds retained terminal
+counts live PENDING and APPROVED-but-uncollected requests (creation fails when
+their combined count reaches the limit) and bounds retained terminal
 DENIED/CONSUMED/EXPIRED history to `max(0, enroll_max_pending - live)` entries
 (live counts PENDING/APPROVED), evicting the oldest terminal entries first and
-always preferring live requests; live entries expire to EXPIRED, tokens are
-cleared on expiry or denial, and bounded terminal history is retained for
-polling. A client id already queued as PENDING/APPROVED is rejected as a duplicate. Requested resource-limit entries are
+always preferring live requests. A slot is released when a request is consumed,
+denied, or expires while PENDING; pending requests expire to EXPIRED and clear
+their token, while approved requests no longer expire, retain their token and
+access tree, and stay collectible or deniable until consumed or denied; bounded
+terminal history is retained for polling. A client id already queued as PENDING/APPROVED is rejected as a duplicate. Requested resource-limit entries are
 validated before any token or configuration mutation: pool names must be
 literal identifiers, only the five resource dimensions are accepted, memory
 strings normalize exactly to whole MiB and integer counts are bounded by the

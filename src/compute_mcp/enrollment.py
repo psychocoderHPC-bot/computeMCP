@@ -405,7 +405,7 @@ class EnrollmentManager:
         )
         if live_count >= self._max_pending:
             raise EnrollmentQueueFull(
-                "too many pending enrollment requests; try again later"
+                "too many pending or approved enrollment requests; try again later"
             )
         # A client id already queued (or approved but not yet collected) cannot
         # be queued a second time; ids are validated upstream, so collisions
