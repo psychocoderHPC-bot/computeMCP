@@ -8275,34 +8275,50 @@ class JobManager:
     ) -> JobRecord:
         """Cancel every unresolved scheduler id; recheck durable state.
 
-        Re-reads the record under the CAS guard before each scheduler await so
-        a concurrent terminal transition, primary switch or identity change
-        suppresses the remaining scancel calls.  Used by ``stop`` and by
-        conflict reconciliation for records that are already STOPPING.
+        Recomputes the unresolved ids after each scheduler await so a primary
+        id promotion or newly tracked conflicting id is still cancelled.  Only
+        a job/token/generation identity change or terminal transition
+        suppresses further cancellations.  Every unresolved id is attempted;
+        the first scancel failure is raised after the remaining ids have been
+        attempted.
         """
         identity = (
             record.job_id,
-            record.slurm_job_id,
             record.correlation_token,
             record.generation,
         )
-        for slurm_job_id in _unresolved_scheduler_ids(record):
+        attempted: set[str] = set()
+        failure: Exception | None = None
+        while True:
             current = self._reload_record_under_guard(job_id)
             if current.state == TERMINAL:
-                return current
+                break
             if (
                 current.job_id,
-                current.slurm_job_id,
                 current.correlation_token,
                 current.generation,
             ) != identity:
-                return current
-            if slurm_job_id not in _unresolved_scheduler_ids(current):
-                continue
-            await self._cancel_scheduler(
-                replace(current, slurm_job_id=slurm_job_id)
-            )
-        return self._reload_record_under_guard(job_id)
+                break
+            pending = [
+                sid
+                for sid in _unresolved_scheduler_ids(current)
+                if sid not in attempted
+            ]
+            if not pending:
+                break
+            slurm_job_id = pending[0]
+            attempted.add(slurm_job_id)
+            try:
+                await self._cancel_scheduler(
+                    replace(current, slurm_job_id=slurm_job_id)
+                )
+            except Exception as exc:  # noqa: BLE001 - finish remaining ids
+                if failure is None:
+                    failure = exc
+        final = self._reload_record_under_guard(job_id)
+        if failure is not None:
+            raise failure
+        return final
 
     @staticmethod
     def _observation_identity(record: JobRecord) -> tuple[Any, ...]:
@@ -9846,7 +9862,10 @@ class JobManager:
         if loaded.state == TERMINAL:
             return loaded
         when = self._now()
-        if loaded.state in (SUBMITTING, SUBMISSION_UNKNOWN) and not loaded.slurm_job_id:
+        if loaded.state in (
+            SUBMITTING,
+            SUBMISSION_UNKNOWN,
+        ) and not _unresolved_scheduler_ids(loaded):
             aborted = self.store.abort_unsent_intent(
                 job_id, "cancelled_before_dispatch", now=when
             )
@@ -9857,6 +9876,16 @@ class JobManager:
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state == TERMINAL:
                 return None
+            if current.state in (
+                SUBMITTING,
+                SUBMISSION_UNKNOWN,
+            ) and not _unresolved_scheduler_ids(current):
+                # Without an accepted id there is nothing to scancel and a
+                # STOPPING record could never be reconciled or released.
+                raise AdmissionDenied(
+                    "conflict",
+                    "submission has no scheduler id; retry after dispatch completes",
+                )
             transition(
                 current,
                 STOPPING,
@@ -9880,7 +9909,6 @@ class JobManager:
             await self.quota.mark(job_id, record.state)
         cancel_identity = (
             record.job_id,
-            record.slurm_job_id,
             record.correlation_token,
             record.generation,
         )
@@ -9891,7 +9919,6 @@ class JobManager:
             return current
         if (
             current.job_id,
-            current.slurm_job_id,
             current.correlation_token,
             current.generation,
         ) != cancel_identity:

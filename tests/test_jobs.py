@@ -765,6 +765,139 @@ async def test_reconcile_stopping_conflict_cancels_promoted_scheduler_id(
     assert scheduler.cancel_calls == 1
 
 
+@pytest.mark.asyncio
+async def test_stop_refuses_authorized_in_flight_submission_without_id(
+    tmp_path,
+):
+    scheduler = FakeScheduler()
+    store = JobStore(tmp_path / "state")
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="stop-in-flight",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.SUBMITTING,
+        slurm_job_id=None,
+        charged=True,
+    )
+    store.save_record(record)
+    store.save_submission(
+        record.job_id,
+        {
+            "status": "submitting",
+            "dispatch_state": "submitting",
+            "dispatch_token": "tok",
+            "authorized_at": time.time(),
+            "dispatch_lease": {"lease_until": time.time() + 600},
+        },
+    )
+
+    with pytest.raises(jobs.AdmissionDenied) as excinfo:
+        await manager.stop(record.job_id)
+    assert excinfo.value.code == "conflict"
+    assert scheduler.cancel_calls == 0
+    current = store.load_record(record.job_id)
+    assert current.state == jobs.SUBMITTING
+    assert current.slurm_job_id is None
+    assert current.revision == record.revision
+
+
+@pytest.mark.asyncio
+async def test_stop_attempts_all_conflicting_ids_when_scancel_fails(tmp_path):
+    class FailingCancelScheduler(FakeScheduler):
+        def __init__(self, fail_id):
+            super().__init__()
+            self.fail_id = fail_id
+            self.cancelled = []
+
+        def cancel(self, reference):
+            sid = _scheduler_id(reference)
+            if sid == self.fail_id:
+                self.cancel_calls += 1
+                raise RuntimeError(f"scancel failed: {sid}")
+            self.cancelled.append(sid)
+            super().cancel(reference)
+
+    scheduler = FailingCancelScheduler("4242")
+    scheduler.states["4242"] = "RUNNING"
+    scheduler.states["9999"] = "RUNNING"
+    store = JobStore(tmp_path / "state")
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="stop-cancel-failure",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.SUBMISSION_UNKNOWN,
+        slurm_job_id="4242",
+        conflicting_slurm_job_ids=("9999",),
+        charged=True,
+        uncertainty_code="scheduler_id_conflict",
+    )
+    store.save_record(record)
+
+    with pytest.raises(RuntimeError, match="scancel failed: 4242"):
+        await manager.stop(record.job_id)
+    assert scheduler.cancelled == ["9999"]
+    assert scheduler.cancel_calls == 2
+    assert scheduler.states["9999"] == "CANCELLED"
+    assert store.load_record(record.job_id).state == jobs.STOPPING
+
+
+@pytest.mark.asyncio
+async def test_stop_continues_after_primary_id_promotion(tmp_path):
+    class PromotingCancelScheduler(FakeScheduler):
+        def __init__(self, store):
+            super().__init__()
+            self.store = store
+            self.cancelled = []
+
+        async def cancel(self, reference):
+            sid = _scheduler_id(reference)
+            self.cancelled.append(sid)
+            self.cancel_calls += 1
+            self.states[sid] = "CANCELLED"
+            if sid == "4242":
+                self.store.record_terminal(
+                    reference.job_id,
+                    "scheduler_cancelled",
+                    scheduler_state="CANCELLED",
+                    slurm_job_id="4242",
+                )
+
+    store = JobStore(tmp_path / "state")
+    scheduler = PromotingCancelScheduler(store)
+    scheduler.states["4242"] = "RUNNING"
+    scheduler.states["9999"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="stop-primary-promotion",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.STOPPING,
+        scheduler_state="CANCELLING",
+        slurm_job_id="4242",
+        conflicting_slurm_job_ids=("9999",),
+        charged=True,
+        uncertainty_code="scheduler_id_conflict",
+    )
+    store.save_record(record)
+
+    stopped = await manager.stop(record.job_id)
+    assert stopped.state == jobs.STOPPING
+    assert stopped.slurm_job_id == "9999"
+    assert scheduler.cancelled == ["4242", "9999"]
+    assert scheduler.states["9999"] == "CANCELLED"
+
+
 # ---------------------------------------------------------------------------
 # DurableJobRecord schema v2 and legacy v1 backfill (C01)
 # ---------------------------------------------------------------------------
