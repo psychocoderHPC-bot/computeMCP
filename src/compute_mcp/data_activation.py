@@ -216,8 +216,8 @@ class DataActivationCoordinator:
         def mutate(current: Any) -> Any | None:
             if current.state == jobcore.TERMINAL:
                 return None
-            if getattr(current, "data_activated_at", None) is not None:
-                return None
+            # A Slurm requeue starts a fresh allocation attempt; replace the
+            # previous attempt timestamp when the new decision is accepted.
             return dataclasses.replace(
                 current, data_activated_at=float(issued_at)
             )
@@ -229,6 +229,41 @@ class DataActivationCoordinator:
             now=time.time(),
         )
         return update.record
+
+    def _clear_activation_for_new_attempt(
+        self,
+        record: Any,
+        nonce: str,
+        previous: Any,
+    ) -> None:
+        marker = getattr(record, "data_activated_at", None)
+        if marker is None:
+            return
+        if (
+            previous is not None
+            and previous.nonce == nonce
+            and float(marker) == float(previous.issued_at)
+        ):
+            return
+        manager = self.gateway._ensure_jobs()
+        store = manager.store
+
+        def mutate(current: Any) -> Any | None:
+            if current.state == jobcore.TERMINAL:
+                return None
+            current_marker = getattr(current, "data_activated_at", None)
+            if current_marker is None:
+                return None
+            if float(current_marker) != float(marker):
+                return None
+            return dataclasses.replace(current, data_activated_at=None)
+
+        store.mutate_record(
+            record.job_id,
+            expected_revision=None,
+            mutate=mutate,
+            now=time.time(),
+        )
 
     async def _probe_sources(
         self, target: Any, record: Any
@@ -296,8 +331,6 @@ class DataActivationCoordinator:
                 continue
             if not tuple(getattr(record, "data_handles", ()) or ()):
                 continue
-            if getattr(record, "data_activated_at", None) is not None:
-                continue
             if not isinstance(getattr(record, "slurm_job_id", None), str):
                 continue
             target = gw.config.targets.get(record.target)
@@ -343,6 +376,24 @@ class DataActivationCoordinator:
                     }
                 )
                 continue
+            try:
+                previous_decision = service.stored_activation_decision(
+                    record.job_id
+                )
+            except DataAccessError:
+                previous_decision = None
+            marker = getattr(record, "data_activated_at", None)
+            if (
+                marker is not None
+                and previous_decision is not None
+                and previous_decision.allowed
+                and previous_decision.nonce == activation.nonce
+                and float(marker) == float(previous_decision.issued_at)
+                and self._request_matches_record(record, activation)
+            ):
+                # The persisted request belongs to the allocation attempt that
+                # already activated this job; wait for a fresh requeue request.
+                continue
             if not self._request_matches_record(record, activation):
                 try:
                     allowed, decision = service.record_activation_request(
@@ -378,6 +429,9 @@ class DataActivationCoordinator:
                         }
                     )
                     continue
+                self._clear_activation_for_new_attempt(
+                    record, activation.nonce, previous_decision
+                )
                 ok, code = await self._send_decision(
                     target, record, decision
                 )
@@ -440,6 +494,9 @@ class DataActivationCoordinator:
                         }
                     )
                     continue
+                self._clear_activation_for_new_attempt(
+                    record, activation.nonce, previous_decision
+                )
                 ok, code = await self._send_decision(
                     target, record, decision
                 )
@@ -542,6 +599,9 @@ class DataActivationCoordinator:
                     }
                 )
                 continue
+            self._clear_activation_for_new_attempt(
+                record, activation.nonce, previous_decision
+            )
             sent_key = (decision.nonce, bool(decision.allowed))
             if self._sent_decisions.get(record.job_id) == sent_key:
                 continue

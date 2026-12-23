@@ -1734,6 +1734,161 @@ async def test_activation_retry_reevaluates_revocation_and_source_failure(tmp_pa
         await close_gateway(gw, client)
 
 
+async def test_activation_reactivates_after_requeue_with_fresh_nonce(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/requeue", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "requeue-1",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        first_request = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "nonce-attempt-1",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.pending_activation = first_request
+        first = await gw.process_data_activations_once()
+        assert first and first[0]["outcome"] == "activated"
+        assert gw.job_store.load_record(job_id).data_activated_at is not None
+        assert len(transport.activate_calls) == 1
+
+        # The already activated request is not resent.
+        assert await gw.process_data_activations_once() == []
+        assert len(transport.activate_calls) == 1
+
+        # Slurm requeue re-runs the gate on the same job with a fresh nonce.
+        transport.pending_activation = {
+            **first_request,
+            "nonce": "nonce-attempt-2",
+            "requested_at": time.time() + 1.0,
+        }
+        second = await gw.process_data_activations_once()
+        assert second and second[0]["outcome"] == "activated"
+        assert len(transport.activate_calls) == 2
+        reactivated = transport.activate_calls[-1]
+        assert reactivated.nonce == "nonce-attempt-2"
+        assert reactivated.allowed is True
+        assert reactivated.plan_digest == record.data_plan_digest
+        assert gw.job_store.load_record(job_id).data_activated_at is not None
+
+        # The new attempt is one-use as well.
+        assert await gw.process_data_activations_once() == []
+        assert len(transport.activate_calls) == 2
+
+        # A superseded attempt request is rejected, never resurrected.
+        transport.pending_activation = first_request
+        stale = await gw.process_data_activations_once()
+        assert stale and stale[0]["outcome"] == "error"
+        assert stale[0]["reason_code"] == "request_state_conflict"
+        assert len(transport.activate_calls) == 2
+        assert gw.job_store.load_record(job_id).data_activated_at is not None
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_activation_restart_window_clears_stale_marker_for_new_decision(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/restart-window", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "restart-window-1",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        first_request = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "restart-nonce-1",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.pending_activation = first_request
+        first = await gw.process_data_activations_once()
+        assert first and first[0]["outcome"] == "activated"
+        first_marker = gw.job_store.load_record(job_id).data_activated_at
+        assert first_marker is not None
+
+        # Crash after persisting the allowed N2 decision, before the stale N1
+        # marker is cleared or the N2 decision is sent.
+        second_request = {
+            **first_request,
+            "nonce": "restart-nonce-2",
+            "requested_at": time.time() + 1.0,
+        }
+        service = gw._data_access()
+        allowed, second_decision = service.record_activation_request(
+            DataActivationRequest.model_validate(second_request),
+            authorized=True,
+        )
+        assert allowed is True and second_decision is not None
+        assert gw.job_store.load_record(job_id).data_activated_at == first_marker
+        transport.pending_activation = second_request
+        restarted = await gw.process_data_activations_once()
+        assert restarted and restarted[0]["outcome"] == "activated"
+        assert transport.activate_calls[-1].nonce == "restart-nonce-2"
+        assert transport.activate_calls[-1].allowed is True
+        assert (
+            gw.job_store.load_record(job_id).data_activated_at
+            == second_decision.issued_at
+        )
+
+        # Crash after persisting a denied N3 decision must also clear the stale
+        # N2 activation marker.
+        third_request = {
+            **second_request,
+            "nonce": "restart-nonce-3",
+            "requested_at": time.time() + 2.0,
+        }
+        denied_ok, denied_decision = service.record_activation_request(
+            DataActivationRequest.model_validate(third_request),
+            authorized=False,
+            reason_code="data_access_denied",
+        )
+        assert denied_ok is False and denied_decision is not None
+        assert (
+            gw.job_store.load_record(job_id).data_activated_at
+            == second_decision.issued_at
+        )
+        transport.pending_activation = third_request
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert transport.activate_calls[-1].nonce == "restart-nonce-3"
+        assert transport.activate_calls[-1].allowed is False
+        assert gw.job_store.load_record(job_id).data_activated_at is None
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_activation_source_failure_and_shared_audience_denial(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:

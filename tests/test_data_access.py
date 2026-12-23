@@ -997,20 +997,39 @@ def test_activation_request_decision_one_use_expiry_and_replay(tmp_path: Path) -
     assert allowed is True and decision is not None
     assert decision.issued_at == 5000.0
     assert decision.expires_at == 5000.0 + ACTIVATION_WINDOW_SECONDS
-    # Duplicate nonce returns the stored decision unchanged.
+    # Duplicate identical request returns the stored decision unchanged.
     allowed2, decision2 = service.record_activation_request(
         activation, plan=plan, client="alice"
     )
     assert allowed2 is True and decision2 == decision
-    conflicting = activation.model_copy(update={"nonce": "nonce-2"})
+    # Same nonce with changed fields still fails closed.
+    conflicting = activation.model_copy(
+        update={"requested_at": clock.value + 1}
+    )
     with pytest.raises(DataAccessError) as excinfo:
         service.record_activation_request(conflicting, plan=plan, client="alice")
     assert excinfo.value.code == "request_state_conflict"
-    assert service.get_activation_decision(activation.job_id) == decision
+
+    # A fresh nonce from a new allocation attempt after requeue gets its own
+    # decision after normal authorization recheck.
+    clock.value += 10.0
+    requeued = activation.model_copy(
+        update={"nonce": "nonce-2", "requested_at": clock.value}
+    )
+    allowed_fresh, decision_fresh = service.record_activation_request(
+        requeued, plan=plan, client="alice"
+    )
+    assert allowed_fresh is True and decision_fresh is not None
+    assert decision_fresh.nonce == "nonce-2"
+    assert decision_fresh.issued_at == 5010.0
+    assert service.get_activation_decision(activation.job_id) == decision_fresh
+    with pytest.raises(DataAccessError) as excinfo:
+        service.record_activation_request(activation, plan=plan, client="alice")
+    assert excinfo.value.code == "request_state_conflict"
 
     clock.value += ACTIVATION_WINDOW_SECONDS + 1
     with pytest.raises(DataAccessError) as excinfo:
-        service.record_activation_request(activation, plan=plan, client="alice")
+        service.record_activation_request(requeued, plan=plan, client="alice")
     assert excinfo.value.code == "data_activation_timeout"
     assert service.get_activation_decision(activation.job_id) is None
 
@@ -1128,6 +1147,53 @@ def test_activation_request_retry_revalidates_persisted_decision(tmp_path: Path)
     assert decision5.allowed is False
     assert decision5.reason_code == "data_source_missing"
     assert service.stored_activation_decision(activation2.job_id) == decision5
+
+
+def test_activation_rejects_superseded_nonce_beyond_old_cap(tmp_path: Path) -> None:
+    clock = MutableClock(7000.0)
+    service = make_service(tmp_path, clock)
+    service.sync_clients(["alice"])
+    grant = approved_grant(service, path="/project/cap")
+    assert grant.resource_id is not None
+    plan = service.authorize_job_selection(
+        client="alice", target="jupiter", handles=[grant.resource_id]
+    )
+    job_id = "job-" + "e" * 32
+    first = DataActivationRequest(
+        job_id=job_id,
+        deployment_generation=1,
+        nonce="nonce-cap-0",
+        plan_digest=plan.digest,
+        target="jupiter",
+        shared=False,
+        handles=plan.handles,
+        requested_at=clock.value,
+    )
+    allowed, latest = service.record_activation_request(
+        first, plan=plan, client="alice"
+    )
+    assert allowed is True and latest is not None
+    for index in range(1, 70):
+        clock.value += 1.0
+        fresh = first.model_copy(
+            update={"nonce": f"nonce-cap-{index}", "requested_at": clock.value}
+        )
+        allowed, latest = service.record_activation_request(
+            fresh, plan=plan, client="alice"
+        )
+        assert allowed is True and latest is not None
+    assert latest.nonce == "nonce-cap-69"
+    assert service.get_activation_decision(job_id) == latest
+    with pytest.raises(DataAccessError) as excinfo:
+        service.record_activation_request(first, plan=plan, client="alice")
+    assert excinfo.value.code == "request_state_conflict"
+    with pytest.raises(DataAccessError) as excinfo:
+        service.issue_activation_decision(
+            first.model_copy(update={"nonce": "nonce-cap-explicit"}),
+            allowed=True,
+        )
+    assert excinfo.value.code == "request_state_conflict"
+    assert service.get_activation_decision(job_id) == latest
 
 
 def test_public_projections_and_grant_revision_semantics(tmp_path: Path) -> None:
