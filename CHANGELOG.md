@@ -15,11 +15,14 @@ semantic versioning.
   tool-level upper bound (zero/negative expire immediately), and a timeout
   returns HTTP 502 plain text `remote command timed out` with partial output
   discarded and no resumable handle. The MCP tool call fails with an error on
-  that response; `computeMCP_exec` keeps its direct gateway request path and
-  opaque MCP error behavior unchanged from before, so no structured MCP error
-  code is promised. For a positive explicit timeout the MCP client waits up
-  to `timeout + 30` seconds. Multi-minute commands belong in persistent
-  `computeMCP_session_*` sessions or Slurm `job_*` jobs; no async exec handle
+  that response; `computeMCP_exec` routes gateway requests through the
+  structured MCP error helpers, so the timeout surfaces a structured
+  `GatewayToolError` (`http_502`, `remote command timed out`) without partial
+  result fields, and client-side HTTP deadlines surface a structured
+  `gateway_unavailable` timeout error. For a positive explicit timeout the MCP
+  client waits up to `timeout + 30` seconds. Multi-minute commands belong in
+  persistent `computeMCP_session_*` sessions or Slurm `job_*` jobs; no async
+  exec handle
   was added, and callers passing small timeouts see no change to timeout
   forwarding.
 - Gateway request validation now uses structured boundary models on the wired

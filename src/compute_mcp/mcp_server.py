@@ -162,6 +162,15 @@ class GatewayRequestError(RuntimeError):
         )
 
 
+_CLIENT_TIMEOUT_MESSAGE = (
+    "gateway request timed out: client-side timeout expired"
+)
+
+
+class GatewayClientTimeoutError(RuntimeError):
+    """Client-side HTTP deadline expired before the gateway responded."""
+
+
 class GatewayToolError(ToolError):
     """Stable structured error surfaced by the new Slurm MCP tools."""
 
@@ -302,6 +311,12 @@ def _model_value_to_wire(value: object) -> object:
 
 
 def _gateway_tool_error_from_exception(exc: BaseException) -> GatewayToolError:
+    if isinstance(exc, GatewayClientTimeoutError):
+        return GatewayToolError("gateway_unavailable", str(exc))
+    if isinstance(exc, asyncio.TimeoutError):
+        return GatewayToolError(
+            "gateway_unavailable", _CLIENT_TIMEOUT_MESSAGE
+        )
     if isinstance(exc, GatewayRequestError):
         payload = parse_gateway_error_payload(exc.status, exc.text)
         return _gateway_tool_error_from_payload(
@@ -342,6 +357,8 @@ async def _request_structured(
         return await client.request(
             method, path, json=json, params=params, timeout=timeout
         )
+    except asyncio.TimeoutError as exc:
+        raise _gateway_tool_error_from_exception(exc) from None
     except RuntimeError as exc:
         raise _gateway_tool_error_from_exception(exc) from None
 
@@ -366,6 +383,8 @@ async def _job_request_structured(
         return await client.job_request(
             method, path, json=json, params=params, timeout=timeout
         )
+    except asyncio.TimeoutError as exc:
+        raise _gateway_tool_error_from_exception(exc) from None
     except RuntimeError as exc:
         if str(exc) == JOB_NOT_FOUND_TEXT:
             raise GatewayToolError("not_found", JOB_NOT_FOUND_TEXT) from None
@@ -444,6 +463,10 @@ class GatewayClient:
                     ) from exc
         except aiohttp.ClientError as exc:
             raise RuntimeError(f"gateway request failed: {exc}") from exc
+        except asyncio.TimeoutError as exc:
+            raise GatewayClientTimeoutError(
+                _CLIENT_TIMEOUT_MESSAGE
+            ) from exc
 
     async def job_request(
         self,

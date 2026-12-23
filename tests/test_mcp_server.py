@@ -1554,6 +1554,60 @@ async def test_malformed_json_gateway_responses_surface_structured_errors(
     assert isinstance(excinfo.value.__cause__, GatewayToolError)
 
 
+async def test_client_side_timeout_surfaces_structured_gateway_error():
+    import asyncio
+
+    from compute_mcp.mcp_server import (
+        GatewayClient,
+        GatewayToolError,
+        build_server,
+    )
+
+    class TimeoutResponse:
+        async def __aenter__(self):
+            raise asyncio.TimeoutError()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class TimeoutSession:
+        def request(self, *args, **kwargs):
+            return TimeoutResponse()
+
+    class TimeoutClient(GatewayClient):
+        async def session(self):
+            return TimeoutSession()
+
+    client = TimeoutClient("http://unused", "token")
+    with pytest.raises(RuntimeError) as excinfo:
+        await client.request("POST", "/v1/exec", timeout=5)
+    assert "client-side timeout" in str(excinfo.value)
+
+    server = build_server(TimeoutClient("http://unused", "token"))
+    cases = (
+        (
+            "computeMCP_exec",
+            {"target": "hal", "command": "true", "timeout": 5},
+        ),
+        (
+            "computeMCP_job_wait",
+            {"job_id": "job-" + "0" * 32, "timeout": 5},
+        ),
+        ("computeMCP_session_read", {"session_id": "s1", "wait": 5}),
+    )
+    for tool, arguments in cases:
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(tool, arguments)
+        text = str(excinfo.value)
+        assert text.startswith(f"Error executing tool {tool}"), text
+        assert "gateway_unavailable" in text, text
+        assert "client-side timeout" in text, text
+        cause = excinfo.value.__cause__
+        assert isinstance(cause, GatewayToolError)
+        assert cause.code == "gateway_unavailable"
+        assert "client-side timeout" in cause.message
+
+
 async def test_file_upload_tar_surfaces_local_io_error(tmp_path):
     from compute_mcp.mcp_server import GatewayToolError, build_server
 
