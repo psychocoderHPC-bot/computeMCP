@@ -3648,6 +3648,9 @@ def test_apptainer_prepare_rejects_tampered_current_marker(tmp_path, kind):
         sidecar,
     ) = _setup_marker_tamper_case(tmp_path)
     marker = _marker_path(state_a, "job-a")
+    marker_lock = Path(str(marker) + ".lock")
+    if marker_lock.exists():
+        marker_lock.unlink()
     outside = tmp_path / "outside-marker"
     outside.write_text("keep\n", encoding="utf-8")
     if kind == "symlink":
@@ -3846,3 +3849,399 @@ def test_apptainer_cleanup_missing_root_locks_before_sidecar_removal(tmp_path):
     out, err = proc.communicate(timeout=20)
     assert proc.returncode == 0, (out, err)
     assert not sidecar.exists()
+
+
+BLOCKING_APPTAINER_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_RUNTIME_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"argv": args, "env": {}}) + "\n")
+if args and args[0] == "exec" and "computemcp-inspect" not in args:
+    ready = os.environ.get("FAKE_RUN_READY", "")
+    release = os.environ.get("FAKE_RUN_RELEASE", "")
+    if ready:
+        with open(ready, "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()) + "\n")
+    while release and not os.path.exists(release):
+        time.sleep(0.02)
+    raise SystemExit(0)
+if args and args[0] == "instance":
+    if len(args) > 1 and args[1] == "list":
+        raise SystemExit(0)
+    raise SystemExit(0)
+raise SystemExit(0)
+'''
+
+
+def _wait_path(path: Path, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+
+def test_apptainer_cross_host_marker_lock_held_from_prepare_through_run(
+    tmp_path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    _write_executable(tmp_path / "apptainer-bin" / "apptainer", BLOCKING_APPTAINER_STUB)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    runtime = tmp_path / "runtime"
+    state_a = runtime / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/shared/data", "ro")),
+    )
+    ready = tmp_path / "run.ready"
+    release = tmp_path / "run.release"
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan)
+    env_a.update(
+        {
+            "FAKE_RUN_READY": str(ready),
+            "FAKE_RUN_RELEASE": str(release),
+        }
+    )
+    proc = subprocess.Popen(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_path(ready)
+        _wait_path(sidecar)
+        created = sandbox / "shared" / "data"
+        assert created.is_dir()
+        marker = _marker_path(state_a, "job-a")
+        marker_lock = Path(str(marker) + ".lock")
+        assert marker.is_file() and marker_lock.is_file()
+        probe_fd = os.open(marker_lock, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+        token_a = _owner_token("job-a", state_a)
+        doc = json.loads(marker.read_text(encoding="utf-8"))
+        doc["host"] = "other-node"
+        marker.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+        marker.chmod(0o600)
+        sidecar_before = sidecar.read_bytes()
+
+        env_b = dict(env)
+        env_b.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+                "COMPUTEMCP_JOB_ID": "job-b",
+                "COMPUTEMCP_STATE_DIR": str(runtime / "state-b"),
+            }
+        )
+        stop_b = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=env_b,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stop_b.returncode == 0, stop_b.stderr
+        assert created.is_dir()
+        assert sidecar.read_bytes() == sidecar_before
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert token_a in doc["owners"]
+    finally:
+        release.write_text("go\n", encoding="utf-8")
+        out, err = proc.communicate(timeout=20)
+    assert proc.returncode == 0, (out, err)
+    marker_lock = Path(str(_marker_path(state_a, "job-a")) + ".lock")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            probe_fd = os.open(marker_lock, os.O_RDWR)
+        except FileNotFoundError:
+            break
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.05)
+        else:
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+            break
+        finally:
+            os.close(probe_fd)
+    else:
+        raise AssertionError("marker lock holder did not release after run exit")
+
+    env_c = dict(env)
+    env_c.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_JOB_ID": "job-c",
+            "COMPUTEMCP_STATE_DIR": str(runtime / "state-c"),
+        }
+    )
+    stop_c = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_c,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_c.returncode == 0, stop_c.stderr
+    assert not (sandbox / "shared" / "data").exists()
+    assert not sidecar.exists()
+
+
+def test_apptainer_cross_host_marker_liveness_uses_held_marker_lock(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state_a = tmp_path / "runtime" / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/cross/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "cross" / "input"
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state_a, "job-a")
+    marker_lock = Path(str(marker) + ".lock")
+    if not marker_lock.exists():
+        marker_lock.write_text("", encoding="utf-8")
+        marker_lock.chmod(0o600)
+    doc = json.loads(marker.read_text(encoding="utf-8"))
+    doc["host"] = "other-node"
+    marker.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    marker.chmod(0o600)
+
+    def stop_env(job_id: str, state: Path) -> dict[str, str]:
+        result = dict(env)
+        result.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+                "COMPUTEMCP_JOB_ID": job_id,
+                "COMPUTEMCP_STATE_DIR": str(state),
+            }
+        )
+        return result
+
+    stop_b = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=stop_env("job-b", tmp_path / "runtime" / "state-b"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_b.returncode == 0, stop_b.stderr
+    assert not created.exists()
+    assert not sidecar.exists()
+
+    # Fresh case: foreign host with a held marker lock must be preserved.
+    held_root = tmp_path / "held"
+    held_root.mkdir()
+    source2 = held_root / "source"
+    source2.mkdir()
+    env2 = _apptainer_env(held_root, held_root / "apptainer.log")
+    sandbox2 = _make_apptainer_headless_sandbox(held_root)
+    state_a2 = held_root / "runtime" / "state-a"
+    plan2 = _write_plan(
+        held_root / "plan.json",
+        _plan(_mount(1, source2, "/srv/cross/input", "ro")),
+    )
+    env_a2 = _headless_sandbox_env(env2, sandbox2, "job-a", state_a2, plan2)
+    run2 = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a2,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run2.returncode == 0, run2.stderr
+    created2 = sandbox2 / "srv" / "cross" / "input"
+    sidecar2 = Path(str(sandbox2) + ".data-mount-dirs.json")
+    marker2 = _marker_path(state_a2, "job-a")
+    marker_lock2 = Path(str(marker2) + ".lock")
+    assert marker_lock2.is_file()
+    doc2 = json.loads(marker2.read_text(encoding="utf-8"))
+    doc2["host"] = "other-node"
+    marker2.write_text(json.dumps(doc2, sort_keys=True) + "\n", encoding="utf-8")
+    marker2.chmod(0o600)
+    token_a2 = _owner_token("job-a", state_a2)
+    lock_fd = os.open(marker_lock2, os.O_RDWR)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        env_b2 = dict(env2)
+        env_b2.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox2),
+                "COMPUTEMCP_JOB_ID": "job-b",
+                "COMPUTEMCP_STATE_DIR": str(held_root / "runtime" / "state-b"),
+            }
+        )
+        stop_b2 = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=env_b2,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stop_b2.returncode == 0, stop_b2.stderr
+        assert created2.is_dir()
+        doc2 = json.loads(sidecar2.read_text(encoding="utf-8"))
+        assert token_a2 in doc2["owners"]
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    env_c2 = dict(env2)
+    env_c2.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox2),
+            "COMPUTEMCP_JOB_ID": "job-c",
+            "COMPUTEMCP_STATE_DIR": str(held_root / "runtime" / "state-c"),
+        }
+    )
+    stop_c2 = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_c2,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop_c2.returncode == 0, stop_c2.stderr
+    assert not created2.exists()
+    assert not sidecar2.exists()
+
+
+def test_apptainer_same_host_marker_rejects_reused_pid_start_time(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state_a = tmp_path / "runtime" / "state-a"
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/reuse/input", "ro")),
+    )
+    env_a = _headless_sandbox_env(env, sandbox, "job-a", state_a, plan)
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env_a,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "reuse" / "input"
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state_a, "job-a")
+    marker_lock = Path(str(marker) + ".lock")
+    if not marker_lock.exists():
+        marker_lock.write_text("", encoding="utf-8")
+        marker_lock.chmod(0o600)
+    doc = json.loads(marker.read_text(encoding="utf-8"))
+    doc["host"] = _host_identity()
+    doc["pid"] = os.getpid()
+    doc["start_time"] = _process_start_time(os.getpid()) + 1
+    marker.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    marker.chmod(0o600)
+    env_b = dict(env)
+    env_b.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_JOB_ID": "job-b",
+            "COMPUTEMCP_STATE_DIR": str(tmp_path / "runtime" / "state-b"),
+        }
+    )
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env_b,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert not created.exists()
+    assert not sidecar.exists()
+
+
+def test_apptainer_prepare_rejects_unheld_marker_lock(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = tmp_path / "runtime" / "state-prep-lock"
+    state.mkdir(mode=0o700, parents=True)
+    marker_lock = Path(str(_marker_path(state, "job-prep-lock")) + ".lock")
+    marker_lock.write_text("", encoding="utf-8")
+    marker_lock.chmod(0o600)
+    prepare = _run_prepare_block(
+        sandbox, state, "job-prep-lock", "/mnt/lock/input"
+    )
+    assert prepare.returncode != 0
+    assert "data mount preparation failed [state_invalid]" in prepare.stderr
+    assert "liveness marker lock is not held" in prepare.stderr
+    assert not (sandbox / "mnt").exists()
+    assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
+
+
+def test_apptainer_prepare_waits_for_tracking_lock(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    env = _apptainer_env(tmp_path, tmp_path / "apptainer.log")
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = tmp_path / "runtime" / "state-prep"
+    lock_path = Path(str(sandbox) + ".data-mount-dirs.lock")
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.fchmod(lock_fd, 0o600)
+    script = tmp_path / "prepare-block.py"
+    script.write_text(
+        _extract_python_block(CONTAINER, "PYDATAPREP"), encoding="utf-8"
+    )
+    proc: subprocess.Popen[str] | None = None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(script),
+                str(sandbox),
+                "",
+                "",
+                "job-prep",
+                str(state),
+                str(os.getpid()),
+                "/mnt/prep/input",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.4)
+        assert proc.poll() is None
+        assert not (sandbox / "mnt").exists()
+        assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    assert proc is not None
+    out, err = proc.communicate(timeout=20)
+    assert proc.returncode == 0, (out, err)
+    assert (sandbox / "mnt" / "prep" / "input").is_dir()
+    assert Path(str(sandbox) + ".data-mount-dirs.json").is_file()

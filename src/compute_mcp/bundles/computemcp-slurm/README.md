@@ -446,16 +446,26 @@ a live owner (created by prepare and removed by cleanup). The marker records
 the job, sandbox path, host identity, owner PID and process start time; a
 matching host identity checks that exact process, and on another host the
 matching `<state>/data-mount-dirs.active.<token>.lock` held by the job or its
-detached holder is probed as the cross-node held lock. Direct/detached starts
-stamp their holder PID into the marker and hold that marker lock for the
-container lifetime; headless runs anchor a marker-lock holder to the invoking
-run process. Lock-versus-marker precedence is explicit: an actively held
-`job-run.lock` proves liveness even when the marker is absent; an existing but
-unlocked `job-run.lock` left behind by an earlier managed job never marks a
-job dead when its marker still proves a live owner. Missing, dead-process or
-unlocked stale markers and job locks identify stale entries, which are pruned
-at the next start/run or stop. A live job's mountpoint is preserved across
-concurrent and sequential headless reuse of the same writable sandbox.
+detached holder is probed as the cross-node held lock. The marker lock is
+acquired before prepare can expose references: direct/detached starts spawn
+the detached holder before prepare and before instance start, the holder
+creates and locks the marker lock, inherits the writable-sandbox lock, is
+recorded as the marker owner PID, and keeps the lock for the container
+lifetime; prepare refuses to write tracking state if an existing marker lock
+is not held, and startup/banner/prepare failure paths stop the holder. Headless
+runs start a marker-lock holder anchored to the invoking run process before
+prepare and hold that lock until the run process exits; managed allocations
+already hold the state `job-run.lock` from before prepare. This closes the
+cross-node prepare-to-holder startup window: references are never visible
+without a held owner lock. If the marker lock cannot be created, validated or
+acquired, startup fails closed before creation or reference publication.
+Lock-versus-marker precedence is explicit: an actively held `job-run.lock`
+proves liveness even when the marker is absent; an existing but unlocked
+`job-run.lock` left behind by an earlier managed job never marks a job dead
+when its marker still proves a live owner. Missing, dead-process, reused-PID
+or unlocked stale markers and job locks identify stale entries, which are
+pruned at the next start/run or stop. A live job's mountpoint is preserved
+across concurrent and sequential headless reuse of the same writable sandbox.
 Invalid, tampered or symlinked tracking state, tracking-lock files, owner job
 locks or liveness markers (including their lock files) fail closed without
 modifying tracked directories or the tracking file.

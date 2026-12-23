@@ -3759,7 +3759,7 @@ prepare_data_mount_destinations() {
         GENERATION_ID="${IMAGE_DIR##*/}"
     fi
     python3 - "$SANDBOX_ROOT" "${DEPLOYMENT_ID:-}" "$GENERATION_ID" \
-        "${JOB_ID:-}" "${STATE:-}" "$$" \
+        "${JOB_ID:-}" "${STATE:-}" "${DATA_MOUNT_LIVENESS_PID:-$$}" \
         "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
 import errno
 import fcntl
@@ -4143,7 +4143,12 @@ def write_marker(token):
         fail("state_invalid", "liveness state path is not a real directory")
     if st.st_uid != os.getuid():
         fail("state_invalid", "liveness state directory is not owned by the container user")
-    validate_marker_lock_file(state_path, token)
+    marker_lock = validate_marker_lock_file(state_path, token)
+    if marker_lock is not None and not probe_marker_lock(state_path, token):
+        fail(
+            "state_invalid",
+            "liveness marker lock is not held; refusing to write tracking state",
+        )
     path = os.path.join(state_path, MARKER_PREFIX + token)
     try:
         mst = os.lstat(path)
@@ -5050,12 +5055,12 @@ apptainer_run() {
             if declare -F load_data_mounts >/dev/null 2>&1; then
                 load_data_mounts
             fi
-            if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
-                prepare_data_mount_destinations "$WRITABLE_SANDBOX"
-            fi
             if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
                 exec 6</dev/null
-                start_writable_lock_holder pid "$$" "$WRITABLE_SANDBOX" || exit 1
+                start_writable_lock_holder pid "$$" "$WRITABLE_SANDBOX" 1 || exit 1
+            fi
+            if ! prepare_data_mount_destinations "$WRITABLE_SANDBOX"; then
+                exit 1
             fi
             load_run_spec
             build_apptainer_user_cmd_env
@@ -5083,12 +5088,12 @@ apptainer_run() {
         if declare -F load_data_mounts >/dev/null 2>&1; then
             load_data_mounts
         fi
-        if declare -F prepare_data_mount_destinations >/dev/null 2>&1; then
-            prepare_data_mount_destinations "$SANDBOX"
-        fi
         if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
             exec 6</dev/null
-            start_writable_lock_holder pid "$$" "$SANDBOX" || exit 1
+            start_writable_lock_holder pid "$$" "$SANDBOX" 1 || exit 1
+        fi
+        if ! prepare_data_mount_destinations "$SANDBOX"; then
+            exit 1
         fi
         load_run_spec
         build_apptainer_user_cmd_env
@@ -5278,7 +5283,18 @@ apptainer_start() {
     cleanup_data_mount_destinations "$SANDBOX"
     workspace_start_mounts
     load_data_mounts
-    prepare_data_mount_destinations "$SANDBOX"
+    if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        exec 6</dev/null
+        if ! start_writable_lock_holder instance "$$" "$SANDBOX" 1; then
+            echo 'Failed to acquire mountpoint liveness state before preparation.' >&2
+            cleanup_data_mount_destinations "$SANDBOX" || true
+            exit 1
+        fi
+    fi
+    if ! prepare_data_mount_destinations "$SANDBOX"; then
+        stop_writable_lock_holder || true
+        exit 1
+    fi
     # Start from a directory that exists on this node: an inherited batch CWD
     # may be a path that is absent on the compute node, which makes Apptainer
     # warn and fall back to '/'.  The bind set and instance-start arguments are
@@ -5295,23 +5311,16 @@ apptainer_start() {
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"; then
         cleanup_data_mount_destinations "$SANDBOX" || true
+        stop_writable_lock_holder || true
         exit 1
     fi
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         cleanup_data_mount_destinations "$SANDBOX" || true
+        stop_writable_lock_holder || true
         exit 1
     }
-    if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
-        exec 6</dev/null
-        if ! start_writable_lock_holder instance "" "$SANDBOX" 1; then
-            echo 'Failed to retain mountpoint liveness state for the running container.' >&2
-            apptainer instance stop "$NAME" >/dev/null 2>&1 || true
-            cleanup_data_mount_destinations "$SANDBOX" || true
-            exit 1
-        fi
-    fi
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }
@@ -6796,7 +6805,7 @@ start_writable_lock_holder() {
     local HOLDER_MODE="${1:-instance}"
     local HOLDER_PID_ARG="${2:-}"
     local HOLDER_ROOT="${3:-${WRITABLE_SANDBOX:-}}"
-    local HOLDER_MARKER_ONLY="${4:-0}"
+    local HOLDER_EXPECT_MARKER="${4:-0}"
     local PID_FILE="$STATE/writable-lock.holder.pid"
     if [ "$HOLDER_MODE" = pid ]; then
         PID_FILE="$STATE/data-mount-dirs.holder.pid"
@@ -6809,7 +6818,7 @@ start_writable_lock_holder() {
     rm -f -- "$PID_FILE"
     python3 - "$PID_FILE" "$NAME" "$APPTAINER_BIN" "$MARKER" "$STATE" \
         "${JOB_ID:-}" "$HOLDER_ROOT" "$HOLDER_MODE" "$HOLDER_PID_ARG" \
-        "$HOLDER_MARKER_ONLY" <<'PYHOLDER' 6>&6 5>&- 7>&- 8>&- >/dev/null 2>&1 &
+        "$HOLDER_EXPECT_MARKER" <<'PYHOLDER' 6>&6 5>&- 7>&- 8>&- >/dev/null 2>&1 &
 import fcntl
 import hashlib
 import json
@@ -6831,9 +6840,9 @@ import threading
     sandbox,
     wait_mode,
     wait_pid_text,
-    marker_only_text,
+    expect_marker_text,
 ) = sys.argv[1:11]
-marker_only = marker_only_text == "1"
+expect_marker = expect_marker_text == "1"
 stop_hold_file = os.path.join(state_dir, "writable-lock.stop-hold")
 
 try:
@@ -6939,69 +6948,93 @@ def _setup_marker_lock():
         state_dir, "data-mount-dirs.active." + token
     )
     try:
-        st = os.lstat(marker_path)
+        st = os.lstat(state_dir)
     except FileNotFoundError:
-        return None
+        try:
+            os.makedirs(state_dir, 0o700)
+        except OSError:
+            raise SystemExit(1)
+        try:
+            st = os.lstat(state_dir)
+        except OSError:
+            raise SystemExit(1)
     except OSError:
         raise SystemExit(1)
     if (
         stat.S_ISLNK(st.st_mode)
-        or not stat.S_ISREG(st.st_mode)
+        or not stat.S_ISDIR(st.st_mode)
         or st.st_uid != os.getuid()
-        or stat.S_IMODE(st.st_mode) & 0o077
-        or st.st_size <= 0
-        or st.st_size > 4096
     ):
         raise SystemExit(1)
     try:
-        fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW)
+        mst = os.lstat(marker_path)
+    except FileNotFoundError:
+        mst = None
     except OSError:
         raise SystemExit(1)
-    try:
-        fst = os.fstat(fd)
+    if mst is None:
+        if not expect_marker:
+            return None
+    else:
         if (
-            not stat.S_ISREG(fst.st_mode)
-            or fst.st_uid != os.getuid()
-            or stat.S_IMODE(fst.st_mode) & 0o077
-            or fst.st_size <= 0
-            or fst.st_size > 4096
+            stat.S_ISLNK(mst.st_mode)
+            or not stat.S_ISREG(mst.st_mode)
+            or mst.st_uid != os.getuid()
+            or stat.S_IMODE(mst.st_mode) & 0o077
+            or mst.st_size <= 0
+            or mst.st_size > 4096
         ):
             raise SystemExit(1)
-        raw = os.read(fd, 4097)
-    finally:
-        os.close(fd)
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except Exception:
-        raise SystemExit(1)
-    expected_keys = {
-        "version",
-        "job",
-        "sandbox",
-        "host",
-        "pid",
-        "start_time",
-    }
-    if (
-        not isinstance(doc, dict)
-        or set(doc) != expected_keys
-        or type(doc.get("version")) is not int
-        or doc.get("version") != 2
-        or doc.get("job") != job_id
-        or doc.get("sandbox") != sandbox
-        or not isinstance(doc.get("host"), str)
-        or not doc.get("host")
-        or len(doc.get("host")) > 128
-        or any(
-            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in doc.get("host")
-        )
-        or type(doc.get("pid")) is not int
-        or doc.get("pid") <= 0
-        or doc.get("pid") > 2**31 - 1
-        or type(doc.get("start_time")) is not int
-        or doc.get("start_time") < 0
-    ):
-        raise SystemExit(1)
+        try:
+            fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            raise SystemExit(1)
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISREG(fst.st_mode)
+                or fst.st_uid != os.getuid()
+                or stat.S_IMODE(fst.st_mode) & 0o077
+                or fst.st_size <= 0
+                or fst.st_size > 4096
+            ):
+                raise SystemExit(1)
+            raw = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise SystemExit(1)
+        expected_keys = {
+            "version",
+            "job",
+            "sandbox",
+            "host",
+            "pid",
+            "start_time",
+        }
+        if (
+            not isinstance(doc, dict)
+            or set(doc) != expected_keys
+            or type(doc.get("version")) is not int
+            or doc.get("version") != 2
+            or doc.get("job") != job_id
+            or doc.get("sandbox") != sandbox
+            or not isinstance(doc.get("host"), str)
+            or not doc.get("host")
+            or len(doc.get("host")) > 128
+            or any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F
+                for ch in doc.get("host")
+            )
+            or type(doc.get("pid")) is not int
+            or doc.get("pid") <= 0
+            or doc.get("pid") > 2**31 - 1
+            or type(doc.get("start_time")) is not int
+            or doc.get("start_time") < 0
+        ):
+            raise SystemExit(1)
     lock_path = marker_path + ".lock"
     try:
         lst = os.lstat(lock_path)
@@ -7046,57 +7079,6 @@ def _setup_marker_lock():
     except BaseException:
         os.close(lock_fd)
         raise
-    if wait_mode == "instance":
-        start_time = _process_start_time(os.getpid())
-        if start_time is None:
-            os.close(lock_fd)
-            raise SystemExit(1)
-        new_doc = dict(doc)
-        new_doc["host"] = _host_identity()
-        new_doc["pid"] = os.getpid()
-        new_doc["start_time"] = start_time
-        data = (
-            json.dumps(
-                new_doc,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-            )
-            + "\n"
-        ).encode("utf-8")
-        tmp = "%s.tmp.%d.%s" % (
-            marker_path,
-            os.getpid(),
-            os.urandom(8).hex(),
-        )
-        try:
-            mfd = os.open(
-                tmp,
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_EXCL
-                | os.O_NOFOLLOW,
-                0o600,
-            )
-            try:
-                os.fchmod(mfd, 0o600)
-                view = memoryview(data)
-                while view:
-                    written = os.write(mfd, view)
-                    if written <= 0:
-                        raise OSError("short write")
-                    view = view[written:]
-                os.fsync(mfd)
-            finally:
-                os.close(mfd)
-            os.replace(tmp, marker_path)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            os.close(lock_fd)
-            raise SystemExit(1)
     return lock_fd
 
 
@@ -7208,15 +7190,22 @@ if wait_mode == "pid":
             pass
     raise SystemExit(0)
 
-if marker_only and marker_lock_fd is None:
-    raise SystemExit(0)
-
+parent_pid = None
+parent_start = None
+parent_exited = False
+if wait_mode == "instance" and wait_pid_text.isdigit():
+    parent_pid = int(wait_pid_text)
+    parent_start = _process_start_time(parent_pid)
+    if parent_start is None:
+        parent_exited = True
 _publish_pid()
 seen_alive = False
 try:
     while not stop.is_set():
+        if parent_pid is not None and not parent_exited:
+            if _process_start_time(parent_pid) != parent_start:
+                parent_exited = True
         runtime = _runtime_pid_state()
-        runtime_dead = False
         if runtime is True:
             alive = True
         elif runtime is False:
@@ -7225,7 +7214,6 @@ try:
                 alive = True
             elif listed is False:
                 alive = False
-                runtime_dead = True
             else:
                 # Runtime pid is gone but the instance list could not be
                 # observed (timeout or non-zero status).  Fail closed and keep
@@ -7241,7 +7229,7 @@ try:
                 alive = None
         if alive is True:
             seen_alive = True
-        elif alive is False and (seen_alive or runtime_dead):
+        elif alive is False and (seen_alive or parent_exited):
             if _stop_hold_active():
                 # The stop process is cleaning tracked mountpoint dirs while
                 # this holder retains the writable-sandbox lock.
@@ -7278,9 +7266,10 @@ PYHOLDER
     local I
     for (( I = 0; I < 50; I++ )); do
         if [ -s "$PID_FILE" ] && kill -0 "$HOLDER_PID" 2>/dev/null; then
+            DATA_MOUNT_LIVENESS_PID="$(head -n 1 "$PID_FILE" 2>/dev/null || true)"
             return 0
         fi
-        if [ "$HOLDER_MARKER_ONLY" = 1 ] && ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+        if ! kill -0 "$HOLDER_PID" 2>/dev/null; then
             wait "$HOLDER_PID" 2>/dev/null
             return $?
         fi
@@ -7727,7 +7716,21 @@ v2_fakeroot_start() {
     cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
     workspace_start_mounts
     load_data_mounts
-    prepare_data_mount_destinations "$WRITABLE_SANDBOX"
+    if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
+        local EXPECT_MARKER=0
+        if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+            EXPECT_MARKER=1
+        fi
+        if ! start_writable_lock_holder instance "$$" "$WRITABLE_SANDBOX" "$EXPECT_MARKER"; then
+            echo 'Failed to acquire the writable sandbox lock and mountpoint liveness state.' >&2
+            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
+            exit 1
+        fi
+    fi
+    if ! prepare_data_mount_destinations "$WRITABLE_SANDBOX"; then
+        stop_writable_lock_holder || true
+        exit 1
+    fi
     # Keep the parent's writable-sandbox descriptor (6) open until the detached
     # holder inherits it; close it only in the apptainer child so the instance
     # does not inherit the lock itself.  Also strip the caller's job lock (7)
@@ -7745,22 +7748,16 @@ v2_fakeroot_start() {
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-; then
         cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
+        stop_writable_lock_holder || true
         exit 1
     fi
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
+        stop_writable_lock_holder || true
         exit 1
     }
-    if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
-        if ! start_writable_lock_holder instance "" "$WRITABLE_SANDBOX"; then
-            echo 'Failed to retain the writable sandbox lock for the running container.' >&2
-            apptainer instance stop "$NAME" >/dev/null 2>&1 || true
-            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
-            exit 1
-        fi
-    fi
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }
