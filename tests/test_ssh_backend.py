@@ -876,6 +876,35 @@ async def test_run_cancellation_during_channel_open_closes_late_process():
     assert process.calls.count("close") == 1
 
 
+async def test_run_late_channel_open_error_discards_connection(monkeypatch):
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    backend = SSHBackend()
+    discarded = []
+
+    async def fake_discard(conn):
+        discarded.append(conn)
+
+    monkeypatch.setattr(backend, "discard_connection", fake_discard)
+
+    class LateErrorConn:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def create_process(self, *args, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            raise _channel_open_error()
+
+    conn = LateErrorConn()
+    with pytest.raises(SSHError, match="remote command timed out"):
+        await backend.run(conn, "true", timeout=0.01)
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert discarded == [conn]
+
+
 async def test_run_output_limit_kills_process_and_raises(monkeypatch):
     from compute_mcp import ssh_backend
     from compute_mcp.ssh_backend import SSHBackend, SSHError

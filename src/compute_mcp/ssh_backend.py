@@ -1447,30 +1447,47 @@ class _CommandOutputExceeded(Exception):
 _PENDING_PROCESS_CLEANUPS: set[asyncio.Task] = set()
 
 
-async def _close_created_process_when_done(create_task: asyncio.Future) -> None:
+async def _close_created_process_when_done(
+    create_task: asyncio.Future, on_channel_open_error=None
+) -> None:
     try:
         late_process = await create_task
+    except asyncssh.Error as exc:
+        if on_channel_open_error is not None and is_channel_open_error(exc):
+            with contextlib.suppress(Exception):
+                await on_channel_open_error()
+        return
     except BaseException:
         return
     if late_process is not None:
         await close_process(late_process)
 
 
-def _defer_process_cleanup(create_task: asyncio.Future) -> None:
+def _defer_process_cleanup(
+    create_task: asyncio.Future, on_channel_open_error=None
+) -> None:
     """Close a process whose shielded create task finishes after caller exit."""
-    task = asyncio.ensure_future(_close_created_process_when_done(create_task))
+    task = asyncio.ensure_future(
+        _close_created_process_when_done(create_task, on_channel_open_error)
+    )
     _PENDING_PROCESS_CLEANUPS.add(task)
     task.add_done_callback(_PENDING_PROCESS_CLEANUPS.discard)
 
 
-async def _claim_or_defer_created_process(create_task: asyncio.Future) -> None:
+async def _claim_or_defer_created_process(
+    create_task: asyncio.Future, on_channel_open_error=None
+) -> None:
     """Close a process left behind by a failed or timed-out creation."""
     if not create_task.done():
-        _defer_process_cleanup(create_task)
+        _defer_process_cleanup(create_task, on_channel_open_error)
         return
     if create_task.cancelled():
         return
-    if create_task.exception() is not None:
+    exc = create_task.exception()
+    if exc is not None:
+        if on_channel_open_error is not None and is_channel_open_error(exc):
+            with contextlib.suppress(Exception):
+                await on_channel_open_error()
         return
     late_process = create_task.result()
     if late_process is not None:
@@ -2369,6 +2386,7 @@ class SSHBackend:
         loop = asyncio.get_running_loop()
         started = loop.time()
         process = None
+        late_channel_open_handled = False
         create_task = asyncio.ensure_future(
             conn.create_process(
                 full,
@@ -2394,7 +2412,7 @@ class SSHBackend:
                 if remaining <= 0:
                     raise asyncio.TimeoutError
             return await asyncio.wait_for(
-                _collect_process_result(process, stdin, full, max_output),
+                _collect_process_result(process, stdin, command, max_output),
                 timeout=remaining,
             )
         except asyncio.TimeoutError as exc:
@@ -2410,6 +2428,7 @@ class SSHBackend:
             # because its per-connection MaxSessions cap was reached.  Drop the
             # cached connection so the next request can redial.
             if is_channel_open_error(exc):
+                late_channel_open_handled = True
                 await self.discard_connection(conn)
                 raise SSHError(
                     _channel_open_message(
@@ -2422,7 +2441,15 @@ class SSHBackend:
             if process is not None:
                 await close_process(process)
             else:
-                await _claim_or_defer_created_process(create_task)
+                async def _discard_late_channel_open_error() -> None:
+                    await self.discard_connection(conn)
+
+                await _claim_or_defer_created_process(
+                    create_task,
+                    None
+                    if late_channel_open_handled
+                    else _discard_late_channel_open_error,
+                )
 
     @contextlib.asynccontextmanager
     async def process_session(
