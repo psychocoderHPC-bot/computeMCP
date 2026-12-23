@@ -1173,6 +1173,23 @@ async def test_naturally_closed_session_does_not_consume_quota():
     await _cleanup(harness)
 
 
+async def test_count_for_target_ignores_naturally_closed_sessions():
+    harness = Harness()
+    _use_process(harness, _ExitedProcess())
+    closed = await harness.create()
+    await _wait_until(lambda: closed.closed)
+
+    assert closed.id in harness.manager._sessions
+    assert harness.manager.count_for_target("slurm") == 0
+    assert harness.manager.count_for_target("other") == 0
+
+    _use_process(harness, FakeProcess())
+    active = await harness.create()
+    assert active.closed is False
+    assert harness.manager.count_for_target("slurm") == 1
+    await _cleanup(harness)
+
+
 async def test_naturally_closed_sessions_have_bounded_retention():
     harness = Harness()
     harness.manager.config = SessionConfig(max_per_client=2)

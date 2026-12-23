@@ -924,7 +924,11 @@ class SessionManager:
         return len(self._client_sessions(client_id))
 
     def count_for_target(self, target: str) -> int:
-        return sum(1 for s in self._sessions.values() if s.target == target)
+        return sum(
+            1
+            for s in self._sessions.values()
+            if s.target == target and not s.closed
+        )
 
     # -- internals ---------------------------------------------------------
     def _append_output(self, session: ManagedSession, data: bytes) -> None:
