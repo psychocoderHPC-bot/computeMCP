@@ -4145,6 +4145,23 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
+def _normalize_image(runtime, image):
+    """Match ``normalize_image`` in computemcp-container.sh exactly."""
+    value = image
+    while value.startswith("docker://docker://"):
+        value = value[len("docker://"):]
+    if runtime == "apptainer":
+        if (
+            not value.startswith("docker://")
+            and "://" not in value
+            and "/" in value
+            and not value.startswith("/")
+            and not value.startswith(".")
+        ):
+            value = "docker://" + value
+    return value
+
+
 def _verify_environment_manifest(settings, *, require_exists):
     """Bind frozen settings to the on-disk immutable deployment manifest.
 
@@ -4209,11 +4226,17 @@ def _verify_environment_manifest(settings, *, require_exists):
     }
     runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME", "")
     expected["runtime"] = runtime
+    raw_image = settings.get("COMPUTEMCP_IMAGE", "")
+    normalized_image = (
+        _normalize_image(runtime, raw_image)
+        if isinstance(raw_image, str)
+        else raw_image
+    )
     if root_mode == "clean":
         expected["clean_image"] = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
         expected["image_digest"] = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
     else:
-        expected["image"] = settings.get("COMPUTEMCP_IMAGE", "")
+        expected["image"] = normalized_image
         expected["architecture"] = settings.get(
             "COMPUTEMCP_ARCHITECTURE", ""
         )
@@ -4222,7 +4245,7 @@ def _verify_environment_manifest(settings, *, require_exists):
         )
     identity = _source_identity(
         root_mode,
-        settings.get("COMPUTEMCP_IMAGE", ""),
+        normalized_image,
         settings.get("COMPUTEMCP_CLEAN_IMAGE", ""),
         settings.get("COMPUTEMCP_IMAGE_DIGEST", ""),
     )
@@ -4241,7 +4264,18 @@ def _verify_environment_manifest(settings, *, require_exists):
         }
     )
     for key, value in expected.items():
-        if manifest.get(key) != value:
+        actual = manifest.get(key)
+        if root_mode != "clean" and key == "image" and isinstance(actual, str):
+            actual = _normalize_image(runtime, actual)
+        elif (
+            root_mode != "clean"
+            and key == "source_identity"
+            and isinstance(actual, dict)
+            and isinstance(actual.get("ref"), str)
+        ):
+            actual = dict(actual)
+            actual["ref"] = _normalize_image(runtime, actual["ref"])
+        if actual != value:
             return "deployment_mismatch"
     if root_mode == "clean":
         base = "%s/base.sif" % image_dir

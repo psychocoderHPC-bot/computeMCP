@@ -1699,7 +1699,16 @@ def _helper_bundle(tmp_path: Path):
     return bundle_dir, tools, log, sbatch_log
 
 
-def _write_manifest_for_settings(tmp_path: Path, target, plan, settings, *, client, kind):
+def _write_manifest_for_settings(
+    tmp_path: Path,
+    target,
+    plan,
+    settings,
+    *,
+    client,
+    kind,
+    manifest_image: str | None = None,
+):
     layout = environment_deployment_layout(
         target,
         settings["COMPUTEMCP_QUEUE"],
@@ -1716,7 +1725,11 @@ def _write_manifest_for_settings(tmp_path: Path, target, plan, settings, *, clie
         root_mode=settings["COMPUTEMCP_ROOT_MODE"],
         container_user=settings["COMPUTEMCP_SSH_USER"],
         runtime=settings["COMPUTEMCP_CONTAINER_RUNTIME"],
-        image=settings["COMPUTEMCP_IMAGE"],
+        image=(
+            settings["COMPUTEMCP_IMAGE"]
+            if manifest_image is None
+            else manifest_image
+        ),
         gpus=settings["COMPUTEMCP_GPU_VENDORS"],
         build_location=settings["COMPUTEMCP_BUILD_LOCATION"],
         architecture=settings["COMPUTEMCP_ARCHITECTURE"],
@@ -1926,6 +1939,97 @@ def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
     )
     assert detached["status"] == "ok", detached
     assert _provision_log(provision_log)[-1] == "ACTION detach"
+
+
+@pytest.mark.parametrize(
+    ("configured_image", "manifest_image"),
+    [
+        (
+            "docker://docker://nvcr.io/nvidia/cuda:13.4.2-devel-ubuntu24.04",
+            "docker://nvcr.io/nvidia/cuda:13.4.2-devel-ubuntu24.04",
+        ),
+        (
+            "nvcr.io/nvidia/cuda:13.4.2-devel-ubuntu24.04",
+            "docker://nvcr.io/nvidia/cuda:13.4.2-devel-ubuntu24.04",
+        ),
+    ],
+)
+def test_helper_accepts_raw_image_spellings_against_normalized_manifest(
+    tmp_path, configured_image, manifest_image
+):
+    """The shell-normalized manifest binds raw configured image spellings."""
+    path, config, target = _load(tmp_path, dev_image=configured_image)
+    plan = _plan(config, queue="q1")
+    settings = environment_settings_for_plan(target, plan)
+    wire_settings, _ = _validated_settings(settings, job_id="job-1")
+    wire_settings["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    wire_settings["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "64000"
+    assert wire_settings["COMPUTEMCP_IMAGE"] == configured_image
+    layout, manifest = _write_manifest_for_settings(
+        tmp_path,
+        target,
+        plan,
+        wire_settings,
+        client="alpaka",
+        kind="private",
+        manifest_image=manifest_image,
+    )
+    assert manifest["image"] == manifest_image
+    assert manifest["source_identity"]["ref"] == manifest_image
+    bundle_dir, tools, provision_log, sbatch_log = _helper_bundle(tmp_path)
+    submitted = _helper_run(
+        bundle_dir,
+        tools,
+        _submit_request(bundle_dir, wire_settings, "job-1"),
+    )
+    assert submitted["status"] == "ok", submitted
+    assert submitted["code"] == "submitted"
+    attached = _helper_run(
+        bundle_dir,
+        tools,
+        {
+            "protocol_version": 1,
+            "request_id": "req-attach-image",
+            "op": "ATTACH",
+            "plan_digest": PLAN_DIGEST,
+            "managed_job_id": "job-1",
+            "scheduler_id": "9001",
+            "rounded_walltime_minutes": 10,
+            "settings": wire_settings,
+            "settings_path": f"{wire_settings['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            "timeout_s": 30,
+        },
+    )
+    assert attached["status"] == "ok", attached
+    assert attached["code"] == "attached"
+    assert _provision_log(provision_log) == ["ACTION prepare", "ACTION attach"]
+    assert len(sbatch_log.read_text().splitlines()) == 1
+    # A different image in the manifest still fails closed.
+    different = dict(manifest)
+    different["image"] = "docker://other.example/image:tag"
+    different["source_identity"] = dict(manifest["source_identity"])
+    different["source_identity"]["ref"] = different["image"]
+    Path(layout.manifest_path).write_text(
+        json.dumps(different, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    rejected = _helper_run(
+        bundle_dir,
+        tools,
+        {
+            "protocol_version": 1,
+            "request_id": "req-attach-different-image",
+            "op": "ATTACH",
+            "plan_digest": PLAN_DIGEST,
+            "managed_job_id": "job-1",
+            "scheduler_id": "9001",
+            "rounded_walltime_minutes": 10,
+            "settings": wire_settings,
+            "settings_path": f"{wire_settings['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            "timeout_s": 30,
+        },
+    )
+    assert rejected["status"] == "unavailable", rejected
+    assert rejected["code"] == "deployment_mismatch", rejected
 
 
 def test_no_home_base_fallback_starts_and_runtime_rejects_overlap(tmp_path):
