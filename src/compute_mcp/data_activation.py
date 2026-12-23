@@ -359,6 +359,25 @@ class DataActivationCoordinator:
                         }
                     )
                     continue
+                if decision is None or bool(allowed) or decision.allowed:
+                    gd.audit_data_event(
+                        operation="data-activation",
+                        actor="gateway",
+                        target=record.target,
+                        outcome="rejected",
+                        code="data_access_denied",
+                        job_id=record.job_id,
+                        allowed=False,
+                        sent=False,
+                    )
+                    results.append(
+                        {
+                            "job_id": record.job_id,
+                            "outcome": "error",
+                            "reason_code": "state_corrupt",
+                        }
+                    )
+                    continue
                 ok, code = await self._send_decision(
                     target, record, decision
                 )
@@ -399,6 +418,25 @@ class DataActivationCoordinator:
                             "job_id": record.job_id,
                             "outcome": "error",
                             "reason_code": exc.code,
+                        }
+                    )
+                    continue
+                if decision is None or bool(allowed) or decision.allowed:
+                    gd.audit_data_event(
+                        operation="data-activation",
+                        actor="gateway",
+                        target=record.target,
+                        outcome="rejected",
+                        code=source_failure,
+                        job_id=record.job_id,
+                        allowed=False,
+                        sent=False,
+                    )
+                    results.append(
+                        {
+                            "job_id": record.job_id,
+                            "outcome": "error",
+                            "reason_code": "state_corrupt",
                         }
                     )
                     continue
@@ -457,6 +495,25 @@ class DataActivationCoordinator:
                 )
                 continue
             if decision is None:
+                results.append(
+                    {
+                        "job_id": record.job_id,
+                        "outcome": "error",
+                        "reason_code": "state_corrupt",
+                    }
+                )
+                continue
+            if bool(decision.allowed) != bool(allowed):
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="rejected",
+                    code="state_corrupt",
+                    job_id=record.job_id,
+                    allowed=False,
+                    sent=False,
+                )
                 results.append(
                     {
                         "job_id": record.job_id,

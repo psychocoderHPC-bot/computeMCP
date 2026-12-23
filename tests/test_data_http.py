@@ -1614,6 +1614,126 @@ async def test_activation_monitor_allow_deny_restart_and_timeout(tmp_path):
         await close_gateway(gw, client)
 
 
+async def test_activation_retry_reevaluates_revocation_and_source_failure(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/retry-revoke", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "retry-revoke",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "retry-revoke-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.activate_fail = "timeout"
+        first = await gw.process_data_activations_once()
+        assert first and first[0]["outcome"] == "error"
+        service = gw._data_access()
+        stored = service.stored_activation_decision(job_id)
+        assert stored is not None and stored.allowed is True
+
+        # Revocation inside the retry window must not replay the allowed decision.
+        revoke = await client.post(
+            f"/v1/data/grants/{grant['grant_id']}/revoke",
+            headers=auth("tok-alice"),
+            json={},
+        )
+        assert revoke.status == 200
+        transport.activate_fail = None
+        retry = await gw.process_data_activations_once()
+        denied = [item for item in retry if item["job_id"] == job_id]
+        assert denied and denied[0]["outcome"] == "denied"
+        assert denied[0]["reason_code"] == "data_grant_revoked"
+        job_calls = [
+            call for call in transport.activate_calls if call.job_id == job_id
+        ]
+        assert len(job_calls) == 2
+        assert job_calls[0].allowed is True
+        assert job_calls[-1].allowed is False
+        assert job_calls[-1].reason_code == "data_grant_revoked"
+        assert gw.job_store.load_record(job_id).data_activated_at is None
+        stored = service.stored_activation_decision(job_id)
+        assert stored is not None and stored.allowed is False
+
+        # A source-failure retry must also replace a persisted allowed decision
+        # instead of auditing rejected while sending allowed to the helper.
+        grant2 = await admin_grant(
+            transport, client, path="/project/retry-source", access="ro"
+        )
+        start2 = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "retry-source",
+                "data_handles": [grant2["handle"]],
+            },
+        )
+        assert start2.status == 200, await start2.text()
+        job2 = (await start2.json())["job_id"]
+        record2 = gw.job_store.load_record(job2)
+        transport.pending_activation = {
+            "job_id": job2,
+            "deployment_generation": record2.generation,
+            "nonce": "retry-source-nonce",
+            "plan_digest": record2.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record2.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.activate_fail = "timeout"
+        failed = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == job2 and item["outcome"] == "error"
+            for item in failed
+        )
+        transport.probe_responses["/project/retry-source"] = {
+            **transport.default_probe("/project/retry-source"),
+            "exists": False,
+            "is_directory": False,
+            "code": "data_source_missing",
+        }
+        transport.activate_fail = None
+        source_retry = await gw.process_data_activations_once()
+        source_denied = [
+            item for item in source_retry if item["job_id"] == job2
+        ]
+        assert source_denied and source_denied[0]["outcome"] == "denied"
+        assert source_denied[0]["reason_code"] == "data_source_missing"
+        job2_calls = [
+            call for call in transport.activate_calls if call.job_id == job2
+        ]
+        assert len(job2_calls) == 2
+        assert job2_calls[0].allowed is True
+        assert job2_calls[-1].allowed is False
+        assert job2_calls[-1].reason_code == "data_source_missing"
+        assert gw.job_store.load_record(job2).data_activated_at is None
+        stored2 = service.stored_activation_decision(job2)
+        assert stored2 is not None and stored2.allowed is False
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_activation_source_failure_and_shared_audience_denial(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:

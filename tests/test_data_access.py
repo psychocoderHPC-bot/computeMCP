@@ -1004,6 +1004,74 @@ def test_activation_request_decision_one_use_expiry_and_replay(tmp_path: Path) -
     )
 
 
+def test_activation_request_retry_revalidates_persisted_decision(tmp_path: Path) -> None:
+    clock = MutableClock(5000.0)
+    service = make_service(tmp_path, clock)
+    service.sync_clients(["alice"])
+    req = approved_grant(service, path="/project/retry")
+    assert req.resource_id is not None
+    plan = service.authorize_job_selection(
+        client="alice", target="jupiter", handles=[req.resource_id]
+    )
+    activation = DataActivationRequest(
+        job_id="job-" + "e" * 32,
+        deployment_generation=1,
+        nonce="retry-nonce",
+        plan_digest=plan.digest,
+        target="jupiter",
+        shared=False,
+        handles=plan.handles,
+        requested_at=clock.value,
+    )
+    allowed, decision = service.record_activation_request(
+        activation, plan=plan, client="alice"
+    )
+    assert allowed is True and decision is not None and decision.allowed is True
+
+    # A retry after revocation must not replay the persisted allowed decision.
+    service.revoke_grant(req.grant_id, actor="admin")
+    allowed2, decision2 = service.record_activation_request(
+        activation, plan=plan, client="alice"
+    )
+    assert allowed2 is False and decision2 is not None
+    assert decision2.allowed is False
+    assert decision2.reason_code == "data_grant_revoked"
+    assert service.stored_activation_decision(activation.job_id) == decision2
+    # A persisted denial is never upgraded even if a later check allows.
+    allowed3, decision3 = service.record_activation_request(
+        activation, authorized=True
+    )
+    assert allowed3 is False and decision3 == decision2
+
+    # Explicit denial branches also replace a previously allowed decision.
+    req2 = approved_grant(service, path="/project/retry-source")
+    assert req2.resource_id is not None
+    plan2 = service.authorize_job_selection(
+        client="alice", target="jupiter", handles=[req2.resource_id]
+    )
+    activation2 = DataActivationRequest(
+        job_id="job-" + "f" * 32,
+        deployment_generation=2,
+        nonce="source-nonce",
+        plan_digest=plan2.digest,
+        target="jupiter",
+        shared=False,
+        handles=plan2.handles,
+        requested_at=clock.value,
+    )
+    allowed4, decision4 = service.record_activation_request(
+        activation2, plan=plan2, client="alice"
+    )
+    assert allowed4 is True and decision4 is not None and decision4.allowed is True
+    allowed5, decision5 = service.record_activation_request(
+        activation2, authorized=False, reason_code="data_source_missing"
+    )
+    assert allowed5 is False and decision5 is not None
+    assert decision5.allowed is False
+    assert decision5.reason_code == "data_source_missing"
+    assert service.stored_activation_decision(activation2.job_id) == decision5
+
+
 def test_public_projections_and_grant_revision_semantics(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     service.sync_clients(["alice"])
