@@ -872,46 +872,106 @@ computeMCP_file_upload(target="hal", local_path="/tmp/run.sh", remote_path="/wor
 ### 1.5 Operator-approved research directories
 
 Before you prepare or submit a job that needs a user-provided directory, check
-access first. Discover the target, call `computeMCP_data_list(target=...)` and
-use `computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` to locate
-a grant, handle and prospective container path. Results show native paths,
-container paths, effective modes, resource handles (`data_...`) and your grant
-IDs. Resolution uses path-component boundaries and returns a handle, relative
-suffix and prospective container path, or explicit `ambiguous`/`no_match`;
-resolve ambiguity explicitly. A handle is not authorization and does not select
-a queue, environment or extra compute resources. `data_list` lists active
-grants, and `data_resolve` is lexical; neither reads the target filesystem, and
-`data_request` never probes it. If the path is inside the job home or an
-available workspace mount, no data grant is needed. Otherwise, if no active
-grant covers it, ask the user to confirm the exact native directory path exists
-on the target, then call
-`computeMCP_data_request(target=..., path=..., access=..., reason=..., request_id=...)`
-for a DIRECTORY, with a specific research purpose. Request `"ro"` for inputs
-and `"rw"` only when the workflow needs writes. Do not call `job_preview` or
-`job_start` for work that depends on the directory until approval succeeds; a
-job with omitted or empty `data_handles` starts with no data mounts and fails
-later inside the container when the path is missing.
+access first. Use the tool names your MCP client exposes (section 0), discover
+the target and its capabilities with `computeMCP_targets()` and
+`computeMCP_status(target)`, then call
+`computeMCP_data_list(target=..., path?, cursor?, limit?)`. It returns
+`{"items": [...], "next_cursor": ...}` with this client's active resources on
+that target; each item has `handle` (`data_...`), `grant_id`, `native_path`,
+`mount_path`, `access` (`ro`/`rw`), revisions, `label` and `availability`
+(`verified_on_route` after a successful approval/proactive-grant probe,
+otherwise `unchecked`). `path` is an optional exact native resource-root
+filter; `limit` is 1..200. A handle is a selection token, not authorization,
+and does not select a queue, environment or extra compute resources.
 
-Return the pending request ID and requested path/mode to the user and give the
-operator these commands: inspect with
-`computeMCP-gatewayctl data-request <ID>`, list pending requests with
-`computeMCP-gatewayctl data-requests`, and approve with
-`computeMCP-gatewayctl data-approve <ID>` (optional mutually exclusive
-`--read-only`/`--read-write`, corrected `--path PATH`, relocated
-`--mount-at PATH`, `--label TEXT`, `--reason TEXT`). The operator may instead
-grant proactively with
-`computeMCP-gatewayctl data-grant <target> --for-client <client> --path PATH --read-only`
-(or `--read-write`). Approval and proactive `data-grant` probe the
-source over an already-open authorized route and fail closed with
-`data_source_missing`, `data_source_not_directory` or `route_required`; if
+Use `computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` to map a
+user-provided native path under an approved root to a handle and prospective
+container path. It uses path-component boundaries and returns `matched: true`
+with `handle`, `grant_id`, `native_path`, `mount_path`, `container_path`,
+`relative_suffix`, `access` and availability, or `matched: false` with
+`reason: "no_match"` and empty `choices`, or `reason: "ambiguous"` and
+candidate `choices` to resolve explicitly. `access="rw"` never matches a `ro`
+grant. `data_list` and `data_resolve` are lexical and never read the target
+filesystem, and `data_request` never probes it either. An unknown or ungranted
+path therefore returns `no_match`, which does not prove the directory is
+missing; a missing, non-directory or unreadable source is detected when the
+approval/proactive-grant probe or the job activation gate checks it. If the
+path is inside the job home or an available workspace mount, no data grant is
+needed.
+
+If no active grant covers the path, ask the user to confirm the exact native
+directory path exists on the target. Before creating a duplicate, list your
+requests with `computeMCP_data_requests(target?, status="pending", cursor?, limit?)`
+(default `pending`; use `approved`/`denied`/`cancelled`/`all` for history) and
+inspect one with `computeMCP_data_request_status(request_id=...)`. The request
+object reports `request_id`, `state`, requested and approved paths and access,
+`decision_actor`/`decision_reason`, `approved_mount_path`, and any
+`handle`/`grant_id`/`grant_state`; unknown or foreign IDs return
+`data_not_found`. Then call
+`computeMCP_data_request(target=..., path=..., access=..., reason=..., label?, request_id?)`
+for a DIRECTORY, with a specific research purpose. Request `"ro"` for inputs
+and `"rw"` only when the workflow needs writes. `label` is optional;
+`request_id` is an optional 1..128 character idempotency key distinct from the
+issued `dreq_...` ID (the same key with different parameters returns
+`request_state_conflict`; an identical pending request is deduplicated). The
+call returns a pending request promptly and never probes the remote filesystem,
+opens a route or grants access. Return the pending request ID and requested
+path/mode to the user, tell the user the request grants nothing until an
+operator approves it, and give the operator the commands below. Do not call
+`job_preview` or `job_start` for work that depends on the directory until
+approval succeeds; a job with omitted or empty `data_handles` starts with no
+data mounts and fails later inside the container when the path is missing.
+Continue independent work, then poll `computeMCP_data_request_status` and
+`computeMCP_data_requests`.
+
+Operator commands (admin token; global flags such as `--client` and `--json`
+go before the subcommand):
+
+- `computeMCP-gatewayctl data-request <ID>` shows one request;
+  `computeMCP-gatewayctl data-requests` lists pending requests (filters
+  `--status`, `--target`, `--for-client`, `--path` and pagination
+  `--cursor`/`--limit`).
+- `computeMCP-gatewayctl data-approve <ID>` approves it and inherits the
+  requested mode by default. Optional mutually exclusive `--read-only` or
+  `--read-write` sets the mode; `--path PATH` corrects the source path
+  (without `--mount-at PATH`, the destination defaults to the corrected
+  source), `--mount-at PATH` relocates the container destination,
+  `--label TEXT` names the resource, and `--reason TEXT` records the decision
+  reason.
+- `computeMCP-gatewayctl data-deny <ID>` denies it (optional `--reason TEXT`);
+  `computeMCP-gatewayctl data-request-cancel <ID>` cancels a pending request
+  (optional `--reason TEXT`); `computeMCP-gatewayctl data-revoke <GRANT_ID>`
+  revokes a grant (optional `--reason TEXT`).
+- The operator may instead grant proactively with
+  `computeMCP-gatewayctl data-grant <target> --for-client <client> --path PATH --read-only`
+  (or `--read-write`), with optional `--mount-at PATH`, `--label TEXT` and
+  `--reason TEXT`; list grants with `computeMCP-gatewayctl data-grants`
+  (active by default; `--status all` includes revoked; filters as above).
+
+Approval and proactive `data-grant` require a managed Slurm container target
+and probe the source over an already-open authorized route. They fail closed
+with `route_required` when no route is open, `data_capability_missing` when
+the target or helper lacks data support, `data_source_protected` or
+`data_source_invalid` for rejected paths, `data_source_missing` or
+`data_source_not_directory` for a missing or non-directory source,
+`data_source_unavailable` for an unreadable, untrusted or nested-mount source,
+and `mount_path_conflict` for a protected or conflicting destination. If
 approval is denied or fails, report the error to the user and do not submit the
 job or retry around it. If approval returns `route_required`, the operator must
-first run `computeMCP-gatewayctl target-open <target>` (with `--2fa` when
-required). Do not assume approval, request repeatedly, probe unapproved host
-paths, or try another mount method. Continue independent work, then check
-`computeMCP_data_request_status`; after approval re-run `data_list`/`data_resolve`,
+first run `computeMCP-gatewayctl target-open <target>` for the physical target
+(with `--2fa` when required), then re-run `data-approve <ID>`. Do not assume
+approval, request repeatedly, probe unapproved host paths, or try another mount
+method. After approval re-run `computeMCP_data_list`/`computeMCP_data_resolve`,
 use the EFFECTIVE mode and container path, and only then pass the handles to
 preview and start.
+
+MCP exposes no approve, deny, proactive-grant or cross-client grant-list tool.
+An MCP client with `admin = true` can use `computeMCP_data_requests` and
+`computeMCP_data_request_status` to inspect all clients' requests, and
+`computeMCP_data_request_cancel` and `computeMCP_data_release` accept exact IDs
+with admin authorization, but `computeMCP_data_list` still lists only its own
+active resources. Use the admin CLI above or the admin HTTP routes for
+approvals, denials, proactive grants and cross-client grant listing.
 
 For each job, explicitly pass only the necessary `data_handles=[...]` to BOTH
 `computeMCP_job_preview` and `computeMCP_job_start`. Omitted, `null` or empty
@@ -959,11 +1019,23 @@ Approval and proactive `data-grant` probe the source once over an already-open
 authorized route and reject a missing or non-directory source with
 `data_source_missing` or `data_source_not_directory`; a queued job also fails
 closed at the activation gate if the source vanished after approval.
-Submission validates helper capability and the mount plan; startup rechecks
-current grants and actual storage availability on the compute node before any
-user command or container starts. A source that disappears, changes identity
-or is no longer readable and searchable (`R_OK`/`X_OK`) fails startup closed;
-computeMCP never creates a missing source directory or changes its permissions.
+Submission validates helper capability and the mount plan; preview is offline,
+so it cannot prove the source still exists or is usable. Startup runs a
+compute-node activation gate that rechecks current grants, shared audience and
+actual storage availability before any user command or container starts. A
+source that disappears (`data_source_missing`), is no longer a directory
+(`data_source_not_directory`), changes canonical path or identity
+(`data_source_changed`), or is not readable and searchable (`R_OK`/`X_OK`),
+has an untrusted ancestor chain or contains nested mountpoints
+(`data_source_unavailable`) fails startup closed; revoked or changed grants
+fail with `data_grant_revoked`, `data_access_denied`,
+`shared_data_access_conflict` or `data_not_found`. ComputeMCP never creates a
+missing source directory or changes its permissions. The gate waits up to
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s)
+for the gateway decision; denial, expiry, mismatch or timeout fails closed
+before any container or user command, and sources are revalidated immediately
+before runtime startup. Startup checks narrow but do not eliminate races on
+mutable shared storage.
 
 With a nonempty selection, the helper validates and writes `data-plan.json`
 before `sbatch`, and the compute-node gate validates the plan shape and digest
