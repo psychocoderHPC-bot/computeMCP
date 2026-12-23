@@ -2962,14 +2962,19 @@ PYDATA_MOUNTS
 cleanup_data_mount_destinations() {
     local SANDBOX_ROOT="${1:-}"
     [ -n "$SANDBOX_ROOT" ] || return 0
-    python3 - "$SANDBOX_ROOT" "${SSH_USER:-}" <<'PYDATACLEAN'
+    local GENERATION_ID=""
+    if [ -n "${IMAGE_DIR:-}" ]; then
+        GENERATION_ID="${IMAGE_DIR##*/}"
+    fi
+    python3 - "$SANDBOX_ROOT" "${SSH_USER:-}" "${DEPLOYMENT_ID:-}" \
+        "$GENERATION_ID" <<'PYDATACLEAN'
 import json
 import os
 import re
 import stat
 import sys
 
-root, ssh_user = sys.argv[1], sys.argv[2]
+root, ssh_user, deployment_id, generation = sys.argv[1:5]
 SIDECAR_SUFFIX = ".data-mount-dirs.json"
 MAX_TRACKING_BYTES = 262144
 MAX_TRACKED_PATHS = 1024
@@ -3025,6 +3030,14 @@ if (
     fail("data_source_invalid", "invalid sandbox root")
 if ssh_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", ssh_user):
     fail("state_invalid", "invalid container user for cleanup")
+for label, value in (
+    ("deployment id", deployment_id),
+    ("generation", generation),
+):
+    if len(value) > 1024 or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        fail("state_invalid", "invalid %s for cleanup" % label)
 
 sidecar = root + SIDECAR_SUFFIX
 try:
@@ -3075,32 +3088,47 @@ try:
     doc = json.loads(text)
 except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
     fail("state_invalid", "tracking file is not valid JSON: %s" % exc)
-if not isinstance(doc, dict) or set(doc) != {
+REQUIRED_KEYS = {
     "version",
-    "sandbox_dev",
-    "sandbox_ino",
+    "sandbox",
+    "deployment_id",
+    "generation",
     "entries",
-}:
+}
+OPTIONAL_KEYS = {"sandbox_dev", "sandbox_ino"}
+if (
+    not isinstance(doc, dict)
+    or not REQUIRED_KEYS.issubset(doc)
+    or not set(doc).issubset(REQUIRED_KEYS | OPTIONAL_KEYS)
+):
     fail("state_invalid", "tracking file has an invalid shape")
 if doc.get("version") != 1:
     fail("state_invalid", "tracking file has an unsupported version")
-dev = doc.get("sandbox_dev")
-ino = doc.get("sandbox_ino")
-if type(dev) is not int or type(ino) is not int:
-    fail("state_invalid", "tracking file has invalid sandbox identity")
+if doc.get("sandbox") != root:
+    fail("state_invalid", "tracking file belongs to a different sandbox path")
+if doc.get("deployment_id") != deployment_id:
+    fail("state_invalid", "tracking file deployment identity mismatch")
+if doc.get("generation") != generation:
+    fail("state_invalid", "tracking file generation identity mismatch")
+for optional_int in ("sandbox_dev", "sandbox_ino"):
+    if optional_int in doc and type(doc[optional_int]) is not int:
+        fail("state_invalid", "tracking file has invalid sandbox metadata")
 entries = doc.get("entries")
 if not isinstance(entries, list) or len(entries) > MAX_TRACKED_PATHS:
     fail("state_invalid", "tracking file has an invalid entry list")
 clean_entries = []
 seen = set()
 for entry in entries:
-    if not isinstance(entry, dict) or set(entry) != {"path", "dev", "ino"}:
+    if (
+        not isinstance(entry, dict)
+        or "path" not in entry
+        or not set(entry).issubset({"path", "dev", "ino"})
+    ):
         fail("state_invalid", "tracking file has an invalid entry")
+    for optional_int in ("dev", "ino"):
+        if optional_int in entry and type(entry[optional_int]) is not int:
+            fail("state_invalid", "tracking file has an invalid entry metadata")
     rel = entry.get("path")
-    entry_dev = entry.get("dev")
-    entry_ino = entry.get("ino")
-    if type(entry_dev) is not int or type(entry_ino) is not int:
-        fail("state_invalid", "tracking file has an invalid entry identity")
     if (
         not isinstance(rel, str)
         or not rel
@@ -3129,7 +3157,7 @@ for entry in entries:
         )
     if rel not in seen:
         seen.add(rel)
-        clean_entries.append((rel, entry_dev, entry_ino))
+        clean_entries.append(rel)
 
 
 def remove_sidecar():
@@ -3152,11 +3180,6 @@ except OSError as exc:
     fail("data_source_invalid", "sandbox root is inaccessible: %s" % exc)
 if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
     fail("data_source_invalid", "sandbox root is not a real directory")
-if root_stat.st_dev != dev or root_stat.st_ino != ino:
-    # Tracking belongs to a previous sandbox incarnation at the same path;
-    # never remove directories from the replacement sandbox.
-    remove_sidecar()
-    raise SystemExit(0)
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 try:
     root_fd = os.open(root, flags)
@@ -3165,10 +3188,10 @@ except OSError as exc:
 try:
     ordered = sorted(
         clean_entries,
-        key=lambda item: (item[0].count("/") + 1, len(item[0])),
+        key=lambda item: (item.count("/") + 1, len(item)),
         reverse=True,
     )
-    for rel, entry_dev, entry_ino in ordered:
+    for rel in ordered:
         parts = rel.split("/")
         fd = os.dup(root_fd)
         try:
@@ -3191,13 +3214,6 @@ try:
             if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISDIR(
                 leaf_stat.st_mode
             ):
-                continue
-            if (
-                leaf_stat.st_dev != entry_dev
-                or leaf_stat.st_ino != entry_ino
-            ):
-                # The path was replaced since this directory was created;
-                # never remove a pre-existing or externally replaced dir.
                 continue
             try:
                 os.rmdir(leaf, dir_fd=fd)
@@ -3225,16 +3241,25 @@ prepare_data_mount_destinations() {
     local SANDBOX_ROOT="${1:-}"
     [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
     [ -n "$SANDBOX_ROOT" ] || return 0
-    python3 - "$SANDBOX_ROOT" "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
+    local GENERATION_ID=""
+    if [ -n "${IMAGE_DIR:-}" ]; then
+        GENERATION_ID="${IMAGE_DIR##*/}"
+    fi
+    python3 - "$SANDBOX_ROOT" "${DEPLOYMENT_ID:-}" "$GENERATION_ID" \
+        "${DATA_MOUNT_PATHS[@]}" <<'PYDATAPREP'
 import json
 import os
 import stat
 import sys
 
 root = sys.argv[1]
-destinations = sys.argv[2:]
+deployment_id = sys.argv[2]
+generation = sys.argv[3]
+destinations = sys.argv[4:]
 SIDECAR_SUFFIX = ".data-mount-dirs.json"
 MAX_TRACKING_BYTES = 262144
+MAX_TRACKED_PATHS = 1024
+MAX_INT_PLACEHOLDER = 99999999999999999999
 PROTECTED = (
     "/computemcp",
     "/computemcp/workspace",
@@ -3275,6 +3300,13 @@ def fail(code, message):
     raise SystemExit(2)
 
 
+def validate_tracking_identity(value, label):
+    if len(value) > 1024 or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        fail("state_invalid", "invalid %s" % label)
+
+
 if (
     not root
     or not root.startswith("/")
@@ -3285,6 +3317,8 @@ if (
     or any(part in ("", ".", "..") for part in root.split("/")[1:])
 ):
     fail("data_source_invalid", "invalid sandbox root")
+validate_tracking_identity(deployment_id, "deployment identity")
+validate_tracking_identity(generation, "generation identity")
 try:
     root_stat = os.lstat(root)
 except OSError as exc:
@@ -3298,26 +3332,137 @@ except OSError as exc:
     fail("data_source_invalid", "cannot open sandbox root safely: %s" % exc)
 root_fstat = os.fstat(root_fd)
 sidecar = root + SIDECAR_SUFFIX
-created_entries = []
 
 
-def write_tracking():
-    if not created_entries:
-        return
+def validate_destination(destination):
+    if (
+        not destination
+        or not destination.startswith("/")
+        or destination == "/"
+        or destination.endswith("/")
+        or "//" in destination
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination)
+    ):
+        fail("data_source_invalid", "invalid mount destination")
+    parts = destination.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        fail("data_source_invalid", "invalid mount destination")
+    for protected in PROTECTED:
+        if overlaps(destination, protected):
+            fail(
+                "mount_path_conflict",
+                "destination overlaps protected container path %s" % protected,
+            )
+    return parts
+
+
+def preflight_destination(parts, destination):
+    filename = []
+    fd = os.dup(root_fd)
     try:
-        existing = os.lstat(sidecar)
-    except FileNotFoundError:
-        existing = None
-    except OSError as exc:
-        fail("state_invalid", "cannot inspect tracking file: %s" % exc)
-    if existing is not None:
-        fail("state_invalid", "tracking file already exists: %s" % sidecar)
-    unique_entries = {}
-    for entry in created_entries:
-        unique_entries.setdefault(entry["path"], entry)
-    entries = [unique_entries[key] for key in sorted(unique_entries)]
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            try:
+                st = os.lstat(part, dir_fd=fd)
+            except FileNotFoundError:
+                for remaining in range(index, len(parts)):
+                    rel = "/".join(parts[: remaining + 1])
+                    if rel not in planned_seen:
+                        planned_seen.add(rel)
+                        planned_paths.append(rel)
+                return
+            except OSError as exc:
+                fail(
+                    "mount_path_conflict",
+                    "cannot inspect destination %s: %s" % (destination, exc),
+                )
+            if stat.S_ISLNK(st.st_mode):
+                fail(
+                    "mount_path_conflict",
+                    "destination contains a symlink component: %s" % destination,
+                )
+            if not stat.S_ISDIR(st.st_mode):
+                fail(
+                    "mount_path_conflict",
+                    "destination contains a non-directory component: %s"
+                    % destination,
+                )
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                fail(
+                    "mount_path_conflict",
+                    "cannot open destination component safely: %s (%s)"
+                    % (destination, exc),
+                )
+            os.close(fd)
+            fd = next_fd
+            if last:
+                try:
+                    with os.scandir(fd) as entries:
+                        if next(entries, None) is not None:
+                            fail(
+                                "mount_path_conflict",
+                                "destination exists and is not empty: %s"
+                                % destination,
+                            )
+                except OSError as exc:
+                    fail(
+                        "mount_path_conflict",
+                        "cannot inspect destination %s: %s"
+                        % (destination, exc),
+                    )
+    finally:
+        os.close(fd)
+
+
+def rollback_created(entries):
+    ordered = sorted(
+        entries.keys(),
+        key=lambda item: (item.count("/") + 1, len(item)),
+        reverse=True,
+    )
+    for rel in ordered:
+        parts = rel.split("/")
+        fd = os.dup(root_fd)
+        try:
+            usable = True
+            for component in parts[:-1]:
+                try:
+                    next_fd = os.open(component, flags, dir_fd=fd)
+                except OSError:
+                    usable = False
+                    break
+                os.close(fd)
+                fd = next_fd
+            if not usable:
+                continue
+            leaf = parts[-1]
+            try:
+                leaf_stat = os.lstat(leaf, dir_fd=fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISDIR(
+                leaf_stat.st_mode
+            ):
+                continue
+            try:
+                os.rmdir(leaf, dir_fd=fd)
+            except OSError:
+                continue
+        finally:
+            os.close(fd)
+
+
+def write_tracking(created_entries):
+    entries = [created_entries[key] for key in sorted(created_entries)]
+    if len(entries) > MAX_TRACKED_PATHS:
+        fail("state_invalid", "too many tracked mountpoint directories")
     payload = {
         "version": 1,
+        "sandbox": root,
+        "deployment_id": deployment_id,
+        "generation": generation,
         "sandbox_dev": int(root_fstat.st_dev),
         "sandbox_ino": int(root_fstat.st_ino),
         "entries": entries,
@@ -3327,7 +3472,15 @@ def write_tracking():
         + "\n"
     ).encode("utf-8")
     if len(data) > MAX_TRACKING_BYTES:
-        fail("state_invalid", "tracking file would be too large")
+        fail("state_invalid", "tracking state exceeds size limit")
+    try:
+        existing = os.lstat(sidecar)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        fail("state_invalid", "cannot inspect tracking file: %s" % exc)
+    if existing is not None:
+        fail("state_invalid", "tracking file already exists: %s" % sidecar)
     tmp = "%s.tmp.%d" % (sidecar, os.getpid())
     fd = None
     try:
@@ -3363,142 +3516,184 @@ try:
         pass
     else:
         fail("state_invalid", "tracking file already exists: %s" % sidecar)
+
+    planned_paths = []
+    planned_seen = set()
     for destination in destinations:
-        if (
-            not destination
-            or not destination.startswith("/")
-            or destination == "/"
-            or destination.endswith("/")
-            or "//" in destination
-            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination)
-        ):
-            fail("data_source_invalid", "invalid mount destination")
-        parts = destination.split("/")[1:]
-        if any(part in ("", ".", "..") for part in parts):
-            fail("data_source_invalid", "invalid mount destination")
-        for protected in PROTECTED:
-            if overlaps(destination, protected):
-                fail(
-                    "mount_path_conflict",
-                    "destination overlaps protected container path %s"
-                    % protected,
+        parts = validate_destination(destination)
+        preflight_destination(parts, destination)
+
+    if planned_paths:
+        if len(planned_paths) > MAX_TRACKED_PATHS:
+            fail(
+                "state_invalid",
+                "too many tracked mountpoint directories (%d > %d)"
+                % (len(planned_paths), MAX_TRACKED_PATHS),
+            )
+        placeholder_entries = [
+            {
+                "path": rel,
+                "dev": MAX_INT_PLACEHOLDER,
+                "ino": MAX_INT_PLACEHOLDER,
+            }
+            for rel in sorted(planned_paths)
+        ]
+        preview = {
+            "version": 1,
+            "sandbox": root,
+            "deployment_id": deployment_id,
+            "generation": generation,
+            "sandbox_dev": MAX_INT_PLACEHOLDER,
+            "sandbox_ino": MAX_INT_PLACEHOLDER,
+            "entries": placeholder_entries,
+        }
+        preview_size = len(
+            (
+                json.dumps(
+                    preview,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
                 )
-        fd = os.dup(root_fd)
-        try:
-            for index, part in enumerate(parts):
-                last = index == len(parts) - 1
-                try:
-                    st = os.lstat(part, dir_fd=fd)
-                except FileNotFoundError:
-                    st = None
-                except OSError as exc:
-                    fail(
-                        "mount_path_conflict",
-                        "cannot inspect destination %s: %s" % (destination, exc),
-                    )
-                if st is None:
-                    created = False
-                    created_stat = None
+                + "\n"
+            ).encode("utf-8")
+        )
+        if preview_size > MAX_TRACKING_BYTES:
+            fail(
+                "state_invalid",
+                "tracking state would exceed size limit (%d > %d)"
+                % (preview_size, MAX_TRACKING_BYTES),
+            )
+
+    created_entries = {}
+    try:
+        for destination in destinations:
+            parts = destination.split("/")[1:]
+            fd = os.dup(root_fd)
+            try:
+                for index, part in enumerate(parts):
+                    last = index == len(parts) - 1
                     try:
-                        os.mkdir(part, 0o755, dir_fd=fd)
-                        created = True
-                        created_stat = os.lstat(part, dir_fd=fd)
-                    except FileExistsError:
-                        pass
+                        st = os.lstat(part, dir_fd=fd)
+                    except FileNotFoundError:
+                        st = None
                     except OSError as exc:
                         fail(
                             "mount_path_conflict",
-                            "cannot create destination %s: %s"
+                            "cannot inspect destination %s: %s"
                             % (destination, exc),
                         )
-                    if created and created_stat is not None:
-                        created_entries.append(
-                            {
-                                "path": "/".join(parts[: index + 1]),
-                                "dev": int(created_stat.st_dev),
-                                "ino": int(created_stat.st_ino),
-                            }
-                        )
-                    try:
-                        next_fd = os.open(part, flags, dir_fd=fd)
-                    except OSError as exc:
-                        fail(
-                            "mount_path_conflict",
-                            "destination component is not a real directory: %s (%s)"
-                            % (destination, exc),
-                        )
-                    if created:
-                        # container.sh runs under umask 077; keep created
-                        # mountpoint directories traversable by the container
-                        # account (0755) without touching existing dirs.
+                    if st is None:
+                        created = False
+                        created_stat = None
                         try:
-                            os.fchmod(next_fd, 0o755)
-                        except OSError as exc:
-                            os.close(next_fd)
-                            fail(
-                                "mount_path_conflict",
-                                "cannot set destination mode %s: %s"
-                                % (destination, exc),
-                            )
-                    if last:
-                        try:
-                            with os.scandir(next_fd) as entries:
-                                if next(entries, None) is not None:
-                                    fail(
-                                        "mount_path_conflict",
-                                        "destination exists and is not empty: %s"
-                                        % destination,
-                                    )
+                            os.mkdir(part, 0o755, dir_fd=fd)
+                            created = True
+                            created_stat = os.lstat(part, dir_fd=fd)
+                        except FileExistsError:
+                            pass
                         except OSError as exc:
                             fail(
                                 "mount_path_conflict",
-                                "cannot inspect destination %s: %s"
+                                "cannot create destination %s: %s"
                                 % (destination, exc),
                             )
-                else:
-                    if stat.S_ISLNK(st.st_mode):
-                        fail(
-                            "mount_path_conflict",
-                            "destination contains a symlink component: %s"
-                            % destination,
-                        )
-                    if not stat.S_ISDIR(st.st_mode):
-                        fail(
-                            "mount_path_conflict",
-                            "destination contains a non-directory component: %s"
-                            % destination,
-                        )
-                    try:
-                        next_fd = os.open(part, flags, dir_fd=fd)
-                    except OSError as exc:
-                        fail(
-                            "mount_path_conflict",
-                            "cannot open destination component safely: %s (%s)"
-                            % (destination, exc),
-                        )
-                    if last:
+                        if created and created_stat is not None:
+                            rel = "/".join(parts[: index + 1])
+                            created_entries.setdefault(
+                                rel,
+                                {
+                                    "path": rel,
+                                    "dev": int(created_stat.st_dev),
+                                    "ino": int(created_stat.st_ino),
+                                },
+                            )
                         try:
-                            with os.scandir(next_fd) as entries:
-                                if next(entries, None) is not None:
-                                    fail(
-                                        "mount_path_conflict",
-                                        "destination exists and is not empty: %s"
-                                        % destination,
-                                    )
+                            next_fd = os.open(part, flags, dir_fd=fd)
                         except OSError as exc:
                             fail(
                                 "mount_path_conflict",
-                                "cannot inspect destination %s: %s"
+                                "destination component is not a real directory: %s (%s)"
                                 % (destination, exc),
                             )
+                        if created:
+                            # container.sh runs under umask 077; keep created
+                            # mountpoint directories traversable by the
+                            # container account (0755) without touching
+                            # existing dirs.
+                            try:
+                                os.fchmod(next_fd, 0o755)
+                            except OSError as exc:
+                                os.close(next_fd)
+                                fail(
+                                    "mount_path_conflict",
+                                    "cannot set destination mode %s: %s"
+                                    % (destination, exc),
+                                )
+                        if last:
+                            try:
+                                with os.scandir(next_fd) as entries:
+                                    if next(entries, None) is not None:
+                                        fail(
+                                            "mount_path_conflict",
+                                            "destination exists and is not empty: %s"
+                                            % destination,
+                                        )
+                            except OSError as exc:
+                                fail(
+                                    "mount_path_conflict",
+                                    "cannot inspect destination %s: %s"
+                                    % (destination, exc),
+                                )
+                    else:
+                        if stat.S_ISLNK(st.st_mode):
+                            fail(
+                                "mount_path_conflict",
+                                "destination contains a symlink component: %s"
+                                % destination,
+                            )
+                        if not stat.S_ISDIR(st.st_mode):
+                            fail(
+                                "mount_path_conflict",
+                                "destination contains a non-directory component: %s"
+                                % destination,
+                            )
+                        try:
+                            next_fd = os.open(part, flags, dir_fd=fd)
+                        except OSError as exc:
+                            fail(
+                                "mount_path_conflict",
+                                "cannot open destination component safely: %s (%s)"
+                                % (destination, exc),
+                            )
+                        if last:
+                            try:
+                                with os.scandir(next_fd) as entries:
+                                    if next(entries, None) is not None:
+                                        fail(
+                                            "mount_path_conflict",
+                                            "destination exists and is not empty: %s"
+                                            % destination,
+                                        )
+                            except OSError as exc:
+                                fail(
+                                    "mount_path_conflict",
+                                    "cannot inspect destination %s: %s"
+                                    % (destination, exc),
+                                )
+                    os.close(fd)
+                    fd = next_fd
+            finally:
                 os.close(fd)
-                fd = next_fd
-        finally:
-            os.close(fd)
+
+        if created_entries:
+            write_tracking(created_entries)
+    except BaseException:
+        if created_entries:
+            rollback_created(created_entries)
+        raise
 finally:
     os.close(root_fd)
-    if created_entries:
-        write_tracking()
 PYDATAPREP
 }
 
@@ -3950,11 +4145,8 @@ clean_start() {
 apptainer_stop() {
     # Absence is harmless; failure to list or stop must preserve endpoint state.
     local INSTANCES CLEANUP_ROOT="" CLEANUP_RC=0
-    INSTANCES="$(apptainer instance list)"
-    if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
-        apptainer instance stop "$NAME"
-    fi
-    rm -f "$STATE/container.endpoint" "$STATE/container.port"
+    local STOP_HOLD_FILE="$STATE/writable-lock.stop-hold"
+    local STOP_HOLD_ACTIVE=0
     if [ "${ROOT_MODE:-fakeroot}" != clean ]; then
         if [ -n "${WRITABLE_SANDBOX:-}" ]; then
             CLEANUP_ROOT="$WRITABLE_SANDBOX"
@@ -3962,10 +4154,70 @@ apptainer_stop() {
             CLEANUP_ROOT="${SANDBOX:-}"
         fi
     fi
+    if [ -n "$CLEANUP_ROOT" ] && [ -s "$STATE/writable-lock.holder.pid" ]; then
+        # Direct starts release the writable-sandbox lock from a detached
+        # holder that can notice the stopped instance before cleanup finishes.
+        # Record this stop process as live so the holder retains the lock until
+        # cleanup completes; a crashed stop process leaves a dead-PID marker
+        # that the holder ignores, so this cannot deadlock.
+        if ! python3 - "$STOP_HOLD_FILE" "$$" <<'PYSTOPHOLD'
+import os
+import sys
+
+path, pid = sys.argv[1], sys.argv[2]
+tmp = "%s.tmp.%d" % (path, os.getpid())
+try:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (pid + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+except OSError as exc:
+    sys.stderr.write("cannot create stop lock hold marker: %s\n" % exc)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise SystemExit(1)
+PYSTOPHOLD
+        then
+            return 1
+        fi
+        STOP_HOLD_ACTIVE=1
+    fi
+    local LIST_RC=0
+    INSTANCES="$(apptainer instance list)" || LIST_RC=$?
+    if [ "$LIST_RC" -ne 0 ]; then
+        if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
+            rm -f -- "$STOP_HOLD_FILE" || true
+        fi
+        return "$LIST_RC"
+    fi
+    if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
+        local INSTANCE_RC=0
+        apptainer instance stop "$NAME" || INSTANCE_RC=$?
+        if [ "$INSTANCE_RC" -ne 0 ]; then
+            if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
+                rm -f -- "$STOP_HOLD_FILE" || true
+            fi
+            return "$INSTANCE_RC"
+        fi
+    fi
+    rm -f "$STATE/container.endpoint" "$STATE/container.port" || true
     if [ -n "$CLEANUP_ROOT" ]; then
         cleanup_data_mount_destinations "$CLEANUP_ROOT" || CLEANUP_RC=$?
     fi
-    stop_writable_lock_holder
+    if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
+        rm -f -- "$STOP_HOLD_FILE" || true
+    fi
+    stop_writable_lock_holder || true
     return "$CLEANUP_RC"
 }
 
@@ -5323,6 +5575,7 @@ import sys
 import threading
 
 pid_file, name, apptainer, marker, state_dir = sys.argv[1:6]
+stop_hold_file = os.path.join(state_dir, "writable-lock.stop-hold")
 
 try:
     os.setsid()
@@ -5373,6 +5626,25 @@ def _pid_alive(pid):
     except OSError:
         return False
     return True
+
+
+def _stop_hold_active():
+    try:
+        with open(stop_hold_file, "r", encoding="utf-8") as handle:
+            value = handle.read(64).strip()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if not value.isdigit():
+        return False
+    if _pid_alive(int(value)):
+        return True
+    try:
+        os.unlink(stop_hold_file)
+    except OSError:
+        pass
+    return False
 
 
 def _runtime_pid_state():
@@ -5457,6 +5729,11 @@ try:
         if alive is True:
             seen_alive = True
         elif alive is False and (seen_alive or runtime_dead):
+            if _stop_hold_active():
+                # The stop process is cleaning tracked mountpoint dirs while
+                # this holder retains the writable-sandbox lock.
+                stop.wait(1.0)
+                continue
             break
         stop.wait(1.0)
 finally:
@@ -5584,7 +5861,18 @@ v2_fakeroot_prepare() {
             rm -rf -- "$STAGE"
             exit 1
         fi
-        if ! SANDBOX="$STAGE_TEMPLATE" apptainer_configure; then
+        # Deferred login prepare must not create or mutate HOST_HOME before the
+        # activation gate; configure the immutable template account/startscript
+        # while skipping host authorized-key installation.  The compute node
+        # configures the writable sandbox and installs the key after the gate.
+        local CONFIGURE_RC=0
+        if [ "$DEFER_WRITABLE" = 1 ]; then
+            COMPUTEMCP_SKIP_SSH_KEY=1 SANDBOX="$STAGE_TEMPLATE" \
+                apptainer_configure || CONFIGURE_RC=$?
+        else
+            SANDBOX="$STAGE_TEMPLATE" apptainer_configure || CONFIGURE_RC=$?
+        fi
+        if [ "$CONFIGURE_RC" -ne 0 ]; then
             rm -rf -- "$STAGE"
             exit 1
         fi

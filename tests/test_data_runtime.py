@@ -2425,3 +2425,277 @@ def test_readme_documents_data_mounts_and_activation():
         "headless",
     ):
         assert needle in text or needle in flat, needle
+
+
+def test_apptainer_tracking_ignores_cross_node_dev_ino_and_rejects_tamper(
+    tmp_path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(state, "/home/ubuntu")
+    plan = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, "/srv/nodecase/input", "ro")),
+    )
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    created = sandbox / "srv" / "nodecase" / "input"
+    assert created.is_dir()
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert doc["sandbox"] == str(sandbox)
+    assert len(doc["entries"]) == 3
+    # Simulate cleanup on another node/mount where local dev/ino values differ:
+    # dev/ino fields are informational and must not invalidate valid state.
+    doc["sandbox_dev"] += 123456
+    doc["sandbox_ino"] += 654321
+    for entry in doc["entries"]:
+        entry["dev"] += 777
+        entry["ino"] += 888
+    sidecar.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+    sidecar.chmod(0o600)
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    assert not created.exists()
+    assert not (sandbox / "srv").exists()
+    assert not sidecar.exists()
+
+    # Tampered relative path is rejected before any removal.
+    path_case = tmp_path / "path-tamper"
+    path_env = _apptainer_env(path_case, tmp_path / "path.log")
+    path_sandbox = _make_apptainer_headless_sandbox(path_case)
+    path_state = Path(path_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(path_state, "/home/ubuntu")
+    path_plan = _write_plan(
+        path_case / "plan.json",
+        _plan(_mount(1, source, "/srv/pathcase/input", "ro")),
+    )
+    path_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(path_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(path_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    path_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=path_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert path_run.returncode == 0, path_run.stderr
+    path_sidecar = Path(str(path_sandbox) + ".data-mount-dirs.json")
+    path_doc = json.loads(path_sidecar.read_text(encoding="utf-8"))
+    path_doc["entries"][0]["path"] = "../escape"
+    path_sidecar.write_text(json.dumps(path_doc, sort_keys=True), encoding="utf-8")
+    path_sidecar.chmod(0o600)
+    path_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=path_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert path_stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in path_stop.stderr
+    assert (path_sandbox / "srv" / "pathcase" / "input").is_dir()
+    assert path_sidecar.exists()
+
+    # Overly broad tracking-file mode is rejected, directories stay untouched.
+    mode_case = tmp_path / "mode-tamper"
+    mode_env = _apptainer_env(mode_case, tmp_path / "mode.log")
+    mode_sandbox = _make_apptainer_headless_sandbox(mode_case)
+    mode_state = Path(mode_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(mode_state, "/home/ubuntu")
+    mode_plan = _write_plan(
+        mode_case / "plan.json",
+        _plan(_mount(1, source, "/srv/modecase/input", "ro")),
+    )
+    mode_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(mode_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(mode_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    mode_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=mode_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert mode_run.returncode == 0, mode_run.stderr
+    mode_sidecar = Path(str(mode_sandbox) + ".data-mount-dirs.json")
+    mode_sidecar.chmod(0o644)
+    mode_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=mode_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert mode_stop.returncode != 0
+    assert "data mount cleanup failed [state_invalid]" in mode_stop.stderr
+    assert (mode_sandbox / "srv" / "modecase" / "input").is_dir()
+
+    if os.geteuid() == 0:
+        mode_sidecar.chmod(0o600)
+        os.chown(mode_sidecar, 1, 1)
+        owner_stop = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=mode_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert owner_stop.returncode != 0
+        assert "data mount cleanup failed [state_invalid]" in owner_stop.stderr
+        assert (mode_sandbox / "srv" / "modecase" / "input").is_dir()
+
+
+def test_apptainer_mountpoint_tracking_entry_boundary_and_rollback(tmp_path):
+    def build_plan(root: Path, depth: int) -> tuple[Path, list[str]]:
+        mounts = []
+        destinations = []
+        for index in range(32):
+            source = root / f"source-{index:02d}"
+            source.mkdir(parents=True, exist_ok=True)
+            components = [f"d{index:02d}"] + ["x"] * (depth - 1)
+            destination = "/" + "/".join(components)
+            mounts.append(_mount(index + 1, source, destination, "ro"))
+            destinations.append(destination)
+        return _write_plan(root / f"plan-{depth}.json", _plan(*mounts)), destinations
+
+    # Exact maximum accepted tracked-entry count: 32 mounts x 32 components.
+    max_case = tmp_path / "max-entries"
+    max_case.mkdir()
+    max_plan, max_destinations = build_plan(max_case, 32)
+    max_env = _apptainer_env(max_case, max_case / "apptainer.log")
+    max_sandbox = _make_apptainer_headless_sandbox(max_case)
+    max_state = Path(max_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(max_state, "/home/ubuntu")
+    max_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(max_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(max_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    max_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=max_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert max_run.returncode == 0, max_run.stderr
+    max_sidecar = Path(str(max_sandbox) + ".data-mount-dirs.json")
+    assert len(json.loads(max_sidecar.read_text(encoding="utf-8"))["entries"]) == 1024
+    assert (max_sandbox / max_destinations[0].lstrip("/")).is_dir()
+    max_stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=max_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert max_stop.returncode == 0, max_stop.stderr
+    assert not max_sidecar.exists()
+    assert not (max_sandbox / "d00").exists()
+
+    # One entry above the limit fails before creating any directory.
+    over_case = tmp_path / "over-entries"
+    over_case.mkdir()
+    over_plan, over_destinations = build_plan(over_case, 33)
+    over_env = _apptainer_env(over_case, over_case / "apptainer.log")
+    over_sandbox = _make_apptainer_headless_sandbox(over_case)
+    over_state = Path(over_env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(over_state, "/home/ubuntu")
+    over_env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(over_sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(over_plan),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    over_run = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=over_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert over_run.returncode != 0
+    assert "too many tracked mountpoint directories" in over_run.stderr
+    assert not (over_sandbox / over_destinations[0].lstrip("/")).exists()
+    assert not Path(str(over_sandbox) + ".data-mount-dirs.json").exists()
+
+    # Rollback removes already-created dirs when tracking write fails.
+    if os.geteuid() != 0:
+        rollback_case = tmp_path / "rollback-track"
+        rollback_case.mkdir()
+        source = rollback_case / "source"
+        source.mkdir()
+        rollback_plan = _write_plan(
+            rollback_case / "plan.json",
+            _plan(_mount(1, source, "/srv/rollback/input", "ro")),
+        )
+        rollback_env = _apptainer_env(
+            rollback_case, rollback_case / "apptainer.log"
+        )
+        rollback_sandbox = _make_apptainer_headless_sandbox(rollback_case)
+        rollback_state = Path(rollback_env["COMPUTEMCP_STATE_DIR"])
+        _write_headless_spec(rollback_state, "/home/ubuntu")
+        rollback_env.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(rollback_sandbox),
+                "COMPUTEMCP_DATA_PLAN_FILE": str(rollback_plan),
+                "COMPUTEMCP_RUN_MODE": "headless",
+                "COMPUTEMCP_JOB_KIND": "private",
+            }
+        )
+        os.chmod(rollback_case, 0o500)
+        try:
+            rollback_run = subprocess.run(
+                ["bash", str(CONTAINER), "run"],
+                env=rollback_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.chmod(rollback_case, 0o700)
+        assert rollback_run.returncode != 0
+        assert "cannot write tracking file" in rollback_run.stderr
+        assert not (rollback_sandbox / "srv").exists()
+        assert not Path(str(rollback_sandbox) + ".data-mount-dirs.json").exists()

@@ -328,8 +328,10 @@ data-enabled Apptainer fakeroot job (interactive private/shared and headless)
 similarly defers writable-sandbox and host-home mutation on login: the trusted
 helper marks the login-side prepare with
 `COMPUTEMCP_DEFER_APPTAINER_WRITABLE=1`, and the helper verifies or builds only
-the immutable generation template/manifest under the generation lock. The
-compute node configures the private/shared writable sandbox, host home and
+the immutable generation template/manifest under the generation lock. Deferred
+template configuration skips host authorized-key installation, so login never
+creates or mutates `HOST_HOME` even when the template is built from scratch.
+The compute node configures the private/shared writable sandbox, host home and
 authorized key after the activation gate and before `start` (interactive) or
 through `prepare-run` (headless); login submission therefore does not contend
 with a live job holding that writable-sandbox lock. Non-data jobs keep the
@@ -416,15 +418,19 @@ empty mountpoint directories created (including missing parents) through
 directory file descriptors with `O_NOFOLLOW`; existing empty directories are
 accepted and existing non-empty directories, files and symlinks remain
 `mount_path_conflict`. Created directories are recorded in a container-owned
-sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) carrying
-the sandbox device/inode identity and per-entry directory device/inode plus
-strictly validated relative paths. Cleanup on `stop`, after a headless run,
+sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) bound to
+the sandbox path, deployment identity and generation, with strictly validated
+relative paths, owner/mode/size/shape checks and directory-fd `O_NOFOLLOW`
+traversal. Local `st_dev`/`st_ino` values are recorded only as metadata and
+are not compared for equality, so valid tracking state remains usable across
+NFS or different login/compute nodes. Entry-count and byte bounds are enforced
+before any directory is created, and any tracking failure rolls back all
+directories created by that prepare. Cleanup on `stop`, after a headless run,
 and before the next start/run removes tracked directories only while they are
-still empty and match the recorded sandbox/directory identity; pre-existing
-directories, non-empty directories, files and symlinks are never removed or
-followed, and stale entries left by a failed or crashed job are cleaned at the
-next start/run or stop. Invalid, tampered or symlinked tracking state fails
-closed. Immutable clean SIFs are never modified:
+still empty; pre-existing directories, non-empty directories, files and
+symlinks are never removed or followed, and stale entries left by a failed or
+crashed job are cleaned at the next start/run or stop. Invalid, tampered or
+symlinked tracking state fails closed. Immutable clean SIFs are never modified:
 `--writable-tmpfs` selects Apptainer's disposable overlay, which creates
 missing bind destinations inside the overlay.
 
@@ -546,9 +552,13 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
   with a busy message and leaves writable, home and template files unchanged.
   For every Apptainer data job the login-side `prepare` acquires only the
-  generation lock and verifies/builds the immutable template; the writable
-  copy, host home and authorized key are configured on the compute node after
-  the activation gate and before start/run.
+  generation lock and verifies/builds the immutable template without touching
+  `HOST_HOME`; the writable copy, host home and authorized key are configured
+  on the compute node after the activation gate and before start/run.
+  Direct-v2 `stop` keeps a live detached holder's writable-sandbox lock during
+  mountpoint cleanup via a PID-checked stop-hold marker (stale markers from a
+  dead stop process are ignored), avoiding a cleanup/start race without
+  deadlock.
   Direct v2 starts have no outer job process, so `container.sh start` spawns a
   detached lock holder that inherits the open lock descriptor, records its pid
   in `state/writable-lock.holder.pid`, and keeps the lock for the container

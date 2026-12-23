@@ -8854,33 +8854,8 @@ def test_install_authorized_key_replaces_regular_file_and_backs_up(tmp_path):
     )
 
 
-def test_headless_data_prepare_defers_apptainer_writable_mutation(
-    tmp_path, stubs, fake_slurm_env
-):
-    """Login prepare of a queued headless data job must not contend for the
-    writable sandbox lock; it verifies the template only and leaves writable
-    and home trees for the compute node after the activation gate."""
-    system = "v2defer"
-    workdir, storage, env = _fake_env(
-        tmp_path, stubs, fake_slurm_env, system, job_id="v2defer-base"
-    )
-    generation = "e" * 16
-    deployment_id = f"{system}/queues/q1/environments/dev"
-    environment_dir = storage / deployment_id
-    image_dir = environment_dir / "images" / generation
-    sandbox = image_dir / "sandbox"
-    writable = (
-        environment_dir
-        / "writable"
-        / generation
-        / "agents"
-        / "alpaka"
-        / "sandbox"
-    )
-    home_base = tmp_path / "v2defer-homes"
-    app_bin = tmp_path / "v2defer-apptainer"
-    app_bin.mkdir()
-    app_log = tmp_path / "apptainer.log"
+def _write_v2_defer_apptainer_stub(app_bin: Path, app_log: Path) -> None:
+    app_bin.mkdir(parents=True, exist_ok=True)
     apptainer = app_bin / "apptainer"
     apptainer.write_text(
         textwrap.dedent(
@@ -8922,6 +8897,35 @@ def test_headless_data_prepare_defers_apptainer_writable_mutation(
         encoding="utf-8",
     )
     apptainer.chmod(0o755)
+
+
+def test_headless_data_prepare_defers_apptainer_writable_mutation(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Login prepare of a queued headless data job must not contend for the
+    writable sandbox lock; it verifies the template only and leaves writable
+    and home trees for the compute node after the activation gate."""
+    system = "v2defer"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2defer-base"
+    )
+    generation = "e" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / "alpaka"
+        / "sandbox"
+    )
+    home_base = tmp_path / "v2defer-homes"
+    app_bin = tmp_path / "v2defer-apptainer"
+    app_log = tmp_path / "apptainer.log"
+    _write_v2_defer_apptainer_stub(app_bin, app_log)
     payload = base64.b64encode(
         json.dumps(
             {
@@ -9063,3 +9067,89 @@ def test_headless_data_prepare_defers_apptainer_writable_mutation(
         and "busy" in interactive_refused.stderr
     )
     assert not interactive_home.exists(), list(home_base.rglob("*"))
+
+
+def test_interactive_data_prepare_without_template_defers_home_mutation(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A deferred interactive data job with a missing template must not create
+    or mutate HOST_HOME on login; compute-node configure prepares it after the
+    activation gate."""
+    system = "v2deferfresh"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2defer-fresh-login"
+    )
+    generation = "f" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / "alpaka"
+        / "sandbox"
+    )
+    home_base = tmp_path / "v2defer-fresh-homes"
+    app_bin = tmp_path / "v2defer-fresh-apptainer"
+    app_log = tmp_path / "fresh-apptainer.log"
+    _write_v2_defer_apptainer_stub(app_bin, app_log)
+    env.pop("COMPUTEMCP_RUN_MODE", None)
+    env.pop("COMPUTEMCP_RUN_PAYLOAD", None)
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "alpaka",
+            "COMPUTEMCP_HOME_BASE": str(home_base),
+            "COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1",
+            "COMPUTEMCP_LOCK_WAIT_SECONDS": "1",
+            "PATH": str(app_bin) + os.pathsep + env["PATH"],
+        }
+    )
+    writable.parent.mkdir(parents=True, mode=0o700)
+    lock_path = Path(str(writable) + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        login = _run_provision(
+            env, workdir, "prepare", "v2defer-fresh-login"
+        )
+    assert login.returncode == 0, login.stderr
+    assert (sandbox / "etc/passwd").is_file()
+    assert (sandbox / "etc/computemcp/runtime-contract").is_file()
+    assert (sandbox / ".singularity.d/startscript").is_file()
+    assert "computemcp-ubuntu-shell" in (
+        sandbox / "etc/passwd"
+    ).read_text(encoding="utf-8")
+    assert not writable.exists()
+    assert not home_base.exists(), list(home_base.rglob("*"))
+
+    compute_env = dict(env)
+    compute_env.pop("COMPUTEMCP_DEFER_APPTAINER_WRITABLE", None)
+    compute_env["COMPUTEMCP_JOB_ID"] = "v2defer-fresh-compute"
+    compute = _run_provision(
+        compute_env, workdir, "prepare", "v2defer-fresh-compute"
+    )
+    assert compute.returncode == 0, compute.stderr
+    assert (writable / "etc/computemcp/runtime-contract").is_file()
+    authorized_keys = (
+        home_base / "agents" / "alpaka" / ".ssh" / "authorized_keys"
+    )
+    assert authorized_keys.is_file()
+    assert "ssh-ed25519" in authorized_keys.read_text(encoding="utf-8")
