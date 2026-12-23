@@ -850,6 +850,7 @@ class DataAccessService:
                     assert isinstance(existing, DataRequestRecord)
                     if (
                         existing.client == client
+                        and existing.client_generation == generation
                         and existing.idempotency_key == request_id
                     ):
                         same = (
@@ -872,6 +873,7 @@ class DataAccessService:
                 if (
                     existing.state == "pending"
                     and existing.client == client
+                    and existing.client_generation == generation
                     and existing.target == target
                     and existing.requested_selector == selector
                     and existing.requested_path == normalized_path
@@ -886,6 +888,7 @@ class DataAccessService:
                 if isinstance(existing, DataRequestRecord)
                 and existing.state == "pending"
                 and existing.client == client
+                and existing.client_generation == generation
                 and existing.target == target
             )
             if pending_count >= MAX_PENDING_PER_CLIENT_TARGET:
