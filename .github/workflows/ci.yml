@@ -208,7 +208,8 @@ jobs:
             tests/test_resolve_route.py \
             tests/test_route_2fa_gate.py \
             tests/test_route_integration.py \
-            tests/test_sessions.py
+            tests/test_sessions.py \
+            tests/test_tar_stream_upload.py
 
   slurm-shell:
     name: Slurm helpers, bundles and shell tests (Python ${{ matrix.python-version }})

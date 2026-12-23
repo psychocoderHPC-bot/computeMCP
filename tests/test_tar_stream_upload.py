@@ -435,6 +435,33 @@ def test_local_folder_rejects_symlink_and_special_files_with_relative_path(tmp_p
     assert "suid" in str(info.value)
 
 
+@pytest.mark.parametrize("directory_mode", [0o2775, 0o3775])
+def test_local_folder_masks_inherited_directory_mode_bits(
+    tmp_path, directory_mode
+):
+    root = tmp_path / "src"
+    shared = root / "shared"
+    shared.mkdir(parents=True)
+    (shared / "a.txt").write_text("hello")
+    os.chmod(shared, directory_mode)
+    assert stat_module.S_IMODE(os.stat(shared).st_mode) == directory_mode
+
+    entries = ts.scan_local_folder(str(root))
+    by_path = {entry.path: entry for entry in entries}
+    assert by_path["shared"].kind == "directory"
+    assert by_path["shared"].mode == 0o775
+    assert by_path["shared/a.txt"].kind == "file"
+
+
+def test_local_folder_rejects_setuid_directory(tmp_path):
+    root = tmp_path / "src"
+    suid_dir = root / "suid"
+    suid_dir.mkdir(parents=True)
+    os.chmod(suid_dir, 0o4775)
+    with pytest.raises(ts.UnsafeTarError, match="unsafe file mode"):
+        ts.scan_local_folder(str(root))
+
+
 async def test_local_folder_rejects_intermediate_symlink_replacement(tmp_path):
     root = tmp_path / "root"
     (root / "sub").mkdir(parents=True)
@@ -757,6 +784,27 @@ def test_validator_rejects_pax_override_tricks_and_unsafe_modes():
 
     with pytest.raises(ts.UnsafeTarError, match="unsafe file mode"):
         ts.validate_tar_bytes(_one_header_tar("suid", mode=0o4755))
+
+
+def test_validator_allows_inherited_directory_bits_and_keeps_file_mode_strict():
+    for mode in (0o2775, 0o3775):
+        assert (
+            ts.validate_tar_bytes(
+                _one_header_tar(
+                    "shared/", data=b"", mode=mode, typeflag=b"5"
+                )
+            )
+            == 1
+        )
+    with pytest.raises(ts.UnsafeTarError, match="unsafe file mode"):
+        ts.validate_tar_bytes(
+            _one_header_tar(
+                "shared/", data=b"", mode=0o4775, typeflag=b"5"
+            )
+        )
+    for mode in (0o2755, 0o1644):
+        with pytest.raises(ts.UnsafeTarError, match="unsafe file mode"):
+            ts.validate_tar_bytes(_one_header_tar("file.txt", mode=mode))
 
 
 def test_validator_rejects_malformed_truncated_and_trailing_data():
