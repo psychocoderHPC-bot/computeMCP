@@ -424,16 +424,66 @@ accepted and existing non-empty directories, files and symlinks remain
 sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) bound to
 the sandbox path, deployment identity and generation, with strictly validated
 relative paths, owner/mode/size/shape checks and directory-fd `O_NOFOLLOW`
-traversal. Local `st_dev`/`st_ino` values are recorded only as metadata and
-are not compared for equality, so valid tracking state remains usable across
-NFS or different login/compute nodes. Entry-count and byte bounds are enforced
-before any directory is created, and any tracking failure rolls back all
-directories created by that prepare. Cleanup on `stop`, after a headless run,
-and before the next start/run removes tracked directories only while they are
-still empty; pre-existing directories, non-empty directories, files and
-symlinks are never removed or followed, and stale entries left by a failed or
-crashed job are cleaned at the next start/run or stop. Invalid, tampered or
-symlinked tracking state fails closed. Immutable clean SIFs are never modified:
+traversal. Each tracked entry carries per-job owner references keyed by the
+managed job id and its state directory; existing tracked destinations used by
+a new job gain that job's reference instead of being adopted or removed.
+Prepare merges into valid existing tracking state and claim existing tracked
+components along its destinations; a sibling `<sandbox>.data-mount-dirs.lock`
+(mode 0600) serializes prepare and cleanup, and cleanup acquires it before any
+tracking-file mutation, including when the sandbox root has disappeared. Local
+`st_dev`/`st_ino` values are recorded only as metadata and are not compared for
+equality, so valid tracking state remains usable across NFS or different
+login/compute nodes. Entry-count and byte bounds are enforced before any
+directory is created, and any tracking failure rolls back all directories
+created by that prepare. Cleanup on `stop`, after a headless run, and before
+the next start/run releases only the invoking job's references, prunes
+references of dead jobs, and removes a tracked directory only when no
+reference remains and the directory is still empty; pre-existing directories,
+non-empty directories, files and symlinks are never removed or followed. A job
+is live while its allocation holds the state `job-run.lock` or while its
+per-owner liveness marker `<state>/data-mount-dirs.active.<token>` identifies
+a live owner (created by prepare and removed by cleanup). The marker records
+the job, sandbox path, host identity, owner PID and process start time; a
+matching host identity checks that exact process, and on another host the
+matching `<state>/data-mount-dirs.active.<token>.lock` held by the job or its
+detached holder is probed as the cross-node held lock. The marker lock is
+acquired before prepare can expose references: direct/detached starts spawn
+the detached holder before prepare and before instance start, the holder
+creates and locks the marker lock, inherits the writable-sandbox lock for v2
+direct starts (legacy starts have no writable-sandbox lock), is recorded as
+the marker owner PID, and keeps the lock for the container lifetime; prepare
+refuses to write tracking state if an existing marker lock
+is not held, and startup/banner/prepare failure paths stop the holder. Headless
+runs start a marker-lock holder anchored to the invoking run process before
+prepare and hold that lock until the run process exits; managed allocations
+already hold the state `job-run.lock` from before prepare. This closes the
+cross-node prepare-to-holder startup window: references are never visible
+without a held owner lock. If the marker lock cannot be created, validated or
+acquired, startup fails closed before creation or reference publication.
+Lock-versus-marker precedence is explicit: an actively held `job-run.lock`
+proves liveness even when the marker is absent; an existing but unlocked
+`job-run.lock` left behind by an earlier managed job never marks a job dead
+when its marker still proves a live owner. Missing, dead-process, reused-PID
+or unlocked stale markers and job locks identify stale entries, which are
+pruned at the next start/run or stop. A live job's mountpoint is preserved
+across concurrent and sequential headless reuse of the same writable sandbox.
+Invalid, tampered or symlinked tracking state, tracking-lock files, owner job
+locks or liveness markers (including their lock files) fail closed without
+modifying tracked directories or the tracking file.
+
+**Upgrading from v1 tracking state.** Tracking files written by the previous
+ownerless format have `version: 1` and no per-job owner references. Because
+the old format cannot prove whether a recorded directory is still mounted by
+a running pre-upgrade container, prepare and cleanup refuse it with
+`state_invalid` instead of deleting or adopting its entries. To migrate:
+stop any container using the affected sandbox (including containers started by
+the previous helper), inspect every path listed in
+`<sandbox>.data-mount-dirs.json`, remove the listed directories only if they
+are empty and no container uses them, delete the sibling tracking file, and
+retry. The refusal is safe and repeatable; it leaves the v1 tracking file and
+directories untouched until this cleanup is done.
+
+Immutable clean SIFs are never modified:
 `--writable-tmpfs` selects Apptainer's disposable overlay, which creates
 missing bind destinations inside the overlay.
 
