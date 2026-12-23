@@ -104,8 +104,8 @@ ACTIVE_STATES = frozenset(
 #: Explicit legal state graph.  A terminal record is absorbing; repeating the
 #: current state is an idempotent no-op rather than a transition.
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
-    SUBMITTING: frozenset({PENDING, SUBMISSION_UNKNOWN, TERMINAL}),
-    SUBMISSION_UNKNOWN: frozenset({PENDING, TERMINAL}),
+    SUBMITTING: frozenset({PENDING, STOPPING, SUBMISSION_UNKNOWN, TERMINAL}),
+    SUBMISSION_UNKNOWN: frozenset({PENDING, STOPPING, TERMINAL}),
     PENDING: frozenset({STARTING, STOPPING, TERMINAL}),
     STARTING: frozenset({READY, STOPPING, TERMINAL}),
     READY: frozenset({STOPPING, TERMINAL}),
@@ -8270,6 +8270,40 @@ class JobManager:
     async def _cancel_scheduler(self, record: JobRecord) -> None:
         await self._call(self.scheduler.cancel, record)
 
+    async def _cancel_unresolved_scheduler_ids(
+        self, job_id: str, record: JobRecord
+    ) -> JobRecord:
+        """Cancel every unresolved scheduler id; recheck durable state.
+
+        Re-reads the record under the CAS guard before each scheduler await so
+        a concurrent terminal transition, primary switch or identity change
+        suppresses the remaining scancel calls.  Used by ``stop`` and by
+        conflict reconciliation for records that are already STOPPING.
+        """
+        identity = (
+            record.job_id,
+            record.slurm_job_id,
+            record.correlation_token,
+            record.generation,
+        )
+        for slurm_job_id in _unresolved_scheduler_ids(record):
+            current = self._reload_record_under_guard(job_id)
+            if current.state == TERMINAL:
+                return current
+            if (
+                current.job_id,
+                current.slurm_job_id,
+                current.correlation_token,
+                current.generation,
+            ) != identity:
+                return current
+            if slurm_job_id not in _unresolved_scheduler_ids(current):
+                continue
+            await self._cancel_scheduler(
+                replace(current, slurm_job_id=slurm_job_id)
+            )
+        return self._reload_record_under_guard(job_id)
+
     @staticmethod
     def _observation_identity(record: JobRecord) -> tuple[Any, ...]:
         try:
@@ -9545,6 +9579,10 @@ class JobManager:
         )
         updated = update.record
         if update.applied:
+            if updated.state == STOPPING:
+                updated = await self._cancel_unresolved_scheduler_ids(
+                    updated.job_id, updated
+                )
             if updated.state == TERMINAL:
                 await self.quota.release(updated.job_id, definitive=True)
             else:
@@ -9794,12 +9832,14 @@ class JobManager:
     # -- cancellation and detach -------------------------------------------
 
     async def stop(self, job_id: str, *, reason: str = "cancelled") -> JobRecord:
-        """Explicitly cancel a job; this is the only path that calls scancel.
+        """Explicitly cancel a job and every unresolved scheduler id it owns.
 
         STOPPING is persisted under the record guard before any scheduler I/O
-        (never while holding the guard).  The durable record is re-read under
-        the CAS guard immediately before and after awaits; a concurrent
-        terminal transition or identity change wins and suppresses ``scancel``.
+        (never while holding the guard).  Both the primary ``slurm_job_id`` and
+        any conflicting accepted ids are cancelled.  The durable record is
+        re-read under the CAS guard immediately before and after awaits; a
+        concurrent terminal transition or identity change wins and suppresses
+        ``scancel``.
         """
         validate_job_id(job_id)
         loaded = self.store.load_record(job_id)
@@ -9857,8 +9897,10 @@ class JobManager:
         ) != cancel_identity:
             await self.quota.mark(job_id, current.state)
             return current
-        if current.slurm_job_id:
-            await self._cancel_scheduler(current)
+        if _unresolved_scheduler_ids(current):
+            current = await self._cancel_unresolved_scheduler_ids(
+                job_id, current
+            )
         # Re-read once more after the scheduler await; never return a stale
         # STOPPING snapshot over a concurrent terminal transition.
         current = self._reload_record_under_guard(job_id)

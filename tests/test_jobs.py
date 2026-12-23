@@ -666,6 +666,105 @@ async def test_shutdown_detaches_and_never_cancels(tmp_path):
     assert store.load_record(record.job_id).state == jobs.READY
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [jobs.SUBMITTING, jobs.SUBMISSION_UNKNOWN])
+async def test_stop_cancels_submitting_and_unknown_records_with_scheduler_id(
+    tmp_path, state
+):
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    store = JobStore(tmp_path / "state")
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id=f"stop-{state}",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=state,
+        slurm_job_id="4242",
+        charged=True,
+    )
+    store.save_record(record)
+
+    stopped = await manager.stop(record.job_id)
+    assert stopped.state == jobs.STOPPING
+    assert stopped.scheduler_state == "CANCELLING"
+    assert scheduler.cancel_calls == 1
+    assert scheduler.states["4242"] == "CANCELLED"
+    assert store.load_record(record.job_id).state == jobs.STOPPING
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_primary_and_conflicting_scheduler_ids(tmp_path):
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    scheduler.states["9999"] = "RUNNING"
+    store = JobStore(tmp_path / "state")
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="stop-conflict",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.SUBMISSION_UNKNOWN,
+        slurm_job_id="4242",
+        conflicting_slurm_job_ids=("9999",),
+        charged=True,
+        uncertainty_code="scheduler_id_conflict",
+    )
+    store.save_record(record)
+
+    stopped = await manager.stop(record.job_id)
+    assert stopped.state == jobs.STOPPING
+    assert scheduler.cancel_calls == 2
+    assert scheduler.states["4242"] == "CANCELLED"
+    assert scheduler.states["9999"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stopping_conflict_cancels_promoted_scheduler_id(
+    tmp_path,
+):
+    scheduler = FakeScheduler()
+    scheduler.states["4242"] = "CANCELLED"
+    scheduler.states["9999"] = "RUNNING"
+    store = JobStore(tmp_path / "state")
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="reconcile-stop-conflict",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.STOPPING,
+        scheduler_state="CANCELLING",
+        slurm_job_id="4242",
+        conflicting_slurm_job_ids=("9999",),
+        charged=True,
+        uncertainty_code="scheduler_id_conflict",
+    )
+    store.save_record(record)
+
+    report = await manager.reconcile_job(record.job_id)
+    assert report.errors == []
+    promoted = store.load_record(record.job_id)
+    assert promoted.state == jobs.STOPPING
+    assert promoted.slurm_job_id == "9999"
+    assert scheduler.cancel_calls == 1
+    assert scheduler.states["9999"] == "CANCELLED"
+
+    await manager.reconcile_job(record.job_id)
+    terminal = store.load_record(record.job_id)
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert scheduler.cancel_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # DurableJobRecord schema v2 and legacy v1 backfill (C01)
 # ---------------------------------------------------------------------------
