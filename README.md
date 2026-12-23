@@ -26,14 +26,13 @@ SSH configuration; the token is the only credential inside the container. A
 client can only name a target the operator has configured, so no arbitrary
 SSH hostname is ever accepted from the agent.
 
-When a target describes a container runtime, the gateway provisions that
-environment for you: it deploys the shipped provisioning bundle over the route
-connection and builds and starts the remote development container when you wire
-the target in, so you do not create it by hand. A non-Slurm target can run
-without a container only with the explicit `native_access = true` opt-in; bare
-targets fail config load by default, and native exec/PTY/SFTP run unsandboxed
-as the non-root host account. The gateway TOML is the single source of truth
-for which targets exist and how each is reached.
+Operators decide which systems exist and how each one is reached. For systems
+that support containers, computeMCP can prepare and run an isolated development
+container for you, so you do not create it by hand. It can also connect to an
+operator-approved setup that runs directly on the host without a container.
+Containerized execution is the default isolation boundary; direct host access
+requires a deliberate operator opt-in and gives up that boundary. In either
+case, clients can only use the systems the operator has made available.
 
 Quick links: [Quick start](#quick-start) · [Documentation](#documentation).
 
