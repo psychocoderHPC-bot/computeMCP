@@ -2325,6 +2325,28 @@ def test_build_setup_digest_falls_back_to_bundle_provision_env_per_stage():
     ) == build_setup_digest_from_hooks("compute", bundle)
 
 
+@pytest.mark.parametrize("stage", ["login", "compute"])
+def test_build_setup_digest_rejects_hook_with_embedded_newline(stage):
+    hook = "module load apptainer\nmodule load openmpi/4.1"
+    with pytest.raises(PlanInvalid, match="LF"):
+        build_setup_digest_from_hooks(stage, (hook,))
+    with pytest.raises(PlanInvalid, match="LF"):
+        build_setup_digest_from_hooks(stage, ("module load apptainer", hook))
+
+
+def test_provision_env_hooks_reject_embedded_newlines():
+    hook = "module load apptainer\nmodule load openmpi/4.1"
+    with pytest.raises(ConfigError, match="newline"):
+        QueueProvisionEnv(login=(hook,))
+    with pytest.raises(ConfigError, match="newline"):
+        QueueProvisionEnv(compute=(hook,))
+    with pytest.raises(ConfigError, match="newline"):
+        BundleConfig(
+            source="computemcp-container",
+            provision_env=(hook,),
+        )
+
+
 def test_compute_build_depends_on_compute_setup_login_edit_does_not():
     _cfg, _snapshot, target = _fixture()
     policy = _complete_policy()
