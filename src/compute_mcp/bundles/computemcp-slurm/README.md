@@ -449,9 +449,10 @@ matching `<state>/data-mount-dirs.active.<token>.lock` held by the job or its
 detached holder is probed as the cross-node held lock. The marker lock is
 acquired before prepare can expose references: direct/detached starts spawn
 the detached holder before prepare and before instance start, the holder
-creates and locks the marker lock, inherits the writable-sandbox lock, is
-recorded as the marker owner PID, and keeps the lock for the container
-lifetime; prepare refuses to write tracking state if an existing marker lock
+creates and locks the marker lock, inherits the writable-sandbox lock for v2
+direct starts (legacy starts have no writable-sandbox lock), is recorded as
+the marker owner PID, and keeps the lock for the container lifetime; prepare
+refuses to write tracking state if an existing marker lock
 is not held, and startup/banner/prepare failure paths stop the holder. Headless
 runs start a marker-lock holder anchored to the invoking run process before
 prepare and hold that lock until the run process exits; managed allocations

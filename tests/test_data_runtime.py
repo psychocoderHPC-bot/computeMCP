@@ -2707,7 +2707,71 @@ def test_apptainer_start_failure_removes_created_mount_destinations(tmp_path):
             "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
             "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
             "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "3",
         }
+    )
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    holder_pid_file = state / "writable-lock.holder.pid"
+    marker_lock = Path(
+        str(_marker_path(state, env["COMPUTEMCP_JOB_ID"])) + ".lock"
+    )
+    proc = subprocess.Popen(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    holder_pid: int | None = None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if holder_pid_file.is_file():
+            value = holder_pid_file.read_text(encoding="utf-8").strip()
+            if value.isdigit():
+                holder_pid = int(value)
+                break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.02)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode != 0, (out, err)
+    assert holder_pid is not None, err
+    assert any(
+        entry["argv"][:2] == ["instance", "start"]
+        for entry in _runtime_log(log)
+    )
+    assert not (sandbox / "srv").exists()
+    assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
+    assert not holder_pid_file.exists()
+    _assert_pid_dead(holder_pid)
+    _wait_marker_lock_released(marker_lock)
+    _wait_holder_gone(state)
+
+
+def test_apptainer_start_prepare_failure_stops_holder(tmp_path):
+    mounts = []
+    for index in range(32):
+        source = tmp_path / f"source-{index:02d}"
+        source.mkdir()
+        components = [f"d{index:02d}"] + ["x"] * 32
+        mounts.append(
+            _mount(index + 1, source, "/" + "/".join(components), "ro")
+        )
+    plan_path = _write_plan(tmp_path / "plan.json", _plan(*mounts))
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+        }
+    )
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    holder_pid_file = state / "writable-lock.holder.pid"
+    marker_lock = Path(
+        str(_marker_path(state, env["COMPUTEMCP_JOB_ID"])) + ".lock"
     )
     result = subprocess.run(
         ["bash", str(CONTAINER), "start"],
@@ -2717,11 +2781,12 @@ def test_apptainer_start_failure_removes_created_mount_destinations(tmp_path):
         timeout=30,
     )
     assert result.returncode != 0
-    assert any(
-        entry["argv"][:2] == ["instance", "start"]
-        for entry in _runtime_log(log)
-    )
-    assert not (sandbox / "srv").exists()
+    assert "too many tracked mountpoint directories" in result.stderr
+    assert not holder_pid_file.exists()
+    assert marker_lock.is_file()
+    _wait_marker_lock_released(marker_lock)
+    _wait_holder_gone(state)
+    assert not (sandbox / "d00").exists()
     assert not Path(str(sandbox) + ".data-mount-dirs.json").exists()
 
 
@@ -3886,6 +3951,83 @@ def _wait_path(path: Path, timeout: float = 15.0) -> None:
     raise AssertionError(f"timed out waiting for {path}")
 
 
+def _wait_marker_lock_released(path: Path, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.02)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        finally:
+            os.close(fd)
+    raise AssertionError(f"marker lock was not released: {path}")
+
+
+def _acquire_file_lock(path: Path, timeout: float = 10.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            time.sleep(0.02)
+        else:
+            return fd
+    raise AssertionError(f"could not acquire file lock in time: {path}")
+
+
+def _holder_pids_for_state(state: Path) -> list[int]:
+    pids: list[int] = []
+    state_bytes = str(state).encode("utf-8")
+    proc = Path("/proc")
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        parts = raw.split(b"\0")
+        if state_bytes not in parts:
+            continue
+        if not any(b"computemcp-writable-lock-holder:" in part for part in parts):
+            continue
+        pids.append(int(entry.name))
+    return pids
+
+
+def _wait_holder_gone(state: Path, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _holder_pids_for_state(state):
+            return
+        time.sleep(0.02)
+    raise AssertionError(
+        f"holder processes still alive for {state}: {_holder_pids_for_state(state)}"
+    )
+
+
+def _assert_pid_dead(pid: int, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        time.sleep(0.02)
+    raise AssertionError(f"holder pid still alive: {pid}")
+
+
 def test_apptainer_cross_host_marker_lock_held_from_prepare_through_run(
     tmp_path,
 ):
@@ -4024,9 +4166,8 @@ def test_apptainer_cross_host_marker_liveness_uses_held_marker_lock(tmp_path):
     sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
     marker = _marker_path(state_a, "job-a")
     marker_lock = Path(str(marker) + ".lock")
-    if not marker_lock.exists():
-        marker_lock.write_text("", encoding="utf-8")
-        marker_lock.chmod(0o600)
+    assert marker_lock.is_file()
+    _wait_marker_lock_released(marker_lock)
     doc = json.loads(marker.read_text(encoding="utf-8"))
     doc["host"] = "other-node"
     marker.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
@@ -4080,14 +4221,14 @@ def test_apptainer_cross_host_marker_liveness_uses_held_marker_lock(tmp_path):
     marker2 = _marker_path(state_a2, "job-a")
     marker_lock2 = Path(str(marker2) + ".lock")
     assert marker_lock2.is_file()
+    _wait_marker_lock_released(marker_lock2)
     doc2 = json.loads(marker2.read_text(encoding="utf-8"))
     doc2["host"] = "other-node"
     marker2.write_text(json.dumps(doc2, sort_keys=True) + "\n", encoding="utf-8")
     marker2.chmod(0o600)
     token_a2 = _owner_token("job-a", state_a2)
-    lock_fd = os.open(marker_lock2, os.O_RDWR)
+    lock_fd = _acquire_file_lock(marker_lock2)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         env_b2 = dict(env2)
         env_b2.update(
             {
