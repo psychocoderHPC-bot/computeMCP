@@ -67,7 +67,7 @@ allow_enrollment = false  # set true to expose the interactive handshake endpoin
 # exec_timeout = 900.0  # default exec timeout in seconds
 # max_body_bytes = 268435456  # maximum request body bytes, including streamed uploads
 # enroll_ttl = 600.0  # pending enrollment lifetime seconds
-# enroll_max_pending = 32  # maximum pending enrollment requests
+# enroll_max_pending = 32  # maximum pending plus approved-uncollected enrollment requests
 # [ssh]
 # connect_timeout = 10.0  # SSH connect timeout seconds
 # server_alive_interval = 30  # keepalive interval seconds

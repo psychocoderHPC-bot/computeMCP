@@ -1170,7 +1170,7 @@ SERVER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("exec_timeout", 900.0, "default exec timeout in seconds"),
     ("max_body_bytes", 268435456, "maximum request body bytes"),
     ("enroll_ttl", 600.0, "pending enrollment lifetime seconds"),
-    ("enroll_max_pending", 32, "maximum pending enrollment requests"),
+    ("enroll_max_pending", 32, "maximum pending plus approved-uncollected enrollment requests"),
 )
 SSH_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("connect_timeout", 10.0, "SSH connect timeout seconds"),
