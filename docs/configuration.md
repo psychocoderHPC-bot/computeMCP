@@ -1427,9 +1427,14 @@ print a concrete suggested CLI command.
 | `--bashrc PATH` | optional | `~/.bashrc` | Shell file to update with the exports. |
 | `--env-file PATH` | optional | none | Write exports to this file and source it from `--bashrc` (keeps the token out of `~/.bashrc`). |
 | `--no-write` | optional | false | Do not touch any file; print the snippet only. |
-| `--timeout SECONDS` | optional | `900.0` | Seconds to wait for operator approval. |
+| `--timeout SECONDS` | optional | `600.0` | Seconds to wait for operator approval (bounded by the gateway enrollment TTL, default 600 s). |
 | `--poll-interval SECONDS` | optional | `3.0` | Poll interval for approval status. |
 | `--json` | optional | false | Machine-readable result on stdout. |
+
+Exit codes: `0` approved, `1` error/timeout/unexpected status, `2` denied by
+the operator, `3` request expired (`expires_at` passed or gateway reported
+`expired`; re-run `computeMCP-handshake`), `4` request consumed (token already
+collected; re-run `computeMCP-handshake`).
 
 ### `computeMCP-mcp`
 

@@ -14,8 +14,12 @@ import pytest
 
 from compute_mcp.handshake import (
     BEGIN_MARK,
+    CONSUMED_MESSAGE,
+    DEFAULT_TIMEOUT,
     END_MARK,
+    EXPIRED_MESSAGE,
     HandshakeError,
+    RequestExpired,
     _mcp_snippet,
     _parse_system,
     _render_env_file,
@@ -660,3 +664,151 @@ async def test_handshake_cannot_enroll_alias_like_target_on_gateway(tmp_path):
         assert "unknown target" in str(excinfo.value)
     finally:
         await runner.cleanup()
+
+
+def test_handshake_timeout_default_matches_gateway_enroll_ttl():
+    from compute_mcp.config import ServerConfig
+    from compute_mcp.handshake import build_parser
+
+    assert DEFAULT_TIMEOUT == 600.0
+    assert build_parser().parse_args(["ci"]).timeout == 600.0
+    assert ServerConfig().enroll_ttl == DEFAULT_TIMEOUT
+
+
+class _PendingPollSession:
+    def __init__(self):
+        self.calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+
+        class Response:
+            status = 200
+
+            async def text(self):
+                return json.dumps({"status": "pending"})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return Response()
+
+
+async def test_poll_fails_before_timeout_when_server_expires_at_elapses(
+    monkeypatch,
+):
+    import compute_mcp.handshake as handshake_mod
+
+    session = _PendingPollSession()
+    monkeypatch.setattr(
+        handshake_mod.aiohttp,
+        "ClientSession",
+        lambda *args, **kwargs: session,
+    )
+    started = time.monotonic()
+    with pytest.raises(RequestExpired, match="request expired, re-run computeMCP-handshake"):
+        await handshake_mod._poll(
+            "http://gw",
+            "req-1",
+            "secret",
+            timeout=60.0,
+            interval=0.01,
+            expires_at=time.time() + 0.12,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert session.calls >= 1
+
+
+async def test_poll_rejects_already_expired_request_without_polling(monkeypatch):
+    import compute_mcp.handshake as handshake_mod
+
+    called = []
+
+    class FailOnPollSession:
+        async def __aenter__(self):
+            called.append("session")
+            raise AssertionError("must not poll an already expired request")
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        handshake_mod.aiohttp,
+        "ClientSession",
+        lambda *args, **kwargs: FailOnPollSession(),
+    )
+    with pytest.raises(RequestExpired, match="request expired, re-run computeMCP-handshake"):
+        await handshake_mod._poll(
+            "http://gw",
+            "req-1",
+            "secret",
+            timeout=60.0,
+            interval=0.01,
+            expires_at=time.time() - 1.0,
+        )
+    assert called == []
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "message"),
+    [
+        ("expired", 3, "request expired, re-run computeMCP-handshake"),
+        ("consumed", 4, CONSUMED_MESSAGE),
+    ],
+)
+async def test_run_maps_terminal_expired_and_consumed_statuses(
+    monkeypatch, capsys, status, exit_code, message
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": status}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    args = handshake_mod.build_parser().parse_args(["--no-write", "ci"])
+    assert await handshake_mod._run(args) == exit_code
+    err = capsys.readouterr().err
+    assert message in err
+    assert "unexpected status" not in err
+
+
+async def test_run_bounds_poll_with_server_expires_at_and_returns_expired_exit(
+    monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    expires_at = time.time() + 30.0
+    seen = {}
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {
+            "request_id": "req-1",
+            "poll_secret": "secret",
+            "expires_at": expires_at,
+        }
+
+    async def fake_poll(base, request_id, secret, timeout, interval, *, expires_at=None):
+        seen["expires_at"] = expires_at
+        raise RequestExpired(EXPIRED_MESSAGE)
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    args = handshake_mod.build_parser().parse_args(["--no-write", "ci"])
+    assert await handshake_mod._run(args) == 3
+    assert seen["expires_at"] == expires_at
+    err = capsys.readouterr().err
+    assert "request expired, re-run computeMCP-handshake" in err
