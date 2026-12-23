@@ -3974,6 +3974,7 @@ class SlurmInspectionService:
         if (
             not operator_principal_allowed(snapshot, principal)
             and record.owner_client_id != principal
+            and getattr(record, "kind", None) != "shared"
         ):
             raise _not_found()
         return record

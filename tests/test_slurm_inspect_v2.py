@@ -1480,6 +1480,107 @@ async def test_public_diagnose_requires_private_owner_keeps_shared_and_admin(
     assert admin_diag["stale"] is False
 
 
+async def test_job_scoped_accounting_diagnose_allow_shared_visibility(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec_shared = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="261-shared-visible",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="development",
+            sid="752",
+        ),
+        kind="shared",
+    )
+    rec_shared_hidden = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="261-shared-hidden",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="benchmark",
+            sid="753",
+        ),
+        kind="shared",
+    )
+    rec_private = make_job_record(
+        "alpaka",
+        request_id="261-private",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="754",
+    )
+    store = MemoryStore([rec_shared, rec_shared_hidden, rec_private])
+    by_sid = {
+        "752": rec_shared,
+        "753": rec_shared_hidden,
+        "754": rec_private,
+    }
+
+    def handler(target, request):
+        sid = request.filters.scheduler_id
+        if request.kind == "accounting":
+            return result(
+                [
+                    managed_accounting(
+                        by_sid[sid],
+                        scheduler_id=sid,
+                        state="RUNNING",
+                        end="Unknown",
+                    )
+                ]
+            )
+        return result(
+            [managed_job(by_sid[sid], scheduler_id=sid, state="RUNNING")]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    # A non-owner principal with matching queue/environment scope may inspect
+    # an existing shared job through both job-scoped operations.
+    for operation, id_key in (
+        ("accounting", "managed_job_id"),
+        ("diagnose", "job_id"),
+    ):
+        page = await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            operation,
+            job_id=rec_shared.job_id,
+            now=clock.now(),
+        )
+        assert page.unavailable is False
+        assert len(page.rows) == 1
+        assert page.rows[0][id_key] == rec_shared.job_id
+        assert page.rows[0]["state"] == "RUNNING"
+
+    # Shared access never widens beyond current queue/environment visibility,
+    # and private records still require ownership or operator access.
+    calls = len(transport.calls)
+    for operation in ("accounting", "diagnose"):
+        for job_id in (rec_shared_hidden.job_id, rec_private.job_id):
+            with pytest.raises(PolicyError) as denied:
+                await env.service.inspect(
+                    env.snapshot,
+                    "restricted",
+                    "rosi",
+                    operation,
+                    job_id=job_id,
+                    now=clock.now(),
+                )
+            assert denied.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+
 async def test_job_scoped_env_allows_preset_owner_and_admin_filters(
     tmp_path,
 ):
