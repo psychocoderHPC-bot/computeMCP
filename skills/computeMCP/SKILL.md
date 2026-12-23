@@ -954,7 +954,8 @@ with `route_required` when no route is open, `data_capability_missing` when
 the target or helper lacks data support, `data_source_protected` or
 `data_source_invalid` for rejected paths, `data_source_missing` or
 `data_source_not_directory` for a missing or non-directory source,
-`data_source_unavailable` for an unreadable or nested-mount source,
+`data_source_unavailable` for an unreadable or non-writable (for `rw`), or
+nested-mount source,
 and `mount_path_conflict` for a protected or conflicting destination. If
 approval is denied or fails, report the error to the user and do not submit the
 job or retry around it. If approval returns `route_required`, the operator must
@@ -997,7 +998,9 @@ it does not expose protected credentials or control paths. Final source
 directories may be owned by another user and accessed through group/other
 permissions or ACLs; intermediate ancestors may have any ownership,
 permissions and symlinks (approval canonicalizes symlinked paths), with
-mutable shared-storage path replacement accepted as a residual risk. Whole-home grant
+mutable shared-storage path replacement accepted as a residual risk. An `rw`
+request/approval requires actual write access on the final source directory;
+`ro` accepts readable non-writable directories. Whole-home grant
 roots, ancestors containing the configured target host home
 (`container.host_home`), and sources containing or under protected
 credential/control components (for example `.ssh`, `.gnupg`, `tokens.toml`)

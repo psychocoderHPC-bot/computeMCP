@@ -5612,6 +5612,7 @@ def handle_data_probe(obj):
         "is_symlink": False,
         "canonical_path": None,
         "readable": False,
+        "writable": False,
         "parent_chain_trusted": False,
         "nested_mounts": False,
         "uid": None,
@@ -5675,10 +5676,13 @@ def handle_data_probe(obj):
     if record["is_directory"]:
         # A grant root must be both readable and searchable (executable) like
         # the compute-node mount validators require; a read-only directory
-        # cannot be traversed by the container helper.
+        # cannot be traversed by the container helper.  Writability is based
+        # on actual access and is required for rw approval.
         record["readable"] = os.access(target_path, os.R_OK | os.X_OK)
+        record["writable"] = os.access(target_path, os.W_OK | os.X_OK)
     else:
         record["readable"] = os.access(target_path, os.R_OK)
+        record["writable"] = os.access(target_path, os.W_OK)
     record["uid"] = st.st_uid
     record["gid"] = st.st_gid
     record["mode"] = format(stat.S_IMODE(st.st_mode), "04o")

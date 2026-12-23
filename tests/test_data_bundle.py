@@ -1058,6 +1058,7 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
     assert record["is_symlink"] is False
     assert record["canonical_path"] is None
     assert record["readable"] is False
+    assert record["writable"] is False
     assert record["nested_mounts"] is False
     assert record["uid"] is None and record["gid"] is None and record["mode"] is None
     assert record["code"] == "data_source_missing"
@@ -1079,6 +1080,7 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
     assert record["is_symlink"] is False
     assert record["canonical_path"] == str(file_path.resolve())
     assert record["readable"] is True
+    assert record["writable"] is True
     assert record["uid"] == os.getuid()
     assert record["gid"] == os.getgid()
     assert len(record["mode"]) == 4
@@ -1100,6 +1102,7 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
     assert record["is_symlink"] is False
     assert record["canonical_path"] == str(directory.resolve())
     assert record["readable"] is True
+    assert record["writable"] is True
     assert record["mode"] == "0700"
     assert record["code"] is None
     assert record["parent_chain_trusted"] == helper._parent_chain_trusted(
@@ -1121,6 +1124,7 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
     assert record["is_directory"] is True
     assert record["is_symlink"] is True
     assert record["canonical_path"] == str(directory.resolve())
+    assert record["writable"] is True
     assert record["code"] is None
 
     # Ancestor ownership/permissions/symlinks are not restricted on HPC
@@ -1183,7 +1187,8 @@ def test_parent_chain_trusted_accepts_any_absolute_ancestor(tmp_path):
 def test_data_probe_accepts_foreign_owned_accessible_source(tmp_path, monkeypatch):
     helper = _helper()
     directory = tmp_path / "foreign-owned"
-    directory.mkdir(mode=0o755)
+    directory.mkdir(mode=0o777)
+    directory.chmod(0o777)
     real_lstat = helper.os.lstat
     real_stat = helper.os.stat
 
@@ -1240,6 +1245,7 @@ def test_data_probe_accepts_foreign_owned_accessible_source(tmp_path, monkeypatc
     assert record["gid"] == 65534
     assert record["is_directory"] is True
     assert record["readable"] is True
+    assert record["writable"] is True
     assert record["code"] is None
     assert record["parent_chain_trusted"] is True
 
@@ -1254,8 +1260,64 @@ def test_data_probe_accepts_foreign_owned_accessible_source(tmp_path, monkeypatc
             }
         )
         assert result["records"][0]["readable"] is False
+        assert result["records"][0]["writable"] is False
+    finally:
+        directory.chmod(0o777)
+
+
+def test_data_probe_reports_final_directory_and_file_writability(tmp_path):
+    helper = _helper()
+    directory = tmp_path / "read-only-dir"
+    directory.mkdir()
+    directory.chmod(0o555)
+    try:
+        result = _run_helper(
+            {
+                "protocol_version": 1,
+                "request_id": "probe-ro-dir",
+                "op": "DATA_PROBE",
+                "target_path": str(directory),
+            }
+        )
+        record = result["records"][0]
+        assert record["is_directory"] is True
+        assert record["readable"] is True
+        assert record["writable"] is False
+        assert record["code"] is None
+
+        directory.chmod(0o755)
+        result = _run_helper(
+            {
+                "protocol_version": 1,
+                "request_id": "probe-rwx-dir",
+                "op": "DATA_PROBE",
+                "target_path": str(directory),
+            }
+        )
+        record = result["records"][0]
+        assert record["readable"] is True
+        assert record["writable"] is True
     finally:
         directory.chmod(0o755)
+
+    readonly_file = tmp_path / "readonly.txt"
+    readonly_file.write_text("data", encoding="utf-8")
+    readonly_file.chmod(0o444)
+    try:
+        result = _run_helper(
+            {
+                "protocol_version": 1,
+                "request_id": "probe-ro-file",
+                "op": "DATA_PROBE",
+                "target_path": str(readonly_file),
+            }
+        )
+        record = result["records"][0]
+        assert record["readable"] is True
+        assert record["writable"] is False
+        assert record["code"] == "data_source_not_directory"
+    finally:
+        readonly_file.chmod(0o644)
 
 
 def test_data_probe_accepts_symlinked_and_permissive_ancestor(tmp_path):

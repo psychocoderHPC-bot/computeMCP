@@ -594,8 +594,14 @@ async def probe_source_directory(
     requested_path: str,
     *,
     timeout: float = 15.0,
+    access: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Verify a directory via the typed DATA_PROBE helper op on the live route."""
+    """Verify a directory via the typed DATA_PROBE helper op on the live route.
+
+    When ``access`` is ``"rw"`` the final source directory must report actual
+    write access; ``"ro"`` and unspecified callers keep the readable/search
+    requirement only.
+    """
     target = gw.config.targets.get(target_name)
     if target is None:
         raise PolicyError("not_found", "the requested object is not available")
@@ -698,6 +704,12 @@ async def probe_source_directory(
         raise DataAccessError(
             "data_source_unavailable",
             "source directory is not readable by the remote account",
+            422,
+        )
+    if access == "rw" and record.get("writable") is not True:
+        raise DataAccessError(
+            "data_source_unavailable",
+            "source directory is not writable by the remote account for rw access",
             422,
         )
     if record.get("parent_chain_trusted") is not True:

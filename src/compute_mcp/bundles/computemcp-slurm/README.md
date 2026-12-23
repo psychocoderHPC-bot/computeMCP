@@ -386,7 +386,10 @@ a target root symlink and stores the canonical path, every source must exist,
 be a real directory, have `realpath` equal to the planned native path, be
 readable and searchable (`R_OK | X_OK`), and contain no nested mountpoints
 (strictly below the source in `/proc/self/mountinfo`, with octal escapes
-decoded). Intermediate ancestors may be owned by other users, have any
+decoded). An `rw` approval also requires actual write access on the final
+source directory (`W_OK | X_OK` for directories; file probes report `W_OK`
+for consistency) via the helper's `writable` field; `ro` accepts readable but
+non-writable directories. Intermediate ancestors may be owned by other users, have any
 permissions (including non-setgid group-writable or world-writable modes) and
 may be symlinks. The final source directory may be owned by another user and
 accessed through group/other permissions or ACLs; workspace owner-only

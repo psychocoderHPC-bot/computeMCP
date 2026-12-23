@@ -121,6 +121,7 @@ class DataFakeTransport:
             "is_symlink": False,
             "canonical_path": path,
             "readable": True,
+            "writable": True,
             "parent_chain_trusted": self.default_parent_trusted,
             "nested_mounts": self.default_nested_mounts,
             "uid": 1000,
@@ -733,6 +734,121 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
         )
         assert elevated_grant["grant_id"] == grant["grant_id"]
         assert elevated_grant["revision"] == 2
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_rw_approval_and_grant_require_writable_final_directory(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        transport.probe_responses["/project/readable-only"] = {
+            **transport.default_probe("/project/readable-only"),
+            "readable": True,
+            "writable": False,
+            "mode": "0555",
+        }
+
+        async def pending(path: str, access: str, reason: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": access,
+                    "reason": reason,
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        # ro accepts a readable/searchable final directory without write access.
+        rid = await pending("/project/readable-only", "ro", "ro-readable-only")
+        ro = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert ro.status == 200, await ro.text()
+        assert (await ro.json())["approved_access"] == "ro"
+
+        # Bare rw approval inherits requested rw and rejects non-writable dir.
+        rid = await pending("/project/readable-only", "rw", "rw-readable-only")
+        rw = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert rw.status == 422, await rw.text()
+        rw_body = await rw.json()
+        assert rw_body["code"] == "data_source_unavailable"
+        assert "writable" in rw_body["message"]
+
+        # Explicit rw elevation on a ro request enforces writability too.
+        rid = await pending(
+            "/project/readable-only", "ro", "ro-elevated-readable-only"
+        )
+        elevated = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"access": "rw"},
+        )
+        assert elevated.status == 422, await elevated.text()
+        assert (await elevated.json())["code"] == "data_source_unavailable"
+
+        # Explicit ro approval of a rw request keeps ro behavior.
+        rid = await pending(
+            "/project/readable-only", "rw", "rw-downgraded-readable-only"
+        )
+        downgraded = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"access": "ro"},
+        )
+        assert downgraded.status == 200, await downgraded.text()
+        assert (await downgraded.json())["approved_access"] == "ro"
+
+        # Proactive rw grant rejects non-writable dir; ro grant accepts.
+        rw_grant = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "bob",
+                "path": "/project/readable-only",
+                "access": "rw",
+            },
+        )
+        assert rw_grant.status == 422, await rw_grant.text()
+        rw_grant_body = await rw_grant.json()
+        assert rw_grant_body["code"] == "data_source_unavailable"
+        assert "writable" in rw_grant_body["message"]
+        ro_grant = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "bob",
+                "path": "/project/readable-only",
+                "access": "ro",
+            },
+        )
+        assert ro_grant.status == 200, await ro_grant.text()
+
+        # Writable fixtures still approve rw normally.
+        transport.probe_responses["/project/writable"] = {
+            **transport.default_probe("/project/writable"),
+            "writable": True,
+            "mode": "0755",
+        }
+        rid = await pending("/project/writable", "rw", "rw-writable")
+        writable = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert writable.status == 200, await writable.text()
+        assert (await writable.json())["approved_access"] == "rw"
     finally:
         await close_gateway(gw, client)
 

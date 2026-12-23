@@ -2062,7 +2062,11 @@ group-writable or world-writable modes) and may be symlinks; approval
 canonicalizes symlinked roots and ancestors before storing the plan. Only the
 final source existence/type/access, canonical plan-path equality and
 nested-mountpoint checks apply; path replacement or permission changes on
-mutable shared storage after validation are accepted residual risks. Grant roots
+mutable shared storage after validation are accepted residual risks. An `rw`
+approval additionally requires actual write access on the final source
+directory (the `DATA_PROBE` `writable` field, `W_OK | X_OK` for directories;
+file probes report `W_OK`); `ro` accepts readable non-writable directories.
+Grant roots
 equal to, containing or contained by `/` or protected credentials/control
 roots are rejected (`data_source_protected`): system/control trees `/etc`,
 `/proc`, `/sys`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`,
@@ -2220,7 +2224,9 @@ use a pre-container activation gate:
   require no activation gate and retain baseline behavior.
 - Sources are rechecked on the compute node: real directory (not symlink,
   file or missing), canonical path equal to plan, readable and searchable
-  (`R_OK`/`X_OK`), no nested mountpoints. Intermediate ancestor ownership,
+  (`R_OK`/`X_OK`), no nested mountpoints. `rw` approval additionally requires
+  actual final-directory write access (`W_OK | X_OK`); `ro` only needs
+  readable/searchable access. Intermediate ancestor ownership,
   permissions and symlinks are intentionally unrestricted (the final source
   may also be owned by another user if its permissions/ACL allow access).
   Shared HPC storage remains mutable; path replacement or permission changes

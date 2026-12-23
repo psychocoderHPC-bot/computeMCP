@@ -98,7 +98,8 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   credentials or contradict a managed home/workspace bind; final source
   directories may be owned by another user and reached through permissive or
   symlinked ancestors, with mutable shared-storage path replacement accepted
-  as a residual risk; protected
+  as a residual risk; `rw` approval requires actual final-directory write
+  access while `ro` accepts readable non-writable directories; protected
   container destinations include `/computemcp-runtime` and `/libx32` alongside
   the standard system/workspace/home roots; `ro` is enforced by the runtime
   bind (Docker `readonly`, Apptainer `:ro`), not only API checks; no implicit

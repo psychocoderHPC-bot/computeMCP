@@ -2308,7 +2308,9 @@ under a home are valid when they do not expose such credentials or contradict
 a managed home/workspace bind. Final source directories may be owned by
 another user and accessed through group/other permissions or ACLs; intermediate
 ancestors may have any ownership, permissions and symlinks, with mutable
-shared-storage path replacement accepted as a residual risk. Protected container
+shared-storage path replacement accepted as a residual risk. An `rw`
+approval additionally requires actual write access on the final source
+directory, while `ro` accepts readable non-writable directories. Protected container
 destinations include `/computemcp`, `/computemcp/workspace`,
 `/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
 `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,

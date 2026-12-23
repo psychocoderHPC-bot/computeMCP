@@ -15169,8 +15169,13 @@ class Gateway:
         raw_source = (
             parsed.path if parsed.path is not None else record.requested_path
         )
+        effective_access = (
+            parsed.access
+            if parsed.access is not None
+            else record.requested_access
+        )
         canonical, metadata = await gd.probe_source_directory(
-            self, target_name, raw_source
+            self, target_name, raw_source, access=effective_access
         )
         destination_candidate = (
             parsed.mount_at if parsed.mount_at is not None else canonical
@@ -15394,7 +15399,7 @@ class Gateway:
         )
         _set_audit_context(request, target=physical)
         canonical, metadata = await gd.probe_source_directory(
-            self, physical, parsed.path
+            self, physical, parsed.path, access=parsed.access
         )
         destination_candidate = (
             parsed.mount_at if parsed.mount_at is not None else canonical
