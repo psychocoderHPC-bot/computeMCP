@@ -55,6 +55,8 @@ JOB_WAIT_MARGIN = 15.0
 JOB_WAIT_MAX_TIMEOUT = 86400.0
 # One public message for an unknown job and another client's job.
 JOB_NOT_FOUND_TEXT = "job not found"
+# Bound gateway TCP connects even when a request supplies its own total timeout.
+GATEWAY_SOCK_CONNECT_TIMEOUT = 15.0
 
 # Tool names exposed by build_server(); listed in the CLI help epilog.
 MCP_TOOL_NAMES: tuple[str, ...] = (
@@ -391,7 +393,9 @@ class GatewayClient:
             if self._session is None or self._session.closed:
                 self._session = aiohttp.ClientSession(
                     headers={"Authorization": f"Bearer {self.token}"},
-                    timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
+                    timeout=aiohttp.ClientTimeout(
+                        total=None, sock_connect=GATEWAY_SOCK_CONNECT_TIMEOUT
+                    ),
                 )
             return self._session
 
@@ -410,13 +414,16 @@ class GatewayClient:
         timeout: float | None = None,
     ) -> Any:
         session = await self.session()
+        request_kwargs: dict[str, Any] = {"json": json, "params": params}
+        if timeout is not None:
+            request_kwargs["timeout"] = aiohttp.ClientTimeout(
+                total=timeout, sock_connect=GATEWAY_SOCK_CONNECT_TIMEOUT
+            )
         try:
             async with session.request(
                 method,
                 f"{self.base_url}{path}",
-                json=json,
-                params=params,
-                timeout=aiohttp.ClientTimeout(total=timeout) if timeout else None,
+                **request_kwargs,
             ) as response:
                 text = await response.text()
                 if response.status >= 400:
