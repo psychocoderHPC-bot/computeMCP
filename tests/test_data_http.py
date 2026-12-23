@@ -931,12 +931,64 @@ async def test_data_capability_status_and_alias_hiding(tmp_path):
         admin_view = await approved.json()
         assert admin_view["target"] == "site"
         assert admin_view["physical_target"] == "site"
+        assert admin_view["grant"]["target"] == "site"
+        assert admin_view["grant"]["physical_target"] == "site"
         owner_view = await client.get(
             f"/v1/data/requests/{rid}", headers=auth("tok-aliasonly")
         )
         owner_body = await owner_view.json()
         assert owner_body["target"] == "site-short"
         assert "physical_target" not in owner_body
+        assert owner_body["grant"]["target"] == "site-short"
+        assert "physical_target" not in owner_body["grant"]
+        owner_list = await client.get(
+            "/v1/data/requests?status=all", headers=auth("tok-aliasonly")
+        )
+        assert owner_list.status == 200
+        owner_items = (await owner_list.json())["items"]
+        owner_item = next(
+            item for item in owner_items if item["request_id"] == rid
+        )
+        assert owner_item["target"] == "site-short"
+        assert "physical_target" not in owner_item
+        assert owner_item["grant"]["target"] == "site-short"
+        assert "physical_target" not in owner_item["grant"]
+        admin_list = await client.get(
+            "/v1/data/requests?status=all&for_client=aliasonly",
+            headers=auth("tok-admin"),
+        )
+        assert admin_list.status == 200
+        admin_item = next(
+            item
+            for item in (await admin_list.json())["items"]
+            if item["request_id"] == rid
+        )
+        assert admin_item["target"] == "site"
+        assert admin_item["physical_target"] == "site"
+        assert admin_item["grant"]["target"] == "site"
+        assert admin_item["grant"]["physical_target"] == "site"
+        pending_alias = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-aliasonly"),
+            json={
+                "target": "site-short",
+                "path": "/project/alias-cancel",
+                "access": "ro",
+                "reason": "alias cancel",
+            },
+        )
+        assert pending_alias.status == 200, await pending_alias.text()
+        pending_alias_id = (await pending_alias.json())["request_id"]
+        cancelled_alias = await client.post(
+            f"/v1/data/requests/{pending_alias_id}/cancel",
+            headers=auth("tok-aliasonly"),
+            json={"reason": "not needed"},
+        )
+        assert cancelled_alias.status == 200, await cancelled_alias.text()
+        cancelled_alias_body = await cancelled_alias.json()
+        assert cancelled_alias_body["target"] == "site-short"
+        assert "physical_target" not in cancelled_alias_body
+        assert cancelled_alias_body["grant"] is None
         grants = await client.get(
             "/v1/data/grants", headers=auth("tok-aliasonly")
         )
