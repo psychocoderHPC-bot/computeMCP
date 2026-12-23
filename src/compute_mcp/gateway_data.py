@@ -413,21 +413,11 @@ def target_protected_source_paths(gw: Any, target: Any) -> list[str]:
         roots.add(storage_root)
     if isinstance(getattr(target, "home_base", None), str):
         roots.add(target.home_base)
-    host_home = (
-        getattr(container, "host_home", None)
-        if container is not None
-        else None
-    )
-    if isinstance(host_home, str) and (
-        host_home == "$HOME"
-        or host_home.startswith("$HOME/")
-        or host_home == "~"
-        or host_home.startswith("~/")
-    ):
-        # Absolute host homes keep the component-boundary check below (which
-        # allows research subdirectories); symbolic homes cannot be expanded
-        # locally and are protected fail-closed like the layout roots.
-        roots.add(host_home)
+    # ``container.host_home`` is deliberately not a protected path root here:
+    # both absolute and resolved symbolic host homes use the equal/ancestor
+    # managed-home check in ``_validate_protected_source`` (which allows
+    # research subdirectories), and unresolved symbolic values fail closed via
+    # ``require_symbolic_host_home`` there.
     try:
         roots.add(resolve_deploy_dir(target))
     except Exception:  # noqa: BLE001
