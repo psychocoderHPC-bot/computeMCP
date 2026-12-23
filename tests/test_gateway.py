@@ -5518,6 +5518,71 @@ async def test_stop_target_cancels_recovery_and_loop_does_not_dial(monkeypatch):
     assert dials == []
 
 
+async def _loss_stop_race_schedules_nothing(monkeypatch, block_phase):
+    gw, target = _non_interactive_tunnel_gateway()
+    runtime = gw.runtimes["hal"]
+    runtime.state = "connected"
+    runtime.tunnel = _FakeTunnel(target, route="hal", local_port=31000)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def gated_disconnect(name):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+
+    async def gated_close_for_target(name, *, reason=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+
+    if block_phase == "disconnect":
+        monkeypatch.setattr(gw.backend, "disconnect", gated_disconnect)
+        monkeypatch.setattr(gw.sessions, "close_for_target", _async_noop_kw)
+    else:
+        monkeypatch.setattr(gw.backend, "disconnect", _async_noop)
+        monkeypatch.setattr(gw.sessions, "close_for_target", gated_close_for_target)
+
+    scheduled = []
+
+    def fake_backoff(name):
+        scheduled.append(name)
+
+        async def _done():
+            return None
+
+        return _done()
+
+    monkeypatch.setattr(gw, "_reconnect_with_backoff", fake_backoff)
+    loss = asyncio.create_task(gw._handle_loss("hal", "tunnel connection closed"))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await gw.stop_target("hal")
+    release.set()
+    await asyncio.wait_for(loss, timeout=2.0)
+    assert scheduled == []
+    assert runtime.recovery_task is None
+    assert runtime.needs_refresh is False
+    assert runtime.recoverable is False
+    assert runtime.state == "disconnected"
+
+
+async def test_handle_loss_stop_race_during_disconnect_schedules_no_recovery(
+    monkeypatch,
+):
+    await _loss_stop_race_schedules_nothing(monkeypatch, "disconnect")
+
+
+async def test_handle_loss_stop_race_during_session_close_schedules_no_recovery(
+    monkeypatch,
+):
+    await _loss_stop_race_schedules_nothing(monkeypatch, "close")
+
+
 async def test_reconnect_skips_dial_when_runtime_replaced(monkeypatch):
     gw, _ = _non_interactive_tunnel_gateway(connect_backoff_initial=0.05)
     dials = []

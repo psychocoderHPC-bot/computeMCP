@@ -8963,7 +8963,21 @@ class Gateway:
             await self._disconnect_jobs_for_target(name)
         await self.sessions.close_for_target(name, reason="tunnel lost")
         if reconnect:
-            self._schedule_recovery(name, runtime)
+            # Stop/removal may have run while the awaits above were in flight.
+            # Re-check under the target lock so a stale loss cannot revive a
+            # target the operator stopped (or a runtime that was replaced).
+            async with self._lock(name):
+                target = self.config.targets.get(name)
+                if (
+                    self.runtimes.get(name) is not runtime
+                    or target is None
+                    or target.interactive_auth
+                    or runtime.state not in ("disconnected", "failed")
+                    or not runtime.needs_refresh
+                    or not runtime.recoverable
+                ):
+                    return
+                self._schedule_recovery(name, runtime)
 
     async def _reconnect_with_backoff(self, name: str) -> None:
         target = self.config.targets.get(name)
