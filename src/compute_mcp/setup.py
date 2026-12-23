@@ -5528,9 +5528,11 @@ def run_bootstrap(
         preset_example_environment=example_environment,
     )
 
+    parent_existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        path.parent.chmod(0o700)
+    if not parent_existed:
+        with contextlib.suppress(OSError):
+            path.parent.chmod(0o700)
     operator_token_path = path.parent / OPERATOR_TOKEN_NAME
     systems_dir = path.parent / SYSTEMS_DIRNAME
     target_paths = [

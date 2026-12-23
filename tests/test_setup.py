@@ -1268,6 +1268,41 @@ def test_bootstrap_force_overwrites(tmp_path):
     assert cfg.targets == {}
 
 
+def test_bootstrap_keeps_existing_parent_directory_mode(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    monkeypatch.chdir(shared)
+    rc = run_bootstrap("config.toml", wizard=_wizard(_bootstrap_answers()))
+    assert rc == 0
+    assert (shared.stat().st_mode & 0o777) == 0o755
+
+
+def test_bootstrap_failure_keeps_existing_parent_directory_mode(tmp_path, monkeypatch):
+    import compute_mcp.setup as setup_module
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    config_path = shared / "config.toml"
+
+    def bad_load(path, token_file=None):
+        raise ConfigError("injected failure")
+
+    monkeypatch.setattr(setup_module, "load_config", bad_load)
+    with pytest.raises(WizardAbort):
+        run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))
+    assert (shared.stat().st_mode & 0o777) == 0o755
+    assert not config_path.exists()
+
+
+def test_bootstrap_creates_new_parent_directory_private(tmp_path):
+    config_path = tmp_path / "new" / "config.toml"
+    rc = run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))
+    assert rc == 0
+    assert (config_path.parent.stat().st_mode & 0o777) == 0o700
+
+
 def test_bootstrap_stores_only_the_hash(tmp_path, capsys):
     config_path = tmp_path / "config.toml"
     run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))
