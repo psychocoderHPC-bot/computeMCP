@@ -610,7 +610,9 @@ def main() -> int:
         "[tokens]",
     ]
     for client_id in CLIENTS:
-        token = secrets.token_urlsafe(32)
+        # Prefix guarantees a leading alphanumeric so every CLI/argv surface
+        # can pass the token safely without argparse option-lookalike parsing.
+        token = "tok_" + secrets.token_urlsafe(32)
         tokens[client_id] = token
         token_lines.append(f"{toml_str(client_id)} = {toml_str(token_hash(token))}")
     atomic_write_private(

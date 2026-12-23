@@ -932,8 +932,9 @@ async def run_gatewayctl(
         ctx.base_url,
         "--client",
         client,
-        "--token",
-        ctx.token(client),
+        # Use the equals form: random URL-safe tokens may start with '-',
+        # which a separate argv token would make argparse mistake for an option.
+        f"--token={ctx.token(client)}",
     ]
     if json_output:
         argv.append("--json")
