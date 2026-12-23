@@ -27,6 +27,7 @@ from .config import ConfigError, container_login_user
 from .data_access import DataAccessError, DataAccessService
 from .data_paths import (
     DataPathError,
+    expand_symbolic_home_path,
     is_under,
     normalize_native_path,
     paths_overlap,
@@ -475,25 +476,143 @@ def _has_forbidden_component(path: str) -> bool:
     return False
 
 
-def _target_host_homes(target: Any) -> list[str]:
+def _host_home_setting(target: Any) -> str | None:
     container = getattr(target, "container", None)
     value = (
         getattr(container, "host_home", None)
         if container is not None
         else None
     )
-    if isinstance(value, str) and value.startswith("/"):
+    return value if isinstance(value, str) and value else None
+
+
+def _is_symbolic_home_value(value: str) -> bool:
+    return (
+        value == "$HOME"
+        or value.startswith("$HOME/")
+        or value == "~"
+        or value.startswith("~/")
+    )
+
+
+def _normalize_account_home(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return normalize_native_path(
+            value, allow_root=False, bind_safe=False
+        )
+    except DataPathError:
+        return None
+
+
+def _runtime_account_home(gw: Any, target: Any) -> str | None:
+    """Return the cached remote route account home for *target*, if known."""
+    if gw is None:
+        return None
+    runtimes = getattr(gw, "runtimes", None)
+    if not isinstance(runtimes, Mapping):
+        return None
+    runtime = runtimes.get(getattr(target, "name", None))
+    if runtime is None:
+        return None
+    for holder in (getattr(runtime, "tunnel", None), runtime):
+        if holder is None:
+            continue
+        normalized = _normalize_account_home(
+            getattr(holder, "account_home", None)
+        )
+        if normalized is not None:
+            return normalized
+    return None
+
+
+def _remember_account_home(
+    gw: Any, target: Any, value: object
+) -> str | None:
+    """Validate and cache the remote route account home from a probe."""
+    normalized = _normalize_account_home(value)
+    if normalized is None:
+        return None
+    runtimes = getattr(gw, "runtimes", None)
+    if isinstance(runtimes, Mapping):
+        runtime = runtimes.get(getattr(target, "name", None))
+        if runtime is not None:
+            for holder in (getattr(runtime, "tunnel", None), runtime):
+                if holder is None:
+                    continue
+                try:
+                    setattr(holder, "account_home", normalized)
+                except Exception:  # noqa: BLE001 - best-effort cache
+                    pass
+    return normalized
+
+
+def _resolved_host_homes(
+    gw: Any,
+    target: Any,
+    *,
+    account_home: str | None = None,
+) -> tuple[list[str], bool]:
+    """Return ``(absolute_host_homes, symbolic_unresolved)`` for *target*.
+
+    Absolute ``container.host_home`` values are normalized directly.  Symbolic
+    ``$HOME``/``~`` values are resolved against the remote route account home
+    (explicit probe metadata, a runtime/tunnel cache, or the route deployment
+    record), never the gateway host environment.  When a symbolic host home
+    cannot be resolved the caller must fail closed.
+    """
+    value = _host_home_setting(target)
+    if value is None:
+        return [], False
+    if value.startswith("/"):
         try:
-            return [normalize_native_path(value, allow_root=False, bind_safe=False)]
+            return [
+                normalize_native_path(
+                    value, allow_root=False, bind_safe=False
+                )
+            ], False
         except DataPathError:
-            return []
-    return []
+            return [], False
+    if not _is_symbolic_home_value(value):
+        return [], False
+    home = _normalize_account_home(account_home)
+    if home is None:
+        home = _runtime_account_home(gw, target)
+    if home is None:
+        return [], True
+    try:
+        resolved = expand_symbolic_home_path(value, home)
+    except DataPathError:
+        return [], True
+    if resolved is None:
+        return [], True
+    return [resolved], False
 
 
-def validate_protected_source(
-    gw: Any, target: Any, path: str, *, original: str | None = None
+def _target_host_homes(
+    target: Any,
+    *,
+    gw: Any = None,
+    account_home: str | None = None,
+) -> list[str]:
+    homes, unresolved = _resolved_host_homes(
+        gw, target, account_home=account_home
+    )
+    if unresolved:
+        return []
+    return homes
+
+
+def _validate_protected_source(
+    gw: Any,
+    target: Any,
+    path: str,
+    *,
+    original: str | None,
+    account_home: str | None,
+    require_symbolic_host_home: bool,
 ) -> str:
-    """Validate normalized source syntax and protected-root separation."""
     try:
         normalized = normalize_native_path(
             path, allow_root=False, bind_safe=True
@@ -501,6 +620,9 @@ def validate_protected_source(
     except DataPathError as exc:
         raise DataAccessError(exc.code, exc.message, 422) from None
     protected = target_protected_source_paths(gw, target)
+    host_homes, unresolved_symbolic = _resolved_host_homes(
+        gw, target, account_home=account_home
+    )
     for candidate in (normalized, original):
         if not isinstance(candidate, str) or not candidate:
             continue
@@ -516,7 +638,14 @@ def validate_protected_source(
                 "source path overlaps a protected credential or control path",
                 422,
             )
-        for host_home in _target_host_homes(target):
+        if require_symbolic_host_home and unresolved_symbolic:
+            raise DataAccessError(
+                "data_source_protected",
+                "source path cannot be proven separate from an unresolved "
+                "symbolic managed home root",
+                422,
+            )
+        for host_home in host_homes:
             # Protect the home root itself and any ancestor that would expose
             # it, while allowing research subdirectories that do not overlap
             # credential/control paths.
@@ -531,6 +660,44 @@ def validate_protected_source(
         except DataPathError as exc:
             raise DataAccessError(exc.code, exc.message, 422) from None
     return normalized
+
+
+def _validate_protected_source_static(
+    gw: Any, target: Any, path: str, *, original: str | None = None
+) -> str:
+    """Pre-probe syntax and absolute/symbolic-suffix protection check."""
+    return _validate_protected_source(
+        gw,
+        target,
+        path,
+        original=original,
+        account_home=None,
+        require_symbolic_host_home=False,
+    )
+
+
+def validate_protected_source(
+    gw: Any,
+    target: Any,
+    path: str,
+    *,
+    original: str | None = None,
+    account_home: str | None = None,
+) -> str:
+    """Validate normalized source syntax and protected-root separation.
+
+    Symbolic ``container.host_home`` roots are resolved with the route account
+    home and checked with the same equal/ancestor rule as absolute roots.  An
+    unresolved symbolic host home fails closed.
+    """
+    return _validate_protected_source(
+        gw,
+        target,
+        path,
+        original=original,
+        account_home=account_home,
+        require_symbolic_host_home=True,
+    )
 
 
 def _managed_container_homes(target: Any) -> list[str]:
@@ -621,8 +788,11 @@ async def probe_source_directory(
             f"already-open route; run 'target-open {target_name}{factor}' first",
             409,
         )
-    # Protected/syntax validation before any remote call.
-    validate_protected_source(gw, target, requested, original=requested)
+    # Protected/syntax validation before any remote call.  Symbolic host-home
+    # resolution completes after the probe reports the route account home.
+    _validate_protected_source_static(
+        gw, target, requested, original=requested
+    )
     transport = gw._slurm_transport()
     probe = getattr(transport, "data_probe", None)
     if not callable(probe):
@@ -731,8 +901,15 @@ async def probe_source_directory(
             "source canonical path could not be resolved",
             422,
         )
+    route_account_home = _remember_account_home(
+        gw, target, record.get("account_home")
+    )
     canonical = validate_protected_source(
-        gw, target, canonical_raw, original=requested
+        gw,
+        target,
+        canonical_raw,
+        original=requested,
+        account_home=route_account_home,
     )
     metadata: dict[str, Any] = {
         "requested_path": requested,
@@ -743,6 +920,8 @@ async def probe_source_directory(
         "verified_on_route": True,
         "verified_at": float(time.time()),
     }
+    if route_account_home is not None:
+        metadata["route_account_home"] = route_account_home
     for key in ("uid", "gid", "mode"):
         value = record.get(key)
         if isinstance(value, (str, int)) and not isinstance(value, bool):
@@ -1192,10 +1371,26 @@ def submit_data_mounts_payload(plan: Any, record: Any) -> dict[str, Any] | None:
     }
 
 
-def other_binds_for_plan(gw: Any, target: Any, plan: Any) -> list[tuple[str, str]]:
+def other_binds_for_plan(
+    gw: Any,
+    target: Any,
+    plan: Any,
+    *,
+    account_home: str | None = None,
+) -> list[tuple[str, str]]:
     """Real container bind sources that must not contradict selected data modes."""
+    host_homes, unresolved_symbolic = _resolved_host_homes(
+        gw, target, account_home=account_home
+    )
+    if unresolved_symbolic:
+        raise DataAccessError(
+            "data_source_protected",
+            "cannot resolve symbolic container.host_home for bind overlap "
+            "checks",
+            422,
+        )
     binds: list[tuple[str, str]] = [
-        (host_home, "rw") for host_home in _target_host_homes(target)
+        (host_home, "rw") for host_home in host_homes
     ]
     principal = getattr(plan, "principal", None)
     kind = getattr(plan, "kind", None)
@@ -1250,7 +1445,10 @@ def other_binds_for_plan(gw: Any, target: Any, plan: Any) -> list[tuple[str, str
 
 
 def other_binds_for_target_approval(
-    gw: Any, target: Any
+    gw: Any,
+    target: Any,
+    *,
+    account_home: str | None = None,
 ) -> list[tuple[str, str]]:
     """Real approval-time home/workspace binds for overlap checks.
 
@@ -1259,7 +1457,16 @@ def other_binds_for_target_approval(
     workspace root read-write.  A read-only data grant overlapping any of those
     sources is contradictory and must be rejected before approval.
     """
-    del gw
+    host_homes, unresolved_symbolic = _resolved_host_homes(
+        gw, target, account_home=account_home
+    )
+    if unresolved_symbolic:
+        raise DataAccessError(
+            "data_source_protected",
+            "cannot resolve symbolic container.host_home for bind overlap "
+            "checks",
+            422,
+        )
     binds: list[tuple[str, str]] = []
     seen: set[str] = set()
 
@@ -1277,7 +1484,7 @@ def other_binds_for_target_approval(
         seen.add(normalized)
         binds.append((normalized, "rw"))
 
-    for host_home in _target_host_homes(target):
+    for host_home in host_homes:
         _add(host_home)
     container = getattr(target, "container", None)
     storage_root = (

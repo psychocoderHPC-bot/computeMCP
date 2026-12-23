@@ -1057,6 +1057,7 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
     assert record["is_directory"] is False
     assert record["is_symlink"] is False
     assert record["canonical_path"] is None
+    assert record["account_home"] is None or record["account_home"].startswith("/")
     assert record["readable"] is False
     assert record["writable"] is False
     assert record["nested_mounts"] is False
@@ -1157,6 +1158,26 @@ def test_data_probe_observes_directory_file_symlink_and_missing(tmp_path):
         )
         assert result["status"] == "rejected"
         assert result["code"] == "invalid_target_path"
+
+
+def test_data_probe_reports_route_account_home(tmp_path, monkeypatch):
+    helper = _helper()
+    account_home = tmp_path / "account-home"
+    account_home.mkdir()
+    monkeypatch.setattr(
+        helper, "_configured_child_home", lambda: str(account_home)
+    )
+    result = _run_helper(
+        {
+            "protocol_version": 1,
+            "request_id": "probe-account-home",
+            "op": "DATA_PROBE",
+            "target_path": str(account_home),
+        }
+    )
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["account_home"] == str(account_home.resolve())
 
 
 def test_parent_chain_trusted_accepts_any_absolute_ancestor(tmp_path):

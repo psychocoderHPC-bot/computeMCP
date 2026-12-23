@@ -15197,7 +15197,9 @@ class Gateway:
                     self, target
                 ),
                 other_binds=gd.other_binds_for_target_approval(
-                    self, target
+                    self,
+                    target,
+                    account_home=metadata.get("route_account_home"),
                 ),
             )
         except DataAccessError as exc:
@@ -15423,7 +15425,9 @@ class Gateway:
                     self, target
                 ),
                 other_binds=gd.other_binds_for_target_approval(
-                    self, target
+                    self,
+                    target,
+                    account_home=metadata.get("route_account_home"),
                 ),
             )
         except DataAccessError as exc:

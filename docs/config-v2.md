@@ -2302,7 +2302,9 @@ resource rights, and resource handles are not bearer credentials. Sources are
 canonical absolute directories verified over an open authenticated route
 (`DATA_PROBE`); `/`, protected state/bundle/image/writable/identity/credential
 paths, whole-home roots/ancestors containing the configured target host home
-(`container.host_home`), and sources containing or under protected
+(`container.host_home`; symbolic `$HOME`/`~` host homes resolve against the
+route account home from `DATA_PROBE` and fail closed when unresolved), and
+sources containing or under protected
 credential/control components are rejected, while research subdirectories
 under a home are valid when they do not expose such credentials or contradict
 a managed home/workspace bind. Final source directories may be owned by

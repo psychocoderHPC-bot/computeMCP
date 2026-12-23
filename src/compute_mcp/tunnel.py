@@ -1367,6 +1367,37 @@ def slurm_ops_helper_argv(
     return bundle_module.slurm_ops_helper_argv(deploy_dir, python=python)
 
 
+def _target_has_symbolic_host_home(target: TargetConfig) -> bool:
+    container = getattr(target, "container", None)
+    value = (
+        getattr(container, "host_home", None)
+        if container is not None
+        else None
+    )
+    return isinstance(value, str) and (
+        value == "$HOME"
+        or value.startswith("$HOME/")
+        or value == "~"
+        or value.startswith("~/")
+    )
+
+
+async def _resolve_route_account_home(
+    connection: asyncssh.SSHClientConnection | None,
+    target: TargetConfig,
+) -> str | None:
+    """Resolve the remote route account home only when a target needs it."""
+    if connection is None or not _target_has_symbolic_host_home(target):
+        return None
+    try:
+        resolved = await bundle_module.resolve_remote_dir(connection, "$HOME")
+    except Exception:  # noqa: BLE001 - callers fail closed when unresolved
+        return None
+    if isinstance(resolved, str) and resolved.startswith("/"):
+        return resolved
+    return None
+
+
 @dataclass
 class JobRouteTunnel:
     """A route connection plus the per-job transport that rides on it.
@@ -1388,6 +1419,7 @@ class JobRouteTunnel:
     provisioned_endpoint: tuple[str, int] | None = None
     deploy_dir: str | None = None
     deployed_manifest: object | None = None
+    account_home: str | None = None
     _forwards: dict[tuple[str, int], RouteTunnel] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1850,6 +1882,7 @@ class TunnelManager:
         direct_jobs = target.job_transport == "direct"
         owns_connection = connection is None
         mux_transport: RouteMuxTransport | None = None
+        account_home: str | None = None
         try:
             if connection is None:
                 if prompter is None and factor is not None:
@@ -1915,6 +1948,9 @@ class TunnelManager:
                             connection, deploy_dir
                         )
                     )
+            account_home = await _resolve_route_account_home(
+                connection, target
+            )
         except BaseException:
             try:
                 if mux_transport is not None:
@@ -1940,6 +1976,7 @@ class TunnelManager:
                 provisioned_endpoint=provisioned,
                 deploy_dir=deploy_dir,
                 deployed_manifest=deployed_manifest,
+                account_home=account_home,
                 _allocate_port=lambda: allocate_loopback_port(
                     self.ssh, self._reserved
                 ),
@@ -1959,6 +1996,7 @@ class TunnelManager:
             provisioned_endpoint=provisioned,
             deploy_dir=deploy_dir,
             deployed_manifest=deployed_manifest,
+            account_home=account_home,
         )
 
     async def _deploy_bundle(

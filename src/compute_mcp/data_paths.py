@@ -207,6 +207,26 @@ def _symbolic_home_parts(value: str) -> tuple[str, ...] | None:
     return parts
 
 
+def expand_symbolic_home_path(value: str, account_home: str) -> str | None:
+    """Resolve a canonical ``$HOME``/``~`` path with an absolute remote home.
+
+    Returns ``None`` when *value* is not a symbolic home path.  *account_home*
+    must be the remote route account home; the gateway host ``$HOME`` is never
+    used.  Invalid or non-absolute inputs raise :class:`DataPathError`.
+    """
+    parts = _symbolic_home_parts(value)
+    if parts is None:
+        return None
+    home_n = normalize_native_path(
+        account_home, allow_root=False, bind_safe=False
+    )
+    if not parts:
+        return home_n
+    return normalize_native_path(
+        home_n + "/" + "/".join(parts), allow_root=False, bind_safe=False
+    )
+
+
 def _symbolic_parts_may_overlap(
     symbolic_parts: tuple[str, ...],
     absolute: str,
@@ -418,6 +438,7 @@ __all__ = [
     "DataPathError",
     "canonical_mount_key",
     "default_protected_destinations",
+    "expand_symbolic_home_path",
     "is_under",
     "normalize_native_path",
     "paths_overlap",

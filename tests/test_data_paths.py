@@ -11,6 +11,7 @@ from compute_mcp.data_paths import (
     DataPathError,
     canonical_mount_key,
     default_protected_destinations,
+    expand_symbolic_home_path,
     is_under,
     normalize_native_path,
     paths_overlap,
@@ -249,6 +250,19 @@ def test_symbolic_protected_root_boundaries_and_trailing_slash() -> None:
             with pytest.raises(DataPathError) as excinfo:
                 validate_destination(path, protected_paths=(protected,))
             assert excinfo.value.code == "mount_path_conflict"
+
+
+def test_expand_symbolic_home_path_uses_remote_account_home() -> None:
+    assert (
+        expand_symbolic_home_path(
+            "$HOME/computemcp-homes/rosi/home", "/home/rosi"
+        )
+        == "/home/rosi/computemcp-homes/rosi/home"
+    )
+    assert expand_symbolic_home_path("~", "/home/rosi") == "/home/rosi"
+    assert expand_symbolic_home_path("/abs/path", "/home/rosi") is None
+    with pytest.raises(DataPathError):
+        expand_symbolic_home_path("$HOME/x", "relative")
 
 
 def test_bare_symbolic_home_protected_root_fails_closed() -> None:

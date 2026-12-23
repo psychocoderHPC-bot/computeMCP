@@ -481,7 +481,9 @@ Revocation and release behavior:
 Approval validates source and destination against protected roots and managed
 homes: `/`, credential/control/state/bundle/image/writable/identity storage,
 whole-home roots/ancestors containing the configured target host home
-(`container.host_home`) and credential/control components are rejected, while
+(`container.host_home`) and credential/control components are rejected, with
+symbolic `$HOME`/`~` host homes resolved against the route account home from
+`DATA_PROBE` (fail closed when unresolved), while
 research subdirectories under a home are valid
 when they do not expose protected credentials or contradict a read-write
 home/workspace bind (`ro` over a `rw` bind is rejected). Protected container

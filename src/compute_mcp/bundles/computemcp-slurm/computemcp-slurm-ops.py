@@ -2478,6 +2478,42 @@ def _configured_child_home():
     return None
 
 
+def _route_account_home():
+    """Return the physical home directory of the route account, or None.
+
+    ``DATA_PROBE`` reports this so the gateway can resolve symbolic
+    ``container.host_home`` spellings against the remote route account home
+    instead of expanding the gateway process environment's ``$HOME``.
+    """
+    home = _configured_child_home()
+    if not isinstance(home, str):
+        return None
+    try:
+        resolved = os.path.realpath(home)
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(resolved, str)
+        or not resolved.startswith("/")
+        or resolved == "/"
+        or resolved.endswith("/")
+        or "//" in resolved
+        or any(
+            part in ("", ".", "..")
+            for part in resolved.split("/")[1:]
+        )
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resolved)
+    ):
+        return None
+    try:
+        encoded = resolved.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > 1024:
+        return None
+    return resolved
+
+
 def build_clean_environment():
     """Return the fixed child environment allowlist.
 
@@ -5611,6 +5647,7 @@ def handle_data_probe(obj):
         "is_directory": False,
         "is_symlink": False,
         "canonical_path": None,
+        "account_home": _route_account_home(),
         "readable": False,
         "writable": False,
         "parent_chain_trusted": False,

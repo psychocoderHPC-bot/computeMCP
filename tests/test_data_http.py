@@ -120,6 +120,7 @@ class DataFakeTransport:
             "is_directory": True,
             "is_symlink": False,
             "canonical_path": path,
+            "account_home": "/home/rosi",
             "readable": True,
             "writable": True,
             "parent_chain_trusted": self.default_parent_trusted,
@@ -2294,6 +2295,204 @@ async def test_symbolic_host_home_rejects_ancestor_with_disjoint_deploy(tmp_path
             assert denied.status == 422, (bad_source, await denied.text())
             assert (await denied.json())["code"] == "data_source_protected"
             assert len(transport.probe_calls) == probes_before
+
+        # With the remote route account home resolved to /home/rosi, the
+        # absolute host_home is /home/rosi/computemcp-homes/rosi/home.  Both
+        # the whole home and its ancestor are rejected at approval and grant.
+        for bad_source in ("/home", "/home/rosi"):
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": bad_source,
+                    "access": "ro",
+                    "reason": "need",
+                },
+            )
+            bad_id = (await created.json())["request_id"]
+            denied = await client.post(
+                f"/v1/data/requests/{bad_id}/approve",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert denied.status == 422, (bad_source, await denied.text())
+            assert (await denied.json())["code"] == "data_source_protected"
+            denied_grant = await client.post(
+                "/v1/data/grants",
+                headers=auth("tok-admin"),
+                json={
+                    "target": "site",
+                    "for_client": "alice",
+                    "path": bad_source,
+                    "access": "rw",
+                },
+            )
+            assert denied_grant.status == 422, (
+                bad_source,
+                await denied_grant.text(),
+            )
+            assert (await denied_grant.json())["code"] == (
+                "data_source_protected"
+            )
+
+        # A research subdirectory under the home remains valid when it does
+        # not overlap credentials/control paths or the host_home bind.
+        created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": "/home/rosi/project",
+                "access": "ro",
+                "reason": "need",
+            },
+        )
+        assert created.status == 200, await created.text()
+        allowed_id = (await created.json())["request_id"]
+        approved = await client.post(
+            f"/v1/data/requests/{allowed_id}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert approved.status == 200, await approved.text()
+        granted = await admin_grant(
+            transport,
+            client,
+            path="/home/rosi/project",
+            access="ro",
+        )
+        assert granted["native_path"] == "/home/rosi/project"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_symbolic_host_home_fails_closed_without_route_account_home(
+    tmp_path,
+):
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        transport.probe_responses["/project/input"] = {
+            **transport.default_probe("/project/input"),
+            "account_home": None,
+        }
+        created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": "/project/input",
+                "access": "ro",
+                "reason": "need",
+            },
+        )
+        rid = (await created.json())["request_id"]
+        denied = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert denied.status == 422, await denied.text()
+        assert (await denied.json())["code"] == "data_source_protected"
+        denied_grant = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "alice",
+                "path": "/project/input",
+                "access": "ro",
+            },
+        )
+        assert denied_grant.status == 422, await denied_grant.text()
+        assert (await denied_grant.json())["code"] == "data_source_protected"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_symbolic_host_home_activation_and_other_binds_use_route_home(
+    tmp_path,
+):
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.data_access import DataAccessError
+
+    raw = make_raw(tmp_path)
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = "/scratch/operator/bundle"
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp-homes/rosi/home"
+    )
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        gw.runtimes["site"].tunnel.deploy_dir = "/scratch/operator/bundle"
+        gw.runtimes["site"].tunnel.account_home = "/home/rosi"
+        target = gw.config.targets["site"]
+        approval_binds = gd.other_binds_for_target_approval(gw, target)
+        assert (
+            "/home/rosi/computemcp-homes/rosi/home",
+            "rw",
+        ) in approval_binds
+        plan = SimpleNamespace(
+            principal="alice",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            workspace_scope=None,
+            workspace_mode=None,
+        )
+        plan_binds = gd.other_binds_for_plan(gw, target, plan)
+        assert ("/home/rosi/computemcp-homes/rosi/home", "rw") in plan_binds
+
+        # Without a resolved route home the bind check fails closed.
+        gw.runtimes["site"].tunnel.account_home = None
+        with pytest.raises(DataAccessError) as excinfo:
+            gd.other_binds_for_target_approval(gw, target)
+        assert excinfo.value.code == "data_source_protected"
+        gw.runtimes["site"].tunnel.account_home = "/home/rosi"
+
+        # A legacy grant exposing the whole home bypasses approval protection
+        # only in this direct service setup; activation must still reject it.
+        service = gw._data_access()
+        legacy = service.create_grant(
+            actor="admin",
+            target="site",
+            path="/home/rosi",
+            client="alice",
+            access="rw",
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "act-symbolic-home",
+                "data_handles": [legacy.resource_id],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "symbolic-home-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert denied[0]["reason_code"] == "data_source_protected"
+        assert transport.activate_calls[-1].allowed is False
+        assert transport.activate_calls[-1].reason_code == "data_source_protected"
+        assert gw.job_store.load_record(job_id).data_activated_at is None
     finally:
         await close_gateway(gw, client)
 

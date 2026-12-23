@@ -92,8 +92,9 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   target or environment access. Sources must be canonical absolute
   directories verified over an open authenticated route; `/`, protected
   control/state/identity/credential paths, whole-home roots/ancestors
-  containing the configured target host home and sources exposing protected
-  credentials are rejected, while research
+  containing the configured target host home (symbolic host homes resolve on
+  the authenticated route and fail closed when unresolved) and sources exposing
+  protected credentials are rejected, while research
   subdirectories under a home are valid when they do not expose protected
   credentials or contradict a managed home/workspace bind; final source
   directories may be owned by another user and reached through permissive or

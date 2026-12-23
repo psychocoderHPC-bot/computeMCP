@@ -2075,8 +2075,11 @@ roots are rejected (`data_source_protected`): system/control trees `/etc`,
 paths; target client keys/known_hosts; container storage root, home base,
 workspaces and environment/image/writable/bundle deploy storage. Whole-home
 grant roots and ancestors containing the configured target host home
-(`container.host_home`) are rejected; a research subdirectory beneath a home is
-valid when it does not expose protected credentials or control paths. Path components matching
+(`container.host_home`) are rejected; symbolic `$HOME`/`~` host homes are
+resolved against the route account home reported by the authenticated
+`DATA_PROBE` operation (never the gateway host `$HOME`) and fail closed when
+unresolved; a research subdirectory beneath a home is valid when it does not
+expose protected credentials or control paths. Path components matching
 credential/control names (for example `.ssh`, `.gnupg`, `.aws`, `.azure`,
 `.kube`, `.docker`, `.netrc`, `.git-credentials`, `known_hosts`,
 `authorized_keys`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`,
