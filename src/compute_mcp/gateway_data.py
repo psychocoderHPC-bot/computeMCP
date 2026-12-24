@@ -347,6 +347,18 @@ def project_request_view(
     # Expose physical target only to administrators.
     if admin:
         out["physical_target"] = record.target
+    else:
+        out.pop("physical_target", None)
+    nested = out.get("grant")
+    if isinstance(nested, dict):
+        out["grant"] = project_grant_view(
+            gw,
+            client,
+            nested,
+            None,
+            selector_hint=record.requested_selector,
+            admin=admin,
+        )
     return out
 
 
@@ -373,6 +385,18 @@ def project_grant_view(
         )
         if admin:
             out["physical_target"] = physical
+        else:
+            out.pop("physical_target", None)
+    nested = out.get("grant")
+    if isinstance(nested, dict):
+        out["grant"] = project_grant_view(
+            gw,
+            client,
+            nested,
+            None,
+            selector_hint=selector_hint,
+            admin=admin,
+        )
     return out
 
 

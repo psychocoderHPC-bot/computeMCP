@@ -14971,18 +14971,33 @@ class Gateway:
         *,
         selector_hint: str | None = None,
     ) -> dict[str, Any]:
+        hint = selector_hint
+        if hint is None and isinstance(item.get("requested_selector"), str):
+            hint = item.get("requested_selector")
         physical = item.get("target")
         if isinstance(physical, str) and physical:
             projected = gd.project_target_selector(
                 self,
                 client,
                 physical,
-                selector_hint=selector_hint,
+                selector_hint=hint,
                 admin=client.is_admin,
             )
             item["target"] = projected
             if client.is_admin:
                 item["physical_target"] = physical
+            else:
+                item.pop("physical_target", None)
+        nested = item.get("grant")
+        if isinstance(nested, dict):
+            item["grant"] = gd.project_grant_view(
+                self,
+                client,
+                nested,
+                None,
+                selector_hint=hint,
+                admin=client.is_admin,
+            )
         return item
 
     @staticmethod
