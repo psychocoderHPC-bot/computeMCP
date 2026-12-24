@@ -3901,12 +3901,16 @@ def _validate_environment_effective(
     requested_root_mode: str | None = None,
     error_cls: type[Exception] = PlanInvalid,
 ) -> tuple[str, str]:
+    origins = environment.defaults_origin
     if target.container is not None and target.container.runtime != "apptainer":
         if (
             environment.root_mode is not None
             or environment.clean_image is not None
             or environment.image_digest is not None
-            or environment.build_location != "login"
+            or (
+                origins.get("build_location") in ("local", "recipe")
+                and environment.build_location != "login"
+            )
             or environment.sandbox
         ):
             raise error_cls(
@@ -3934,7 +3938,6 @@ def _validate_environment_effective(
     )
     if effective_root not in ROOT_MODES:
         raise error_cls("root_mode is not valid")
-    origins = environment.defaults_origin
     if effective_root == "clean":
         if environment.clean_image is None or environment.image_digest is None:
             raise error_cls(
