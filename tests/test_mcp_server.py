@@ -45,14 +45,26 @@ class FakeGatewayClient:
         self.files = {}
         self.uploaded = []
 
-    async def request(self, method, path, params=None, json=None):
+    async def request(self, method, path, params=None, json=None, timeout=None):
         if path == "/v1/files/stat":
             p = params["path"]
             if p in self.dirs:
                 return {"path": p, "type": "directory"}
             if p in self.files:
                 return {"path": p, "type": "file", "size": len(self.files[p])}
-            raise RuntimeError("not found")
+            import json as json_module
+
+            from compute_mcp.mcp_server import GatewayRequestError
+
+            raise GatewayRequestError(
+                method,
+                path,
+                404,
+                json_module.dumps({
+                    "code": "not_found",
+                    "message": "remote path not found",
+                }),
+            )
         if path == "/v1/files/mkdir":
             self.dirs.add(json["path"])
             return {"path": json["path"], "created": True}
@@ -123,6 +135,161 @@ async def test_upload_tree_skip_existing(tmp_path):
     assert report["uploaded"] == 1 and report["skipped"] == 1
     assert client.files["/remote/dst/a.txt"] == b"old"  # untouched
     assert client.files["/remote/dst/b.txt"] == b"B"
+
+
+async def test_upload_tree_overwrite_false_refuses_existing(tmp_path):
+    from compute_mcp.mcp_server import _upload_tree
+
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.txt").write_text("new")
+    (root / "b.txt").write_text("B")
+
+    client = FakeGatewayClient()
+    client.files["/remote/dst/a.txt"] = b"old"
+    report = await _upload_tree(
+        client, "hal", str(root), "/remote/dst",
+        append=False, parents=True, overwrite=False, skip_existing=False,
+        max_files=0, include=[], exclude=[],
+    )
+    assert report["uploaded"] == 1
+    assert report["skipped"] == 0
+    assert [entry["path"] for entry in report["failed"]] == ["a.txt"]
+    assert client.files["/remote/dst/a.txt"] == b"old"
+    assert client.files["/remote/dst/b.txt"] == b"B"
+
+
+async def test_upload_tree_overwrite_false_skip_existing_still_skips(tmp_path):
+    from compute_mcp.mcp_server import _upload_tree
+
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.txt").write_text("new")
+    (root / "b.txt").write_text("B")
+
+    client = FakeGatewayClient()
+    client.files["/remote/dst/a.txt"] = b"old"
+    report = await _upload_tree(
+        client, "hal", str(root), "/remote/dst",
+        append=False, parents=True, overwrite=False, skip_existing=True,
+        max_files=0, include=[], exclude=[],
+    )
+    assert report["uploaded"] == 1
+    assert report["skipped"] == 1
+    assert report["failed"] == []
+    assert client.files["/remote/dst/a.txt"] == b"old"
+    assert client.files["/remote/dst/b.txt"] == b"B"
+
+
+async def test_upload_tree_default_overwrite_replaces_existing(tmp_path):
+    from compute_mcp.mcp_server import _upload_tree
+
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.txt").write_text("new")
+
+    client = FakeGatewayClient()
+    client.files["/remote/dst/a.txt"] = b"old"
+    report = await _upload_tree(
+        client, "hal", str(root), "/remote/dst",
+        append=False, parents=True, overwrite=True, skip_existing=False,
+        max_files=0, include=[], exclude=[],
+    )
+    assert report["uploaded"] == 1
+    assert report["failed"] == []
+    assert client.files["/remote/dst/a.txt"] == b"new"
+
+
+@pytest.mark.parametrize(
+    ("status", "text", "code"),
+    [
+        (403, json.dumps({"code": "operation_denied", "message": "forbidden"}), "operation_denied"),
+        (502, "bad gateway", "http_502"),
+        (404, "job not found or not accessible", "http_404"),
+    ],
+)
+async def test_upload_tree_stat_error_is_not_missing(
+    tmp_path, status, text, code
+):
+    from compute_mcp.mcp_server import GatewayRequestError, GatewayToolError, _upload_tree
+
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.txt").write_text("new")
+
+    class StatFailingClient(FakeGatewayClient):
+        async def request(
+            self, method, path, params=None, json=None, timeout=None
+        ):
+            if path == "/v1/files/stat" and params["path"] == "/remote/a.txt":
+                raise GatewayRequestError(method, path, status, text)
+            return await super().request(
+                method, path, params=params, json=json, timeout=timeout
+            )
+
+    client = StatFailingClient()
+    client.files["/remote/a.txt"] = b"old"
+    with pytest.raises(GatewayToolError) as excinfo:
+        await _upload_tree(
+            client, "hal", str(root), "/remote",
+            append=False, parents=True, overwrite=False, skip_existing=False,
+            max_files=0, include=[], exclude=[],
+        )
+    assert excinfo.value.code == code
+    assert client.uploaded == []
+    assert client.files["/remote/a.txt"] == b"old"
+
+
+async def test_file_upload_recursive_refuses_existing_via_tool(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "a.txt").write_text("new")
+    (root / "b.txt").write_text("B")
+
+    client = FakeGatewayClient()
+    client.files["/remote/dst/a.txt"] = b"old"
+    server = build_server(client)
+    result = await server.call_tool(
+        "computeMCP_file_upload",
+        {
+            "target": "hal",
+            "local_path": str(root),
+            "remote_path": "/remote/dst",
+            "recursive": True,
+            "parents": True,
+        },
+    )
+    report = _content(result)
+    assert report["uploaded"] == 1
+    assert [entry["path"] for entry in report["failed"]] == ["a.txt"]
+    assert client.files["/remote/dst/a.txt"] == b"old"
+    assert client.files["/remote/dst/b.txt"] == b"B"
+
+
+async def test_file_upload_recursive_rejects_append(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "a.txt").write_text("new")
+
+    client = FakeGatewayClient()
+    server = build_server(client)
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_upload",
+            {
+                "target": "hal",
+                "local_path": str(root),
+                "remote_path": "/remote/dst",
+                "recursive": True,
+                "append": True,
+            },
+        )
+    assert "invalid_request" in str(excinfo.value)
+    assert client.uploaded == []
 
 
 async def test_download_tree_recursive(tmp_path):
@@ -778,10 +945,10 @@ async def test_upload_tree_forwards_job_id(tmp_path):
     seen = []
 
     class Client(FakeGatewayClient):
-        async def request(self, method, path, params=None, json=None):
+        async def request(self, method, path, params=None, json=None, timeout=None):
             seen.append(("request", params))
             return await super().request(
-                method, path, params=params, json=json
+                method, path, params=params, json=json, timeout=timeout
             )
 
         async def upload(self, target, remote_path, data, length,
