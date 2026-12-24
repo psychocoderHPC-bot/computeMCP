@@ -9373,6 +9373,13 @@ class JobManager:
         )
         return update.record
 
+    async def _account_quota(self, record: JobRecord) -> None:
+        """Apply quota accounting for a terminal or state-changing result."""
+        if record.state == TERMINAL:
+            await self.quota.release(record.job_id, definitive=True)
+        else:
+            await self.quota.mark(record.job_id, record.state)
+
     async def _reconcile_conflict_ids(self, record: JobRecord) -> JobRecord:
         """Verify every unresolved scheduler id of a conflict record.
 
@@ -9597,15 +9604,10 @@ class JobManager:
             now=when,
         )
         updated = update.record
-        if update.applied:
-            if updated.state == STOPPING:
-                updated = await self._cancel_unresolved_scheduler_ids(
-                    updated.job_id, updated
-                )
-            if updated.state == TERMINAL:
-                await self.quota.release(updated.job_id, definitive=True)
-            else:
-                await self.quota.mark(updated.job_id, updated.state)
+        if update.applied and updated.state == STOPPING:
+            updated = await self._cancel_unresolved_scheduler_ids(
+                updated.job_id, updated
+            )
         return updated
 
     # -- observation --------------------------------------------------------
@@ -9617,6 +9619,7 @@ class JobManager:
         if loaded.state == TERMINAL:
             reopened = self._reopen_terminal_from_late_ack(loaded)
             if reopened.state == TERMINAL:
+                await self._account_quota(reopened)
                 return reopened
             loaded = reopened
             await self.quota.mark(loaded.job_id, loaded.state)
@@ -9625,11 +9628,15 @@ class JobManager:
         ) or loaded.uncertainty_code == "scheduler_id_conflict":
             loaded = self._merge_conflict_ids_from_evidence(loaded)
         if not loaded.slurm_job_id:
+            await self._account_quota(loaded)
             return loaded
         if _record_has_conflict_ids(loaded):
-            return await self._reconcile_conflict_ids(loaded)
-        observation = await self._query_scheduler(loaded)
-        return await self._apply_scheduler_state(loaded, observation)
+            result = await self._reconcile_conflict_ids(loaded)
+        else:
+            observation = await self._query_scheduler(loaded)
+            result = await self._apply_scheduler_state(loaded, observation)
+        await self._account_quota(result)
+        return result
 
     async def _apply_scheduler_state(
         self, record: JobRecord, scheduler_state: Any
@@ -9658,8 +9665,6 @@ class JobManager:
                 mutate=metadata_mutate,
                 now=when,
             )
-            if update.applied:
-                await self.quota.mark(update.record.job_id, update.record.state)
             return update.record
 
         def mutate(current: JobRecord) -> JobRecord | None:
@@ -9797,11 +9802,6 @@ class JobManager:
             mutate=mutate,
             now=when,
         )
-        if update.applied:
-            if update.record.state == TERMINAL:
-                await self.quota.release(update.record.job_id, definitive=True)
-            else:
-                await self.quota.mark(update.record.job_id, update.record.state)
         return update.record
 
     @staticmethod
@@ -10185,6 +10185,7 @@ class JobManager:
             record = self._merge_conflict_ids_from_evidence(record)
         if _record_has_conflict_ids(record):
             updated = await self._reconcile_conflict_ids(record)
+            await self._account_quota(updated)
             if updated.state == TERMINAL:
                 report.terminal += 1
             elif updated.state in (
@@ -10199,11 +10200,12 @@ class JobManager:
         observation = await self._query_scheduler(record)
         if scheduler_observation_state(observation) is None:
             record = await self._apply_scheduler_state(record, observation)
-            await self.quota.mark(record.job_id, record.state)
+            await self._account_quota(record)
             report.uncertain += 1
             return
 
         record = await self._apply_scheduler_state(record, observation)
+        await self._account_quota(record)
         if record.state == TERMINAL:
             report.terminal += 1
         else:

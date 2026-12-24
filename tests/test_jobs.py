@@ -1403,6 +1403,62 @@ def test_conflicting_late_ack_on_terminal_record_reopens_charged_conflict(
     assert manager.quota.counted("agent", "hal") == 0
 
 
+@pytest.mark.asyncio
+async def test_poll_conflict_resolution_releases_terminal_quota(tmp_path):
+    manager, scheduler, store, quota = make_manager(tmp_path)
+    submitted = await manager.submit(request("conflict-poll-quota"))
+    job_id = submitted.job_id
+    primary = submitted.slurm_job_id
+    assert primary is not None
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=11.0)
+    assert conflict.uncertainty_code == "scheduler_id_conflict"
+    assert conflict.charged is True
+    assert quota.counted("agent", "hal") == 1
+
+    scheduler.set_state(primary, "COMPLETED")
+    scheduler.set_state("9999", "COMPLETED")
+    finished = await manager.poll(job_id)
+    assert finished.state == jobs.TERMINAL
+    assert finished.charged is False
+    assert quota.counted("agent", "hal") == 0
+
+
+@pytest.mark.asyncio
+async def test_poll_terminal_fast_path_releases_stale_quota_charge(tmp_path):
+    manager, scheduler, store, quota = make_manager(tmp_path)
+    submitted = await manager.submit(request("conflict-terminal-quota"))
+    job_id = submitted.job_id
+    primary = submitted.slurm_job_id
+    assert primary is not None
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=11.0)
+    assert conflict.uncertainty_code == "scheduler_id_conflict"
+
+    first = store.record_terminal(
+        job_id,
+        "scheduler_completed",
+        scheduler_state="COMPLETED",
+        slurm_job_id=primary,
+        now=12.0,
+    )
+    assert first.state != jobs.TERMINAL
+    terminal = store.record_terminal(
+        job_id,
+        "scheduler_completed",
+        scheduler_state="COMPLETED",
+        slurm_job_id="9999",
+        now=13.0,
+    )
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    # The durable terminal write happened without the poll-side release.
+    assert quota.counted("agent", "hal") == 1
+
+    polled = await manager.poll(job_id)
+    assert polled.state == jobs.TERMINAL
+    assert polled.charged is False
+    assert quota.counted("agent", "hal") == 0
+
+
 def test_record_rejection_releases_once_and_retains_terminal_evidence(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
