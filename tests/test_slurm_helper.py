@@ -1047,6 +1047,46 @@ def test_inspect_truncation_and_huge_stderr_are_bounded(scheduler):
     assert result["records"] == []
 
 
+def test_inspect_json_expansion_returns_typed_truncated_within_mux_cap(
+    scheduler,
+):
+    sinfo_rows = "".join(
+        "gpu-node%04d|gpu-long|up|01:00:00|1600|idle|96|256000|"
+        "gpu:a100:4|gpu,volta\n" % index
+        for index in range(1600)
+    )
+    scheduler.set_behavior("sinfo", stdout=sinfo_rows)
+    for requested in (262144, 1048576):
+        proc, result = scheduler.call(
+            inspect_request(
+                "partitions", max_output_bytes=requested, timeout_s=5
+            )
+        )
+        assert len(proc.stdout) <= 256 * 1024
+        assert result["status"] == "truncated"
+        assert result["code"] == "output_truncated"
+        assert result["records"] == []
+        assert result["parser_version"] == "sinfo-delimited-v2"
+        assert result["remote_cost"] == 1
+
+    squeue_rows = "".join(
+        "%d\x1fRUNNING\x1fgpu-long\x1fjob-%d\x1f%s\x1f24\x1f1\x1f"
+        "0:01\x1fNone\x1fnode%d\x1fN/A\x1f\n"
+        % (100000 + index, index, USER, index)
+        for index in range(1600)
+    )
+    scheduler.set_behavior("squeue", stdout=squeue_rows)
+    proc, result = scheduler.call(
+        inspect_request("jobs", max_output_bytes=1048576, timeout_s=5)
+    )
+    assert len(proc.stdout) <= 256 * 1024
+    assert result["status"] == "truncated"
+    assert result["code"] == "output_truncated"
+    assert result["records"] == []
+    assert result["parser_version"] == "squeue-delimited-v4"
+    assert result["remote_cost"] == 1
+
+
 def test_inspect_timeout_kills_process_group(scheduler, tmp_path):
     child_pid_file = tmp_path / "child.pid"
     scheduler.set_behavior(
