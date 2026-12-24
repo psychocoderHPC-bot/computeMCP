@@ -3394,6 +3394,99 @@ def test_presets_setup_renderer_rejects_v1_malformed_and_unsupported_inputs_v2_o
         render_v2_access_block("alpaka", {"rosi": {"presets": {}}})
 
 
+def test_presets_setup_renderer_rejects_grants_without_definitions(tmp_path):
+    base = _preset_render_base(tmp_path)
+    common = dict(
+        **base,
+        client_targets=(),
+        config_version=2,
+        client_access={"rosi": {"max-jobs": 2}},
+    )
+    for grants in (
+        {"alpaka": {"rosi-short": {"max-jobs": 1}}},
+        {"rosi-short": {"max-jobs": 1}},
+    ):
+        with pytest.raises(ConfigError, match="references unknown preset alias"):
+            render_gateway_config(**common, client_presets=grants)
+    # Omitted definitions with omitted or empty grants stay unchanged.
+    plain = render_gateway_config(**common)
+    assert render_gateway_config(**common, client_presets={}) == plain
+    assert render_gateway_config(
+        **common, preset_definitions={}, client_presets={}
+    ) == plain
+
+
+def test_presets_setup_renderer_accepts_include_only_alias_via_known_aliases(tmp_path):
+    work = tmp_path / "include-presets"
+    work.mkdir()
+    tokens = work / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n'
+    )
+    target_path = write_target_file(work, _full_target(), config_version=2)
+    target_path.write_text(
+        target_path.read_text()
+        + '\n[presets.foo]\n'
+        'target = "rosi"\n'
+        'queue = "gpu-v100"\n'
+        'environment = "development"\n'
+        'allocation.nodes = 1\n'
+        'allocation.gpus-per-node = 1\n'
+        'slurm.sbatch.time = "00:20:00"\n'
+    )
+    common = dict(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+        client_access={
+            "rosi": {
+                "max-jobs": 2,
+                "queues": {
+                    "gpu-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        client_presets={"alpaka": {"foo": {"max-jobs": 1}}},
+    )
+    with pytest.raises(ConfigError, match="references unknown preset alias"):
+        render_gateway_config(**common)
+    main_text = render_gateway_config(
+        **common, included_preset_aliases=("foo",)
+    )
+    assert "\n[presets" not in main_text
+    assert "[clients.alpaka.presets.foo]" in main_text
+    config_path = work / "config.toml"
+    config_path.write_text(main_text)
+    loaded = load_config(config_path)
+    assert set(loaded.preset_definitions) == {"foo"}
+    assert loaded.clients["alpaka"].preset_grants["foo"].max_jobs == 1
+    # Rendering the same alias and also declaring it in an include duplicates.
+    with pytest.raises(ConfigError, match="duplicate preset alias"):
+        render_gateway_config(
+            **common,
+            preset_definitions={
+                "foo": {
+                    "target": "rosi",
+                    "queue": "gpu-v100",
+                    "environment": "development",
+                    "allocation": {"nodes": 1, "gpus-per-node": 1},
+                    "slurm": {"sbatch": {"time": "00:20:00"}},
+                }
+            },
+            included_preset_aliases=("foo",),
+        )
+
+
 def test_presets_bootstrap_never_creates_aliases(tmp_path):
     config_path = tmp_path / "config.toml"
     rc = run_bootstrap(
