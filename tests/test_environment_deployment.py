@@ -1249,6 +1249,64 @@ def test_v2_docker_start_and_update_validate_manifest_before_mutation(tmp_path):
         assert commands == ["docker info"], (action, commands)
 
 
+def test_v2_docker_missing_manifest_fails_closed_before_docker_mutation(tmp_path):
+    """A missing v2 Docker manifest must block start/update/run/shell/fingerprint."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="docker-manifest-missing"
+    )
+    settings = dict(settings)
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    layout, _payload = _write_manifest_for_settings(
+        tmp_path, target, plan, settings, client="alpaka", kind="private"
+    )
+    host_home = Path(layout.private_home)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    manifest = Path(layout.manifest_path)
+    manifest.unlink()
+    log = tmp_path / "docker.log"
+    _write_tool(
+        tools["bindir"] / "docker",
+        "#!/usr/bin/env bash\n"
+        f"printf 'docker %s\\n' \"$*\" >> {log}\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
+    for action in ("start", "update", "run", "shell", "fingerprint"):
+        log.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), action],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert result.returncode != 0, (action, result.returncode, result.stderr)
+        assert "manifest missing" in result.stderr.lower(), (
+            action,
+            result.stderr,
+        )
+        commands = log.read_text().splitlines() if log.exists() else []
+        assert commands == ["docker info"], (action, commands)
+        assert not manifest.exists(), (action, "created missing manifest")
+    # Fresh configuration still initializes the deployment manifest.
+    configured = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert configured.returncode == 0, configured.stderr
+    assert manifest.is_file()
+
+
 @pytest.mark.parametrize(
     ("field", "message"),
     [
