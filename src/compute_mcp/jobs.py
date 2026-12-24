@@ -7939,19 +7939,22 @@ def _submission_is_unsent(submission: Mapping[str, Any] | None) -> bool:
 
     Managed intents are persisted as ``status=intent``/``dispatch_state=reserved``.
     Only :meth:`JobStore.authorize_dispatch` advances the marker to
-    ``submitting`` before any scheduler I/O, so a reserved (or already aborted)
-    submission can be released safely without a scheduler lookup.  Legacy
-    records carry no dispatch marker and are never classified as proven unsent.
+    ``submitting`` before any scheduler I/O, so a reserved submission can be
+    released safely without a scheduler lookup.  An aborted marker is written
+    only by unwind paths that prove ``scheduler.submit`` was never reached, so
+    it remains authoritative even when ``authorized_at`` was already persisted.
+    Legacy records carry no dispatch marker and are never classified as proven
+    unsent.
     """
     if not isinstance(submission, Mapping):
         return False
-    if submission.get("authorized_at") is not None:
-        return False
     status = submission.get("status")
     dispatch_state = submission.get("dispatch_state")
-    if dispatch_state == "reserved" and status == "intent":
-        return True
     if dispatch_state == "aborted" and status in ("aborted", "intent"):
+        return True
+    if submission.get("authorized_at") is not None:
+        return False
+    if dispatch_state == "reserved" and status == "intent":
         return True
     return False
 
