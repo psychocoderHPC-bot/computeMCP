@@ -837,7 +837,12 @@ connect_command_mode = "on_failure"
 
 It inspects `COMPUTEMCP_CONTAINER_NAME` (default `computeMCP-container`),
 starts it if the runtime is not running, and waits for it to reach
-`running`. Supports both Docker and Podman. Full source:
+`running`. Supports both Docker and Podman. When both CLIs are installed it
+probes them with `container inspect` and selects the first runtime that knows
+the container, so an unreachable Docker daemon or missing socket permission
+falls back to Podman. Set `COMPUTEMCP_CONTAINER_RUNTIME` to `docker` or
+`podman` to restrict selection to that runtime; any other value is an error.
+Full source:
 [`scripts/ensure-container.sh`](../scripts/ensure-container.sh).
 
 To install it on a remote host today:
