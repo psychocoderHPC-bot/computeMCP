@@ -748,25 +748,192 @@ async def test_run_timeout_maps_to_ssherror_without_result():
     class HangingConn:
         def __init__(self) -> None:
             self.cancelled = False
+            self.create_calls = 0
+            self.release = asyncio.Event()
+            self.process = _CollectProcess(exit_status=None)
 
-        async def run(self, *args, **kwargs):
+        async def create_process(self, *args, **kwargs):
+            self.create_calls += 1
             try:
-                await asyncio.Event().wait()
+                await self.release.wait()
             except asyncio.CancelledError:
                 self.cancelled = True
                 raise
+            return self.process
 
     conn = HangingConn()
     started = time.monotonic()
     with pytest.raises(SSHError) as excinfo:
         await SSHBackend().run(conn, "true", timeout=0.01)
     assert "remote command timed out" in str(excinfo.value)
-    assert conn.cancelled is True
+    assert conn.cancelled is False
     assert time.monotonic() - started < 1.0
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert conn.process.calls.count("kill") == 1
+    assert conn.process.calls.count("close") == 1
 
     zero = HangingConn()
     with pytest.raises(SSHError, match="remote command timed out"):
         await SSHBackend().run(zero, "true", timeout=0)
+    assert zero.create_calls == 0
+    assert zero.cancelled is False
+
+
+async def test_run_collects_output_and_feeds_stdin_via_create_process():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    process = _CollectProcess(
+        stdout_chunks=[b"out", b"put"],
+        stderr_chunks=[b"err"],
+        exit_status=7,
+    )
+    conn = _RunCommandConn(process)
+    result = await SSHBackend().run(
+        conn, "cmd", env={"A": "b"}, stdin="input", timeout=1.0
+    )
+
+    assert result.stdout == b"output"
+    assert result.stderr == b"err"
+    assert result.exit_status == 7
+    assert result.command == "cmd"
+    assert bytes(process.stdin.written) == b"input"
+    assert process.stdin.eof is True
+    command, kwargs = conn.calls[0]
+    assert command == "export A=b; cmd"
+    assert kwargs["encoding"] is None
+    assert kwargs["request_pty"] is False
+    assert kwargs["stdin"] is asyncssh.PIPE
+    assert kwargs["stdout"] is asyncssh.PIPE
+    assert kwargs["stderr"] is asyncssh.PIPE
+    assert "kill" not in process.calls
+    assert "close" in process.calls
+    assert "wait_closed" in process.calls
+
+
+async def test_run_env_quotes_only_values_that_need_it():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    process = _CollectProcess(exit_status=0)
+    conn = _RunCommandConn(process)
+    result = await SSHBackend().run(
+        conn, "cmd", env={"A": "b", "B": "a b'c"}, timeout=1.0
+    )
+
+    command, _kwargs = conn.calls[0]
+    assert command == "export A=b; export B='a b'\"'\"'c'; cmd"
+    assert result.command == "cmd"
+
+
+async def test_run_timeout_kills_and_closes_remote_process():
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    process = _CollectProcess(exit_status=None, block_reads=True)
+    conn = _RunCommandConn(process)
+    with pytest.raises(SSHError, match="remote command timed out"):
+        await SSHBackend().run(conn, "noisy", timeout=0.01)
+
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+    assert process.calls.count("wait_closed") >= 1
+    assert process.stdin.closed is True
+
+
+async def test_run_cancellation_kills_and_closes_remote_process():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    process = _CollectProcess(exit_status=None, block_reads=True)
+    conn = _RunCommandConn(process)
+    task = asyncio.create_task(SSHBackend().run(conn, "noisy"))
+    await asyncio.wait_for(process.stdout.started.wait(), 1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+    assert process.calls.count("wait_closed") >= 1
+    assert process.stdin.closed is True
+
+
+async def test_run_timeout_during_channel_open_closes_late_process():
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    process = _CollectProcess(exit_status=None)
+    conn = _DelayedCreateConn(process)
+    with pytest.raises(SSHError, match="remote command timed out"):
+        await SSHBackend().run(conn, "true", timeout=0.01)
+
+    assert conn.started.is_set()
+    assert "close" not in process.calls
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+
+
+async def test_run_cancellation_during_channel_open_closes_late_process():
+    from compute_mcp.ssh_backend import SSHBackend
+
+    process = _CollectProcess(exit_status=None)
+    conn = _DelayedCreateConn(process)
+    task = asyncio.create_task(SSHBackend().run(conn, "true"))
+    await asyncio.wait_for(conn.started.wait(), 1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert "close" not in process.calls
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+
+
+async def test_run_late_channel_open_error_discards_connection(monkeypatch):
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    backend = SSHBackend()
+    discarded = []
+
+    async def fake_discard(conn):
+        discarded.append(conn)
+
+    monkeypatch.setattr(backend, "discard_connection", fake_discard)
+
+    class LateErrorConn:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def create_process(self, *args, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            raise _channel_open_error()
+
+    conn = LateErrorConn()
+    with pytest.raises(SSHError, match="remote command timed out"):
+        await backend.run(conn, "true", timeout=0.01)
+    conn.release.set()
+    await _drain_pending_process_cleanups()
+    assert discarded == [conn]
+
+
+async def test_run_output_limit_kills_process_and_raises(monkeypatch):
+    from compute_mcp import ssh_backend
+    from compute_mcp.ssh_backend import SSHBackend, SSHError
+
+    monkeypatch.setattr(ssh_backend, "EXEC_MAX_OUTPUT_BYTES", 5)
+    process = _CollectProcess(
+        stdout_chunks=[b"abcd"], stderr_chunks=[b"ef"], exit_status=None
+    )
+    conn = _RunCommandConn(process)
+    with pytest.raises(SSHError, match="output exceeded"):
+        await SSHBackend().run(conn, "noisy", timeout=1.0)
+
+    assert process.calls.count("kill") == 1
+    assert process.calls.count("close") == 1
+    assert process.stdin.closed is True
 
 
 async def test_create_session_maps_channel_open_error_to_ssherror():
@@ -992,13 +1159,104 @@ def test_plain_fallback_base64_actual_unsafe_leading_hyphen_cwd(cwd):
     assert _fallback_decodes_cwd(command, cwd)
 
 
-class _RunCommandConn:
+class _CollectWriter:
     def __init__(self):
+        self.written = bytearray()
+        self.eof = False
+        self.closed = False
+
+    def write(self, data):
+        self.written.extend(data)
+
+    async def drain(self):
+        return None
+
+    def write_eof(self):
+        self.eof = True
+
+    def close(self):
+        self.closed = True
+
+
+class _CollectReader:
+    def __init__(self, chunks=(), *, block=False):
+        self._chunks = list(chunks)
+        self._block = block
+        self.started = asyncio.Event()
+
+    async def read(self, _n=-1):
+        self.started.set()
+        if self._block:
+            await asyncio.Event().wait()
+        if self._chunks:
+            return self._chunks.pop(0)
+        return b""
+
+
+class _CollectProcess:
+    def __init__(
+        self,
+        stdout_chunks=(),
+        stderr_chunks=(),
+        *,
+        exit_status=0,
+        block_reads=False,
+    ):
+        self.stdin = _CollectWriter()
+        self.stdout = _CollectReader(stdout_chunks, block=block_reads)
+        self.stderr = _CollectReader(stderr_chunks, block=block_reads)
+        self.exit_status = exit_status
+        self.exit_signal = None
+        self.returncode = exit_status
         self.calls = []
 
-    async def run(self, command, **kwargs):
+    def kill(self):
+        self.calls.append("kill")
+        self.exit_status = -1
+        self.returncode = -1
+
+    def close(self):
+        self.calls.append("close")
+
+    async def wait_closed(self):
+        self.calls.append("wait_closed")
+
+
+async def _drain_pending_process_cleanups():
+    from compute_mcp import ssh_backend
+
+    while True:
+        pending = list(ssh_backend._PENDING_PROCESS_CLEANUPS)
+        if not pending:
+            return
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+class _DelayedCreateConn:
+    def __init__(self, process):
+        self.process = process
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = []
+
+    async def create_process(self, command, **kwargs):
         self.calls.append((command, kwargs))
-        return SimpleNamespace(stdout=b"", stderr=b"", exit_status=0)
+        self.started.set()
+        await self.release.wait()
+        return self.process
+
+
+class _RunCommandConn:
+    def __init__(self, process=None):
+        self.calls = []
+        self.process = process if process is not None else _CollectProcess()
+
+    async def create_process(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        return self.process
+
+    async def run(self, *args, **kwargs):
+        raise AssertionError("SSHBackend.run must use create_process")
 
 
 @pytest.mark.parametrize(
