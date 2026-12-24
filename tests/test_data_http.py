@@ -1013,6 +1013,36 @@ async def test_data_capability_status_and_alias_hiding(tmp_path):
         await close_gateway(gw, client)
 
 
+async def test_admin_data_request_resolves_preset_alias_without_grant(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        install_preset_alias(
+            gw,
+            alias="site-short",
+            target="site",
+            queue="q1",
+            environment="dev",
+            client_id="aliasonly",
+        )
+        created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site-short",
+                "path": "/project/admin-alias",
+                "access": "ro",
+                "reason": "admin alias",
+            },
+        )
+        assert created.status == 200, await created.text()
+        req = await created.json()
+        assert req["target"] == "site"
+        assert req["physical_target"] == "site"
+        assert req["requested_selector"] == "site-short"
+    finally:
+        await close_gateway(gw, client)
+
+
 # ---------------------------------------------------------------------------
 # Preview/start propagation, capability gates and idempotency
 # ---------------------------------------------------------------------------
