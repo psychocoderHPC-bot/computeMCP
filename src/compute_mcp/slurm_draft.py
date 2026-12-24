@@ -2951,11 +2951,44 @@ def _v2_candidate_render_context(
         if isinstance(raw_meta, Mapping):
             selected_meta = raw_meta
 
-    # --- target recipe (default) -------------------------------------------
+    # --- target recipe (selected source environment) -----------------------
     recipes = getattr(source_target_config, "environment_recipes", {}) or {}
-    source_recipe = recipes.get("default")
+    source_recipe = (
+        recipes.get(selected_meta_env)
+        if selected_meta_env is not None
+        else recipes.get("default")
+    )
+    selected_env = (
+        source_profile.environments.get(selected_meta_env)
+        if isinstance(source_profile, QueueProfile) and selected_meta_env is not None
+        else None
+    )
     recipe_real: dict[str, object] = {}
-    if source_recipe is not None:
+    if selected_env is not None:
+        if selected_env.image:
+            recipe_real["image"] = selected_env.image
+        recipe_real["gpus"] = list(selected_env.gpus)
+        if selected_env.sandbox or (
+            source_container is not None and source_container.sandbox
+        ):
+            recipe_real["sandbox"] = selected_env.sandbox
+        if selected_env.build_location != "login" or (
+            source_container is not None
+            and source_container.build_location != "login"
+        ):
+            recipe_real["build-location"] = selected_env.build_location
+        if selected_env.architecture is not None:
+            recipe_real["architecture"] = selected_env.architecture
+        if selected_env.container_user is not None:
+            recipe_real["container_user"] = selected_env.container_user
+        if selected_env.root_mode is not None:
+            recipe_real["root_mode"] = selected_env.root_mode
+        if selected_env.build_revision is not None and (
+            selected_env.build_revision != "0"
+            or "build_revision" in selected_env.defaults_origin
+        ):
+            recipe_real["build-revision"] = selected_env.build_revision
+    elif source_recipe is not None:
         for attr, key in (
             ("image", "image"),
             ("gpus", "gpus"),
@@ -2966,6 +2999,7 @@ def _v2_candidate_render_context(
             ("root_mode", "root_mode"),
             ("clean_image", "clean-image"),
             ("image_digest", "image-digest"),
+            ("build_revision", "build-revision"),
         ):
             value = getattr(source_recipe, attr, None)
             if value is not None:
@@ -2983,38 +3017,62 @@ def _v2_candidate_render_context(
         arch = selected_meta.get("architecture")
         if isinstance(arch, str) and arch:
             recipe_real["architecture"] = arch
-        if effective_shape_gpus == 0:
-            recipe_real["gpus"] = []
-        if source_target_config.root_mode == "clean":
-            recipe_real.pop("image", None)
-            recipe_real.pop("build-location", None)
-            recipe_real["root_mode"] = "clean"
-            clean_image_value = None
+        build_revision = selected_meta.get("recipe_build_revision")
+        if isinstance(build_revision, str) and build_revision != "0":
+            recipe_real["build-revision"] = build_revision
+    if effective_shape_gpus == 0:
+        recipe_real["gpus"] = []
+    effective_root_mode = (
+        selected_env.root_mode
+        if selected_env is not None and selected_env.root_mode is not None
+        else (
+            source_recipe.root_mode
+            if source_recipe is not None
+            and source_recipe.root_mode is not None
+            else source_target_config.root_mode
+        )
+    )
+    if effective_root_mode == "clean":
+        recipe_real.pop("image", None)
+        recipe_real.pop("build-location", None)
+        recipe_real["root_mode"] = "clean"
+        clean_image_value = None
+        digest_value = None
+        if selected_env is not None:
+            clean_image_value = selected_env.clean_image
+            digest_value = selected_env.image_digest
+        elif source_recipe is not None:
+            clean_image_value = getattr(source_recipe, "clean_image", None)
+            digest_value = getattr(source_recipe, "image_digest", None)
+        if not isinstance(digest_value, str):
             digest_value = selected_meta.get("image_digest")
-            if (
-                selected_meta_env is not None
-                and selected_meta_env in meta_envs_map
-                and isinstance(source_profile, QueueProfile)
-            ):
-                source_env = source_profile.environments.get(selected_meta_env)
-                if source_env is not None:
-                    clean_image_value = source_env.clean_image
-                    digest_value = source_env.image_digest or digest_value
-            if not clean_image_value or not isinstance(digest_value, str):
-                blocking.append("clean_artifact_required")
-                questions.append(
-                    "clean root_mode requires an operator-approved clean-image and digest"
-                )
-                clean_image_value = clean_image_value or "/REDACTED/clean-image.sif"
-                digest_value = digest_value or ("sha256:" + "0" * 64)
-            recipe_real["clean-image"] = clean_image_value
-            recipe_real["image-digest"] = digest_value
-        if "image" not in recipe_real and recipe_real.get("root_mode") != "clean":
-            blocking.append("environment_image_required")
-            annotations.append(
-                "unresolved: source container has no image; operator must supply one"
+        if (
+            (not clean_image_value or not isinstance(digest_value, str))
+            and selected_meta_env is not None
+            and isinstance(source_profile, QueueProfile)
+        ):
+            source_env = source_profile.environments.get(selected_meta_env)
+            if source_env is not None:
+                clean_image_value = clean_image_value or source_env.clean_image
+                digest_value = source_env.image_digest or digest_value
+        if not clean_image_value or not isinstance(digest_value, str):
+            blocking.append("clean_artifact_required")
+            questions.append(
+                "clean root_mode requires an operator-approved clean-image and digest"
             )
-            recipe_real["image"] = "docker://REDACTED_IMAGE"
+            clean_image_value = clean_image_value or "/REDACTED/clean-image.sif"
+            digest_value = digest_value or ("sha256:" + "0" * 64)
+        recipe_real["clean-image"] = clean_image_value
+        recipe_real["image-digest"] = digest_value
+    else:
+        recipe_real.pop("clean-image", None)
+        recipe_real.pop("image-digest", None)
+    if "image" not in recipe_real and recipe_real.get("root_mode") != "clean":
+        blocking.append("environment_image_required")
+        annotations.append(
+            "unresolved: source container has no image; operator must supply one"
+        )
+        recipe_real["image"] = "docker://REDACTED_IMAGE"
     if source_container is None:
         blocking.append("container_runtime_required")
         annotations.append(
@@ -3319,9 +3377,15 @@ def _v2_candidate_render_context(
                 source_policy.inspect.accounting_lookback_seconds
             )
         annotations.append("inherited inspect policy from source target")
-    if source_recipe is not None:
+    if selected_env is not None:
         annotations.append(
-            "inherited target recipe 'default' from source target; queue-local environment inherits it"
+            f"inherited source environment '{selected_meta_env}' as target recipe "
+            "'default'; queue-local environment inherits it"
+        )
+    elif source_recipe is not None:
+        annotations.append(
+            f"inherited target recipe '{selected_meta_env or 'default'}' from source "
+            "target; queue-local environment inherits it"
         )
     else:
         annotations.append(
