@@ -704,6 +704,50 @@ async def test_explicit_empty_job_id_and_target_rejected_before_client_call():
     assert client.calls == []
 
 
+async def test_gateway_request_timeout_omission_and_sock_connect():
+    import aiohttp
+    from compute_mcp.mcp_server import GatewayClient
+
+    class Response:
+        status = 200
+
+        async def text(self):
+            return "{}"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class Session:
+        closed = False
+
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return Response()
+
+    class Client(GatewayClient):
+        async def session(self):
+            return fake
+
+    fake = Session()
+    client = Client("http://gateway", "token")
+    assert await client.request("GET", "/v1/targets") == {}
+    assert fake.calls == [
+        ("GET", "http://gateway/v1/targets", {"json": None, "params": None})
+    ]
+
+    await client.request("GET", "/v1/targets", timeout=2.5)
+    request_timeout = fake.calls[1][2]["timeout"]
+    assert isinstance(request_timeout, aiohttp.ClientTimeout)
+    assert request_timeout.total == 2.5
+    assert request_timeout.sock_connect == 15.0
+
+
 async def test_gateway_job_request_normalizes_404_only():
     from compute_mcp.mcp_server import GatewayClient, JOB_NOT_FOUND_TEXT
 
