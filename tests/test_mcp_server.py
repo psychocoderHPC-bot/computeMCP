@@ -1329,6 +1329,226 @@ async def test_file_tools_surface_bounded_not_found_errors(tmp_path):
     assert "/missing" not in text
 
 
+async def test_file_download_replaces_destination_on_success(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    class DownloadClient(RecordingClient):
+        async def download(self, target, remote_path, sink, *, job_id=None):
+            sink.write(b"new content")
+            return {"path": remote_path, "written": 11}
+
+    destination = tmp_path / "payload.bin"
+    destination.write_bytes(b"old content")
+    destination.chmod(0o640)
+    server = build_server(DownloadClient())
+    result = await server.call_tool(
+        "computeMCP_file_download",
+        {
+            "target": "hal",
+            "remote_path": "/remote/file",
+            "local_path": str(destination),
+        },
+    )
+    assert _content(result)["written"] == 11
+    assert destination.read_bytes() == b"new content"
+    assert destination.stat().st_mode & 0o777 == 0o640
+    assert [p.name for p in tmp_path.iterdir()] == ["payload.bin"]
+
+    fresh = tmp_path / "fresh.bin"
+    await server.call_tool(
+        "computeMCP_file_download",
+        {
+            "target": "hal",
+            "remote_path": "/remote/file",
+            "local_path": str(fresh),
+        },
+    )
+    reference = tmp_path / "reference.bin"
+    reference.write_bytes(b"x")
+    assert fresh.stat().st_mode & 0o777 == reference.stat().st_mode & 0o777
+
+
+async def test_file_download_preserves_destination_on_failure(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    class FailingDownloadClient(RecordingClient):
+        def __init__(self, partial=b""):
+            super().__init__()
+            self.partial = partial
+
+        async def download(self, target, remote_path, sink, *, job_id=None):
+            sink.write(self.partial)
+            raise RuntimeError("gateway download failed with 404: missing")
+
+    for partial in (b"", b"partial bytes"):
+        destination = tmp_path / "payload.bin"
+        destination.write_bytes(b"old content")
+        server = build_server(FailingDownloadClient(partial))
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(
+                "computeMCP_file_download",
+                {
+                    "target": "hal",
+                    "remote_path": "/remote/file",
+                    "local_path": str(destination),
+                },
+            )
+        text = str(excinfo.value)
+        assert "http_404" in text
+        assert "missing" in text
+        assert destination.read_bytes() == b"old content"
+        assert [p.name for p in tmp_path.iterdir()] == ["payload.bin"]
+
+
+async def test_file_download_rejects_directory_destination(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    class CountingDownloadClient(RecordingClient):
+        def __init__(self):
+            super().__init__()
+            self.downloads = 0
+
+        async def download(self, target, remote_path, sink, *, job_id=None):
+            self.downloads += 1
+            sink.write(b"data")
+            return {"path": remote_path, "written": 4}
+
+    destination = tmp_path / "existing_dir"
+    destination.mkdir()
+    client = CountingDownloadClient()
+    server = build_server(client)
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_download",
+            {
+                "target": "hal",
+                "remote_path": "/remote/file",
+                "local_path": str(destination),
+            },
+        )
+    text = str(excinfo.value)
+    assert "invalid_request" in text
+    assert "directory" in text
+    assert client.downloads == 0
+    assert destination.is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == ["existing_dir"]
+
+
+async def test_file_download_rejects_symlink_destination(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    class CountingDownloadClient(RecordingClient):
+        def __init__(self):
+            super().__init__()
+            self.downloads = 0
+
+        async def download(self, target, remote_path, sink, *, job_id=None):
+            self.downloads += 1
+            sink.write(b"new")
+            return {"path": remote_path, "written": 3}
+
+    target = tmp_path / "target.bin"
+    target.write_bytes(b"old")
+    destination = tmp_path / "link.bin"
+    destination.symlink_to(target)
+    client = CountingDownloadClient()
+    server = build_server(client)
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_file_download",
+            {
+                "target": "hal",
+                "remote_path": "/remote/file",
+                "local_path": str(destination),
+            },
+        )
+    text = str(excinfo.value)
+    assert "invalid_request" in text
+    assert "symlink" in text
+    assert client.downloads == 0
+    assert destination.is_symlink()
+    assert target.read_bytes() == b"old"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link.bin", "target.bin"]
+
+
+async def test_download_tree_rejects_symlinked_local_root_and_subdirectory(tmp_path):
+    """Recursive symlink rejection is a failed report entry, not a tool error."""
+    from compute_mcp.mcp_server import _download_tree
+
+    class RootCountingClient(FakeGatewayClient):
+        def __init__(self):
+            super().__init__()
+            self.requests = 0
+
+        async def request(self, method, path, params=None, json=None):
+            self.requests += 1
+            return await super().request(method, path, params=params, json=json)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_root = tmp_path / "link_root"
+    link_root.symlink_to(outside)
+    for suffix in ("", "/", "/."):
+        root_client = RootCountingClient()
+        root_client.dirs.add("/remote/dst")
+        root_client.files["/remote/dst/a.txt"] = b"A"
+        report = await _download_tree(
+            root_client, "hal", "/remote/dst", str(link_root) + suffix
+        )
+        assert report["downloaded"] == 0
+        assert [entry["path"] for entry in report["failed"]] == ["."]
+        assert "symlink" in report["failed"][0]["error"]
+        assert root_client.requests == 0
+        assert list(outside.iterdir()) == []
+
+    out = tmp_path / "out"
+    out.mkdir()
+    sub_link = out / "sub"
+    sub_link.symlink_to(outside)
+    client = FakeGatewayClient()
+    client.dirs.update({"/remote/dst", "/remote/dst/sub"})
+    client.files["/remote/dst/a.txt"] = b"A"
+    client.files["/remote/dst/sub/b.txt"] = b"B"
+    report = await _download_tree(client, "hal", "/remote/dst", str(out))
+    assert report["downloaded"] == 1
+    assert [entry["path"] for entry in report["failed"]] == ["sub"]
+    assert "symlink" in report["failed"][0]["error"]
+    assert (out / "a.txt").read_bytes() == b"A"
+    assert sub_link.is_symlink()
+    assert list(outside.iterdir()) == []
+    assert not any(
+        p.name.endswith(".part") for p in tmp_path.rglob("*")
+    )
+
+
+async def test_download_tree_preserves_existing_file_on_failure(tmp_path):
+    from compute_mcp.mcp_server import _download_tree
+
+    class PartlyFailingClient(FakeGatewayClient):
+        async def download(self, target, remote_path, sink, job_id=None):
+            if remote_path == "/remote/dst/bad.txt":
+                sink.write(b"partial")
+                raise RuntimeError("gateway download failed with 404: missing")
+            return await super().download(target, remote_path, sink, job_id=job_id)
+
+    client = PartlyFailingClient()
+    client.dirs.update({"/remote/dst"})
+    client.files["/remote/dst/bad.txt"] = b"new"
+    client.files["/remote/dst/good.txt"] = b"good"
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "bad.txt").write_bytes(b"old")
+    (out / "bad.txt").chmod(0o600)
+
+    report = await _download_tree(client, "hal", "/remote/dst", str(out))
+    assert report["downloaded"] == 1
+    assert [entry["path"] for entry in report["failed"]] == ["bad.txt"]
+    assert (out / "bad.txt").read_bytes() == b"old"
+    assert (out / "bad.txt").stat().st_mode & 0o777 == 0o600
+    assert (out / "good.txt").read_bytes() == b"good"
+    assert sorted(p.name for p in out.iterdir()) == ["bad.txt", "good.txt"]
+
+
 async def test_file_upload_surfaces_request_too_large(tmp_path):
     from compute_mcp.mcp_server import build_server
 

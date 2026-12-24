@@ -19,6 +19,7 @@ import math
 import os
 import posixpath
 import re
+import stat
 import sys
 import urllib.parse
 from contextvars import ContextVar
@@ -762,6 +763,74 @@ async def _upload_tree(
     }
 
 
+async def _download_to_path(
+    client: GatewayClient,
+    target: str,
+    remote_path: str,
+    local_path: str,
+    *,
+    job_id: str | None = None,
+) -> dict:
+    """Stream a remote file onto a local path without truncating it on failure.
+
+    The bytes go to a temporary file in the destination directory and replace
+    the destination only after the stream completes.
+    """
+    destination = os.path.abspath(local_path)
+    if os.path.islink(destination):
+        raise OSError(f"refusing to overwrite symlink destination: {local_path}")
+    if os.path.isdir(destination):
+        raise IsADirectoryError(destination)
+    try:
+        mode = stat.S_IMODE(os.stat(destination).st_mode)
+    except FileNotFoundError:
+        mode = None
+    directory = os.path.dirname(destination)
+    os.makedirs(directory, exist_ok=True)
+    temp_path = None
+    try:
+        prefix = f".{os.path.basename(destination)}."
+        for _ in range(100):
+            candidate = os.path.join(
+                directory, prefix + os.urandom(8).hex() + ".part"
+            )
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o666,
+                )
+            except FileExistsError:
+                continue
+            temp_path = candidate
+            break
+        else:
+            raise FileExistsError("could not create a temporary download file")
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            result = await client.download(
+                target,
+                remote_path,
+                handle,
+                job_id=job_id,
+            )
+        if mode is not None:
+            os.chmod(temp_path, mode)
+        os.replace(temp_path, destination)
+        temp_path = None
+        return result
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
 async def _download_tree(
     client: GatewayClient,
     target: str,
@@ -776,6 +845,18 @@ async def _download_tree(
     """
     downloaded, failed = 0, []
     pending = [("", remote_root)]
+    if os.path.islink(os.path.abspath(local_root)):
+        return {
+            "remote_path": remote_root,
+            "local_path": local_root,
+            "downloaded": 0,
+            "failed": [
+                {
+                    "path": ".",
+                    "error": f"refusing to overwrite symlink destination: {local_root}",
+                }
+            ],
+        }
     os.makedirs(local_root, exist_ok=True)
     while pending:
         rel_dir, remote_dir = pending.pop()
@@ -794,15 +875,25 @@ async def _download_tree(
             rel = name if not rel_dir else posixpath.join(rel_dir, name)
             local_path = os.path.join(local_root, rel.replace("/", os.sep))
             if entry["type"] == "directory":
+                if os.path.islink(local_path):
+                    failed.append(
+                        {
+                            "path": rel,
+                            "error": (
+                                "refusing to overwrite symlink destination: "
+                                f"{local_path}"
+                            ),
+                        }
+                    )
+                    continue
                 os.makedirs(local_path, exist_ok=True)
                 pending.append((rel, entry["path"]))
             elif entry["type"] == "file":
                 os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
                 try:
-                    with open(local_path, "wb") as handle:
-                        await client.download(
-                            target, entry["path"], handle, job_id=job_id
-                        )
+                    await _download_to_path(
+                        client, target, entry["path"], local_path, job_id=job_id
+                    )
                     downloaded += 1
                 except (OSError, RuntimeError) as exc:
                     failed.append({"path": rel, "error": str(exc)})
@@ -2588,17 +2679,24 @@ def build_server(client: GatewayClient) -> MCPServer:
                     request.local_path,
                     request.job_id,
                 )
-            os.makedirs(
-                os.path.dirname(os.path.abspath(request.local_path)),
-                exist_ok=True,
-            )
-            with open(request.local_path, "wb") as handle:
-                return await client.download(
-                    request.target,
-                    request.remote_path,
-                    handle,
-                    job_id=request.job_id,
+            destination = os.path.abspath(request.local_path)
+            if os.path.islink(destination):
+                raise GatewayToolError(
+                    "invalid_request",
+                    f"local destination is a symlink: {request.local_path}",
                 )
+            if os.path.isdir(destination):
+                raise GatewayToolError(
+                    "invalid_request",
+                    f"local destination is a directory: {request.local_path}",
+                )
+            return await _download_to_path(
+                client,
+                request.target,
+                request.remote_path,
+                request.local_path,
+                job_id=request.job_id,
+            )
         except RuntimeError as exc:
             raise _gateway_tool_error_from_exception(exc) from None
         except (OSError, ValueError) as exc:
