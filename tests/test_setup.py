@@ -1249,6 +1249,49 @@ def test_bootstrap_can_disable_enrollment(tmp_path):
     assert cfg.server.allow_enrollment is False
 
 
+def test_bootstrap_renders_absolute_token_file_for_relative_config(
+    tmp_path, monkeypatch
+):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    minimal = ["127.0.0.1", "2222", "n", "n"]
+    assert run_bootstrap("config.toml", wizard=_wizard(minimal)) == 0
+    rendered = tomllib.loads((first / "config.toml").read_text())["auth"]
+    assert Path(rendered["token_file"]).is_absolute()
+    assert Path(rendered["token_file"]) == (first / "tokens.toml").resolve()
+    monkeypatch.chdir(second)
+    cfg = load_config(first / "config.toml")
+    assert Path(cfg.token_file).is_absolute()
+    assert not (second / "tokens.toml").exists()
+
+
+def test_bootstrap_preserves_symlinked_config_path(tmp_path):
+    from compute_mcp.config import _config_file_lock
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    config_path = link / "config.toml"
+    minimal = ["127.0.0.1", "2222", "n", "n"]
+    assert run_bootstrap(config_path, wizard=_wizard(minimal)) == 0
+    rendered = tomllib.loads(config_path.read_text())["auth"]
+    token_file = Path(rendered["token_file"])
+    assert token_file.is_absolute()
+    assert token_file == link.absolute() / "tokens.toml"
+    assert token_file.parent == link.absolute()
+    for name in ("tokens.toml", "operator.token"):
+        assert (link / name).samefile(real / name)
+    cfg = load_config(config_path)
+    assert Path(cfg.token_file) == token_file
+    with _config_file_lock(config_path):
+        pass
+    assert (link / "config.toml.lock").samefile(real / "config.toml.lock")
+
+
 def test_bootstrap_refuses_overwrite_without_force(tmp_path):
     config_path = tmp_path / "config.toml"
     run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))

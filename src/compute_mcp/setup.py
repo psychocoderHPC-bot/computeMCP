@@ -5450,7 +5450,7 @@ def run_bootstrap(
         raise WizardAbort("pass either wizard or answers, not both")
     if wizard is None:
         wizard = Wizard(answers=answers) if answers is not None else Wizard()
-    path = Path(config_path)
+    path = Path(config_path).expanduser().absolute()
     token_path = path.parent / Path(default_token_path()).name
 
     wizard.say("computeMCP gateway setup")
@@ -5681,7 +5681,7 @@ def run_add_target(
         raise WizardAbort("pass either wizard or answers, not both")
     if wizard is None:
         wizard = Wizard(answers=answers) if answers is not None else Wizard()
-    path = Path(config_path)
+    path = Path(config_path).expanduser().absolute()
     if not path.exists():
         raise WizardAbort(
             f"{path} does not exist; run 'computeMCP-gateway --bootstrap' first"
