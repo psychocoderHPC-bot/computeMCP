@@ -25,6 +25,7 @@ import shlex
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import aiohttp
@@ -32,11 +33,24 @@ import aiohttp
 DEFAULT_HOST = "host.containers.internal"
 DEFAULT_PORT = 2222
 POLL_INTERVAL = 3.0
+# The gateway expires enrollment requests independently (ServerConfig.enroll_ttl,
+# default 600 s).  The configured wait is clamped at runtime to the gateway's
+# reported expires_at rather than lowering this default.
+DEFAULT_TIMEOUT = 900.0
+EXPIRED_MESSAGE = "request expired, re-run computeMCP-handshake"
+CONSUMED_MESSAGE = (
+    "request token was already collected (request consumed); "
+    "re-run computeMCP-handshake to request new access"
+)
 BEGIN_MARK = "# >>> computeMCP >>"
 END_MARK = "# <<< computeMCP <<"
 
 
 class HandshakeError(RuntimeError):
+    pass
+
+
+class RequestExpired(HandshakeError):
     pass
 
 
@@ -116,15 +130,51 @@ async def _request_enrollment(
 
 
 async def _poll(
-    base: str, request_id: str, secret: str, timeout: float, interval: float
+    base: str,
+    request_id: str,
+    secret: str,
+    timeout: float,
+    interval: float,
+    *,
+    expires_at: float | None = None,
 ) -> dict:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    timeout_deadline = loop.time() + timeout
+    server_deadline = None
+    if expires_at is not None:
+        try:
+            # expires_at is on the gateway wall clock; the max(0.0, ...) clamp
+            # keeps a clock skew between container and gateway from yielding a
+            # negative sleep/request timeout (worst case it fails immediately).
+            remaining_server = max(0.0, float(expires_at) - time.time())
+        except (TypeError, ValueError):
+            remaining_server = None
+        if remaining_server is not None:
+            server_deadline = loop.time() + remaining_server
+            if remaining_server < timeout:
+                print(
+                    f"\nwarning: --timeout {timeout:g} s exceeds the gateway "
+                    f"enrollment expiry; waiting at most {remaining_server:g} s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    deadline = timeout_deadline
+    if server_deadline is not None and server_deadline <= deadline:
+        deadline = server_deadline
+
+    def _raise_deadline() -> None:
+        # A server-provided expiry wins over the local timeout: report it as
+        # expired so the operator sees an actionable message, not a generic
+        # timeout or "unexpected status".
+        if server_deadline is not None and server_deadline <= timeout_deadline:
+            raise RequestExpired(EXPIRED_MESSAGE)
+        raise HandshakeError("timed out waiting for approval")
+
     headers = {"X-Enroll-Secret": secret}
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
-            raise HandshakeError("timed out waiting for approval")
+            _raise_deadline()
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(
@@ -134,7 +184,10 @@ async def _poll(
                 ) as response:
                     body = await response.text()
                     if response.status == 404:
-                        raise HandshakeError("the request is no longer known")
+                        raise HandshakeError(
+                            "the request is no longer known (it may have "
+                            "expired or been consumed); " + EXPIRED_MESSAGE
+                        )
                     if response.status >= 400:
                         raise HandshakeError(
                             f"gateway poll failed ({response.status}): {body[:200]}"
@@ -148,7 +201,7 @@ async def _poll(
             return data
         remaining = deadline - loop.time()
         if remaining <= 0:
-            raise HandshakeError("timed out waiting for approval")
+            _raise_deadline()
         print(".", end="", flush=True, file=sys.stderr)
         await asyncio.sleep(min(interval, remaining))
 
@@ -367,7 +420,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(keeps the token out of ~/.bashrc)",
     )
     parser.add_argument("--no-write", action="store_true", help="do not touch any file; print the snippet only")
-    parser.add_argument("--timeout", type=float, default=900.0, help="seconds to wait for approval (default: 900)")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help=f"seconds to wait for approval (default: {DEFAULT_TIMEOUT:g})",
+    )
     parser.add_argument("--poll-interval", type=float, default=POLL_INTERVAL)
     parser.add_argument("--json", action="store_true", help="machine-readable result on stdout")
     return parser
@@ -410,12 +468,37 @@ async def _run(args: argparse.Namespace) -> int:
         flush=True,
         file=sys.stderr,
     )
-    result = await _poll(base, request_id, secret, args.timeout, args.poll_interval)
+    expires_at = created.get("expires_at")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        expires_at = None
+    try:
+        if expires_at is None:
+            result = await _poll(
+                base, request_id, secret, args.timeout, args.poll_interval
+            )
+        else:
+            result = await _poll(
+                base,
+                request_id,
+                secret,
+                args.timeout,
+                args.poll_interval,
+                expires_at=expires_at,
+            )
+    except RequestExpired as exc:
+        print(f"\n{exc}", file=sys.stderr)
+        return 3
 
     status = result.get("status")
     if status == "denied":
         print("\nrequest denied by the operator.", file=sys.stderr)
         return 2
+    if status == "expired":
+        print(f"\n{EXPIRED_MESSAGE}", file=sys.stderr)
+        return 3
+    if status == "consumed":
+        print(f"\n{CONSUMED_MESSAGE}", file=sys.stderr)
+        return 4
     if status != "approved":
         print(f"\nunexpected status: {status}", file=sys.stderr)
         return 1

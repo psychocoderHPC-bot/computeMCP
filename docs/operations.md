@@ -1785,7 +1785,11 @@ marker-delimited so re-runs replace it), `--env-file <file>` (write the token
 to that 0600 file and add only a `source` line to the shell file, keeping the
 secret out of `~/.bashrc`), `--no-write` (print the MCP environment snippet
 only, touch no file), `--timeout` (how long to wait for approval, default
-900 s), `--poll-interval` (default 3 s), `--json`.
+900 s; the wait is clamped at runtime to the server-provided `expires_at` when
+that is earlier, with a one-line warning on stderr), `--poll-interval`
+(default 3 s), `--json`. Exit codes: `0` approved, `1`
+error/timeout/unexpected status, `2` denied, `3` request expired (re-run the
+handshake), `4` request consumed (token already collected; re-run the handshake).
 
 ## Tokens
 
