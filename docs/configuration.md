@@ -1427,7 +1427,7 @@ print a concrete suggested CLI command.
 | `--bashrc PATH` | optional | `~/.bashrc` | Shell file to update with the exports. |
 | `--env-file PATH` | optional | none | Write exports to this file and source it from `--bashrc` (keeps the token out of `~/.bashrc`). |
 | `--no-write` | optional | false | Do not touch any file; print the snippet only. |
-| `--timeout SECONDS` | optional | `600.0` | Seconds to wait for operator approval (bounded by the gateway enrollment TTL, default 600 s). |
+| `--timeout SECONDS` | optional | `900.0` | Seconds to wait for operator approval. The runtime wait is clamped to the gateway enrollment expiry (`expires_at`) when that is earlier, with a one-line warning on stderr. |
 | `--poll-interval SECONDS` | optional | `3.0` | Poll interval for approval status. |
 | `--json` | optional | false | Machine-readable result on stdout. |
 

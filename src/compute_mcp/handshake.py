@@ -33,9 +33,10 @@ import aiohttp
 DEFAULT_HOST = "host.containers.internal"
 DEFAULT_PORT = 2222
 POLL_INTERVAL = 3.0
-# Matches ServerConfig.enroll_ttl (config.py): the gateway expires an
-# enrollment request after 600 s, so waiting longer can never succeed.
-DEFAULT_TIMEOUT = 600.0
+# The gateway expires enrollment requests independently (ServerConfig.enroll_ttl,
+# default 600 s).  The configured wait is clamped at runtime to the gateway's
+# reported expires_at rather than lowering this default.
+DEFAULT_TIMEOUT = 900.0
 EXPIRED_MESSAGE = "request expired, re-run computeMCP-handshake"
 CONSUMED_MESSAGE = (
     "request token was already collected (request consumed); "
@@ -145,11 +146,18 @@ async def _poll(
             # expires_at is on the gateway wall clock; the max(0.0, ...) clamp
             # keeps a clock skew between container and gateway from yielding a
             # negative sleep/request timeout (worst case it fails immediately).
-            remaining_server = float(expires_at) - time.time()
+            remaining_server = max(0.0, float(expires_at) - time.time())
         except (TypeError, ValueError):
             remaining_server = None
         if remaining_server is not None:
-            server_deadline = loop.time() + max(0.0, remaining_server)
+            server_deadline = loop.time() + remaining_server
+            if remaining_server < timeout:
+                print(
+                    f"\nwarning: --timeout {timeout:g} s exceeds the gateway "
+                    f"enrollment expiry; waiting at most {remaining_server:g} s",
+                    file=sys.stderr,
+                    flush=True,
+                )
     deadline = timeout_deadline
     if server_deadline is not None and server_deadline <= deadline:
         deadline = server_deadline

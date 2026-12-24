@@ -666,13 +666,11 @@ async def test_handshake_cannot_enroll_alias_like_target_on_gateway(tmp_path):
         await runner.cleanup()
 
 
-def test_handshake_timeout_default_matches_gateway_enroll_ttl():
-    from compute_mcp.config import ServerConfig
+def test_handshake_timeout_default_is_900_seconds():
     from compute_mcp.handshake import build_parser
 
-    assert DEFAULT_TIMEOUT == 600.0
-    assert build_parser().parse_args(["ci"]).timeout == 600.0
-    assert ServerConfig().enroll_ttl == DEFAULT_TIMEOUT
+    assert DEFAULT_TIMEOUT == 900.0
+    assert build_parser().parse_args(["ci"]).timeout == 900.0
 
 
 class _PendingPollSession:
@@ -704,7 +702,7 @@ class _PendingPollSession:
 
 
 async def test_poll_fails_before_timeout_when_server_expires_at_elapses(
-    monkeypatch,
+    monkeypatch, capsys,
 ):
     import compute_mcp.handshake as handshake_mod
 
@@ -716,15 +714,28 @@ async def test_poll_fails_before_timeout_when_server_expires_at_elapses(
     )
     started = time.monotonic()
     with pytest.raises(RequestExpired, match="request expired, re-run computeMCP-handshake"):
-        await handshake_mod._poll(
-            "http://gw",
-            "req-1",
-            "secret",
-            timeout=60.0,
-            interval=0.01,
-            expires_at=time.time() + 0.12,
+        await asyncio.wait_for(
+            handshake_mod._poll(
+                "http://gw",
+                "req-1",
+                "secret",
+                timeout=900.0,
+                interval=0.01,
+                expires_at=time.time() + 0.12,
+            ),
+            timeout=2.0,
         )
     elapsed = time.monotonic() - started
+    captured = capsys.readouterr()
+    warnings = [
+        line for line in captured.err.splitlines() if line.startswith("warning:")
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].startswith(
+        "warning: --timeout 900 s exceeds the gateway enrollment expiry; "
+        "waiting at most "
+    )
+    assert captured.out == ""
     assert elapsed < 2.0
     assert session.calls >= 1
 
@@ -812,3 +823,40 @@ async def test_run_bounds_poll_with_server_expires_at_and_returns_expired_exit(
     assert seen["expires_at"] == expires_at
     err = capsys.readouterr().err
     assert "request expired, re-run computeMCP-handshake" in err
+
+
+async def test_run_warns_once_when_clamped_and_keeps_json_stdout_clean(
+    monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    session = _PendingPollSession()
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {
+            "request_id": "req-1",
+            "poll_secret": "secret",
+            "expires_at": time.time() + 0.12,
+        }
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(
+        handshake_mod.aiohttp,
+        "ClientSession",
+        lambda *args, **kwargs: session,
+    )
+    args = handshake_mod.build_parser().parse_args(
+        ["--no-write", "--json", "ci"]
+    )
+    assert await asyncio.wait_for(handshake_mod._run(args), timeout=2.0) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    warnings = [
+        line for line in captured.err.splitlines() if line.startswith("warning:")
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].startswith(
+        "warning: --timeout 900 s exceeds the gateway enrollment expiry; "
+        "waiting at most "
+    )
+    assert EXPIRED_MESSAGE in captured.err
