@@ -6820,13 +6820,14 @@ def _append_client_v2(
     existing = path.read_text()
     if existing and not existing.endswith("\n"):
         existing += "\n"
-    _atomic_write(path, existing + block)
+    mode = path.stat().st_mode & 0o777
+    _atomic_write(path, existing + block, mode=mode)
     try:
         load_config(path, token_file=token_file)
     except Exception:
         # Restore on every validation failure (including malformed/missing
         # token files) so a bad append cannot leave a broken config behind.
-        _atomic_write(path, existing)
+        _atomic_write(path, existing, mode=mode)
         raise
 
 
@@ -6843,9 +6844,9 @@ def append_client(
     """Append a config v2 ``[clients.<id>]`` block, then re-validate it.
 
     The block is only ever *appended*; existing content (including operator
-    comments) is preserved.  The whole file (merged across its include chain)
-    is re-parsed afterwards, and the caller should only rely on it once that
-    validation passes.  A duplicate client id is refused.
+    comments) and the file mode are preserved.  The whole file (merged across
+    its include chain) is re-parsed afterwards, and the caller should only rely
+    on it once that validation passes.  A duplicate client id is refused.
 
     The caller writes the explicit ``access`` grant tree; optional pool
     ``resource_limits`` and strict ``[clients.<id>.presets.<alias>]`` grant
@@ -6886,11 +6887,12 @@ def append_token_hash(
 ) -> None:
     """Append ``client_id = sha256:<hash>`` under ``[tokens]`` atomically.
 
-    If the file does not exist it is created (chmod 600).  An existing entry for
-    the same client id is replaced in place so rotation is idempotent.  The
-    token file is parsed TOML-aware, so non-canonical key/header quoting and
-    whitespace are preserved and never duplicated.  The updated text is
-    re-parsed and compared with the expected table before publication.
+    If the file does not exist it is created (chmod 600); an existing file keeps
+    its current mode.  An existing entry for the same client id is replaced in
+    place so rotation is idempotent.  The token file is parsed TOML-aware, so
+    non-canonical key/header quoting and whitespace are preserved and never
+    duplicated.  The updated text is re-parsed and compared with the expected
+    table before publication.
     """
     from .auth import hash_token
 
@@ -6958,7 +6960,8 @@ def append_token_hash(
             raise ConfigError(f"{path}: cannot safely update token file")
         if path.read_text() != original:
             raise ConfigError(f"{path}: token file changed during update")
-        _atomic_write(path, updated, mode=0o600)
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
 
 
 def load_policy_snapshot(config: GatewayConfig) -> "PolicySnapshot":

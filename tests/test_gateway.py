@@ -3676,6 +3676,37 @@ async def test_generate_tokens_writes_hashes_and_authenticates(tmp_path):
     assert (out.stat().st_mode & 0o077) == 0
 
 
+async def test_generate_tokens_preserves_existing_file_mode(tmp_path):
+    from compute_mcp.gateway import generate_tokens
+    import contextlib as _ctx
+    import io
+    import stat
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+        config-version = 2
+        [clients.alpaka]
+        access = { "hal" = {} }
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    out = tmp_path / "tokens.toml"
+    out.write_text("[tokens]\n")
+    out.chmod(0o640)
+    with _ctx.redirect_stdout(io.StringIO()):
+        assert generate_tokens(str(cfg_file), str(out), None) == 0
+    assert stat.S_IMODE(out.stat().st_mode) == 0o640
+    assert "alpaka" in out.read_text()
+
+
 async def test_generate_tokens_validates_v2_includes_and_rejects_legacy(tmp_path):
     from compute_mcp.config import load_config
     from compute_mcp.gateway import generate_tokens
