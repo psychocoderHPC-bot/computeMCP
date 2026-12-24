@@ -126,6 +126,150 @@ def test_sudo_shim_flags_env_stdio_and_exit_status(tmp_path):
     ).returncode != 0
 
 
+def test_sudo_shim_accepts_leading_env_assignments(tmp_path):
+    stub, calls, env_log = _fakeroot_stub(tmp_path)
+    env = _base_env(tmp_path, stub)
+    env["HOME"] = "/sentinel-home"
+    result = subprocess.run(
+        [
+            str(SHIM),
+            "-n",
+            "-u",
+            "root",
+            "-H",
+            "FOO=bar",
+            "EMPTY=",
+            "WITH=two words",
+            "A=b=c",
+            "SHELL_META=x;y $(z)",
+            "/bin/sh",
+            "-c",
+            'printf "FOO=%s\\nEMPTY=[%s]\\nWITH=%s\\nA=%s\\nMETA=%s\\nHOME=%s\\n" '
+            '"$FOO" "$EMPTY" "$WITH" "$A" "$SHELL_META" "$HOME"',
+        ],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "FOO=bar\nEMPTY=[]\nWITH=two words\nA=b=c\n"
+        "META=x;y $(z)\nHOME=/root\n"
+    )
+    assert result.stderr == ""
+    values = _parse_env(env_log)
+    assert values["HOME"] == "/root"
+    call_line = calls.read_text(encoding="utf-8").splitlines()[-1]
+    assert call_line.startswith("env FOO=bar EMPTY= WITH=two words A=b=c ")
+    assert "SHELL_META=x;y $(z) /bin/sh -c " in call_line
+
+    result = subprocess.run(
+        [
+            str(SHIM),
+            "-H",
+            "HOME_OVERRIDE=0",
+            "/bin/sh",
+            "-c",
+            'printf "%s|%s\\n" "$HOME" "$HOME_OVERRIDE"',
+        ],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "/root|0\n"
+
+    result = subprocess.run(
+        [
+            str(SHIM),
+            "HOME_OVERRIDE=1",
+            "/bin/sh",
+            "-c",
+            'printf "%s|%s\\n" "$HOME" "$HOME_OVERRIDE"',
+        ],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "/sentinel-home|1\n"
+
+    result = subprocess.run(
+        [
+            str(SHIM),
+            "COMPUTEMCP_SUDO_FAKEROOT=/nonexistent",
+            "/bin/sh",
+            "-c",
+            'printf "%s\\n" "$COMPUTEMCP_SUDO_FAKEROOT"',
+        ],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "/nonexistent\n"
+    assert (
+        "env COMPUTEMCP_SUDO_FAKEROOT=/nonexistent /bin/sh -c "
+        in calls.read_text(encoding="utf-8")
+    )
+
+    before = calls.read_text(encoding="utf-8")
+    for rejected in (
+        ["1BAD=x", "/bin/true"],
+        ["BAD-NAME=x", "/bin/true"],
+        ["=x", "/bin/true"],
+        ["A.B=x", "/bin/true"],
+        ["FOO=bar"],
+    ):
+        result = subprocess.run(
+            [str(SHIM), *rejected],
+            text=True,
+            env=env,
+            capture_output=True,
+        )
+        assert result.returncode != 0, (rejected, result.stdout, result.stderr)
+        assert calls.read_text(encoding="utf-8") == before
+
+    no_foo_env = dict(env)
+    no_foo_env.pop("FOO", None)
+    result = subprocess.run(
+        [
+            str(SHIM),
+            "/bin/sh",
+            "-c",
+            'printf "%s|%s\\n" "${FOO-unset}" "$1"',
+            "_",
+            "FOO=argument",
+        ],
+        text=True,
+        env=no_foo_env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "unset|FOO=argument\n"
+
+
+def test_sudo_shim_double_dash_keeps_assignment_as_command(tmp_path):
+    stub, calls, env_log = _fakeroot_stub(tmp_path)
+    env = _base_env(tmp_path, stub)
+    env.pop("FOO", None)
+    output = tmp_path / "double-dash.out"
+    _write_executable(
+        tmp_path / "bin" / "FOO=bar",
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"${{FOO-unset}}\" > {shlex.quote(str(output))}\n",
+    )
+    result = subprocess.run(
+        [str(SHIM), "--", "FOO=bar"],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.read_text(encoding="utf-8") == "unset\n"
+    assert calls.read_text(encoding="utf-8").strip() == "FOO=bar"
+
+
 def test_sudo_shim_strips_stale_fakeroot_environment(tmp_path):
     stub, calls, env_log = _fakeroot_stub(tmp_path)
     env = _base_env(tmp_path, stub)
