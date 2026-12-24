@@ -144,6 +144,21 @@ class _ActivationState(ClosedRequest):
     job_id: str
     request: DataActivationRequest
     decision: DataActivationDecision
+    superseded_nonces: tuple[str, ...] = Field(default_factory=tuple)
+
+    @field_validator("superseded_nonces", mode="before")
+    @classmethod
+    def _normalize_superseded_nonces(cls, value: object) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("superseded nonces must be a list")
+        nonces: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not 1 <= len(item) <= 256:
+                raise ValueError("superseded activation nonce is invalid")
+            nonces.append(item)
+        return tuple(nonces)
 
 
 class _TxEntry(ClosedRequest):
@@ -2360,17 +2375,13 @@ class DataAccessService:
             )
         return state
 
-    def _persist_activation_locked(
+    def _replayed_activation_locked(
         self,
+        existing: _ActivationState,
         req: DataActivationRequest,
-        *,
-        allowed: bool,
-        reason_code: str | None,
-        decision_factory: Callable[[float], DataActivationDecision] | None = None,
-    ) -> tuple[bool, DataActivationDecision | None]:
-        existing = self._load_activation_locked(req.job_id)
-        now = self._now()
-        if existing is not None:
+        now: float,
+    ) -> DataActivationDecision | None:
+        if existing.request.nonce == req.nonce:
             if existing.request != req:
                 raise DataAccessError(
                     "request_state_conflict",
@@ -2383,7 +2394,35 @@ class DataAccessService:
                     "activation decision has expired",
                     504,
                 )
-            return existing.decision.allowed, existing.decision
+            return existing.decision
+        if req.nonce in existing.superseded_nonces:
+            raise DataAccessError(
+                "request_state_conflict",
+                "superseded activation request for job",
+                409,
+            )
+        return None
+
+    def _persist_activation_locked(
+        self,
+        req: DataActivationRequest,
+        *,
+        allowed: bool,
+        reason_code: str | None,
+        decision_factory: Callable[[float], DataActivationDecision] | None = None,
+    ) -> tuple[bool, DataActivationDecision | None]:
+        existing = self._load_activation_locked(req.job_id)
+        now = self._now()
+        superseded: tuple[str, ...] = ()
+        if existing is not None:
+            replayed = self._replayed_activation_locked(existing, req, now)
+            if replayed is not None:
+                return replayed.allowed, replayed
+            # Keep the full history; truncating it would make an old
+            # superseded nonce indistinguishable from a fresh attempt.
+            superseded = tuple(
+                dict.fromkeys((*existing.superseded_nonces, existing.request.nonce))
+            )
         if allowed:
             reason = None
         else:
@@ -2401,7 +2440,12 @@ class DataAccessService:
                 issued_at=now,
                 expires_at=now + ACTIVATION_WINDOW_SECONDS,
             )
-        state = _ActivationState(job_id=req.job_id, request=req, decision=decision)
+        state = _ActivationState(
+            job_id=req.job_id,
+            request=req,
+            decision=decision,
+            superseded_nonces=superseded,
+        )
         path = self._activation / f"{req.job_id}.json"
         self._write_doc_locked(path, state)
         return decision.allowed, decision
@@ -2422,23 +2466,21 @@ class DataAccessService:
         with self._locked():
             existing = self._load_activation_locked(req.job_id)
             now = self._now()
+            same_request = False
             if existing is not None:
-                if existing.request != req:
-                    raise DataAccessError(
-                        "request_state_conflict",
-                        "conflicting activation request for job",
-                        409,
-                    )
-                if now >= existing.decision.expires_at:
-                    raise DataAccessError(
-                        "data_activation_timeout",
-                        "activation decision has expired",
-                        504,
-                    )
+                replayed = self._replayed_activation_locked(existing, req, now)
+                if replayed is not None:
+                    same_request = existing.request.nonce == req.nonce
+                    if not same_request:  # pragma: no cover - replay is same nonce
+                        return replayed.allowed, replayed
             has_current_authorization = (
                 plan is not None and client is not None
             ) or authorized is not None
-            if existing is not None and not has_current_authorization:
+            if (
+                existing is not None
+                and same_request
+                and not has_current_authorization
+            ):
                 return existing.decision.allowed, existing.decision
             if plan is not None and client is not None:
                 use_target = target if target is not None else req.target
@@ -2466,7 +2508,7 @@ class DataAccessService:
                     "activation authorization is required",
                     403,
                 )
-            if existing is None:
+            if existing is None or not same_request:
                 return self._persist_activation_locked(
                     req, allowed=allowed, reason_code=reason
                 )
@@ -2488,7 +2530,10 @@ class DataAccessService:
                     expires_at=now + ACTIVATION_WINDOW_SECONDS,
                 )
                 state = _ActivationState(
-                    job_id=req.job_id, request=req, decision=decision
+                    job_id=req.job_id,
+                    request=req,
+                    decision=decision,
+                    superseded_nonces=existing.superseded_nonces,
                 )
                 path = self._activation / f"{req.job_id}.json"
                 self._write_doc_locked(path, state)
@@ -2506,6 +2551,18 @@ class DataAccessService:
         if not isinstance(req, DataActivationRequest):
             raise DataAccessError("data_source_invalid", "activation request is invalid", 422)
         with self._locked():
+            existing = self._load_activation_locked(req.job_id)
+            if existing is not None:
+                replayed = self._replayed_activation_locked(
+                    existing, req, self._now()
+                )
+                if replayed is not None:
+                    return replayed
+                raise DataAccessError(
+                    "request_state_conflict",
+                    "conflicting activation request for job",
+                    409,
+                )
             _, decision = self._persist_activation_locked(
                 req, allowed=allowed, reason_code=reason_code
             )
