@@ -5212,6 +5212,21 @@ async def test_structured_errors_on_new_routes(tmp_path):
         assert first_body["code"] == "not_found"
         assert first_body["message"] == "job not found"
 
+        unauth_logs = await client.get(f"{missing_job}/logs")
+        assert unauth_logs.status == 401
+        unauth_logs_body = await unauth_logs.json()
+        assert unauth_logs_body["code"] == "unauthorized"
+        assert unauth_logs_body["message"]
+        assert unauth_logs.headers.get("X-Correlation-ID")
+
+        unknown_logs = await client.get(
+            f"{missing_job}/logs", headers=auth("tok-admin")
+        )
+        assert unknown_logs.status == 404
+        unknown_logs_body = await unknown_logs.json()
+        assert unknown_logs_body["code"] == "not_found"
+        assert unknown_logs_body["message"] == "job not found"
+
         submitted = await client.post(
             "/v1/targets/rosi/sbatch",
             headers=auth("tok-alpaka"),
@@ -5223,6 +5238,12 @@ async def test_structured_errors_on_new_routes(tmp_path):
         )
         assert submitted.status == 200, await submitted.text()
         job_id = (await submitted.json())["job_id"]
+        foreign_logs = await client.get(
+            f"/v1/jobs/{job_id}/logs", headers=auth("tok-restricted")
+        )
+        assert foreign_logs.status == 404
+        foreign_logs_body = await foreign_logs.json()
+        assert foreign_logs_body == unknown_logs_body
         bad_wait = await client.get(
             f"/v1/jobs/{job_id}?wait=true&timeout=inf",
             headers=auth("tok-alpaka"),
