@@ -6943,6 +6943,69 @@ def test_hidden_partition_job_cancel_and_provision_reuse(
     assert scancel[0].get("cancelled") == [int(slurm_id)]
 
 
+def test_hidden_partition_recovery_finds_job_by_name(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Lost-id recovery sees a matching job in a hidden partition."""
+    import getpass
+
+    fake_slurm_env.add_partition(
+        "hidden", nodes=[{"name": "n1"}], hidden=True
+    )
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "hiddenrecover",
+        job_id="hr",
+        extra={"FAKE_SLURM_PARTITION": "hidden"},
+    )
+    jobdir = _job_dir(storage, "hiddenrecover", "hr")
+    submit = _run_provision(env, workdir, "submit", "hr")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    assert fake_slurm_env.run(
+        "slurmctl", "start-job", slurm_id
+    ).returncode == 0
+
+    default_view = fake_slurm_env.run(
+        "squeue",
+        "--noheader",
+        "--user",
+        getpass.getuser(),
+        "--format",
+        "%i|%j",
+    )
+    assert default_view.returncode == 0, default_view.stderr
+    assert slurm_id not in default_view.stdout
+
+    # Give accounting only a non-matching row so base without --all cannot
+    # recover the hidden-partition job through the fallback.
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": "999999",
+                "State": "COMPLETED",
+                "Cluster": fake_slurm_env.cluster,
+                "User": getpass.getuser(),
+                "JobName": "computemcp-unrelated",
+            }
+        ]
+    )
+    (jobdir / "jobid").unlink()
+    before = len(_fake_records(fake_slurm_env))
+    observed = _run_provision(env, workdir, "observe", "hr")
+    assert observed.returncode == 0, observed.stderr
+    assert f"SLURM_JOB_ID {slurm_id}" in observed.stdout, observed.stdout
+    assert "STATE starting" in observed.stdout, observed.stdout
+    assert (jobdir / "jobid").read_text().strip() == slurm_id
+    recovery_queries = [
+        r for r in _fake_records(fake_slurm_env)[before:]
+        if r["command"] == "squeue" and "--jobs" not in r["argv"]
+    ]
+    assert any("--all" in r["argv"] for r in recovery_queries), recovery_queries
+
+
 def test_hidden_state_job_is_not_treated_absent(
     tmp_path, stubs, fake_slurm_env
 ):
@@ -7059,7 +7122,14 @@ def test_cluster_recovered_after_startup_scopes_later_state_queries(
     expected_name, _token = _expected_job_name("cc")
     assert (jobdir / "cluster").read_text().strip() == "sitecluster"
     # Simulate losing both id and cluster: recovery gets the cluster from
-    # sacct because the hidden job is absent from recovery's default squeue.
+    # sacct when the active-view squeue query has no matching row.
+    fake_slurm_env.set_command_sequence(
+        "squeue",
+        [
+            {"mode": "raw", "stdout": "", "stderr": "", "exit_code": 0},
+            {"mode": "ok"},
+        ],
+    )
     (jobdir / "jobid").unlink()
     (jobdir / "cluster").unlink()
     fake_slurm_env.configure(
