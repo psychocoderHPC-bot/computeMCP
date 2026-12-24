@@ -1438,3 +1438,82 @@ def test_safe_regex_maps_interpreter_limits_to_invalid_regex(
         )
     assert excinfo.value.code == "invalid_regex"
     assert excinfo.value.status == 400
+
+
+def test_shared_reuse_guard_maps_audience_change_code(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.slurm_policy import PolicyError
+
+    record = SimpleNamespace(
+        kind="shared", data_handles=("data_" + "a" * 16,)
+    )
+    client = SimpleNamespace(client_id="alice", is_admin=False)
+    monkeypatch.setattr(
+        gd, "current_shared_audience", lambda gw, record: ("bob",)
+    )
+    with pytest.raises(PolicyError) as excinfo:
+        gd.check_shared_reuse_data(SimpleNamespace(), client, record)
+    assert excinfo.value.code == "shared_profile_conflict"
+    assert excinfo.value.reason == "data_audience_changed"
+
+
+def test_shared_reuse_guard_detects_plan_audience_change(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.slurm_policy import PolicyError
+
+    record = SimpleNamespace(
+        kind="shared", data_handles=("data_" + "a" * 16,)
+    )
+    client = SimpleNamespace(client_id="alice", is_admin=False)
+    monkeypatch.setattr(
+        gd, "current_shared_audience", lambda gw, record: ("alice",)
+    )
+    monkeypatch.setattr(
+        gd,
+        "reconstruct_record_plan",
+        lambda record: SimpleNamespace(audience=("alice", "bob")),
+    )
+    with pytest.raises(PolicyError) as excinfo:
+        gd.check_shared_reuse_data(SimpleNamespace(), client, record)
+    assert excinfo.value.reason == "data_audience_changed"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["shared_data_access_conflict", "data_source_changed", "data_access_denied"],
+)
+def test_shared_reuse_guard_uses_error_code_not_message(
+    monkeypatch, reason
+) -> None:
+    from types import SimpleNamespace
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp.slurm_policy import PolicyError
+
+    record = SimpleNamespace(
+        kind="shared",
+        data_handles=("data_" + "a" * 16,),
+        target="jupiter",
+    )
+    client = SimpleNamespace(client_id="alice", is_admin=False)
+
+    class Access:
+        def recheck_plan_for_activation(self, **kwargs):
+            return False, reason
+
+    monkeypatch.setattr(
+        gd, "current_shared_audience", lambda gw, record: ("alice",)
+    )
+    monkeypatch.setattr(
+        gd,
+        "reconstruct_record_plan",
+        lambda record: SimpleNamespace(audience=("alice",)),
+    )
+    gw = SimpleNamespace(_data_access=lambda: Access())
+    with pytest.raises(PolicyError) as excinfo:
+        gd.check_shared_reuse_data(gw, client, record)
+    assert excinfo.value.reason == "data_access_conflict"
