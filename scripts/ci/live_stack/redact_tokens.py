@@ -43,22 +43,27 @@ def _replace_file(path: Path, data: bytes, mode: int) -> None:
     tmp = path.with_name(
         f".{path.name}.redact.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     )
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         try:
-            os.replace(tmp, path)
-            return
-        except OSError:
-            # The containing directory may not be writable while the file is
-            # (for example a preserved log); rewrite in place as a fallback.
-            with path.open("wb") as handle:
+            os.fchmod(fd, mode)
+            handle = os.fdopen(fd, "wb")
+            fd = -1
+            with handle:
                 handle.write(data)
                 handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(tmp, path)
+        return
+    except OSError:
+        # The containing directory may not be writable while the file is
+        # (for example a preserved log); rewrite in place as a fallback.
+        with path.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
     finally:
         try:
             os.unlink(tmp)
