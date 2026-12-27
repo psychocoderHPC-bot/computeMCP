@@ -5226,6 +5226,37 @@ def test_ensure_state_dir_rejects_unsafe_paths_before_mutation(
     assert stat.S_IMODE(foreign.stat().st_mode) == 0o755
 
 
+@pytest.mark.parametrize("umask", [0o002, 0o007, 0o022])
+def test_ensure_state_dir_creates_private_parents_under_any_umask(
+    tmp_path, umask
+):
+    module = _load_helper_module()
+    system_dir = tmp_path / "storage" / "system"
+    system_dir.mkdir(parents=True)
+    system_dir.chmod(0o755)
+    state_dir = system_dir / "state" / "jobs" / "job-1"
+    settings_path = state_dir / "srun-test.settings"
+
+    old_umask = os.umask(umask)
+    try:
+        result = module._ensure_state_dir(str(state_dir))
+    finally:
+        os.umask(old_umask)
+
+    assert result == str(state_dir)
+    for directory in (
+        system_dir / "state",
+        system_dir / "state" / "jobs",
+        state_dir,
+    ):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(system_dir.stat().st_mode) == 0o755
+    assert (
+        module._validate_log_state_dir(str(settings_path), "job-1")
+        == str(state_dir)
+    )
+
+
 def test_slm11_tools_dir_owner_and_write_bits_fail_closed(
     scheduler, tmp_path, monkeypatch
 ):
