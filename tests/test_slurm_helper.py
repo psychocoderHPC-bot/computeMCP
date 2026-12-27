@@ -1715,6 +1715,87 @@ def _invalid_test_only_cases():
     cases.append(("gres_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "gres", "--gres=gpu:2")}, "constraint_mismatch"))
     cases.append(("gpus_zero_conflict", {"constraints": {**TEST_CONSTRAINTS, "gpus_per_node": 0}}, "constraint_mismatch"))
     cases.append(("cpus_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "cpus-per-task", "--cpus-per-task=48")}, "constraint_mismatch"))
+    cases.append(
+        (
+            "task_layout_cpus_mismatch",
+            {
+                "argv": _replace_option(
+                    TEST_ONLY_ARGV, "ntasks-per-node", "--ntasks-per-node=2"
+                )
+            },
+            "constraint_mismatch",
+        )
+    )
+    cases.append(
+        (
+            "ntasks_mismatch",
+            {
+                "argv": _replace_option(
+                    _replace_option(TEST_ONLY_ARGV, "nodes", "--nodes=2"),
+                    "gres",
+                    "--gres=gpu:1",
+                )
+                + ["--ntasks=3"],
+                "constraints": {**TEST_CONSTRAINTS, "nodes": 2},
+            },
+            "constraint_mismatch",
+        )
+    )
+    cases.append(
+        (
+            "mincpus_cpus_mismatch",
+            {"argv": TEST_ONLY_ARGV[:-1] + ["--mincpus=48", "--test-only"]},
+            "constraint_mismatch",
+        )
+    )
+    cases.append(
+        (
+            "gpus_total_mismatch",
+            {
+                "argv": _replace_option(
+                    _replace_option(TEST_ONLY_ARGV, "nodes", "--nodes=2"),
+                    "gres",
+                    "--gpus=2",
+                ),
+                "constraints": {
+                    **TEST_CONSTRAINTS,
+                    "nodes": 2,
+                    "gpus_per_node": 2,
+                },
+            },
+            "constraint_mismatch",
+        )
+    )
+    cases.append(
+        (
+            "gpus_per_task_mismatch",
+            {
+                "argv": _replace_option(
+                    _replace_option(
+                        _replace_option(
+                            _replace_option(
+                                TEST_ONLY_ARGV,
+                                "nodes",
+                                "--nodes=2",
+                            ),
+                            "ntasks-per-node",
+                            "--ntasks-per-node=2",
+                        ),
+                        "cpus-per-task",
+                        "--cpus-per-task=12",
+                    ),
+                    "gres",
+                    "--gpus-per-task=2",
+                ),
+                "constraints": {
+                    **TEST_CONSTRAINTS,
+                    "nodes": 2,
+                    "gpus_per_node": 2,
+                },
+            },
+            "constraint_mismatch",
+        )
+    )
     cases.append(("mem_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "mem", "--mem=128000M")}, "constraint_mismatch"))
     cases.append(("gpu_family_conflict", {"argv": TEST_ONLY_ARGV[:-1] + ["--gpus-per-node=1", "--test-only"]}, "conflicting_options"))
     cases.append(("mem_family_conflict", {"argv": TEST_ONLY_ARGV[:-1] + ["--mem-per-cpu=1000M", "--test-only"]}, "conflicting_options"))
@@ -1757,6 +1838,68 @@ def test_test_only_rejects_unsafe_or_mismatched_requests_before_sbatch(
     assert result["remote_cost"] == 0, (name, result)
     assert result["records"] == []
     assert scheduler.invocations() == [], name
+
+
+def test_test_only_accepts_equivalent_task_mincpus_and_gpu_layouts(scheduler):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at 2026-12-17T12:00:00\n",
+        exit_code=0,
+    )
+    valid_cases = (
+        (
+            _replace_option(
+                _replace_option(
+                    TEST_ONLY_ARGV, "ntasks-per-node", "--ntasks-per-node=2"
+                ),
+                "cpus-per-task",
+                "--cpus-per-task=12",
+            ),
+            TEST_CONSTRAINTS,
+        ),
+        (
+            TEST_ONLY_ARGV[:-1] + ["--mincpus=16", "--test-only"],
+            TEST_CONSTRAINTS,
+        ),
+        (
+            _replace_option(
+                _replace_option(TEST_ONLY_ARGV, "nodes", "--nodes=2"),
+                "gres",
+                "--gpus=4",
+            ),
+            {**TEST_CONSTRAINTS, "nodes": 2, "gpus_per_node": 2},
+        ),
+        (
+            _replace_option(
+                _replace_option(
+                    _replace_option(
+                        _replace_option(
+                            TEST_ONLY_ARGV,
+                            "nodes",
+                            "--nodes=2",
+                        ),
+                        "ntasks-per-node",
+                        "--ntasks-per-node=2",
+                    ),
+                    "cpus-per-task",
+                    "--cpus-per-task=12",
+                ),
+                "gres",
+                "--gpus-per-task=1",
+            ),
+            {**TEST_CONSTRAINTS, "nodes": 2, "gpus_per_node": 2},
+        ),
+    )
+    for argv, constraints in valid_cases:
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            make_test_only_request(argv=argv, constraints=constraints)
+        )
+        assert result["status"] == "ok", (argv, result)
+        assert result["code"] == "test_passed", (argv, result)
+        invocations = scheduler.invocations("sbatch")
+        assert len(invocations) == 1
+        assert invocations[0]["argv"] == list(argv)
 
 
 def test_test_only_missing_sbatch_is_unavailable_without_fallback(tmp_path):
