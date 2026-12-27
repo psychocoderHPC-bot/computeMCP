@@ -5023,10 +5023,28 @@ def _ensure_state_dir(state_dir):
         return True
 
     if not _check_existing():
-        try:
-            os.makedirs(path, mode=0o700, exist_ok=True)
-        except OSError:
-            raise RequestRejected("state_dir_invalid")
+        missing = [path]
+        current = os.path.dirname(path)
+        while current and current != os.path.dirname(current):
+            try:
+                os.lstat(current)
+                break
+            except FileNotFoundError:
+                missing.append(current)
+            except OSError:
+                raise RequestRejected("state_dir_invalid")
+            current = os.path.dirname(current)
+        for directory in reversed(missing):
+            try:
+                os.mkdir(directory, 0o700)
+            except FileExistsError:
+                continue
+            except OSError:
+                raise RequestRejected("state_dir_invalid")
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
         if not _check_existing():
             raise RequestRejected("state_dir_invalid")
     try:
