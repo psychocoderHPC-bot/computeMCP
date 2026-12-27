@@ -171,6 +171,32 @@ def test_redact_tokens_rejects_verification_failure(tmp_path, monkeypatch):
     assert "secret-value" in artifact.read_text(encoding="utf-8")
 
 
+def test_redact_tokens_fails_when_subdirectory_cannot_be_traversed(
+    tmp_path, monkeypatch, capsys
+):
+    module = _load_module("redact_tokens_walk_error_test", REDACT_TOKENS)
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    artifact = blocked / "pytest.log"
+    artifact.write_text("secret-value\n", encoding="utf-8")
+    real_scandir = os.scandir
+
+    def failing_scandir(path="."):
+        if Path(path) == blocked:
+            raise PermissionError(13, "Permission denied", str(blocked))
+        return real_scandir(path)
+
+    monkeypatch.setattr(module.os, "scandir", failing_scandir)
+    with pytest.raises(RuntimeError, match="cannot traverse log directory"):
+        module.redact_tree(tmp_path, [b"secret-value"])
+
+    monkeypatch.setenv("COMPUTEMCP_LIVE_TOKEN_LIVE", "secret-value")
+    monkeypatch.setattr(sys, "argv", ["redact_tokens.py", str(tmp_path)])
+    assert module.main() == 1
+    assert "cannot traverse log directory" in capsys.readouterr().err
+    assert "secret-value" in artifact.read_text(encoding="utf-8")
+
+
 def test_render_config_writes_private_files_atomically(tmp_path):
     config_file = tmp_path / "gateway" / "config.toml"
     tokens_file = tmp_path / "gateway" / "tokens.toml"
