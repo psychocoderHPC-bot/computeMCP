@@ -90,6 +90,7 @@ def _mount_plan(
     shared: bool = False,
     audience: tuple[str, ...] = (),
     grant_revision: int = 1,
+    resource_revision: int = 1,
 ) -> DataMountPlan:
     normalized = tuple(sorted(handles))
     specs = tuple(
@@ -97,7 +98,7 @@ def _mount_plan(
             handle,
             access=access,
             grant_revision=grant_revision,
-            resource_revision=grant_revision,
+            resource_revision=resource_revision,
         )
         for handle in normalized
     )
@@ -432,8 +433,12 @@ def test_plan_data_plan_evidence_changes_digest_and_summary() -> None:
     assert plan.plan_digest != handles_only.plan_digest
     assert plan.deployment_digest != handles_only.deployment_digest
 
-    # A grant revision change with the same handles changes the frozen plan.
-    revised = _mount_plan([H_A, H_B], access="rw", shared=True, audience=("A", "B"), grant_revision=2)
+    # A grant revision change with the same handles keeps the shared digest
+    # (client-independent facts) while the frozen mount evidence changes.
+    revised = _mount_plan(
+        [H_A, H_B], access="rw", shared=True, audience=("A", "B"), grant_revision=2
+    )
+    assert revised.digest == mount_plan.digest
     revised_plan = resolve_effective_plan(
         snap,
         PlanInput(
@@ -446,8 +451,66 @@ def test_plan_data_plan_evidence_changes_digest_and_summary() -> None:
         ),
         mode="submit",
     )
-    assert revised_plan.plan_digest != plan.plan_digest
-    assert revised_plan.deployment_digest != plan.deployment_digest
+    assert revised_plan.plan_digest == plan.plan_digest
+    assert revised_plan.deployment_digest == plan.deployment_digest
+    assert revised_plan.data_plan_digest == plan.data_plan_digest == mount_plan.digest
+    assert [dict(item)["grant_revision"] for item in revised_plan.data_mounts] == [2, 2]
+    assert [dict(item)["resource_revision"] for item in revised_plan.data_mounts] == [
+        1,
+        1,
+    ]
+
+    # A resource revision change alters the shared digest and frozen plan.
+    resource_revised = _mount_plan(
+        [H_A, H_B],
+        access="rw",
+        shared=True,
+        audience=("A", "B"),
+        resource_revision=2,
+    )
+    assert resource_revised.digest != mount_plan.digest
+    resource_revised_plan = resolve_effective_plan(
+        snap,
+        PlanInput(
+            principal="A",
+            target="site",
+            queue="q1",
+            environment="dev",
+            data_handles=[H_A, H_B],
+            data_plan=resource_revised,
+        ),
+        mode="submit",
+    )
+    assert resource_revised_plan.plan_digest != plan.plan_digest
+    assert resource_revised_plan.deployment_digest != plan.deployment_digest
+
+    # Private plans retain grant revision in the digest and frozen plan.
+    private_base = resolve_effective_plan(
+        snap,
+        PlanInput(
+            principal="A",
+            target="site",
+            queue="q1",
+            environment="dev",
+            data_handles=[H_A, H_B],
+            data_plan=_mount_plan([H_A, H_B], access="rw"),
+        ),
+        mode="submit",
+    )
+    private_revised = resolve_effective_plan(
+        snap,
+        PlanInput(
+            principal="A",
+            target="site",
+            queue="q1",
+            environment="dev",
+            data_handles=[H_A, H_B],
+            data_plan=_mount_plan([H_A, H_B], access="rw", grant_revision=2),
+        ),
+        mode="submit",
+    )
+    assert private_revised.plan_digest != private_base.plan_digest
+    assert private_revised.deployment_digest != private_base.deployment_digest
 
     mismatch = _mount_plan([H_A])
     with pytest.raises(PolicyError) as excinfo:
