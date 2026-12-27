@@ -223,6 +223,40 @@ class Barrier:
             f"with {self.parties} parties"
         )
 
+    @staticmethod
+    def _entry_alive(entry: str) -> bool:
+        """Return whether a queued FIFO belongs to a live waiting process."""
+        if not os.path.exists(entry):
+            return False
+        parts = os.path.basename(entry).split("-")
+        if len(parts) >= 2 and parts[0] == "fifo":
+            try:
+                pid = int(parts[1])
+            except ValueError:
+                return True
+            if pid > 0 and hasattr(os, "kill"):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except OSError:
+                    return True
+        return True
+
+    def _discard_waiter(self, fifo: Path) -> None:
+        """Remove this waiter from shared state after an aborted arrival."""
+        with contextlib.suppress(OSError):
+            with self._file_lock():
+                state = self._load_state()
+                entry = str(fifo)
+                if entry not in state["queue"]:
+                    return
+                state["queue"] = [
+                    queued for queued in state["queue"] if queued != entry
+                ]
+                state["count"] = len(state["queue"])
+                self._save_state(state)
+
     def arrive(self) -> None:
         if self.parties == 1:
             self.path.mkdir(parents=True, exist_ok=True)
@@ -233,16 +267,25 @@ class Barrier:
         )
         os.mkfifo(fifo, 0o600)
         read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        completed = False
         try:
             leader = False
             notify: list[str] = []
             with self._file_lock():
                 state = self._load_state()
-                state["queue"].append(str(fifo))
-                state["count"] += 1
+                queue: list[str] = []
+                for entry in state["queue"]:
+                    if not self._entry_alive(entry):
+                        with contextlib.suppress(OSError):
+                            os.unlink(entry)
+                        continue
+                    queue.append(entry)
+                queue.append(str(fifo))
+                state["queue"] = queue
+                state["count"] = len(queue)
                 if state["count"] >= self.parties:
                     leader = True
-                    notify = list(state["queue"][:-1])
+                    notify = list(queue[:-1])
                     state = {
                         "round": int(state.get("round", 0)) + 1,
                         "count": 0,
@@ -250,6 +293,7 @@ class Barrier:
                     }
                 self._save_state(state)
             if leader:
+                completed = True
                 for entry in notify:
                     try:
                         write_fd = os.open(
@@ -277,6 +321,7 @@ class Barrier:
                 except BlockingIOError:
                     continue
                 if data:
+                    completed = True
                     return
                 if not os.path.exists(fifo):
                     return
@@ -285,6 +330,8 @@ class Barrier:
                 os.close(read_fd)
             with contextlib.suppress(OSError):
                 os.unlink(fifo)
+            if not completed:
+                self._discard_waiter(fifo)
 
     def wait(self, timeout: float | None = None) -> None:
         if timeout is None:
