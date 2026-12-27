@@ -200,6 +200,7 @@ jobs:
             tests/test_gateway_restart_open_refresh.py \
             tests/test_gateway_v2.py \
             tests/test_headless_logs_http.py \
+            tests/test_headless_workspace.py \
             tests/test_jobs.py \
             tests/test_jobs_hardening.py \
             tests/test_jobs_recovery.py \
