@@ -41,8 +41,9 @@ from compute_mcp.config import (
     load_config,
     parse_config,
 )
-from compute_mcp.gateway import Gateway
+from compute_mcp.gateway import Gateway, JobNotReady
 from compute_mcp.slurm_draft import _render_generic_toml
+from compute_mcp.ssh_backend import StaleConnectionError
 from compute_mcp.slurm_policy import (
     PlanInput,
     PolicyError,
@@ -4553,6 +4554,85 @@ def _ready_managed_record(store, job_id: str, *, generation: int = 0):
     )
     store.save_record(ready)
     return ready
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("stale_generation", StaleConnectionError),
+        ("terminal", JobNotReady),
+    ],
+)
+async def test_rejected_authenticated_cas_is_a_failed_job_dial(
+    tmp_path, mutation, expected_error
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["environments"]["development"][
+        "host_key_sha256"
+    ] = PIN_A
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        submitted = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": f"cas-reject-{mutation}",
+            },
+        )
+        assert submitted.status == 200, await submitted.text()
+        job_id = (await submitted.json())["job_id"]
+        store = env.gw._ensure_jobs().store
+        record = _ready_managed_record(store, job_id, generation=1)
+
+        def bump_generation(current):
+            current.generation = record.generation + 1
+            return current
+
+        def mark_terminal(current):
+            current.state = jobcore.TERMINAL
+            current.container_endpoint = None
+            current.relay_endpoint = None
+            return current
+
+        if mutation == "stale_generation":
+            store.mutate_record(
+                job_id, expected_revision=None, mutate=bump_generation
+            )
+        else:
+            store.mutate_record(
+                job_id, expected_revision=None, mutate=mark_terminal
+            )
+
+        dialed = []
+
+        class _Conn:
+            def __init__(self):
+                self.closed = False
+
+            def is_closed(self):
+                return self.closed
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                return None
+
+        async def fake_job_connection(*args, **kwargs):
+            conn = _Conn()
+            dialed.append(conn)
+            return conn
+
+        env.gw.backend.job_connection = fake_job_connection
+        with pytest.raises(expected_error):
+            await env.gw._job_connection(record)
+        assert dialed and all(conn.closed for conn in dialed)
+    finally:
+        await client.close()
+        await env.gw.stop()
 
 
 async def test_detached_substate_and_reattach_on_next_use(tmp_path, caplog):
