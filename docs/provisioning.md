@@ -61,8 +61,10 @@ host-home = "/scratch/USER/computemcp-host-home"
 ```
 
 Because a bundle block is present, `provision_command` is **not** required:
-the gateway itself runs the deployed helper. Only set `provision_command` to
-opt back into manual management.
+the gateway itself runs the deployed helper. Canonical Slurm targets reject a
+non-empty `provision_command` at config load and always use the shipped bundle;
+only a non-Slurm bundle target may set `provision_command` alongside `[bundle]`
+to opt back into manual management.
 
 The gateway deploys the bundle over the route connection. It creates
 `deploy-dir` with `mkdir -p` over the exec channel first, uploads over SFTP,

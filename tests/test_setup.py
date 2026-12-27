@@ -3971,11 +3971,20 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
         assert entries, f"manifest group {group} is empty"
         for key, default, hint in entries:
             assert hint, f"{group}.{key} lacks a discovery hint"
-    # Shipped examples must expose every schema option, active or commented.
+    # Shipped examples must expose every schema option, active or commented, or
+    # explain in prose when the canonical Slurm target rejects it.
+    def _example_exposes_key(key, default):
+        if _has_manifest_key(examples_text, key, default):
+            return True
+        leaf = re.escape(key.split(".")[-1])
+        return bool(
+            re.search(rf"(?m)\b{leaf}\b[^\n]*\bnot available on canonical\b", examples_text)
+        )
+
     missing_examples = []
     for group, entries in SCHEMA_OPTIONAL_KEYS.items():
         for key, default, _hint in entries:
-            if not _has_manifest_key(examples_text, key, default):
+            if not _example_exposes_key(key, default):
                 missing_examples.append(f"{group}:{key}")
     assert not missing_examples, missing_examples
     # Generated configuration exposes every option except the intentionally
