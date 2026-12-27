@@ -14,7 +14,7 @@ import asyncssh
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from compute_mcp.auth import hash_token
+from compute_mcp.auth import AuthError, hash_token
 from compute_mcp.config import (
     ClientConfig,
     ConfigError,
@@ -1998,6 +1998,105 @@ async def test_reload_malformed_keeps_old_config(tmp_path):
     with pytest.raises(ConfigError):
         await gw.reload()
     assert set(gw.runtimes) == {"hal"}
+
+
+def _write_token_file_reload_config(
+    path, *, token_file=None, inline_token=None
+) -> None:
+    auth = f'\n[auth]\ntoken_file = "{token_file}"\n' if token_file is not None else ""
+    token = f'token = "{inline_token}"\n' if inline_token is not None else ""
+    path.write_text(
+        f"""
+config-version = 2
+{auth}
+[clients.ci]
+{token}
+[clients.ci.access.hal]
+max-jobs = 1
+
+[targets.hal]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 9
+user = "agent"
+host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+native_access = true
+"""
+    )
+
+
+async def test_reload_rereads_auth_token_file_reference(tmp_path):
+    from compute_mcp.config import load_config
+
+    old_tokens = tmp_path / "old-tokens.toml"
+    new_tokens = tmp_path / "new-tokens.toml"
+    old_tokens.write_text(f'[tokens]\nci = "{hash_token("old-secret")}"\n')
+    new_tokens.write_text(f'[tokens]\nci = "{hash_token("new-secret")}"\n')
+    cfg_file = tmp_path / "config.toml"
+    _write_token_file_reload_config(cfg_file, token_file=old_tokens)
+    gw = Gateway(load_config(cfg_file))
+    assert gw.config.token_file == str(old_tokens)
+    assert gw.auth.authenticate_bearer("Bearer old-secret").client_id == "ci"
+
+    _write_token_file_reload_config(cfg_file, token_file=new_tokens)
+    await gw.reload()
+
+    assert gw.config.token_file == str(new_tokens)
+    assert gw.config.clients["ci"].token_sha256 == hash_token("new-secret")
+    assert gw.auth.authenticate_bearer("Bearer new-secret").client_id == "ci"
+    with pytest.raises(AuthError):
+        gw.auth.authenticate_bearer("Bearer old-secret")
+
+
+async def test_reload_allows_removing_auto_detected_token_file(tmp_path):
+    from compute_mcp.config import load_config
+
+    cfgdir = tmp_path / "gateway"
+    cfgdir.mkdir()
+    cfg_file = cfgdir / "config.toml"
+    tokens = cfgdir / "tokens.toml"
+    tokens.write_text(f'[tokens]\nci = "{hash_token("external-secret")}"\n')
+    _write_token_file_reload_config(cfg_file)
+    gw = Gateway(load_config(cfg_file))
+    assert gw.config.token_file == str(tokens)
+    assert gw.auth.authenticate_bearer("Bearer external-secret").client_id == "ci"
+
+    _write_token_file_reload_config(cfg_file, inline_token="inline-secret")
+    tokens.unlink()
+    await gw.reload()
+
+    assert gw.config.token_file is None
+    assert gw.config.clients["ci"].token_sha256 == hash_token("inline-secret")
+    assert gw.auth.authenticate_bearer("Bearer inline-secret").client_id == "ci"
+    with pytest.raises(AuthError):
+        gw.auth.authenticate_bearer("Bearer external-secret")
+
+
+async def test_reload_keeps_explicit_cli_token_file_override(tmp_path):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import build_production_gateway
+
+    config_tokens = tmp_path / "config-tokens.toml"
+    cli_tokens = tmp_path / "cli-tokens.toml"
+    config_tokens.write_text(f'[tokens]\nci = "{hash_token("config-secret")}"\n')
+    cli_tokens.write_text(f'[tokens]\nci = "{hash_token("cli-secret")}"\n')
+    cfg_file = tmp_path / "config.toml"
+    _write_token_file_reload_config(cfg_file, token_file=config_tokens)
+
+    gw = build_production_gateway(
+        load_config(cfg_file, token_file=str(cli_tokens)),
+        token_file_override=str(cli_tokens),
+        state_root=tmp_path / "state",
+    )
+    assert gw.config.token_file == str(cli_tokens)
+    assert gw.auth.authenticate_bearer("Bearer cli-secret").client_id == "ci"
+
+    await gw.reload()
+
+    assert gw.config.token_file == str(cli_tokens)
+    assert gw.auth.authenticate_bearer("Bearer cli-secret").client_id == "ci"
+    with pytest.raises(AuthError):
+        gw.auth.authenticate_bearer("Bearer config-secret")
 
 
 async def test_health_no_auth_required():

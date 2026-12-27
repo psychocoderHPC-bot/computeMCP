@@ -1773,6 +1773,7 @@ class Gateway:
         transport_override: str | None = None,
         *,
         state_root: str | os.PathLike[str] | None = None,
+        token_file_override: str | None = None,
         job_poll_interval: float = DEFAULT_JOB_POLL_INTERVAL,
         job_poll_steady_interval: float = DEFAULT_JOB_POLL_STEADY_INTERVAL,
         slurm_transport: Any = None,
@@ -1780,6 +1781,10 @@ class Gateway:
     ):
         validate_config_allocations(config)
         self.config = config
+        # Only a user-supplied CLI --token-file overrides reload resolution;
+        # config.token_file may be [auth]- or auto-detected and must be
+        # re-evaluated from the reloaded config.
+        self.token_file_override = token_file_override
         self.transport_override = transport_override
         self._apply_transport_override()
         self.policy_snapshot = self._snapshot_for(self.config)
@@ -10104,7 +10109,7 @@ class Gateway:
         path = self.config.config_path
         if not path:
             raise ConfigError("no config path recorded; cannot reload")
-        new_config = load_config(path, token_file=self.config.token_file)
+        new_config = load_config(path, token_file=self.token_file_override)
         return await self.apply_config(new_config)
 
     async def apply_config(self, new_config: GatewayConfig) -> dict:
@@ -16771,6 +16776,7 @@ def build_production_gateway(
     *,
     transport_override: str | None = None,
     state_root: str | os.PathLike[str] | None = None,
+    token_file_override: str | None = None,
     slurm_transport: Any = None,
 ) -> Gateway:
     """Construct the gateway with its managed Slurm transport wiring."""
@@ -16780,6 +16786,7 @@ def build_production_gateway(
         config,
         transport_override=transport_override,
         state_root=state_root,
+        token_file_override=token_file_override,
         slurm_transport=slurm_transport,
     )
     gateway.route_opener = _production_route_opener(gateway)
@@ -16801,6 +16808,7 @@ async def _amain(args: argparse.Namespace) -> int:
         config,
         transport_override=args.transport,
         state_root=state_root,
+        token_file_override=args.token_file,
     )
     app = gateway.create_app()
     runner = web.AppRunner(app)
