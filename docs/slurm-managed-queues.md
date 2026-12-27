@@ -420,6 +420,10 @@ qos = "debug"
 default-environment = "development"
 default-time = "00:10:00"
 
+[targets.rosi.queues.gpu-debug.limits]
+nodes = 1
+time = "00:30:00"
+
 [targets.rosi.queues.gpu-debug.test]
 pairs = [{ account = "proj", qos = "debug" }]
 max-nodes = 1
