@@ -3154,6 +3154,85 @@ async def test_test_only_route_concurrency_is_realized(tmp_path):
         assert transport.max_active == max_expected
 
 
+@pytest.mark.parametrize("action", ["supersede", "revoke"])
+async def test_in_flight_test_draft_result_respects_lost_currency(tmp_path, action):
+    env = make_v2_env(tmp_path / action, raw=raw_without_hooks())
+    base = env.clock.now()
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        f"rosi-inflight-{action}",
+        now=base,
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original = env.service._invoke_test_transport
+
+    async def blocked(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    env.service._invoke_test_transport = blocked
+    task = asyncio.create_task(
+        env.service.test_draft(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            draft.draft_id,
+            1,
+            now=base + 1,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    if action == "supersede":
+        second = await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            f"rosi-inflight-{action}",
+            previous=draft.draft_id,
+            now=base + 2,
+        )
+        assert second.revision == 2
+    else:
+        env.service.revoke("alpaka", draft.draft_id, now=base + 2)
+    release.set()
+    result = await asyncio.wait_for(task, timeout=5)
+    assert result.status == "passed"
+    record = env.service._store.load(draft.draft_id)
+    assert record is not None
+    old = record["revisions"]["1"]
+    old_evidence = old.get("test_evidence")
+    assert not (
+        isinstance(old_evidence, dict)
+        and old_evidence.get("status") == "passed"
+        and not old_evidence.get("stale_reason")
+    )
+    assert old["tested_shapes"] == []
+    if action == "supersede":
+        assert old.get("superseded") is True
+        old_view = env.service.get(
+            "alpaka",
+            draft.draft_id,
+            1,
+            snapshot=env.snapshot,
+            now=base + 3,
+        )
+        assert old_view.tested_shapes == ()
+        validation = await env.service.validate_offline(
+            old_view,
+            principal="alpaka",
+            snapshot=env.snapshot,
+            now=base + 3,
+        )
+        assert validation["tested_digest"] is None
+        assert validation["tested_match"] is None
+
+
 async def test_parser_advertising_capabilities_keep_transport_failures_inconclusive(
     tmp_path,
 ):

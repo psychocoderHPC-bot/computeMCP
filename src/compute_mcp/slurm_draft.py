@@ -6542,9 +6542,19 @@ class SlurmDraftService:
         evidence = _test_result_evidence(mapped)
         with self._store.locked():
             record = self._store.load(draft_id)
-            if record is not None:
+            if (
+                record is not None
+                and record.get("principal") == principal
+                and not record.get("revoked")
+                and when < float(record.get("expires_at", 0))
+            ):
                 rev = (record.get("revisions") or {}).get(str(revision))
-                if isinstance(rev, dict):
+                if (
+                    isinstance(rev, dict)
+                    and not rev.get("invalidated")
+                    and not rev.get("superseded")
+                    and revision == int(record.get("latest_revision", 0))
+                ):
                     rev["test_evidence"] = evidence
                     if mapped.status == "passed":
                         label = _shape_label(plan)
