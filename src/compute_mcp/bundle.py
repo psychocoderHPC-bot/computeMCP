@@ -2221,6 +2221,43 @@ def _validate_resolved_deploy_layout(
             f"{home_base!r}"
         )
 
+    base_protected: list[tuple[str, str]] = []
+    if state_path is not None:
+        base_protected.append(("state", state_path))
+    base_protected.append(("deploy", deploy_dir))
+    if storage_root is not None:
+        base_protected.append(("storage-root", storage_root))
+    workspace_root: str | None = None
+    if home_base is not None:
+        for label, protected_path in base_protected:
+            if label == "deploy":
+                continue
+            if _layout_paths_overlap_fail_closed(home_base, protected_path):
+                raise DeploymentLayoutError(
+                    f"resolved home_base {home_base!r} overlaps the {label} path "
+                    f"{protected_path!r}; keep job state, the storage root and "
+                    "the deploy directory outside mounted homes"
+                )
+        base_prefix = "" if home_base == "/" else home_base
+        workspace_root = f"{base_prefix}/{target.name}/workspaces"
+        for label, protected_path in base_protected:
+            if _layout_paths_overlap_fail_closed(
+                workspace_root, protected_path
+            ):
+                raise DeploymentLayoutError(
+                    f"resolved workspace root {workspace_root!r} overlaps the "
+                    f"{label} path {protected_path!r}; keep job state, storage, "
+                    "the deploy directory and queue trees outside the workspace root"
+                )
+        if resolved_host_home is not None and _layout_paths_overlap_fail_closed(
+            resolved_host_home, workspace_root
+        ):
+            raise DeploymentLayoutError(
+                f"resolved container host_home {resolved_host_home!r} overlaps "
+                f"the workspace root {workspace_root!r}; keep mounted homes "
+                "outside the workspace root"
+            )
+
     policy = getattr(target, "slurm_policy", None)
     queues = getattr(policy, "queues", None) or {}
     from .slurm_policy import QueueProfile
@@ -2229,6 +2266,7 @@ def _validate_resolved_deploy_layout(
         if not isinstance(queue, QueueProfile):
             continue
         for environment_name in sorted(queue.environments):
+            environment_dir: str | None = None
             if storage_root is not None:
                 environment_dir = _join_safe(
                     storage_root,
@@ -2242,6 +2280,17 @@ def _validate_resolved_deploy_layout(
                     raise DeploymentLayoutError(
                         f"resolved deploy path {deploy_dir!r} overlaps the "
                         f"environment path {environment_dir!r}"
+                    )
+                if (
+                    resolved_host_home is not None
+                    and _layout_paths_overlap_fail_closed(
+                        resolved_host_home, environment_dir
+                    )
+                ):
+                    raise DeploymentLayoutError(
+                        f"resolved container host_home {resolved_host_home!r} "
+                        f"overlaps the environment path {environment_dir!r}; "
+                        "keep mounted homes and the environment tree separate"
                     )
             if home_base is not None:
                 environment_home = _join_safe(
@@ -2257,6 +2306,28 @@ def _validate_resolved_deploy_layout(
                         f"resolved deploy path {deploy_dir!r} overlaps the "
                         f"environment home path {environment_home!r}"
                     )
+                environment_protected: list[tuple[str, str]] = []
+                if state_path is not None:
+                    environment_protected.append(("state", state_path))
+                if environment_dir is not None:
+                    environment_protected.append(
+                        ("environment", environment_dir)
+                    )
+                if storage_root is not None:
+                    environment_protected.append(
+                        ("storage-root", storage_root)
+                    )
+                for label, protected_path in environment_protected:
+                    if _layout_paths_overlap_fail_closed(
+                        environment_home, protected_path
+                    ):
+                        raise DeploymentLayoutError(
+                            f"resolved queue {queue_name!r} environment "
+                            f"{environment_name!r} home_base "
+                            f"{environment_home!r} overlaps the {label} path "
+                            f"{protected_path!r}; keep job state, the "
+                            "environment and the storage root outside mounted homes"
+                        )
 
 
 async def ensure_deployed(
