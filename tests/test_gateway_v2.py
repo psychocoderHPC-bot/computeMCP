@@ -4776,6 +4776,66 @@ async def test_scheduler_cluster_mismatch_rejected_at_submit(
         assert len(transport.submits) == 1
         assert len(transport.cancel_calls) == 1
         assert transport.cancel_calls[0]["cluster"] == "othercluster"
+        assert transport.cancel_calls[0]["timeout"] == 905.0
+        records = env.gw.job_store.scan()
+        assert all(record.charged is False for record in records)
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_scheduler_cluster_mismatch_lifecycle_cancel_uses_905_deadline(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    seen: list[tuple[str, object]] = []
+
+    class LifecycleOnlyTransport(FakeTransport):
+        cancel_job = None
+
+        async def lifecycle(self, target, request, *, timeout=None):
+            seen.append((request.op, timeout))
+            return SimpleNamespace(
+                status="ok",
+                code="cancel_requested",
+                records=[
+                    {
+                        "scheduler_id": request.scheduler_id,
+                        "cluster": request.cluster,
+                        "cancel_requested": True,
+                        "cancel_status": "ok",
+                        "cancel_code": "cancel_requested",
+                        "cancel_unproven": False,
+                    }
+                ],
+            )
+
+    transport = LifecycleOnlyTransport()
+    original_submit = transport.submit_plan
+
+    async def mismatched_submit(target, plan, **kwargs):
+        outcome = await original_submit(target, plan, **kwargs)
+        outcome.records[0]["cluster"] = "othercluster"
+        return outcome
+
+    transport.submit_plan = mismatched_submit
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "cluster-mismatch-lifecycle",
+            },
+        )
+        assert resp.status == 409, await resp.text()
+        body = await resp.json()
+        assert body["code"] == "cluster_mismatch"
+        assert seen == [("CANCEL", 905.0)]
         records = env.gw.job_store.scan()
         assert all(record.charged is False for record in records)
     finally:
