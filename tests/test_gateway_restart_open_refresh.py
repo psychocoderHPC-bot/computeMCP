@@ -187,3 +187,125 @@ async def test_restart_nonadmin_open_admin_refresh_reuses_job_without_resubmit(
     finally:
         await restarted.gw.stop()
         await restarted.harness.close()
+
+
+@pytest.mark.parametrize("path", ["ready", "detached"])
+@pytest.mark.parametrize("mode", ["direct", "mux"])
+async def test_reattach_cleanup_spares_new_generation_transports(
+    tmp_path, mode, path, monkeypatch
+):
+    """Old-generation cleanup must not close a concurrently established
+    forward or SSH connection for the freshly published generation."""
+    env = await open_managed_gateway(tmp_path, mode=mode, open_route=True)
+    try:
+        client = await managed_client(env.gw)
+        try:
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": f"reattach-clean-{mode}"},
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+        finally:
+            await client.close()
+
+        record = env.gw.job_store.load_record(job_id)
+        env.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[
+                _observe_row(job_id, record.slurm_job_id, record.partition)
+            ],
+        )
+        env.helper.set_result(
+            "ATTACH",
+            status="ok",
+            code="attached",
+            records=[_attach_result(job_id, record.slurm_job_id)],
+        )
+        await env.gw.poll_jobs_once()
+        ready = env.gw.job_store.load_record(job_id)
+        assert ready.state == jobs.READY
+        old_generation = ready.generation
+        new_generation = old_generation + 1
+
+        forwards = {(job_id, old_generation): object()}
+        connections = {(job_id, old_generation): object()}
+        sessions = {(job_id, old_generation): object()}
+        files = {(job_id, old_generation): object()}
+
+        class RecordingTunnel:
+            connection = object()
+            mux = env.session if mode == "mux" else None
+
+            def is_alive(self):
+                return True
+
+            async def close_job_forward(self, job_id_arg, *, generation=None):
+                for key in list(forwards):
+                    if key[0] == job_id_arg and (
+                        generation is None or key[1] == generation
+                    ):
+                        forwards.pop(key, None)
+
+            async def stop(self, *, close_connection=True):
+                pass
+
+        env.gw.runtimes["rosi"].state = "connected"
+        env.gw.runtimes["rosi"].tunnel = RecordingTunnel()
+
+        async def disconnect_job(job_id_arg, *, generation=None):
+            for key in list(connections):
+                if key[0] == job_id_arg and (
+                    generation is None or key[1] == generation
+                ):
+                    connections.pop(key, None)
+
+        monkeypatch.setattr(env.gw.backend, "disconnect_job", disconnect_job)
+
+        async def close_for_job(job_id_arg, reason="job stopped"):
+            for key in list(sessions):
+                if key[0] == job_id_arg:
+                    sessions.pop(key, None)
+            return 1
+
+        monkeypatch.setattr(env.gw.sessions, "close_for_job", close_for_job)
+
+        async def close_job(job_id_arg):
+            for key in list(files):
+                if key[0] == job_id_arg:
+                    files.pop(key, None)
+            return True
+
+        monkeypatch.setattr(env.gw.files, "close_job", close_job)
+
+        original_close_forward = env.gw._close_job_forward
+
+        async def racing_close_forward(job_id_arg, *args, **kwargs):
+            current = env.gw.job_store.load_record(job_id_arg)
+            assert current.generation == new_generation
+            generation = current.generation
+            forwards[(job_id_arg, generation)] = object()
+            connections[(job_id_arg, generation)] = object()
+            sessions[(job_id_arg, generation)] = object()
+            files[(job_id_arg, generation)] = object()
+            await original_close_forward(job_id_arg, *args, **kwargs)
+
+        monkeypatch.setattr(
+            env.gw, "_close_job_forward", racing_close_forward
+        )
+
+        if path == "ready":
+            await env.gw._reattach_ready_jobs("rosi")
+        else:
+            await env.gw._reattach_detached_job(ready)
+        after = env.gw.job_store.load_record(job_id)
+        assert after.generation == new_generation
+        for resource in (forwards, connections, sessions, files):
+            assert (job_id, old_generation) not in resource
+            assert (job_id, new_generation) in resource
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
