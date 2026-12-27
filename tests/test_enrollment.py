@@ -156,17 +156,35 @@ def test_c02_multiple_pending_enrollments_are_independent():
     mgr = EnrollmentManager()
     first, _ = mgr.create("alpha", ("rosi",), None, "10.0.0.1")
     second, _ = mgr.create("beta", ("rosi",), None, "10.0.0.2")
+    third, _ = mgr.create("gamma", ("rosi",), None, "10.0.0.3")
     access = {"rosi": {"max-jobs": 1, "shared-create": False}}
+    other_access = {"rosi": {"max-jobs": 2, "shared-create": True}}
     mgr.approve(first.request_id, access=access)
-    mgr.deny(second.request_id)
+    mgr.approve(second.request_id, access=other_access)
+    mgr.deny(third.request_id)
     assert first.status == APPROVED
+    assert second.status == APPROVED
     assert first.access == access
-    assert second.status == DENIED
-    assert second.access is None
-    assert second.token is None
+    assert second.access == other_access
+    assert first.access is not second.access
+    assert first.token
+    assert second.token
     assert first.token != second.token
-    with pytest.raises(EnrollmentError):
-        mgr.create("alpha", (), None, None)
+    assert third.status == DENIED
+    assert third.access is None
+    assert third.token is None
+    # Denying one request leaves the approved requests and their tokens intact.
+    assert first.status == APPROVED
+    assert second.status == APPROVED
+    for duplicate in ("alpha", "beta"):
+        with pytest.raises(EnrollmentError):
+            mgr.create(duplicate, (), None, None)
+    first_token, second_token = first.token, second.token
+    assert mgr.consume(first) == first_token
+    assert mgr.consume(second) == second_token
+    assert first_token != second_token
+    assert first.status == "consumed"
+    assert second.status == "consumed"
 
 
 def test_c02_approve_without_grants_keeps_empty_grant_shape():
