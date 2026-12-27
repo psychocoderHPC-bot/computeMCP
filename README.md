@@ -495,8 +495,10 @@ listener/forward and mux/helper channels are installed only after route auth
 succeeds; failed, missing, expired or replayed auth or a wrong passphrase opens
 no listener, forward or channel and runs no provisioning. Container hops stay
 key-only, and sibling environments reuse an authenticated shared login without
-a second factor. `target-refresh` has no `--2fa`: it only works on an existing
-live connection and points to `target-open` or `target-connect` otherwise.
+a second factor. `target-refresh` has no `--2fa`: it normally reuses an existing
+live connection, but a reload route/config change or stale tunnel may redial a
+target that needs no interactive factor; otherwise it points to `target-open`
+or `target-connect` (with `--2fa` when required).
 
 ## Multi-job Slurm targets
 
@@ -522,9 +524,11 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   `target-shared` and `target-sbatch` can return `pending`, and container SSH
   is not promised until the job is ready.
 - `target-stop`, gateway shutdown, and route loss detach the route and leave
-  Slurm jobs alone. `target-refresh` reuses the live route and reattaches ready
-  jobs; if the route is gone, use `target-open`. Only `job-stop` calls
-  `scancel`.
+  Slurm jobs alone. `target-refresh` normally reuses the live route and
+  reattaches ready jobs; a reload route/config change or stale tunnel may redial
+  a target that needs no interactive factor. If the route is gone otherwise (or
+  the target needs an interactive factor), use `target-open`. Only `job-stop`
+  calls `scancel`.
 - A private job consumes one per-client, per-target quota slot from the client
   access tree (`max-jobs`, default 1; `0` disables private starts). Per-queue
   `max-jobs` inherits the target cap and `environment-limits` caps one
@@ -685,8 +689,10 @@ and the mapping precedence.
   private job; both can return `pending`, and container SSH is not promised
   until the job is ready.
 - On a durable multi-job Slurm target, gateway shutdown and `target-stop`
-  detach jobs instead of cancelling them. `target-refresh` reuses the live
-  route and reattaches ready jobs without cancelling any job.
+  detach jobs instead of cancelling them. `target-refresh` normally reuses the
+  live route and reattaches ready jobs without cancelling any job; a reload
+  route/config change or stale tunnel may redial a target that needs no
+  interactive factor.
 - The `sbatch` stage emits implicit defaults for calculated fields when no
   mapping names them.
 

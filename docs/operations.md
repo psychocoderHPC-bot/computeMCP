@@ -33,8 +33,11 @@ The console is enabled automatically on a TTY and disabled with `--no-console`
 `approve [<request-id>]`, `deny <request-id>`, `quit`. `connect` accepts `--2fa`
 for an interactive target; the token is prompted on the terminal with hidden
 input, for example `connect --2fa myTargetHost`. `open` accepts `--2fa` too.
-`refresh`, `shared`, and `sbatch` have no `--2fa` and only work while the
-target already has a live connection.
+`refresh`, `shared`, and `sbatch` have no `--2fa` and normally reuse an
+existing live connection. `refresh` may redial a reloaded target after a
+route/config change or stale tunnel when the target needs no interactive
+factor; an interactive target without an existing login still refuses and
+needs `open --2fa`.
 
 The console `approve` does not grant access directly; it prints two suggested
 commands built from the pending request's target names: shorthand
@@ -550,8 +553,11 @@ default container, keep running until stopped.
 On a Slurm target the environments also share the route connection and, in
 mux mode, the single mux channel; with direct job transport each job has its
 own direct-tcpip forward on that route. Each environment has its own sandbox,
-shared job and explicit v2 access-tree entry. `target-refresh` reuses the live route and
-reattaches ready jobs; if the route is gone, use `target-open` to open one.
+shared job and explicit v2 access-tree entry. `target-refresh` normally reuses
+the live route and reattaches ready jobs; a reload route/config change or stale
+tunnel may redial a target that needs no interactive factor, while an absent
+route otherwise (or one that needs an interactive factor) requires `target-open`
+(with `--2fa` when required).
 
 A login host that limits `MaxSessions` must allow one session per environment
 that is being provisioned at the same time. If a connected target gets its first
@@ -755,7 +761,10 @@ A `target-open` or `target-connect` against an `interactive_auth` target needs
 `--2fa`. The factor is used once for a fresh login, never persisted or logged,
 and never replayed. A dry-run never prompts. `target-refresh`, `target-shared`,
 and `target-sbatch` have no `--2fa`: they reuse an existing live connection
-without a factor and never open a new login.
+without a factor. `target-refresh` may redial a reloaded target after a
+route/config change or stale tunnel when the target needs no interactive factor;
+when it needs an interactive factor, refresh still refuses and requires
+`target-open --2fa`. `target-shared` and `target-sbatch` never open a new login.
 
 Opening the connection and running a job command are separate operations. Run
 `target-open <t>` (with `--2fa` when required) first; on a multi-job Slurm
@@ -919,8 +928,11 @@ terminal record when a conflicting scheduler id arrives as charged
 terminal evidence. Stale endpoints are not published. Residual race: Slurm has
 no atomic verify-and-cancel binding, so the numeric id could be recycled
 between verification and `scancel`; the window is narrowed but remains.
-`target-refresh` does not detach the route: it reuses the live route and
-reattaches ready jobs. Target-level `route_control` defaults to `"client"`.
+`target-refresh` does not detach a matching live route: it reuses the live
+route and reattaches ready jobs. After a reload route/config change or a stale
+tunnel it may redial a target that needs no interactive factor; otherwise a
+missing route requires `target-open` (with `--2fa` when required). Target-level
+`route_control` defaults to `"client"`.
 With `route_control = "operator"`, only an administrator (`admin = true`) or
 the internal gateway operator principal may start/reopen, refresh or stop the
 route (gateway `auto_connect` startup and recovery count as operator starts);
@@ -1518,7 +1530,7 @@ plaintext token in the tokens file).
 | `client-stop <name> [target]` | Stop a client's targets |
 | `client-kill <name>` | Close all of a client's sessions |
 | `target-connect <target>` | Connect a target (allocation defaults; `--set` overrides apply only to legacy/non-managed targets); accepts `--2fa`. Managed config v2 Slurm targets accept only `factor` on `/connect` and reject `--set` with exit 2, including with `--dry-run`; use `/preview` or `/sbatch` for typed overrides. On a multi-job Slurm target this is route-only like `target-open`: it opens or recovers the route and reconciles jobs, never creates or starts the shared job, and never returns the shared-job `pending` state; use `target-shared` to create the shared job |
-| `target-refresh <target>` | Re-apply retained settings (and `--set` overrides on legacy/non-managed targets) over an existing live connection, recreating the allocation. Managed config v2 Slurm targets reject `--set` with exit 2, including with `--dry-run`; `/refresh` accepts no body fields, and typed overrides go to `/preview` or `/sbatch`. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
+| `target-refresh <target>` | Re-apply retained settings (and `--set` overrides on legacy/non-managed targets) over an existing live connection, recreating the allocation. Managed config v2 Slurm targets reject `--set` with exit 2, including with `--dry-run`; `/refresh` accepts no body fields, and typed overrides go to `/preview` or `/sbatch`. On a multi-job Slurm target this normally reuses the live route, reattaches ready jobs, and never cancels jobs; a reload route/config change or stale tunnel may redial a target that needs no interactive factor. Otherwise, without a live connection or when an interactive factor is required, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment), repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; requires audience-wide compatible grants and exact reuse); `--dry-run` sends `kind = "shared"` on managed v2 targets; no `--preset` flag; no `--2fa` |
@@ -1586,9 +1598,13 @@ lazy dials return `operation_denied` (403).
 For an `interactive_auth` target, `target-connect` and `target-open` need
 `--2fa`; the command prompts for the per-request second factor on the terminal
 without echoing it. They establish the connection. `target-refresh`,
-`target-shared`, and `target-sbatch` never accept `--2fa` and never start a new
-login; they only work while the target has an existing live connection. If the
-connection is gone, open it first:
+`target-shared`, and `target-sbatch` never accept `--2fa`. `target-shared` and
+`target-sbatch` require an existing live connection and never start a new login.
+`target-refresh` normally reuses an existing live connection without a factor,
+but may redial after a reload route/config change or stale tunnel when the
+target needs no interactive factor; if it needs an interactive factor, refresh
+refuses and requires `target-open --2fa`. If the connection is gone otherwise,
+open it first:
 
 ```bash
 computeMCP-gatewayctl target-connect --2fa myTargetHost
@@ -1597,18 +1613,21 @@ computeMCP-gatewayctl target-open --2fa myTargetHost   # multi-job Slurm route
 computeMCP-gatewayctl target-refresh myTargetHost
 computeMCP-gatewayctl target-shared myTargetHost
 computeMCP-gatewayctl target-sbatch myTargetHost
-# connection gone: these commands refuse; use target-open or target-connect
+# connection gone without a refresh redial exception: these commands refuse;
+# use target-open or target-connect
 ```
 
 A refresh fences the old container forward, closes its sessions and
 connections, and reuses the authenticated login connection for the
-close/provision/forward sequence on the non-Slurm path. On a multi-job Slurm
-target it reattaches ready jobs over the existing route. `target-shared` and
-`target-sbatch` likewise run only on an existing route. If the connection is
-gone, all three fail before destructive work; open it with `target-open`
-(multi-job route) or `target-connect`, with `--2fa` when the
-target requires it. On canonical config v2 targets, `target-shared` and
-`target-sbatch` check for a live route first and fail closed with
+close/provision/forward sequence on the non-Slurm path unless it must redial
+after a reload route/config invalidation or stale tunnel. On a multi-job Slurm
+target it reattaches ready jobs over the existing route, or redials as above.
+`target-shared` and `target-sbatch` likewise run only on an existing route. If
+the connection is gone and refresh cannot redial, all three fail before
+destructive work; open it with `target-open` (multi-job route) or
+`target-connect`, with `--2fa` when the target requires it. On canonical config
+v2 targets, `target-shared` and `target-sbatch` check for a live route first
+and fail closed with
 `route_closed` until it is open; once open, managed capability checks read the
 deployed manifest over the live route and fail closed before dispatch.
 `target-sbatch` also requires the target's bundle and container `storage-root`.
@@ -1686,18 +1705,24 @@ Lifecycle semantics on legacy/non-managed targets:
 - **Connected connect with differing settings**: reports a mismatch
   (`needs_refresh: true`); nothing is torn down, the existing allocation
   continues.
-- **Refresh** (`target-refresh <t> --set …`): requires an existing live
-  connection and never opens a new login. On the non-Slurm path, applies
-  overrides to the retained resolved settings and recreates the allocation over
-  the retained route (releases the old one via `close_command`, then provisions
-  a new one). On a multi-job Slurm target, refresh reuses the existing route,
-  reattaches ready jobs, and leaves every job running. Without a live
-  connection it fails before disrupting anything and directs to `target-open`
-  (multi-job) or `target-connect`.
+- **Refresh** (`target-refresh <t> --set …`): normally requires an existing
+  live connection and reuses it without a second factor. A reload route/config
+  change or stale tunnel may redial a target that needs no interactive factor;
+  when a factor is required, refresh refuses and requires `target-open --2fa`.
+  On the non-Slurm path, applies overrides to the retained resolved settings
+  and recreates the allocation over the retained route (releases the old one
+  via `close_command`, then provisions a new one) unless it redials the
+  reloaded route. On a multi-job Slurm target, refresh normally reuses the
+  existing route, reattaches ready jobs, and leaves every job running; a reload
+  route/config change or stale tunnel may redial a non-interactive target.
+  Otherwise, without a live connection it fails before disrupting anything and
+  directs to `target-open` (multi-job) or `target-connect`.
 - **Recovery without overrides**: `target-refresh <t>` re-applies the target's
-  retained resolved settings while its connection is live. After a lost
-  connection, use `target-open`/`target-connect`; previous `--set` overrides
-  survive those reconnect paths and a gateway restart.
+  retained resolved settings while its connection is live, or redials after a
+  reload route/config invalidation or stale tunnel when no interactive factor
+  is needed. After any other lost connection, use `target-open`/`target-connect`;
+  previous `--set` overrides survive those reconnect paths and a gateway
+  restart.
 - **Validation**: overrides resolve before mapping; an explicit partial
   GPU/CPU request that conflicts with a `full`/`exclusive` multi-node policy is
   an error, not a silent replacement.
@@ -2168,10 +2193,12 @@ On legacy/non-managed targets, `POST /v1/targets/{target}/connect` accepts an
 optional JSON body `{"factor": "...", "set": {"gpus-per-node": 2, ...}}`
 carrying the per-request second factor and allocation overrides, and `POST
 /v1/targets/{target}/refresh` accepts only `{"set": {...}}`; it rejects a
-`factor` field because refresh never opens a new login. Use `/open` or
-`/connect` to establish a connection. The factor is used once, never persisted
-or logged. On a managed config v2 Slurm target (a policy-enabled target, or one
-with `[targets.X.slurm]` queues or resource pools), `/connect` accepts only
+`factor` field because refresh never accepts or prompts for one. Refresh may
+redial without a factor after a reload route/config invalidation or stale
+tunnel for a target that needs none; use `/open` or `/connect` to establish a
+connection otherwise. The factor is used once, never persisted or logged. On a
+managed config v2 Slurm target (a policy-enabled target, or one with
+`[targets.X.slurm]` queues or resource pools), `/connect` accepts only
 `{"factor": "..."}` and rejects `set` with 400 `invalid_request`, while
 `/refresh` accepts no body fields and rejects `set` or `factor` with 400
 `invalid_request`. Managed config v2 Slurm targets therefore send typed
