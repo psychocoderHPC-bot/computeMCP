@@ -4168,3 +4168,183 @@ def test_installer_preview_maps_config_read_errors_to_installer_error(tmp_path):
     with pytest.raises(InstallerError) as undecodable_destination:
         installer_preview(config_path, fragment, target_name="rosi-v100")
     assert undecodable_destination.value.code == "invalid_include_path"
+
+
+async def test_backward_clock_step_clamps_draft_attempt_timestamps(tmp_path):
+    env = make_v2_env(tmp_path / "draft", raw=raw_without_hooks())
+    t0 = env.clock.now() + 1
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-clock-draft",
+        now=t0,
+    )
+    passed = await env.service.test_draft(
+        env.snapshot, "alpaka", "rosi", draft.draft_id, 1, now=t0
+    )
+    assert passed.status == "passed"
+    t_back = t0 - 300
+    rerun = await env.service.test_draft(
+        env.snapshot, "alpaka", "rosi", draft.draft_id, 1, now=t_back
+    )
+    assert rerun.status == "passed"
+    ledger = env.service._store.load_attempts()
+    assert all(
+        t <= t_back
+        for stamps in ledger["draft_attempts"].values()
+        for t in stamps
+    )
+    assert all(value <= t_back for value in ledger["last"].values())
+
+    budget_env = make_v2_env(tmp_path / "budget", raw=raw_without_hooks())
+    budget_snapshot = replace_queue_test(
+        budget_env.snapshot,
+        "q-v100",
+        max_attempts_per_draft=1,
+        min_interval_seconds=0,
+    )
+    t0 = budget_env.clock.now() + 1
+    budget_draft = await budget_env.service.create(
+        budget_snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-clock-budget",
+        now=t0,
+    )
+    first = await budget_env.service.test_draft(
+        budget_snapshot,
+        "alpaka",
+        "rosi",
+        budget_draft.draft_id,
+        1,
+        now=t0,
+    )
+    assert first.status == "passed"
+    t_back = t0 - 300
+    with pytest.raises(PolicyError) as exhausted:
+        await budget_env.service.test_draft(
+            budget_snapshot,
+            "alpaka",
+            "rosi",
+            budget_draft.draft_id,
+            1,
+            now=t_back,
+        )
+    assert exhausted.value.code == "test_attempts_exhausted"
+    released = await budget_env.service.test_draft(
+        budget_snapshot,
+        "alpaka",
+        "rosi",
+        budget_draft.draft_id,
+        1,
+        now=t_back + budget_snapshot.draft_defaults.lifetime_minutes * 60 + 1,
+    )
+    assert released.status == "passed"
+
+
+async def test_backward_clock_step_clamps_queue_probe_timestamps(tmp_path):
+    env = make_v2_env(tmp_path / "queue", raw=raw_without_hooks())
+    t0 = env.clock.now() + 1
+    passed = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "q-v100", now=t0
+    )
+    assert passed.status == "passed"
+    t_back = t0 - 300
+    rerun = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "q-v100", now=t_back
+    )
+    assert rerun.status == "passed"
+    ledger = env.service._store.load_attempts()
+    assert all(
+        t <= t_back
+        for stamps in ledger["queue_probes"].values()
+        for t in stamps
+    )
+
+    budget_env = make_v2_env(tmp_path / "budget", raw=raw_without_hooks())
+    budget_snapshot = replace_queue_test(
+        budget_env.snapshot,
+        "q-v100",
+        max_attempts_per_draft=1,
+        min_interval_seconds=0,
+    )
+    t0 = budget_env.clock.now() + 1
+    first = await budget_env.service.test_queue(
+        budget_snapshot, "alpaka", "rosi", "q-v100", now=t0
+    )
+    assert first.status == "passed"
+    t_back = t0 - 300
+    with pytest.raises(PolicyError) as exhausted:
+        await budget_env.service.test_queue(
+            budget_snapshot, "alpaka", "rosi", "q-v100", now=t_back
+        )
+    assert exhausted.value.code == "test_attempts_exhausted"
+    released = await budget_env.service.test_queue(
+        budget_snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        now=t_back + budget_snapshot.draft_defaults.lifetime_minutes * 60 + 1,
+    )
+    assert released.status == "passed"
+
+
+async def test_backward_clock_step_rate_limit_uses_clamped_last(tmp_path):
+    draft_env = make_v2_env(tmp_path / "draft", raw=raw_without_hooks())
+    draft_snapshot = replace_queue_test(
+        draft_env.snapshot,
+        "q-v100",
+        max_attempts_per_draft=5,
+        min_interval_seconds=15,
+    )
+    t0 = draft_env.clock.now() + 1
+    draft = await draft_env.service.create(
+        draft_snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-clock-interval",
+        now=t0,
+    )
+    first = await draft_env.service.test_draft(
+        draft_snapshot, "alpaka", "rosi", draft.draft_id, 1, now=t0
+    )
+    assert first.status == "passed"
+    t_back = t0 - 300
+    with pytest.raises(PolicyError) as throttled:
+        await draft_env.service.test_draft(
+            draft_snapshot, "alpaka", "rosi", draft.draft_id, 1, now=t_back
+        )
+    assert throttled.value.code == "rate_limited"
+    assert throttled.value.retry_after == 15
+    retried = await draft_env.service.test_draft(
+        draft_snapshot, "alpaka", "rosi", draft.draft_id, 1, now=t_back + 15
+    )
+    assert retried.status == "passed"
+
+    queue_env = make_v2_env(tmp_path / "queue", raw=raw_without_hooks())
+    queue_snapshot = replace_queue_test(
+        queue_env.snapshot,
+        "q-v100",
+        max_attempts_per_draft=5,
+        min_interval_seconds=15,
+    )
+    t0 = queue_env.clock.now() + 1
+    first_queue = await queue_env.service.test_queue(
+        queue_snapshot, "alpaka", "rosi", "q-v100", now=t0
+    )
+    assert first_queue.status == "passed"
+    t_back = t0 - 300
+    with pytest.raises(PolicyError) as queue_throttled:
+        await queue_env.service.test_queue(
+            queue_snapshot, "alpaka", "rosi", "q-v100", now=t_back
+        )
+    assert queue_throttled.value.code == "rate_limited"
+    assert queue_throttled.value.retry_after == 15
+    queue_retried = await queue_env.service.test_queue(
+        queue_snapshot, "alpaka", "rosi", "q-v100", now=t_back + 15
+    )
+    assert queue_retried.status == "passed"

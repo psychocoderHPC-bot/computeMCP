@@ -6464,18 +6464,32 @@ class SlurmDraftService:
                 raise PolicyError("stale_draft", "draft revision is not current")
             ledger = self._store.load_attempts()
             draft_key = _draft_attempt_key(principal, target, partition)
+            raw_stamps = ledger["draft_attempts"].get(draft_key, [])
+            clamped_stamps = [min(t, when) for t in raw_stamps]
             stamps = [
                 t
-                for t in ledger["draft_attempts"].get(draft_key, [])
+                for t in clamped_stamps
                 if 0 <= when - t < lifetime_seconds
             ]
+            last_key = _attempt_key(principal, target, partition)
+            last = ledger["last"].get(last_key)
+            ledger_clamped = False
+            if clamped_stamps != raw_stamps:
+                ledger["draft_attempts"][draft_key] = clamped_stamps
+                ledger_clamped = True
+            if last is not None and last > when:
+                # A backward wall-clock step must not leave future-dated
+                # attempt timestamps alive until the clock catches up again.
+                last = when
+                ledger["last"][last_key] = when
+                ledger_clamped = True
+            if ledger_clamped:
+                self._store.save_attempts(ledger)
             if len(stamps) >= attempt_limit:
                 raise PolicyError(
                     "test_attempts_exhausted",
                     "draft scheduler test attempt budget exhausted",
                 )
-            last_key = _attempt_key(principal, target, partition)
-            last = ledger["last"].get(last_key)
             if last is not None and when - last < min_interval:
                 retry = math.ceil(min_interval - (when - last))
                 retry = min(_RATE_RETRY_MAX, max(1, retry))
@@ -6710,6 +6724,28 @@ class SlurmDraftService:
             ledger = self._store.load_attempts()
             last_key = _attempt_key(principal, target, plan.partition)
             last = ledger["last"].get(last_key)
+            ledger_clamped = False
+            if last is not None and last > when:
+                # A backward wall-clock step must not leave future-dated
+                # attempt timestamps alive until the clock catches up again.
+                last = when
+                ledger["last"][last_key] = when
+                ledger_clamped = True
+            probe_key = _queue_attempt_key(
+                principal, target, queue, plan.partition
+            )
+            raw_stamps = ledger["queue_probes"].get(probe_key, [])
+            clamped_stamps = [min(t, when) for t in raw_stamps]
+            stamps = [
+                t
+                for t in clamped_stamps
+                if 0 <= when - t < lifetime_seconds
+            ]
+            if clamped_stamps != raw_stamps:
+                ledger["queue_probes"][probe_key] = clamped_stamps
+                ledger_clamped = True
+            if ledger_clamped:
+                self._store.save_attempts(ledger)
             if last is not None and when - last < min_interval:
                 retry = math.ceil(min_interval - (when - last))
                 retry = min(_RATE_RETRY_MAX, max(1, retry))
@@ -6718,14 +6754,6 @@ class SlurmDraftService:
                     "minimum scheduler test interval has not elapsed",
                     retry_after=retry,
                 )
-            probe_key = _queue_attempt_key(
-                principal, target, queue, plan.partition
-            )
-            stamps = [
-                t
-                for t in ledger["queue_probes"].get(probe_key, [])
-                if 0 <= when - t < lifetime_seconds
-            ]
             if len(stamps) >= attempt_limit:
                 raise PolicyError(
                     "test_attempts_exhausted",
