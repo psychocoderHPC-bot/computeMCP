@@ -686,6 +686,63 @@ def test_bash_wrapper_leaves_array_prompt_command_alone(
     assert expected_declaration in text
 
 
+@pytest.mark.parametrize(
+    ("profile_setup", "expected_declaration"),
+    [
+        pytest.param(
+            "__cmcp_user_scalar_prompt() { printf 'SCALAR_PROMPT:%s\\n' \"$?\"; }\n"
+            "PROMPT_COMMAND=__cmcp_user_scalar_prompt\n"
+            "readonly PROMPT_COMMAND\n"
+            "PS0='<WRITABLE_PS0>'\n",
+            "declare -r PROMPT_COMMAND",
+            id="readonly-prompt-command",
+        ),
+        pytest.param(
+            "PS0='<READONLY_PS0>'\n"
+            "readonly PS0\n"
+            "PROMPT_COMMAND='printf \"SCALAR_PROMPT:%s\\n\" \"$?\"'\n",
+            "declare -r PS0",
+            id="readonly-ps0",
+        ),
+    ],
+)
+def test_bash_wrapper_leaves_readonly_scalar_hooks_alone(
+    tmp_path, profile_setup, expected_declaration
+):
+    if _bash_version() < (4, 4):
+        pytest.skip("bash wrapper hooks require bash >= 4.4")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(profile_setup)
+    rcfile = tmp_path / "rcfile"
+    rcfile.write_text(build_bash_wrapper_script(TOKEN))
+    code, raw = _run_pty(
+        [BASH, "--rcfile", str(rcfile), "-i"],
+        env=_isolated_env(home),
+        input_text=(
+            "echo SCALAR_OK\n"
+            "declare -p PROMPT_COMMAND\n"
+            "declare -p PS0\n"
+            "exit\n"
+        ),
+    )
+    assert code == 0
+    assert b"\x1b]6973;" not in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    # No I marker means shell_integration stays false.
+    assert events == []
+    assert "readonly variable" not in text
+    assert "SCALAR_OK" in text
+    assert "SCALAR_PROMPT:0" in text
+    assert "__cmcp_prompt_hook" not in text
+    assert expected_declaration in text
+    if expected_declaration.endswith("PROMPT_COMMAND"):
+        assert "PS0=\"<WRITABLE_PS0>\"" in text
+    else:
+        assert "PS0=\"<READONLY_PS0>\"" in text
+
+
 def test_bash_wrapper_old_version_guard_disables_integration(tmp_path):
     home = tmp_path / "home"
     home.mkdir()

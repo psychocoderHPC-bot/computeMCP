@@ -150,12 +150,13 @@ def build_bash_wrapper_script(token: str) -> str:
     first existing of ``~/.bash_profile``, ``~/.bash_login``, ``~/.profile``)
     before installing ``PS0``/``PROMPT_COMMAND`` hooks on bash >= 4.4.  An
     array ``PROMPT_COMMAND`` (bash >= 5.1, including exported or readonly
-    arrays) is left untouched and emits no ``I`` marker so callers see
-    integration as unavailable instead of risking a broken hook chain.  A
-    scalar ``PROMPT_COMMAND`` is retained through a
-    dispatcher that re-arms the hook whenever a prompt command rewrites or
-    removes ``PROMPT_COMMAND``, so one-shot prompt hooks such as Apptainer's
-    PS1 initializer cannot disable completion markers.
+    arrays) and a readonly ``PROMPT_COMMAND`` or ``PS0`` scalar are left
+    untouched and emit no ``I`` marker so callers see integration as
+    unavailable instead of risking a broken hook chain.  A writable scalar
+    ``PROMPT_COMMAND`` is retained through a dispatcher that re-arms the hook
+    whenever a prompt command rewrites or removes ``PROMPT_COMMAND``, so
+    one-shot prompt hooks such as Apptainer's PS1 initializer cannot disable
+    completion markers.
     """
     _validate_token(token)
     d_format = "\\033]6973;" + token + ";D;%s\\007"
@@ -177,14 +178,22 @@ def build_bash_wrapper_script(token: str) -> str:
         '  __cmcp_pc_decl=$(declare -p PROMPT_COMMAND 2>/dev/null) || __cmcp_pc_decl=""\n'
         '  __cmcp_pc_attrs="${__cmcp_pc_decl#declare -}"\n'
         '  __cmcp_pc_attrs="${__cmcp_pc_attrs%% *}"\n'
-        "  unset __cmcp_pc_decl\n"
-        '  case "$__cmcp_pc_attrs" in\n'
+        '  __cmcp_ps0_decl=$(declare -p PS0 2>/dev/null) || __cmcp_ps0_decl=""\n'
+        '  __cmcp_ps0_attrs="${__cmcp_ps0_decl#declare -}"\n'
+        '  __cmcp_ps0_attrs="${__cmcp_ps0_attrs%% *}"\n'
+        '  __cmcp_attrs="$__cmcp_pc_attrs $__cmcp_ps0_attrs"\n'
+        "  unset __cmcp_pc_decl __cmcp_ps0_decl __cmcp_pc_attrs __cmcp_ps0_attrs\n"
+        '  case "$__cmcp_attrs" in\n'
+        "    *r*)\n"
+        "      unset __cmcp_attrs\n"
+        "      : # readonly PROMPT_COMMAND or PS0: leave hooks disabled\n"
+        "      ;;\n"
         "    *[aA]*)\n"
-        "      unset __cmcp_pc_attrs\n"
+        "      unset __cmcp_attrs\n"
         "      : # PROMPT_COMMAND is an array: leave hooks disabled\n"
         "      ;;\n"
         "    *)\n"
-        "      unset __cmcp_pc_attrs\n"
+        "      unset __cmcp_attrs\n"
         '      __cmcp_prompt_user_command="${PROMPT_COMMAND-}"\n'
         "      export -n PROMPT_COMMAND 2>/dev/null || :\n"
         "      __cmcp_prompt_hook() {\n"

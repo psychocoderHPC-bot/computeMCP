@@ -1595,8 +1595,10 @@ async def test_bash_wrapper_script_contains_profile_and_hooks():
     assert f"6973;{token};B" in script
     assert f"6973;{token};I" in script
     assert "declare -p PROMPT_COMMAND" in script
-    assert '  case "$__cmcp_pc_attrs" in' in script
+    assert "declare -p PS0" in script
+    assert '  case "$__cmcp_attrs" in' in script
     assert "*[aA]*)" in script
+    assert "*r*)" in script
 
 
 async def test_session_marker_initial_prompt_is_idle_without_status():
