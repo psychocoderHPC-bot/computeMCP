@@ -1854,7 +1854,7 @@ route_control = "client"         # client (default) or operator; operator gates 
 [targets.myTargetHost.bundle]
 source = "computemcp-container"  # canonical bundle name
 deploy-dir = "$HOME/computemcp/bundle"
-provision-env = ["source /etc/profile.d/docker.sh"]
+provision-env = ["if [ -r /etc/profile.d/docker.sh ]; then source /etc/profile.d/docker.sh; fi"]  # optional site hook
 
 [targets.myTargetHost.container]
 runtime = "docker"
