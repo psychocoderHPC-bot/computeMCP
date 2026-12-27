@@ -67,9 +67,14 @@ class _LogsTransport(FakeTransport):
 
 async def _gateway(tmp_path):
     transport = _LogsTransport()
-    env = await open_gateway(
-        tmp_path, raw=shared_raw(), transport=transport, admin=True
-    )
+    raw = shared_raw()
+    raw["clients"]["admin"] = {
+        "token": "tok-admin",
+        "admin": True,
+        "access": {},
+    }
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    assert "rosi" in env.cfg.clients["admin"].slurm_policy.access
     client = await http_client(env.gw, env.gw.create_app())
     return env, transport, client
 
@@ -100,7 +105,8 @@ async def test_http_job_logs_authorization_non_headless_and_pending(tmp_path):
         assert foreign.status == 404, await foreign.text()
 
         admin = await client.get(url, headers=auth("tok-admin"))
-        assert admin.status == 404, await admin.text()
+        assert admin.status == 400, await admin.text()
+        assert (await admin.json())["code"] == "invalid_request"
 
         invalid = await client.get(
             url + "?stream=bogus", headers=auth("tok-alpaka")
