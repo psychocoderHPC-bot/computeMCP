@@ -22,7 +22,7 @@ import binascii
 import contextlib
 import hashlib
 import importlib.resources
-import inspect
+import inspect as inspectlib
 import json
 import logging
 import math
@@ -4491,14 +4491,14 @@ class TransportClient:
             value = self._deployed_manifest
             if callable(value) and not isinstance(value, (BundleManifest, Mapping, bytes, str)):
                 value = value(target)
-                if inspect.isawaitable(value):
+                if inspectlib.isawaitable(value):
                     value = await value
             return self._coerce_manifest_value(value, source), True
         provider = self._deployed_manifest_provider
         if callable(provider):
             try:
                 value = provider(target)
-                if inspect.isawaitable(value):
+                if inspectlib.isawaitable(value):
                     value = await value
             except Exception:  # noqa: BLE001
                 value = None
@@ -4510,7 +4510,7 @@ class TransportClient:
                 value = reader(target, deploy_dir)
             except TypeError:
                 value = reader(deploy_dir)
-            if inspect.isawaitable(value):
+            if inspectlib.isawaitable(value):
                 value = await value
             if value is not None:
                 return self._coerce_manifest_value(value, source), True
