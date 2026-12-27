@@ -214,7 +214,7 @@ class DataActivationCoordinator:
         store = manager.store
 
         def mutate(current: Any) -> Any | None:
-            if current.state == jobcore.TERMINAL:
+            if current.state in (jobcore.STOPPING, jobcore.TERMINAL):
                 return None
             # A Slurm requeue starts a fresh allocation attempt; replace the
             # previous attempt timestamp when the new decision is accepted.
@@ -249,7 +249,7 @@ class DataActivationCoordinator:
         store = manager.store
 
         def mutate(current: Any) -> Any | None:
-            if current.state == jobcore.TERMINAL:
+            if current.state in (jobcore.STOPPING, jobcore.TERMINAL):
                 return None
             current_marker = getattr(current, "data_activated_at", None)
             if current_marker is None:
@@ -327,7 +327,7 @@ class DataActivationCoordinator:
             return results
         service = gw._data_access()
         for record in records:
-            if record.state == jobcore.TERMINAL:
+            if record.state in (jobcore.STOPPING, jobcore.TERMINAL):
                 continue
             if not tuple(getattr(record, "data_handles", ()) or ()):
                 continue
