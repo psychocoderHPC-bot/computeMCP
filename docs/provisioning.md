@@ -837,7 +837,11 @@ connect_command_mode = "on_failure"
 
 It inspects `COMPUTEMCP_CONTAINER_NAME` (default `computeMCP-container`),
 starts it if the runtime is not running, and waits for it to reach
-`running`. Supports both Docker and Podman. Full source:
+`running`. Supports both Docker and Podman. When both CLIs are installed it
+probes them with `container inspect` and selects the first runtime that knows
+the container, so an unreachable Docker daemon or missing socket permission
+falls back to Podman. If no installed runtime can inspect the container, the
+script exits with an error naming the runtimes it tried. Full source:
 [`scripts/ensure-container.sh`](../scripts/ensure-container.sh).
 
 To install it on a remote host today:
@@ -1232,7 +1236,7 @@ The full six-column table is at
 | --- | --- | --- | --- | --- | --- |
 | [`examples/dev-container-nvidia.sh`](../examples/dev-container-nvidia.sh) | Docker + NVIDIA dev-container creation (manual, workflow B) | Docker on remote host, NVIDIA kernel driver on host, keypair `~/.ssh/computemcp_container` on gateway host | `SSH_PUBLIC_KEY`, `HOST_HOME`, `CONTAINER_NAME` | Remote host | Manual target, `provision_command`, `connect_command`; or pre-existing container for a bundle target |
 | [`examples/dev-container-amd.sh`](../examples/dev-container-amd.sh) | Docker + AMD/ROCm dev-container creation (manual, workflow B) | Docker on remote host, `amdgpu` kernel driver on host, keypair `~/.ssh/computemcp_container` on gateway host | `SSH_PUBLIC_KEY`, `HOST_HOME`, `CONTAINER_NAME` | Remote host | Manual target, `provision_command`, `connect_command`; or pre-existing container for a bundle target |
-| [`examples/ensure-container.sh`](../examples/ensure-container.sh) | `connect_command` recovery (no-op when running) | Docker or Podman on remote host, container already created | `COMPUTEMCP_CONTAINER_NAME` (optional) | Remote host | `connect_command`, `connect_command_mode`, `connect_command_timeout` |
+| [`examples/ensure-container.sh`](../examples/ensure-container.sh) | `connect_command` recovery (no-op when running); probes Docker and Podman and falls back when the first runtime cannot inspect the container | Docker or Podman on remote host, container already created | `COMPUTEMCP_CONTAINER_NAME` (optional) | Remote host | `connect_command`, `connect_command_mode`, `connect_command_timeout` |
 | [`examples/slurm-gpu-apptainer.toml`](../examples/slurm-gpu-apptainer.toml) | Slurm + GPU + Apptainer bundle target (workflow A) | Slurm cluster, Apptainer on login and compute nodes, login/compute shared storage | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root`, `partition` | Gateway config parse; helper runs on login/compute nodes | `[targets.X.bundle]`, `[targets.X.container]`, `[targets.X.slurm.*]` |
 | [`examples/non-slurm-docker-host.toml`](../examples/non-slurm-docker-host.toml) | Non-Slurm Docker-host bundle target (workflow A) | Docker on the route host; no Slurm needed | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root` | Gateway config parse; helper runs on the route node | `[targets.X.bundle]`, `[targets.X.container]` |
 | [`examples/manual-connect-recovery.toml`](../examples/manual-connect-recovery.toml) | Manual target: `provision_command` + `connect_command` + `close_command` (workflow B) | Operator-maintained scripts on the remote host, Docker container exists | `provision_command` / `close_command` / `connect_command` absolute paths | Gateway config parse; scripts run on the remote host | `provision_command`, `close_command`, `connect_command` (no `[bundle]` block) |

@@ -28,18 +28,32 @@ set -euo pipefail
 
 CONTAINER_NAME="${COMPUTEMCP_CONTAINER_NAME:-computeMCP-container}"
 
-# Pick the available container runtime (Docker or Podman).
+# Build the candidate runtime list by probing the installed CLIs in order and
+# pick the first runtime that can inspect the container: the docker CLI may be
+# installed while its daemon is unreachable or the SSH user lacks docker-socket
+# permission, even though podman owns the container.
+candidates=()
 if command -v docker >/dev/null 2>&1; then
-  RUNTIME=docker
-elif command -v podman >/dev/null 2>&1; then
-  RUNTIME=podman
-else
+  candidates+=(docker)
+fi
+if command -v podman >/dev/null 2>&1; then
+  candidates+=(podman)
+fi
+if [ "${#candidates[@]}" -eq 0 ]; then
   echo "ensure-container: neither docker nor podman found on $HOSTNAME" >&2
   exit 1
 fi
 
-if ! "$RUNTIME" container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-  echo "ensure-container: container '$CONTAINER_NAME' does not exist" >&2
+RUNTIME=
+for candidate in "${candidates[@]}"; do
+  if "$candidate" container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    RUNTIME="$candidate"
+    break
+  fi
+done
+
+if [ -z "$RUNTIME" ]; then
+  echo "ensure-container: no candidate runtime could inspect container '$CONTAINER_NAME' (tried: ${candidates[*]}); the container may not exist or its runtime daemon/socket is unreachable" >&2
   exit 1
 fi
 
