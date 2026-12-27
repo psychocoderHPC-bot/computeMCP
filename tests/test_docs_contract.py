@@ -146,6 +146,79 @@ def test_managed_slurm_docs_reject_short_n_alias():
         assert wording not in fakes, f"tests/fakes/fakes.md still states {wording!r}"
 
 
+def test_readme_wizard_prompt_order_matches_setup_source():
+    setup = (REPO / "src" / "compute_mcp" / "setup.py").read_text()
+    for prompt in ("Route control", "Add another target?", "Endpoint login user"):
+        assert f'"{prompt}"' in setup, f"setup.py no longer asks {prompt!r}"
+    run_targets = setup.split("def _run_targets(", 1)[1].split(
+        "def _append_include_locked(", 1
+    )[0]
+    assert run_targets.index('"Set up a target now?"') < run_targets.index(
+        '"Add another target?"'
+    )
+    setup_lower = setup.lower()
+    collect_target = setup_lower.split("def collect_target(", 1)[1].split(
+        "def collect_minimal_target(", 1
+    )[0]
+    minimal_target = setup_lower.split("def collect_minimal_target(", 1)[1].split(
+        "def _first_target_preset_example(", 1
+    )[0]
+    assert (
+        collect_target.index('"automatically connect this target on gateway start?"')
+        < collect_target.index('"route control"')
+        < collect_target.index('"configure the development container?"')
+    )
+    assert (
+        minimal_target.index('"does the login node require a second factor')
+        < minimal_target.index('"route control"')
+        < minimal_target.index('"bundle deploy directory"')
+    )
+
+    readme = " ".join((REPO / "README.md").read_text().split()).lower()
+    bootstrap = readme.split("answer the wizard", 1)[1].split(
+        "### minimal inspection-only target", 1
+    )[0]
+    full_order = (
+        "set up a target now?",
+        "target name",
+        "transport",
+        "ssh alias",
+        "remote user",
+        "private key path",
+        "remote host",
+        "remote port",
+        "endpoint login user",
+        "container host-key fingerprint",
+        "does the login node require a second factor",
+        "automatically connect this target on gateway start?",
+        "route control",
+        "configure the development container?",
+        "should the gateway build and start this container?",
+        "pre-provision shell lines",
+        "is this target behind a slurm scheduler?",
+        "add another target?",
+    )
+    position = 0
+    for prompt in full_order:
+        found = bootstrap.find(prompt, position)
+        assert found >= 0, f"README full wizard omits or misorders {prompt!r}"
+        position = found
+    minimal = readme.split("### minimal inspection-only target", 1)[1].split(
+        "### 3. gateway host", 1
+    )[0]
+    minimal_order = (
+        "2fa",
+        "route control",
+        "bundle deploy directory",
+        "discovery stubs",
+    )
+    position = 0
+    for prompt in minimal_order:
+        found = minimal.find(prompt, position)
+        assert found >= 0, f"README minimal wizard omits or misorders {prompt!r}"
+        position = found
+
+
 def test_skill_names_match_mcp_tools():
     server = (REPO / "src" / "compute_mcp" / "mcp_server.py").read_text()
     skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
