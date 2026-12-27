@@ -18,8 +18,10 @@ fixtures 2, 5, 6, 7, 8).  These tests pin its contract:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -31,7 +33,11 @@ if str(_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(_TEST_DIR))
 
 from fakes.conftest import fake_slurm_ctl, fake_slurm_env  # noqa: E402,F401
-from fakes.slurm_ops import RecordingSlurmHelper  # noqa: E402
+from fakes.slurm_ops import (  # noqa: E402
+    Barrier,
+    BarrierTimeout,
+    RecordingSlurmHelper,
+)
 
 
 def _script(tmp_path: Path, name: str = "job.sh", body: str = "#!/bin/bash\necho job\n"):
@@ -834,3 +840,66 @@ def test_recording_helper_supports_attach_detach_capabilities(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout.decode("utf-8"))["status"] == "ok"
+
+
+def test_file_barrier_timeout_leaves_no_stale_state_and_rounds_stay_usable(
+    tmp_path,
+):
+    root = tmp_path / "barriers"
+    state_path = root / "b" / "state.json"
+
+    with pytest.raises(BarrierTimeout):
+        Barrier("b", 2, root=root, timeout=0.05).arrive()
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["queue"] == []
+    assert state["count"] == 0
+
+    # A lone party must not release on the stale entry from the failed round.
+    with pytest.raises(BarrierTimeout):
+        Barrier("b", 2, root=root, timeout=0.05).arrive()
+
+    # Real parties still rendezvous and the barrier remains reusable.
+    for round_index in range(2):
+        errors: list[BaseException] = []
+
+        def party() -> None:
+            try:
+                Barrier("b", 2, root=root, timeout=5.0).arrive()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=party) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+            assert not thread.is_alive(), f"round {round_index} hung"
+        assert errors == [], f"round {round_index}: {errors!r}"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert state["round"] == round_index + 1
+        assert state["queue"] == []
+        assert state["count"] == 0
+
+
+def test_file_barrier_prunes_dead_waiter_entry(tmp_path):
+    root = tmp_path / "barriers"
+    barrier_dir = root / "b"
+    barrier_dir.mkdir(parents=True)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    stale_fifo = barrier_dir / f"fifo-{proc.pid}-1-dead"
+    os.mkfifo(stale_fifo, 0o600)
+    (barrier_dir / "state.json").write_text(
+        json.dumps({"round": 0, "count": 1, "queue": [str(stale_fifo)]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BarrierTimeout):
+        Barrier("b", 2, root=root, timeout=0.05).arrive()
+
+    state = json.loads(
+        (barrier_dir / "state.json").read_text(encoding="utf-8")
+    )
+    assert state["queue"] == []
+    assert state["count"] == 0
