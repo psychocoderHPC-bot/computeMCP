@@ -697,6 +697,40 @@ async def test_two_jobs_concurrent_exec_and_transfer_single_channel(
         assert h.login.state.get("refused_channels", 0) == 0
 
 
+async def test_job_connection_reloads_record_after_lazy_route_open(
+    tmp_path, monkeypatch
+):
+    """A lazy route open may reattach the job on a new generation/endpoint."""
+    async with _wired(tmp_path, monkeypatch) as h:
+        a = h.records["A"].job_id
+        endpoint_b = h.records["B"].relay_endpoint
+        original = h.gw._job_route_tunnel
+        published = False
+
+        async def lazy_open_then_reattach(target_name):
+            nonlocal published
+            tunnel = await original(target_name)
+            if not published:
+                published = True
+                current = h.gw.job_store.load_record(a)
+                current.generation += 1
+                current.relay_endpoint = endpoint_b
+                h.gw.job_store.save_record(current)
+            return tunnel
+
+        monkeypatch.setattr(h.gw, "_job_route_tunnel", lazy_open_then_reattach)
+        resp = await h.client.post(
+            "/v1/exec",
+            headers=_auth("agent-token"),
+            json={"target": "frontier", "job_id": a, "command": "uname"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["stdout"] == "B:uname\n"
+        assert (a, 2) in h.gw.backend.known_jobs()
+        assert (a, 1) not in h.gw.backend.known_jobs()
+        assert dict(h.login.state["opened"])[a] == endpoint_b
+
+
 async def test_exec_uses_job_connection_not_target_cache(tmp_path, monkeypatch):
     async with _wired(tmp_path, monkeypatch) as h:
         a = h.records["A"].job_id
