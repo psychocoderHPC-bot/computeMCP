@@ -268,6 +268,47 @@ async def test_file_upload_recursive_refuses_existing_via_tool(tmp_path):
     assert client.files["/remote/dst/b.txt"] == b"B"
 
 
+async def test_file_upload_recursive_flat_tree_creates_missing_remote_root(tmp_path):
+    from compute_mcp.mcp_server import build_server
+
+    root = tmp_path / "flat"
+    root.mkdir()
+    (root / "a.txt").write_text("A")
+    (root / "b.txt").write_text("B")
+
+    class ParentCheckingClient(FakeGatewayClient):
+        async def upload(
+            self, target, remote_path, data, length,
+            append=False, parents=False, job_id=None,
+        ):
+            if os.path.dirname(remote_path) not in self.dirs:
+                raise RuntimeError(
+                    f"gateway upload failed: no such file: {remote_path}"
+                )
+            return await super().upload(
+                target, remote_path, data, length,
+                append=append, parents=parents, job_id=job_id,
+            )
+
+    client = ParentCheckingClient()
+    server = build_server(client)
+    result = await server.call_tool(
+        "computeMCP_file_upload",
+        {
+            "target": "hal",
+            "local_path": str(root),
+            "remote_path": "/remote/newdir",
+            "recursive": True,
+        },
+    )
+    report = _content(result)
+    assert report["uploaded"] == 2
+    assert report["failed"] == []
+    assert "/remote/newdir" in client.dirs
+    assert client.files["/remote/newdir/a.txt"] == b"A"
+    assert client.files["/remote/newdir/b.txt"] == b"B"
+
+
 async def test_file_upload_recursive_rejects_append(tmp_path):
     from compute_mcp.mcp_server import build_server
 

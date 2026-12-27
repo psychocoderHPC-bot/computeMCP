@@ -720,9 +720,9 @@ async def _upload_tree(
     mkdir_params = {"target": target}
     if job_id is not None:
         mkdir_params["job_id"] = job_id
-    if parents and not await _remote_dir_exists(
-        client, target, remote_root, job_id
-    ):
+    # Recursive tree uploads always materialize the destination root, matching
+    # the unconditional subdirectory mkdirs below and the tool description.
+    if not await _remote_dir_exists(client, target, remote_root, job_id):
         await _request_structured(
             client, "POST", "/v1/files/mkdir",
             params=mkdir_params, json={"path": remote_root},
