@@ -270,9 +270,12 @@ The reference `connect_command` script ships as
 `computeMCP-container` (override with `COMPUTEMCP_CONTAINER_NAME`), starts it if
 it is not running, waits for `running`, and is a no-op when it already runs, so
 it is safe with `connect_command_mode = "always"`. Docker and Podman are both
-supported. Copy it to the remote host and reference its absolute path; run it by
-hand first to verify it detects and starts the container before wiring it into
-the gateway.
+supported. When both CLIs are installed it probes them with `container inspect`
+and selects the first runtime that knows the container, so an unreachable Docker
+daemon falls back to Podman; set `COMPUTEMCP_ENSURE_CONTAINER_RUNTIME` to
+`docker` or `podman` to restrict selection. Copy it to the remote host and
+reference its absolute path; run it by hand first to verify it detects and
+starts the container before wiring it into the gateway.
 
 Run the script by hand first for any manual `provision_command` or
 `connect_command`: the gateway logs its stdout and includes its stderr in the
