@@ -5938,6 +5938,22 @@ def test_relay_cli_rejects_missing_arguments():
     assert "Traceback" not in partial.stderr, partial.stderr
 
 
+def test_relay_cli_help_prints_to_stdout_and_exits_zero():
+    """-h/--help must print usage to stdout and succeed, not exit 1 on stderr."""
+    relay = BUNDLE_DIR / "computemcp-relay.py"
+    for flag in ("--help", "-h"):
+        result = subprocess.run(
+            [sys.executable, str(relay), flag],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (flag, result.stdout, result.stderr)
+        assert "computemcp-relay.py" in result.stdout, (flag, result.stdout)
+        assert "--ready-file" in result.stdout, (flag, result.stdout)
+        assert result.stderr == "", (flag, result.stderr)
+
+
 def _apptainer_probe_env(
     tmp_path: Path,
     version: str,
