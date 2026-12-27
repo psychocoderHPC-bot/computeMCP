@@ -72,7 +72,12 @@ def redact_tree(root: Path, tokens: list[bytes]) -> int:
     if root.is_symlink() or not root.is_dir():
         raise RuntimeError(f"log root is not a real directory: {root}")
     redacted = 0
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+    def _walk_error(exc: OSError) -> None:
+        raise RuntimeError(f"cannot list log directory {exc.filename}: {exc}") from exc
+
+    for dirpath, _dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=_walk_error
+    ):
         for name in filenames:
             path = Path(dirpath) / name
             try:

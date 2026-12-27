@@ -171,6 +171,21 @@ def test_redact_tokens_rejects_verification_failure(tmp_path, monkeypatch):
     assert "secret-value" in artifact.read_text(encoding="utf-8")
 
 
+def test_redact_tree_fails_closed_on_unreadable_subdirectory(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can list a mode-000 directory")
+    module = _load_module("redact_tokens_walk_test", REDACT_TOKENS)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "artifact.log").write_text("secret-value\n", encoding="utf-8")
+    locked.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match="cannot list log directory"):
+            module.redact_tree(tmp_path, [b"secret-value"])
+    finally:
+        locked.chmod(0o755)
+
+
 def test_render_config_writes_private_files_atomically(tmp_path):
     config_file = tmp_path / "gateway" / "config.toml"
     tokens_file = tmp_path / "gateway" / "tokens.toml"
