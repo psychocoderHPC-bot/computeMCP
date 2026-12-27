@@ -134,14 +134,20 @@ ENTRYPOINT='
 
 # GPU flags: creation-time only (frozen in HostConfig).
 #  --device /dev/dri:/dev/dri   DRM render devices (also used by some CUDA
-#                               paths and by the OpenCL renderer)
+#                               paths and by the OpenCL renderer); added only
+#                               when the host exposes /dev/dri, so headless
+#                               NVIDIA hosts without DRM nodes still start.
 #  --gpus all                   resolved by the NVIDIA Container Toolkit.
 #  NOTE: --gpus is NOT available on ROCm hosts; the AMD companion uses
 #  --device /dev/kfd and seccomp=unconfined instead.
+DEVICE_FLAGS=()
+if [ -d /dev/dri ]; then
+    DEVICE_FLAGS+=(--device /dev/dri:/dev/dri)
+fi
 docker run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
-    --device /dev/dri:/dev/dri \
+    "${DEVICE_FLAGS[@]}" \
     --gpus all \
     -p "127.0.0.1:${HOST_PORT}:22" \
     --mount "type=bind,src=${HOST_HOME},dst=/home/agent" \
