@@ -1121,6 +1121,26 @@ def _normalized_lower(path: Path) -> str:
     return " ".join(path.read_text(encoding="utf-8").lower().split())
 
 
+def test_multijob_target_connect_documented_as_route_only():
+    for path in (REPO / "README.md", REPO / "docs" / "operations.md"):
+        text = _normalized_lower(path)
+        for phrase in (
+            "route-only like `target-open`",
+            "never creates or starts the shared job",
+            "never returns the shared-job `pending` state",
+            "target-shared",
+        ):
+            assert phrase in text, f"{path.name} omits {phrase!r}"
+        for stale in (
+            "composes `target-open` and `target-shared`",
+            "successful `target-connect` may return `pending`",
+            "`target-connect frontier` composes steps 1 and 2",
+            "gets or creates the shared job",
+            "composed multi-job connect",
+        ):
+            assert stale not in text, f"{path.name} keeps stale claim {stale!r}"
+
+
 def test_docs_cover_required_v2_security_and_operational_topics():
     coverage = {
         REPO / "docs" / "slurm-managed-queues.md": (
