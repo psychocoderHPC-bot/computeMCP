@@ -4951,6 +4951,9 @@ class Gateway:
         """
         transport = self._slurm_transport()
         request_id = "cancel-mismatch-" + uuid.uuid4().hex
+        _cancel_timeout_s, cancel_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
         kwargs: dict[str, Any] = {
             "request_id": request_id,
             "managed_job_id": record.job_id,
@@ -4961,7 +4964,7 @@ class Gateway:
             "site_user": (
                 target_cfg.user if isinstance(target_cfg.user, str) else None
             ),
-            "timeout": 15.0,
+            "timeout": cancel_deadline,
         }
         try:
             cancel = getattr(transport, "cancel_job", None)
