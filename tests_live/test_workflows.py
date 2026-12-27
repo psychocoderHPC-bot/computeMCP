@@ -77,9 +77,8 @@ async def test_health_auth_route_and_slurm_capabilities(
 
     first = await ensure_route(ctx, http, "live")
     assert first.get("active_route") == "cmcp-live-route"
-    assert first.get("provisioned_endpoint") in (None, "") or isinstance(
-        first.get("provisioned_endpoint"), str
-    )
+    # Route-only Slurm open does not provision a container.
+    assert first.get("provisioned_endpoint") is None
     # Route open is idempotent.
     second = require_ok(
         await http.request(
