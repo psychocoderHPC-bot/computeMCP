@@ -28,41 +28,20 @@ set -euo pipefail
 
 CONTAINER_NAME="${COMPUTEMCP_CONTAINER_NAME:-computeMCP-container}"
 
-# Build the candidate runtime list. COMPUTEMCP_ENSURE_CONTAINER_RUNTIME, when
-# set, restricts selection to that runtime (docker or podman). It is kept
-# separate from the gateway's COMPUTEMCP_CONTAINER_RUNTIME contract variable
-# (apptainer or docker), which bundle-backed connect commands inherit.
-# Otherwise probe the installed CLIs in order and pick the first runtime that
-# can inspect the container: the docker CLI may be installed while its daemon
-# is unreachable or the SSH user lacks docker-socket permission, even though
-# podman owns the container.
+# Build the candidate runtime list by probing the installed CLIs in order and
+# pick the first runtime that can inspect the container: the docker CLI may be
+# installed while its daemon is unreachable or the SSH user lacks docker-socket
+# permission, even though podman owns the container.
 candidates=()
-if [ -n "${COMPUTEMCP_ENSURE_CONTAINER_RUNTIME:-}" ]; then
-  case "$COMPUTEMCP_ENSURE_CONTAINER_RUNTIME" in
-    docker|podman)
-      if command -v "$COMPUTEMCP_ENSURE_CONTAINER_RUNTIME" >/dev/null 2>&1; then
-        candidates+=("$COMPUTEMCP_ENSURE_CONTAINER_RUNTIME")
-      else
-        echo "ensure-container: requested runtime '$COMPUTEMCP_ENSURE_CONTAINER_RUNTIME' not found on $HOSTNAME" >&2
-        exit 1
-      fi
-      ;;
-    *)
-      echo "ensure-container: unsupported COMPUTEMCP_ENSURE_CONTAINER_RUNTIME '$COMPUTEMCP_ENSURE_CONTAINER_RUNTIME' (expected docker or podman)" >&2
-      exit 1
-      ;;
-  esac
-else
-  if command -v docker >/dev/null 2>&1; then
-    candidates+=(docker)
-  fi
-  if command -v podman >/dev/null 2>&1; then
-    candidates+=(podman)
-  fi
-  if [ "${#candidates[@]}" -eq 0 ]; then
-    echo "ensure-container: neither docker nor podman found on $HOSTNAME" >&2
-    exit 1
-  fi
+if command -v docker >/dev/null 2>&1; then
+  candidates+=(docker)
+fi
+if command -v podman >/dev/null 2>&1; then
+  candidates+=(podman)
+fi
+if [ "${#candidates[@]}" -eq 0 ]; then
+  echo "ensure-container: neither docker nor podman found on $HOSTNAME" >&2
+  exit 1
 fi
 
 RUNTIME=

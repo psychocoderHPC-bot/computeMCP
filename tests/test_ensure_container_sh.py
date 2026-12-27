@@ -4,8 +4,7 @@
 """Regression tests for ensure-container.sh runtime selection.
 
 A stub docker/podman pair verifies that the script probes candidate runtimes
-instead of stopping at the first installed CLI, honours
-COMPUTEMCP_ENSURE_CONTAINER_RUNTIME, ignores the gateway's
+instead of stopping at the first installed CLI, ignores the gateway's
 COMPUTEMCP_CONTAINER_RUNTIME provision contract variable, and only reports a
 failure after no candidate runtime can inspect the container.
 """
@@ -92,7 +91,6 @@ def _run(
     env = dict(os.environ)
     env["PATH"] = str(bindir)
     env.pop("COMPUTEMCP_CONTAINER_NAME", None)
-    env.pop("COMPUTEMCP_ENSURE_CONTAINER_RUNTIME", None)
     env.pop("COMPUTEMCP_CONTAINER_RUNTIME", None)
     if extra_env:
         env.update(extra_env)
@@ -180,61 +178,6 @@ def test_gateway_container_runtime_env_does_not_restrict_selection(
     assert "container inspect computeMCP-container" in podman_calls.read_text(
         encoding="utf-8"
     )
-
-
-def test_override_restricts_runtime_selection(tmp_path, script):
-    bindir = _stage_bin(tmp_path)
-    docker_calls = tmp_path / "docker.calls"
-    podman_calls = tmp_path / "podman.calls"
-    _stub_runtime(bindir, "docker", docker_calls, inspect_ok=True)
-    _stub_runtime(bindir, "podman", podman_calls, inspect_ok=True)
-
-    result = _run(
-        script,
-        bindir,
-        {"COMPUTEMCP_ENSURE_CONTAINER_RUNTIME": "podman"},
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert not docker_calls.exists()
-    assert "container inspect computeMCP-container" in podman_calls.read_text(
-        encoding="utf-8"
-    )
-
-
-def test_override_rejects_unsupported_runtime(tmp_path, script):
-    bindir = _stage_bin(tmp_path)
-    docker_calls = tmp_path / "docker.calls"
-    podman_calls = tmp_path / "podman.calls"
-    _stub_runtime(bindir, "docker", docker_calls, inspect_ok=True)
-    _stub_runtime(bindir, "podman", podman_calls, inspect_ok=True)
-
-    result = _run(
-        script,
-        bindir,
-        {"COMPUTEMCP_ENSURE_CONTAINER_RUNTIME": "apptainer"},
-    )
-
-    assert result.returncode == 1
-    assert "unsupported COMPUTEMCP_ENSURE_CONTAINER_RUNTIME" in result.stderr
-    assert not docker_calls.exists()
-    assert not podman_calls.exists()
-
-
-def test_override_rejects_missing_runtime(tmp_path, script):
-    bindir = _stage_bin(tmp_path)
-    docker_calls = tmp_path / "docker.calls"
-    _stub_runtime(bindir, "docker", docker_calls, inspect_ok=True)
-
-    result = _run(
-        script,
-        bindir,
-        {"COMPUTEMCP_ENSURE_CONTAINER_RUNTIME": "podman"},
-    )
-
-    assert result.returncode == 1
-    assert "requested runtime 'podman' not found" in result.stderr
-    assert not docker_calls.exists()
 
 
 def test_neither_runtime_installed_reports_both_missing(tmp_path, script):
