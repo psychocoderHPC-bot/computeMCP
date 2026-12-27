@@ -101,7 +101,8 @@ or `computeMCP-gatewayctl target-add --minimal` (`--minimal` requires one of
 those target-add forms). The flow asks target name, SSH alias (tunnel route),
 remote user, endpoint/bundle key path, optional route host-key fingerprint
 (`SHA256:...`; blank uses local `~/.ssh/known_hosts` and never disables
-verification), 2FA, bundle deploy directory, one or more discovery stubs
+verification), 2FA, route control (`client` or `operator`, default `client`),
+bundle deploy directory, one or more discovery stubs
 (`ALIAS=PARTITION` or `PARTITION`) and a resource pool only when several pools
 exist. It writes route fields, `[bundle]` with `source = "computemcp-container"`
 and explicit `deploy-dir`, `[slurm] resource-pool`, active `[slurm.inspect]`

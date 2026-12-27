@@ -165,8 +165,9 @@ target host.
 `computeMCP-gatewayctl --add-target --minimal` and
 `computeMCP-gatewayctl target-add --minimal` collect the inspection-only
 target. Prompts cover target name, SSH alias (tunnel route), remote user,
-endpoint/bundle key path, optional `SHA256:...` route host-key pin, 2FA, bundle
-deploy directory, one or more discovery stubs (`ALIAS=PARTITION` or
+endpoint/bundle key path, optional `SHA256:...` route host-key pin, 2FA, route
+control (`client` or `operator`, default `client`), bundle deploy directory,
+one or more discovery stubs (`ALIAS=PARTITION` or
 `PARTITION`) and a resource pool only when the config has multiple pools;
 noninteractive `COMPUTEMCP_SETUP_ANSWERS` uses the same order. The output has
 route fields, `[bundle]`, `[slurm] resource-pool`, active `[slurm.inspect]` and

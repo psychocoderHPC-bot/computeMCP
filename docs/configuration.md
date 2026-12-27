@@ -727,7 +727,8 @@ target connection, container or native/Slurm choice).
 `computeMCP-gatewayctl target-add` is the equivalent local subcommand and
 accepts `--minimal`; `--minimal` is rejected without a target-add form. Minimal
 mode asks only target name, SSH alias, remote user, endpoint/bundle key path,
-optional route host-key pin, 2FA, bundle deploy dir, discovery stub token(s)
+optional route host-key pin, 2FA, route control (`client` or `operator`,
+default `client`), bundle deploy dir, discovery stub token(s)
 and a resource pool when the config has multiple pools. It writes no container,
 image, runnable queue, node/allocation/stage, environment or provision-env and
 prints an explicit client grant snippet instead of mutating ACLs.

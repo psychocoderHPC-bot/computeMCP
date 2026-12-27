@@ -154,7 +154,8 @@ computeMCP-gatewayctl --config config.toml target-add --minimal
 local: it needs no running gateway and no token. It asks for target name, SSH
 alias (tunnel route), remote user, endpoint/bundle key path, optional
 `SHA256:...` route host-key pin (blank uses local `~/.ssh/known_hosts`; never
-`accept-new` or verification off), 2FA, bundle deploy directory, one or more
+`accept-new` or verification off), 2FA, route control (`client` or `operator`,
+default `client`), bundle deploy directory, one or more
 discovery stubs (`ALIAS=PARTITION` or `PARTITION`, comma-separated), and a
 resource pool only when the config has more than one existing pool. With no
 existing pool it synthesizes `<target>-pool`. Deterministic answers use the
