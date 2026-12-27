@@ -99,7 +99,8 @@ def parse_server_argv(argv):
         elif arg.startswith('--ready-file='):
             ready = arg.split('=', 1)[1]
         elif arg in ('-h', '--help'):
-            raise SystemExit(__doc__)
+            print(__doc__)
+            raise SystemExit(0)
         elif arg.startswith('--'):
             raise SystemExit('unknown option: ' + arg)
         else:
