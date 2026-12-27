@@ -777,9 +777,9 @@ opaque error:
   `%post` creates one when the shadow tools are present, and `configure` creates
   a non-root account with a free UID/GID when the image still has none.
 
-For immutable `clean` root mode, `COMPUTEMCP_IMAGE_DIGEST` pins the expected
-base-image SHA-256.  A mismatch aborts the run; without a pin, the first digest
-is recorded and a later change is reported as a warning.
+For immutable `clean` root mode, `COMPUTEMCP_IMAGE_DIGEST` (`sha256:<64 hex>`)
+is mandatory and pins the expected base-image SHA-256.  A missing or mismatched
+digest aborts the run; there is no no-pin record/warn fallback.
 
 ## Gateway configuration
 
