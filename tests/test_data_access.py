@@ -1077,10 +1077,34 @@ def test_activation_request_decision_one_use_expiry_and_replay(tmp_path: Path) -
     assert excinfo.value.code == "request_state_conflict"
 
     clock.value += ACTIVATION_WINDOW_SECONDS + 1
-    with pytest.raises(DataAccessError) as excinfo:
-        service.record_activation_request(requeued, plan=plan, client="alice")
-    assert excinfo.value.code == "data_activation_timeout"
     assert service.get_activation_decision(activation.job_id) is None
+    changed = requeued.model_copy(update={"target": "saturn"})
+    with pytest.raises(DataAccessError) as excinfo:
+        service.record_activation_request(changed, plan=plan, client="alice")
+    assert excinfo.value.code == "request_state_conflict"
+    # An expired persisted decision is replaced atomically for the same live
+    # request instead of wedging retries with data_activation_timeout.
+    allowed_replaced, decision_replaced = service.record_activation_request(
+        requeued, plan=plan, client="alice"
+    )
+    assert allowed_replaced is True and decision_replaced is not None
+    assert decision_replaced.nonce == "nonce-2"
+    assert decision_replaced.issued_at == 5071.0
+    assert decision_replaced.expires_at == 5071.0 + ACTIVATION_WINDOW_SECONDS
+    assert decision_replaced != decision_fresh
+    assert service.get_activation_decision(activation.job_id) == decision_replaced
+    assert (
+        service.stored_activation_decision(activation.job_id)
+        == decision_replaced
+    )
+    allowed_same, decision_same = service.record_activation_request(
+        requeued, plan=plan, client="alice"
+    )
+    assert allowed_same is True and decision_same == decision_replaced
+    # Superseded-nonce tracking survives replacement of the expired state.
+    with pytest.raises(DataAccessError) as excinfo:
+        service.record_activation_request(activation, plan=plan, client="alice")
+    assert excinfo.value.code == "request_state_conflict"
 
     # A fresh job gets a denied decision when selection authorization fails.
     revoked_req = approved_grant(service, path="/project/other")
@@ -1105,6 +1129,17 @@ def test_activation_request_decision_one_use_expiry_and_replay(tmp_path: Path) -
     assert allowed3 is False and decision3 is not None
     assert decision3.allowed is False
     assert decision3.reason_code == "data_grant_revoked"
+
+    # An expired persisted denial stays denied even when authorization now
+    # passes; denials are never upgraded to allowed decisions.
+    clock.value += ACTIVATION_WINDOW_SECONDS + 1
+    assert service.get_activation_decision(activation2.job_id) is None
+    allowed_expired_denied, decision_expired_denied = (
+        service.record_activation_request(activation2, authorized=True)
+    )
+    assert allowed_expired_denied is False
+    assert decision_expired_denied == decision3
+    assert service.stored_activation_decision(activation2.job_id) == decision3
 
     # Mismatched digest is rejected at issuance and persisted atomically.
     activation3 = activation2.model_copy(
