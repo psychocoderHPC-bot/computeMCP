@@ -906,7 +906,7 @@ values.
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
 | `host-home` | Directory whose `.ssh/authorized_keys` the container trusts; all v2 container/bundle targets (including non-Slurm/direct and dotted environments) reject overlap with storage/environment/image/writable/state/deploy paths |
 | `sandbox` | Informational request flag; the helper reads the actual path |
-| `build-location` | `login` (default) builds the sandbox on the login/head node; `compute` builds it on the first allocated compute node (use on an architecture-mismatched partition such as an ARM partition with x86-64 login nodes). `compute` requires Slurm; on a non-Slurm target the helper warns and falls back to building on the login/remote node. It is meaningful for the Apptainer runtime; with the Docker runtime it is orthogonal because the image is pulled and started where it runs |
+| `build-location` | `login` (default) builds the sandbox or Docker image on the login/head node; `compute` builds or creates the runtime on the first allocated compute node (use on an architecture-mismatched partition such as an ARM partition with x86-64 login nodes). This applies to both runtimes: with `compute` and the Apptainer runtime the login node skips the sandbox build, while with the Docker runtime the login node skips the image build and the compute-node job builds the image and creates the container there. `compute` requires Slurm; on a non-Slurm target the helper warns and falls back to building on the login/remote node |
 
 The gateway exports the resolved values as `COMPUTEMCP_SYSTEM`,
 `COMPUTEMCP_STORAGE_ROOT`, `COMPUTEMCP_IMAGE`, `COMPUTEMCP_GPU_VENDORS`,

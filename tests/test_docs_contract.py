@@ -1206,6 +1206,7 @@ def test_docs_cover_required_v2_security_and_operational_topics():
             "protocol 3, minimum 3",
             "`attach`/`detach",
             "no legacy layout fallback",
+            "with the docker runtime the login node skips the image build and the compute-node job builds the image and creates the container there",
         ),
         REPO / "config.example.toml": (
             "config v2 is the only supported schema",
