@@ -2399,6 +2399,83 @@ async def test_conflict_primary_switch_does_not_reuse_old_ready_endpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_primary_state", "expected_state"),
+    (("PENDING", jobs.PENDING), ("RUNNING", jobs.STARTING)),
+)
+async def test_conflict_primary_switch_from_ready_resets_lifecycle_state(
+    tmp_path, new_primary_state, expected_state
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / f"conflict-ready-restore-{new_primary_state}")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id=f"conflict-ready-restore-{new_primary_state}",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    job_id = admitted.record.job_id
+    store.authorize_dispatch(
+        job_id, admitted.dispatch_token, snapshot, now=101.0
+    )
+    store.record_ack(job_id, "4242", "cluster-1", now=102.0)
+
+    scheduler = ManagedScheduler()
+    scheduler.states["4242"] = "RUNNING"
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    await manager.poll(job_id)
+    ready = await manager.mark_ready(
+        job_id,
+        node="old-node",
+        container_endpoint="10.0.0.7:2222",
+        relay_endpoint="127.0.0.1:31001",
+        generation=7,
+        slurm_job_id="4242",
+    )
+    assert ready.state == jobs.READY
+    store.record_ack(job_id, "9999", "cluster-2", now=103.0)
+
+    # A stays alive while 9999 is unobservable: reconciliation restores READY
+    # for A with the conflict still pending.
+    await manager.reconcile_job(job_id)
+    restored = store.load_record(job_id)
+    assert restored.state == jobs.READY
+    assert restored.uncertainty_code == "scheduler_id_conflict"
+    assert restored.container_endpoint == "10.0.0.7:2222"
+
+    # A terminates and B becomes the primary.  The READY lifecycle state must
+    # be reset so the new primary's observation can attach it.
+    scheduler.states["4242"] = "COMPLETED"
+    scheduler.states["9999"] = new_primary_state
+    await manager.reconcile_job(job_id)
+    switched = store.load_record(job_id)
+    assert switched.slurm_job_id == "9999"
+    assert switched.state == expected_state
+    assert switched.state != jobs.READY
+    assert switched.container_endpoint is None
+    assert switched.relay_endpoint is None
+    assert store.load_ready(job_id) is None
+    assert store.load_relay(job_id) is None
+
+    if expected_state == jobs.STARTING:
+        attached = await manager.mark_ready(
+            job_id,
+            node="new-node",
+            container_endpoint="10.0.0.8:2222",
+            relay_endpoint="127.0.0.1:31002",
+            generation=switched.generation,
+            slurm_job_id="9999",
+        )
+        assert attached.state == jobs.READY
+        assert attached.node == "new-node"
+        assert attached.container_endpoint == "10.0.0.8:2222"
+
+
+@pytest.mark.asyncio
 async def test_inflight_mark_ready_old_scheduler_id_rejected_after_reopen(
     tmp_path,
 ):
