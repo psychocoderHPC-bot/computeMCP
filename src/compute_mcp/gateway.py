@@ -9665,11 +9665,23 @@ class Gateway:
             host, port = self._endpoint(self.runtimes[name])
             fingerprint = await self._probe_host_key(name, target, host, port)
             try:
-                self.config = pin_host_key(self.config, target, fingerprint)
+                updated = pin_host_key(self.config, target, fingerprint)
             except (ConfigError, ValueError, OSError) as exc:
                 raise HostKeyError(
                     f"target {name!r}: cannot pin first host key: {exc}"
                 ) from exc
+            self.config = updated
+            self.policy_snapshot = self._snapshot_for(updated)
+            pinned_target = updated.targets[name]
+            runtime = self.runtimes.get(name)
+            if runtime is not None:
+                runtime.applied_target = pinned_target
+                tunnel = runtime.tunnel
+                if isinstance(tunnel, RouteTunnel) and (
+                    self._target_route_signature(tunnel.target)
+                    == self._target_route_signature(target)
+                ):
+                    tunnel.target = pinned_target
             log.info("target %s: saved first SSH host key %s", name, fingerprint)
             # Never reuse a connection cached under a previous trust policy.
             await self.backend.disconnect(name)
