@@ -1129,7 +1129,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         and container details.
 
         Call this before any other compute tool and only use the returned
-        target names. Each target reports `state` and `sharing`; `sharing` is
+        target names. `enabled: false` marks a target that an administrator
+        suspended: every operation on it fails with `target_suspended`.
+        Each target reports `state` and `sharing`; `sharing` is
         one of:
           - "exclusive": the system is dedicated to this task (e.g. a Slurm
             allocation), so benchmarks are meaningful;

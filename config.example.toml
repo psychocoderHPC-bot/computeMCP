@@ -130,6 +130,7 @@ auto_connect = false
 # node_info = []  # free-form operator hints for agents
 # agent = []  # ordered remote agent entries with agent and model
 # interactive_auth = false  # login/route 2FA gate (password/OTP or key passphrase; no listener/per-channel 2FA); forces auto_connect off
+# enabled = true  # false suspends the target: no dialing and no operation; grants and Slurm jobs stay. gatewayctl target-disable/target-enable write this key
 # route_control = "client"  # client allows target clients to start/reopen/refresh/stop the route; operator limits route control to an admin or the gateway operator
 # provision_command and provision_timeout are not available on canonical
 # Slurm targets: the loader rejects a non-empty provision_command because

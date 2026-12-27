@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Several container environments behind the SSH login of one target.
@@ -13,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
@@ -26,7 +28,8 @@ from compute_mcp.config import (
     parse_config,
     pin_host_key,
 )
-from compute_mcp.gateway import Gateway, InteractiveAuthRequired
+from compute_mcp.gateway import Gateway, InteractiveAuthRequired, TargetSuspended
+from compute_mcp.ssh_backend import SSHError
 from compute_mcp.tunnel import TunnelError
 
 TIMEOUT = 15.0
@@ -453,6 +456,59 @@ async def test_login_closes_with_the_last_environment(machine, make_gateway):
     assert not machine.containers
     await until(lambda: machine.open_logins == 0)
     assert len(machine.connections) == 1
+
+
+async def test_suspended_environment_stays_down_when_a_sibling_recovers(
+    machine, make_gateway
+):
+    gateway = await make_gateway()
+    for name in ("host.a", "host.b"):
+        await gateway.connect_target(name)
+    await gateway.set_target_enabled("host.a", False)
+    assert machine.open_logins == 1
+    assert await run(gateway, "host.b") == "host.b"
+    machine.connections[0].abort()
+    await until(lambda: len(machine.connections) == 2)
+    await until(lambda: gateway.runtimes["host.b"].state == "connected")
+    assert await run(gateway, "host.b") == "host.b"
+    with pytest.raises(TargetSuspended):
+        await run(gateway, "host.a")
+    assert gateway.runtimes["host.a"].state == "disconnected"
+
+
+async def test_suspending_the_last_user_closes_the_login(machine, make_gateway):
+    gateway = await make_gateway()
+    await gateway.connect_target("host.a")
+    await gateway.set_target_enabled("host.a", False)
+    await until(lambda: machine.open_logins == 0)
+    # The container belongs to the machine; only stopping the target removes it.
+    assert set(machine.containers) == {"host.a"}
+    await gateway.set_target_enabled("host.a", True)
+    assert len(machine.connections) == 1
+    assert await run(gateway, "host.a") == "host.a"
+
+
+async def test_connect_command_does_not_reach_a_suspended_target(
+    machine, make_gateway, monkeypatch
+):
+    gateway = await make_gateway()
+    dialing, resume = asyncio.Event(), asyncio.Event()
+
+    async def refused(*args):
+        dialing.set()
+        await resume.wait()
+        raise SSHError("refused")
+
+    command = AsyncMock()
+    monkeypatch.setattr(gateway.backend, "connection", refused)
+    monkeypatch.setattr(gateway.tunnels, "run_connect_command", command)
+    pending = asyncio.create_task(run(gateway, "host"))
+    await asyncio.wait_for(dialing.wait(), TIMEOUT)
+    await gateway.set_target_enabled("host", False)
+    resume.set()
+    with pytest.raises(TargetSuspended):
+        await pending
+    command.assert_not_called()
 
 
 async def test_stopping_or_refreshing_one_keeps_commands_of_another(

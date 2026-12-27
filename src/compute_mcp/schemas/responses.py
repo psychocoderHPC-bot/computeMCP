@@ -126,6 +126,7 @@ GATEWAY_ERROR_CODES: frozenset[str] = frozenset(
         "invalid_resources",
         "route_closed",
         "route_not_connected",
+        "target_suspended",
         "unresolved_artifact",
         "digest_mismatch",
         "stale_revision",
@@ -290,6 +291,7 @@ class TargetItem(_ResponseModel):
 
     name: str
     state: str
+    enabled: bool = True
     active_route: str | None = None
     local_port: int | None = None
     last_error: str | None = None

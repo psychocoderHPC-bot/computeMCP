@@ -571,6 +571,9 @@ async def test_gateway_job_logs_uses_bounded_helper_read():
             assert job_id == record.job_id
             return record
 
+        def _active_target(self, name):
+            return self.config.targets[name]
+
         def _record_is_managed(self, rec):
             return True
 

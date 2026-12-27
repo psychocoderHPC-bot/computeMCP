@@ -1936,6 +1936,9 @@ class TargetConfig:
     # the container already runs.
     connect_command_mode: str = "on_failure"
     auto_connect: bool = False
+    # False suspends the target: the gateway neither dials it nor runs anything
+    # on it, while grants, queues and running Slurm jobs stay as they are.
+    enabled: bool = True
     # Who may start, reopen, refresh or stop this target's route: "client"
     # (default; any client with target access) or "operator" (administrator or
     # internal gateway operator only).  Non-admin clients keep target access on
@@ -2601,6 +2604,7 @@ _STRICT_TARGET_KEYS = frozenset(
         "connect_command_timeout",
         "connect_command_mode",
         "auto_connect",
+        "enabled",
         "route_control",
         "connect_backoff_initial",
         "connect_backoff_max",
@@ -2723,6 +2727,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         value, "connect_command_mode", where, default="on_failure"
     )
     auto_connect = _field_bool(value, "auto_connect", where, default=False)
+    enabled = _field_bool(value, "enabled", where, default=True)
     route_control = _field_string(
         value, "route_control", where, default="client"
     )
@@ -2799,6 +2804,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         "connect_command_timeout": connect_command_timeout,
         "connect_command_mode": connect_command_mode,
         "auto_connect": auto_connect,
+        "enabled": enabled,
         "route_control": route_control,
         "connect_backoff_initial": connect_backoff_initial,
         "connect_backoff_max": connect_backoff_max,
@@ -3029,11 +3035,11 @@ _ENVIRONMENT_CONTAINER_KEYS = frozenset(
     }
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
-    {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}
+    {"auto_connect", "enabled", "host_key_sha256", "idle_stop", "node_info"}
 )
 # What an environment must not inherit: the commands and the key pin belong to
 # the target's own container, and a shared host home would join what the
-# environments separate.
+# environments separate.  Each environment is suspended by its own switch.
 _NOT_INHERITED = frozenset(
     {
         "environments",
@@ -3041,6 +3047,7 @@ _NOT_INHERITED = frozenset(
         "close_command",
         "connect_command",
         "connect_command_mode",
+        "enabled",
         "host_key_sha256",
         "native_access",
         "provision_command",
@@ -4080,6 +4087,7 @@ _RECIPE_V2_HINTS = {
     "host-home": "host-home is a target setting, not an environment recipe",
     "host_home": "host-home is a target setting, not an environment recipe",
     "auto_connect": "auto_connect is a target setting, not an environment recipe",
+    "enabled": "enabled is a target setting, not an environment recipe",
     "route_control": "route_control is a target setting, not an environment recipe",
     "idle_stop": "idle_stop is a target setting, not an environment recipe",
     "node_info": "node_info is a target setting, not an environment recipe",
@@ -6268,6 +6276,60 @@ def pin_queue_environment_host_key(
         )
         _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
         return candidate
+
+
+def write_target_enabled(config: GatewayConfig, name: str, enabled: bool) -> None:
+    """Write the ``enabled`` key of a target or environment to its TOML file.
+
+    The key replaces the one already set, or joins the settings of the target
+    when a single file declares them.  Nothing is written unless the files still
+    match ``config`` and the result is a valid configuration.
+    """
+    target = config.targets.get(name)
+    if target is None:
+        raise ConfigError(f"unknown target {name!r}")
+    if not config.config_path:
+        raise ConfigError("no config path recorded; cannot save the target state")
+    base = target.environment_of
+    keys: tuple[str, ...] = ("targets", name)
+    if base is not None:
+        keys = ("targets", base, "environments", name[len(base) + 1 :])
+    entry_path = Path(config.config_path)
+    with _config_file_lock(entry_path):
+        raw, _, sources = _load_toml_files(entry_path)
+        if raw != config.raw:
+            raise ConfigError(
+                "the configuration files changed since they were loaded; reload and retry"
+            )
+        switch = sources.get(keys + ("enabled",))
+        files = {switch.resolve()} if switch is not None else {
+            source.resolve()
+            for leaf, source in sources.items()
+            if leaf[: len(keys)] == keys and len(leaf) <= len(keys) + 1
+        }
+        if len(files) != 1:
+            raise ConfigError(
+                f"the settings of target {name!r} are not in one file; add "
+                f"'enabled = {str(target.enabled).lower()}' to the file that "
+                "should hold the switch, reload and retry"
+            )
+        path = files.pop()
+        original = path.read_bytes()
+        document = tomlkit.parse(original.decode())
+        _table_at(document, keys)["enabled"] = enabled
+        updated = document.as_string()
+        expected = tomllib.loads(original.decode())
+        _table_at(expected, keys)["enabled"] = enabled
+        if tomllib.loads(updated) != expected or path.read_bytes() != original:
+            raise ConfigError(f"cannot safely update target {name!r} in {path}")
+        _table_at(raw, keys)["enabled"] = enabled
+        parse_config(
+            raw,
+            config_path=config.config_path,
+            token_file=config.token_file,
+            include_paths=config.include_paths,
+        )
+        _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
 
 
 def _host_key_section(

@@ -1590,6 +1590,7 @@ plaintext token in the tokens file).
 | `target-connect <target>` | Connect a target (allocation defaults; `--set` overrides apply only to legacy/non-managed targets); accepts `--2fa`. Managed config v2 Slurm targets accept only `factor` on `/connect` and reject `--set` with exit 2, including with `--dry-run`; use `/preview` or `/sbatch` for typed overrides. On a multi-job Slurm target this is route-only like `target-open`: it opens or recovers the route and reconciles jobs, never creates or starts the shared job, and never returns the shared-job `pending` state; use `target-shared` to create the shared job |
 | `target-refresh <target>` | Re-apply retained settings (and `--set` overrides on legacy/non-managed targets) over an existing live connection, recreating the allocation. Managed config v2 Slurm targets reject `--set` with exit 2, including with `--dry-run`; `/refresh` accepts no body fields, and typed overrides go to `/preview` or `/sbatch`. On a multi-job Slurm target this normally reuses the live route, reattaches ready jobs, and never cancels jobs; a reload route/config change or stale tunnel may redial a target that needs no interactive factor. Otherwise, without a live connection or when an interactive factor is required, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
+| `target-disable <target>` / `target-enable <target>` | Suspend or resume a target and save the state in its TOML file (admin); see [Suspend a target](#suspend-a-target) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment), repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; requires audience-wide compatible grants and exact reuse); `--dry-run` sends `kind = "shared"` on managed v2 targets; no `--preset` flag; no `--2fa` |
 | `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue`, v2 `--environment`, `--set` typed overrides, `--walltime` and repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; included in idempotency); `--set gpus-per-node=0` is valid for CPU-only presets (gateway decides lock/range); `--root-mode`/`--clean-home`; `--dry-run` stays offline; a granted preset alias uses the target selector; no `--2fa` |
@@ -1644,6 +1645,33 @@ Local CLI validation and enrollment/approval errors print structured JSON
 (`{code,message[,correlation_id]}`) to stderr and exit 2 before contacting the
 gateway; gateway/HTTP errors exit 1. CLI path identifiers are sent as safely
 quoted single segments.
+
+### Suspend a target
+
+```bash
+computeMCP-gatewayctl target-disable builder
+computeMCP-gatewayctl target-enable builder
+```
+
+`target-disable` writes `enabled = false` into the file that declares the
+target, closes its connections and sessions, and ends running commands and
+transfers. Until `target-enable`, the gateway does not dial the target, and
+every operation on it fails with `target_suspended` (409). `status` still lists
+the target for clients that hold a grant, with the state `suspended` in the
+table and `"enabled": false` in the JSON output.
+
+- Client grants stay in the configuration and work again after `target-enable`,
+  which does not connect the target.
+- Slurm jobs keep running and stay listed, but the gateway cannot observe or
+  cancel them meanwhile. `close_command` does not run either: use `job-stop` or
+  `target-stop` first to release an allocation.
+- A dotted environment such as `builder.gpu` has its own switch. Suspend each
+  environment to stop all use of a machine.
+- The command waits for a connect or refresh of the same target that is already
+  running.
+- The command refuses to write when the configuration files contain changes that
+  are not loaded yet, or when several files declare the settings of the target.
+  In the second case, add `enabled = true` to one of them and reload.
 
 ### Second factor (`--2fa`)
 
@@ -2194,6 +2222,7 @@ GET    /v1/targets/{target}/slurm-capabilities
 POST   /v1/targets/{target}/slurm
 POST   /v1/targets/{target}/open | /shared | /sbatch
 POST   /v1/targets/{target}/connect | /refresh | /stop | /preview
+POST   /v1/targets/{target}/disable | /enable # admin: suspend or resume, 409 target_suspended
 POST   /v1/targets/{source}/drafts
 GET    /v1/targets/{target}/drafts/{draft_id}
 POST   /v1/targets/{target}/drafts/{draft_id}/revoke | /confirm | /export

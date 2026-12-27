@@ -67,6 +67,10 @@ semantic versioning.
 
 ### Added
 
+- An administrator can suspend a target with `target-disable` and resume it with
+  `target-enable`, or with the new target key `enabled`. A suspended target is
+  not dialed and refuses every operation with `target_suspended` (409); client
+  grants and running Slurm jobs stay.
 - Agent-only bundle targets: with `agent_path` and no key file, the key that the
   login host accepts is also the one authorized and used in the container.
   `client_key_sha256` optionally restricts a target to one agent key.
