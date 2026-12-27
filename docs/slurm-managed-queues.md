@@ -212,11 +212,11 @@ expanded allocation-option allowlist (`nodes`, `ntasks`, `ntasks-per-node`,
 `temporary-disk`, `tmp`), accept only scalar values (array values are
 rejected), reject renderer-owned `job-name`/`output`/`error`, reject
 `comment` as an unsupported option with no comment-binding mode, and reject
-unlisted or prohibited options. Short option
-alias `n` maps to `ntasks`. Stage option insertion order is preserved in
-rendered argv and is included in the order-sensitive plan digest; the policy
-revision uses canonical key-sorted JSON, so it compares semantically and is
-order-insensitive. Queue caps
+unlisted or prohibited options. Stages accept long option keys only: `ntasks`
+is the only accepted task-count key and short `n` is rejected. Stage option
+insertion order is preserved in rendered argv and is included in the
+order-sensitive plan digest; the policy revision uses canonical key-sorted
+JSON, so it compares semantically and is order-insensitive. Queue caps
 may not exceed the effective node shape; when an allocation mode is
 `exclusive`, a queue-local `node` shape must match the base physical node
 shape exactly. A target-level `login` key is rejected (queue-local

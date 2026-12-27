@@ -511,8 +511,9 @@ overrides/isolates and zero-width characters; `COMPUTEMCP_SLURM_TOOLS_DIR` and
 ancestor components owned by the helper account or root, no symlinks, and no
 group/world write bits (root-owned sticky ancestor allowed, final entry never;
 `O_NOFOLLOW` reopen and fstat recheck). Managed
-`sbatch`/`srun` stages share the expanded allowlist (scalar values; `n`
-canonicalized to `ntasks`; order-sensitive plan digest versus semantic policy
+`sbatch`/`srun` stages share the expanded allowlist (scalar values; long
+option keys only, `ntasks` is the only accepted task-count key and short `n`
+is rejected; order-sensitive plan digest versus semantic policy
 revision), reject submission-only options and `#PBS`/`#BSUB`/`#SBATCH` script
 directives, and SUBMIT/ATTACH/DETACH bind partition/account/QoS/argv/resources
 to the authoritative frozen settings with `settings_mismatch` on mismatch

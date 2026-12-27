@@ -229,8 +229,9 @@ Managed profiles, inspection, drafts and `sbatch --test-only` use the typed
 operations helper through fixed argv or mux protocol version 3 with minimum
 protocol 3 over the same route; see
 [slurm-managed-queues.md](slurm-managed-queues.md). Managed `sbatch`/`srun`
-stages use the expanded allocation allowlist with scalar values (`n`
-canonicalized to `ntasks`), reject submission-only options and
+stages use the expanded allocation allowlist with scalar values and long
+option keys only (`ntasks` is the only accepted task-count key and short `n`
+is rejected), reject submission-only options and
 `#SBATCH`/`#PBS`/`#BSUB` script directives, require non-null `constraints` and
 `partition` bindings on v2 SUBMIT (`missing_constraints`/`partition_required`;
 no legacy omission path), bind partition/account/QoS/argv/resources to the
@@ -355,10 +356,11 @@ cluster. Their full semantics are documented in
   owned by the queue profile (`T.queues.<alias>`) and are rejected in both
   target-level and queue-local stages; `srun` never receives those reserved
   selectors. Both managed `sbatch` and `srun` stages accept only the provisioning
-  helper allocation allowlist with scalar values (valid names such as
-  `requeue`, `mail-type`, `chdir`, `uid`, `gid` and `bind` fail
-  load/preview/plan; arrays and submission-only options are rejected; `n`
-  canonicalizes to `ntasks`). `#SBATCH`/`#PBS`/`#BSUB` script directives are
+  helper allocation allowlist with scalar values and long option keys only
+  (`ntasks` is the only accepted task-count key and short `n` is rejected;
+  valid names such as `requeue`, `mail-type`, `chdir`, `uid`, `gid` and `bind`
+  fail load/preview/plan; arrays and submission-only options are rejected).
+  `#SBATCH`/`#PBS`/`#BSUB` script directives are
   rejected by policy/helper/bundle. A total `ntasks` is divided by the node
   count and must
   divide evenly to one task per node when `cpus-per-node` maps to

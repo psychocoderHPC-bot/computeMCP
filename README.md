@@ -1271,8 +1271,9 @@ partition.
   load/preview/render/bind, and unlisted/prohibited names such as `requeue`,
   `mail-type`, `chdir`, `uid`, `gid` and `bind` fail load/preview/plan. A total
   `ntasks` is divided by the allocated node count and must divide evenly to one
-  task per node; `ntasks-per-node` is a per-node count; short `n` maps to
-  `ntasks`. Stage option order changes rendered argv and the order-sensitive
+  task per node; `ntasks-per-node` is a per-node count. Stages accept long
+  option keys only: `ntasks` is the only accepted task-count key and short `n`
+  is rejected. Stage option order changes rendered argv and the order-sensitive
   plan digest while the policy revision compares semantic key-sorted JSON.
   `#SBATCH`/`#PBS`/`#BSUB` script directives are rejected by policy/helper/
   bundle. A target-level `login` key is rejected; `exclusive` allocation

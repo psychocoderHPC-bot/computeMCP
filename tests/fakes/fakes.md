@@ -439,7 +439,8 @@ operation names; there is no legacy action list, generic `EXEC` operation or
 protocol-2 typed path. This recording fake models the transport/capability
 envelope only; it does not reproduce the real helper's deep per-job
 settings/argv/resource binding (`settings_mismatch`, `constraint_mismatch`,
-canonical job-name, `ntasks`/`n` mapping, `#PBS`/`#BSUB` directive rejection,
+canonical job-name, `ntasks`/`ntasks-per-node` handling and short-option
+rejection, `#PBS`/`#BSUB` directive rejection,
 required v2 SUBMIT non-null constraints/partition and
 `missing_constraints`/`partition_required`, cluster-scoped cancel evidence with
 `cancel_unproven` and explicit `cancel_unproven = false` proof, cluster ack
