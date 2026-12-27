@@ -1455,6 +1455,83 @@ def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
         )
 
 
+def test_accounting_and_binding_skip_pipe_in_unrelated_job_rows(scheduler):
+    module = _load_helper_module()
+    canonical = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "{name}|tok-abc123|testcluster"
+    ).format(user=USER, name=BINDING_JOB_NAME)
+    unrelated_pipe = (
+        "99999|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "manual|job|manual-comment|testcluster"
+    ).format(user=USER)
+    rows = module.parse_sacct_rows(
+        unrelated_pipe + "\n" + canonical,
+        managed_job_id="job-1",
+        protected_scheduler_id="12345",
+    )
+    assert [row["scheduler_id"] for row in rows] == ["12345"]
+
+    # INSPECT accounting keeps the managed row instead of aborting on the
+    # unrelated pipe-containing own-user row.
+    scheduler.set_behavior(
+        "sacct",
+        stdout=unrelated_pipe + "\n" + canonical + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert [row["scheduler_id"] for row in result["records"]] == ["12345"]
+    assert result["warnings"] == ["skipped_malformed_sacct_row_1"]
+
+    # A malformed row carrying the managed canonical name still fails closed.
+    managed_pipe = canonical.replace("|tok-abc123|", "|tok|abc|")
+    scheduler.set_behavior("sacct", stdout=managed_pipe + "\n", exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+    # OBSERVE binding recovery skips the same unrelated pipe row.
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=(
+            unrelated_pipe
+            + "\n"
+            + BINDING_SACCT_LINE.format(user=USER)
+            + "\n"
+        ),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "55555"
+
+    # A malformed binding row for the expected canonical name fails closed.
+    bad_binding = BINDING_SACCT_LINE.format(user=USER).replace(
+        BINDING_JOB_NAME, BINDING_JOB_NAME + "|suffix"
+    )
+    scheduler.set_behavior(
+        "sacct", stdout=bad_binding + "\n", exit_code=0
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
+
+
 def test_inspect_jobs_diagnose_partitions_and_associations_thread_cluster_filter(
     scheduler,
 ):

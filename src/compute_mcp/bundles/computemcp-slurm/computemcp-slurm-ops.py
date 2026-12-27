@@ -1891,102 +1891,167 @@ def _sacct_row_mentions_managed(
     return False
 
 
+def _sacct_line_mentions_managed(
+    line,
+    *,
+    managed_job_id=None,
+    protected_scheduler_id=None,
+):
+    """Whether any pipe token of a raw sacct row names the managed binding.
+
+    Malformed rows are only skipped when they cannot be the managed job, so a
+    shifted JobName or protected scheduler id still fails closed even when the
+    pipe-split field count is wrong.
+    """
+    fields = [part.strip() for part in line.split("|")]
+    jobid_field = fields[0]
+    if protected_scheduler_id and (
+        jobid_field == protected_scheduler_id
+        or any(
+            jobid_field.startswith(protected_scheduler_id + sep)
+            for sep in ("_", ".", "[")
+        )
+    ):
+        return True
+    if BINDING_JOB_NAME_PREFIX in line:
+        return True
+    if managed_job_id:
+        names = {managed_job_id}
+        expected = _binding_expected_job_name(managed_job_id)
+        if expected is not None:
+            names.add(expected)
+        if any(field in names for field in fields):
+            return True
+    return False
+
+
+def _parse_sacct_row(
+    line,
+    *,
+    managed_job_id=None,
+    protected_scheduler_id=None,
+):
+    fields = line.split("|")
+    if len(fields) != 13:
+        raise ParserError("sacct row has %d fields" % len(fields))
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+        raise ParserError("control character in sacct row")
+    (
+        jobid_raw,
+        state_raw,
+        partition,
+        account,
+        user,
+        elapsed,
+        exitcode,
+        start,
+        end,
+        submit,
+        job_name,
+        comment,
+        cluster_raw,
+    ) = fields
+    jobid, is_plain = parse_scheduler_job_id(
+        jobid_raw, field="sacct job id"
+    )
+    if not is_plain:
+        if _sacct_row_mentions_managed(
+            line,
+            fields,
+            managed_job_id=managed_job_id,
+            protected_scheduler_id=protected_scheduler_id,
+        ):
+            raise ParserError(
+                "managed sacct row has non-numeric scheduler id"
+            )
+        return None
+    state, normalized_state, state_class = _parse_state_token(
+        state_raw.strip(), "sacct state"
+    )
+    partition = _validate_partition_field(
+        partition, "sacct partition", allow_empty=True, strip_star=True
+    )
+    account = _sanitize_text_field(account.strip(), "account")
+    if account and not _IDENT_RE.match(account):
+        raise ParserError("invalid sacct account")
+    user = user.strip()
+    if not user or not _USER_RE.match(user):
+        raise ParserError("invalid sacct user")
+    elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
+    if not re.match(r"^[0-9:-]+$", elapsed):
+        raise ParserError("invalid sacct elapsed")
+    exitcode = _sanitize_text_field(exitcode.strip(), "exit code")
+    if not re.match(r"^[0-9]{1,4}:[0-9]{1,4}$", exitcode):
+        raise ParserError("invalid sacct exit code")
+    start_value = normalize_scheduler_timestamp(
+        _sanitize_text_field(start.strip(), "start")
+    )
+    end_value = normalize_scheduler_timestamp(
+        _sanitize_text_field(end.strip(), "end")
+    )
+    submit_value = normalize_scheduler_timestamp(
+        _sanitize_text_field(submit.strip(), "submit")
+    )
+    job_name = _sanitize_text_field(job_name.strip(), "job name")
+    comment = _sanitize_text_field(comment.strip(), "comment")
+    cluster = cluster_raw.strip()
+    if cluster.lower() in ("", "(null)", "none", "n/a"):
+        cluster = None
+    if cluster is not None and not _IDENT_RE.match(cluster):
+        raise ParserError("invalid sacct cluster")
+    return {
+        "source": "sacct",
+        "scheduler_id": jobid,
+        "state": state,
+        "normalized_state": normalized_state,
+        "state_class": state_class,
+        "partition": partition or None,
+        "account": account or None,
+        "user": user,
+        "elapsed": elapsed,
+        "exit_code": exitcode,
+        "start": start_value,
+        "end": end_value,
+        "submit": submit_value,
+        "job_name": job_name,
+        "comment": comment,
+        "cluster": cluster,
+    }
+
+
 def parse_sacct_rows(
     text,
     *,
     managed_job_id=None,
     protected_scheduler_id=None,
+    warnings=None,
 ):
     rows = []
-    for line in _split_records(text):
-        fields = line.split("|")
-        if len(fields) != 13:
-            raise ParserError("sacct row has %d fields" % len(fields))
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-            raise ParserError("control character in sacct row")
-        (
-            jobid_raw,
-            state_raw,
-            partition,
-            account,
-            user,
-            elapsed,
-            exitcode,
-            start,
-            end,
-            submit,
-            job_name,
-            comment,
-            cluster_raw,
-        ) = fields
-        jobid, is_plain = parse_scheduler_job_id(
-            jobid_raw, field="sacct job id"
-        )
-        if not is_plain:
-            if _sacct_row_mentions_managed(
+    skipped = 0
+    for index, line in enumerate(_split_records_isolated(text), 1):
+        try:
+            row = _parse_sacct_row(
                 line,
-                fields,
+                managed_job_id=managed_job_id,
+                protected_scheduler_id=protected_scheduler_id,
+            )
+        except ParserError:
+            if _sacct_line_mentions_managed(
+                line,
                 managed_job_id=managed_job_id,
                 protected_scheduler_id=protected_scheduler_id,
             ):
-                raise ParserError(
-                    "managed sacct row has non-numeric scheduler id"
-                )
+                raise ParserError("managed sacct row malformed")
+            skipped += 1
+            if skipped > MAX_ROW_SKIPS:
+                raise ParserError("too many malformed sacct rows")
+            if warnings is not None and len(warnings) < MAX_ROW_WARNINGS:
+                warnings.append("skipped_malformed_sacct_row_%d" % index)
             continue
-        state, normalized_state, state_class = _parse_state_token(
-            state_raw.strip(), "sacct state"
-        )
-        partition = _validate_partition_field(
-            partition, "sacct partition", allow_empty=True, strip_star=True
-        )
-        account = _sanitize_text_field(account.strip(), "account")
-        if account and not _IDENT_RE.match(account):
-            raise ParserError("invalid sacct account")
-        user = user.strip()
-        if not user or not _USER_RE.match(user):
-            raise ParserError("invalid sacct user")
-        elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
-        if not re.match(r"^[0-9:-]+$", elapsed):
-            raise ParserError("invalid sacct elapsed")
-        exitcode = _sanitize_text_field(exitcode.strip(), "exit code")
-        if not re.match(r"^[0-9]{1,4}:[0-9]{1,4}$", exitcode):
-            raise ParserError("invalid sacct exit code")
-        start_value = normalize_scheduler_timestamp(
-            _sanitize_text_field(start.strip(), "start")
-        )
-        end_value = normalize_scheduler_timestamp(
-            _sanitize_text_field(end.strip(), "end")
-        )
-        submit_value = normalize_scheduler_timestamp(
-            _sanitize_text_field(submit.strip(), "submit")
-        )
-        job_name = _sanitize_text_field(job_name.strip(), "job name")
-        comment = _sanitize_text_field(comment.strip(), "comment")
-        cluster = cluster_raw.strip()
-        if cluster.lower() in ("", "(null)", "none", "n/a"):
-            cluster = None
-        if cluster is not None and not _IDENT_RE.match(cluster):
-            raise ParserError("invalid sacct cluster")
-        rows.append(
-            {
-                "source": "sacct",
-                "scheduler_id": jobid,
-                "state": state,
-                "normalized_state": normalized_state,
-                "state_class": state_class,
-                "partition": partition or None,
-                "account": account or None,
-                "user": user,
-                "elapsed": elapsed,
-                "exit_code": exitcode,
-                "start": start_value,
-                "end": end_value,
-                "submit": submit_value,
-                "job_name": job_name,
-                "comment": comment,
-                "cluster": cluster,
-            }
-        )
+        if row is not None:
+            rows.append(row)
+    if skipped and not rows:
+        raise ParserError("no valid sacct rows")
     return rows
 
 
@@ -2071,76 +2136,112 @@ def _binding_skipped_row_mentions(
     return False
 
 
-def parse_sacct_binding_rows(text):
+def _parse_sacct_binding_row(line):
+    fields = line.split("|")
+    if len(fields) != 10:
+        raise ParserError("sacct binding row has %d fields" % len(fields))
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+        raise ParserError("control character in sacct binding row")
+    (
+        jobid_raw,
+        state_raw,
+        partition,
+        account,
+        user,
+        job_name,
+        cluster_raw,
+        submit,
+        start,
+        end,
+    ) = fields
+    jobid, _is_plain = parse_scheduler_job_id(
+        jobid_raw, field="sacct job id"
+    )
+    state, normalized_state, state_class = _parse_state_token(
+        state_raw.strip(), "sacct state"
+    )
+    partition = _validate_partition_field(
+        partition, "sacct partition", allow_empty=True, strip_star=True
+    )
+    account = _sanitize_text_field(account.strip(), "account")
+    if account and not _IDENT_RE.match(account):
+        raise ParserError("invalid sacct account")
+    user = user.strip()
+    if not user or not _USER_RE.match(user):
+        raise ParserError("invalid sacct user")
+    job_name = _sanitize_text_field(job_name.strip(), "job name")
+    cluster = cluster_raw.strip()
+    if cluster.lower() in ("", "(null)", "none", "n/a"):
+        cluster = None
+    if cluster is not None and not _IDENT_RE.match(cluster):
+        raise ParserError("invalid sacct cluster")
+    submit_value = normalize_scheduler_timestamp(
+        _sanitize_text_field(submit.strip(), "submit")
+    )
+    start_value = normalize_scheduler_timestamp(
+        _sanitize_text_field(start.strip(), "start")
+    )
+    end_value = normalize_scheduler_timestamp(
+        _sanitize_text_field(end.strip(), "end")
+    )
+    return {
+        "source": "sacct",
+        "scheduler_id": jobid,
+        "state": state,
+        "normalized_state": normalized_state,
+        "state_class": state_class,
+        "partition": partition or None,
+        "account": account or None,
+        "user": user,
+        "job_name": job_name,
+        "cluster": cluster,
+        "submit": submit_value,
+        "start": start_value,
+        "end": end_value,
+    }
+
+
+def _sacct_binding_skipped_row_mentions(
+    line, *, scheduler_id=None, job_name=None
+):
+    fields = [part.strip() for part in line.split("|")]
+    if job_name and any(field == job_name for field in fields):
+        return True
+    if scheduler_id and (
+        fields[0] == scheduler_id
+        or any(
+            fields[0].startswith(scheduler_id + sep)
+            for sep in ("_", ".", "[")
+        )
+    ):
+        return True
+    return False
+
+
+def parse_sacct_binding_rows(
+    text,
+    *,
+    scheduler_id=None,
+    job_name=None,
+):
     """Parse the fixed binding-recovery sacct projection (own user only)."""
     rows = []
-    for line in _split_records(text):
-        fields = line.split("|")
-        if len(fields) != 10:
-            raise ParserError(
-                "sacct binding row has %d fields" % len(fields)
-            )
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-            raise ParserError("control character in sacct binding row")
-        (
-            jobid_raw,
-            state_raw,
-            partition,
-            account,
-            user,
-            job_name,
-            cluster_raw,
-            submit,
-            start,
-            end,
-        ) = fields
-        jobid, _is_plain = parse_scheduler_job_id(
-            jobid_raw, field="sacct job id"
-        )
-        state, normalized_state, state_class = _parse_state_token(
-            state_raw.strip(), "sacct state"
-        )
-        partition = _validate_partition_field(
-            partition, "sacct partition", allow_empty=True, strip_star=True
-        )
-        account = _sanitize_text_field(account.strip(), "account")
-        if account and not _IDENT_RE.match(account):
-            raise ParserError("invalid sacct account")
-        user = user.strip()
-        if not user or not _USER_RE.match(user):
-            raise ParserError("invalid sacct user")
-        job_name = _sanitize_text_field(job_name.strip(), "job name")
-        cluster = cluster_raw.strip()
-        if cluster.lower() in ("", "(null)", "none", "n/a"):
-            cluster = None
-        if cluster is not None and not _IDENT_RE.match(cluster):
-            raise ParserError("invalid sacct cluster")
-        submit_value = normalize_scheduler_timestamp(
-            _sanitize_text_field(submit.strip(), "submit")
-        )
-        start_value = normalize_scheduler_timestamp(
-            _sanitize_text_field(start.strip(), "start")
-        )
-        end_value = normalize_scheduler_timestamp(
-            _sanitize_text_field(end.strip(), "end")
-        )
-        rows.append(
-            {
-                "source": "sacct",
-                "scheduler_id": jobid,
-                "state": state,
-                "normalized_state": normalized_state,
-                "state_class": state_class,
-                "partition": partition or None,
-                "account": account or None,
-                "user": user,
-                "job_name": job_name,
-                "cluster": cluster,
-                "submit": submit_value,
-                "start": start_value,
-                "end": end_value,
-            }
-        )
+    skipped = 0
+    for line in _split_records_isolated(text):
+        try:
+            row = _parse_sacct_binding_row(line)
+        except ParserError:
+            if _sacct_binding_skipped_row_mentions(
+                line, scheduler_id=scheduler_id, job_name=job_name
+            ):
+                raise ParserError("managed sacct binding row malformed")
+            skipped += 1
+            if skipped > MAX_ROW_SKIPS:
+                raise ParserError("too many malformed sacct binding rows")
+            continue
+        rows.append(row)
+    if skipped and not rows:
+        raise ParserError("no valid sacct binding rows")
     return rows
 
 
@@ -3193,6 +3294,7 @@ def handle_inspect(obj):
                     text,
                     managed_job_id=filters["managed_job_id"],
                     protected_scheduler_id=filters["scheduler_id"],
+                    warnings=warnings,
                 ),
                 filters,
                 user,
@@ -7207,7 +7309,9 @@ def _resolve_known_id_binding(
     if failure is not None:
         return failure, None
     try:
-        rows = parse_sacct_binding_rows(text)
+        rows = parse_sacct_binding_rows(
+            text, scheduler_id=scheduler_id, job_name=job_name
+        )
     except ParserError:
         return (
             _binding_failure("parser_error", SACCT_BINDING_PARSER),
@@ -7353,7 +7457,7 @@ def _observe_by_binding(
     if failure is not None:
         return failure
     try:
-        rows = parse_sacct_binding_rows(text)
+        rows = parse_sacct_binding_rows(text, job_name=job_name)
     except ParserError:
         return _binding_failure("parser_error", SACCT_BINDING_PARSER)
     status, payload = _verify_binding_rows(
