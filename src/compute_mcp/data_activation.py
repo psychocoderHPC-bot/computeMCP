@@ -286,7 +286,7 @@ class DataActivationCoordinator:
                     access=access,
                 )
             except DataAccessError as exc:
-                if exc.code == "route_required":
+                if exc.code == "route_required" or exc.transient:
                     return None
                 if exc.code in (
                     "data_source_missing",
@@ -298,8 +298,8 @@ class DataActivationCoordinator:
                 ):
                     return exc.code
                 return "data_source_unavailable"
-            except Exception:  # noqa: BLE001
-                return "data_source_unavailable"
+            except Exception:  # noqa: BLE001 - transient transport failure
+                return None
             if canonical != native_path:
                 return "data_source_changed"
         return ""

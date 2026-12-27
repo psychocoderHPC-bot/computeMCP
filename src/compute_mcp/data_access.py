@@ -98,11 +98,19 @@ _PATH_ERROR_STATUS = {
 class DataAccessError(Exception):
     """Public data-access failure carrying a stable code, status and message."""
 
-    def __init__(self, code: str, message: str, status: int | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int | None = None,
+        *,
+        transient: bool = False,
+    ) -> None:
         self.code = code
         self.message = message
         resolved = status if status is not None else STATUS_BY_CODE.get(code, 400)
         self.status = resolved
+        self.transient = transient
         super().__init__(message)
 
 
