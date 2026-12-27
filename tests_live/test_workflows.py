@@ -19,6 +19,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
+import aiohttp
 import pytest
 
 from live_helpers import (
@@ -37,6 +38,7 @@ from live_helpers import (
     file_read_base64,
     file_upload,
     file_write,
+    gatewayctl_ok,
     job_logs,
     job_status,
     make_tar,
@@ -648,6 +650,71 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
                 await http.request(
                     "POST", "/v1/targets/direct/stop", token=token, json_body={}
                 )
+
+
+async def _begin_long_command(
+    ctx: LiveStack, http: LiveHttp, token: str
+) -> asyncio.Task:
+    """Start a command on the direct target; return once it runs there."""
+    name = f"running-{uuid.uuid4().hex}"
+    command = asyncio.create_task(
+        http.request(
+            "POST",
+            "/v1/exec",
+            token=token,
+            json_body={
+                "target": "direct",
+                "command": f"touch /home/ubuntu/{name}; sleep 120",
+                "timeout": 120,
+            },
+            timeout=140.0,
+        )
+    )
+    async with asyncio.timeout(30):
+        while not (ctx.direct_homes / "shared" / name).exists():
+            assert not command.done(), command.result()
+            await asyncio.sleep(0.2)
+    return command
+
+
+async def _assert_cut_off(command: asyncio.Task) -> None:
+    """The gateway ended the command long before it could finish."""
+    async with asyncio.timeout(30):
+        (result,) = await asyncio.gather(command, return_exceptions=True)
+    assert isinstance(result, aiohttp.ClientError) or result.status != 200, result
+
+
+async def test_suspended_target_ends_and_refuses_work_until_resumed(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    token = ctx.token("live")
+    await connect_target(ctx, http, "live", "direct")
+    try:
+        command = await _begin_long_command(ctx, http, token)
+        await gatewayctl_ok(ctx, "operator", ["target-disable", "direct"])
+        await _assert_cut_off(command)
+
+        config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
+        assert config["targets"]["direct"]["enabled"] is False
+        for path, body in (
+            ("/v1/targets/direct/connect", {}),
+            ("/v1/exec", {"target": "direct", "command": "true"}),
+        ):
+            refused = await http.request("POST", path, token=token, json_body=body)
+            assert refused.status == 409, refused.text
+            assert refused.json()["code"] == "target_suspended"
+
+        await gatewayctl_ok(ctx, "operator", ["target-enable", "direct"])
+        await connect_target(ctx, http, "live", "direct")
+        resumed = await exec_in_target(http, token, "direct", "echo resumed")
+        assert resumed["stdout"].strip() == "resumed"
+    finally:
+        with contextlib.suppress(Exception):
+            await gatewayctl_ok(ctx, "operator", ["target-enable", "direct"])
+        with contextlib.suppress(Exception):
+            await http.request(
+                "POST", "/v1/targets/direct/stop", token=token, json_body={}
+            )
 
 
 async def test_headless_shared_workspace_write_read_workflow(

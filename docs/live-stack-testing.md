@@ -210,6 +210,8 @@ drives the public HTTP API and asserts:
   (route pin, secured managed env pin, off-mode absence of container pin,
   secured direct `accept-new` pin written back to config, or off-mode absence
   of direct pin);
+- `target-disable` on the direct target ends a running command and refuses new
+  work; `target-enable` makes it usable again;
 - a headless private-job shared-workspace workflow: one job writes a status
   file under `/computemcp/workspace` (`scope = "shared"`, `mode = "rw"`), a
   second job reads and verifies it (`mode = "ro"`), both return bounded logs
