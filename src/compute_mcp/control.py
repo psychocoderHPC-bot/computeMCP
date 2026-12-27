@@ -4050,7 +4050,7 @@ def _run_draft_export(args: argparse.Namespace) -> int:
     except PolicyError as exc:
         print(json.dumps({"error": exc.to_dict()}, sort_keys=True), file=sys.stderr)
         return 1
-    except ConfigError as exc:
+    except (ConfigError, UnicodeDecodeError) as exc:
         print(
             json.dumps(
                 {"error": {"code": "invalid_config", "message": str(exc)[:500]}},

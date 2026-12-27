@@ -2650,6 +2650,20 @@ def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
     assert payload["error"]["code"] == "not_found"
 
 
+def test_draft_export_maps_non_utf8_config_to_invalid_config(tmp_path, capsys):
+    import compute_mcp.control as control_mod
+
+    config = tmp_path / "config.toml"
+    config.write_bytes(b"\xff\xfe\x00broken")
+    config.chmod(0o600)
+    rc = control_mod.main([
+        "--config", str(config), "draft-export", "draft-" + "a" * 24,
+    ])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["error"]["code"] == "invalid_config"
+
+
 async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatch):
     calls, _ = await _run_control(
         monkeypatch,
