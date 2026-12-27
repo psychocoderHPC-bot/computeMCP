@@ -1020,6 +1020,72 @@ async def test_all_routes_fail(monkeypatch):
         await mgr.connect(target)
 
 
+async def test_connect_failover_after_live_shared_login_route_fails(monkeypatch):
+    """A failed live shared-login route must still try configured fallbacks."""
+    from compute_mcp.tunnel import LoginLease, _Shared
+
+    base = _free_port_block(8)
+    mgr = TunnelManager(
+        SSHConfig(internal_port_min=base, internal_port_max=base + 7)
+    )
+    target = dataclasses.replace(
+        make_target("hal", ["login-route", "backup-route"]),
+        login="shared-login",
+    )
+
+    class FailingForwardConn(_FakeConn):
+        async def forward_local_port(self, *args, **kwargs):
+            raise OSError("forward failed on shared login")
+
+    login_conn = FailingForwardConn(("127.0.0.1", 22))
+    shared = _Shared(login_conn, "login-route")
+    mgr._logins["shared-login"] = shared
+    # A sibling environment keeps the live login open after our failed lease.
+    sibling = LoginLease(shared)
+    dialed = []
+    seen = []
+
+    async def fake_resolve(alias, ssh, _seen=None):
+        return {
+            "alias": alias,
+            "hostname": "127.0.0.1",
+            "user": "agent",
+            "port": 22,
+            "identityfiles": (),
+            "jumps": (),
+        }
+
+    async def fake_dial_route(**kwargs):
+        dialed.append(kwargs["name"])
+        assert kwargs["name"] != "login-route"
+        return _FakeConn(("127.0.0.1", kwargs["port"]))
+
+    async def fake_probe(host, port, timeout=8.0):
+        return True
+
+    monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+    monkeypatch.setattr("compute_mcp.tunnel.dial_route", fake_dial_route)
+    monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+
+    try:
+        tunnel = await mgr.connect(
+            target, on_route=lambda route, exc: seen.append(route)
+        )
+        try:
+            assert tunnel.route == "backup-route"
+            assert dialed == ["backup-route"]
+            assert seen == ["login-route"]
+            assert not shared.closed
+            assert not shared.value.is_closed()
+            assert shared.holders == 1
+            assert sibling.is_closed() is False
+        finally:
+            await tunnel.stop()
+            mgr.release(tunnel)
+    finally:
+        sibling.close()
+
+
 async def test_connect_stops_failover_after_factor_used(monkeypatch):
     """A consumed factor must not be replayed on the next DNS name."""
     mgr = TunnelManager(SSHConfig(internal_port_min=31350, internal_port_max=31360))
