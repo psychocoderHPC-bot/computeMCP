@@ -2437,6 +2437,81 @@ async def test_control_target_sbatch_queue_walltime_body_and_offline_dry_run(mon
     assert all(path != "/v1/targets/rosi/sbatch" for _, path, _ in calls)
 
 
+@pytest.mark.parametrize(
+    "selector",
+    [
+        ["--queue", "short"],
+        ["--environment", "development"],
+        ["--walltime", "00:10:00"],
+    ],
+    ids=["queue", "environment", "walltime"],
+)
+async def test_control_target_sbatch_dry_run_managed_selectors_use_structured_error(
+    monkeypatch, capsys, selector
+):
+    import compute_mcp.control as control_mod
+
+    calls = []
+    error_body = {
+        "error": {
+            "code": "invalid_selector",
+            "message": "selector is not allowed for this target",
+            "path": "queue",
+            "reason": "not_granted",
+            "correlation_id": "corr-1",
+        }
+    }
+
+    class ErrorResponse:
+        status = 422
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def text(self):
+            return json.dumps(error_body)
+
+    class ErrorSession:
+        def request(self, method, url, **kwargs):
+            calls.append((method, url, kwargs.get("json")))
+            return ErrorResponse()
+
+    class FakeControl(control_mod.Control):
+        def __init__(self, base, token, timeout):
+            super().__init__(base, token, timeout)
+            self._session = ErrorSession()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", FakeControl)
+
+    args = build_parser().parse_args(
+        ["--config", "x.toml", "target-sbatch", "rosi", *selector, "--dry-run"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload == {
+        "code": "invalid_selector",
+        "message": "selector is not allowed for this target",
+        "path": "queue",
+        "reason": "not_granted",
+        "correlation_id": "corr-1",
+    }
+    assert calls[0][:2] == ("POST", "http://x/v1/targets/rosi/preview")
+
+
 async def test_control_target_sbatch_test_selector_body_and_exit_codes(monkeypatch, capsys):
     passed = {
         "status": "passed",

@@ -370,6 +370,7 @@ async def test_clean_start_policy_body_and_routes_reject_without_legacy_hint(
             assert "requires a canonical Slurm target" in payload["message"], path
 
         # CLI and MCP surfaces forward the same rejection without retrying.
+        capsys.readouterr()
         with pytest.raises(SystemExit) as excinfo:
             await _run_cli(
                 monkeypatch,
@@ -378,7 +379,10 @@ async def test_clean_start_policy_body_and_routes_reject_without_legacy_hint(
                  "--dry-run"],
                 token="x",
             )
-        assert "requires a managed Slurm target" in str(excinfo.value)
+        assert excinfo.value.code == 1
+        sbatch_err = json.loads(capsys.readouterr().err)
+        assert sbatch_err["code"] == "invalid_request"
+        assert "requires a managed Slurm target" in sbatch_err["message"]
 
         capsys.readouterr()
         with pytest.raises(SystemExit) as excinfo:
@@ -623,7 +627,8 @@ async def test_cli_http_mcp_parity_plans_costs_errors_and_filtered_inventory(
                 cfg=cfg,
                 token="tok-restricted",
             )
-        cli_error = _extract_json_object(str(excinfo.value))
+        assert excinfo.value.code == 1
+        cli_error = json.loads(capsys.readouterr().err)
 
         status, http_error = await _raw_post(
             base,
@@ -661,7 +666,8 @@ async def test_cli_http_mcp_parity_plans_costs_errors_and_filtered_inventory(
                 cfg=cfg,
                 token="tok-restricted",
             )
-        ghost_error = _extract_json_object(str(ghost_exc.value))
+        assert ghost_exc.value.code == 1
+        ghost_error = json.loads(capsys.readouterr().err)
         assert (ghost_error["code"], ghost_error["message"]) == (
             http_error["code"], http_error["message"]
         )
