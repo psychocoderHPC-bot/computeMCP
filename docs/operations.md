@@ -653,9 +653,12 @@ COMPUTEMCP_SBATCH_ARGS:
   `container.storage-root` for managed targets.
 - `quota_available` is `true` when the caller has a free private slot, `false`
   when the limit is reached or set to `0`, and `-` for a target without
-  private jobs. An incomplete/corrupt store returns HTTP 200 preview/status
-  with `quota_available: false` and unavailable `state_corrupt` blocks;
-  admission maps the same state to HTTP 503. Non-JSON preview prints
+  private jobs. On an incomplete/corrupt store, preview and target status
+  return HTTP 200 with an unavailable `state_corrupt` block; preview returns
+  `quota_available: false` (and managed preview an unavailable
+  `quota_remaining` block), while target status carries only the unavailable
+  `usage` block and omits `quota_available` and `quota_remaining`. Admission
+  maps the same state to HTTP 503. Non-JSON preview prints
   `quota_remaining: unavailable code=<code>; admission blocked (fail closed until state is reconciled)`. Non-JSON
   `status` prints `usage (<target>):` followed by `unavailable: true code=<code>`
   for an unavailable usage report, and omits the usage header when there are no
@@ -1223,14 +1226,18 @@ optional `code:` (for example `cursor_max_offset_exceeded`) and `next_cursor:`
   trusted login/compute hook (for example `source /etc/profile.d/modules.sh`)
   before `module load`; never inherit the full login environment.
 - Preview/status unreadable-state reporting: preview/status use one validated
-  job-store snapshot and report `quota_available: false` plus
-  `{"unavailable": true, "code": "state_corrupt"}` quota/usage blocks with no
-  numeric/zero capacity when incomplete; admission stays blocked. Non-JSON
+  job-store snapshot and return HTTP 200 with no numeric/zero capacity when
+  incomplete; admission stays blocked. Preview reports `quota_available: false`
+  plus an unavailable `{"unavailable": true, "code": "state_corrupt"}` quota
+  block (managed preview also returns the unavailable `quota_remaining` block)
+  and an unavailable `usage` block. Target status reports only the unavailable
+  `{"unavailable": true, "code": "state_corrupt"}` `usage` block and omits
+  `quota_available` and `quota_remaining`. Non-JSON
   `status` renders `usage (<target>):` with `unavailable: true code=<code>` for
   an unavailable usage report, and non-JSON preview renders
   `quota_remaining: unavailable code=<code>; admission blocked (fail closed until state is reconciled)`;
-  the JSON payload shape is unchanged. Preview/status return HTTP 200 with
-  these fields, while admission returns HTTP 503 `state_corrupt`.
+  the JSON payload shape is unchanged. Preview/status return HTTP 200 for these
+  unavailable reports, while admission returns HTTP 503 `state_corrupt`.
 
 ### Locked presets (config v2)
 
@@ -1384,9 +1391,11 @@ allowances and pool/partition/client charge. Proven-unsent reserved intents
 abort and release once on dispatch failure, restart or cancel; an authorization
 failure after the submitting marker was written clears the lease and
 quarantines a charged uncertain record (`authorization_failed`). Preview/status
-derive usage from one validated snapshot and return HTTP 200 preview/status
-payloads with `quota_available: false` and `unavailable`/`state_corrupt`
-instead of zero capacity on incomplete state; admission maps that to HTTP 503.
+derive usage from one validated snapshot and return HTTP 200 payloads instead
+of zero capacity on incomplete state: preview reports `quota_available: false`
+and unavailable `state_corrupt` quota/usage blocks, while target status reports
+only the unavailable `state_corrupt` usage block and omits `quota_available`
+and `quota_remaining`; admission maps that to HTTP 503.
 An active-but-uncharged record returns `state_inconsistent`, and a pool member
 record with a mismatched `pool_id` marks that pool unavailable. Admission stays
 blocked until reconciled. Shared
@@ -2189,8 +2198,10 @@ returns structured JSON `operation_denied` with HTTP 403, and v2 adds
 409 `already_dispatched`, 422 `invalid_resources`, 503 `state_write_failed`,
 503 `rate_state_unavailable`, 503 `rate_limit_unavailable`, and ambiguous
 submission HTTP 503 (audit `submission_uncertain`, record
-`uncertainty_code = submit_uncertain`). Preview/status return HTTP 200 with
-`quota_available: false` and `state_corrupt` blocks; admission maps
+`uncertainty_code = submit_uncertain`). Preview/status return HTTP 200 on a
+corrupt store with unavailable `state_corrupt` blocks; preview adds
+`quota_available: false`, while target status reports only the unavailable
+`usage` block and omits `quota_available` and `quota_remaining`; admission maps
 `state_corrupt`/unavailable store states to HTTP 503 with no numeric remaining
 capacity reported. Public job responses add
 `readiness` (`scheduler_running`, `endpoint_published`, `authenticated_ready`,
