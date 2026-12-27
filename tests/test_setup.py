@@ -3409,6 +3409,47 @@ def test_presets_setup_renderer_accepts_include_only_alias_via_known_aliases(tmp
         )
 
 
+def test_presets_setup_renderer_validates_included_preset_aliases(tmp_path):
+    common = dict(
+        **_preset_render_base(tmp_path),
+        client_targets=(),
+        config_version=2,
+        client_access={"rosi": {"max-jobs": 2}},
+    )
+    for invalid, message in (
+        ("foo", "must be a sequence"),
+        ({"foo"}, "must be a sequence"),
+        (("",), "non-empty string"),
+        ((1,), "non-empty string"),
+        (("bad/alias",), "invalid target name"),
+    ):
+        with pytest.raises(ConfigError, match=message):
+            render_gateway_config(**common, included_preset_aliases=invalid)
+    # A rendered definition and a different include-only alias can coexist.
+    main_text = render_gateway_config(
+        **common,
+        preset_definitions={
+            "bar": {
+                "target": "rosi",
+                "queue": "gpu-v100",
+                "environment": "development",
+                "allocation": {"nodes": 1, "gpus-per-node": 1},
+                "slurm": {"sbatch": {"time": "00:20:00"}},
+            }
+        },
+        included_preset_aliases=("foo",),
+        client_presets={
+            "alpaka": {
+                "foo": {"max-jobs": 1},
+                "bar": {"max-jobs": 1},
+            }
+        },
+    )
+    assert "\n[presets.bar]" in main_text
+    assert "[clients.alpaka.presets.foo]" in main_text
+    assert "[clients.alpaka.presets.bar]" in main_text
+
+
 def test_presets_bootstrap_never_creates_aliases(tmp_path):
     config_path = tmp_path / "config.toml"
     rc = run_bootstrap(

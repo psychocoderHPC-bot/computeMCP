@@ -4040,14 +4040,14 @@ def _normalize_client_presets_for_setup(
     from . import presets as presets_module
     from .config import MAX_POLICY_COUNT
 
+    if not isinstance(known_aliases, Mapping):
+        raise ConfigError("preset aliases must be a mapping")
     if client_presets is None:
         return []
     if not isinstance(client_presets, Mapping):
         raise ConfigError("client_presets must be a mapping")
     if not client_presets:
         return []
-    if not isinstance(known_aliases, Mapping):
-        raise ConfigError("preset aliases must be a mapping")
 
     def _grant_like(value: object) -> bool:
         if isinstance(value, presets_module.PresetGrant):
