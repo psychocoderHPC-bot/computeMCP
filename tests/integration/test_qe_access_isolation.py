@@ -173,13 +173,26 @@ async def test_two_users_inherited_dotted_wildcard_cache_pagination_no_disclosur
                 {
                     "target": "rosi",
                     "queue": "gpu-v100",
-                    "environment": "benchmark",
+                    "environment": "*",
                 },
             )
             mcp_wild_text = str(mcp_wild)
-            assert "not_found" in mcp_wild_text
-            assert "the requested object is not available" in mcp_wild_text
-            assert "benchmark" not in mcp_wild_text
+            assert "invalid_request" in mcp_wild_text
+            assert "environment" in mcp_wild_text.lower()
+            mcp_hidden = await H.mcp_call_error(
+                base,
+                "token-restricted",
+                "computeMCP_job_preview",
+                {
+                    "target": "rosi",
+                    "queue": "gpu-v100",
+                    "environment": "benchmark",
+                },
+            )
+            mcp_hidden_text = str(mcp_hidden)
+            assert "not_found" in mcp_hidden_text
+            assert "the requested object is not available" in mcp_hidden_text
+            assert "benchmark" not in mcp_hidden_text
 
             # CLI/MCP hidden-name behavior matches HTTP and never submits.
             cli_hidden = await H.run_gatewayctl(
