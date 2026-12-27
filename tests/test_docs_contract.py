@@ -1971,6 +1971,19 @@ def test_no_review_round_labels_in_source_and_tests():
                 )
 
 
+def test_ssh_targets_docs_describe_opaque_aliases_without_port_syntax():
+    text = (REPO / "docs" / "configuration.md").read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if line.startswith("| `ssh_targets` |")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert "opaque SSH config aliases" in row
+    assert "passed verbatim to `ssh -G`" in row
+    assert "SSH config `Host` block" in row
+    assert "`user@host:port` and `user@port` forms are not supported" in row
+    assert "`user@host:port` / `user@port`" not in row
+    assert "for a non-standard port" not in row
+
+
 def test_isc_license_metadata_is_consistent():
     license_text = (REPO / "LICENSE").read_text(encoding="utf-8")
     assert license_text.startswith("ISC License\n")
