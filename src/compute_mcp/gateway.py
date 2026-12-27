@@ -4146,13 +4146,20 @@ class Gateway:
         per_mem = totals["memory_mib"] // nodes
         if per_cpus < 1 or per_mem < 1 or per_gpus < 0:
             return None
-        base_overrides: dict[str, object] = {
-            "nodes": nodes,
-            "cpus-per-node": per_cpus,
-            "mem-per-node": per_mem,
-        }
-        if per_gpus > 0:
-            base_overrides["gpus-per-node"] = per_gpus
+        base_overrides: dict[str, object]
+        if nodes > 1:
+            # Multi-node full/exclusive policies derive the complete per-node
+            # shape and reject explicit CPU/GPU/memory overrides; only the
+            # node count can be replayed from the durable record.
+            base_overrides = {"nodes": nodes}
+        else:
+            base_overrides = {
+                "nodes": nodes,
+                "cpus-per-node": per_cpus,
+                "mem-per-node": per_mem,
+            }
+            if per_gpus > 0:
+                base_overrides["gpus-per-node"] = per_gpus
         if record.kind == "shared":
             override_variants: list[dict[str, object]] = [{}]
             mode = "shared_create"
