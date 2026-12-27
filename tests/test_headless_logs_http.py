@@ -102,11 +102,6 @@ async def test_http_job_logs_authorization_non_headless_and_pending(tmp_path):
         admin = await client.get(url, headers=auth("tok-admin"))
         assert admin.status == 404, await admin.text()
 
-        invalid = await client.get(
-            url + "?stream=bogus", headers=auth("tok-alpaka")
-        )
-        assert invalid.status == 400, await invalid.text()
-
         pending = jobcore.JobRecord(
             job_id=jobcore.new_job_id(),
             request_id="logs-pending",
@@ -121,8 +116,20 @@ async def test_http_job_logs_authorization_non_headless_and_pending(tmp_path):
             run_command=("/bin/true",),
         )
         env.gw._ensure_jobs().store.save_record(pending)
+        pending_url = f"/v1/jobs/{pending.job_id}/logs"
+
+        invalid = await client.get(
+            pending_url + "?stream=bogus", headers=auth("tok-alpaka")
+        )
+        assert invalid.status == 400, await invalid.text()
+        invalid_body = await invalid.json()
+        assert invalid_body["code"] == "invalid_request"
+        assert invalid_body["message"] == (
+            "stream must be 'both', 'stdout' or 'stderr'"
+        )
+
         response = await client.get(
-            f"/v1/jobs/{pending.job_id}/logs", headers=auth("tok-alpaka")
+            pending_url, headers=auth("tok-alpaka")
         )
         assert response.status == 200, await response.text()
         payload = await response.json()
