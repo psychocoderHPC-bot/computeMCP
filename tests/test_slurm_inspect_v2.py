@@ -34,6 +34,7 @@ from compute_mcp.slurm_inspect import (
     INSPECT_OPERATIONS,
     InventorySnapshot,
     SlurmInspectionService,
+    diagnose_job,
     inspect_slurm,
 )
 from compute_mcp.slurm_policy import (
@@ -1478,6 +1479,79 @@ async def test_public_diagnose_requires_private_owner_keeps_shared_and_admin(
     )
     assert admin_diag["state"] == "RUNNING"
     assert admin_diag["stale"] is False
+
+
+async def test_public_diagnose_job_wrapper_authorizes_shared_visibility(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec_shared = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="419-shared-visible",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="development",
+            sid="755",
+        ),
+        kind="shared",
+    )
+    rec_shared_hidden = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="419-shared-hidden",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="benchmark",
+            sid="756",
+        ),
+        kind="shared",
+    )
+    rec_private = make_job_record(
+        "alpaka",
+        request_id="419-private",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="757",
+    )
+    store = MemoryStore([rec_shared, rec_shared_hidden, rec_private])
+    by_sid = {"755": rec_shared, "756": rec_shared_hidden, "757": rec_private}
+
+    def handler(target, request):
+        sid = request.filters.scheduler_id
+        return result(
+            [managed_job(by_sid[sid], scheduler_id=sid, state="RUNNING")]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    shared_diag = await diagnose_job(
+        env.snapshot,
+        rec_shared,
+        principal="restricted",
+        now=clock.now(),
+        service=env.service,
+    )
+    assert shared_diag["state"] == "RUNNING"
+    assert shared_diag["stale"] is False
+
+    calls = len(transport.calls)
+    for record in (rec_shared_hidden, rec_private):
+        with pytest.raises(PolicyError) as denied:
+            await diagnose_job(
+                env.snapshot,
+                record,
+                principal="restricted",
+                now=clock.now(),
+                service=env.service,
+            )
+        assert denied.value.code == "not_found"
+    assert len(transport.calls) == calls
 
 
 async def test_job_scoped_accounting_diagnose_allow_shared_visibility(

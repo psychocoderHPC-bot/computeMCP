@@ -4924,6 +4924,8 @@ async def diagnose_job(
         if (
             not admin
             and not operator_principal_allowed(snapshot, principal)
+            and not _record_has_preset_identity(record)
+            and getattr(record, "kind", None) != "shared"
             and record.owner_client_id != principal
         ):
             raise _not_found()
