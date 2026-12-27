@@ -1252,6 +1252,81 @@ def test_direct_mode_live_port_beats_stale_cached_endpoint(tmp_path, stubs):
         teardown()
 
 
+def test_direct_apptainer_ephemeral_port_reports_published_endpoint(tmp_path, stubs):
+    """Direct Apptainer with port 0 must report the published ephemeral port.
+
+    ``COMPUTEMCP_CONTAINER_PORT=0`` makes the container helper pick a free
+    port and publish it in ``$STATE/container.port`` and
+    ``$STATE/container.endpoint``.  The provisioning resolver used to print
+    ``127.0.0.1:0`` for Apptainer, which the gateway rejects and which never
+    matches the running instance.
+    """
+    workdir = tmp_path / "appport"
+    workdir.mkdir()
+    storage = workdir / "storage"
+    system = "appport"
+    state_dir = storage / system / "state"
+    sandbox_root = workdir / "sandboxroot"
+    sandbox = _make_fake_sandbox(sandbox_root)
+    host_home = storage / system / "home"
+    configure, sandbox, host_home = _run_apptainer_configure(
+        tmp_path, "ubuntu", _free_port(), sandbox=sandbox, host_home=host_home
+    )
+    assert configure.returncode == 0, configure.stderr
+
+    app_bin = workdir / "bin"
+    app_bin.mkdir()
+    banner_pid = workdir / "banner.pid"
+    _write_stub(
+        app_bin / "apptainer",
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = instance ] && [ "${2:-}" = list ]; then exit 0; fi\n'
+        'if [ "${1:-}" = instance ] && [ "${2:-}" = start ]; then\n'
+        '    PORT="$(cat "$COMPUTEMCP_STATE_DIR/runtime/container.port")"\n'
+        f'    nohup python3 {shlex.quote(str(stubs.banner))} "$PORT" '
+        f'>/dev/null 2>&1 </dev/null &\n'
+        f'    echo "$!" > {shlex.quote(str(banner_pid))}\n'
+        "fi\n"
+        "exit 0\n",
+    )
+    _write_stub(app_bin / "ss", "#!/bin/sh\nexit 0\n")
+
+    env = _base_env(system, storage, 0)
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "apptainer"
+    env["COMPUTEMCP_IMAGE"] = "docker://ubuntu:24.04"
+    env["COMPUTEMCP_SANDBOX_DIR"] = str(sandbox)
+    env["COMPUTEMCP_HOST_HOME"] = str(host_home)
+    env["COMPUTEMCP_FORWARD_PORT"] = str(_free_port())
+    env["COMPUTEMCP_SSH_WAIT_SECONDS"] = "15"
+    env["PATH"] = str(app_bin) + os.pathsep + stubs.direct.shell_path
+
+    try:
+        result = _run_provision(env, workdir, "provision")
+        assert result.returncode == 0, (
+            f"provision exited {result.returncode}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+        published_port = int((state_dir / "container.port").read_text().strip())
+        assert 1 <= published_port <= 65535, published_port
+        assert (
+            state_dir / "container.endpoint"
+        ).read_text().strip() == f"127.0.0.1:{published_port}"
+        assert (
+            result.stdout.splitlines()[-1].strip()
+            == f"ENDPOINT 127.0.0.1:{published_port}"
+        ), result.stdout
+        assert "127.0.0.1:0" not in result.stdout
+        status = _run_provision(env, workdir, "status")
+        assert status.returncode == 0, status.stderr
+        assert f"endpoint: 127.0.0.1:{published_port}" in status.stdout, status.stdout
+        assert "endpoint: 127.0.0.1:0" not in status.stdout
+    finally:
+        if banner_pid.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(banner_pid.read_text().strip()), 15)
+        _cleanup()
+
+
 def test_direct_stop_without_container_runtime_env(tmp_path, stubs):
     """``stop`` with only COMPUTEMCP_STATE_DIR must still stop the container.
 
