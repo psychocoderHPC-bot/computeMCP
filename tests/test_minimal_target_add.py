@@ -335,6 +335,25 @@ def test_collect_minimal_target_render_and_answers(tmp_path):
     )
 
 
+def test_collect_minimal_target_reasks_unexpanded_home_key_path():
+    values = [
+        "home_min",
+        "ex_home",
+        "user",
+        "$HOME/.ssh/computemcp_container",
+        "/home/operator/.ssh/computemcp_container",
+        ROUTE_PIN,
+        "n",
+        "client",
+        "$HOME/computemcp/bundle",
+        "gpu-v100-int",
+    ]
+    answers = collect_minimal_target(_wizard(values), set())
+    assert answers.client_key == "/home/operator/.ssh/computemcp_container"
+    rendered = tomllib.loads(render_target_block(answers))["targets"]["home_min"]
+    assert rendered["client_key"] == "/home/operator/.ssh/computemcp_container"
+
+
 def test_minimal_target_two_factor_route_pin_and_pool_prompts():
     printed: list[str] = []
     values = [

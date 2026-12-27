@@ -995,11 +995,24 @@ def _validate_route_host_key(value: str) -> str | None:
 
 
 def _validate_endpoint_key_path(value: str) -> str | None:
+    """Validate the local gateway key path (``client_key``).
+
+    Local consumers expand only ``~`` with ``os.path.expanduser`` and never
+    expand ``$HOME``, so reject a leading ``$HOME`` reference instead of
+    storing a path the gateway cannot resolve at runtime.
+    """
+    if isinstance(value, str) and (
+        value == "$HOME" or value.startswith("$HOME/")
+    ):
+        return (
+            "enter an absolute path or a ~/... reference for the endpoint key; "
+            "$HOME is not expanded for the local client key"
+        )
     message = _validate_bundle_deploy_path(value)
     if message:
         return message.replace(
             "enter an absolute path or a $HOME/... reference",
-            "enter an absolute path or a $HOME/... reference for the endpoint key",
+            "enter an absolute path or a ~/... reference for the endpoint key",
         )
     return None
 
