@@ -3306,6 +3306,45 @@ def test_v2_settings_reject_state_dir_and_host_home_overlaps(scheduler):
         rejected(forged)
 
 
+def test_v2_settings_reject_symbolic_host_home_overlap_fail_closed(scheduler):
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location("v2_symbolic_layout_ops", str(HELPER))
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    base = request["settings"]
+    old_storage = base["COMPUTEMCP_STORAGE_ROOT"]
+    storage = "/home/user/computemcp/home/storage"
+    rebound = {
+        key: (
+            value.replace(old_storage, storage)
+            if isinstance(value, str)
+            else value
+        )
+        for key, value in base.items()
+    }
+
+    def rejected(settings):
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._validate_v2_settings(settings)
+        assert excinfo.value.code == "invalid_settings"
+
+    for host_home in (
+        "$HOME/computemcp/home",
+        "~/computemcp/home",
+        "$HOME",
+        "~",
+    ):
+        forged = dict(rebound)
+        forged["COMPUTEMCP_HOST_HOME"] = host_home
+        rejected(forged)
+    valid = dict(rebound)
+    valid["COMPUTEMCP_HOST_HOME"] = "$HOME/elsewhere/home"
+    module._validate_v2_settings(valid)
+
+
 def test_submit_rejects_host_home_overlap_before_prepare(scheduler):
     scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
     request = submit_request()
