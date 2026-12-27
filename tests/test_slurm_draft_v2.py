@@ -1526,6 +1526,46 @@ async def test_v2_draft_zero_partition_memory_limit_preview_export_installer(tmp
     assert not (root_dir / "systems").exists()
 
 
+async def test_v2_draft_ignores_partition_caps_on_unused_pool_partitions(tmp_path):
+    raw = raw_without_hooks()
+    raw["resource_pools"]["rosi-site"]["partitions"] = {
+        "gpu-v100-int": {"max-total-memory": "0"},
+        "gpu-h100": {"max-total-gpus": 4},
+    }
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    pool_raw = draft_module._resource_pool_to_raw(
+        env.snapshot.pools["rosi-site"]
+    )
+    assert set(pool_raw["partitions"]) == {"gpu-v100-int", "gpu-h100"}
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert "[resource_pools" not in full.toml_fragment
+    validation = await env.service.validate_offline(
+        draft,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert validation["syntax_ok"] is True
+    assert validation["plan_valid"] is True
+    assert validation["issues"] == []
+
+
 async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(tmp_path):
     env = make_v2_env(tmp_path)
     passed = await env.service.test_queue(
