@@ -96,6 +96,37 @@ async def test_replacement_requires_explicit_pin_removal(tmp_path, monkeypatch, 
         assert probe.await_count == 2
 
 
+async def test_unchanged_reload_after_first_contact_pin_preserves_live_state(tmp_path):
+    """A byte-for-byte unchanged reload after the first pin is a no-op."""
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RouteServer, server_host_keys=[key],
+    ) as server:
+        root, _ = first_contact(tmp_path, server.get_port())
+        gateway = Gateway(load_config(root))
+        try:
+            target, _conn = await gateway._open_container_conn("test")
+            pinned = load_config(root).targets["test"]
+            assert target == pinned
+            assert pinned.host_key_sha256 == key.get_fingerprint()
+            runtime = gateway.runtimes["test"]
+            live_tunnel = runtime.tunnel
+            assert live_tunnel is not None
+            assert gateway.backend.has_connection("test")
+            report = await gateway.reload()
+            assert report["changed"] == []
+            assert sorted(report["unchanged"]) == ["other", "test"]
+            assert runtime.applied_target == pinned
+            assert runtime.state == "connected"
+            assert runtime.tunnel is live_tunnel
+            assert gateway._tunnel_matches_target(live_tunnel, pinned)
+            assert gateway.backend.has_connection("test")
+            assert gateway.policy_snapshot.config is gateway.config
+        finally:
+            await gateway.backend.close_all()
+            await gateway.stop()
+
+
 @pytest.mark.parametrize("invalid", ["", "not-a-fingerprint"])
 def test_invalid_pin_is_not_an_enrollment_request(tmp_path, invalid):
     path, _ = first_contact(tmp_path, 22, extra=f'host_key_sha256 = "{invalid}"')
