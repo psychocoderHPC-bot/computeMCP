@@ -188,6 +188,7 @@ jobs:
             tests/test_data_http.py \
             tests/test_data_mcp.py \
             tests/test_enrollment.py \
+            tests/test_factor.py \
             tests/test_gateway.py \
             tests/test_gateway_e2e.py \
             tests/test_gateway_job_wiring.py \
@@ -198,6 +199,7 @@ jobs:
             tests/test_gateway_reload_routes.py \
             tests/test_gateway_restart_open_refresh.py \
             tests/test_gateway_v2.py \
+            tests/test_headless_logs_http.py \
             tests/test_jobs.py \
             tests/test_jobs_hardening.py \
             tests/test_jobs_recovery.py \
@@ -208,6 +210,7 @@ jobs:
             tests/test_quota_config.py \
             tests/test_resolve_route.py \
             tests/test_route_2fa_gate.py \
+            tests/test_route_control.py \
             tests/test_route_integration.py \
             tests/test_sessions.py \
             tests/test_tar_stream_upload.py
@@ -262,8 +265,10 @@ jobs:
             tests/test_mux_protocol.py \
             tests/test_provision_e2e.py \
             tests/test_provision_shell.py \
+            tests/test_relay.py \
             tests/test_remote_lifecycle.py \
             tests/test_runtime_safety.py \
+            tests/test_session_bash_integration.py \
             tests/test_setup.py \
             tests/test_slurm_helper.py \
             tests/test_slurm_transport.py \
