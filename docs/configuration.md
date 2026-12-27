@@ -1174,9 +1174,11 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   and `model`.
 - **Arrays.** All array-valued keys are open lists. A few arrays carry a fixed
   value set at the element level: `container.gpus` (`nvidia`/`amd`/`intel`),
-  `client.targets` (target names plus `"*"`), `host_key_algorithms`
-  (negotiated strings), `ssh_targets` (alias strings). Everything else is
-  unrestricted and examples above are illustrative.
+  `host_key_algorithms` (negotiated strings), `ssh_targets` (alias strings).
+  Everything else is unrestricted and examples above are illustrative. The
+  removed v1 `client.targets` array is rejected; v2 client grants live in the
+  `clients.<id>.access.<target>` tree (see section 7 and
+  [config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use)).
 - **Manual Slurm options.** `slurm.srun` and `slurm.sbatch` use option names
   without leading `--`, subject to the rendering rules in
   [Slurm stages](#11-slurm-stages-sbatch-srun-and-their-maps) and the
