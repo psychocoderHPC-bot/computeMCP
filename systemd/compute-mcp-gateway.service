@@ -14,7 +14,7 @@ Type=simple
 # `pipx install` exposes the command in %h/.local/bin; referencing the shim
 # directly means the service needs no shell and no PATH.
 ExecStart=%h/.local/bin/computeMCP-gateway --no-console
-# `systemctl --user reload computeMCP-gateway` re-reads the config and
+# `systemctl --user reload compute-mcp-gateway.service` re-reads the config and
 # token file without dropping live tunnels.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
