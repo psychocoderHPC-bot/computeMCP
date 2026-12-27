@@ -1669,6 +1669,20 @@ def test_validate_remote_path_accepts_home_prefix_and_safe_absolute():
     assert _validate_bundle_deploy_path("~/computemcp/bundle/") is None
 
 
+def test_validate_endpoint_key_path_rejects_symbolic_home():
+    from compute_mcp.setup import _validate_endpoint_key_path
+
+    assert _validate_endpoint_key_path("/home/u/.ssh/computemcp_container") is None
+    assert _validate_endpoint_key_path("~/.ssh/computemcp_container") is None
+    assert _validate_endpoint_key_path("~") is None
+    for bad in ("$HOME", "$HOME/.ssh/computemcp_container"):
+        message = _validate_endpoint_key_path(bad)
+        assert message is not None, bad
+        assert "enter an absolute path or a ~/... reference" in message
+    hint = _validate_endpoint_key_path("relative/key")
+    assert hint is not None and "~/" in hint
+
+
 def test_valid_bundle_deploy_path_renders_loadable_config(tmp_path):
     answers = _full_target()
     answers.bundle_deploy_dir = "$HOME/computemcp/bundle"
