@@ -6122,8 +6122,15 @@ docker_update_limits() {
     else
         [ "$HAVE_CPUS" = "$((CPUS * 1000000000))" ] || ARGS+=(--cpus "$CPUS")
     fi
-    if [ -n "$MEMORY" ] && ! { [ "$MEMORY" = 0 ] && [ "$HAVE_MEMORY" = 0 ]; }; then
-        [ "$MEMORY" != 0 ] || MEMORY="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+    # "No limit" (empty or 0) must heal an older cap to host memory.
+    if [ -z "$MEMORY" ] || [ "$MEMORY" = 0 ]; then
+        if [ "$HAVE_MEMORY" != 0 ]; then
+            MEMORY="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+        else
+            MEMORY=0
+        fi
+    fi
+    if [ "$MEMORY" != 0 ]; then
         [ "$HAVE_MEMORY" = "$((MEMORY * 1048576))" ] ||
             ARGS+=(--memory "${MEMORY}m" --memory-swap "$((MEMORY * 2))m")
     fi

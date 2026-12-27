@@ -4297,6 +4297,15 @@ def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, s
     assert _docker_cpu_args(create) == ["1"], create
 
 
+def _host_memory_mib() -> int:
+    """Host MemTotal in MiB, matching docker_update_limits' fallback."""
+    with open("/proc/meminfo", encoding="utf-8") as meminfo:
+        for line in meminfo:
+            if line.startswith("MemTotal:"):
+                return int(int(line.split()[1]) / 1024)
+    raise AssertionError("MemTotal missing from /proc/meminfo")
+
+
 @pytest.mark.parametrize(
     "existing, limits, update",
     [
@@ -4339,6 +4348,18 @@ def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, s
             {},
             "--memory 20480m --memory-swap 40960m",
         ),
+        # An explicitly empty per-node value means no limit and must clear an
+        # old cap to host memory, the same as an explicit 0.
+        (
+            "0 1234567890",
+            {"COMPUTEMCP_MEMORY_PER_NODE_MIB": ""},
+            f"--memory {_host_memory_mib()}m --memory-swap {_host_memory_mib() * 2}m",
+        ),
+        (
+            "0 0",
+            {"COMPUTEMCP_MEMORY_PER_NODE_MIB": ""},
+            None,
+        ),
     ],
     ids=[
         "unconfigured-heals-old-cap",
@@ -4353,6 +4374,8 @@ def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, s
         "per-node-memory-override-wins",
         "per-node-memory-same",
         "default-memory",
+        "explicit-empty-heals-old-cap",
+        "explicit-empty-already-uncapped",
     ],
 )
 def test_docker_existing_container_gets_changed_limits(
