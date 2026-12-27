@@ -580,6 +580,12 @@ class _HiddenJobClient:
         ("computeMCP_job_status", {"job_id": "job-" + "0" * 32}),
         ("computeMCP_job_wait", {"job_id": "job-" + "0" * 32, "timeout": 1}),
         ("computeMCP_job_stop", {"job_id": "job-" + "0" * 32}),
+        ("computeMCP_job_diagnose", {"job_id": "job-" + "0" * 32}),
+        (
+            "computeMCP_job_diagnose",
+            {"job_id": "job-" + "0" * 32, "environment": "other-env"},
+        ),
+        ("computeMCP_job_logs", {"job_id": "job-" + "0" * 32}),
     ),
 )
 async def test_job_tools_surface_structured_not_found(tool, arguments):
@@ -1408,6 +1414,13 @@ async def test_job_diagnose_tool_route_and_structured_error_mapping():
                 '{"code":"not_found","message":"the requested object is not available"}',
             )
 
+        async def job_request(self, method, path, *, json=None, params=None, timeout=None):
+            from compute_mcp.mcp_server import GatewayClient
+
+            return await GatewayClient.job_request(
+                self, method, path, json=json, params=params, timeout=timeout
+            )
+
     failing = build_server(FailingClient())
     for job_id in ("job-" + "a" * 32, "job-" + "b" * 32):
         with pytest.raises(Exception) as excinfo:
@@ -1416,7 +1429,8 @@ async def test_job_diagnose_tool_route_and_structured_error_mapping():
             )
         text = str(excinfo.value)
         assert "not_found" in text
-        assert "the requested object is not available" in text
+        assert "job not found" in text
+        assert "the requested object is not available" not in text
 
 
 async def test_file_tools_surface_bounded_not_found_errors(tmp_path):
