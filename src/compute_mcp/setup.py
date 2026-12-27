@@ -1210,7 +1210,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ),
     ("host_key_algorithms", ["ssh-ed25519"], "accepted endpoint host-key algorithms"),
     ("host_key_check", "off", "off disables verification; on requires a pin; accept-new trusts first key"),
-    ("known_hosts", "", "known_hosts path; empty uses the local default"),
+    ("known_hosts", "", "known_hosts path; empty is treated as unset (no known_hosts file); set a real path or host_key_sha256 pin"),
     ("connect_mode", "shared", "shared multiplexes; dedicated opens one connection per session"),
     ("job_transport", "direct", "direct reuses the route; mux uses one helper channel"),
     ("sharing", "unknown", "exclusive, shared or unknown for benchmark trust"),

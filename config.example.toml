@@ -116,7 +116,7 @@ auto_connect = false
 # agent_path = "SSH_AUTH_SOCK"  # SSH agent socket; omitted uses default SSH auth
 # host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"  # container endpoint pin
 # host_key_algorithms = ["ssh-ed25519"]  # accepted endpoint host-key algorithms
-# known_hosts = ""  # known_hosts path; empty uses the local default
+# known_hosts = ""  # known_hosts path; empty is treated as unset (no known_hosts file) and fails closed under host_key_check=on; set a real path or host_key_sha256 pin
 # connect_mode = "shared"  # shared multiplexes; dedicated opens one per session
 # sharing = "unknown"  # exclusive, shared or unknown for benchmark trust
 # node_info = []  # free-form operator hints for agents

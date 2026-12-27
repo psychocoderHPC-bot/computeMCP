@@ -668,6 +668,28 @@ def _write_synthetic_tokens(tmp_path: Path) -> Path:
     return tokens
 
 
+def test_example_known_hosts_comment_matches_fail_closed_loader():
+    """Empty known_hosts is treated as unset; it does not use a local default."""
+    from compute_mcp.setup import TARGET_ROOT_OPTIONALS
+
+    for path in (REPO / "config.example.toml", V2_EXAMPLE):
+        text = path.read_text()
+        line = next(
+            line
+            for line in text.splitlines()
+            if line.lstrip("# ").startswith('known_hosts = ""')
+        )
+        assert "local default" not in line
+        assert "empty" in line.lower()
+        assert "unset" in line.lower()
+        assert "fails closed" in line.lower()
+    hint = next(
+        hint for key, _default, hint in TARGET_ROOT_OPTIONALS if key == "known_hosts"
+    )
+    assert "local default" not in hint
+    assert "unset" in hint.lower()
+
+
 def test_config_v2_example_loads_with_real_loader(tmp_path):
     from compute_mcp.slurm_policy import QueueProfile, StubQueue
 
