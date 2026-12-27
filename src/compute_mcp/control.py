@@ -4102,7 +4102,7 @@ def _run_installer_local(args: argparse.Namespace) -> int:
         return 1
     try:
         fragment = Path(args.fragment).read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         print(
             json.dumps(
                 {
