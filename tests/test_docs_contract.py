@@ -1221,6 +1221,27 @@ def test_docs_cover_required_v2_security_and_operational_topics():
             assert phrase in text, f"{path.relative_to(REPO)} omits {phrase!r}"
 
 
+def test_corrupt_store_docs_distinguish_preview_and_status_shapes():
+    text = _normalized_lower(REPO / "docs" / "operations.md")
+    for conflated in (
+        "returns http 200 preview/status with `quota_available: false` "
+        "and unavailable `state_corrupt` blocks",
+        "preview/status use one validated job-store snapshot and report "
+        "`quota_available: false` plus",
+        "return http 200 preview/status payloads with "
+        "`quota_available: false` and `unavailable`/`state_corrupt`",
+        "preview/status return http 200 with `quota_available: false` "
+        "and `state_corrupt` blocks",
+    ):
+        assert conflated not in text
+    # Preview carries quota_available/quota_remaining; target status has only
+    # the unavailable usage block.
+    assert "preview returns `quota_available: false`" in text
+    assert "preview reports `quota_available: false`" in text
+    assert "preview adds `quota_available: false`" in text
+    assert text.count("omits `quota_available` and `quota_remaining`") >= 4
+
+
 _REMOVED_V1_SUPPORT_PATTERNS = {
     "config-version 1": re.compile(
         r"\bconfig[- ]version\s*=?\s*1\b|\b--config-version\s+1\b", re.IGNORECASE
