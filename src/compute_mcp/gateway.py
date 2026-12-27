@@ -6579,6 +6579,16 @@ class Gateway:
             payload = await self._managed_attach_dispatch(current)
             if not payload or not payload.get("relay_endpoint"):
                 raise JobNotReady(current.job_id, "relay_detached")
+            superseded_generation = current.generation
+            # Sessions and SFTP state are keyed only by job id: retire them
+            # before publishing generation+1 so a concurrent request on the
+            # new generation cannot be caught by this cleanup.
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(
+                    current.job_id, reason="job reattached"
+                )
+            with contextlib.suppress(Exception):
+                await self.files.close_job(current.job_id)
             try:
                 updated = await manager.reattach_ready(
                     current.job_id,
@@ -6598,16 +6608,19 @@ class Gateway:
                 raise JobNotReady(current.job_id, "relay_detached") from None
             self._detached_jobs.pop(updated.job_id, None)
             self._detached_jobs.pop(previous.job_id, None)
+            cleanup_generation = (
+                superseded_generation
+                if superseded_generation < updated.generation
+                else None
+            )
             with contextlib.suppress(Exception):
-                await self._close_job_forward(updated.job_id)
-            with contextlib.suppress(Exception):
-                await self.backend.disconnect_job(updated.job_id)
-            with contextlib.suppress(Exception):
-                await self.sessions.close_for_job(
-                    updated.job_id, reason="job reattached"
+                await self._close_job_forward(
+                    updated.job_id, generation=cleanup_generation
                 )
             with contextlib.suppress(Exception):
-                await self.files.close_job(updated.job_id)
+                await self.backend.disconnect_job(
+                    updated.job_id, generation=cleanup_generation
+                )
             log.info(
                 "job %s: reattached after detach on route %s at %s "
                 "(generation %d)",
@@ -6658,6 +6671,16 @@ class Gateway:
                     continue
                 if not payload or not payload.get("relay_endpoint"):
                     continue
+                superseded_generation = current.generation
+                # Sessions and SFTP state are keyed only by job id: retire them
+                # before publishing generation+1 so a concurrent request on the
+                # new generation cannot be caught by this cleanup.
+                with contextlib.suppress(Exception):
+                    await self.sessions.close_for_job(
+                        current.job_id, reason="job reattached"
+                    )
+                with contextlib.suppress(Exception):
+                    await self.files.close_job(current.job_id)
                 try:
                     updated = await manager.reattach_ready(
                         current.job_id,
@@ -6676,6 +6699,11 @@ class Gateway:
                     )
                     continue
                 self._detached_jobs.pop(updated.job_id, None)
+                cleanup_generation = (
+                    superseded_generation
+                    if superseded_generation < updated.generation
+                    else None
+                )
                 log.info(
                     "job %s: reattached on route %s at %s (generation %d)",
                     updated.job_id,
@@ -6683,18 +6711,17 @@ class Gateway:
                     updated.relay_endpoint,
                     updated.generation,
                 )
-                # Drop old-route resources only after the new endpoint is on
-                # disk; another request sees either old or new coherent state.
+                # Forward and connection cleanup is generation scoped so a
+                # concurrent request that already dialed generation+1 keeps its
+                # transports; only superseded generation resources are dropped.
                 with contextlib.suppress(Exception):
-                    await self._close_job_forward(updated.job_id)
-                with contextlib.suppress(Exception):
-                    await self.backend.disconnect_job(updated.job_id)
-                with contextlib.suppress(Exception):
-                    await self.sessions.close_for_job(
-                        updated.job_id, reason="job reattached"
+                    await self._close_job_forward(
+                        updated.job_id, generation=cleanup_generation
                     )
                 with contextlib.suppress(Exception):
-                    await self.files.close_job(updated.job_id)
+                    await self.backend.disconnect_job(
+                        updated.job_id, generation=cleanup_generation
+                    )
 
     def _job_record(self, target_name: str, job_id: str) -> "jobcore.JobRecord":
         self._ensure_jobs()
@@ -11739,7 +11766,9 @@ class Gateway:
         with contextlib.suppress(Exception):
             await self.backend.disconnect_job(job_id)
 
-    async def _close_job_forward(self, job_id: str) -> None:
+    async def _close_job_forward(
+        self, job_id: str, *, generation: int | None = None
+    ) -> None:
         """Release a direct job transport forward on whichever route owns it."""
         for runtime in list(self.runtimes.values()):
             tunnel = runtime.tunnel
@@ -11749,7 +11778,10 @@ class Gateway:
             if closer is None:
                 continue
             with contextlib.suppress(Exception):
-                await closer(job_id)
+                if generation is None:
+                    await closer(job_id)
+                else:
+                    await closer(job_id, generation=generation)
 
     async def _close_target_job_forwards(self, name: str) -> None:
         """Release direct job forwards for one target before its route stops."""
