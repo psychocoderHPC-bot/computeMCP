@@ -107,8 +107,8 @@ grants alias rights. See
 Put `config-version = 2` in the entry file only (never in an included
 fragment). The removed v1 schema is not accepted and there is no migration
 tool. Author v2 fresh.
-Target and queue names use `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`; partition,
-account, QoS, pool, environment and cluster names are literal identifiers
+Target, queue and environment names use `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`;
+partition, account, QoS, pool and cluster names are literal identifiers
 (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`). Shared route, transport, container,
 bundle, node, allocation, stage-option, target and explicit `admin` keys use
 the same closed v2 schema.
