@@ -6527,12 +6527,27 @@ class Gateway:
                     if self._record_is_managed(record):
                         # A successful verified dial is the authenticated-ready
                         # phase; the CAS rejects marking a stopped/terminal/
-                        # stale-generation record.
-                        with contextlib.suppress(Exception):
+                        # stale-generation record.  A rejected CAS is a failed
+                        # dial and must not hand back a stale/terminal conn.
+                        try:
                             await self._ensure_jobs().mark_authenticated(
                                 record.job_id, generation=record.generation
                             )
-                    return conn
+                        except jobcore.JobError as exc:
+                            await self.backend.discard_connection(conn)
+                            await self.backend.close_connection(conn)
+                            conn = None
+                            if str(exc) == "stale_generation":
+                                last_stale = StaleConnectionError(
+                                    f"job {record.job_id!r}: generation "
+                                    f"{record.generation} is stale"
+                                )
+                            else:
+                                raise JobNotReady(
+                                    record.job_id, "endpoint_not_ready"
+                                ) from exc
+                    if conn is not None:
+                        return conn
             if attempt_no == 0:
                 continue
         if last_stale is not None:
