@@ -6482,6 +6482,21 @@ class Gateway:
                 target = await self._job_dial_target(record)
                 backend_epoch = self.backend.target_generation(record.target)
                 tunnel = await self._job_route_tunnel(record.target)
+                if self.job_store is not None:
+                    fresh = self.job_store.try_load_record(record.job_id)
+                    if fresh is not None and (
+                        fresh.generation != record.generation
+                        or fresh.relay_endpoint != record.relay_endpoint
+                        or fresh.container_endpoint != record.container_endpoint
+                    ):
+                        # The lazy route open may have reattached the job on a
+                        # new generation and relay endpoint; never dial the
+                        # pre-open snapshot.
+                        if fresh.state != jobcore.READY:
+                            raise JobNotReady(fresh.job_id, fresh.state)
+                        record = fresh
+                        target = await self._job_dial_target(record)
+                        backend_epoch = self.backend.target_generation(record.target)
                 mux = getattr(tunnel, "mux", None) if tunnel is not None else None
                 if mux is not None:
                     host, port = self._job_endpoint(record, over_mux=True)
