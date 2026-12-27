@@ -213,7 +213,7 @@ References: [systemd service environments](https://www.freedesktop.org/software/
 If the gateway runs under the same account as Terok, its SSH keys can stay in the
 Terok vault. `computeMCP-vault-signer` reads the gateway configuration and starts
 one `terok ssh serve` process, which provides these SSH-agent sockets in
-`$XDG_RUNTIME_DIR/computeMCP-vault`:
+`$XDG_RUNTIME_DIR/computeMCP-vault`. This needs terok-sandbox 0.7.2a1 or later:
 
 | Socket | Keys |
 | --- | --- |
