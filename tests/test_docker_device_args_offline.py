@@ -8,9 +8,10 @@ the configured ``COMPUTEMCP_GPU_VENDORS`` list and the device nodes present on
 the host.  Real GPU hosts are not available in the offline suite, and the host
 ``/dev`` must never be touched.  These tests run the shipped script through a
 fresh ``docker``/``stat`` PATH stub, using a copy whose device detection paths
-(``/dev/kfd``, ``/dev/dri/*``) point at a temporary fake ``/dev`` root while
-the emitted Docker flags stay unchanged.  A missing ``--gpus``/device flag is
-therefore attributable to the real container script logic, not real hardware.
+(``/dev/kfd``, ``/dev/dri/*``, ``/dev/nvidia*``) point at a temporary fake
+``/dev`` root while the emitted Docker flags stay unchanged.  A missing
+``--gpus``/device flag is therefore attributable to the real container script
+logic, not real hardware.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ CONTAINER_SCRIPT = (
 REAL_STAT = "/usr/bin/stat"
 VIDEO_GID = "44"
 RENDER_GID = "109"
+NVIDIA_GID = "151"
+NVIDIA_CTL_GID = "152"
 
 DOCKER_STUB = r'''#!/usr/bin/env bash
 set -euo pipefail
@@ -70,6 +73,14 @@ case "$LAST" in
         printf '%s\\n' '{RENDER_GID}'
         exit 0
         ;;
+    "$GPU_DEVICE_ROOT/nvidia0")
+        printf '%s\\n' '{NVIDIA_GID}'
+        exit 0
+        ;;
+    "$GPU_DEVICE_ROOT/nvidiactl")
+        printf '%s\\n' '{NVIDIA_CTL_GID}'
+        exit 0
+        ;;
 esac
 exec {REAL_STAT} "$@"
 '''
@@ -89,6 +100,10 @@ def _test_container_script(tmp_path: Path) -> Path:
             "for DEVICE in /dev/dri/*; do",
             'for DEVICE in "$GPU_DEVICE_ROOT"/dri/*; do',
         ),
+        (
+            "for DEVICE in /dev/nvidia*; do",
+            'for DEVICE in "$GPU_DEVICE_ROOT"/nvidia*; do',
+        ),
     )
     for old, new in replacements:
         assert block.count(old) == 1, old
@@ -106,6 +121,8 @@ def _write_fake_devices(root: Path) -> None:
     (root / "kfd").symlink_to("/dev/null")
     (root / "dri" / "card0").symlink_to("/dev/null")
     (root / "dri" / "renderD128").symlink_to("/dev/null")
+    (root / "nvidia0").symlink_to("/dev/null")
+    (root / "nvidiactl").symlink_to("/dev/null")
 
 
 def _run_build(tmp_path: Path, vendors: str, *, devices: bool):
@@ -226,6 +243,18 @@ def test_docker_nvidia_vendor_uses_gpus_all_and_leaves_nvidia_nodes_to_runtime(
     assert "for DEVICE in /dev/kfd /dev/dri/* /dev/nvidia*; do" in entrypoint
 
 
+def test_docker_nvidia_vendor_adds_device_groups_for_nvidia_nodes(tmp_path):
+    argv, _stderr, _entrypoint = _run_build(tmp_path, "nvidia", devices=True)
+
+    assert _flag_values(argv, "--gpus") == ["all"]
+    assert "--device" not in argv
+    assert "--security-opt" not in argv
+    assert sorted(_flag_values(argv, "--group-add")) == sorted(
+        [NVIDIA_GID, NVIDIA_CTL_GID]
+    )
+    assert not any("/dev/nvidia" in token for token in argv)
+
+
 def test_docker_mixed_vendor_keeps_deterministic_both_flag_sets(tmp_path):
     argv, stderr, _entrypoint = _run_build(
         tmp_path, "nvidia,amd", devices=True
@@ -237,7 +266,7 @@ def test_docker_mixed_vendor_keeps_deterministic_both_flag_sets(tmp_path):
         "/dev/dri:/dev/dri",
     ]
     assert sorted(_flag_values(argv, "--group-add")) == sorted(
-        [VIDEO_GID, RENDER_GID]
+        [VIDEO_GID, RENDER_GID, NVIDIA_GID, NVIDIA_CTL_GID]
     )
     assert "absent; skipping" not in stderr
 
