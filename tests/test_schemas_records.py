@@ -1217,6 +1217,7 @@ def test_error_envelope_malformed_and_stable_codes() -> None:
         "not_found",
         "unauthorized",
         "operation_denied",
+        "route_not_connected",
         "http_502",
     ):
         model = parse_gateway_error_envelope(
@@ -1225,6 +1226,8 @@ def test_error_envelope_malformed_and_stable_codes() -> None:
         assert model.code == code
         assert is_known_error_code(code)
     assert "preset_locked" in GATEWAY_ERROR_CODES
+    assert "route_not_connected" in GATEWAY_ERROR_CODES
+    assert is_known_error_code("route_not_connected")
 
 
 def test_minimal_target_response_contract() -> None:
