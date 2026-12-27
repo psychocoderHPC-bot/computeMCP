@@ -135,11 +135,12 @@ async def test_mcp_tool_surface_and_real_workflow(
             assert schema.get("additionalProperties") is False, name
         for name, tool in tools.items():
             annotations = getattr(tool, "annotations", None)
-            if annotations is None:
-                continue
-            read_only = getattr(annotations, "readOnlyHint", None)
-            destructive = getattr(annotations, "destructiveHint", None)
-            assert not (read_only is True and destructive is True), name
+            assert annotations is not None, name
+            hints = annotations.model_dump(by_alias=True)
+            assert not (
+                hints.get("readOnlyHint") is True
+                and hints.get("destructiveHint") is True
+            ), name
 
         targets = await _call(server, "computeMCP_targets")
         assert any(item.get("name") == "live" for item in targets["targets"])
