@@ -2190,7 +2190,26 @@ def _candidate_config_raw_v2(
             if isinstance(table, Mapping):
                 pools[str(name)] = copy.deepcopy(dict(table))
     if pool_name is not None and pool_raw is not None and pool_name not in pools:
-        pools[pool_name] = copy.deepcopy(dict(pool_raw))
+        # Keep partition caps only for partitions reachable by candidate queues;
+        # the single-queue validation config rejects caps on absent partitions.
+        validation_pool = copy.deepcopy(dict(pool_raw))
+        partitions = validation_pool.get("partitions")
+        if isinstance(partitions, Mapping):
+            used_partitions = {
+                str(table["partition"])
+                for table in queues.values()
+                if isinstance(table, Mapping) and "partition" in table
+            }
+            filtered_partitions = {
+                name: limits
+                for name, limits in partitions.items()
+                if str(name) in used_partitions
+            }
+            if filtered_partitions:
+                validation_pool["partitions"] = filtered_partitions
+            else:
+                validation_pool.pop("partitions", None)
+        pools[pool_name] = validation_pool
     queue_access_raw: dict[str, Any] = {
         "environments": [environment],
         "max-jobs": 1,
