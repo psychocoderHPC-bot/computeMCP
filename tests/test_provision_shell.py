@@ -1317,6 +1317,64 @@ def test_direct_stop_without_container_runtime_env(tmp_path, stubs):
         teardown()
 
 
+def test_shell_without_container_runtime_env(tmp_path, stubs, fake_slurm_env):
+    """``shell`` with only COMPUTEMCP_STATE_DIR must derive the runtime.
+
+    Regression: the runtime derivation only covered stop/status/detach/cancel,
+    so an env-less shell exported an empty COMPUTEMCP_CONTAINER_RUNTIME and
+    aborted inside computemcp-container.sh with exit 2.  The runtime recorded
+    in ``$STATE/container.runtime`` at prepare time must reach the compute node.
+    """
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "shellenv", job_id="sh"
+    )
+    jobdir = _job_dir(storage, "shellenv", "sh")
+    prepared = _run_provision(env, workdir, "prepare", "sh")
+    assert prepared.returncode == 0, prepared.stderr
+    assert (jobdir / "mode").read_text().strip() == "slurm"
+    assert (jobdir / "container.runtime").read_text().strip() == "docker"
+    (jobdir / "jobid").write_text("4242\n", encoding="utf-8")
+    (jobdir / "ready").write_text("fake-node\n", encoding="utf-8")
+
+    shell_log = workdir / "shell-runtime.log"
+    shell_bin = workdir / "shell-bin"
+    shell_bin.mkdir()
+    _write_stub(
+        shell_bin / "srun",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s|%s\\n' \"${{COMPUTEMCP_CONTAINER_RUNTIME:-}}\" \"$*\" >> '{shell_log}'\n"
+        "case \"${COMPUTEMCP_CONTAINER_RUNTIME:-}\" in\n"
+        "  apptainer|docker) ;;\n"
+        "  \"\") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;\n"
+        "  *) echo \"Unsupported container runtime: $COMPUTEMCP_CONTAINER_RUNTIME\" >&2; exit 2 ;;\n"
+        "esac\n"
+        "exit 0\n",
+    )
+    shell_env = {
+        "PATH": str(shell_bin) + os.pathsep + stubs.direct.shell_path,
+        "HOME": os.environ.get("HOME", str(workdir)),
+        "COMPUTEMCP_STATE_DIR": str(jobdir),
+    }
+    shell = subprocess.run(
+        ["bash", str(PROVISION), "shell", "sh"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=shell_env,
+        cwd=workdir,
+    )
+    assert "must be apptainer or docker" not in shell.stderr, shell.stderr
+    assert shell.returncode == 0, (
+        f"shell exited {shell.returncode}\nstdout:{shell.stdout}\nstderr:{shell.stderr}"
+    )
+    line = shell_log.read_text(encoding="utf-8").strip()
+    runtime, args = line.split("|", 1)
+    assert runtime == "docker", line
+    assert "--jobid=4242" in args, line
+    assert "--pty" in args, line
+
+
 def test_direct_mode_hook_marker_applied_on_login(tmp_path, stubs):
     """COMPUTEMCP_PROVISION_ENV lines run in the login-node shell.
 

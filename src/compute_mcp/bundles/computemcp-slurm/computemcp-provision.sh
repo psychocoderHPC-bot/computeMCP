@@ -1190,9 +1190,10 @@ slurm_job_name() {
     printf 'computemcp-%s\n' "$(job_name_token)"
 }
 
-# --- Runtime derivation for stop/status -------------------------------------
+# --- Runtime derivation for stop/status/shell -------------------------------
 if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
-    [ "$ACTION" = detach ] || [ "$ACTION" = cancel ]; then
+    [ "$ACTION" = detach ] || [ "$ACTION" = cancel ] ||
+    [ "$ACTION" = shell ]; then
     if [ -z "$RUNTIME" ] && [ -s "$STATE/container.runtime" ]; then
         RECORDED_RUNTIME="$(head -n 1 "$STATE/container.runtime" || true)"
         case "$RECORDED_RUNTIME" in
