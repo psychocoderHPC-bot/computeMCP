@@ -11,6 +11,8 @@
 # block is the provisioner: the gateway deploys the bundle over the route
 # connection and runs it, so provision_command is not required.
 # provision-env runs trusted site setup before the container runtime is used.
+# The docker.sh hook is optional site setup; guard it so provisioning still
+# succeeds on hosts where the file is absent.
 # Canonical layout separation applies to this non-Slurm v2 bundle target too:
 # homes/host-home/state/deploy/environment/image/writable paths must stay
 # disjoint, an explicit COMPUTEMCP_STATE_DIR/effective state is validated by
@@ -56,7 +58,7 @@ auto_connect = true
 [targets.myTargetHost.bundle]
 source = "computemcp-container"
 deploy-dir = "$HOME/computemcp/bundle"
-provision-env = ["source /etc/profile.d/docker.sh"]
+provision-env = ["if [ -r /etc/profile.d/docker.sh ]; then source /etc/profile.d/docker.sh; fi"]  # optional site hook
 
 [targets.myTargetHost.container]
 runtime = "docker"
