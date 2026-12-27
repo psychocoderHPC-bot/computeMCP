@@ -3248,6 +3248,114 @@ async def test_operator_named_pending_host_key_binding_requires_explicit_admin(
     assert invalid.value.code == "invalid_fingerprint"
 
 
+async def test_adopt_pending_job_host_key_uses_frozen_root_mode_override(
+    tmp_path, monkeypatch
+):
+    """Adoption recomputes the identity with the job's frozen root_mode."""
+    from compute_mcp import gateway as gateway_module
+    from compute_mcp.auth import Client
+    from compute_mcp.gateway import Gateway
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    # The target default is fakeroot and this queue-local environment omits
+    # root_mode, so the job's frozen request override must be forwarded when
+    # adoption reconstructs the deployment identity.
+    raw["targets"]["rosi"]["queues"]["q-v100"]["environments"]["flex"] = {
+        "architecture": "x86_64",
+        "container_user": "runner",
+    }
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+    try:
+        policy = cfg.policy_snapshot.targets["rosi"]
+        profile = policy.queues["q-v100"]
+        identity = dict(
+            deployment_identity_for(
+                cfg.targets["rosi"],
+                profile,
+                "flex",
+                root_mode="fakeroot",
+            )
+        )
+        assert identity["root_mode"] == "fakeroot"
+        assert identity["host_key_sha256"] is None
+        record = jobcore.JobRecord(
+            job_id=jobcore.new_job_id(),
+            request_id="pending-root-mode-override",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            root_mode="fakeroot",
+            schema_version=3,
+            pool_id="rosi-site",
+            partition=profile.partition,
+            queue="q-v100",
+            environment="flex",
+            deployment_id=str(identity["deployment_id"]),
+            deployment_identity=identity,
+            recipe_build_revision=str(identity["recipe_build_revision"]),
+            plan_digest="sha256:" + "4" * 64,
+            policy_revision=str(cfg.policy_snapshot.revision),
+            correlation_token="cmcp-pending-root-mode-override",
+            slurm_job_id="45",
+            state=jobcore.PENDING,
+            created_at=1.0,
+            updated_at=1.0,
+        )
+        jobcore.JobStore(tmp_path / "state").save_record(record)
+        seen_root_modes = []
+        original_identity = gateway_module.deployment_identity_for
+
+        def recording_identity(*args, **kwargs):
+            seen_root_modes.append(kwargs.get("root_mode"))
+            return original_identity(*args, **kwargs)
+
+        monkeypatch.setattr(
+            gateway_module, "deployment_identity_for", recording_identity
+        )
+        fingerprint = "SHA256:" + "F" * 43
+        admin = Client(
+            client_id=jobcore.OPERATOR_PRINCIPAL,
+            allow_all=True,
+            targets=frozenset({"rosi"}),
+            admin=True,
+        )
+        updated = await gw.adopt_pending_job_host_key(
+            "rosi",
+            "q-v100",
+            "flex",
+            record.job_id,
+            fingerprint,
+            client=admin,
+        )
+        assert seen_root_modes == ["fakeroot"]
+        assert updated.deployment_identity["root_mode"] == "fakeroot"
+        assert updated.deployment_identity["host_key_sha256"] == fingerprint
+        assert updated.host_key_adopted_fingerprint == fingerprint
+        assert updated.root_mode == "fakeroot"
+        assert config_path.read_text(encoding="utf-8").count(fingerprint) == 1
+        reloaded = load_config(config_path)
+        assert (
+            reloaded.policy_snapshot.targets["rosi"]
+            .queues["q-v100"].environments["flex"].host_key_sha256
+            == fingerprint
+        )
+    finally:
+        await gw.stop()
+
+
 async def test_adopt_pending_job_host_key_rolls_back_pin_on_bind_race(
     tmp_path, monkeypatch
 ):
