@@ -405,6 +405,13 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
     approve_help = subcommands["approve"].format_help()
     for flag in removed_approve_flags:
         assert flag not in approve_help
+    # --2fa opens a route (target-connect/target-open) and is not accepted by
+    # target-sbatch; CHANGELOG must not advertise the removed combination.
+    assert "--2fa" in _option_strings(subcommands["target-connect"])
+    assert "--2fa" in _option_strings(subcommands["target-open"])
+    assert "--2fa" not in _option_strings(subcommands["target-sbatch"])
+    changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "`target-sbatch --2fa`" not in changelog
     # New CLI commands must be documented in operations.md.
     operations = (REPO / "docs" / "operations.md").read_text()
     for flag in (
