@@ -608,10 +608,32 @@ class SessionManager:
 
     @staticmethod
     async def _discard_process(process: asyncssh.SSHClientProcess) -> None:
-        try:
-            await _close_remote_process(process)
-        except SessionCloseError as exc:
-            log.warning("failed to close discarded PTY process: %s", exc)
+        task = asyncio.create_task(_close_remote_process(process))
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                if task.done():
+                    break
+            except Exception:
+                break
+        error: BaseException | None
+        if task.cancelled():
+            error = asyncio.CancelledError()
+        else:
+            error = task.exception()
+        if isinstance(error, SessionCloseError):
+            log.warning("failed to close discarded PTY process: %s", error)
+            error = None
+        if cancelled:
+            if error is not None:
+                log.warning("failed to close discarded PTY process: %s", error)
+            raise asyncio.CancelledError()
+        if error is not None:
+            raise error
 
     async def create(
         self,
@@ -655,26 +677,55 @@ class SessionManager:
                 else:
                     _, conn = await self.provider(target.name)
                 process = await self.backend.create_session(conn, cwd, columns, rows)
-                # Bound retained closed-but-readable sessions before publishing
-                # the new one.  This runs before the final rechecks so no await
-                # separates authorization revalidation from the synchronous
-                # session insert below.
-                await self._trim_closed_sessions(client_id)
-                # Revalidate target and job/queue authorization after the awaits
-                # and before publishing the session.  A config reload may revoke
-                # the client while the backend is creating the PTY.  Run the job
-                # check first and the caller's live-state recheck LAST: recheck
-                # resolves the current live client/config atomically, and there is
-                # no await between its return and the synchronous session insert,
-                # so a reload's synchronous detach/publication cannot interleave.
                 try:
+                    # Bound retained closed-but-readable sessions before publishing
+                    # the new one.  This runs before the final rechecks so no await
+                    # separates authorization revalidation from the synchronous
+                    # session insert below.
+                    await self._trim_closed_sessions(client_id)
+                    # Revalidate target and job/queue authorization after the awaits
+                    # and before publishing the session.  A config reload may revoke
+                    # the client while the backend is creating the PTY.  Run the job
+                    # check first and the caller's live-state recheck LAST: recheck
+                    # resolves the current live client/config atomically, and there is
+                    # no await between its return and the synchronous session insert,
+                    # so a reload's synchronous detach/publication cannot interleave.
                     if job_id is not None:
                         await self._authorize_job(target.name, job_id)
                     if recheck is not None:
                         await recheck()
-                except BaseException:
-                    await self._discard_process(process)
+                    now = time.time()
+                    session_id = secrets.token_urlsafe(18)
+                    marker_token = getattr(process, "computemcp_shell_marker", None)
+                    marker_parser = None
+                    if isinstance(marker_token, str) and marker_token:
+                        try:
+                            marker_parser = SessionMarkerParser(marker_token)
+                        except ValueError:
+                            marker_token = None
+                    else:
+                        marker_token = None
+                    session = ManagedSession(
+                        id=session_id,
+                        client_id=client_id,
+                        target=target.name,
+                        process=process,
+                        created_at=now,
+                        last_activity=now,
+                        dedicated_conn=dedicated_conn,
+                        job_id=job_id,
+                        marker_token=marker_token,
+                        marker_parser=marker_parser,
+                    )
+                    self._sessions[session_id] = session
+                    self._readers[session_id] = asyncio.create_task(
+                        self._drain(session)
+                    )
                     process = None
+                except BaseException:
+                    if process is not None:
+                        await self._discard_process(process)
+                        process = None
                     raise
             except BaseException:
                 if dedicated_conn is not None:
@@ -683,31 +734,6 @@ class SessionManager:
                     with contextlib.suppress(BaseException):
                         await self.backend.close_connection(conn)
                 raise
-            now = time.time()
-            session_id = secrets.token_urlsafe(18)
-            marker_token = getattr(process, "computemcp_shell_marker", None)
-            marker_parser = None
-            if isinstance(marker_token, str) and marker_token:
-                try:
-                    marker_parser = SessionMarkerParser(marker_token)
-                except ValueError:
-                    marker_token = None
-            else:
-                marker_token = None
-            session = ManagedSession(
-                id=session_id,
-                client_id=client_id,
-                target=target.name,
-                process=process,
-                created_at=now,
-                last_activity=now,
-                dedicated_conn=dedicated_conn,
-                job_id=job_id,
-                marker_token=marker_token,
-                marker_parser=marker_parser,
-            )
-            self._sessions[session_id] = session
-            self._readers[session_id] = asyncio.create_task(self._drain(session))
             log.info(
                 "session %s created for client %s on %s (%s)",
                 session_id,

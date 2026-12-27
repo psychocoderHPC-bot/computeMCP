@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 
 import asyncssh
@@ -404,6 +405,96 @@ async def test_paused_create_rechecks_authorization_and_cleans_up():
     process = harness.backend.created[0][4]
     assert process.terminated == 1
     assert harness.authorize_calls == [("slurm", "A"), ("slurm", "A")]
+
+
+async def test_create_discards_process_when_trim_closed_sessions_raises():
+    harness = Harness()
+
+    async def failing_trim(client_id):
+        raise RuntimeError("trim failed")
+
+    harness.manager._trim_closed_sessions = failing_trim
+    with pytest.raises(RuntimeError, match="trim failed"):
+        await harness.create()
+    assert harness.manager._sessions == {}
+    assert harness.manager._reservations == {}
+    assert len(harness.backend.created) == 1
+    assert harness.backend.created[0][4].terminated == 1
+
+
+async def test_create_discards_process_when_cancelled_during_trim():
+    harness = Harness()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def paused_trim(client_id):
+        entered.set()
+        await release.wait()
+
+    harness.manager._trim_closed_sessions = paused_trim
+    task = asyncio.create_task(harness.create())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    assert harness.manager._sessions == {}
+    assert harness.manager._reservations == {}
+    assert len(harness.backend.created) == 1
+    assert harness.backend.created[0][4].terminated == 1
+
+
+async def test_create_trim_error_not_masked_by_discard_close_timeout(
+    monkeypatch, caplog
+):
+    harness = Harness()
+
+    async def failing_trim(client_id):
+        raise RuntimeError("trim failed")
+
+    async def failing_close(process):
+        raise sessions_module.SessionCloseError("close timed out")
+
+    harness.manager._trim_closed_sessions = failing_trim
+    monkeypatch.setattr(
+        sessions_module, "_close_remote_process", failing_close
+    )
+    with caplog.at_level(logging.WARNING, logger="compute_mcp.sessions"):
+        with pytest.raises(RuntimeError, match="trim failed"):
+            await harness.create()
+    assert "failed to close discarded PTY process" in caplog.text
+    assert "close timed out" in caplog.text
+    assert harness.manager._sessions == {}
+    assert harness.manager._reservations == {}
+
+
+async def test_create_cancel_not_masked_by_discard_close_timeout(
+    monkeypatch, caplog
+):
+    harness = Harness()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def paused_trim(client_id):
+        entered.set()
+        await release.wait()
+
+    async def failing_close(process):
+        raise sessions_module.SessionCloseError("close timed out")
+
+    harness.manager._trim_closed_sessions = paused_trim
+    monkeypatch.setattr(
+        sessions_module, "_close_remote_process", failing_close
+    )
+    task = asyncio.create_task(harness.create())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    with caplog.at_level(logging.WARNING, logger="compute_mcp.sessions"):
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+    assert "failed to close discarded PTY process" in caplog.text
+    assert "close timed out" in caplog.text
+    assert harness.manager._sessions == {}
+    assert harness.manager._reservations == {}
 
 
 async def test_paused_create_recheck_callback_cleanup_on_revocation():
