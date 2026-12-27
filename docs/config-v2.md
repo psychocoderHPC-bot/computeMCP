@@ -1736,8 +1736,10 @@ stop/refresh uses the same check. `job-stop`, `job-diagnose` and
 full target/queue/environment access across configured targets (bypassing
 client-level slot and resource-limit ceilings; site/pool caps still apply). The
 `enrollments` command lists
-live PENDING and APPROVED requests with a STATUS column plus bounded terminal
-history; approval requires an explicit access tree (see the bootstrap note in
+only live PENDING and APPROVED requests with a STATUS column (terminal
+DENIED/CONSUMED/EXPIRED history is not listed and is retained only for
+requester polling of `GET /v1/enroll/{request}`); approval requires an explicit
+access tree (see the bootstrap note in
 [operations.md](operations.md)), and a concurrent claim/approve of the same
 request returns 409 `EnrollmentBusy`. Pending TTL expiry clears tokens and
 moves the request to EXPIRED.
