@@ -5685,6 +5685,14 @@ fix_gpu_groups() {
     fi
 }
 fix_gpu_groups
+if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" != 1 ] && [ "${1:-}" = --fix-groups ]; then exit 0; fi
+# Shared root setup needed by both interactive and headless containers:
+# passwordless sudo for the container account and registration of libraries
+# injected by NVIDIA's Docker runtime.
+printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$SSH_USER" > /etc/sudoers.d/computemcp
+chmod 440 /etc/sudoers.d/computemcp
+visudo -c
+ldconfig
 if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" = 1 ]; then
     cd "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}"
     run_as_user() {
@@ -5708,7 +5716,6 @@ if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" = 1 ]; then
     run_as_user "$@"
     exit $?
 fi
-if [ "${1:-}" = --fix-groups ]; then exit 0; fi
 
 test -s "$CONTAINER_HOME/.ssh/authorized_keys"
 chmod 700 "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh"
@@ -5716,9 +5723,6 @@ chmod 600 "$CONTAINER_HOME/.ssh/authorized_keys"
 # Only change the mount root/key ownership, never recursively change user files.
 chown "$AGENT_UID:$AGENT_GID" "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh" \
     "$CONTAINER_HOME/.ssh/authorized_keys"
-printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$SSH_USER" > /etc/sudoers.d/computemcp
-chmod 440 /etc/sudoers.d/computemcp
-visudo -c
 mkdir -p /run/sshd
 HOST_KEY=/etc/ssh/ssh_host_ed25519_key
 if [ -n "${COMPUTEMCP_DOCKER_HOST_KEY:-}" ] && [ -s "$COMPUTEMCP_DOCKER_HOST_KEY" ]; then
@@ -5752,8 +5756,6 @@ PermitTunnel no
 MaxSessions 100
 Subsystem sftp internal-sftp
 SSHD
-# Register libraries injected by NVIDIA's Docker runtime for SSH sessions.
-ldconfig
 /usr/sbin/sshd -t -f /etc/ssh/sshd_config_computemcp
 exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config_computemcp
 ENTRYPOINT
