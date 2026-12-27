@@ -1021,6 +1021,159 @@ def test_private_activation_recheck_rejects_replacement_grant_id(
     assert allowed is False and reason == "data_grant_revoked"
 
 
+def test_shared_activation_recheck_rejects_replacement_grant_id(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path)
+    service.sync_clients(["alice", "bob"])
+    alice_grant = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/shared",
+        client="alice",
+        access="ro",
+    )
+    bob_grant = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/shared",
+        client="bob",
+        access="ro",
+    )
+    plan_old = service.authorize_job_selection(
+        client="alice",
+        target="jupiter",
+        handles=[alice_grant.resource_id],
+        shared=True,
+        audience=["bob"],
+    )
+    assert service.recheck_plan_for_activation(
+        plan=plan_old,
+        client="alice",
+        target="jupiter",
+        shared=True,
+        audience=["bob"],
+    ) == (True, None)
+    service.revoke_grant(bob_grant.grant_id, actor="admin", reason="left")
+    replacement = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/shared",
+        client="bob",
+        access="ro",
+    )
+    assert replacement.grant_id != bob_grant.grant_id
+    assert replacement.resource_id == bob_grant.resource_id
+    allowed, reason = service.recheck_plan_for_activation(
+        plan=plan_old,
+        client="alice",
+        target="jupiter",
+        shared=True,
+        audience=["bob"],
+    )
+    assert allowed is False and reason == "shared_data_access_conflict"
+
+    plan_new = service.authorize_job_selection(
+        client="alice",
+        target="jupiter",
+        handles=[alice_grant.resource_id],
+        shared=True,
+        audience=["bob"],
+    )
+    assert service.recheck_plan_for_activation(
+        plan=plan_new,
+        client="alice",
+        target="jupiter",
+        shared=True,
+        audience=["bob"],
+    ) == (True, None)
+    revised = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/shared",
+        client="bob",
+        access="rw",
+    )
+    assert revised.grant_id == replacement.grant_id
+    assert revised.revision == 2
+    allowed, reason = service.recheck_plan_for_activation(
+        plan=plan_new,
+        client="alice",
+        target="jupiter",
+        shared=True,
+        audience=["bob"],
+    )
+    assert allowed is False and reason == "shared_data_access_conflict"
+
+
+def test_revocation_matches_shared_jobs_by_frozen_grant_identity() -> None:
+    from types import SimpleNamespace
+
+    from compute_mcp import gateway_data as gd
+    from compute_mcp import jobs
+
+    handle = "data_" + "a" * 16
+    old_grant_id = "dgrant_" + "1" * 16
+    new_grant_id = "dgrant_" + "2" * 16
+    mount = {
+        "handle": handle,
+        "grant_id": "dgrant_" + "3" * 16,
+        "native_path": "/project/data",
+        "mount_path": "/project/data",
+        "access": "ro",
+        "resource_revision": 1,
+        "grant_revision": 1,
+    }
+    record = jobs.JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="req-shared-grant",
+        owner_client_id="alice",
+        target="site",
+        kind="shared",
+        state="ready",
+        schema_version=6,
+        data_handles=(handle,),
+        data_mounts=(mount,),
+        data_audience=("bob",),
+        data_audience_grants=(
+            {
+                "handle": handle,
+                "client": "bob",
+                "grant_id": old_grant_id,
+                "grant_revision": 1,
+                "access": "ro",
+                "resource_revision": 1,
+            },
+        ),
+        data_plan_digest="sha256:" + "1" * 64,
+        data_activated_at=10.0,
+        auth_verified=True,
+        node="n1",
+        container_endpoint="127.0.0.1:2222",
+        relay_endpoint="127.0.0.1:3333",
+    )
+
+    class Store:
+        def scan(self):
+            return (record,)
+
+    gw = SimpleNamespace(
+        job_store=Store(), jobs=None, _data_access=lambda: None
+    )
+    old_grant = SimpleNamespace(
+        grant_id=old_grant_id, client="bob", resource_id=handle
+    )
+    new_grant = SimpleNamespace(
+        grant_id=new_grant_id, client="bob", resource_id=handle
+    )
+    affected_old, shared_jobs_old = gd.revoked_job_effects(gw, old_grant)
+    assert affected_old["running"] == [record.job_id]
+    assert shared_jobs_old == [(record.job_id, "site")]
+    affected_new, shared_jobs_new = gd.revoked_job_effects(gw, new_grant)
+    assert affected_new == {"queued": [], "in_flight": [], "running": []}
+    assert shared_jobs_new == []
+
+
 def test_activation_request_decision_one_use_expiry_and_replay(tmp_path: Path) -> None:
     clock = MutableClock(5000.0)
     service = make_service(tmp_path, clock)

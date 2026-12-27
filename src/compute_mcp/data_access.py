@@ -2326,6 +2326,22 @@ class DataAccessService:
                     )
                     if p_grant is None:
                         return False, "shared_data_access_conflict"
+                    frozen = next(
+                        (
+                            item
+                            for item in plan.audience_grants
+                            if item.handle == resource.resource_id
+                            and item.client == participant
+                        ),
+                        None,
+                    )
+                    if frozen is None:
+                        return False, "shared_data_access_conflict"
+                    if (
+                        p_grant.grant_id != frozen.grant_id
+                        or p_grant.revision != frozen.grant_revision
+                    ):
+                        return False, "shared_data_access_conflict"
                     if p_grant.resource_revision != spec.resource_revision:
                         return False, "data_source_changed"
                     if spec.access == "rw" and p_grant.access != "rw":
