@@ -1726,6 +1726,26 @@ def test_docs_cover_binding_readiness_and_release_checks():
             assert phrase in lower, f"{path.name} omits {phrase}"
 
 
+def test_configuration_docs_reject_hyphenated_target_key_aliases():
+    # The strict config-v2 loader accepts only the underscore target keys.
+    docs = (REPO / "docs" / "configuration.md").read_text(encoding="utf-8")
+    for key, hyphen in (
+        ("root_mode", "root-mode"),
+        ("home_base", "home-base"),
+        ("clean_home", "clean-home"),
+    ):
+        assert f"| `{key}` |" in docs, f"configuration.md omits {key}"
+        assert (
+            f"the hyphenated spelling `{hyphen}` is rejected" in docs
+        ), f"configuration.md does not reject {hyphen}"
+    for stale in (
+        "The key alias `root-mode` is also accepted.",
+        "Also accepted as `home-base`.",
+        "Also accepted as `clean-home`.",
+    ):
+        assert stale not in docs, f"configuration.md still claims {stale!r}"
+
+
 # ---------------------------------------------------------------------------
 # Tracked docs/examples/config hygiene
 # ---------------------------------------------------------------------------
