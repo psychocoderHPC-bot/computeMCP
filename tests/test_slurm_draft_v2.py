@@ -3941,3 +3941,40 @@ async def test_draft_max_nodes_capped_by_source_queue_allocation(tmp_path):
     profile = merged.targets["rosi-capped"].slurm_policy.queues["q-v100"]
     assert profile.max_nodes == 1
     assert profile.allocation.max_nodes == 1
+
+
+def test_installer_preview_maps_config_read_errors_to_installer_error(tmp_path):
+    fragment = '[targets.rosi-v100]\ntype = "slurm"\n'
+
+    include_root = tmp_path / "include-root"
+    include_root.mkdir()
+    config_path = include_root / "config.toml"
+    config_path.write_text('config-version = 2\ninclude = ["broken"]\n', encoding="utf-8")
+    config_path.chmod(0o600)
+    (include_root / "broken").mkdir()
+    with pytest.raises(InstallerError) as unreadable_include:
+        installer_preview(config_path, fragment, target_name="rosi-v100")
+    assert unreadable_include.value.code == "invalid_config"
+
+    decode_root = tmp_path / "decode-root"
+    decode_root.mkdir()
+    config_path = decode_root / "config.toml"
+    config_path.write_bytes(b"\xff\xfe\x00")
+    config_path.chmod(0o600)
+    with pytest.raises(InstallerError) as undecodable_config:
+        installer_preview(config_path, fragment, target_name="rosi-v100")
+    assert undecodable_config.value.code == "invalid_config"
+
+    destination_root = tmp_path / "destination-root"
+    destination_root.mkdir()
+    config_path = destination_root / "config.toml"
+    config_path.write_text(_render_generic_toml(base_v2_raw()), encoding="utf-8")
+    config_path.chmod(0o600)
+    systems = destination_root / "systems"
+    systems.mkdir()
+    destination = systems / "rosi-v100.toml"
+    destination.write_bytes(b"\xff\xfe\x00")
+    destination.chmod(0o600)
+    with pytest.raises(InstallerError) as undecodable_destination:
+        installer_preview(config_path, fragment, target_name="rosi-v100")
+    assert undecodable_destination.value.code == "invalid_include_path"
