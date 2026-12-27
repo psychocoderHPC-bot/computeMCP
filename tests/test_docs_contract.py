@@ -1302,6 +1302,24 @@ def test_exec_timeout_contract_documented_in_skill_and_readme():
             assert anchor in text, f"{rel} omits {anchor}"
 
 
+def test_preset_alias_data_route_documentation_matches_resolver():
+    operations = _normalized_lower(REPO / "docs" / "operations.md")
+    for phrase in (
+        "denied surfaces and data routes",
+        "`post`/`get /v1/data/requests`",
+        "`get /v1/data/resources`",
+        "`post /v1/data/resolve`",
+        "`get`/`post /v1/data/grants`",
+        "data routes resolve alias selectors",
+        "non-admin callers",
+        "ungranted or unknown aliases return non-enumerating `not_found` 404",
+        "administrators resolve any configured alias without an alias grant",
+        "other admin/operator routes deny aliases",
+    ):
+        assert phrase in operations, f"docs/operations.md omits {phrase!r}"
+    assert "alias selectors are accepted only for private" not in operations
+
+
 def test_docs_do_not_advertise_removed_v1_legacy_support():
     # The scan must catch positive advertising, not reject negative or
     # warning statements that say the removed form is rejected.

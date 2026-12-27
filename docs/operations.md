@@ -1272,14 +1272,21 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   additive safe canonical `path`, optional `reason`). Queue-cap failures stay
   `plan_invalid` (HTTP 422), distinct from `preset_locked`; exceeding a
   `(client, alias)` slot returns `preset_quota_exceeded` (HTTP 409).
-- Denied surfaces: alias selectors are accepted only for private
-  preview/submit and job-scoped operations with an explicit stored alias job
-  id. Private preview and private submit authorize the alias selector before
-  parsing the request body, so an ungranted alias with a malformed body returns
-  the same non-enumerating 404 as an unknown target while an authorized alias
-  validates its body and returns 400. Shared jobs, test-only, raw Slurm,
-  inspection, all draft/installer
-  routes, connect/open/refresh/stop, login/provisioning, enrollment and
+- Denied surfaces and data routes: alias selectors are accepted for private
+  preview/submit, job-scoped operations with an explicit stored alias job id,
+  and data-access routes that resolve selectors (`POST`/`GET /v1/data/requests`,
+  `GET /v1/data/resources`, `POST /v1/data/resolve`, `GET`/`POST /v1/data/grants`).
+  Data routes resolve alias selectors with the same grant, physical anchor and
+  pair authorization as private preview for non-admin callers (ungranted or
+  unknown aliases return non-enumerating `not_found` 404); administrators
+  resolve any configured alias without an alias grant (`admin=True`). Data
+  requests record `requested_selector`, while stored records and admin views
+  use the physical target. Private preview and private submit authorize the
+  alias selector before parsing the request body, so an ungranted alias with a
+  malformed body returns the same non-enumerating 404 as an unknown target
+  while an authorized alias validates its body and returns 400. Shared jobs,
+  test-only, raw Slurm, inspection, all draft/installer routes,
+  connect/open/refresh/stop, login/provisioning, enrollment and other
   admin/operator routes deny aliases (`operation_denied` 403 for an authorized
   alias, non-enumerating `not_found` 404 for unknown/ungranted). An alias never
   falls back to its physical target.
