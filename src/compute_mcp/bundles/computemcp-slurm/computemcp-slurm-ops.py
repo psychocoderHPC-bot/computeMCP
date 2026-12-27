@@ -1764,7 +1764,7 @@ def _squeue_line_mentions_scheduler_id(line, protected_scheduler_id):
         return True
     return any(
         jobid_field.startswith(protected_scheduler_id + sep)
-        for sep in ("_", ".", "[")
+        for sep in ("_", ".", "[", "+")
     )
 
 
@@ -1877,7 +1877,7 @@ def _sacct_row_mentions_managed(
         jobid_field == protected_scheduler_id
         or any(
             jobid_field.startswith(protected_scheduler_id + sep)
-            for sep in ("_", ".", "[")
+            for sep in ("_", ".", "[", "+")
         )
     ):
         return True
@@ -2131,6 +2131,7 @@ def _binding_skipped_row_mentions(
             or field.startswith(scheduler_id + "_")
             or field.startswith(scheduler_id + ".")
             or field.startswith(scheduler_id + "[")
+            or field.startswith(scheduler_id + "+")
         ):
             return True
     return False
@@ -3142,6 +3143,7 @@ def _filter_squeue_rows(rows, filters, user):
                 or sid.startswith(target_id + "_")
                 or sid.startswith(target_id + ".")
                 or sid.startswith(target_id + "[")
+                or sid.startswith(target_id + "+")
             ):
                 raise ParserError("target row has non-numeric scheduler id")
             continue
