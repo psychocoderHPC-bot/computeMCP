@@ -6160,25 +6160,35 @@ docker_workspace_mount_current() {
 }
 
 docker_data_mounts_current() {
-    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    local PLAN_FILE="${COMPUTEMCP_DATA_PLAN_FILE:-}"
+    if [ -z "$PLAN_FILE" ] && [ "${#DATA_MOUNT_PATHS[@]}" -eq 0 ]; then
+        return 0
+    fi
     local MOUNTS
     MOUNTS="$("${DOCKER_CMD[@]}" container inspect --format $'{{range .Mounts}}{{.Destination}}\t{{.Source}}\t{{.RW}}\n{{end}}' "$NAME" 2>/dev/null)" || return 1
     local IDX DST SRC ACCESS EXPECTED_RW FOUND M_DST M_SRC M_RW
-    for ((IDX = 0; IDX < ${#DATA_MOUNT_PATHS[@]}; IDX++)); do
-        DST="${DATA_MOUNT_PATHS[$IDX]}"
-        SRC="${DATA_MOUNT_SOURCES[$IDX]}"
-        ACCESS="${DATA_MOUNT_ACCESS[$IDX]}"
-        EXPECTED_RW="true"
-        [ "$ACCESS" = ro ] && EXPECTED_RW="false"
+    local COUNT=0 FIXED_HOME="/home/${SSH_USER:-}"
+    while IFS=$'\t' read -r M_DST M_SRC M_RW; do
+        [ -n "$M_DST" ] || continue
+        case "$M_DST" in
+            "$FIXED_HOME"|/computemcp/workspace|/run/computemcp-identity) continue ;;
+        esac
         FOUND=0
-        while IFS=$'\t' read -r M_DST M_SRC M_RW; do
+        for ((IDX = 0; IDX < ${#DATA_MOUNT_PATHS[@]}; IDX++)); do
+            DST="${DATA_MOUNT_PATHS[$IDX]}"
+            SRC="${DATA_MOUNT_SOURCES[$IDX]}"
+            ACCESS="${DATA_MOUNT_ACCESS[$IDX]}"
+            EXPECTED_RW="true"
+            [ "$ACCESS" = ro ] && EXPECTED_RW="false"
             if [ "$M_DST" = "$DST" ] && [ "$M_SRC" = "$SRC" ] && [ "$M_RW" = "$EXPECTED_RW" ]; then
                 FOUND=1
                 break
             fi
-        done <<< "$MOUNTS"
+        done
         [ "$FOUND" = 1 ] || return 1
-    done
+        COUNT=$((COUNT + 1))
+    done <<< "$MOUNTS"
+    [ "$COUNT" -eq "${#DATA_MOUNT_PATHS[@]}" ] || return 1
     return 0
 }
 
