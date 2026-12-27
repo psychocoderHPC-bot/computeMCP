@@ -644,6 +644,83 @@ async def test_settings_env_written_before_submission(tmp_path):
     assert store.read_settings(record.job_id) == "IMAGE=base.sif\nROOT_MODE=clean\n"
 
 
+@pytest.mark.asyncio
+async def test_failed_legacy_submit_invalid_settings_leaves_no_visible_job_dir(
+    tmp_path,
+):
+    manager, scheduler, store, quota = make_manager(tmp_path)
+    with pytest.raises(jobs.JobError):
+        await manager.submit(
+            JobRequest(
+                client_id="agent",
+                target="hal",
+                request_id="bad-settings",
+                settings={"X": "a\nb"},
+            )
+        )
+    assert [
+        path.name
+        for path in store.jobs_dir.iterdir()
+        if not path.name.startswith(".")
+    ] == []
+    snapshot = store.snapshot()
+    assert snapshot.complete is True
+    assert snapshot.errors == ()
+    assert quota.counted("agent", "hal") == 0
+    accepted = await manager.submit(
+        JobRequest(
+            client_id="agent",
+            target="hal",
+            request_id="after-bad-settings",
+            settings={"X": "ok"},
+        )
+    )
+    assert accepted.state == jobs.PENDING
+    assert scheduler.submit_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_crash_mid_legacy_intent_staging_does_not_poison_snapshot(
+    tmp_path, monkeypatch
+):
+    manager, scheduler, store, quota = make_manager(tmp_path)
+    real_write_json = jobs._atomic_write_json
+
+    def fail_on_job_json(path, payload):
+        if path.name == "job.json":
+            raise RuntimeError("simulated crash before job.json")
+        real_write_json(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, "_atomic_write_json", fail_on_job_json)
+        # Simulate process death so staging cleanup never runs.
+        patch.setattr(jobs.shutil, "rmtree", lambda *args, **kwargs: None)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            await manager.submit(
+                JobRequest(
+                    client_id="agent",
+                    target="hal",
+                    request_id="crash-intent",
+                    settings={"X": "1"},
+                )
+            )
+    assert any(
+        path.name.startswith(".tmp-") for path in store.jobs_dir.iterdir()
+    )
+    assert [
+        path.name
+        for path in store.jobs_dir.iterdir()
+        if not path.name.startswith(".")
+    ] == []
+    snapshot = store.snapshot()
+    assert snapshot.complete is True
+    assert snapshot.errors == ()
+    assert quota.counted("agent", "hal") == 0
+    accepted = await manager.submit(request("after-intent-crash"))
+    assert accepted.state == jobs.PENDING
+    assert scheduler.submit_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # Quota basics
 # ---------------------------------------------------------------------------
