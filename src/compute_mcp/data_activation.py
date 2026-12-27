@@ -155,13 +155,21 @@ class DataActivationCoordinator:
     ) -> bool:
         if req.job_id != record.job_id:
             return False
-        if req.deployment_generation != int(record.generation):
-            return False
+        # The deployment generation is frozen with the job settings at submit
+        # and carried by the container request.  record.generation is the live
+        # connection-fencing generation and advances on every READY transition,
+        # so only use it as a fallback for records without frozen settings.
+        expected_generation = int(record.generation)
         settings = getattr(record, "settings", None)
         if isinstance(settings, dict):
             raw_gen = settings.get("COMPUTEMCP_DEPLOYMENT_GENERATION")
-            if raw_gen is not None and str(raw_gen) != str(record.generation):
-                return False
+            if raw_gen is not None:
+                try:
+                    expected_generation = int(str(raw_gen).strip())
+                except (TypeError, ValueError):
+                    return False
+        if req.deployment_generation != expected_generation:
+            return False
         if req.plan_digest != record.data_plan_digest:
             return False
         if tuple(req.handles) != tuple(record.data_handles):

@@ -1947,6 +1947,108 @@ async def test_activation_reactivates_after_requeue_with_fresh_nonce(tmp_path):
         await close_gateway(gw, client)
 
 
+async def test_activation_survives_ready_generation_bump_and_requeue(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/ready-generation", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "ready-generation-1",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        frozen_generation = record.generation
+        assert (
+            record.settings["COMPUTEMCP_DEPLOYMENT_GENERATION"]
+            == str(frozen_generation)
+        )
+        first_request = {
+            "job_id": job_id,
+            "deployment_generation": frozen_generation,
+            "nonce": "ready-generation-nonce-1",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.pending_activation = first_request
+        first = await gw.process_data_activations_once()
+        assert first and first[0]["outcome"] == "activated"
+        assert transport.activate_calls[-1].allowed is True
+        assert transport.activate_calls[-1].deployment_generation == (
+            frozen_generation
+        )
+
+        # READY advances the connection-fencing generation while the frozen
+        # settings and published request keep the submit-time generation.
+        ready = await gw._ensure_jobs().mark_ready(
+            job_id,
+            node="n1",
+            container_endpoint="127.0.0.1:2222",
+            relay_endpoint="127.0.0.1:3333",
+            generation=frozen_generation + 1,
+        )
+        assert ready.state == jobs.READY
+        assert ready.generation == frozen_generation + 1
+
+        # The accepted decision and marker survive the READY bump without a
+        # repeated denial or DATA_ACTIVATE RPC.
+        calls_before = len(transport.activate_calls)
+        assert await gw.process_data_activations_once() == []
+        assert len(transport.activate_calls) == calls_before
+        current = gw.job_store.load_record(job_id)
+        assert current.data_activated_at is not None
+        stored = gw._data_access().stored_activation_decision(job_id)
+        assert stored is not None
+        assert stored.allowed is True
+        assert stored.nonce == "ready-generation-nonce-1"
+
+        # A Slurm requeue after READY with a fresh nonce and the same frozen
+        # generation is activated.
+        transport.pending_activation = {
+            **first_request,
+            "nonce": "ready-generation-nonce-2",
+            "requested_at": time.time() + 1.0,
+        }
+        requeued = await gw.process_data_activations_once()
+        assert requeued and requeued[0]["outcome"] == "activated"
+        assert len(transport.activate_calls) == calls_before + 1
+        reactivated = transport.activate_calls[-1]
+        assert reactivated.allowed is True
+        assert reactivated.nonce == "ready-generation-nonce-2"
+        assert reactivated.deployment_generation == frozen_generation
+        assert gw.job_store.load_record(job_id).data_activated_at is not None
+
+        # A request carrying a genuinely different generation is still denied,
+        # even when it matches the live connection-fencing generation.
+        transport.pending_activation = {
+            **first_request,
+            "deployment_generation": frozen_generation + 1,
+            "nonce": "ready-generation-nonce-3",
+            "requested_at": time.time() + 2.0,
+        }
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert denied[0]["reason_code"] == "data_access_denied"
+        assert transport.activate_calls[-1].allowed is False
+        assert transport.activate_calls[-1].nonce == (
+            "ready-generation-nonce-3"
+        )
+        assert gw.job_store.load_record(job_id).data_activated_at is None
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_activation_restart_window_clears_stale_marker_for_new_decision(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:
