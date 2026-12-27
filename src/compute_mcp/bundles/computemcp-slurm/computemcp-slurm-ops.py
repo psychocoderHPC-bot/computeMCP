@@ -3989,10 +3989,44 @@ def _v2_path_contains(ancestor, path):
     return candidate == base or candidate.startswith(base + "/")
 
 
+def _v2_symbolic_parts_may_overlap(symbolic_parts, absolute_parts):
+    if not symbolic_parts:
+        return True
+    sym_len = len(symbolic_parts)
+    abs_len = len(absolute_parts)
+    for start in range(0, abs_len - sym_len + 1):
+        if absolute_parts[start : start + sym_len] == symbolic_parts:
+            return True
+    for start in range(0, abs_len):
+        suffix = absolute_parts[start:]
+        if (
+            suffix
+            and len(suffix) <= sym_len
+            and symbolic_parts[: len(suffix)] == suffix
+        ):
+            return True
+    return False
+
+
 def _v2_paths_overlap(first, second):
-    return _v2_path_contains(first, second) or _v2_path_contains(
+    if _v2_path_contains(first, second) or _v2_path_contains(
         second, first
-    )
+    ):
+        return True
+    a = _v2_compare_path(first)
+    b = _v2_compare_path(second)
+    a_symbolic = a == "$HOME" or a.startswith("$HOME/")
+    b_symbolic = b == "$HOME" or b.startswith("$HOME/")
+    if a_symbolic == b_symbolic:
+        return False
+    symbolic, absolute = (a, b) if a_symbolic else (b, a)
+    if absolute == "/":
+        return True
+    if symbolic == "$HOME":
+        return True
+    symbolic_parts = tuple(symbolic[len("$HOME/") :].split("/"))
+    absolute_parts = tuple(absolute.split("/")[1:])
+    return _v2_symbolic_parts_may_overlap(symbolic_parts, absolute_parts)
 
 
 def _validate_v2_settings(settings):
