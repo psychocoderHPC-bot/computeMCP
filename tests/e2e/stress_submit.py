@@ -56,6 +56,14 @@ def build_fake_slurm(root: Path) -> dict[str, str]:
     return env
 
 
+def _slurm_job_id_from(record) -> str:
+    """Resolve the scheduler id from a ``JobRecord`` or a plain id."""
+    identifier = getattr(record, "slurm_job_id", record)
+    if identifier is None:
+        raise jobcore.SchedulerRejected("record has no scheduler job id")
+    return str(identifier)
+
+
 class FakeSlurmScheduler:
     def __init__(self, env: dict[str, str]) -> None:
         self.env = env
@@ -87,15 +95,16 @@ class FakeSlurmScheduler:
         line = (proc.stdout or "").strip().splitlines()[-1]
         return line
 
-    async def query(self, slurm_job_id):
+    async def query(self, record):
+        slurm_job_id = _slurm_job_id_from(record)
         proc = await self._run(
             ["squeue", "--noheader", "--format=%T", "--jobs", slurm_job_id]
         )
         text = (proc.stdout or "").strip()
         return text.splitlines()[0].strip() if text else None
 
-    async def cancel(self, slurm_job_id):
-        await self._run(["scancel", slurm_job_id])
+    async def cancel(self, record):
+        await self._run(["scancel", _slurm_job_id_from(record)])
 
 
 def count_commands(log_path: Path) -> dict[str, int]:
