@@ -392,6 +392,16 @@ def _scan_ssh_config_file(
                     state["user"] = arguments[0]
                     state["user_set"] = True
                 if directive == "user":
+                    # Never let an uncertain Match exec block make the
+                    # implicit OpenSSH local-account default look explicitly
+                    # configured: a conditional User only counts when it
+                    # matches the user ssh -G resolved.
+                    if (
+                        active_uncertain
+                        and expected is not None
+                        and arguments[0] != expected
+                    ):
+                        continue
                     return True
             elif keyword == directive and arguments:
                 if expected is not None and arguments[0] != expected:
@@ -454,9 +464,11 @@ def _ssh_config_sets_directive(
     return False
 
 
-def _ssh_config_sets_user(alias: str, ssh: SSHConfig) -> bool:
+def _ssh_config_sets_user(
+    alias: str, ssh: SSHConfig, expected: str | None = None
+) -> bool:
     """Whether the effective SSH config explicitly sets ``User`` for alias."""
-    return _ssh_config_sets_directive(alias, ssh, "user")
+    return _ssh_config_sets_directive(alias, ssh, "user", expected=expected)
 
 
 def _ssh_config_sets_identity_agent(
@@ -650,11 +662,11 @@ async def _resolve_route(
     # local account is already explicit without reading the config files.
     if user is not None and _user_override is None:
         if ssh.config is not None:
-            explicit_user = _ssh_config_sets_user(alias, ssh)
+            explicit_user = _ssh_config_sets_user(alias, ssh, user)
         else:
             explicit_user = user != _default_ssh_user()
             if not explicit_user:
-                explicit_user = _ssh_config_sets_user(alias, ssh)
+                explicit_user = _ssh_config_sets_user(alias, ssh, user)
         if not explicit_user:
             user = None
 

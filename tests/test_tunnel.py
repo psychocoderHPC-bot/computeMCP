@@ -757,6 +757,74 @@ async def test_resolve_route_match_exec_preserves_explicit_user(
     assert info["user"] == "gateway"
 
 
+@pytest.mark.parametrize(
+    ("config_text", "resolved_user", "expected_user", "dialed_user"),
+    [
+        pytest.param(
+            'Match exec "false"\n  User bob\n',
+            "gateway",
+            None,
+            "alice",
+            id="exec-uncertain-different-user-uses-fallback",
+        ),
+        pytest.param(
+            "Match exec true\n  User bob\n",
+            "bob",
+            "bob",
+            "bob",
+            id="exec-uncertain-matching-user-unchanged",
+        ),
+        pytest.param(
+            "Host login\n  User bob\n",
+            "bob",
+            "bob",
+            "bob",
+            id="unconditional-user-unchanged",
+        ),
+    ],
+)
+async def test_resolve_route_user_explicitness_with_match_exec(
+    tmp_path,
+    monkeypatch,
+    config_text,
+    resolved_user,
+    expected_user,
+    dialed_user,
+):
+    from compute_mcp import tunnel as tunnel_module
+
+    config = tmp_path / "ssh_config"
+    config.write_text(config_text)
+    ssh = SSHConfig(config=str(config))
+
+    async def fake_ssh_g(alias, ssh):
+        return _g_output(hostname="login.example", user=resolved_user)
+
+    seen = {}
+
+    async def fake_dial_route(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "_ssh_g", fake_ssh_g)
+    monkeypatch.setattr(tunnel_module, "_default_ssh_user", lambda: "gateway")
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial_route)
+
+    info = await tunnel_module._resolve_route("login", ssh)
+    assert info["user"] == expected_user
+    await tunnel_module._dial_hop(
+        info,
+        tunnel=None,
+        client_keys=[],
+        prompter=None,
+        pin=None,
+        ssh=ssh,
+        name="login",
+        fallback_user="alice",
+    )
+    assert seen["username"] == dialed_user
+
+
 async def test_resolve_route_nested_include_and_cycle(tmp_path, monkeypatch):
     from compute_mcp import tunnel as tunnel_module
 
