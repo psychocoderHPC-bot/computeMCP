@@ -949,10 +949,10 @@ async def test_alias_only_accounting_active_terminal_and_acl_boundaries(
     assert direct_page.unavailable is False
     assert direct_page.rows[0]["managed_job_id"] == direct_rec.job_id
 
-    # Foreign clients with direct queue and/or admin access cannot inspect
-    # the preset owner's record; absent and forbidden look identical.
+    # Foreign non-admin clients with direct queue access cannot inspect the
+    # preset owner's record; absent and forbidden look identical.
     calls_before = len(transport.calls)
-    for principal in ("A", "B", "ADMIN"):
+    for principal in ("A", "B"):
         with pytest.raises(PolicyError) as denied:
             await env.service.inspect(
                 snapshot,
@@ -975,6 +975,19 @@ async def test_alias_only_accounting_active_terminal_and_acl_boundaries(
     assert absent.value.code == "not_found"
     assert denied.value.safe_message == absent.value.safe_message
     assert len(transport.calls) == calls_before
+
+    # A configured admin=true client is privileged for cross-client job
+    # inspection, including preset-owned schema-4 records.
+    admin_page = await env.service.inspect(
+        snapshot,
+        "ADMIN",
+        "site",
+        "accounting",
+        job_id=active_rec.job_id,
+        now=now,
+    )
+    assert admin_page.unavailable is False
+    assert admin_page.rows[0]["managed_job_id"] == active_rec.job_id
 
     # Revoking the preset grant hides accounting and diagnose for the same
     # persisted schema-4 job; stored ownership alone is not an inspection

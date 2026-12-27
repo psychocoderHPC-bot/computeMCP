@@ -3025,6 +3025,85 @@ async def test_reserved_operator_inspection_shortcut_requires_explicit_admin(
         assert denied.value.code == "not_found"
 
 
+async def test_configured_admin_client_inspects_foreign_private_job(tmp_path):
+    raw = base_v2_raw()
+    raw["clients"]["admin"] = {
+        "token": "tok-admin",
+        "admin": True,
+        "access": {"rosi": {"max-jobs": 1}},
+    }
+    snap = snapshot_for(raw)
+    assert snap.config.clients["admin"].admin is True
+    rec_foreign = make_job_record(
+        "alpaka",
+        request_id="admin-foreign",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="620",
+    )
+    store = MemoryStore([rec_foreign])
+    row = managed_job(rec_foreign, scheduler_id="620", state="RUNNING")
+    acct_row = managed_accounting(rec_foreign, scheduler_id="620")
+
+    def handler(target, request):
+        if request.kind == "jobs" and request.filters.scheduler_id is None:
+            return result([row])
+        if request.kind == "accounting":
+            return result([acct_row])
+        return result([row])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    admin_jobs = await env.service.inspect(
+        env.snapshot, "admin", "rosi", "jobs", now=clock.now()
+    )
+    assert [r["managed_job_id"] for r in admin_jobs.rows] == [
+        rec_foreign.job_id
+    ]
+    admin_acct = await env.service.inspect(
+        env.snapshot,
+        "admin",
+        "rosi",
+        "accounting",
+        job_id=rec_foreign.job_id,
+        now=clock.now(),
+    )
+    assert admin_acct.rows[0]["managed_job_id"] == rec_foreign.job_id
+    admin_diag = await env.service.inspect(
+        env.snapshot,
+        "admin",
+        "rosi",
+        "diagnose",
+        job_id=rec_foreign.job_id,
+        now=clock.now(),
+    )
+    assert admin_diag.rows[0]["state"] == "RUNNING"
+
+    # Non-admin isolation is unchanged.
+    denied_jobs = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "jobs", now=clock.now()
+    )
+    assert denied_jobs.rows == ()
+    calls = len(transport.calls)
+    for operation in ("accounting", "diagnose"):
+        with pytest.raises(PolicyError) as denied:
+            await env.service.inspect(
+                env.snapshot,
+                "restricted",
+                "rosi",
+                operation,
+                job_id=rec_foreign.job_id,
+                now=clock.now(),
+            )
+        assert denied.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+
 async def test_inspect_kinds_advertised_by_manifest_are_enforced(tmp_path):
     class CapsTransport(StubTransport):
         def __init__(self, caps):
