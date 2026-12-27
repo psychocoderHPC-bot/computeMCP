@@ -4745,7 +4745,7 @@ async def test_rejected_authenticated_cas_is_a_failed_job_dial(
         record = _ready_managed_record(store, job_id, generation=1)
 
         def bump_generation(current):
-            current.generation = record.generation + 1
+            current.generation += 1
             return current
 
         def mark_terminal(current):
@@ -4753,15 +4753,6 @@ async def test_rejected_authenticated_cas_is_a_failed_job_dial(
             current.container_endpoint = None
             current.relay_endpoint = None
             return current
-
-        if mutation == "stale_generation":
-            store.mutate_record(
-                job_id, expected_revision=None, mutate=bump_generation
-            )
-        else:
-            store.mutate_record(
-                job_id, expected_revision=None, mutate=mark_terminal
-            )
 
         dialed = []
 
@@ -4779,6 +4770,14 @@ async def test_rejected_authenticated_cas_is_a_failed_job_dial(
                 return None
 
         async def fake_job_connection(*args, **kwargs):
+            if mutation == "stale_generation":
+                store.mutate_record(
+                    job_id, expected_revision=None, mutate=bump_generation
+                )
+            else:
+                store.mutate_record(
+                    job_id, expected_revision=None, mutate=mark_terminal
+                )
             conn = _Conn()
             dialed.append(conn)
             return conn
