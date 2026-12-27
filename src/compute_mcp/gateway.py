@@ -14051,7 +14051,7 @@ class Gateway:
             if session_job is not None:
                 try:
                     record = self._authorized_job(client, session_job)
-                except web.HTTPNotFound:
+                except (web.HTTPNotFound, DataAccessError):
                     continue
                 if record.target != session_target:
                     continue

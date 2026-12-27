@@ -1499,6 +1499,82 @@ async def test_shared_audience_intersection_reuse_conflict_and_guards(tmp_path):
         await close_gateway(gw, client)
 
 
+async def test_session_list_hides_shared_job_session_after_data_access_invalidates(
+    tmp_path,
+):
+    from compute_mcp.ssh_backend import ManagedSession
+
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grants = {}
+        for name in ("alice", "bob", "carol"):
+            grants[name] = await admin_grant(
+                transport,
+                client,
+                for_client=name,
+                path="/shared/session-list",
+                access="ro",
+            )
+        handle = grants["alice"]["handle"]
+        start = await client.post(
+            "/v1/targets/site/shared",
+            headers=auth("tok-alice"),
+            json={"environment": "dev", "data_handles": [handle]},
+        )
+        assert start.status == 200, await start.text()
+        shared_job_id = (await start.json())["job_id"]
+        private = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "visible-session-job",
+            },
+        )
+        assert private.status == 200, await private.text()
+        visible_job_id = (await private.json())["job_id"]
+
+        revoke = await client.post(
+            f"/v1/data/grants/{grants['carol']['grant_id']}/revoke",
+            headers=auth("tok-carol"),
+            json={"reason": "left"},
+        )
+        assert revoke.status == 200, await revoke.text()
+
+        # Simulate PTY sessions left behind after the shared-job data
+        # eligibility changed; the private-job session stays visible.
+        for session_id, job_id in (
+            ("visible-session", visible_job_id),
+            ("hidden-session", shared_job_id),
+        ):
+            gw.sessions._sessions[session_id] = ManagedSession(
+                id=session_id,
+                client_id="alice",
+                target="site",
+                process=object(),
+                created_at=0.0,
+                last_activity=0.0,
+                job_id=job_id,
+            )
+
+        listed = await client.get("/v1/sessions", headers=auth("tok-alice"))
+        assert listed.status == 200, await listed.text()
+        sessions = (await listed.json())["sessions"]
+        assert [item["session_id"] for item in sessions] == [
+            "visible-session"
+        ]
+
+        # Single-session endpoints still report the data-access conflict.
+        single = await client.get(
+            "/v1/sessions/hidden-session", headers=auth("tok-alice")
+        )
+        assert single.status == 409, await single.text()
+        assert (await single.json())["code"] == "shared_data_access_conflict"
+    finally:
+        await close_gateway(gw, client)
+
+
 # ---------------------------------------------------------------------------
 # Revocation effects and startup activation coordinator
 # ---------------------------------------------------------------------------
