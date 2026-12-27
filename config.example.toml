@@ -450,7 +450,8 @@ max-jobs = 1
 # [clients.example-ci]
 # label = "Example CI"
 # token = "REPLACE_WITH_EXAMPLE_TOKEN"  # inline token; hashed on load
-# token_hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111"  # synthetic fixture hash
+# # Alternative credential: token_hash takes precedence over token, so remove token before using it.
+# # token_hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111"  # synthetic fixture hash
 #
 # [clients.example-ci.access.rosi]
 # max-jobs = 2

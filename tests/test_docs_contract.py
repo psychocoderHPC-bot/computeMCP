@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from compute_mcp.auth import hash_token
 from compute_mcp.config import ConfigError, load_config
 from compute_mcp.control import build_parser as build_control_parser
 from compute_mcp.slurm_cli import build_shim_parser
@@ -252,6 +253,52 @@ def test_manual_connect_recovery_example_targets_route_host_recovery():
     provisioning = (REPO / "docs" / "provisioning.md").read_text(encoding="utf-8")
     assert "manual-connect-recovery.toml" in provisioning
     assert "srun --jobid" in provisioning
+
+
+def _uncomment_example_ci_block(text: str) -> str:
+    lines = text.splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if line.strip() == "# [clients.example-ci]"
+    )
+    end = next(
+        i
+        for i, line in enumerate(lines)
+        if line.strip()
+        == "# Explicit operator identity: admin is a strict boolean in both schemas. Set"
+    )
+    out = lines[:]
+    for index in range(start, end):
+        line = lines[index]
+        if line == "#":
+            out[index] = ""
+            continue
+        if not line.startswith("# "):
+            continue
+        candidate = line[2:]
+        try:
+            tomllib.loads(candidate)
+        except tomllib.TOMLDecodeError:
+            continue
+        out[index] = candidate
+    return "\n".join(out) + "\n"
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ("config.example.toml", "examples/config-v2.example.toml"),
+)
+def test_example_ci_snippet_uses_single_token_credential(tmp_path, rel):
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\nalpaka = "synthetic-example-alpaka"\n'
+        'restricted = "synthetic-example-restricted"\n'
+    )
+    candidate = tmp_path / "config.toml"
+    candidate.write_text(_uncomment_example_ci_block((REPO / rel).read_text()))
+    cfg = load_config(candidate, token_file=str(tokens))
+    assert cfg.clients["example-ci"].token_sha256 == hash_token(
+        "REPLACE_WITH_EXAMPLE_TOKEN"
+    )
 
 
 def test_documented_complete_policy_example_loads_with_real_loader(tmp_path):
