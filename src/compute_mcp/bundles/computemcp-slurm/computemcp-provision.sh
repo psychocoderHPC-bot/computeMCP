@@ -555,9 +555,9 @@ if contains(state_dir, storage_root):
     fail("state dir overlaps the storage-root path")
 if build_location not in ("login", "compute"):
     fail("invalid build location")
-if runtime not in ("apptainer", "docker"):
+if runtime not in ("apptainer", "docker", "podman"):
     fail("invalid container runtime")
-if root_mode == "clean" and runtime == "docker":
+if root_mode == "clean" and runtime != "apptainer":
     fail("clean root mode requires Apptainer")
 BUILD_REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 build_fields = (build_revision, build_setup_digest, build_helper_revision)
@@ -1115,9 +1115,9 @@ if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit
         exit 2
     fi
 fi
-if [ "$RUNTIME" = podman ] && [ "$HAVE_SLURM" = 1 ] &&
+if [ "$RUNTIME" = podman ] && [ "$HAVE_SLURM" = 1 ] && [ "$V2_ENV" != 1 ] &&
     { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ]; }; then
-    echo 'Podman serves non-Slurm hosts only, and this host has sbatch and srun; use Apptainer or Docker.' >&2
+    echo 'This host has sbatch and srun: Podman needs a Slurm target with a queue environment here.' >&2
     exit 2
 fi
 
@@ -1955,7 +1955,7 @@ ensure_container() {
         bash "$CONTAINER_SCRIPT" configure
         return 0
     fi
-    if [ "$RUNTIME" = docker ] && [ "$DEFER_DOCKER_CONTAINER" = 1 ]; then
+    if [ "$RUNTIME" != apptainer ] && [ "$DEFER_DOCKER_CONTAINER" = 1 ]; then
         if container_missing; then
             echo "Docker image missing; building it on the login node; container creation is deferred to the compute node after the data activation gate." >&2
             COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" prepare-run

@@ -363,7 +363,7 @@ def container_runtime_capabilities(runtime: str) -> ContainerRuntimeCapabilities
             "runtime": "podman",
             "root_modes": ("fakeroot",),
             "root_mode_flag": None,
-            "build_locations": ("login",),
+            "build_locations": ("login", "compute"),
             "nvidia_gpu_args": (
                 "--device",
                 "nvidia.com/gpu=all",

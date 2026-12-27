@@ -1589,7 +1589,7 @@ def _fake_headless_bundle(tmp_path):
     container.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "printf '%s\\n' \"$1\" >> \"$FAKE_CONTAINER_LOG\"\n"
+        "printf '%s %s\\n' \"$1\" \"${DBUS_SESSION_BUS_ADDRESS-}\" >> \"$FAKE_CONTAINER_LOG\"\n"
         "case \"$1\" in\n"
         "  prepare-run) exit 0 ;;\n"
         "  run) exit 0 ;;\n"
@@ -1631,7 +1631,8 @@ def _fake_headless_bundle(tmp_path):
     return env, state, log
 
 
-def test_job_sh_headless_docker_skips_writable_sandbox_lock(tmp_path):
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_job_sh_headless_docker_skips_writable_sandbox_lock(tmp_path, runtime):
     import fcntl
     import os
     import subprocess
@@ -1645,6 +1646,7 @@ def test_job_sh_headless_docker_skips_writable_sandbox_lock(tmp_path):
     try:
         env.update(
             {
+                "COMPUTEMCP_CONTAINER_RUNTIME": runtime,
                 "COMPUTEMCP_DEPLOYMENT_ID": "dep-test",
                 "COMPUTEMCP_ROOT_MODE": "fakeroot",
                 "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
@@ -1658,7 +1660,10 @@ def test_job_sh_headless_docker_skips_writable_sandbox_lock(tmp_path):
             timeout=30,
         )
         assert result.returncode == 0, result.stderr
-        assert log.exists()
+        # Podman must not reach the user session, or it leaves the job's cgroup.
+        bus = {"docker": "", "podman": "unix:path=/nonexistent"}[runtime]
+        calls = log.read_text(encoding="utf-8").splitlines()
+        assert calls and all(call.split(" ")[1] == bus for call in calls)
         result_payload = json.loads(
             (state / "result.json").read_text(encoding="utf-8")
         )

@@ -843,11 +843,11 @@ case "$RUNTIME" in
     "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker or podman.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
-# Rootless Podman needs its own ID mapping and SELinux labels for every mount;
-# only the home of a plain host's container has them.
-if [ "$RUNTIME" = podman ] && { [ "$V2_ENV" = 1 ] || [ "$ACTION" = run ] ||
+# Without a queue environment only the home of a Podman container gets an
+# SELinux label, so other mounts would not be accessible.
+if [ "$RUNTIME" = podman ] && [ "$V2_ENV" != 1 ] && { [ "$ACTION" = run ] ||
     [ -n "$RUN_MODE$WORKSPACE_DIR${COMPUTEMCP_DATA_PLAN_FILE:-}" ]; }; then
-    echo 'Podman serves non-Slurm hosts only: queue environments, headless runs, job workspaces and data mounts need Apptainer or Docker.' >&2
+    echo 'Podman runs headless jobs, job workspaces and data mounts only in a Slurm queue environment.' >&2
     exit 2
 fi
 EFFECTIVE_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
@@ -1076,9 +1076,9 @@ if contains(state_dir, storage_root):
     fail("state dir overlaps the storage-root path")
 if build_location not in ("login", "compute"):
     fail("invalid build location")
-if runtime not in ("apptainer", "docker"):
+if runtime not in ("apptainer", "docker", "podman"):
     fail("invalid container runtime")
-if root_mode == "clean" and runtime == "docker":
+if root_mode == "clean" and runtime != "apptainer":
     fail("clean root mode requires Apptainer")
 PYLAYOUT
     if [ "$ROOT_MODE" = clean ]; then
@@ -2410,10 +2410,12 @@ done
     if [ "$KIND" = docker ]; then
         if command -v timeout >/dev/null 2>&1; then
             OUTPUT="$(timeout "$TIMEOUT" "${DOCKER_CMD[@]}" run --rm --network none \
+                ${PODMAN_ARGS[@]+"${PODMAN_ARGS[@]}"} \
                 --entrypoint /bin/sh "$IMAGE" -c "$INSPECT_SCRIPT" \
                 computemcp-inspect "${DATA_MOUNT_PATHS[@]}")" || RC=$?
         else
             OUTPUT="$("${DOCKER_CMD[@]}" run --rm --network none \
+                ${PODMAN_ARGS[@]+"${PODMAN_ARGS[@]}"} \
                 --entrypoint /bin/sh "$IMAGE" -c "$INSPECT_SCRIPT" \
                 computemcp-inspect "${DATA_MOUNT_PATHS[@]}")" || RC=$?
         fi
@@ -2515,7 +2517,7 @@ for destination in destinations:
 PYDATASURFACE
         return 0
     fi
-    if [ "${RUNTIME:-}" = docker ]; then
+    if [ "${RUNTIME:-}" = docker ] || [ "${RUNTIME:-}" = podman ]; then
         if "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
             inspect_data_destinations_with_runtime docker "$DOCKER_IMAGE"
         fi
@@ -5161,7 +5163,14 @@ docker_run() {
     chmod 755 "$ENTRYPOINT_FILE" "$WRAPPER_FILE"
     local ARGS=(run --rm --name "$NAME" --cidfile "$STATE/headless.cid")
     ARGS+=(--label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM")
-    ARGS+=(--workdir "$RUN_CWD")
+    ARGS+=(${PODMAN_ARGS[@]+"${PODMAN_ARGS[@]}"})
+    if [ "$RUNTIME" = podman ]; then
+        # The runtime enters it as the container's root, which a private home on
+        # a network file system refuses.  The headless wrapper enters RUN_CWD.
+        ARGS+=(--workdir /)
+    else
+        ARGS+=(--workdir "$RUN_CWD")
+    fi
     ARGS+=(--mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER")
     ARGS+=(--mount "type=bind,src=$ENTRYPOINT_FILE,dst=/usr/local/bin/computemcp-entrypoint,readonly")
     ARGS+=(--mount "type=bind,src=$WRAPPER_FILE,dst=/usr/local/bin/computemcp-headless-exec,readonly")
@@ -5206,9 +5215,9 @@ docker_run() {
     local DEVICE GID
     local -A DEVICE_GROUPS=()
     if has_vendor nvidia; then
-        ARGS+=(--gpus all)
+        ARGS+=("${NVIDIA_ARGS[@]}")
         for DEVICE in /dev/nvidia*; do
-            [ -c "$DEVICE" ] || continue
+            [ "$RUNTIME" = docker ] && [ -c "$DEVICE" ] || continue
             DEVICE_GROUPS["$(stat -c %g "$DEVICE")"]=1
         done
     fi
@@ -5504,6 +5513,29 @@ apptainer_fingerprint() {
 # Docker and Podman runtime
 # ---------------------------------------------------------------------------
 DOCKER_CMD=("$RUNTIME")
+NVIDIA_ARGS=(--gpus all)
+PODMAN_ARGS=()
+if [ "$RUNTIME" = podman ]; then
+    # CDI injects the devices; "void" turns the older NVIDIA hook off.
+    # SELinux would deny the container access to the injected devices.
+    NVIDIA_ARGS=(--device nvidia.com/gpu=all --security-opt label=disable
+        --env NVIDIA_VISIBLE_DEVICES=void)
+    # keep-id preserves the ownership of the home on the host.  It also makes
+    # the host account the default user, so the entrypoint asks for root:
+    # sudo and visudo refuse files that root does not own.  The entrypoint
+    # creates the login account itself and refuses a UID that is taken, so
+    # Podman writes a comment to /etc/passwd instead of the host account
+    # (``podman create`` has --passwd=false only since version 6.2).
+    PODMAN_ARGS=(--userns keep-id --user root --passwd-entry '#')
+    if [ "$V2_ENV" = 1 ]; then
+        # The container of a Slurm job stays in the cgroup of the job: the
+        # allocation limits it, and Slurm ends it with the job.  Jobs share
+        # mounts, so these cannot get a private SELinux label.
+        PODMAN_ARGS+=(--cgroups disabled --security-opt label=disable)
+        CONTAINER_CPUS=0
+        CONTAINER_MEMORY_MIB=0
+    fi
+fi
 
 docker_headless_wrapper_content() {
     cat <<'WRAPPER'
@@ -5661,11 +5693,16 @@ if ! getent group "$AGENT_GID" >/dev/null; then
         exit 1
     fi
 fi
+# With a new UID or GID usermod also changes the files in the home, where the
+# root of a rootless container has no rights on a network file system.
+no_home() { usermod --home /nonexistent "$1"; }
 if [ "$USER_EXISTS" = 1 ]; then
+    no_home "$SSH_USER"
     if [ "$CURRENT_UID" != "$AGENT_UID" ]; then
         usermod --uid "$AGENT_UID" "$SSH_USER"
     fi
 elif [ -n "$EXISTING" ]; then
+    no_home "$EXISTING"
     usermod --login "$SSH_USER" "$EXISTING"
 else
     useradd --uid "$AGENT_UID" --gid "$AGENT_GID" --no-create-home \
@@ -5674,8 +5711,8 @@ fi
 [ "$(id -u "$SSH_USER")" = "$AGENT_UID" ] || {
     echo "Container account '$SSH_USER' does not have UID $AGENT_UID; refusing to change ownership." >&2; exit 1;
 }
-if ! usermod --gid "$AGENT_GID" --home "$CONTAINER_HOME" \
-    --shell /usr/local/bin/computemcp-shell --password '*' "$SSH_USER"; then
+if ! usermod --gid "$AGENT_GID" --shell /usr/local/bin/computemcp-shell \
+    --password '*' "$SSH_USER" || ! usermod --home "$CONTAINER_HOME" "$SSH_USER"; then
     echo "Cannot assign GID $AGENT_GID to container account '$SSH_USER'; refusing to change ownership." >&2
     exit 1
 fi
@@ -5717,42 +5754,47 @@ printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$SSH_USER" > /etc/sudoers.d/computemcp
 chmod 440 /etc/sudoers.d/computemcp
 visudo -c
 ldconfig
+run_as_user() {
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$SSH_USER" -- "$@"
+        return $?
+    fi
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid "$AGENT_UID" --regid "$AGENT_GID" --init-groups -- "$@"
+        return $?
+    fi
+    echo 'No privilege-drop tool available.' >&2
+    return 1
+}
 if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" = 1 ]; then
-    cd "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}"
-    run_as_user() {
-        local -a CMD=()
-        if [ -n "${COMPUTEMCP_RUN_ENV_FILE:-}" ]; then
-            CMD=(/usr/local/bin/computemcp-headless-exec "$COMPUTEMCP_RUN_ENV_FILE" "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}" "$@")
-        else
-            CMD=("$@")
-        fi
-        if command -v runuser >/dev/null 2>&1; then
-            runuser -u "$SSH_USER" -- "${CMD[@]}"
-            return $?
-        fi
-        if command -v setpriv >/dev/null 2>&1; then
-            setpriv --reuid "$AGENT_UID" --regid "$AGENT_GID" --init-groups -- "${CMD[@]}"
-            return $?
-        fi
-        echo 'No privilege-drop tool available for headless Docker command.' >&2
-        return 1
-    }
-    run_as_user "$@"
+    if [ -n "${COMPUTEMCP_RUN_ENV_FILE:-}" ]; then
+        run_as_user /usr/local/bin/computemcp-headless-exec \
+            "$COMPUTEMCP_RUN_ENV_FILE" "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}" "$@"
+    else
+        cd "${COMPUTEMCP_RUN_CWD:-/home/$SSH_USER}"
+        run_as_user "$@"
+    fi
     exit $?
 fi
 
-test -s "$CONTAINER_HOME/.ssh/authorized_keys"
-chmod 700 "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh"
-chmod 600 "$CONTAINER_HOME/.ssh/authorized_keys"
+# The root of a rootless container is a foreign account for a network file
+# system, which keeps it out of the private home.  Act as the owner there.
+in_home() {
+    if [ -s "$CONTAINER_HOME/.ssh/authorized_keys" ]; then "$@"; else run_as_user "$@"; fi
+}
+in_home test -s "$CONTAINER_HOME/.ssh/authorized_keys"
+in_home chmod 700 "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh"
+in_home chmod 600 "$CONTAINER_HOME/.ssh/authorized_keys"
 # Only change the mount root/key ownership, never recursively change user files.
-chown "$AGENT_UID:$AGENT_GID" "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh" \
+in_home chown "$AGENT_UID:$AGENT_GID" "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh" \
     "$CONTAINER_HOME/.ssh/authorized_keys"
 mkdir -p /run/sshd
 HOST_KEY=/etc/ssh/ssh_host_ed25519_key
-if [ -n "${COMPUTEMCP_DOCKER_HOST_KEY:-}" ] && [ -s "$COMPUTEMCP_DOCKER_HOST_KEY" ]; then
+if [ -n "${COMPUTEMCP_DOCKER_HOST_KEY:-}" ] && run_as_user test -s "$COMPUTEMCP_DOCKER_HOST_KEY"; then
     # Stage a root-owned 0600 copy for sshd; the mounted host identity stays
-    # read-only and is owned by the outer target account.
-    install -m 600 -o root -g root "$COMPUTEMCP_DOCKER_HOST_KEY" "$HOST_KEY"
+    # read-only and is owned by the outer target account, which reads it.
+    run_as_user cat "$COMPUTEMCP_DOCKER_HOST_KEY" |
+        install -m 600 -o root -g root /dev/stdin "$HOST_KEY"
 else
     ssh-keygen -A
 fi
@@ -6048,7 +6090,7 @@ docker_create_container() {
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
     AGENT_GID="$(stat -c %g "$HOST_HOME")"
     printf 'Container home will use %s (uid:gid %s:%s)\n' "$HOST_HOME" "$AGENT_UID" "$AGENT_GID" >&2
-    [ "$RUNTIME" = docker ] || RELABEL=",relabel=private"
+    [ "$RUNTIME" = docker ] || [ "$V2_ENV" = 1 ] || RELABEL=",relabel=private"
     ARGS=(--name "$NAME" --restart "$DOCKER_RESTART"
         --label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM"
         --publish "127.0.0.1::$CONTAINER_PORT"
@@ -6081,26 +6123,11 @@ docker_create_container() {
     [ -z "$CONTAINER_MEMORY_SWAP_MIB" ] || ARGS+=(--memory-swap "${CONTAINER_MEMORY_SWAP_MIB}m")
     [ -z "$CONTAINER_SHM_SIZE_MIB" ] || ARGS+=(--shm-size "${CONTAINER_SHM_SIZE_MIB}m")
     [ -z "$CONTAINER_OOM_SCORE_ADJ" ] || ARGS+=(--oom-score-adj "$CONTAINER_OOM_SCORE_ADJ")
-    if [ "$RUNTIME" = podman ]; then
-        # keep-id preserves the ownership of the home on the host.  It also makes
-        # the host account the default user, so the entrypoint asks for root:
-        # sudo and visudo refuse files that root does not own.  The entrypoint
-        # creates the login account itself and refuses a UID that is taken, so
-        # Podman writes a comment to /etc/passwd instead of the host account
-        # (``podman create`` has --passwd=false only since version 6.2).
-        ARGS+=(--userns keep-id --user root --passwd-entry '#')
-    fi
+    ARGS+=(${PODMAN_ARGS[@]+"${PODMAN_ARGS[@]}"})
     local DEVICE GID
     local -A DEVICE_GROUPS=()
     if has_vendor nvidia; then
-        if [ "$RUNTIME" = podman ]; then
-            # CDI injects the devices; "void" turns the older NVIDIA hook off.
-            # SELinux would deny the container access to the injected devices.
-            ARGS+=(--device nvidia.com/gpu=all --security-opt label=disable
-                --env NVIDIA_VISIBLE_DEVICES=void)
-        else
-            ARGS+=(--gpus all)
-        fi
+        ARGS+=("${NVIDIA_ARGS[@]}")
         for DEVICE in /dev/nvidia*; do
             [ "$RUNTIME" = docker ] && [ -c "$DEVICE" ] || continue
             DEVICE_GROUPS["$(stat -c %g "$DEVICE")"]=1

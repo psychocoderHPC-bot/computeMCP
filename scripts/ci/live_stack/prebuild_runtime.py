@@ -6,7 +6,7 @@
 
 The managed queue environment pins its container SSH host key before any job
 is admitted.  Apptainer builds the shared environment generation and derives
-the fingerprint from the protected Dropbear identity key; Docker persists an
+the fingerprint from the protected Dropbear identity key; Docker and Podman persist an
 ed25519 OpenSSH host key in the same protected per-generation identity
 directory, which job containers bind read-only into `/run/computemcp-identity`.
 """
@@ -307,7 +307,7 @@ def main() -> int:
 
     settings = _settings(args.config_file, args.public_key_file, args.bundle_source)
     runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME")
-    if runtime not in ("docker", "apptainer"):
+    if runtime not in ("docker", "podman", "apptainer"):
         raise SystemExit(f"unsupported container runtime: {runtime!r}")
     image_dir = Path(settings["COMPUTEMCP_IMAGE_DIR"])
     if args.dry_run:
@@ -320,7 +320,7 @@ def main() -> int:
             print(f"{key}={settings[key]}")
         return 0
 
-    if runtime == "docker":
+    if runtime != "apptainer":
         writable = settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR")
         print(
             _ensure_docker_host_key(

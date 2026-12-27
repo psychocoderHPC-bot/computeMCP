@@ -3697,7 +3697,9 @@ def render_target_block(
                 answers.container_runtime == "apptainer" or slurm_configured
             ):
                 continue
-            if key == "oom-score-adj" and answers.container_runtime != "podman":
+            if key == "oom-score-adj" and (
+                answers.container_runtime != "podman" or slurm_configured
+            ):
                 continue
             if key == "host-home":
                 value = f"$HOME/computemcp-homes/{answers.name}/home"
@@ -4914,9 +4916,8 @@ def collect_target(
     # These keys describe the cluster scheduler and affect only the plan.  The
     # question is asked only when a bundle is configured (a scheduler matters
     # only there), and the section itself is gated on the explicit answer so a
-    # plain Docker host gets no node/allocation/slurm block.  Podman serves
-    # non-Slurm targets only.
-    if answers.bundle and answers.container_runtime != "podman":
+    # plain Docker host gets no node/allocation/slurm block.
+    if answers.bundle:
         answers.use_slurm = wizard.confirm(
             "Is this target behind a Slurm scheduler?",
             default=False,

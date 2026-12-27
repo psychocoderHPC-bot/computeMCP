@@ -5118,9 +5118,9 @@ def _load_target_v2_canonical(
     container = common["container"]
     if container is not None:
         for key, unsupported in (
-            ("runtime = 'podman'", container.runtime == "podman"),
             ("shm-size", container.shm_size_mib is not None),
             ("memory-swap", container.memory_swap_mib is not None),
+            ("oom-score-adj", container.oom_score_adj is not None),
         ):
             if unsupported:
                 raise ConfigError(

@@ -4446,7 +4446,7 @@ def _verify_environment_manifest(settings, *, require_exists):
             return "deployment_mismatch"
         if actual != expected_hex:
             return "deployment_mismatch"
-    elif runtime != "docker":
+    elif runtime not in ("docker", "podman"):
         sandbox_dir = settings.get("COMPUTEMCP_SANDBOX_DIR", "")
         if os.path.islink(sandbox_dir) or not os.path.isdir(sandbox_dir):
             return "deployment_mismatch"
@@ -4904,7 +4904,11 @@ def _validate_managed_settings(
             raise RequestRejected("invalid_settings")
     if result["COMPUTEMCP_ROOT_MODE"] not in ("fakeroot", "clean"):
         raise RequestRejected("invalid_settings")
-    if result["COMPUTEMCP_CONTAINER_RUNTIME"] not in ("apptainer", "docker"):
+    if result["COMPUTEMCP_CONTAINER_RUNTIME"] not in (
+        "apptainer",
+        "docker",
+        "podman",
+    ):
         raise RequestRejected("invalid_settings")
     bundle_dir = _bundle_dir()
     if "COMPUTEMCP_BUNDLE_DIR" in result:

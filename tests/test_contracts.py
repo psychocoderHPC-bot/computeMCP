@@ -126,7 +126,7 @@ def test_container_runtime_capabilities_match_config_and_shell() -> None:
     podman_caps = container_runtime_capabilities("podman")
     assert podman_caps["runtime"] == "podman"
     assert podman_caps["root_modes"] == ("fakeroot",)
-    assert podman_caps["build_locations"] == ("login",)
+    assert podman_caps["build_locations"] == ("login", "compute")
     assert podman_caps["nvidia_gpu_args"][:2] == ("--device", "nvidia.com/gpu=all")
     assert podman_caps["amd_gpu_args"] == podman_caps["intel_gpu_args"] == ()
     assert podman_caps["requires_concrete_container_port"]

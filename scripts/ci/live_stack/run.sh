@@ -17,12 +17,12 @@ source "${SCRIPT_DIR}/pytest_capture.sh"
 RUNTIME="${1:-${COMPUTEMCP_LIVE_RUNTIME:-}}"
 HOST_KEY_MODE="${2:-${COMPUTEMCP_LIVE_HOST_KEY_MODE:-}}"
 case "$RUNTIME" in
-    docker|apptainer) ;;
-    *) die "usage: run.sh <docker|apptainer> <off|secured> (got '${RUNTIME:-}')" ;;
+    docker|podman|apptainer) ;;
+    *) die "usage: run.sh <docker|podman|apptainer> <off|secured> (got '${RUNTIME:-}')" ;;
 esac
 case "$HOST_KEY_MODE" in
     off|secured) ;;
-    *) die "usage: run.sh <docker|apptainer> <off|secured> (got host-key mode '${HOST_KEY_MODE:-}')" ;;
+    *) die "usage: run.sh <docker|podman|apptainer> <off|secured> (got host-key mode '${HOST_KEY_MODE:-}')" ;;
 esac
 
 [ -f "$LIVE_ENV_FILE" ] || die "live stack is not provisioned (missing ${LIVE_ENV_FILE})"
@@ -163,21 +163,23 @@ collect_diagnostics() {
         } > "${log_dir}/state/slurm-accounting.txt" 2>&1 || true
     fi
 
-    if [ "$RUNTIME" = "docker" ]; then
+    if [ "$RUNTIME" != "apptainer" ]; then
+        local container_cli=(sudo docker)
+        [ "$RUNTIME" = "docker" ] || container_cli=(as_route_user "$route_user" podman)
         {
-            echo "=== docker version ==="
-            sudo docker version || true
-            echo "=== docker images ==="
-            sudo docker images || true
-            echo "=== docker ps -a ==="
-            sudo docker ps -a || true
-        } > "${log_dir}/containers/docker-overview.txt" 2>&1 || true
+            echo "=== ${RUNTIME} version ==="
+            "${container_cli[@]}" version || true
+            echo "=== ${RUNTIME} images ==="
+            "${container_cli[@]}" images || true
+            echo "=== ${RUNTIME} ps -a ==="
+            "${container_cli[@]}" ps -a || true
+        } > "${log_dir}/containers/${RUNTIME}-overview.txt" 2>&1 || true
         while IFS= read -r name; do
             [ -n "$name" ] || continue
             safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.-' '_')"
-            sudo docker inspect "$name" > "${log_dir}/containers/${safe_name}.inspect.json" 2>&1 || true
-            sudo docker logs "$name" > "${log_dir}/containers/${safe_name}.log" 2>&1 || true
-        done < <(sudo docker ps -a --format '{{.Names}}' 2>/dev/null || true)
+            "${container_cli[@]}" inspect "$name" > "${log_dir}/containers/${safe_name}.inspect.json" 2>&1 || true
+            "${container_cli[@]}" logs "$name" > "${log_dir}/containers/${safe_name}.log" 2>&1 || true
+        done < <("${container_cli[@]}" ps -a --format '{{.Names}}' 2>/dev/null || true)
     else
         {
             echo "=== apptainer version ==="

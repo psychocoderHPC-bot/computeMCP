@@ -9,7 +9,7 @@ a GitHub-hosted `ubuntu-24.04` runner. Unlike the repository unit, integration
 and fake-Slurm suites (which remain offline and fake-tested only), these tests
 start the real gateway process, a localhost OpenSSH route, munge, `slurmctld`,
 `slurmd`, `slurmdbd` with a local MariaDB accounting database, a single-node
-CPU-only Slurm partition (`CPUs=2`, no GRES/GPU), and a real Docker or
+CPU-only Slurm partition (`CPUs=2`, no GRES/GPU), and a real Docker, Podman or
 Apptainer runtime.
 
 ## Workflow
@@ -20,7 +20,7 @@ runs the full hermetic test matrix on pushes to `main`, pull requests and
 tests listed in its `slurm-shell` job), while
 [`.github/workflows/live-stack.yml`](../.github/workflows/live-stack.yml) runs
 the real localhost-stack matrix on `pull_request` and `workflow_dispatch` with
-a `fail-fast: false` matrix over `runtime: [docker, apptainer]` and
+a `fail-fast: false` matrix over `runtime: [docker, podman, apptainer]` and
 `host_key: [off, secured]` (75-minute timeout). It has `contents: read`
 permissions, no repository secrets, and a concurrency group per pull request/ref,
 runtime and host-key mode. Each live-stack job:
@@ -73,7 +73,7 @@ storage under the generated image directory:
 
 - Apptainer builds the shared environment generation and reads the protected
   Dropbear key at `<image-dir>/identity/dropbear_ed25519_host_key`.
-- Docker creates an ed25519 OpenSSH host identity at
+- Docker and Podman create an ed25519 OpenSSH host identity at
   `<image-dir>/identity/ssh_host_ed25519_key` (directory `0700`, key `0600`,
   public key `0644`). Job containers bind that directory read-only at
   `/run/computemcp-identity`; the entrypoint stages a root-owned `0600` copy
@@ -156,7 +156,7 @@ and mux helper transports carry mount metadata and `DATA_PROBE`/`DATA_ACTIVATE`;
 a shared-use client `late` (used to test audience changes), a `live-private`
 preset alias granted to `live2` for alias private-start data coverage, and on
 Apptainer an `ubuntu-clean` queue-local environment backed by a prepared clean
-SIF built during provisioning (Docker has no clean-root environment).
+SIF built during provisioning (Docker and Podman have no clean-root environment).
 
 The non-Slurm direct target `[targets.direct]` shares the same localhost
 `cmcp-live-route` alias with its own route pin, storage root, shared home base
@@ -166,7 +166,9 @@ omits `sbatch`/`srun`/Slurm tools so the shipped helper takes its direct
 is granted to the `live` and `live2` clients and exercises the persistent
 shared-home container path.
 
-The Docker runtime uses a pre-pulled `ubuntu:24.04` image. The Apptainer matrix
+The Docker and Podman runtimes use a pre-pulled `ubuntu:24.04` image. Podman runs
+rootless as the route user; provisioning enables lingering for that user, because
+the memory limits of the direct target need its systemd instance. The Apptainer matrix
 installs pinned official v1.6.1 packages (`apptainer` and `apptainer-suid` for
 Ubuntu 24.04 amd64) with SHA-256 verification in
 `scripts/ci/live_stack/install-apptainer.sh`, verifies the version, and runs a
@@ -186,8 +188,8 @@ drives the public HTTP API and asserts:
   and request-id conflict, wait/status, idempotent and frozen settings;
 - real runtime-specific container identity/runtime from exec: Apptainer
   root-mapped fakeroot logs in and executes as root/UID 0 with the Apptainer
-  runtime contract; Docker runs as non-root `ubuntu` with the Docker entrypoint;
-  both are Ubuntu 24.04, plus env/cwd/stdin handling;
+  runtime contract; Docker and Podman run as non-root `ubuntu` with the Docker
+  entrypoint; all are Ubuntu 24.04, plus env/cwd/stdin handling;
 - file mkdir/write/read/stat/list/chmod/rename/remove/upload/upload-tar and
   streaming download;
 - PTY session create/write/read/resize/close;
@@ -206,7 +208,8 @@ drives the public HTTP API and asserts:
   the per-client private job quota, with terminal-state cleanup between stages;
 - the non-Slurm direct target on the shared route: `target-connect`/exec/stop/
   reconnect via `target-connect`, runtime-specific identity, absence of Slurm
-  commands, persistent shared-home file handoff, and host-key mode assertions
+  commands, persistent shared-home file handoff, the configured limits and
+  `/dev/shm` size with Podman, and host-key mode assertions
   (route pin, secured managed env pin, off-mode absence of container pin,
   secured direct `accept-new` pin written back to config, or off-mode absence
   of direct pin);
@@ -232,7 +235,7 @@ denial/isolation with structured not-found errors. It also checks the
 ## Data-directory grant and mount coverage
 
 `tests_live/test_data_access.py` (`pytest.mark.live`) exercises the real
-gateway, real Slurm submission, real Docker/Apptainer mounts and SSH/SFTP
+gateway, real Slurm submission, real Docker/Podman/Apptainer mounts and SSH/SFTP
 using `LiveStack`, `LiveHttp`, the operator/client fixtures, the
 `data_tree` per-test fixture, the production request/approval flow (never
 hand-written state) and the fixture tree above. `tests_live/live_helpers.py`
@@ -246,7 +249,7 @@ missing required helper capability or runtime feature fails required CI rather
 than skipping; `tests_live/conftest.py` retains
 `COMPUTEMCP_LIVE_CI=1` fail-visible prerequisites.
 
-Required live scenarios (all four Docker/Apptainer × off/secured matrix cells,
+Required live scenarios (all six Docker/Podman/Apptainer × off/secured matrix cells,
 plus a scoped direct job-transport variant so both direct and mux helper
 transports carry mount metadata and `DATA_PROBE`/`DATA_ACTIVATE`, and clean
 root-mode coverage where the provisioned environment supports it):

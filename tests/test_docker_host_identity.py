@@ -571,7 +571,7 @@ def test_docker_container_build_persists_host_identity_and_wires_mount(tmp_path)
     entrypoint = Path(env["DOCKER_STUB_CP_LOG"]).read_text(encoding="utf-8")
     assert 'HOST_KEY=/etc/ssh/ssh_host_ed25519_key' in entrypoint
     assert (
-        'install -m 600 -o root -g root "$COMPUTEMCP_DOCKER_HOST_KEY" "$HOST_KEY"'
+        'install -m 600 -o root -g root /dev/stdin "$HOST_KEY"'
         in entrypoint
     )
     assert "HostKey $HOST_KEY" in entrypoint

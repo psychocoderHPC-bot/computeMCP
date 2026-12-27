@@ -67,6 +67,14 @@ if command -v docker >/dev/null 2>&1; then
         sudo docker rmi -f "$image" >/dev/null 2>&1 || true
     done
 fi
+if [ "${COMPUTEMCP_LIVE_RUNTIME:-}" = podman ]; then
+    for cid in $(as_route_user "$ROUTE_USER" podman ps -aq --filter "name=^computemcp-"); do
+        as_route_user "$ROUTE_USER" podman rm -f "$cid" >/dev/null 2>&1 || true
+    done
+    for image in $(as_route_user "$ROUTE_USER" podman images --format '{{.Repository}}:{{.Tag}}' | grep -E '^localhost/computemcp-'); do
+        as_route_user "$ROUTE_USER" podman rmi -f "$image" >/dev/null 2>&1 || true
+    done
+fi
 if command -v apptainer >/dev/null 2>&1; then
     for instance in $(sudo -u "$ROUTE_USER" -H apptainer instance list 2>/dev/null \
         | awk 'NR > 1 && $1 ~ /^computemcp-/ {print $1}'); do

@@ -71,9 +71,14 @@ def atomic_write_private(path: Path, content: str, mode: int = 0o600) -> None:
 
 def render_config(args: argparse.Namespace) -> str:
     runtime = args.runtime
-    if runtime not in ("docker", "apptainer"):
+    images = {
+        "docker": "ubuntu:24.04",
+        "podman": "docker.io/library/ubuntu:24.04",
+        "apptainer": "docker://ubuntu:24.04",
+    }
+    if runtime not in images:
         raise SystemExit(f"unsupported runtime: {runtime}")
-    image = "ubuntu:24.04" if runtime == "docker" else "docker://ubuntu:24.04"
+    image = images[runtime]
     clean_env_enabled = (
         runtime == "apptainer"
         and bool(getattr(args, "clean_image", ""))
@@ -422,6 +427,11 @@ def render_config(args: argparse.Namespace) -> str:
     add(f"image = {toml_str(image)}")
     add("gpus = []")
     add('build-location = "login"')
+    if runtime == "podman":
+        add('memory = "2G"')
+        add('memory-swap = "2G"')
+        add('shm-size = "256M"')
+        add("oom-score-adj = 500")
     add("")
 
     client_blocks = {
@@ -546,7 +556,7 @@ def render_config(args: argparse.Namespace) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime", required=True, choices=("docker", "apptainer"))
+    parser.add_argument("--runtime", required=True, choices=("docker", "podman", "apptainer"))
     parser.add_argument(
         "--host-key-mode", required=True, choices=("off", "secured"), default="off"
     )

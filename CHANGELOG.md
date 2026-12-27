@@ -462,7 +462,7 @@ semantic versioning.
   Docker container, with `0` for no limit.
 - `shm-size` in `[targets.X.container]` and environments sets the size of
   `/dev/shm` when a Docker or Podman container is created on a non-Slurm target.
-- `runtime = "podman"` runs the container of a non-Slurm target with rootless
+- `runtime = "podman"` runs the container of a target or Slurm job with rootless
   Podman. `memory-swap` limits the total of memory and swap with Docker and
   Podman. `oom-score-adj` lets the kernel kill a Podman container first when the
   host runs out of memory.

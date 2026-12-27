@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import subprocess
 import time
 import tomllib
 import uuid
@@ -59,6 +60,12 @@ def _job_id(payload: dict) -> str:
         job_id = payload["job"].get("job_id")
     assert isinstance(job_id, str) and job_id.startswith("job-"), payload
     return job_id
+
+
+def _podman(*args: str) -> str:
+    return subprocess.run(
+        ["podman", *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 async def test_health_auth_route_and_slurm_capabilities(
@@ -265,12 +272,20 @@ async def test_private_job_preview_lifecycle_exec_files_pty_detach_cancel(
     assert "ID=ubuntu" in stdout
     assert 'VERSION_ID="24.04"' in stdout
     assert "apt-ok" in stdout
-    if ctx.runtime == "docker":
+    if ctx.runtime != "apptainer":
         assert "docker-entrypoint" in stdout
         assert "apptainer-contract" not in stdout
     else:
         assert "apptainer-contract" in stdout
         assert "docker-entrypoint" not in stdout
+
+    if ctx.runtime == "podman":
+        # In a scope of its own the container would escape the limits of the job.
+        names = _podman("ps", "--format", "{{.Names}}").split()
+        (name,) = [name for name in names if name.endswith(job_id)]
+        pid = _podman("container", "inspect", "--format", "{{.State.Pid}}", name)
+        cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+        assert "/podman-" not in cgroup, cgroup
 
     env_probe = await exec_in_job(
         http,
@@ -574,6 +589,16 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
         else:
             assert "user=ubuntu" in identity["stdout"]
             assert "user=root" not in identity["stdout"]
+        if ctx.runtime == "podman":
+            limits = await exec_in_target(
+                http,
+                token,
+                "direct",
+                "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max "
+                "/proc/self/oom_score_adj; df -m --output=size /dev/shm | tail -1",
+                cwd="/home/ubuntu",
+            )
+            assert limits["stdout"].split() == ["2147483648", "0", "500", "256"]
 
         written = await exec_in_target(
             http,

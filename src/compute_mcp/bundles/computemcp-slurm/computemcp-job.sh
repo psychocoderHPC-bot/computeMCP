@@ -41,6 +41,13 @@ if [ -n "$SETTINGS" ] && [ -r "$SETTINGS" ]; then
     source "$SETTINGS"
 fi
 
+# Podman asks the systemd user session for a scope of its own whenever it runs,
+# which would move the container out of the job: past its limits, and alive
+# after its end.  Without a session bus Podman stays in the job's cgroup.
+if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = podman ]; then
+    export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+fi
+
 STATE="${COMPUTEMCP_STATE_DIR:?COMPUTEMCP_STATE_DIR is required}"
 CONTAINER_PORT="${COMPUTEMCP_CONTAINER_PORT:-0}"
 SSH_WAIT_SECONDS="${COMPUTEMCP_SSH_WAIT_SECONDS:-120}"
@@ -222,7 +229,7 @@ cleanup() {
         bash "$CONTAINER_SCRIPT" stop || true
     elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
         bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
-        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
             rm -f "$STATE/headless.cid" 2>/dev/null || true
         fi
     fi
@@ -275,7 +282,7 @@ fi
 # build/container write; different clients have distinct lock paths and run
 # safely in parallel.  Clean deployments use disposable tmpfs writes and need
 # no lock.
-if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; }; then
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; }; then
     WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
     WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
@@ -329,8 +336,8 @@ fi
 
 # True when this node already has the runtime artifact a compute-node build
 # would create.  Apptainer tracks its sandbox template directory; Docker
-# containers live in the daemon and never create COMPUTEMCP_SANDBOX_DIR, so
-# probe the daemon by the same derived name container.sh uses.
+# and Podman containers never create COMPUTEMCP_SANDBOX_DIR, so ask the runtime
+# for the same derived name container.sh uses.
 docker_container_exists() {
     local NAME JOB_ID SYSTEM SUFFIX REMOTE_UID
     JOB_ID="${COMPUTEMCP_JOB_ID:-default}"
@@ -351,8 +358,8 @@ print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COM
         fi
         [ "$JOB_ID" = default ] || NAME="$NAME-$JOB_ID"
     fi
-    command -v docker >/dev/null 2>&1 || return 1
-    docker container inspect "$NAME" >/dev/null 2>&1
+    command -v "$COMPUTEMCP_CONTAINER_RUNTIME" >/dev/null 2>&1 || return 1
+    "$COMPUTEMCP_CONTAINER_RUNTIME" container inspect "$NAME" >/dev/null 2>&1
 }
 
 COMPUTE_RUNTIME_CONFIGURED=0
@@ -366,9 +373,9 @@ COMPUTE_RUNTIME_CONFIGURED=0
 # helper's resolve_ssh_key fallback ran on the login node), so configure installs
 # the key.  The sandbox path falls back the same way as the other scripts.
 if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
-    if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+    if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
         if ! docker_container_exists; then
-            echo "Docker container missing; building and creating it on the compute node (build-location = compute)." >&2
+            echo "Container missing; building and creating it on the compute node (build-location = compute)." >&2
             bash "$CONTAINER_SCRIPT" build
             COMPUTE_RUNTIME_CONFIGURED=1
         fi
@@ -493,7 +500,7 @@ PYRUN
     HEADLESS_RC=$?
     HEADLESS_CHILD_PID=""
     if [ -z "$HEADLESS_SIGNAL_RC" ] && [ "$HEADLESS_RC" -eq 0 ]; then
-        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = docker ]; then
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
             if ! printf '%010d\n' "$(date +%s)" > "$STATE/headless-heartbeat"; then
                 echo "Failed to initialize headless heartbeat." >&2
                 HEADLESS_RC=1

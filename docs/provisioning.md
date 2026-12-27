@@ -52,7 +52,7 @@ source = "computemcp-container"
 # provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"] # site init first; one shell line per entry
 
 [targets.example.container]
-runtime = "apptainer"                       # or "docker"; "podman" without Slurm
+runtime = "apptainer"                       # or "docker", "podman"
 storage-root = "/scratch/USER/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]                           # subset of nvidia, amd, intel
@@ -433,8 +433,8 @@ See [`../examples/non-slurm-docker-host.toml`](../examples/non-slurm-docker-host
 
 ### 1.9 Podman hosts
 
-`runtime = "podman"` runs the container of a non-Slurm target with rootless
-Podman, as the route account and without a daemon:
+`runtime = "podman"` runs the container with rootless Podman, as the route
+account and without a daemon. On a host without Slurm:
 
 ```toml
 [targets.myTargetHost.container]
@@ -466,7 +466,23 @@ These points differ:
   reset other limits.
 - `shm-size` and `oom-score-adj` apply only to a new container.
 
-A Slurm target, and a host where `sbatch` and `srun` are found, refuse Podman.
+On a Slurm target the container of a job differs in these points:
+
+- It runs in the cgroup of the job, so Slurm can end it with the job. The
+  limits are those of the allocation, as far as the cluster enforces them:
+  `cpus` and `memory` do not apply, and `shm-size`, `memory-swap` and
+  `oom-score-adj` are load errors.
+- It runs without SELinux separation, because jobs share their mounts.
+- Podman keeps images and containers in the storage of the route account on one
+  node. Set `build-location = "compute"` unless the login node is also the
+  compute node.
+- The homes and `storage-root` may be on a network file system, but not the
+  storage of Podman, which is in the account's home by default. Set
+  `rootless_storage_path` in `/etc/containers/storage.conf` to a local disk.
+- The compute nodes also need the ranges in `/etc/subuid` and `/etc/subgid`.
+
+A host where `sbatch` and `srun` are found refuses Podman for a target without
+Slurm queues.
 
 ---
 
@@ -628,7 +644,7 @@ or manual). Keys:
 
 | Key | Type | Notes |
 | --- | --- | --- |
-| `runtime` | `"apptainer"`, `"docker"` or `"podman"` | Required when the block is present. `"podman"` only on non-Slurm targets (see [section 1.9](#19-podman-hosts)). |
+| `runtime` | `"apptainer"`, `"docker"` or `"podman"` | Required when the block is present. `"podman"` is rootless (see [section 1.9](#19-podman-hosts)). |
 | `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. Canonical Slurm targets require an absolute safe path (no `$HOME`/`~`); direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories expanded on the target host; a bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup (use a subdirectory below `$HOME` or a dedicated absolute directory). All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (not inside this root); the policy fallback also rejects a root `/` storage root without an explicit `home_base`, and runtime helpers reject a state directory containing the storage root. |
 | `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker and Podman. |
 | `gpus` | string array | Subset of `nvidia`, `amd`, `intel`; only `nvidia` with Podman. Missing device nodes are reported and skipped. |
@@ -637,7 +653,7 @@ or manual). Keys:
 | `build-location` | `"login"` or `"compute"` | Where the sandbox is built (see [section 1.7](#17-build-location)). |
 | `shm-size` | string or integer | Size of `/dev/shm` in a new Docker or Podman container, e.g. `"4G"`; non-Slurm targets only. |
 | `memory-swap` | string or integer | Total of memory and swap of a Docker or Podman container; equal to `memory` means no swap. Non-Slurm targets only. |
-| `oom-score-adj` | integer | OOM score adjustment (`0`..`1000`) of a new Podman container. |
+| `oom-score-adj` | integer | OOM score adjustment (`0`..`1000`) of a new Podman container; non-Slurm targets only. |
 
 A `[container]` block alone is enough to build the `COMPUTEMCP_*` transport
 contract even on a manual target (see [section 3](#3-environment-transport-contract)).

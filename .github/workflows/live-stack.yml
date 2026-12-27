@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runtime: [docker, apptainer]
+        runtime: [docker, podman, apptainer]
         host_key: [off, secured]
     env:
       COMPUTEMCP_LIVE_RUNTIME: ${{ matrix.runtime }}

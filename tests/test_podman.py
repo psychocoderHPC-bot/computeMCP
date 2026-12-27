@@ -3,6 +3,8 @@
 """Podman configuration and shared lifecycle, using stub CLIs only."""
 
 import os
+import shlex
+import subprocess
 import tomllib
 
 import pytest
@@ -10,6 +12,14 @@ from compute_mcp.config import ConfigError, parse_config
 from compute_mcp.gateway import _container_env_fields
 from compute_mcp.setup import collect_target, render_target_block
 from test_config import _canonical_v2_raw, base_raw
+from test_environment_deployment import (
+    _env_for,
+    _load,
+    _make_tools,
+    _plan,
+    _write_manifest_for_settings,
+    _write_tool,
+)
 from test_provision_shell import (
     CONTAINER,
     PROVISION,
@@ -88,15 +98,20 @@ def test_podman_refuses_gpus_without_cdi(vendor):
         _container(runtime="podman", gpus=[vendor])
 
 
-def test_slurm_target_refuses_podman():
+def test_slurm_target_takes_podman_without_an_oom_score():
     raw = _canonical_v2_raw()
-    raw["targets"]["site"]["container"]["runtime"] = "podman"
-    with pytest.raises(ConfigError, match="runtime = 'podman' is not supported on a Slurm"):
+    site = raw["targets"]["site"]
+    del site["queues"]["q1"]["environments"]["dev"]["root_mode"]  # Apptainer only
+    container = site["container"]
+    container["runtime"] = "podman"
+    assert parse_config(raw).targets["site"].container.runtime == "podman"
+    container["oom-score-adj"] = 500
+    with pytest.raises(ConfigError, match="oom-score-adj is not supported on a Slurm"):
         parse_config(raw)
 
 
 def test_podman_wizard_round_trip(tmp_path):
-    """The wizard names a registry and does not ask for a Slurm scheduler."""
+    """The wizard names a registry and asks again for unsupported GPUs."""
     answers = collect_target(
         _wizard(
             [
@@ -107,6 +122,7 @@ def test_podman_wizard_round_trip(tmp_path):
                 "amd", "nvidia",  # amd is refused and asked again
                 "y",  # build and start this container? yes
                 "",  # pre-provision environment (none)
+                "n",  # behind a Slurm scheduler? no
             ]
         ),
         set(),
@@ -188,22 +204,72 @@ def test_oom_score_at_creation(runtime_env, tmp_path):
     ],
     ids=["workspace", "data", "headless"],
 )
-def test_podman_refuses_queue_features(runtime_env, tmp_path, extra):
-    """No mount or job runs without the rootless ID mapping and labels."""
+def test_queue_features_need_a_queue_environment(runtime_env, tmp_path, extra):
+    """No mount or job runs without the SELinux setting of a job."""
     runtime_env.update(extra)
-    assert "Podman serves non-Slurm hosts only" in _fails(
+    assert "only in a Slurm queue environment" in _fails(
         CONTAINER, "start", runtime_env
     )
     assert not (tmp_path / "runtime.log").exists()
 
 
 @podman_only
-def test_podman_is_refused_on_a_slurm_host(runtime_env, tmp_path, stubs):
+def test_slurm_host_needs_a_queue_environment(runtime_env, tmp_path, stubs):
     runtime_env["PATH"] = stubs.slurm.shell_path
-    assert "Podman serves non-Slurm hosts only" in _fails(
+    assert "needs a Slurm target with a queue environment" in _fails(
         PROVISION, "submit", runtime_env
     )
     assert not (tmp_path / "runtime.log").exists()
+
+
+@pytest.mark.parametrize("action, verb", [("build", "create"), ("run", "run")])
+def test_slurm_job_limits_the_container(tmp_path, action, verb):
+    """The container stays in the cgroup of the job, also in a headless job."""
+    _path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, state = _env_for(target, plan, tmp_path, tools)
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "podman"
+    layout, _payload = _write_manifest_for_settings(
+        tmp_path,
+        target,
+        plan,
+        settings | {"COMPUTEMCP_CONTAINER_RUNTIME": "podman"},
+        client="alpaka",
+        kind="private",
+    )
+    env["COMPUTEMCP_HOST_HOME"] = layout.private_home
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    log = tmp_path / "podman.log"
+    _write_tool(
+        tools["bindir"] / "podman",
+        "#!/usr/bin/env bash\n"
+        f"printf '%q ' \"$@\" >> {log}; echo >> {log}\n"
+        '[ "$1 $2" != "container inspect" ]\n',
+    )
+    state.mkdir(parents=True, mode=0o700)
+    (state / "run.argv").write_bytes(b"/bin/true\0")
+    (state / "run.env").write_bytes(b"")
+    (state / "run.cwd").write_text(f"/home/{env['COMPUTEMCP_SSH_USER']}\n")
+    result = subprocess.run(
+        ["bash", str(CONTAINER), action],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [shlex.split(line) for line in log.read_text().splitlines()]
+    (args,) = [call for call in calls if call[0] == verb]
+    assert _value(args, "--cgroups") == "disabled"
+    assert not {"--cpus", "--memory", "--gpus"} & set(args)
+    assert _value(args, "--userns") == "keep-id"
+    assert "label=disable" in args
+    assert not [arg for arg in args if "relabel" in arg]
+    if action == "run":
+        # A network file system keeps the container's root out of the home.
+        assert _value(args, "--workdir") == "/"
 
 
 def test_foreign_container_is_not_touched(runtime_env, tmp_path):
