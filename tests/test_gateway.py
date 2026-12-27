@@ -3783,6 +3783,89 @@ native_access = true
         assert not bad_out.exists()
 
 
+async def test_generate_tokens_skips_clients_with_inline_credentials(tmp_path):
+    from compute_mcp.auth import hash_token
+    from compute_mcp.gateway import generate_tokens
+    import contextlib as _ctx
+    import io
+    import re
+
+    inline_hash = hash_token("inline-hash-secret")
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f"""
+        config-version = 2
+        [clients.admin]
+        token_hash = "{inline_hash}"
+        access = {{ "hal" = {{}} }}
+        admin = true
+
+        [clients.bot]
+        token = "inline-plain-secret"
+        access = {{ "hal" = {{}} }}
+
+        [clients.ci]
+        access = {{ "hal" = {{}} }}
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    out = tmp_path / "tokens.toml"
+    buf = io.StringIO()
+    with _ctx.redirect_stdout(buf):
+        rc = generate_tokens(str(cfg_file), str(out), None)
+    assert rc == 0
+    text = out.read_text()
+    # Only the client relying on the tokens file gets an entry and token.
+    assert '"ci" = "sha256:' in text
+    assert '"admin"' not in text
+    assert '"bot"' not in text
+    printed = buf.getvalue()
+    assert re.search(r"ci:\s+\S+", printed)
+    assert "admin:" not in printed
+    assert "bot:" not in printed
+    assert "Skipped 2 client(s)" in printed
+    assert "admin" in printed and "bot" in printed
+
+    # Inline credentials still authenticate; generated entry does not shadow.
+    from compute_mcp.config import load_config
+
+    cfg = load_config(str(cfg_file), token_file=str(out))
+    assert cfg.clients["admin"].token_sha256 == inline_hash
+    assert cfg.clients["bot"].token_sha256 == hash_token("inline-plain-secret")
+    assert cfg.clients["ci"].token_sha256 in text
+
+    # A config where every client is inline produces nothing, not bogus tokens.
+    all_inline = tmp_path / "all-inline.toml"
+    all_inline.write_text(
+        f"""
+        config-version = 2
+        [clients.admin]
+        token_hash = "{inline_hash}"
+        access = {{ "hal" = {{}} }}
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    bad_out = tmp_path / "should-not-exist.toml"
+    with pytest.raises(ConfigError, match="inline token/token_hash"):
+        generate_tokens(str(all_inline), str(bad_out), None)
+    assert not bad_out.exists()
+
+
 async def test_upload_requires_target_acl(monkeypatch):
     gw = make_gateway()
     client = await make_client(gw)
