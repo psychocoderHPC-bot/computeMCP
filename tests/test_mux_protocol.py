@@ -9,12 +9,16 @@ coalesced input and against deliberate protocol violations; a second
 ``Multiplexer`` covers the normal stream and flow-control behaviour.
 """
 
+import argparse
 import asyncio
 import contextlib
+import importlib.util
 import json
 import logging
 import random
 import socket
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -1533,3 +1537,41 @@ async def test_typed_stream_timeout_cancel_oversize_and_fair_scheduling():
                 await server
     finally:
         await close_all(mux_a, mux_b)
+
+
+BENCH_MUX = (
+    Path(__file__).resolve().parent.parent / "scripts" / "bench_mux.py"
+)
+
+
+def _load_bench_mux_module():
+    spec = importlib.util.spec_from_file_location("bench_mux", BENCH_MUX)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_bench_mux_roundtrip_and_latency_complete():
+    bench = _load_bench_mux_module()
+    elapsed = await bench._mux_roundtrip(4096, 1024)
+    assert elapsed > 0.0
+
+    samples = await bench._mux_latency(3, b"\x42" * 64)
+    assert len(samples) == 3
+    assert all(sample > 0.0 for sample in samples)
+
+
+async def test_bench_mux_run_produces_both_measurements():
+    bench = _load_bench_mux_module()
+    args = argparse.Namespace(
+        size_mib=1,
+        chunk=1024,
+        latency_count=3,
+        latency_size=64,
+    )
+    report = await bench.run(args)
+    names = [result["name"] for result in report["results"]]
+    assert names == ["raw-socketpair", "mux-framing"]
+    assert all(result["seconds"] > 0.0 for result in report["results"])

@@ -127,7 +127,7 @@ async def _mux_roundtrip(size: int, chunk: int) -> float:
     mux_b = Multiplexer(b_reader, b_writer, initiator=False)
     await asyncio.gather(mux_a.start(), mux_b.start())
     echo = asyncio.create_task(_mux_echo(mux_b))
-    stream = await mux_a.open_stream("bench")
+    stream = await mux_a.open_stream("bench", endpoint="127.0.0.1:1")
     payload = b"\x5a" * chunk
 
     async def reader():
@@ -183,7 +183,7 @@ async def _mux_latency(count: int, payload: bytes) -> list[float]:
     mux_b = Multiplexer(b_reader, b_writer, initiator=False)
     await asyncio.gather(mux_a.start(), mux_b.start())
     echo = asyncio.create_task(_mux_echo(mux_b))
-    stream = await mux_a.open_stream("latency")
+    stream = await mux_a.open_stream("latency", endpoint="127.0.0.1:1")
     samples = []
     for _ in range(count):
         start = time.perf_counter()
