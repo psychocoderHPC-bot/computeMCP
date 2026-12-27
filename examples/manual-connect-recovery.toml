@@ -17,27 +17,31 @@
 # the remote account's PATH (for example ["scancel", "--name", "..."]).
 #
 # This example demonstrates:
-#   provision_command -- argv run ON THE REMOTE HOST over the route
-#                        connection; prints the endpoint to dial.
-#   close_command     -- argv run ON THE REMOTE HOST when the target is
-#                        stopped, when the gateway shuts down, or before a
-#                        refresh re-provisions. NOT run when a reload removes
-#                        the target.
-#   connect_command   -- argv run ON THE REMOTE HOST (the machine hosting the
-#                        container) when the container cannot be reached. The
-#                        shipped reference script examples/ensure-container.sh
-#                        is the canonical implementation: start the container
-#                        if it is not running, no-op if it is.
+#   provision_command -- argv run ON THE REMOTE ROUTE HOST (the login node
+#                        in this example) over the route connection; ensures
+#                        the Slurm allocation and login-node forward and prints
+#                        the endpoint to dial.
+#   close_command     -- argv run ON THE REMOTE ROUTE HOST (the login node
+#                        in this example) when the target is stopped, when the
+#                        gateway shuts down, or before a refresh re-provisions.
+#                        NOT run when a reload removes the target.
+#   connect_command   -- argv run ON THE REMOTE ROUTE HOST (the login node
+#                        in this example, not the compute node) when the
+#                        container cannot be reached. Because this example's
+#                        container runs in the Slurm allocation on a compute
+#                        node, the recovery script must enter that allocation
+#                        (for example with
+#                        srun and the job id recorded by the provision script)
+#                        and start the container sshd on the compute node.
+#                        examples/ensure-container.sh only inspects local
+#                        Docker/Podman on the host where it runs, so it works
+#                        when the container runs on the route host itself and
+#                        cannot recover this compute-node topology.
 #
-# Copy examples/ensure-container.sh to the remote host by absolute path before
-# first use, for example:
-#
-#   scp examples/ensure-container.sh <remote-host>:~/.config/computeMCP-gateway/
-#   ssh <remote-host> chmod +x ~/.config/computeMCP-gateway/ensure-container.sh
-#
-# The provision script is NOT shipped by this repo; it is site-specific. See
-# docs/provisioning.md ("provision_command argv constraints") for the contract
-# (argv constraints, idempotency, and the `host:port` polling protocol).
+# The provision, recovery and stop scripts are site-specific. See
+# docs/provisioning.md ("provision_command argv constraints" and
+# "connect_command recovery") for the contracts (argv constraints,
+# idempotency, the `host:port` polling protocol, and route-host execution).
 config-version = 2
 
 [server]
@@ -69,12 +73,16 @@ provision_command = ["/home/USER/.config/computeMCP-gateway/mcm-host-provision.s
 close_command = ["scancel", "--name", "mcm-host-job"]
 close_command_timeout = 120.0
 
-# Recovery: when the tunnel is healthy but the container is stopped,
-# connect_command runs on the machine hosting the container. The shipped
-# reference script (examples/ensure-container.sh) is a no-op when the
-# container is already running, so it is safe under BOTH on_failure and
-# always modes.
-connect_command = ["/home/USER/.config/computeMCP-gateway/ensure-container.sh"]
+# Recovery: when the tunnel is healthy but the compute-node container is
+# stopped, connect_command runs on the login route host over the live route
+# connection. This site-specific script must enter the recorded Slurm
+# allocation for mcm-host-job (for example via srun --jobid=<recorded-id>)
+# and start the container sshd on the compute node. It must be idempotent:
+# no-op when the container is already running so it is safe under BOTH
+# on_failure and always modes. Do NOT use examples/ensure-container.sh here:
+# it only checks the login node's local Docker/Podman and cannot see the
+# compute-node container.
+connect_command = ["/home/USER/.config/computeMCP-gateway/mcm-host-recover.sh"]
 connect_command_timeout = 120.0
 connect_command_mode = "on_failure"   # default; "always" runs pre-connect
 

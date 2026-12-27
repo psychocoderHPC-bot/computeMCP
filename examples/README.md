@@ -22,7 +22,7 @@ be an executable name resolved through the remote account's `PATH`.
 | --- | --- | --- | --- | --- |
 | [`dev-container-nvidia.sh`](./dev-container-nvidia.sh) | Creates a persistent, GPU-aware Docker dev-container (NVIDIA flavor) | Docker, NVIDIA kernel driver on host, gateway-host keypair, shared `HOST_HOME` bind | `SSH_PUBLIC_KEY`, `HOST_HOME`, `CONTAINER_NAME` | Remote host |
 | [`dev-container-amd.sh`](./dev-container-amd.sh) | Same, but with AMD/ROCm device flags | Docker, `amdgpu` kernel driver on host, gateway-host keypair, shared `HOST_HOME` bind | same as above | Remote host |
-| [`ensure-container.sh`](./ensure-container.sh) | `connect_command` recovery: start the dev-container if it is stopped, no-op if it is running; probes installed Docker and Podman runtimes and selects the first that knows the container (fallback when Docker is unreachable); errors naming the tried runtimes when none can inspect it | Docker or Podman, container already created | `COMPUTEMCP_CONTAINER_NAME` (optional) | Remote host |
+| [`ensure-container.sh`](./ensure-container.sh) | `connect_command` recovery for a container on the route host: start the dev-container if it is stopped, no-op if it is running; probes installed Docker and Podman runtimes and selects the first that knows the container (fallback when Docker is unreachable); errors naming the tried runtimes when none can inspect it | Docker or Podman on the route host, container created on that host | `COMPUTEMCP_CONTAINER_NAME` (optional) | Route host (not a Slurm compute node) |
 
 The scripts mirror the NVIDIA / AMD recipes shipped in
 [`README.md "Create the remote development container"`](../README.md#create-the-remote-development-container).
@@ -51,7 +51,7 @@ tables: canonical Slurm queues with `[resource_pools]`, nested stage
 | --- | --- | --- | --- | --- |
 | [`slurm-gpu-apptainer.toml`](./slurm-gpu-apptainer.toml) | Complete config v2 example: Slurm + GPU + Apptainer bundle target (workflow A, canonical HPC) with queue-local environment and resource pool | Slurm on the cluster, Apptainer on login+compute, shared storage | `ssh_targets`, `client_key`, host pin, `storage-root`, partition/account, pool limits, token | Gateway config loaded at start/reload; helper runs on remote |
 | [`non-slurm-docker-host.toml`](./non-slurm-docker-host.toml) | Complete config v2 example: non-Slurm Docker-host bundle target (workflow A, single dev box) | Docker on the route host; no scheduler needed | `ssh_targets`, `client_key`, host pin, `storage-root`, token | Gateway config loaded at start/reload; helper runs on remote |
-| [`manual-connect-recovery.toml`](./manual-connect-recovery.toml) | Complete config v2 example: manual target with `provision_command` + `connect_command` + `close_command` (workflow B, no `[bundle]` block) | Operator-maintained scripts on the remote host, container already exists | The three command argvs (absolute paths or PATH-resolved names such as `scancel`), token | Gateway config loaded at start/reload; scripts run on remote |
+| [`manual-connect-recovery.toml`](./manual-connect-recovery.toml) | Complete config v2 example: manual target with `provision_command` + `connect_command` + `close_command` (workflow B, no `[bundle]` block) and a Slurm compute-node container | Operator-maintained scripts on the login route host; Slurm allocation and compute-node container exist | The three command argvs (absolute paths or PATH-resolved names such as `scancel`); recovery script enters the Slurm allocation to restart the container | Gateway config loaded at start/reload; scripts run on the login route host |
 | [`config-v2.example.toml`](./config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, nested queue `limits`, access trees, stubs, clean/fakeroot and deployment identity, recipe/local `build-revision`, and commented discovery defaults for optional features | Config v2 compatible gateway/helper (`environment_support`, `job_name_binding_v1`, `build_manifest_v2`); Apptainer prepared SIF and synthetic token file for loading | SSH aliases, pins, images, modules (explicit site init line before `module`), accounts, paths, hardware, `[auth] token_file` | Full gateway configuration loaded by the gateway/tests |
 | [`minimal-inspection.toml`](./minimal-inspection.toml) | Complete synthetic config v2 example: inspection-only Slurm target with no container/image/runnable queue, active `slurm.inspect`, discovery-only stub queues and explicit access | Tunnel SSH route and bundle deploy dir; no container runtime or image needed for inspection | SSH alias, endpoint key path, route pin (or local `known_hosts`), bundle deploy dir, stub partitions (`ALIAS=PARTITION` or partition), token/grant | Route open and fixed inspection helper on the login node; agent inspects and drafts a full target TOML |
 
@@ -88,17 +88,24 @@ bash dev-container-amd.sh \
   --public-key 'ssh-ed25519 AAAA... gateway'
 ```
 
-**`connect_command` recovery:**
+**`connect_command` recovery (container on the route host):**
 
 ```bash
 scp ensure-container.sh <remote-host>:~/.config/computeMCP-gateway/
 ssh <remote-host> chmod +x ~/.config/computeMCP-gateway/ensure-container.sh
 
-# gateway config (examples/manual-connect-recovery.toml, or the relevant
-# sub-block in any target file):
+# gateway config (the relevant target block when its container runs on the
+# route host):
 #   connect_command = ["/home/USER/.config/computeMCP-gateway/ensure-container.sh"]
 #   connect_command_mode = "on_failure"   # or "always"
 ```
+
+`connect_command` executes on the route host over the SSH route connection. A
+local-runtime script such as `ensure-container.sh` only sees containers on that
+host. For a container inside a Slurm allocation on a compute node, as in
+`manual-connect-recovery.toml`, the recovery command must enter the allocation
+on the login node and start the container there; see
+[`docs/provisioning.md`](../docs/provisioning.md#42-connect_command-recovery).
 
 **Config v2 queue-local environments:**
 
