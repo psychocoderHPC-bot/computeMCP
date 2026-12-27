@@ -2452,6 +2452,59 @@ def test_container_memory_rejects_integer_overflow():
         _docker_container_memory(2**63)
 
 
+@pytest.mark.parametrize("value, mib", [("4G", 4096), ("4g", 4096), (512, 512)])
+def test_container_shm_size_in_mib(value, mib):
+    raw = base_raw(container={"runtime": "docker", "shm-size": value})
+    assert parse_config(raw).targets["hal"].container.shm_size_mib == mib
+
+
+@pytest.mark.parametrize(
+    "runtime, value",
+    [
+        ("apptainer", "4G"),
+        ("docker", ""),
+        ("docker", "0"),
+        ("docker", 0),
+        ("docker", True),
+        ("docker", "1.5M"),
+    ],
+)
+def test_container_shm_size_rejected(runtime, value):
+    raw = base_raw(container={"runtime": runtime, "shm-size": value})
+    with pytest.raises(ConfigError, match=r"targets\.hal\.container\.shm-size"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "runtime, memory, swap",
+    [
+        ("apptainer", None, "1G"),
+        ("docker", "1G", ""),
+        ("docker", "1G", 0),
+        ("docker", "1G", "-1"),
+        ("docker", "1G", "512M"),
+        ("docker", "0", "4G"),
+        ("docker", None, "4G"),
+    ],
+)
+def test_container_memory_swap_rejected(runtime, memory, swap):
+    container = {"runtime": runtime, "memory-swap": swap}
+    if memory is not None:
+        container["memory"] = memory
+    with pytest.raises(ConfigError, match=r"container\.memory-swap"):
+        parse_config(base_raw(container=container))
+
+
+@pytest.mark.parametrize("key", ["shm-size", "memory-swap"])
+def test_container_sizes_rejected_on_slurm_target(key):
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["container"].update(
+        {"runtime": "docker", "memory": "1G", key: "1G"}
+    )
+    with pytest.raises(ConfigError, match=f"{key} is not supported on a Slurm"):
+        parse_config(raw)
+
+
 @pytest.mark.parametrize("literal", ["nan", "inf", "-inf"])
 def test_toml_non_finite_number_rejected(tmp_path, literal):
     path = tmp_path / "config.toml"

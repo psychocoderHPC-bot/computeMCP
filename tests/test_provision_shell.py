@@ -428,6 +428,7 @@ case "$CMD" in
         exit 0
         ;;
     cp) exit 0 ;;
+    update) exit "${DOCKER_STUB_UPDATE_EXIT:-0}" ;;
     start)
         NAME="$1"
         PORT="${COMPUTEMCP_CONTAINER_PORT:-2222}"
@@ -4408,6 +4409,22 @@ def test_docker_create_uses_the_configured_limits(
         assert "--memory" not in create, create
     else:
         assert memory in create, create
+
+
+@pytest.mark.parametrize(
+    "limits, expected",
+    [({}, None), ({"COMPUTEMCP_CONTAINER_SHM_SIZE_MIB": "4096"}, "--shm-size 4096m")],
+    ids=["default", "configured"],
+)
+def test_docker_create_sets_shm_size_only_when_configured(
+    tmp_path, stubs, limits, expected
+):
+    log = _docker_limit_calls(tmp_path, stubs, **limits)
+    create = next(line for line in log if line.startswith("docker create"))
+    if expected is None:
+        assert "--shm-size" not in create, create
+    else:
+        assert expected in create, create
 
 
 def test_docker_slurm_context_without_plan_uses_scheduler_allocation(tmp_path, stubs):

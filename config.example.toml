@@ -599,6 +599,25 @@ max-jobs = 1
 # [clients.alpaka.access.nativeHost]
 # max-jobs = 1
 #
+# Non-Slurm host whose container the gateway builds and starts:
+# [targets.containerHost]
+# ssh_targets = ["containerHost"]
+# user = "routeuser"
+# client_key = "/home/operator/.ssh/computemcp_container"
+# host_key_sha256 = "SHA256:GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGA"
+# [targets.containerHost.bundle]
+# source = "computemcp-container"
+# [targets.containerHost.container]
+# runtime = "docker"
+# storage-root = "/srv/computemcp"
+# image = "ubuntu:24.04"
+# cpus = 16  # 0 means no limit
+# memory = "64G"  # 0 means no limit
+# memory-swap = "64G"  # memory plus swap; equal to memory means no swap
+# shm-size = "4G"  # /dev/shm of a new container, e.g. for MPI
+# [clients.alpaka.access.containerHost]
+# max-jobs = 1
+#
 # Optional global draft defaults (comments only):
 # [drafts]
 # lifetime-minutes = 30  # draft lifetime minutes

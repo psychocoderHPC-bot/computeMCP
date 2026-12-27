@@ -752,7 +752,9 @@ class ContainerConfig:
     whose login nodes are x86-64) and requires Slurm.
 
     ``cpus`` and ``memory_mib`` limit a Docker container; ``0`` means no limit
-    and ``None`` leaves the helper's default.
+    and ``None`` leaves the helper's default.  ``memory_swap_mib`` limits the
+    total of memory and swap, and ``shm_size_mib`` is the size of ``/dev/shm``
+    in a new Docker container; ``None`` leaves Docker's default.
     """
 
     runtime: str
@@ -764,6 +766,8 @@ class ContainerConfig:
     build_location: str = "login"
     cpus: int | None = None
     memory_mib: int | None = None
+    shm_size_mib: int | None = None
+    memory_swap_mib: int | None = None
 
     def __post_init__(self) -> None:
         if self.runtime not in ("apptainer", "docker"):
@@ -827,6 +831,25 @@ class ContainerConfig:
                 )
             if self.memory_mib > MAX_POLICY_MEMORY_MIB:
                 raise ConfigError("container.memory is out of range")
+        for key, size in (
+            ("shm-size", self.shm_size_mib),
+            ("memory-swap", self.memory_swap_mib),
+        ):
+            if size is None:
+                continue
+            if self.runtime != "docker":
+                raise ConfigError(f"container.{key} requires runtime = 'docker'")
+            if type(size) is not int or not 0 < size <= MAX_POLICY_MEMORY_MIB:
+                raise ConfigError(
+                    f"container.{key} must be a positive whole number of MiB"
+                )
+        if self.memory_swap_mib is not None and (
+            not self.memory_mib or self.memory_swap_mib < self.memory_mib
+        ):
+            raise ConfigError(
+                "container.memory-swap is the total of memory and swap; it "
+                "requires a container.memory limit and must not be below it"
+            )
 
 
 @dataclass(frozen=True)
@@ -1717,6 +1740,8 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
             "build-location",
             "cpus",
             "memory",
+            "shm-size",
+            "memory-swap",
         }
     )
     if unknown:
@@ -1742,6 +1767,10 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
         )
     cpus = _container_cpus(where, runtime, value.get("cpus"))
     memory_mib = _container_memory(where, runtime, value.get("memory"))
+    shm_size_mib = _container_size(where, "shm-size", runtime, value.get("shm-size"))
+    memory_swap_mib = _container_size(
+        where, "memory-swap", runtime, value.get("memory-swap")
+    )
     return ContainerConfig(
         runtime=runtime,
         storage_root=storage_root,
@@ -1752,6 +1781,8 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
         build_location=build_location,
         cpus=cpus,
         memory_mib=memory_mib,
+        shm_size_mib=shm_size_mib,
+        memory_swap_mib=memory_swap_mib,
     )
 
 
@@ -1779,6 +1810,14 @@ def _container_memory(where: str, runtime: str, value: object) -> int | None:
     if value == "0" or (type(value) is int and value == 0):
         return 0
     return parse_memory_mib_exact(value, where=f"{where}.memory")
+
+
+def _container_size(where: str, key: str, runtime: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if runtime != "docker":
+        raise ConfigError(f"{where}.{key} requires runtime = 'docker'")
+    return parse_memory_mib_exact(value, where=f"{where}.{key}")
 
 
 def _load_bundle_config(name: str, value: dict | None) -> BundleConfig | None:
@@ -2947,7 +2986,17 @@ def _load_target(
 # What an environment may set.  Everything else describes the machine or the
 # login and therefore comes from the target.
 _ENVIRONMENT_CONTAINER_KEYS = frozenset(
-    {"image", "gpus", "host-home", "sandbox", "build-location", "cpus", "memory"}
+    {
+        "image",
+        "gpus",
+        "host-home",
+        "sandbox",
+        "build-location",
+        "cpus",
+        "memory",
+        "shm-size",
+        "memory-swap",
+    }
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
     {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}
@@ -5011,6 +5060,15 @@ def _load_target_v2_canonical(
         )
     native_access = common["native_access"]
     container = common["container"]
+    if container is not None:
+        for key, unsupported in (
+            ("shm-size", container.shm_size_mib is not None),
+            ("memory-swap", container.memory_swap_mib is not None),
+        ):
+            if unsupported:
+                raise ConfigError(
+                    f"targets.{name}.container.{key} is not supported on a Slurm target"
+                )
     home_base = common["home_base"]
     node = _load_node_config(name, value.get("node"))
     allocation = _load_allocation_config(name, value.get("allocation"))
