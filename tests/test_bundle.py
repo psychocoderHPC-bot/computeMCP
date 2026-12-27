@@ -120,7 +120,7 @@ class _FakeSFTP:
 
     async def readdir(self, path):
         return [
-            _Entry(name)
+            _Entry(posixpath.basename(name))
             for name in self.store
             if posixpath.dirname(name) == path
         ]
@@ -550,6 +550,8 @@ async def test_shell_fallback_failure_preserves_target_and_cleans_temp(tmp_path)
     deploy_dir.mkdir()
     target_path = deploy_dir / "computemcp-job.sh"
     target_path.write_bytes(b"old bundle")
+    old_marker = deploy_dir / marker_name("old")
+    old_marker.write_bytes(b"old")
     contents = bundle_module.BundleContents(
         (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
     )
@@ -571,6 +573,7 @@ async def test_shell_fallback_failure_preserves_target_and_cleans_temp(tmp_path)
     assert "could not write computemcp-job.sh" in str(excinfo.value)
     assert "invalid input" in str(excinfo.value)
     assert target_path.read_bytes() == b"old bundle"
+    assert not old_marker.exists()
     assert not list(deploy_dir.glob(".computemcp-tmp.*"))
 
 
@@ -743,12 +746,79 @@ async def test_sftp_deploy_publishes_marker_atomically():
         factory, None, deploy_dir, contents, "marker"
     )
     assert store[marker_path] == b"deadbeef"
-    assert len(sftps[0].renames) == 1
-    oldpath, newpath = sftps[0].renames[0]
+    marker_renames = [
+        (oldpath, newpath)
+        for oldpath, newpath in sftps[0].renames
+        if newpath == marker_path
+    ]
+    assert len(marker_renames) == 1
+    oldpath, newpath = marker_renames[0]
     assert ".computemcp-tmp." in oldpath
     assert newpath == marker_path
     assert sftps[0].modes[marker_path] == 0o600
+    file_path = posixpath.join(deploy_dir, "computemcp-job.sh")
+    assert file_path in store
+    assert store[file_path] == b"new bundle\n"
+    assert any(
+        oldpath.startswith(deploy_dir + "/.computemcp-tmp.")
+        and newpath == file_path
+        for oldpath, newpath in sftps[0].renames
+    )
+    expected_mode = (
+        0o700 if "computemcp-job.sh" in bundle_module._EXECUTABLE else 0o600
+    )
+    assert sftps[0].modes[file_path] == expected_mode
     assert not any(".computemcp-tmp." in path for path in store)
+
+
+@pytest.mark.asyncio
+async def test_sftp_deploy_failure_preserves_files_and_clears_previous_marker():
+    deploy_dir = "/remote/bundle"
+    first = posixpath.join(deploy_dir, "computemcp-a.sh")
+    second = posixpath.join(deploy_dir, "computemcp-b.sh")
+    old_marker = posixpath.join(deploy_dir, marker_name("old"))
+    new_marker = posixpath.join(deploy_dir, marker_name("new"))
+    store = {
+        first: b"old a\n",
+        second: b"old b\n",
+        old_marker: b"old",
+    }
+
+    class _FailOnSecondChmodSFTP(_FakeSFTP):
+        def __init__(self, store):
+            super().__init__(store)
+            self.chmod_calls = 0
+
+        async def chmod(self, path, mode):
+            self.chmod_calls += 1
+            if self.chmod_calls == 2:
+                raise OSError("chmod failed")
+            await super().chmod(path, mode)
+
+    def factory(_conn):
+        @contextlib.asynccontextmanager
+        async def manager():
+            yield _FailOnSecondChmodSFTP(store)
+
+        return manager()
+
+    contents = bundle_module.BundleContents(
+        (
+            ("computemcp-a.sh", b"new a\n"),
+            ("computemcp-b.sh", b"new b\n"),
+        ),
+        "new",
+    )
+    with pytest.raises(OSError, match="chmod failed"):
+        await bundle_module._deploy_sftp(
+            factory, None, deploy_dir, contents, marker_name("new")
+        )
+
+    assert old_marker not in store
+    assert new_marker not in store
+    assert store[first] == b"new a\n"
+    assert store[second] == b"old b\n"
+    assert not [path for path in store if ".computemcp-tmp." in path]
 
 
 @pytest.mark.parametrize(
@@ -1414,19 +1484,19 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     conn = _FakeConn(store)
     deploy_dir = resolve_deploy_dir(target)
 
-    # Wrap the shared fake factory so the chmod modes can be inspected.
-    modes: dict[str, int] = {}
-    original_chmod = _FakeSFTP.chmod
+    sftps: list[_FakeSFTP] = []
 
-    async def recording_chmod(self, path, mode):
-        modes[path] = mode
-        await original_chmod(self, path, mode)
+    def factory(_conn):
+        @contextlib.asynccontextmanager
+        async def manager():
+            sftp = _FakeSFTP(store)
+            sftps.append(sftp)
+            yield sftp
 
-    _FakeSFTP.chmod = recording_chmod
-    try:
-        await ensure_deployed(conn, target, sftp_factory=_sftp_factory(store))
-    finally:
-        _FakeSFTP.chmod = original_chmod
+        return manager()
+
+    await ensure_deployed(conn, target, sftp_factory=factory)
+    modes = sftps[0].modes
     assert modes[
         posixpath.join(deploy_dir, "computemcp-slurm-ops.py")
     ] == 0o700

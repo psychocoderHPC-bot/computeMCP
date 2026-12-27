@@ -2423,12 +2423,28 @@ async def _sftp_rename(sftp, oldpath: str, newpath: str) -> None:
 async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, marker: str) -> None:
     async with factory(conn) as sftp:
         await sftp.makedirs(deploy_dir, exist_ok=True)
+        # Invalidate stale markers before replacing any live file so an
+        # interrupted deploy cannot leave a marker claiming the mixed files
+        # still match an old digest.
+        for entry in await sftp.readdir(deploy_dir):
+            stale_name = posixpath.basename(entry.filename)
+            if stale_name.startswith(MARKER_PREFIX) and stale_name != marker:
+                await sftp.remove(posixpath.join(deploy_dir, stale_name))
         for name, data in contents.files:
             path = posixpath.join(deploy_dir, name)
             _reject_unsafe_sftp_target(path, await _sftp_lstat_or_none(sftp, path))
-            async with sftp.open(path, "wb") as handle:
-                await handle.write(data)
-            await sftp.chmod(path, 0o700 if name in _EXECUTABLE else 0o600)
+            tmp_path = posixpath.join(
+                deploy_dir, f".computemcp-tmp.{secrets.token_hex(8)}"
+            )
+            try:
+                async with sftp.open(tmp_path, "wb") as handle:
+                    await handle.write(data)
+                await sftp.chmod(tmp_path, 0o700 if name in _EXECUTABLE else 0o600)
+                await _sftp_rename(sftp, tmp_path, path)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await sftp.remove(tmp_path)
+                raise
         marker_path = posixpath.join(deploy_dir, marker)
         _reject_unsafe_sftp_target(
             marker_path, await _sftp_lstat_or_none(sftp, marker_path)
@@ -2445,12 +2461,6 @@ async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, mark
             with contextlib.suppress(Exception):
                 await sftp.remove(tmp_path)
             raise
-        # Remove stale markers only after the new files and marker are in place.
-        for entry in await sftp.readdir(deploy_dir):
-            name = entry.filename
-            if name.startswith(MARKER_PREFIX) and name != marker:
-                with contextlib.suppress(Exception):
-                    await sftp.remove(posixpath.join(deploy_dir, name))
 
 
 def _result_stderr_text(result, *, limit: int = 512) -> str:
@@ -2492,11 +2502,31 @@ def _shell_safe_write_command(target: str, mode: str, body: str) -> str:
     )
 
 
+def _stale_marker_cleanup_command(deploy_dir: str, marker: str) -> str:
+    quoted_dir = shlex.quote(deploy_dir)
+    marker_path = shlex.quote(posixpath.join(deploy_dir, marker))
+    return (
+        f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "
+        f'if [ -e "$f" ] && [ "$f" != {marker_path} ]; then '
+        f'rm -f "$f" || exit 1; fi; done'
+    )
+
+
 async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker: str, run) -> None:
     quoted_dir = shlex.quote(deploy_dir)
     result = await run(conn, f"mkdir -p {quoted_dir}")
     if getattr(result, "exit_status", 1) != 0:
         raise BundleError(f"could not create deploy dir {deploy_dir}")
+    # Invalidate stale markers before replacing any live file so an
+    # interrupted deploy cannot leave a marker claiming the mixed files
+    # still match an old digest.
+    result = await run(conn, _stale_marker_cleanup_command(deploy_dir, marker))
+    if getattr(result, "exit_status", 1) != 0:
+        detail = _result_stderr_text(result)
+        message = f"could not remove stale bundle markers in {deploy_dir}"
+        if detail:
+            message += f": {detail}"
+        raise BundleError(message)
     for name, data in contents.files:
         # Stream the base64 payload over stdin instead of embedding it in the
         # command line: a shipped helper exceeds Linux MAX_ARG_STRLEN
@@ -2517,7 +2547,6 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
                 message += f": {detail}"
             raise BundleError(message)
     marker_target = posixpath.join(deploy_dir, marker)
-    marker_path = shlex.quote(marker_target)
     marker_command = _shell_safe_write_command(
         marker_target,
         "600",
@@ -2530,11 +2559,6 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
         if detail:
             message += f": {detail}"
         raise BundleError(message)
-    cleanup = (
-        f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "
-        f'[ -e "$f" ] && [ "$f" != {marker_path} ] && rm -f "$f"; done; true'
-    )
-    await run(conn, cleanup)
 
 
 # ---------------------------------------------------------------------------
