@@ -3879,3 +3879,65 @@ async def test_min_interval_attempt_key_is_scoped_per_target(tmp_path):
         env.snapshot, "alpaka", "rosi-two", "q-v100", now=env.clock.now() + 2
     )
     assert other.status == "passed"
+
+
+async def test_draft_max_nodes_capped_by_source_queue_allocation(tmp_path):
+    raw = raw_without_hooks()
+    target = raw["targets"]["rosi"]
+    target["allocation"]["max-nodes"] = 4
+    queue = target["queues"]["q-v100"]
+    queue["limits"]["nodes"] = 4
+    queue["allocation"] = {
+        "single-node": "gpu-proportional",
+        "multi-node": "full",
+        "max-nodes": 1,
+    }
+    queue["test"].update(
+        {
+            "max-nodes": 4,
+            "max-gpus-per-node": 4,
+            "max-cpus-per-node": 48,
+            "max-mem-per-node": "300000M",
+            "max-time": "12:00:00",
+        }
+    )
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    association = {"account": "project123", "qos": "normal"}
+    with pytest.raises(PolicyError) as rejected:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-capped",
+            association=association,
+            association_confirmed=True,
+            overrides={"nodes": 2},
+            now=env.clock.now(),
+        )
+    assert rejected.value.code == "plan_invalid"
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-capped",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    rendered = parsed["targets"]["rosi-capped"]
+    assert rendered["allocation"]["max-nodes"] == 1
+    assert rendered["queues"]["q-v100"]["limits"]["nodes"] == 1
+    assert "allocation" not in rendered["queues"]["q-v100"]
+    merged = validate_merged_artifact(
+        tmp_path,
+        raw,
+        draft.artifacts.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-capped",
+    )
+    profile = merged.targets["rosi-capped"].slurm_policy.queues["q-v100"]
+    assert profile.max_nodes == 1
+    assert profile.allocation.max_nodes == 1

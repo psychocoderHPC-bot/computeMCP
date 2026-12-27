@@ -2601,6 +2601,10 @@ def _v2_candidate_render_context(
     source_alloc = source_target_config.allocation
     if isinstance(source_profile, QueueProfile):
         base_max_nodes = source_profile.max_nodes
+        if source_profile.allocation.max_nodes is not None:
+            base_max_nodes = min(
+                base_max_nodes, source_profile.allocation.max_nodes
+            )
     elif test_policy is not None:
         base_max_nodes = test_policy.max_nodes
     elif (
