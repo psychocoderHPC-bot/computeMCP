@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 #
@@ -7,7 +8,7 @@
 #
 # Actions: build | configure | prepare-run | update | start | stop | shell | fingerprint | endpoint | run | data-gate
 #
-# The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker).
+# The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker|podman).
 # Every path, name and resource comes from the COMPUTEMCP_* environment that
 # the gateway injects; nothing is tied to a specific site.  This file is the
 # only place that knows how to build/configure/start a container.  The Slurm
@@ -762,8 +763,8 @@ case "$ROOT_MODE" in
 esac
 CLEAN_IMAGE="${COMPUTEMCP_CLEAN_IMAGE:-}"
 if [ "$ROOT_MODE" = clean ]; then
-    if [ "$RUNTIME" = docker ]; then
-        echo 'clean root mode requires Apptainer (an immutable SIF), not Docker.' >&2
+    if [ "$RUNTIME" = docker ] || [ "$RUNTIME" = podman ]; then
+        echo 'clean root mode requires Apptainer (an immutable SIF), not Docker or Podman.' >&2
         exit 2
     fi
     [ -n "$CLEAN_IMAGE" ] || {
@@ -818,26 +819,35 @@ DATA_MOUNT_ACCESS=()
 RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
-# Configured limits of a Docker container: empty is not configured, 0 no limit.
-# The swap limit is the total of memory and swap.
+# Configured limits of a Docker or Podman container: empty is not configured,
+# 0 no limit.  The swap limit is the total of memory and swap.
 CONTAINER_CPUS="${COMPUTEMCP_CONTAINER_CPUS:-}"
 CONTAINER_MEMORY_MIB="${COMPUTEMCP_CONTAINER_MEMORY_MIB:-}"
 CONTAINER_MEMORY_SWAP_MIB="${COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB:-}"
 CONTAINER_SHM_SIZE_MIB="${COMPUTEMCP_CONTAINER_SHM_SIZE_MIB:-}"
+CONTAINER_OOM_SCORE_ADJ="${COMPUTEMCP_CONTAINER_OOM_SCORE_ADJ:-}"
 [[ "$CONTAINER_CPUS" =~ ^[0-9]*$ ]] || { echo "Invalid CPU limit: $CONTAINER_CPUS" >&2; exit 2; }
 [[ "$CONTAINER_MEMORY_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid memory limit: $CONTAINER_MEMORY_MIB" >&2; exit 2; }
 [[ "$CONTAINER_MEMORY_SWAP_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid memory and swap limit: $CONTAINER_MEMORY_SWAP_MIB" >&2; exit 2; }
 [[ "$CONTAINER_SHM_SIZE_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid /dev/shm size: $CONTAINER_SHM_SIZE_MIB" >&2; exit 2; }
+[[ "$CONTAINER_OOM_SCORE_ADJ" =~ ^[0-9]*$ ]] || { echo "Invalid OOM score adjustment: $CONTAINER_OOM_SCORE_ADJ" >&2; exit 2; }
 
 if ! { [[ "$SYSTEM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$SYSTEM" != . ] && [ "$SYSTEM" != .. ]; }; then
     echo "Invalid system name: $SYSTEM" >&2
     exit 2
 fi
 case "$RUNTIME" in
-    apptainer|docker) ;;
-    "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;
+    apptainer|docker|podman) ;;
+    "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker or podman.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
+# Rootless Podman needs its own ID mapping and SELinux labels for every mount;
+# only the home of a plain host's container has them.
+if [ "$RUNTIME" = podman ] && { [ "$V2_ENV" = 1 ] || [ "$ACTION" = run ] ||
+    [ -n "$RUN_MODE$WORKSPACE_DIR${COMPUTEMCP_DATA_PLAN_FILE:-}" ]; }; then
+    echo 'Podman serves non-Slurm hosts only: queue environments, headless runs, job workspaces and data mounts need Apptainer or Docker.' >&2
+    exit 2
+fi
 EFFECTIVE_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
 if [ "$V2_ENV" = 1 ] && [ -z "${COMPUTEMCP_HOST_HOME:-}" ]; then
     # provision.sh exports the resolved per-job home into the settings file;
@@ -1236,8 +1246,8 @@ if [ "$RUNTIME" = apptainer ]; then
     esac
 fi
 # ``0`` means "pick a free ephemeral port on this node"; a fixed value must be
-# an unprivileged TCP port.  Docker always needs a concrete container port.
-if [ "$RUNTIME" = docker ] && [ "$CONTAINER_PORT" = 0 ]; then
+# an unprivileged TCP port.  Docker and Podman need a concrete container port.
+if [ "$RUNTIME" != apptainer ] && [ "$CONTAINER_PORT" = 0 ]; then
     CONTAINER_PORT=2222
 fi
 if ! { [[ "$CONTAINER_PORT" =~ ^[0-9]+$ ]] &&
@@ -5489,9 +5499,9 @@ apptainer_fingerprint() {
 }
 
 # ---------------------------------------------------------------------------
-# Docker runtime
+# Docker and Podman runtime
 # ---------------------------------------------------------------------------
-DOCKER_CMD=(docker)
+DOCKER_CMD=("$RUNTIME")
 
 docker_headless_wrapper_content() {
     cat <<'WRAPPER'
@@ -5617,7 +5627,7 @@ WRAPPER
 docker_entrypoint_content() {
     cat <<'ENTRYPOINT'
 #!/usr/bin/env bash
-# Runs as real root INSIDE Docker, never on the host.
+# Runs as root INSIDE the container, never on the host.
 set -euo pipefail
 : "${AGENT_UID:?}" "${AGENT_GID:?}" "${SSH_USER:?}" "${CONTAINER_PORT:?}"
 [[ "$AGENT_UID" =~ ^[0-9]+$ && "$AGENT_GID" =~ ^[0-9]+$ ]] && (( AGENT_UID > 0 ))
@@ -5786,7 +5796,7 @@ docker_check_owner() {
 }
 
 docker_build_image() {
-    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a Docker image.' >&2; exit 1; }
+    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required to build a container image.' >&2; exit 1; }
     local BASE_IMAGE="${IMAGE#docker://}" CONTEXT
     CONTEXT="$(mktemp -d "$STATE/build.XXXXXX")"
     docker_entrypoint_content > "$CONTEXT/computemcp-entrypoint"
@@ -6024,22 +6034,23 @@ PYDOCKERKEY
 
 docker_create_container() {
     "${DOCKER_CMD[@]}" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1 || {
-        echo 'Missing derived Docker image; run build first.' >&2
+        echo 'Missing derived container image; run build first.' >&2
         exit 1
     }
     workspace_start_mounts
     load_data_mounts
     install_authorized_key
-    local ARGS AGENT_UID AGENT_GID CPUS MEMORY
+    local ARGS AGENT_UID AGENT_GID CPUS MEMORY RELABEL=""
     CPUS="$(docker_cpu_limit)" || exit 2
     MEMORY="$(docker_memory_limit_mib)"
     AGENT_UID="$(stat -c %u "$HOST_HOME")"
     AGENT_GID="$(stat -c %g "$HOST_HOME")"
     printf 'Container home will use %s (uid:gid %s:%s)\n' "$HOST_HOME" "$AGENT_UID" "$AGENT_GID" >&2
+    [ "$RUNTIME" = docker ] || RELABEL=",relabel=private"
     ARGS=(--name "$NAME" --restart "$DOCKER_RESTART"
         --label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM"
         --publish "127.0.0.1::$CONTAINER_PORT"
-        --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
+        --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER$RELABEL"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
     if [ "$V2_ENV" = 1 ]; then
@@ -6067,12 +6078,28 @@ docker_create_container() {
     fi
     [ -z "$CONTAINER_MEMORY_SWAP_MIB" ] || ARGS+=(--memory-swap "${CONTAINER_MEMORY_SWAP_MIB}m")
     [ -z "$CONTAINER_SHM_SIZE_MIB" ] || ARGS+=(--shm-size "${CONTAINER_SHM_SIZE_MIB}m")
+    [ -z "$CONTAINER_OOM_SCORE_ADJ" ] || ARGS+=(--oom-score-adj "$CONTAINER_OOM_SCORE_ADJ")
+    if [ "$RUNTIME" = podman ]; then
+        # keep-id preserves the ownership of the home on the host.  It also makes
+        # the host account the default user, so the entrypoint asks for root:
+        # sudo and visudo refuse files that root does not own.  The entrypoint
+        # creates the login account itself and refuses a UID that is taken, so
+        # Podman must not add the host account to /etc/passwd.
+        ARGS+=(--userns keep-id --user root --passwd=false)
+    fi
     local DEVICE GID
     local -A DEVICE_GROUPS=()
     if has_vendor nvidia; then
-        ARGS+=(--gpus all)
+        if [ "$RUNTIME" = podman ]; then
+            # CDI injects the devices; "void" turns the older NVIDIA hook off.
+            # SELinux would deny the container access to the injected devices.
+            ARGS+=(--device nvidia.com/gpu=all --security-opt label=disable
+                --env NVIDIA_VISIBLE_DEVICES=void)
+        else
+            ARGS+=(--gpus all)
+        fi
         for DEVICE in /dev/nvidia*; do
-            [ -c "$DEVICE" ] || continue
+            [ "$RUNTIME" = docker ] && [ -c "$DEVICE" ] || continue
             DEVICE_GROUPS["$(stat -c %g "$DEVICE")"]=1
         done
     fi
@@ -7980,7 +8007,7 @@ case "$RUNTIME" in
                 ;;
         esac
         ;;
-    docker)
+    docker|podman)
         for CMD in "${DOCKER_CMD[0]}" python3; do command -v "$CMD" >/dev/null; done
         "${DOCKER_CMD[@]}" info >/dev/null
         case "$ACTION" in

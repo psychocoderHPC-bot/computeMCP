@@ -134,7 +134,7 @@ Add or extend backend capability contracts in
 - `RemoteExecutor` for the narrow SSH command, PTY and SFTP surface, and
   `SshAliasConfig` for resolver keys.
 - `ContainerRuntimeCapabilities` and `container_runtime_capabilities` for
-  static Apptainer versus Docker differences.
+  static differences of Apptainer, Docker and Podman.
 
 The boundary and contracts modules define no NewTypes; `slurm_policy.PolicyRevision`
 is an existing identifier NewType that stays.

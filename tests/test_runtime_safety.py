@@ -21,7 +21,7 @@ TARGET = "runtime-test"
 CONTAINER_NAME = f"computemcp-{TARGET}"
 
 
-@pytest.fixture(params=("docker",))
+@pytest.fixture(params=("docker", "podman"))
 def runtime_env(request, tmp_path, stubs):
     """Record the actual executable used; never invoke an installed runtime."""
     runtime = request.param

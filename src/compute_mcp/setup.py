@@ -77,7 +77,13 @@ from .config import (
 )
 
 GPU_VENDORS = ("nvidia", "amd", "intel")
-CONTAINER_RUNTIMES = ("apptainer", "docker")
+CONTAINER_RUNTIMES = ("apptainer", "docker", "podman")
+# Podman asks which registry to use for a short name, so its default names one.
+DEFAULT_IMAGES = {
+    "apptainer": "docker://ubuntu:24.04",
+    "docker": "ubuntu:24.04",
+    "podman": "docker.io/library/ubuntu:24.04",
+}
 TRANSPORTS = ("tunnel", "direct")
 JOB_TRANSPORTS = ("direct", "mux")
 # OpenSSH Host aliases are arbitrary tokens; reject whitespace and glob/negation
@@ -907,6 +913,12 @@ def _validate_gpu_vendors(value: str) -> str | None:
     return None
 
 
+def _validate_podman_gpu_vendors(value: str) -> str | None:
+    if value.replace(",", " ").split() not in ([], ["nvidia"]):
+        return "Podman supports only nvidia; use nvidia or leave blank"
+    return None
+
+
 def _validate_container_user(value: str) -> str | None:
     if not value or not CONTAINER_USER_RE.match(value) or value == "root":
         return (
@@ -1285,10 +1297,11 @@ TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("host-home", "$HOME/computemcp-homes/<target>/home", "host home trusted by the container"),
     ("sandbox", False, "informational sandbox flag"),
     ("build-location", "login", "login or compute; compute needs Slurm"),
-    ("cpus", 1, "Docker CPU limit; 0 means no limit"),
-    ("memory", "20G", "Docker memory limit; 0 or '0' means no limit"),
-    ("shm-size", "4G", "size of /dev/shm in a new Docker container"),
+    ("cpus", 1, "Docker/Podman CPU limit; 0 means no limit"),
+    ("memory", "20G", "Docker/Podman memory limit; 0 or '0' means no limit"),
+    ("shm-size", "4G", "size of /dev/shm in a new Docker/Podman container"),
     ("memory-swap", "20G", "total of memory and swap; equal to memory means no swap"),
+    ("oom-score-adj", 500, "OOM score of a new Podman container; higher is killed first"),
 )
 TARGET_NODE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("cpus", 24, "allocatable Slurm CPUs per node"),
@@ -3678,16 +3691,18 @@ def render_target_block(
         }
         container_entries: list[tuple[str, object] | tuple[str, object, str]] = []
         for key, value, hint in TARGET_CONTAINER_OPTIONALS:
-            if key in ("cpus", "memory") and answers.container_runtime != "docker":
+            if key in ("cpus", "memory") and answers.container_runtime == "apptainer":
                 continue
             if key in ("shm-size", "memory-swap") and (
-                answers.container_runtime != "docker" or slurm_configured
+                answers.container_runtime == "apptainer" or slurm_configured
             ):
+                continue
+            if key == "oom-score-adj" and answers.container_runtime != "podman":
                 continue
             if key == "host-home":
                 value = f"$HOME/computemcp-homes/{answers.name}/home"
-            elif key == "image" and answers.container_runtime == "docker":
-                value = "ubuntu:24.04"
+            elif key == "image":
+                value = DEFAULT_IMAGES[answers.container_runtime]
             container_entries.append((key, value, hint))
         lines += _commented_defaults(container_entries, skip=tuple(container_active))
     if slurm_configured and not answers.queue_profiles:
@@ -4786,16 +4801,11 @@ def collect_target(
             default="/scratch/USER/computemcp",
             validator=_validate_storage_root,
         )
-        default_image = (
-            "docker://ubuntu:24.04"
-            if answers.container_runtime == "apptainer"
-            else "ubuntu:24.04"
-        )
         answers.container_image = wizard.ask(
             "Base image",
             description="docker:// registry ref for Apptainer (repeated "
-            "prefix collapsed), plain ref for Docker",
-            default=default_image,
+            "prefix collapsed), plain ref for Docker/Podman",
+            default=DEFAULT_IMAGES[answers.container_runtime],
         )
         vendors = wizard.ask(
             "GPU vendors",
@@ -4803,7 +4813,11 @@ def collect_target(
             "CPU-only",
             default="",
             required=False,
-            validator=_validate_gpu_vendors,
+            validator=(
+                _validate_podman_gpu_vendors
+                if answers.container_runtime == "podman"
+                else _validate_gpu_vendors
+            ),
         )
         answers.container_gpus = tuple(
             v.strip() for v in vendors.replace(" ", "").split(",") if v.strip()
@@ -4900,8 +4914,9 @@ def collect_target(
     # These keys describe the cluster scheduler and affect only the plan.  The
     # question is asked only when a bundle is configured (a scheduler matters
     # only there), and the section itself is gated on the explicit answer so a
-    # plain Docker host gets no node/allocation/slurm block.
-    if answers.bundle:
+    # plain Docker host gets no node/allocation/slurm block.  Podman serves
+    # non-Slurm targets only.
+    if answers.bundle and answers.container_runtime != "podman":
         answers.use_slurm = wizard.confirm(
             "Is this target behind a Slurm scheduler?",
             default=False,

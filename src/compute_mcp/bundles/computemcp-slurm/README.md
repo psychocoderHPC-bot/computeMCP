@@ -16,7 +16,7 @@ and starts the container directly on the route node.
 | File | Role |
 | --- | --- |
 | `computemcp-provision.sh` | Login-node entry point: `prepare`, `submit`, `observe`, `attach`, `cancel`, `detach`, `stop`, `shell`, `status` (no synchronous `provision`, `teardown` or `close` actions) |
-| `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker`; also hosts the fixed internal `data-gate` action called by the batch script before runtime startup |
+| `computemcp-container.sh` | Runtime dispatcher for `apptainer`, `docker` and `podman` (non-Slurm hosts only); also hosts the fixed internal `data-gate` action called by the batch script before runtime startup |
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy (protocol 3, minimum 3; typed operations including `ATTACH`/`DETACH`); dials the relay registered for a `job_id` |
@@ -900,9 +900,9 @@ values.
 
 | `[targets.X.container]` key | Behavior |
 | --- | --- |
-| `runtime` | Selects the Apptainer or Docker code path |
+| `runtime` | Selects the Apptainer or Docker code path; `podman` shares the Docker path and is refused in Slurm jobs |
 | `storage-root` | Base for the system state and sandbox directories; canonical Slurm targets require an absolute safe path, while direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories expanded on the target host; a bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (the policy fallback also rejects root `/` without an explicit home base) |
-| `image` | Base image; `docker://` for Apptainer, plain reference for Docker |
+| `image` | Base image; `docker://` for Apptainer, plain reference for Docker and Podman |
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
 | `host-home` | Directory whose `.ssh/authorized_keys` the container trusts; all v2 container/bundle targets (including non-Slurm/direct and dotted environments) reject overlap with storage/environment/image/writable/state/deploy paths |
 | `sandbox` | Informational request flag; the helper reads the actual path |
@@ -1155,7 +1155,8 @@ so a fakeroot instance is not torn down with a transient step.
 `gpus` is a comma list drawn from `nvidia`, `amd`, `intel`.  The Apptainer path
 adds `--nv` for NVIDIA and binds `/dev/kfd` (AMD) and `/dev/dri` (AMD/Intel).
 The Docker path adds `--gpus all` for NVIDIA, `/dev/kfd` plus
-`seccomp=unconfined` for AMD, and `/dev/dri` for AMD/Intel.  The helper reports
+`seccomp=unconfined` for AMD, and `/dev/dri` for AMD/Intel.  With Podman, NVIDIA
+devices come from CDI (`nvidia.com/gpu=all`).  The helper reports
 and skips a vendor whose device node is missing.  Devices are shared; these
 flags do not reserve GPUs.
 

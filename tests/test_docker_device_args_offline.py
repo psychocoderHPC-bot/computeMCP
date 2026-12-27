@@ -125,12 +125,13 @@ def _write_fake_devices(root: Path) -> None:
     (root / "nvidiactl").symlink_to("/dev/null")
 
 
-def _run_build(tmp_path: Path, vendors: str, *, devices: bool):
+def _run_build(tmp_path: Path, vendors: str, *, devices: bool, runtime: str = "docker"):
     case = tmp_path / f"case-{vendors.replace(',', '_') or 'none'}-{'dev' if devices else 'nodev'}"
     case.mkdir()
     stubbin = case / "bin"
     stubbin.mkdir()
-    for name, content in (("docker", DOCKER_STUB), ("stat", STAT_STUB)):
+    engine_stub = DOCKER_STUB.replace("docker %s", f"{runtime} %s")
+    for name, content in ((runtime, engine_stub), ("stat", STAT_STUB)):
         path = stubbin / name
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
@@ -156,7 +157,7 @@ def _run_build(tmp_path: Path, vendors: str, *, devices: bool):
             "HOME": str(case / "home"),
             "COMPUTEMCP_SYSTEM": "gputest",
             "COMPUTEMCP_STORAGE_ROOT": str(case / "storage"),
-            "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+            "COMPUTEMCP_CONTAINER_RUNTIME": runtime,
             "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
             "COMPUTEMCP_CONTAINER_PORT": "2222",
             "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
@@ -180,7 +181,7 @@ def _run_build(tmp_path: Path, vendors: str, *, devices: bool):
     create_lines = [
         line
         for line in log.read_text(encoding="utf-8").splitlines()
-        if line.startswith("docker create ")
+        if line.startswith(f"{runtime} create ")
     ]
     assert len(create_lines) == 1, log.read_text(encoding="utf-8")
     argv = shlex.split(create_lines[0])
@@ -253,6 +254,16 @@ def test_docker_nvidia_vendor_adds_device_groups_for_nvidia_nodes(tmp_path):
         [NVIDIA_GID, NVIDIA_CTL_GID]
     )
     assert not any("/dev/nvidia" in token for token in argv)
+
+
+def test_podman_gets_nvidia_nodes_through_cdi_without_host_groups(tmp_path):
+    argv, _stderr, _entrypoint = _run_build(
+        tmp_path, "nvidia", devices=True, runtime="podman"
+    )
+
+    assert _flag_values(argv, "--device") == ["nvidia.com/gpu=all"]
+    # A host group has no meaning in the user namespace of rootless Podman.
+    assert "--group-add" not in argv
 
 
 def test_docker_mixed_vendor_keeps_deterministic_both_flag_sets(tmp_path):

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 #
@@ -1104,8 +1105,8 @@ fi
 # Only the stages that build/start a container need the clean base; stop
 # and status must keep working without re-supplying it.
 if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ]; }; then
-    if [ "$RUNTIME" = docker ]; then
-        echo 'clean root mode requires Apptainer (an immutable SIF), not Docker.' >&2
+    if [ "$RUNTIME" = docker ] || [ "$RUNTIME" = podman ]; then
+        echo 'clean root mode requires Apptainer (an immutable SIF), not Docker or Podman.' >&2
         exit 2
     fi
     [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
@@ -1113,6 +1114,11 @@ if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit
         echo 'clean root mode uses a prepared image; build-location = compute is not supported.' >&2
         exit 2
     fi
+fi
+if [ "$RUNTIME" = podman ] && [ "$HAVE_SLURM" = 1 ] &&
+    { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ]; }; then
+    echo 'Podman serves non-Slurm hosts only, and this host has sbatch and srun; use Apptainer or Docker.' >&2
+    exit 2
 fi
 
 # The relay and batch script are only needed in Slurm mode; direct mode neither
@@ -1197,7 +1203,7 @@ if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
     if [ -z "$RUNTIME" ] && [ -s "$STATE/container.runtime" ]; then
         RECORDED_RUNTIME="$(head -n 1 "$STATE/container.runtime" || true)"
         case "$RECORDED_RUNTIME" in
-            apptainer|docker) RUNTIME="$RECORDED_RUNTIME" ;;
+            apptainer|docker|podman) RUNTIME="$RECORDED_RUNTIME" ;;
         esac
     fi
     if [ -z "$RUNTIME" ]; then
@@ -1205,6 +1211,8 @@ if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
             RUNTIME=docker
         elif command -v apptainer >/dev/null 2>&1; then
             RUNTIME=apptainer
+        elif command -v podman >/dev/null 2>&1; then
+            RUNTIME=podman
         fi
     fi
     export COMPUTEMCP_CONTAINER_RUNTIME="$RUNTIME"
@@ -1235,8 +1243,8 @@ resolve_container_endpoint() {
         is_valid_endpoint "$CACHED" || CACHED=""
     fi
     case "$RUNTIME" in
-        docker)
-            if command -v docker >/dev/null 2>&1; then
+        docker|podman)
+            if command -v "$RUNTIME" >/dev/null 2>&1; then
                 while IFS= read -r LINE; do
                     if is_valid_endpoint "$LINE"; then
                         if [ "$LINE" != "$CACHED" ]; then
@@ -1245,7 +1253,7 @@ resolve_container_endpoint() {
                         printf '%s\n' "$LINE"
                         return 0
                     fi
-                done < <(docker container port "$NAME" "$CONTAINER_PORT/tcp" 2>/dev/null || true)
+                done < <("$RUNTIME" container port "$NAME" "$CONTAINER_PORT/tcp" 2>/dev/null || true)
             fi
             if [ -n "$CACHED" ]; then
                 printf '%s\n' "$CACHED"
@@ -1857,9 +1865,9 @@ container_state() {
             [ -d "$SANDBOX" ] && return 1
             return 2
             ;;
-        docker)
-            if docker container inspect "$NAME" >/dev/null 2>&1; then
-                [ "$(docker container inspect --format '{{.State.Running}}' "$NAME")" = true ] && return 0
+        docker|podman)
+            if "$RUNTIME" container inspect "$NAME" >/dev/null 2>&1; then
+                [ "$("$RUNTIME" container inspect --format '{{.State.Running}}' "$NAME")" = true ] && return 0
                 return 1
             fi
             return 2
@@ -1871,11 +1879,12 @@ container_state() {
 runtime_tool() {
     case "$RUNTIME" in
         apptainer) command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; } ;;
-        docker)    command -v docker >/dev/null    || { echo 'docker not found.' >&2; exit 1; } ;;
+        docker|podman) command -v "$RUNTIME" >/dev/null || { echo "$RUNTIME not found." >&2; exit 1; } ;;
         *)
             if command -v apptainer >/dev/null; then RUNTIME=apptainer
             elif command -v docker >/dev/null; then RUNTIME=docker
-            else echo 'Set COMPUTEMCP_CONTAINER_RUNTIME to apptainer or docker.' >&2; exit 1
+            elif command -v podman >/dev/null; then RUNTIME=podman
+            else echo 'Set COMPUTEMCP_CONTAINER_RUNTIME to apptainer, docker or podman.' >&2; exit 1
             fi
             export COMPUTEMCP_CONTAINER_RUNTIME="$RUNTIME"
             ;;
@@ -1888,7 +1897,7 @@ container_missing() {
     fi
     case "$RUNTIME" in
         apptainer) [ ! -d "$SANDBOX" ] ;;
-        docker)    ! docker image inspect "${NAME,,}:latest" >/dev/null 2>&1 ;;
+        docker|podman) ! "$RUNTIME" image inspect "${NAME,,}:latest" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
 }

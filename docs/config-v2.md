@@ -123,7 +123,7 @@ Rules:
   provision/container helpers validate explicit `COMPUTEMCP_STATE_DIR`/
   effective state against homes, `home_base`, `host_home`, deploy,
   environment, image and writable paths and reject a state directory containing
-  the storage root. On Docker targets
+  the storage root. On Docker and Podman targets
   `container.memory` accepts `0`/`"0"` as unlimited and otherwise requires an
   exact whole-MiB conversion; fractional, sub-MiB and overflowing values fail
   at load. A missing container block or storage root fails closed even when

@@ -292,14 +292,14 @@ class MuxTransportContract(Protocol):
 # Container runtime capabilities
 # ---------------------------------------------------------------------------
 
-ContainerRuntimeName = Literal["apptainer", "docker"]
+ContainerRuntimeName = Literal["apptainer", "docker", "podman"]
 ContainerRootMode = Literal["fakeroot", "clean"]
 ContainerBuildLocation = Literal["login", "compute"]
 GpuVendor = Literal["nvidia", "amd", "intel"]
 
 
 class ContainerRuntimeCapabilities(TypedDict):
-    """Static Apptainer-vs-Docker capability and CLI-flag differences.
+    """Static capability and CLI-flag differences of the container runtimes.
 
     Derived from ``config.ContainerConfig`` validation and the shipped
     ``computemcp-container.sh`` (including GPU device handling and published
@@ -352,6 +352,28 @@ def container_runtime_capabilities(runtime: str) -> ContainerRuntimeCapabilities
                 "seccomp=unconfined",
             ),
             "intel_gpu_args": ("--device", "/dev/dri:/dev/dri"),
+            "cpu_limit_flag": "--cpus",
+            "memory_limit_flag": "--memory",
+            "requires_concrete_container_port": True,
+            "port_publish_flag": "--publish",
+        }
+        return result
+    if runtime == "podman":
+        result = {
+            "runtime": "podman",
+            "root_modes": ("fakeroot",),
+            "root_mode_flag": None,
+            "build_locations": ("login",),
+            "nvidia_gpu_args": (
+                "--device",
+                "nvidia.com/gpu=all",
+                "--security-opt",
+                "label=disable",
+                "--env",
+                "NVIDIA_VISIBLE_DEVICES=void",
+            ),
+            "amd_gpu_args": (),
+            "intel_gpu_args": (),
             "cpu_limit_flag": "--cpus",
             "memory_limit_flag": "--memory",
             "requires_concrete_container_port": True,
