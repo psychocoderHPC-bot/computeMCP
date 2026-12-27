@@ -132,6 +132,39 @@ if [ "$ASSIGNMENTS_ALLOWED" = 1 ]; then
                 ;;
         esac
     done
+    if [ "$ENV_COUNT" -gt 0 ]; then
+        # Drop an optional `--` after the leading assignments: GNU env stops
+        # option parsing at the first assignment operand and would treat a
+        # later `--` as the command name.
+        ARG_INDEX=0
+        HAS_SEPARATOR=0
+        for ARG in "$@"; do
+            if [ "$ARG_INDEX" -eq "$ENV_COUNT" ]; then
+                if [ "$ARG" = "--" ]; then
+                    HAS_SEPARATOR=1
+                fi
+                break
+            fi
+            ARG_INDEX=$((ARG_INDEX + 1))
+        done
+        if [ "$HAS_SEPARATOR" = 1 ]; then
+            ROTATE=$ENV_COUNT
+            while [ "$ROTATE" -gt 0 ]; do
+                FIRST_ARG="$1"
+                shift
+                set -- "$@" "$FIRST_ARG"
+                ROTATE=$((ROTATE - 1))
+            done
+            shift
+            ROTATE=$(($# - ENV_COUNT))
+            while [ "$ROTATE" -gt 0 ]; do
+                FIRST_ARG="$1"
+                shift
+                set -- "$@" "$FIRST_ARG"
+                ROTATE=$((ROTATE - 1))
+            done
+        fi
+    fi
     [ "$ENV_COUNT" -lt "$#" ] || usage
 fi
 

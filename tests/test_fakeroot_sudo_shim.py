@@ -270,6 +270,61 @@ def test_sudo_shim_double_dash_keeps_assignment_as_command(tmp_path):
     assert calls.read_text(encoding="utf-8").strip() == "FOO=bar"
 
 
+def test_sudo_shim_double_dash_after_env_assignments(tmp_path):
+    stub, calls, env_log = _fakeroot_stub(tmp_path)
+    env = _base_env(tmp_path, stub)
+    env.pop("FOO", None)
+    args = [
+        "-n",
+        "-u",
+        "root",
+        "FOO=bar",
+        "WITH=two words",
+        "--",
+        "/bin/sh",
+        "-c",
+        'printf "%s|%s\\n" "${FOO-unset}" "$WITH"',
+    ]
+    result = subprocess.run(
+        [str(SHIM), *args],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "bar|two words\n"
+    assert result.stderr == ""
+    call_line = calls.read_text(encoding="utf-8").splitlines()[-1]
+    assert call_line.startswith("env FOO=bar WITH=two words /bin/sh -c ")
+    assert " -- " not in call_line
+
+    if shutil.which("fakeroot") is not None:
+        live_result = subprocess.run(
+            [
+                "fakeroot",
+                "--",
+                "env",
+                f"COMPUTEMCP_SUDO_FAKEROOT={stub}",
+                str(SHIM),
+                *args,
+            ],
+            text=True,
+            env=env,
+            capture_output=True,
+        )
+        assert live_result.returncode == 0, live_result.stderr
+        assert live_result.stdout == "bar|two words\n"
+        assert live_result.stderr == ""
+
+    result = subprocess.run(
+        [str(SHIM), "FOO=bar", "--"],
+        text=True,
+        env=env,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+
+
 def test_sudo_shim_strips_stale_fakeroot_environment(tmp_path):
     stub, calls, env_log = _fakeroot_stub(tmp_path)
     env = _base_env(tmp_path, stub)
