@@ -994,6 +994,62 @@ async def test_ensure_deployed_rejects_resolved_symbolic_home_base_overlap(
 
 
 @pytest.mark.asyncio
+async def test_ensure_deployed_rejects_resolved_home_base_inside_storage_root(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path, deploy_dir="/scratch/foo")
+    target = replace(
+        target,
+        home_base="$HOME/computemcp-homes",
+        container=replace(target.container, storage_root="/work"),
+    )
+    conn = _HomeConn("/work/alice")
+
+    def exploding_factory(_conn):
+        raise AssertionError(
+            "resolved home_base/storage-root overlap must reject before SFTP"
+        )
+
+    with pytest.raises(
+        BundleError, match="home_base.*overlaps the storage-root path"
+    ):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == [bundle_module.HOME_COMMAND]
+
+
+@pytest.mark.asyncio
+async def test_ensure_deployed_rejects_resolved_host_home_covering_home_base(
+    tmp_path,
+):
+    from dataclasses import replace
+
+    target = _bundle_target(tmp_path)
+    target = replace(
+        target,
+        home_base="$HOME/computemcp-homes",
+        container=replace(
+            target.container,
+            storage_root="/scratch/u",
+            host_home="/work/alice",
+        ),
+    )
+    conn = _HomeConn("/work/alice")
+
+    def exploding_factory(_conn):
+        raise AssertionError(
+            "resolved host_home/home_base overlap must reject before SFTP"
+        )
+
+    with pytest.raises(
+        BundleError, match="host_home.*overlaps the workspace root"
+    ):
+        await ensure_deployed(conn, target, sftp_factory=exploding_factory)
+    assert conn.commands == [bundle_module.HOME_COMMAND]
+
+
+@pytest.mark.asyncio
 async def test_ensure_deployed_rejects_resolved_home_deploy_into_state_before_remote_ops(
     tmp_path,
 ):
