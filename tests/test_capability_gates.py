@@ -515,6 +515,74 @@ def test_test_only_result_parser_version_mismatch_is_unsupported():
     assert rejected.diagnostics[0]["code"] == "unsupported_capability"
 
 
+class _RefusingSessionConn:
+    """Connection double whose session channel open is always refused."""
+
+    def __init__(self):
+        self.commands: list[str] = []
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        raise RuntimeError("session channel refused (MaxSessions=1)")
+
+
+async def test_deployed_manifest_provider_avoids_refused_session_channel(
+    tmp_path,
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    manifest_bytes = (deploy_dir / "bundle-manifest.json").read_bytes()
+    target = _target_config(tmp_path, deploy_dir).targets["rosi"]
+    conn = _RefusingSessionConn()
+    transport = SlurmOpsTransport(
+        target,
+        connection=conn,
+        deploy_dir="/remote/bundle",
+        deployed_manifest_provider=lambda _target: manifest_bytes,
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is True
+    assert caps.job_name_binding_v1 is True
+    assert conn.commands == []
+
+
+async def test_deployed_manifest_accepts_awaitable_callable_and_reader(
+    tmp_path,
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    manifest_bytes = (deploy_dir / "bundle-manifest.json").read_bytes()
+    target = _target_config(tmp_path, deploy_dir).targets["rosi"]
+
+    async def manifest_callable(_target):
+        return manifest_bytes
+
+    conn = _RefusingSessionConn()
+    callable_transport = SlurmOpsTransport(
+        target,
+        connection=conn,
+        deploy_dir="/remote/bundle",
+        deployed_manifest=manifest_callable,
+    )
+    callable_caps = await callable_transport.deployed_capabilities(target)
+    assert callable_caps.available is True
+    assert callable_caps.job_name_binding_v1 is True
+    assert conn.commands == []
+
+    async def manifest_reader(_target, _deploy_dir):
+        return manifest_bytes
+
+    reader_conn = _RefusingSessionConn()
+    reader_transport = SlurmOpsTransport(
+        target,
+        connection=reader_conn,
+        deploy_dir="/remote/bundle",
+        deployed_manifest_reader=manifest_reader,
+    )
+    reader_caps = await reader_transport.deployed_capabilities(target)
+    assert reader_caps.available is True
+    assert reader_caps.job_name_binding_v1 is True
+    assert reader_conn.commands == []
+
+
 async def test_capability_helpers_fail_closed_after_target_removed_reload(tmp_path):
     import dataclasses
 
