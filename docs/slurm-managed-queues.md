@@ -1914,9 +1914,9 @@ Job submission selection uses repeatable `--data-handle HANDLE` on
 `target-sbatch` and `target-shared` (including `--dry-run`):
 
 ```bash
-computeMCP-gatewayctl --client picongpu-agent --json target-sbatch jupiter --queue gpu --environment picongpu --request-id campaign42-run1 --data-handle data_input --data-handle data_results
-computeMCP-gatewayctl target-sbatch jupiter --data-handle data_input --dry-run
-computeMCP-gatewayctl target-shared jupiter --data-handle data_shared_input --dry-run
+computeMCP-gatewayctl --client picongpu-agent --json target-sbatch jupiter --queue gpu --environment picongpu --request-id campaign42-run1 --data-handle data_aaaaaaaaaaaaaaaa --data-handle data_bbbbbbbbbbbbbbbb
+computeMCP-gatewayctl target-sbatch jupiter --data-handle data_aaaaaaaaaaaaaaaa --dry-run
+computeMCP-gatewayctl target-shared jupiter --data-handle data_cccccccccccccccc --dry-run
 ```
 
 Handles normalize to sorted unique order, reject duplicates/invalid IDs/lists
