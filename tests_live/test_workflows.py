@@ -589,16 +589,19 @@ async def test_direct_non_slurm_target_route_host_key_and_persisted_home(
         else:
             assert "user=ubuntu" in identity["stdout"]
             assert "user=root" not in identity["stdout"]
-        if ctx.runtime == "podman":
+        if ctx.runtime != "apptainer":
             limits = await exec_in_target(
                 http,
                 token,
                 "direct",
-                "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max "
-                "/proc/self/oom_score_adj; df -m --output=size /dev/shm | tail -1",
+                "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max; "
+                "df -m --output=size /dev/shm | tail -1; cat /proc/self/oom_score_adj",
                 cwd="/home/ubuntu",
             )
-            assert limits["stdout"].split() == ["2147483648", "0", "500", "256"]
+            *sizes, oom_score_adj = limits["stdout"].split()
+            assert sizes == ["2147483648", "0", "256"]
+            if ctx.runtime == "podman":
+                assert oom_score_adj == "500"
 
         written = await exec_in_target(
             http,

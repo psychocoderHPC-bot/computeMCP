@@ -427,10 +427,11 @@ def render_config(args: argparse.Namespace) -> str:
     add(f"image = {toml_str(image)}")
     add("gpus = []")
     add('build-location = "login"')
-    if runtime == "podman":
+    if runtime != "apptainer":
         add('memory = "2G"')
         add('memory-swap = "2G"')
         add('shm-size = "256M"')
+    if runtime == "podman":
         add("oom-score-adj = 500")
     add("")
 

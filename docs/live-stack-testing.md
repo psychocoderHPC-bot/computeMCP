@@ -209,7 +209,7 @@ drives the public HTTP API and asserts:
 - the non-Slurm direct target on the shared route: `target-connect`/exec/stop/
   reconnect via `target-connect`, runtime-specific identity, absence of Slurm
   commands, persistent shared-home file handoff, the configured limits and
-  `/dev/shm` size with Podman, and host-key mode assertions
+  `/dev/shm` size with Docker and Podman, and host-key mode assertions
   (route pin, secured managed env pin, off-mode absence of container pin,
   secured direct `accept-new` pin written back to config, or off-mode absence
   of direct pin);
