@@ -922,16 +922,15 @@ keys are limited to the allowlist above):
 ```toml
 [targets.myTargetHost.slurm.sbatch]
 ntasks-per-node = 1          # --ntasks-per-node=1
-gres = ["gpu:2", "v100"]     # --gres=gpu:2 --gres=v100
-mem = "100G"                 # --mem=100G
+constraint = "gpu-v100"      # --constraint=gpu-v100
 
 [targets.myTargetHost.slurm.sbatch.mapping]
 gpus-per-node = "gres"
+memory-per-node = "mem"
 
 [targets.myTargetHost.slurm.srun]
 ntasks-per-node = 1
-cpus-per-task = 8
-gpu-bind = "per-socket"
+cpu-bind = "sockets"
 ```
 
 ### Mapping vocabulary (nested `.mapping` table)
@@ -1189,7 +1188,7 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   [Manual options](#manual-options-rendering-rules); valid Slurm options
   outside it (for example `requeue`, `mail-type`, `chdir`) are configuration
   errors at load, preview and policy planning. The dictionary
-  entries above (`ntasks-per-node`, `gpu-bind`, `gres`, `mem`, etc.) are
+  entries above (`ntasks-per-node`, `cpu-bind`, `gres`, `mem`, etc.) are
   representative; `partition`, `account`, `qos` and `time` belong to the queue
   profile and are rejected in v2 stages. This reference does not enumerate the
   Slurm manual options.
