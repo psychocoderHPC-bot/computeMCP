@@ -23,7 +23,7 @@ mandatory for every compute MCP action: discovery, exec, sessions, file
 transfer, and remote-agent delegation. Do not call `computeMCP_targets()`,
 open a session, transfer a file, or delegate to a remote agent before you
 have read this document. Skipping the load has already caused missed rules,
-such as the non-TTY stdin warning in the "Run a command" section.
+such as the exec stdin semantics in the "Run a command" section.
 
 ## 0. Tool names and client namespacing
 
@@ -1189,27 +1189,17 @@ persistent session (`computeMCP_session_create`/`write`/`read`/`close`) or,
 on Slurm targets, start and wait on a job (`computeMCP_job_start`/
 `computeMCP_job_wait`) and address it with `job_id`.
 
-### Non-TTY stdin can block stdin-reading CLIs
+### Non-TTY stdin and stdin-reading CLIs
 
-`opencode run ...` launched through `computeMCP_exec` can hang right after
-logging `init` and never create a session. The process parks in `ep_poll` with
-no network or DB activity, and only a hard kill ends it.
+`computeMCP_exec` runs the command over SSH with a stdin pipe. If you pass a
+`stdin` payload, it writes the payload to the pipe and closes the writer, so
+the remote command receives EOF after the input. If you omit `stdin`, it closes
+the writer immediately, so the remote command receives EOF right away.
 
-`computeMCP_exec` runs the command over SSH with no input payload, so the
-remote command's stdin is an open pipe that never reaches EOF. Reading that
-pipe blocks until the tool timeout. Redirect stdin explicitly:
-
-```bash
-opencode run "..." </dev/null
-```
-
-Passing a finite `stdin` payload through `computeMCP_exec` writes the input and
-closes the channel, so a finite stdin payload closes the pipe after the input.
-An interactive terminal gives a TTY, which is why the same command does not
-block there.
-
-Other non-TTY CLIs that read stdin can block the same way. Redirect stdin with
-`</dev/null` unless the command consumes input.
+Non-TTY CLIs that read stdin therefore see EOF instead of blocking forever on
+an open pipe; redirecting with `</dev/null` is unnecessary for EOF delivery.
+An interactive terminal gives a TTY, which is why the same command can behave
+differently there.
 
 ## 3. Persistent and parallel sessions
 

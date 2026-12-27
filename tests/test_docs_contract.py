@@ -1660,6 +1660,14 @@ def test_compute_node_prerequisites_cover_batch_script_tools():
     assert re.search(r"^flock ", job_script, re.MULTILINE)
 
 
+def test_skill_documents_exec_stdin_eof_contract():
+    text = _normalized_lower(REPO / "skills/computeMCP/SKILL.md")
+    assert "never reaches eof" not in text
+    assert "stdin is an open pipe" not in text
+    assert "closes the writer immediately" in text
+    assert "receives eof after the input" in text
+
+
 def test_docs_do_not_advertise_removed_v1_legacy_support():
     # The scan must catch positive advertising, not reject negative or
     # warning statements that say the removed form is rejected.
