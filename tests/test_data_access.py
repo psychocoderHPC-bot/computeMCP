@@ -521,6 +521,40 @@ def test_corruption_is_fail_closed(tmp_path: Path) -> None:
     assert excinfo3.value.code == "state_corrupt"
 
 
+def test_non_utf8_state_files_are_corrupt(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    service.sync_clients(["alice"])
+    req = approved_grant(service, path="/project/input")
+    assert req.resource_id is not None and req.grant_id is not None
+
+    job_id = "job-" + "a" * 32
+    activation_path = tmp_path / "state" / "data" / "activation" / f"{job_id}.json"
+    activation_path.write_bytes(b"\xff")
+    for call in (
+        lambda: service.get_activation_decision(job_id),
+        lambda: service.stored_activation_decision(job_id),
+        lambda: service.activation_authorized(job_id),
+    ):
+        with pytest.raises(DataAccessError) as excinfo:
+            call()
+        assert excinfo.value.code == "state_corrupt"
+        assert excinfo.value.status == 503
+
+    grant_path = tmp_path / "state" / "data" / "grants" / f"{req.grant_id}.json"
+    grant_path.write_bytes(b"\xff")
+    with pytest.raises(DataAccessError) as excinfo_grant:
+        service.effective_grant_for("alice", req.grant_id)
+    assert excinfo_grant.value.code == "state_corrupt"
+    assert excinfo_grant.value.status == 503
+
+    identities_path = tmp_path / "state" / "data" / "identities.json"
+    identities_path.write_bytes(b"\xff")
+    with pytest.raises(DataAccessError) as excinfo_identities:
+        service.list_requests(caller="alice", admin=False)
+    assert excinfo_identities.value.code == "state_corrupt"
+    assert excinfo_identities.value.status == 503
+
+
 def test_crash_journal_replay_on_restart(tmp_path: Path) -> None:
     clock = MutableClock()
     service = make_service(tmp_path, clock)

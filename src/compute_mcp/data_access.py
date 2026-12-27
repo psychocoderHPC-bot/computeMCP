@@ -513,7 +513,7 @@ class DataAccessService:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise DataAccessError(
                 "state_corrupt", "persisted data state is corrupt", 503
             ) from None
@@ -563,7 +563,7 @@ class DataAccessService:
             raw = self._identities_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return _IdentityRegistry()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise DataAccessError(
                 "state_corrupt", "persisted data state is corrupt", 503
             ) from None
@@ -2358,7 +2358,7 @@ class DataAccessService:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise DataAccessError(
                 "state_corrupt", "persisted data state is corrupt", 503
             ) from None
