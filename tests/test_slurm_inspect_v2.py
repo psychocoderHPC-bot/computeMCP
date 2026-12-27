@@ -1581,6 +1581,173 @@ async def test_job_scoped_accounting_diagnose_allow_shared_visibility(
     assert len(transport.calls) == calls
 
 
+async def test_jobs_inventory_allow_shared_visibility_for_non_creator(
+    tmp_path,
+):
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["slurm"]["shared-queue"] = "q-v100"
+    raw["clients"]["shareduser"] = {
+        "token": "tok-shareduser",
+        "access": {
+            "rosi": {
+                "max-jobs": 2,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                        "shared-use": True,
+                    },
+                    "q-h100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                        "shared-use": True,
+                    },
+                },
+            }
+        },
+    }
+    raw["clients"]["noshared"] = {
+        "token": "tok-noshared",
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                        "shared-use": False,
+                    }
+                },
+            }
+        },
+    }
+    snap = snapshot_for(raw)
+    rec_shared = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="394-shared-visible",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="development",
+            sid="760",
+        ),
+        kind="shared",
+    )
+    rec_shared_hidden = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="394-shared-hidden",
+            queue="q-v100",
+            partition="gpu-v100-int",
+            environment="benchmark",
+            sid="761",
+        ),
+        kind="shared",
+    )
+    rec_private = make_job_record(
+        "alpaka",
+        request_id="394-private",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="762",
+    )
+    rec_shared_offqueue = dataclasses.replace(
+        make_job_record(
+            "alpaka",
+            request_id="394-shared-offqueue",
+            queue="q-h100",
+            partition="gpu-h100",
+            environment="development",
+            sid="763",
+        ),
+        kind="shared",
+    )
+    rec_shared_preset = make_preset_job_record(
+        "alpaka",
+        request_id="394-shared-preset",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="764",
+    )
+    # Craft an invalid hybrid record to verify shared preset provenance is
+    # rejected fail-closed even if it bypasses schema validation.
+    rec_shared_preset.kind = "shared"
+    store = MemoryStore(
+        [
+            rec_shared,
+            rec_shared_hidden,
+            rec_private,
+            rec_shared_offqueue,
+            rec_shared_preset,
+        ]
+    )
+    by_sid = {
+        "760": rec_shared,
+        "761": rec_shared_hidden,
+        "762": rec_private,
+        "763": rec_shared_offqueue,
+        "764": rec_shared_preset,
+    }
+
+    def handler(target, request):
+        if request.kind == "jobs":
+            return result(
+                [managed_job(by_sid[sid], scheduler_id=sid) for sid in by_sid]
+            )
+        sid = request.filters.scheduler_id
+        return result(
+            [managed_job(by_sid[sid], scheduler_id=sid, state="RUNNING")]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    # A non-creator with shared-use plus queue/environment visibility on the
+    # pinned shared queue sees the shared job in the jobs inventory.
+    jobs = await env.service.inspect(
+        env.snapshot, "shareduser", "rosi", "jobs", now=clock.now()
+    )
+    assert jobs.unavailable is False
+    assert [row["managed_job_id"] for row in jobs.rows] == [rec_shared.job_id]
+    assert jobs.rows[0]["queue"] == "q-v100"
+    assert jobs.rows[0]["environment"] == "development"
+
+    jobs_dev = await env.service.inspect(
+        env.snapshot,
+        "shareduser",
+        "rosi",
+        "jobs",
+        environment="development",
+        now=clock.now(),
+    )
+    assert [row["managed_job_id"] for row in jobs_dev.rows] == [
+        rec_shared.job_id
+    ]
+
+    # Hidden environments, off-queue shared records, preset-identity shared
+    # records and foreign private records stay omitted.
+    dumped = json.dumps(jobs.to_dict(), sort_keys=True)
+    for excluded in (
+        rec_shared_hidden,
+        rec_private,
+        rec_shared_offqueue,
+        rec_shared_preset,
+    ):
+        assert excluded.job_id not in dumped
+
+    # A client with only queue/environment visibility but no shared-use grant
+    # does not see the shared job.
+    jobs_noshared = await env.service.inspect(
+        env.snapshot, "noshared", "rosi", "jobs", now=clock.now()
+    )
+    assert jobs_noshared.rows == ()
+
+
 async def test_job_scoped_env_allows_preset_owner_and_admin_filters(
     tmp_path,
 ):

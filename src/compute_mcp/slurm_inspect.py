@@ -96,6 +96,7 @@ from .slurm_policy import (
     queue_environments_granted,
     queue_visible,
     resolve_partition_selector,
+    shared_use_granted,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -1293,6 +1294,57 @@ def _v2_record_visible(
             for alias in visible
         )
     return False
+
+
+def _jobs_shared_record_visible(
+    snapshot: PolicySnapshot,
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    record: JobRecord,
+    *,
+    principal: str,
+    environment_filter: str | None = None,
+) -> bool:
+    """Fail-closed shared-job visibility for the jobs/squeue inventory.
+
+    Mirrors gateway ``_job_record_visible``: shared records never expose preset
+    identity, must name the pinned shared queue, and require the caller's
+    shared-use and queue/environment grants.  Targets without canonical v2
+    Slurm policy fail closed.
+    """
+    if not _v2_slurm(snapshot, target_policy):
+        return False
+    if _record_has_preset_identity(record):
+        return False
+    shared_queue = target_policy.shared_queue
+    if shared_queue is None:
+        return False
+    profile = target_policy.queues.get(shared_queue)
+    if not isinstance(profile, QueueProfile):
+        return False
+    if not queue_visible(snapshot, principal, target, shared_queue):
+        return False
+    if record.queue != shared_queue:
+        return False
+    if not shared_use_granted(client_policy, target, shared_queue):
+        return False
+    default_env = profile.default_environment
+    if default_env is None and len(profile.environments) == 1:
+        default_env = next(iter(profile.environments))
+    if default_env is None or not environment_granted(
+        client_policy, target, shared_queue, default_env
+    ):
+        return False
+    env = _record_environment(record)
+    if environment_filter is not None and env != environment_filter:
+        return False
+    if env is not None:
+        if env not in profile.environments:
+            return False
+        if not environment_granted(client_policy, target, shared_queue, env):
+            return False
+    return True
 
 
 def _record_visible(
@@ -3680,7 +3732,18 @@ class SlurmInspectionService:
         for record in records:
             if record.target != target:
                 continue
-            if not operator and record.owner_client_id != principal:
+            if getattr(record, "kind", None) == "shared":
+                if not _jobs_shared_record_visible(
+                    snapshot,
+                    target_policy,
+                    client_policy,
+                    target,
+                    record,
+                    principal=principal,
+                    environment_filter=env_filter,
+                ):
+                    continue
+            elif not operator and record.owner_client_id != principal:
                 continue
             if record.state == "terminal":
                 continue
