@@ -1429,6 +1429,57 @@ def test_v2_non_slurm_layout_rejects_deploy_state_and_home_overlaps():
         parse_config(raw)
 
 
+def test_v2_bare_storage_root_rejected_at_config_load():
+    def non_slurm():
+        return {
+            CONFIG_VERSION_KEY: CONFIG_VERSION_V2,
+            "targets": {
+                "host": {
+                    "ssh_targets": ["host"],
+                    "user": "me",
+                    "client_key": "/tmp/key",
+                    "host_key_check": "off",
+                    "container": {
+                        "runtime": "docker",
+                        "storage-root": "$HOME",
+                        "image": "ubuntu:24.04",
+                    },
+                    "bundle": {
+                        "source": "computemcp-container",
+                        "deploy-dir": "/srv/bundle",
+                    },
+                }
+            },
+            "clients": {
+                "one": {
+                    "token": "one",
+                    "access": {"host": {"max-jobs": 1}},
+                }
+            },
+        }
+
+    # Direct/non-Slurm bare roots can never derive a disjoint home_base or
+    # separate from an explicit one, so load rejects them up front.
+    for storage_root in ("$HOME", "~", "/", "$HOME/", "~/"):
+        for home_base in (None, "/scratch/homes", "$HOME/homes"):
+            raw = non_slurm()
+            raw["targets"]["host"]["container"]["storage-root"] = storage_root
+            if home_base is not None:
+                raw["targets"]["host"]["home_base"] = home_base
+            with pytest.raises(ConfigError, match="storage-root must not"):
+                parse_config(raw)
+
+    # Canonical Slurm rejects the filesystem root at the same validation step
+    # even with an explicit absolute home_base.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = "/"
+    raw["targets"]["site"]["home_base"] = "/scratch/operator/homes"
+    with pytest.raises(
+        ConfigError, match="storage-root must not be the filesystem root"
+    ):
+        parse_config(raw)
+
+
 # -- Split includes, credentials, wildcards, aliases and mixed ACLs ------
 
 

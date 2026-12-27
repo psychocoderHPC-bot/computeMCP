@@ -819,6 +819,24 @@ def _validate_remote_path(value: str) -> str | None:
     return None
 
 
+def _validate_storage_root(value: str) -> str | None:
+    """Accept a storage-root path while rejecting the bare root.
+
+    A storage root of ``/`` or a bare ``$HOME``/``~`` root can never load: it
+    cannot derive a disjoint default ``home_base`` and overlaps every explicit
+    ``home_base`` under canonical layout separation.
+    """
+    message = _validate_remote_path(value)
+    if message:
+        return message
+    if value in ("$HOME", "~"):
+        return (
+            "storage root must not be a bare $HOME/~ root; use a subdirectory "
+            "below $HOME or a dedicated absolute directory"
+        )
+    return None
+
+
 def _validate_bundle_deploy_path(value: str) -> str | None:
     """Accept an absolute path or a leading ``$HOME``/``~`` reference.
 
@@ -3469,7 +3487,7 @@ def render_target_block(
                     "the filesystem root '/'"
                 )
         else:
-            message = _validate_remote_path(answers.container_storage_root)
+            message = _validate_storage_root(answers.container_storage_root)
             if message:
                 raise ConfigError(
                     f"target {answers.name!r} container.storage-root: {message}"
@@ -4745,7 +4763,7 @@ def collect_target(
             "visible to login and compute nodes, e.g. "
             "/scratch/USER/computemcp",
             default="/scratch/USER/computemcp",
-            validator=_validate_remote_path,
+            validator=_validate_storage_root,
         )
         default_image = (
             "docker://ubuntu:24.04"
