@@ -9493,6 +9493,15 @@ class JobManager:
             if new_primary != previous_primary:
                 self._clear_record_readiness(current)
                 self.store.clear_ready(current.job_id)
+                if current.state == READY:
+                    # READY only allows STOPPING/TERMINAL transitions.  Match
+                    # the record_ack conflict quarantine so the new primary's
+                    # observation below can attach or mark it ready.
+                    current.state = SUBMISSION_UNKNOWN
+                    current.scheduler_state = None
+                    current.scheduler_status = None
+                    current.scheduler_code = None
+                    current.updated_at = when
             current.slurm_job_id = new_primary
             current.conflicting_slurm_job_ids = tuple(
                 sid for sid in current_known if sid != new_primary
