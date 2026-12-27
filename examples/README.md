@@ -113,7 +113,8 @@ short docs hints, and comments for the protected fakeroot host-identity
 boundary, pending-trust operator adoption and readiness fields. Login hooks run
 once at helper startup before Slurm/prerequisite detection and for
 `attach`/`shell`; managed `sbatch` and `srun` keys share the provisioning
-helper allowlist (scalar values only, `n` maps to `ntasks`, no submission-only
+helper allowlist (scalar values only, long option keys only; `ntasks` is the
+only accepted task-count key and short `n` is rejected; no submission-only
 or unlisted options) and a total `ntasks` must divide evenly by the node count;
 `#SBATCH`/`#PBS`/`#BSUB` directives are rejected. Test-policy associations use
 only the literal `@site-default` sentinel for site defaults (concrete names

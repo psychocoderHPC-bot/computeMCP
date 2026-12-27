@@ -113,6 +113,39 @@ def test_docs_describe_every_cli_command():
         assert view in (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
 
 
+def test_managed_slurm_docs_reject_short_n_alias():
+    old_wording = (
+        "maps to `ntasks`",
+        "canonicalized to `ntasks`",
+        "canonicalizes to `ntasks`",
+        "`ntasks`/`n` mapping",
+    )
+    for path in (
+        REPO / "examples" / "README.md",
+        REPO / "README.md",
+        REPO / "docs" / "slurm-managed-queues.md",
+        REPO / "docs" / "config-v2.md",
+        REPO / "docs" / "provisioning.md",
+        REPO / "docs" / "architecture.md",
+        REPO / "docs" / "configuration.md",
+        REPO / "CHANGELOG.md",
+    ):
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        assert (
+            "`ntasks` is the only accepted task-count key and short `n` is rejected"
+            in text
+        ), f"{path.relative_to(REPO)} omits the managed `ntasks`-only contract"
+        for wording in old_wording:
+            assert wording not in text, (
+                f"{path.relative_to(REPO)} still states {wording!r}"
+            )
+    fakes = " ".join(
+        (REPO / "tests" / "fakes" / "fakes.md").read_text(encoding="utf-8").split()
+    )
+    for wording in old_wording:
+        assert wording not in fakes, f"tests/fakes/fakes.md still states {wording!r}"
+
+
 def test_skill_names_match_mcp_tools():
     server = (REPO / "src" / "compute_mcp" / "mcp_server.py").read_text()
     skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()

@@ -883,9 +883,10 @@ min-interval-seconds = 15
   `PARTITION`) and can inspect only those stub partitions. See
   [`examples/minimal-inspection.toml`](../examples/minimal-inspection.toml).
   Managed `slurm.sbatch` and `slurm.srun` stages share the expanded allocation
-  allowlist, reject submission-only options and array values, and reject
-  unlisted/prohibited options; `n` is canonicalized to `ntasks`; a target-level
-  `login` key is rejected; exclusive allocation requires a queue-local node
+  allowlist, accept long option keys only (`ntasks` is the only accepted
+  task-count key and short `n` is rejected), reject submission-only options and
+  array values, and reject unlisted/prohibited options; a target-level `login`
+  key is rejected; exclusive allocation requires a queue-local node
   shape matching the base physical node; stage option order changes rendered
   argv and the order-sensitive plan digest while the policy revision compares
   semantic key-sorted canonical JSON. v2 SUBMIT requires non-null validated

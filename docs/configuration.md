@@ -887,8 +887,9 @@ Expected values:
   `time`), accept only the expanded allocation allowlist with scalar values
   (arrays are rejected for managed stages), reject renderer-owned
   `job-name`/`output`/`error` (and unsupported `comment`), and reject unlisted or prohibited
-  options (`chdir`, `uid`, `gid`, `bind`, `export-file`, etc.); the short
-  option `n` canonicalizes to `ntasks`. Stage option insertion order
+  options (`chdir`, `uid`, `gid`, `bind`, `export-file`, etc.): stages accept
+  long option keys only, so `ntasks` is the only accepted task-count key and
+  short `n` is rejected. Stage option insertion order
   changes rendered argv and the order-sensitive plan digest, while the policy
   revision compares semantic key-sorted canonical JSON. All managed stages
   reject the same
@@ -1003,7 +1004,7 @@ rule:
 
 | Mapping key | Conflicting manual option names |
 |---|---|
-| `nodes` | `nodes`, `n` |
+| `nodes` | `nodes` |
 | `gpus-per-node` | `gres`, `gpus`, `gpus-per-task`, `gpus-per-node` |
 | `memory-per-node` | `mem`, `mem-per-cpu` |
 | `exclusive` | `exclusive` |

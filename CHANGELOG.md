@@ -482,7 +482,8 @@ semantic versioning.
   concurrency semaphore, exact `process-kill-grace-seconds = 0`, explicit state
   root, and fail-closed corrupt attempts (`rate_state_unavailable`).
 - Managed stage/helper enforcement: expanded shared `sbatch`/`srun` allowlist
-  with scalar-only values and `n` canonicalized to `ntasks`; order-sensitive
+  with scalar-only values and long option keys only (`ntasks` is the only
+  accepted task-count key and short `n` is rejected); order-sensitive
   plan digest versus semantic policy revision; SUBMIT/ATTACH/DETACH bind
   partition/account/QoS/argv/resources and canonical `computemcp-<20hex>` name
   to authoritative frozen settings (`settings_mismatch` on mismatch); policy,
