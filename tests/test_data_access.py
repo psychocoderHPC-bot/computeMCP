@@ -1006,6 +1006,58 @@ def test_private_selection_conflicts_and_shared_audience(tmp_path: Path) -> None
     assert allowed is False and reason == "data_grant_revoked"
 
 
+def test_shared_recheck_includes_frozen_owner_outside_audience(
+    tmp_path: Path,
+) -> None:
+    service = make_service(tmp_path)
+    service.sync_clients(["admin", "alice", "bob"])
+    owner_grant = service.create_grant(
+        actor="admin",
+        target="jupiter",
+        path="/project/shared",
+        client="admin",
+        access="rw",
+    )
+    for client in ("alice", "bob"):
+        service.create_grant(
+            actor="admin",
+            target="jupiter",
+            path="/project/shared",
+            client=client,
+            access="rw",
+        )
+    plan = service.authorize_job_selection(
+        client="admin",
+        target="jupiter",
+        handles=[owner_grant.resource_id],
+        shared=True,
+        audience=["alice", "bob"],
+    )
+    assert plan.audience == ("alice", "bob")
+    assert {item.client for item in plan.audience_grants} == {
+        "admin",
+        "alice",
+        "bob",
+    }
+    assert service.recheck_plan_for_activation(
+        plan=plan,
+        client="alice",
+        target="jupiter",
+        shared=True,
+        audience=["alice", "bob"],
+    ) == (True, None)
+    service.revoke_grant(owner_grant.grant_id, actor="admin", reason="removed")
+    allowed, reason = service.recheck_plan_for_activation(
+        plan=plan,
+        client="alice",
+        target="jupiter",
+        shared=True,
+        audience=["alice", "bob"],
+    )
+    assert allowed is False
+    assert reason == "shared_data_access_conflict"
+
+
 def test_private_activation_recheck_rejects_replacement_grant_id(
     tmp_path: Path,
 ) -> None:

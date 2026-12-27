@@ -2311,7 +2311,11 @@ class DataAccessService:
                         return False, "data_access_denied"
                     return False, "data_access_denied"
             else:
-                participants = sorted(set([client, *plan.audience]))
+                frozen_clients = {item.client for item in plan.audience_grants}
+                if frozen_clients:
+                    participants = sorted(frozen_clients | set(plan.audience))
+                else:
+                    participants = sorted(set([client, *plan.audience]))
                 for participant in participants:
                     p_generation = self._active_generation_locked(
                         identities, participant
