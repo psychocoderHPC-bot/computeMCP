@@ -208,6 +208,61 @@ References: [systemd service environments](https://www.freedesktop.org/software/
 [environment.d](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html),
 [manager environment commands](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#Environment%20Commands).
 
+### Terok vault signer
+
+If the gateway runs under the same account as Terok, its SSH keys can stay in the
+Terok vault. `computeMCP-vault-signer` reads the gateway configuration and starts
+one `terok ssh serve` process, which provides these SSH-agent sockets in
+`$XDG_RUNTIME_DIR/computeMCP-vault`:
+
+| Socket | Keys |
+| --- | --- |
+| `<target>.sock` | Vault scope `@computeMCP.<target>`; if it has no keys, `@computeMCP` |
+| `.default.sock` | Vault scope `@computeMCP` |
+
+Environments (`<target>.<environment>`) use the login and the socket of their base
+target. Do not mount these sockets into a container.
+
+1. Assign vault keys to the scopes:
+
+   ```bash
+   terok ssh list
+   terok ssh link '@computeMCP' --key-id 42
+   terok ssh link '@computeMCP.builder' --key-id 57   # optional, replaces the default keys
+   ```
+
+2. Authorize the public key on the login host and set the socket in the target.
+   An [agent-only target](configuration.md#agent-only-targets) needs no key file:
+
+   ```toml
+   [targets.builder]
+   ssh_targets = ["worker@builder.example.org"]
+   agent_path = "/run/user/1000/computeMCP-vault/builder.sock"
+   ```
+
+3. Install the signer unit and the gateway drop-in from the repository root:
+
+   ```bash
+   install -Dm644 -t ~/.config/systemd/user systemd/compute-mcp-vault-signer.service
+   install -Dm644 -t ~/.config/systemd/user/compute-mcp-gateway.service.d \
+     systemd/compute-mcp-gateway.service.d/vault.conf
+   systemctl --user daemon-reload
+   systemctl --user restart compute-mcp-gateway.service
+   ```
+
+The unit expects `computeMCP-vault-signer` and `terok` in `~/.local/bin`. If the
+gateway has `--config` or `--token-file`, give the signer the same options in a
+unit override.
+
+- The gateway starts after all sockets are ready. The signer stops and restarts
+  with the gateway. The drop-in limits the gateway shutdown to five seconds.
+- After you add or remove a target, **restart** the gateway: a `reload` does not
+  change the sockets.
+- If the vault is locked, unlock it with Terok and restart the gateway. Stop the
+  gateway before you change the vault passphrase.
+- Removing a key from a scope does not close connections that already use it.
+  Restart the gateway to close them.
+
 ### Reloading
 
 Two equivalent triggers re-read the full graph (config, tokens, `systems/`):
