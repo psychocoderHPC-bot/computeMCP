@@ -176,6 +176,8 @@ class FakeSFTP:
             raise asyncssh.SFTPFailure("File exists")
         if source in self.files:
             self.files[destination] = self.files.pop(source)
+        elif source in self.entries:
+            self.entries[destination] = self.entries.pop(source)
         elif source in self.symlinks:
             self.symlinks[destination] = self.symlinks.pop(source)
         else:
@@ -1034,6 +1036,30 @@ async def test_sftpv3_upload_replaces_existing_destination():
     ]
     assert len(backup_renames) == 1
     assert backup_renames[0][2].endswith(".bak")
+    assert not any(".computeMCP-upload-" in path for path in sftp.files)
+    assert not any(".computeMCP-replace-" in path for path in sftp.files)
+
+
+async def test_sftpv3_upload_rejects_directory_destination():
+    """Plain rename fallback must not move a directory aside as a backup."""
+    harness = _harness("A")
+    sftp = harness.jobs["A"].sftp
+    sftp.entries["/uploaded"] = ["keep.txt"]
+    sftp.files["/uploaded/keep.txt"] = b"keep"
+
+    async def unsupported_posix_rename(source, destination):
+        sftp.calls.append(("posix_rename", source, destination))
+        raise asyncssh.SFTPOpUnsupported("POSIX rename not supported")
+
+    sftp.posix_rename = unsupported_posix_rename
+
+    with pytest.raises(SSHError, match="directory"):
+        await harness.service.upload("A", "/uploaded", [b"new"])
+
+    assert "/uploaded" in sftp.entries
+    assert sftp.entries["/uploaded"] == ["keep.txt"]
+    assert sftp.files == {"/uploaded/keep.txt": b"keep"}
+    assert not any(call[0] == "rename" for call in sftp.calls)
     assert not any(".computeMCP-upload-" in path for path in sftp.files)
     assert not any(".computeMCP-replace-" in path for path in sftp.files)
 
