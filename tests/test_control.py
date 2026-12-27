@@ -289,6 +289,24 @@ async def test_target_switch_posts_one_request(
     assert capsys.readouterr().out.strip() == f"hal -> {state}"
 
 
+async def test_client_revoke_sends_the_reviewed_fingerprint(monkeypatch, capsys):
+    fingerprint = "sha256:0123456789ab"
+    response = {"client": "worker", "revoked": True, "closed": 2}
+    argv = ["client-revoke", "--fingerprint", fingerprint, "--", "worker"]
+    calls, _ = await _run_control(monkeypatch, ["--json", *argv], response)
+    assert calls == [
+        ("POST", "/v1/clients/worker/revoke", {"token_fingerprint": fingerprint})
+    ]
+    assert json.loads(capsys.readouterr().out) == response
+    await _run_control(monkeypatch, argv, response)
+    assert capsys.readouterr().out == "revoked worker; closed 2 session(s)\n"
+
+
+def test_client_revoke_requires_the_fingerprint():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["client-revoke", "worker"])
+
+
 async def test_status_diagnoses_configured_targets_hidden_by_acl(
     monkeypatch, capsys
 ):

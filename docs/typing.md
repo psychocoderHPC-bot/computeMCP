@@ -29,9 +29,9 @@ Place request, response, record and settings models under
   `AssociationSelector` and `PreviousDraftRef`.
 - `gateway.py`: gateway HTTP body models. Closed models cover wired routes
   (`GatewaySlurmRequest`, `DraftRevokeRequest`, `DraftConfirmRequest`,
-  `JobDiagnoseRequest`, `JobReleaseRequest`); `_LegacyRequest` models preserve
-  ignored unknown keys and historical coercions for `ExecRequest`, session
-  models and file models. Models exist for routes not wired yet
+  `JobDiagnoseRequest`, `JobReleaseRequest`, `ClientRevokeRequest`);
+  `_LegacyRequest` models preserve ignored unknown keys and historical coercions
+  for `ExecRequest`, session models and file models. Models exist for routes not wired yet
   (`ConnectRequest`, `TargetOpenRequest`, `RefreshRequest`,
   `TargetSharedRequest`, `TargetSbatchRequest`, `PreviewRequest`,
   `StopRequest`, `DraftCreateRequest`, `SbatchTestRequest`,

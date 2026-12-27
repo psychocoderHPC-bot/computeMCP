@@ -71,6 +71,9 @@ semantic versioning.
   `target-enable`, or with the new target key `enabled`. A suspended target is
   not dialed and refuses every operation with `target_suspended` (409); client
   grants and running Slurm jobs stay.
+- An administrator can undo the approval of a client with `client-revoke`. It
+  removes the client block and token hash, closes the sessions of the client and
+  ends its running commands and transfers. `clients` reports `can_revoke`.
 - Agent-only bundle targets: with `agent_path` and no key file, the key that the
   login host accepts is also the one authorized and used in the container.
   `client_key_sha256` optionally restricts a target to one agent key.

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from compute_mcp.schemas.base import BoundaryError
 from compute_mcp.schemas.gateway import (
+    ClientRevokeRequest,
     ConnectRequest,
     DraftConfirmRequest,
     DraftCreateRequest,
@@ -159,6 +160,7 @@ VALID_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
         },
     ),
     (EnrollDenyRequest, {}),
+    (ClientRevokeRequest, {"token_fingerprint": "sha256:0123456789ab"}),
     (
         FileWriteRequest,
         {"path": "/tmp/x", "content": "hello", "encoding": "utf-8"},
@@ -192,6 +194,7 @@ CLOSED_MODELS: list[type[BaseModel]] = [
     DraftConfirmRequest,
     EnrollApproveRequest,
     EnrollDenyRequest,
+    ClientRevokeRequest,
     SlurmPartitionsRequest,
     SlurmJobsRequest,
     SlurmAccountingRequest,

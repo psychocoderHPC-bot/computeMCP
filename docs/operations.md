@@ -1609,6 +1609,7 @@ plaintext token in the tokens file).
 | `enrollments` | List only live PENDING/APPROVED enrollment requests with a STATUS column (admin); terminal DENIED/CONSUMED/EXPIRED history is not listed and is retained only for requester polling of `GET /v1/enroll/{request}` |
 | `approve <request-id>` | Approve an enrollment with an explicit access tree (admin): shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults `max-jobs=1`, no queues or environments), `--access-target TARGET=OPTIONS`, other `--access-*` tree flags, or `--access-json`/`--access` for complex trees, plus optional `--resource-limit` (whole-MiB memory strings accepted; unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts rejected); approval requires a human operator and never sets `admin` |
 | `deny <request-id>` | Deny an enrollment (admin) |
+| `client-revoke --fingerprint <token fp> <name>` | Undo the approval of a client: remove its grant and token hash, close its sessions (admin); see [Revoke a client](#revoke-a-client) |
 | `data-requests` | List data access requests (admin sees all; default `pending`); filters `--status all`, `--target`, `--for-client`/`--client-regex`, `--path`/`--path-regex`, `--approved-by`, `--cursor`, `--limit` (1..200). Pending output prints suggested `data-approve ID` commands |
 | `data-request <request-id>` | Inspect one data request: requested versus effective path/mode, destination, decision and linked grant status (caller or admin) |
 | `data-approve <request-id>` | Approve a request (admin); mode inheritance by default or mutually exclusive `--read-only`/`--read-write`, optional `--path`, `--mount-at`, `--label`, `--reason`; explicit `ro`->`rw` elevation is displayed and audited |
@@ -1672,6 +1673,33 @@ table and `"enabled": false` in the JSON output.
 - The command refuses to write when the configuration files contain changes that
   are not loaded yet, or when several files declare the settings of the target.
   In the second case, add `enabled = true` to one of them and reload.
+
+### Revoke a client
+
+```bash
+computeMCP-gatewayctl client worker        # shows the token fingerprint
+computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab worker
+```
+
+`client-revoke` removes `[clients.worker]` from the entry configuration file and
+its hash from the token file, then reloads. The token stops working, the
+sessions of the client close, and its running commands and transfers end. The
+connection of an interrupted request is dropped; the remote process may need a
+moment to notice. A later reload that removes a client from the configuration
+has the same effect.
+
+The command changes nothing and reports an error when:
+
+- the client has another token than the reviewed one (`conflict`, 409);
+- the client is an administrator (`operation_denied`, 403);
+- the client has an inline `token` or `token_hash`, or settings in an included
+  file (`unsupported`, 409): remove its block by hand and reload;
+- the configuration files contain changes that are not loaded yet.
+
+`"can_revoke": true` in `--json clients` marks the clients the command accepts.
+Slurm jobs of the client keep running and stay visible to an administrator; use
+`job-stop` to cancel them. Jobs belong to the client name, so a client enrolled
+later under the same name can use them.
 
 ### Second factor (`--2fa`)
 
@@ -2239,6 +2267,7 @@ POST   /v1/reload                          # admin: re-read config + tokens
 GET    /v1/clients ; GET /v1/clients/{name} # admin: token/ACL/sessions
 GET    /v1/clients/{name}/sessions          # admin
 DELETE /v1/clients/{name}/sessions          # admin: close its sessions
+POST   /v1/clients/{name}/revoke            # admin: body {"token_fingerprint": "sha256:<12 hex>"}
 GET    /v1/files/stat|list|read ; PUT /v1/files/write|upload|upload-tar
 POST   /v1/files/mkdir|remove|rename|chmod
 POST   /v1/enroll                          # unauthenticated: queue a request

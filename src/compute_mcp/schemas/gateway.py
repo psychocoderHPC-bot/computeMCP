@@ -742,6 +742,12 @@ class EnrollDenyRequest(ClosedRequest):
     """Enrollment denial takes no structured body fields."""
 
 
+class ClientRevokeRequest(ClosedRequest):
+    """Client revocation body: the credential the administrator reviewed."""
+
+    token_fingerprint: str = Field(pattern=r"^sha256:[0-9a-f]{12}$")
+
+
 # -- files -------------------------------------------------------------------
 
 
@@ -789,6 +795,7 @@ class FileChmodRequest(_LegacyRequest):
 
 
 __all__ = [
+    "ClientRevokeRequest",
     "ConnectRequest",
     "DataHandles",
     "DraftConfirmRequest",
