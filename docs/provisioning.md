@@ -450,6 +450,7 @@ oom-score-adj = 500      # killed first when the host runs out of memory
 The container is built, started, stopped and reached like a Docker container.
 These points differ:
 
+- The oldest tested version is Podman 4.9.
 - The route account needs a range in `/etc/subuid` and `/etc/subgid`. Run
   `loginctl enable-linger <account>` on the host; otherwise the container can
   stop when the account's last SSH session ends.

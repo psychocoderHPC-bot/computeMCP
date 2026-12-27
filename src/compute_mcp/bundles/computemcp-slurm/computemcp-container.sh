@@ -6084,8 +6084,9 @@ docker_create_container() {
         # the host account the default user, so the entrypoint asks for root:
         # sudo and visudo refuse files that root does not own.  The entrypoint
         # creates the login account itself and refuses a UID that is taken, so
-        # Podman must not add the host account to /etc/passwd.
-        ARGS+=(--userns keep-id --user root --passwd=false)
+        # Podman writes a comment to /etc/passwd instead of the host account
+        # (``podman create`` has --passwd=false only since version 6.2).
+        ARGS+=(--userns keep-id --user root --passwd-entry '#')
     fi
     local DEVICE GID
     local -A DEVICE_GROUPS=()
