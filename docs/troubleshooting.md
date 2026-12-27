@@ -16,10 +16,14 @@ Before changing anything, read the state:
   `last_error`.
 - **`GET /v1/targets/{target}`** carries the same detail for one target.
 - **`last_error`** is the gateway's own failure record for a target. Provision
-  and connect scripts run on the remote over the route connection, so the
-  gateway captures their output: when `provision_command`, `close_command`, or
-  `connect_command` fails, its **stderr is embedded in `last_error`**. Checking
-  it is the first step for every `disconnected` target.
+  and hook scripts run on the remote over the route connection, so the
+  gateway captures their output: when `provision_command` fails, or when a
+  `close_command` failure aborts a refresh, its **stderr is embedded in
+  `last_error`**. A failing `connect_command`, and a `close_command` failure
+  during an explicit `stop`, are written to the gateway log only and are not
+  recorded in `last_error`. Checking `last_error` is the first step for every
+  `disconnected` target; check the gateway log as well when the failure came
+  from a connect or stop hook.
 - The MCP layer surfaces the gateway's HTTP status code as-is, so a `502 Bad
   Gateway` in `computeMCP_exec` / `computeMCP_file_*` output maps to a
   gateway-side dial failure on the table below.
