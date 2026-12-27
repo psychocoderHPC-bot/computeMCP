@@ -238,6 +238,22 @@ def test_documented_toml_and_json_snippets_parse():
         assert key in example_text, f"config.example.toml omits {key}"
 
 
+def test_manual_connect_recovery_example_targets_route_host_recovery():
+    example = REPO / "examples" / "manual-connect-recovery.toml"
+    text = example.read_text(encoding="utf-8")
+    parsed = tomllib.loads(text)
+    connect = parsed["targets"]["mcm-host"]["connect_command"]
+    assert connect, "manual-connect-recovery example needs connect_command"
+    assert all("ensure-container.sh" not in arg for arg in connect)
+    lowered = text.lower()
+    assert "route host" in lowered
+    assert "compute node" in lowered
+    assert "allocation" in lowered
+    provisioning = (REPO / "docs" / "provisioning.md").read_text(encoding="utf-8")
+    assert "manual-connect-recovery.toml" in provisioning
+    assert "srun --jobid" in provisioning
+
+
 def test_documented_complete_policy_example_loads_with_real_loader(tmp_path):
     managed = (REPO / "docs" / "slurm-managed-queues.md").read_text()
     candidates = []
