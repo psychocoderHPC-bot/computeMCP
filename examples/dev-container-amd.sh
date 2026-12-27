@@ -111,19 +111,41 @@ ENTRYPOINT='
       DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server sudo
     fi
 
+    # A group named "agent" must own AGENT_GID. ubuntu:24.04 may already own
+    # that gid (the "ubuntu" group at 1000), a previous start may have left an
+    # "agent" group on a different gid, or another host group may occupy it.
+    grp="$(getent group "$AGENT_GID" | cut -d: -f1 || true)"
+    if [ -n "$grp" ] && [ "$grp" != "agent" ]; then
+      if getent group agent >/dev/null 2>&1; then
+        old_gid="$(getent group agent | cut -d: -f3)"
+        backup="agent-old-${old_gid}"
+        n=1
+        while getent group "$backup" >/dev/null 2>&1; do
+          backup="agent-old-${old_gid}-${n}"
+          n=$((n + 1))
+        done
+        groupmod -n "$backup" agent
+      fi
+      groupmod -n agent "$grp"
+    elif [ -z "$grp" ]; then
+      if getent group agent >/dev/null 2>&1; then
+        groupmod -g "$AGENT_GID" agent
+      else
+        groupadd --gid "$AGENT_GID" agent
+      fi
+    fi
+
     if ! id -u agent >/dev/null 2>&1; then
       existing="$(getent passwd "$AGENT_UID" | cut -d: -f1 || true)"
       if [ -n "$existing" ]; then
         usermod -l agent "$existing"
-        grp="$(getent group "$AGENT_GID" | cut -d: -f1 || true)"
-        { [ -n "$grp" ] && [ "$grp" != "agent" ] && groupmod -n agent "$grp"; } || true
       else
-        getent group agent >/dev/null || groupadd --gid "$AGENT_GID" agent
         useradd --uid "$AGENT_UID" --gid "$AGENT_GID" \
           --home-dir /home/agent --no-create-home --shell /bin/bash agent
       fi
       usermod -d /home/agent agent
     fi
+    usermod -g "$AGENT_GID" agent
 
     for u in agent "#${AGENT_UID}"; do
       printf "%s ALL=(ALL) NOPASSWD:ALL\n" "$u" \
