@@ -448,11 +448,14 @@ and `close_command`).
 
 ### Connect-time overrides and previews
 
-`computeMCP-gatewayctl target-connect <t>` and `target-refresh <t>` accept
-repeatable `--set KEY=VALUE` entries, and the `--dry-run` flag renders the
-allocation without connecting. Valid `--set` keys: `nodes`, `gpus-per-node`,
-`cpus-per-node`, `mem-per-node`, `mode`. The HTTP equivalent is
-`POST /v1/targets/{target}/preview` with the same override body.
+On legacy/non-managed targets, `computeMCP-gatewayctl target-connect <t>` and
+`target-refresh <t>` accept repeatable `--set KEY=VALUE` entries, and the
+`--dry-run` flag renders the allocation without connecting. Valid `--set` keys:
+`nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`. The HTTP
+equivalent for those targets is `POST /v1/targets/{target}/preview` with the
+same override body.
+
+The examples below apply only to legacy/non-managed targets:
 
 ```bash
 computeMCP-gatewayctl target-connect myTargetHost --set gpus-per-node=2
@@ -460,6 +463,14 @@ computeMCP-gatewayctl target-connect myTargetHost --set nodes=2 --set cpus-per-n
 computeMCP-gatewayctl target-connect myTargetHost --set gpus-per-node=2 --dry-run
 computeMCP-gatewayctl target-refresh myTargetHost --set gpus-per-node=2
 ```
+
+Managed config v2 Slurm targets (policy-enabled targets, or targets with
+`[targets.X.slurm]` queues or resource pools) reject `--set` on
+`target-connect` and `target-refresh`, including with `--dry-run`, exiting 2
+with `invalid_request`. On those targets `/connect` accepts only `factor`,
+`/refresh` accepts no body fields, and typed overrides go to `/preview` (or
+`/sbatch`). See [docs/operations.md](docs/operations.md) for the full
+contract.
 
 For the `sbatch`/`srun` argument transport, the `account` field,
 the mapping vocabulary, the conflict rules, the

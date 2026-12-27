@@ -1271,6 +1271,23 @@ def _removed_v1_support_hits(text: str) -> list[str]:
     return hits
 
 
+def test_connect_refresh_set_overrides_qualified_to_legacy_targets():
+    # The managed v2 handlers accept only `factor` on /connect and no body
+    # fields on /refresh; docs and README must not present `--set` as universal.
+    for rel in ("README.md", "docs/operations.md"):
+        text = _normalized_lower(REPO / rel)
+        for phrase in (
+            "legacy/non-managed targets",
+            "managed config v2 slurm target",
+            "`/connect` accepts only",
+            "`/refresh` accepts no body fields",
+            "including with `--dry-run`",
+            "typed overrides",
+            "invalid_request",
+        ):
+            assert phrase in text, f"{rel} omits {phrase!r}"
+
+
 def test_exec_timeout_contract_documented_in_skill_and_readme():
     from compute_mcp.config import ServerConfig
     from compute_mcp.mcp_server import EXEC_TIMEOUT_PADDING
