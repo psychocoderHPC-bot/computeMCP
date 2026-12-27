@@ -23,6 +23,7 @@ import pytest
 from compute_mcp.control import build_parser as build_control_parser
 from compute_mcp.schemas import mcp as mcp_schemas
 from compute_mcp.schemas.data import (
+    DATA_ID_RE,
     MAX_DATA_HANDLES,
     DataApproveRequest,
     DataMountSpec,
@@ -166,6 +167,40 @@ def test_all_documented_data_cli_examples_parse_with_real_parser() -> None:
             "target-sbatch",
             "target-shared",
         ), (path.name, line, args.command)
+
+
+def _documented_data_handle_examples() -> list[tuple[Path, str, str]]:
+    examples: list[tuple[Path, str, str]] = []
+    for path, line in _documented_data_cli_examples():
+        tokens = shlex.split(line, comments=True)
+        for index, token in enumerate(tokens):
+            if token == "--data-handle" and index + 1 < len(tokens):
+                examples.append((path, line, tokens[index + 1]))
+            elif token.startswith("--data-handle="):
+                examples.append((path, line, token.split("=", 1)[1]))
+    list_pattern = re.compile(r"data_handles\s*=\s*\[([^\]]*)\]")
+    quoted = re.compile(r"""["']([^"']+)["']""")
+    for path in DATA_DOC_PATHS:
+        text = path.read_text(encoding="utf-8")
+        for _language, body in _fenced_blocks(text):
+            for match in list_pattern.finditer(body):
+                for handle in quoted.findall(match.group(1)):
+                    examples.append((path, match.group(0), handle))
+            for match in re.finditer(r'"data_handles"\s*:\s*\[([^\]]*)\]', body):
+                for handle in quoted.findall(match.group(1)):
+                    examples.append((path, match.group(0), handle))
+            for match in re.finditer(r'"handle"\s*:\s*"([^"]+)"', body):
+                examples.append((path, match.group(0), match.group(1)))
+    return examples
+
+
+def test_documented_data_handle_examples_match_data_id_format() -> None:
+    examples = _documented_data_handle_examples()
+    assert len(examples) >= 20, examples
+    for path, source, handle in examples:
+        assert DATA_ID_RE.fullmatch(handle), (
+            f"{path.relative_to(REPO)}: invalid data handle {handle!r} in {source!r}"
+        )
 
 
 def test_every_data_cli_command_and_http_route_is_documented() -> None:

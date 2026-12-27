@@ -1038,10 +1038,10 @@ computeMCP_data_resolve(target="jupiter",
                         path="/project/plasma/input/density.h5", access="ro")
 computeMCP_job_preview(target="jupiter", kind="private", queue="gpu",
                        environment="picongpu",
-                       data_handles=["data_input", "data_results"])
+                       data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"])
 computeMCP_job_start(target="jupiter", kind="private", queue="gpu",
                      environment="picongpu",
-                     data_handles=["data_input", "data_results"],
+                     data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"],
                      request_id="campaign42-run1")
 ```
 

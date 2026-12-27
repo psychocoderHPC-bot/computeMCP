@@ -1100,37 +1100,37 @@ computeMCP_data_resolve(
 # 3. Private interactive job: explicit handles on BOTH preview and start.
 computeMCP_job_preview(
     target="jupiter", kind="private", queue="gpu", environment="picongpu",
-    data_handles=["data_input", "data_results"],
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"],
 )
 computeMCP_job_start(
     target="jupiter", kind="private", queue="gpu", environment="picongpu",
-    data_handles=["data_input", "data_results"], request_id="campaign42-run1",
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"], request_id="campaign42-run1",
 )
 
 # 4. Private headless job: same explicit selection; cwd may be under an
-# approved mount destination (for example data_results mounted at
+# approved mount destination (for example data_bbbbbbbbbbbbbbbb mounted at
 # /scratch/widera/campaign42 containing analysis.py).
 computeMCP_job_preview(
     target="jupiter", kind="private", queue="gpu", environment="picongpu",
     run_mode="headless", command=["python3", "analysis.py"],
     cwd="/scratch/widera/campaign42",
-    data_handles=["data_input", "data_results"],
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"],
 )
 computeMCP_job_start(
     target="jupiter", kind="private", queue="gpu", environment="picongpu",
     run_mode="headless", command=["python3", "analysis.py"],
     cwd="/scratch/widera/campaign42",
-    data_handles=["data_input", "data_results"], request_id="campaign42-analysis",
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"], request_id="campaign42-analysis",
 )
 
 # 5. Shared job: only with audience-wide compatible grants and exact reuse.
 computeMCP_job_preview(
     target="jupiter", kind="shared", environment="picongpu",
-    data_handles=["data_shared_input"],
+    data_handles=["data_cccccccccccccccc"],
 )
 computeMCP_job_start(
     target="jupiter", kind="shared", environment="picongpu",
-    data_handles=["data_shared_input"],
+    data_handles=["data_cccccccccccccccc"],
 )
 
 # 6. Cancel pending request or relinquish a grant (never deletes data).
@@ -1561,12 +1561,12 @@ computeMCP_data_resolve(target="frontier", path="/data/campaign/input", access="
 computeMCP_job_preview(
     target="frontier", kind="private",
     overrides={"gpus-per-node": 1},
-    data_handles=["data_input", "data_output"],
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"],
 )
 job = computeMCP_job_start(
     target="frontier", kind="private",
     overrides={"gpus-per-node": 1},
-    data_handles=["data_input", "data_output"], request_id="campaign-run1",
+    data_handles=["data_aaaaaaaaaaaaaaaa", "data_bbbbbbbbbbbbbbbb"], request_id="campaign-run1",
 )
 computeMCP_job_wait(job["job_id"], timeout=3600)
 computeMCP_exec(
