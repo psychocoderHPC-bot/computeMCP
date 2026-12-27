@@ -174,7 +174,7 @@ def build_bash_wrapper_script(token: str) -> str:
         "if [ \"${BASH_VERSINFO[0]:-0}\" -gt 4 ] || "
         "{ [ \"${BASH_VERSINFO[0]:-0}\" -eq 4 ] && "
         "[ \"${BASH_VERSINFO[1]:-0}\" -ge 4 ]; }; then\n"
-        '  __cmcp_pc_decl=$(declare -p PROMPT_COMMAND 2>/dev/null)\n'
+        '  __cmcp_pc_decl=$(declare -p PROMPT_COMMAND 2>/dev/null) || __cmcp_pc_decl=""\n'
         '  __cmcp_pc_attrs="${__cmcp_pc_decl#declare -}"\n'
         '  __cmcp_pc_attrs="${__cmcp_pc_attrs%% *}"\n'
         "  unset __cmcp_pc_decl\n"

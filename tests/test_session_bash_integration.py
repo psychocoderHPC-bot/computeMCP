@@ -267,6 +267,38 @@ def test_bash_wrapper_survives_apptainer_one_shot_prompt_command(tmp_path):
             assert kinds[index + 1] == "D"
 
 
+def test_bash_wrapper_survives_errexit_profile_with_unset_prompt_command(tmp_path):
+    # A profile that turns on errexit with PROMPT_COMMAND unset must not abort
+    # the wrapper's PROMPT_COMMAND probe during rcfile startup.
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        "set -euo pipefail\n"
+        "unset PROMPT_COMMAND\n"
+        "export CMCP_PROFILE_SOURCED=yes\n"
+    )
+    rcfile = tmp_path / "rcfile"
+    rcfile.write_text(build_bash_wrapper_script(TOKEN))
+    code, raw = _run_pty(
+        [BASH, "--rcfile", str(rcfile), "-i"],
+        env=_isolated_env(home),
+        input_text=(
+            'echo "ERREXIT:$CMCP_PROFILE_SOURCED"\n'
+            "exit 0\n"
+        ),
+    )
+    assert code == 0
+    assert make_marker(TOKEN, "I") in raw
+    assert make_marker(TOKEN, "B") in raw
+    visible, events = _parse(TOKEN, raw)
+    text = visible.decode("utf-8", errors="replace")
+    assert "ERREXIT:yes" in text
+    assert events[0].kind == "I"
+    assert "D" in [event.kind for event in events]
+    assert b"\x1b]6973;" not in visible
+    assert TOKEN.encode() not in visible
+
+
 @pytest.mark.parametrize(
     ("account_shell", "extra_args"),
     [("bash", ["-c"]), ("/bin/sh", ["-c"])],
