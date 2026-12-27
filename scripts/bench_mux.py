@@ -277,7 +277,7 @@ def main(argv=None) -> int:
             f"p50 {result['latency_p50_us']:7.1f} us  "
             f"p95 {result['latency_p95_us']:7.1f} us"
         )
-    print(f"mux/raw throughput ratio: {report['mux_overhead_ratio']:.3f}")
+    print(f"raw/mux throughput ratio: {report['mux_overhead_ratio']:.3f}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
