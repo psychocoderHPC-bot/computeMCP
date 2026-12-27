@@ -1382,6 +1382,55 @@ async def test_gateway_replay_reload_uncertainty_revocation_and_cleanup(
         await env.gw.stop()
 
 
+@pytest.mark.parametrize("nodes", [1, 2])
+async def test_gateway_reconstructs_multi_node_private_plan(tmp_path, nodes):
+    raw = gateway_raw()
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    env = await open_gateway(
+        tmp_path,
+        cfg=load_config(config_path),
+        transport=FakeTransport(),
+        config_path=config_path,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        response = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": f"reconstruct-{nodes}",
+                "overrides": {"nodes": nodes},
+            },
+        )
+        assert response.status == 200, await response.text()
+        record = await response.json()
+        assert record["resources"]["nodes"] == nodes
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    restarted = await open_gateway(
+        tmp_path,
+        cfg=load_config(config_path),
+        transport=FakeTransport(),
+        state_name="state",
+    )
+    try:
+        restarted.gw._ensure_jobs()
+        restored = restarted.gw.job_store.load_record(record["job_id"])
+        plan = restarted.gw._reconstruct_managed_plan_from_record(restored)
+        assert plan is not None
+        assert plan.resources.nodes == nodes
+        assert plan.plan_digest == restored.plan_digest
+        assert plan.intent_digest == restored.intent_digest
+    finally:
+        await restarted.gw.stop()
+
+
 # ---------------------------------------------------------------------------
 # HTTP parity with the resolver/inspection services and structured audit
 # ---------------------------------------------------------------------------
