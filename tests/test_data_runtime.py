@@ -1785,6 +1785,122 @@ def test_docker_inspection_failure_fails_closed(tmp_path):
     assert not [argv for argv in invocations if argv and argv[0] == "create"]
 
 
+def _docker_data_mounts_current(
+    *,
+    mounts: str,
+    plan: str | None = "/tmp/data-plan.json",
+    paths: tuple[str, ...] = (),
+    sources: tuple[str, ...] = (),
+    access: tuple[str, ...] = (),
+) -> int:
+    container = CONTAINER.read_text(encoding="utf-8")
+    start = container.index("docker_data_mounts_current() {")
+    end = container.index("\n}\n", start) + 3
+    func = container[start:end]
+    def array(name: str, items: tuple[str, ...]) -> str:
+        body = " ".join(shlex.quote(item) for item in items)
+        return f"{name}=({body})\n"
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_")
+    }
+    env.update(
+        {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "FAKE_MOUNTS": mounts,
+        }
+    )
+    if plan is not None:
+        env["COMPUTEMCP_DATA_PLAN_FILE"] = plan
+    script = (
+        func
+        + "\nNAME=job-test\nSSH_USER=ubuntu\n"
+        + array("DATA_MOUNT_PATHS", paths)
+        + array("DATA_MOUNT_SOURCES", sources)
+        + array("DATA_MOUNT_ACCESS", access)
+        + "DOCKER_CMD=(fake_docker)\n"
+        + "fake_docker() { printf '%s' \"$FAKE_MOUNTS\"; }\n"
+        + "docker_data_mounts_current\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert result.stderr == "", result.stderr
+    return result.returncode
+
+
+def test_docker_data_mounts_current_rejects_extra_and_stale_mounts():
+    fixed = (
+        "/home/ubuntu\t/home/agent\ttrue\n"
+        "/computemcp/workspace\t/work/w\ttrue\n"
+        "/run/computemcp-identity\t/img/identity\tfalse\n"
+    )
+    mount_a = "/data/a\t/srv/a\ttrue\n"
+    mount_b = "/data/b\t/srv/b\tfalse\n"
+    assert (
+        _docker_data_mounts_current(
+            mounts=fixed + mount_a + mount_b,
+            paths=("/data/a", "/data/b"),
+            sources=("/srv/a", "/srv/b"),
+            access=("rw", "ro"),
+        )
+        == 0
+    )
+    # A subset plan must not accept the extra stale bind.
+    assert (
+        _docker_data_mounts_current(
+            mounts=fixed + mount_a + mount_b,
+            paths=("/data/a",),
+            sources=("/srv/a",),
+            access=("rw",),
+        )
+        == 1
+    )
+    # A supplied plan with no data mounts still rejects stale data binds.
+    assert (
+        _docker_data_mounts_current(
+            mounts=fixed + mount_b,
+            paths=(),
+            sources=(),
+            access=(),
+        )
+        == 1
+    )
+    assert _docker_data_mounts_current(mounts=fixed) == 0
+    # Without a supplied plan the helper keeps the shell/fingerprint early return.
+    assert (
+        _docker_data_mounts_current(
+            mounts=fixed + mount_b,
+            plan=None,
+            paths=(),
+            sources=(),
+            access=(),
+        )
+        == 0
+    )
+    # Missing expected or mismatched access/source binds are rejected.
+    assert (
+        _docker_data_mounts_current(
+            mounts=fixed + mount_a,
+            paths=("/data/a", "/data/b"),
+            sources=("/srv/a", "/srv/b"),
+            access=("rw", "ro"),
+        )
+        == 1
+    )
+    assert (
+        _docker_data_mounts_current(
+            mounts=fixed + "/data/a\t/srv/a\tfalse\n",
+            paths=("/data/a",),
+            sources=("/srv/a",),
+            access=("rw",),
+        )
+        == 1
+    )
+
+
 def _write_headless_spec(state: Path, cwd: str) -> None:
     (state / "run.argv").write_bytes(b"/bin/true\x00")
     (state / "run.env").write_bytes(b"")
