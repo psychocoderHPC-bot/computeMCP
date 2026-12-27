@@ -1143,7 +1143,8 @@ semantic versioning.
   use the exported `./rosi-long-artifacts/rosi-long.toml` path and
   revision/digest origin, and audit retention is described as operator logging
   configuration rather than a gateway-managed archive.
-- `target-sbatch --2fa` forwards the factor to route opening.
+- `--2fa` is accepted only by `target-connect` and `target-open` for route
+  opening; `target-sbatch` reuses an already-open route and has no `--2fa`.
 - The preview route reports `root_mode`, `home`, `clean_home`, `shared_reuse`,
   `settings_conflict` and `quota_available`.
 - The durable state root has no temporary fallback. It comes from
