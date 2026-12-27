@@ -267,11 +267,14 @@ computeMCP-gatewayctl reload
 computeMCP-gatewayctl target-connect myTargetHost
 computeMCP-gatewayctl status
 
-# 4. Preview an allocation change before committing it to a live target.
+# 4. Preview an allocation change before committing it to a live target
+#    (legacy/non-managed targets; managed config v2 Slurm targets reject --set
+#    with exit 2, including with --dry-run).
 computeMCP-gatewayctl target-connect myTargetHost --set gpus-per-node=2 --dry-run
 
-# 5. Re-apply corrected settings to an already-connected target (releases the
-#    old allocation via close_command, then provisions a new one).
+# 5. Re-apply corrected settings to an already-connected target (legacy/
+#    non-managed targets; releases the old allocation via close_command, then
+#    provisions a new one).
 computeMCP-gatewayctl target-refresh myTargetHost --set gpus-per-node=2
 
 # 6. Stop a target, releasing its allocation (runs close_command on the remote).
@@ -1503,8 +1506,8 @@ plaintext token in the tokens file).
 | `client-refresh <name> [target]` | Refresh live connections for a client's targets; targets without a live connection refuse |
 | `client-stop <name> [target]` | Stop a client's targets |
 | `client-kill <name>` | Close all of a client's sessions |
-| `target-connect <target>` | Connect a target (allocation defaults, or `--set` overrides); accepts `--2fa`. On a multi-job Slurm target this opens the route and gets or creates the shared job |
-| `target-refresh <target>` | Re-apply retained/`--set` settings over an existing live connection, recreating the allocation. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
+| `target-connect <target>` | Connect a target (allocation defaults; `--set` overrides apply only to legacy/non-managed targets); accepts `--2fa`. Managed config v2 Slurm targets accept only `factor` on `/connect` and reject `--set` with exit 2, including with `--dry-run`; use `/preview` or `/sbatch` for typed overrides. On a multi-job Slurm target this opens the route and gets or creates the shared job |
+| `target-refresh <target>` | Re-apply retained settings (and `--set` overrides on legacy/non-managed targets) over an existing live connection, recreating the allocation. Managed config v2 Slurm targets reject `--set` with exit 2, including with `--dry-run`; `/refresh` accepts no body fields, and typed overrides go to `/preview` or `/sbatch`. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment), repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; requires audience-wide compatible grants and exact reuse); `--dry-run` sends `kind = "shared"` on managed v2 targets; no `--preset` flag; no `--2fa` |
@@ -1632,8 +1635,14 @@ and leaves no listener, forward, channel or provisioning.
 ### Allocation overrides (`--set`) and previews (`--dry-run`)
 
 `target-connect` and `target-refresh` accept repeatable `--set KEY=VALUE`
-entries. The `--dry-run` flag renders the allocation without connecting. Valid
-`--set` keys (allocation mode values also apply):
+entries on legacy/non-managed targets only. Managed config v2 Slurm targets
+(policy-enabled targets, or targets with `[targets.X.slurm]` queues or
+resource pools) reject `--set` locally with exit 2 and `invalid_request`,
+including with `--dry-run`; on those targets `/connect` accepts only `factor`,
+`/refresh` accepts no body fields, and typed overrides go to `/preview` (or
+`/sbatch`). The `--dry-run` flag renders the allocation without connecting.
+On legacy/non-managed targets valid `--set` keys (allocation mode values also
+apply) are:
 
 - `nodes`
 - `gpus-per-node`
@@ -1654,10 +1663,12 @@ exclusive), the manual settings per stage, the rendered arguments per stage,
 the calculated fields not emitted, and the final `COMPUTEMCP_SBATCH_ARGS` and
 `COMPUTEMCP_SRUN_ARGS`. It changes no live allocation. For a connected target
 whose current allocation differs, the result carries `needs_refresh: true` with
-a warning. The HTTP equivalent is `POST /v1/targets/{target}/preview` with the
-same override body.
+a warning. On legacy/non-managed targets the HTTP equivalent is `POST
+/v1/targets/{target}/preview` with the same override body; managed config v2
+Slurm targets use `/preview` because their `/connect` accepts only `factor` and
+their `/refresh` accepts no body fields.
 
-Lifecycle semantics:
+Lifecycle semantics on legacy/non-managed targets:
 
 - **Disconnected connect**: applies allocation defaults plus `--set` overrides.
 - **Connected target, no overrides**: preserves the active allocation.
@@ -2138,12 +2149,20 @@ returns HTTP 404 with bounded structured JSON `not_found` (`"message":
 failures remain HTTP 502 `transport_error`. The MCP file tools surface the
 same structured code/message.
 
-`POST /v1/targets/{target}/connect` accepts an optional JSON body
-`{"factor": "...", "set": {"gpus-per-node": 2, ...}}` carrying the per-request
-second factor and allocation overrides. `POST /v1/targets/{target}/refresh`
-accepts only `{"set": {...}}`; it rejects a `factor` field because refresh
-never opens a new login. Use `/open` or `/connect` to establish a connection.
-The factor is used once, never persisted or logged.
+On legacy/non-managed targets, `POST /v1/targets/{target}/connect` accepts an
+optional JSON body `{"factor": "...", "set": {"gpus-per-node": 2, ...}}`
+carrying the per-request second factor and allocation overrides, and `POST
+/v1/targets/{target}/refresh` accepts only `{"set": {...}}`; it rejects a
+`factor` field because refresh never opens a new login. Use `/open` or
+`/connect` to establish a connection. The factor is used once, never persisted
+or logged. On a managed config v2 Slurm target (a policy-enabled target, or one
+with `[targets.X.slurm]` queues or resource pools), `/connect` accepts only
+`{"factor": "..."}` and rejects `set` with 400 `invalid_request`, while
+`/refresh` accepts no body fields and rejects `set` or `factor` with 400
+`invalid_request`. Managed config v2 Slurm targets therefore send typed
+overrides such as `{"set": {...}}` to `/preview` (or `/sbatch`), and CLI
+`target-connect --set` and `target-refresh --set` reject them with exit 2,
+including with `--dry-run`.
 `POST /v1/targets/{target}/preview` accepts the same override body plus
 optional `queue`, `walltime` and config v2 `environment` and returns the
 rendered plan with no connection state change. Config v2 also accepts optional
