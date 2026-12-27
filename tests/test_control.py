@@ -2629,6 +2629,31 @@ async def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
     assert err["error"]["code"] in ("config_not_found", "invalid_config")
 
 
+def test_installer_local_commands_reject_non_utf8_fragment(tmp_path, capsys):
+    import compute_mcp.control as control_mod
+
+    fragment = tmp_path / "fragment.toml"
+    fragment.write_bytes(b"\xff\xfe\x00invalid")
+    config = tmp_path / "config.toml"
+
+    for command, extra in (
+        ("installer-preview", []),
+        (
+            "installer-apply",
+            ["--expected-revision", "rev", "--confirm-digest", "digest"],
+        ),
+    ):
+        rc = control_mod.main([
+            "--config", str(config),
+            command, "--fragment", str(fragment), "--target", "rosi-v100",
+            *extra,
+        ])
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["error"]["code"] == "invalid_fragment"
+        assert payload["error"]["message"] == "fragment file is unreadable"
+
+
 def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
     import compute_mcp.control as control_mod
 
