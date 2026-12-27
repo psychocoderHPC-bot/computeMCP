@@ -1425,7 +1425,7 @@ def test_l09_setup_wizard_path_omits_per_node_caps(tmp_path):
     parsed = tomllib.loads(
         render_v2_queue_block("rosi", profile)
     )["targets"]["rosi"]["queues"][profile.name]
-    assert parsed["limits"] == {"nodes": 1, "time": "12:00:00"}
+    assert parsed["limits"] == {"nodes": 2, "time": "12:00:00"}
 
 
 async def test_l09_draft_installer_nested_limits_and_pending_trust(tmp_path):
