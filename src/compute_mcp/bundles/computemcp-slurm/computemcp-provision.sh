@@ -1254,8 +1254,25 @@ resolve_container_endpoint() {
             return 0
             ;;
         apptainer)
-            printf '127.0.0.1:%s\n' "$CONTAINER_PORT"
-            return 0
+            # Port 0 picks an ephemeral port that container.sh publishes in
+            # container.port and container.endpoint after start.
+            if [ -n "$CACHED" ]; then
+                printf '%s\n' "$CACHED"
+                return 0
+            fi
+            if [ -s "$STATE/container.port" ]; then
+                LINE="$(head -n 1 "$STATE/container.port" || true)"
+                if [[ "$LINE" =~ ^[0-9]+$ ]] && (( LINE >= 1 && LINE <= 65535 )); then
+                    printf '127.0.0.1:%s\n' "$LINE"
+                    return 0
+                fi
+            fi
+            if [[ "$CONTAINER_PORT" =~ ^[0-9]+$ ]] &&
+                (( CONTAINER_PORT >= 1 && CONTAINER_PORT <= 65535 )); then
+                printf '127.0.0.1:%s\n' "$CONTAINER_PORT"
+                return 0
+            fi
+            return 1
             ;;
     esac
     if [ -n "$CACHED" ]; then
