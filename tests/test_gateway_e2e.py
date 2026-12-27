@@ -82,24 +82,10 @@ def _answer(command: str) -> bytes:
     return b"ok\n"
 
 
-class _ContainerSession(asyncssh.SSHServerSession):
-    """Streams exec requests; answers ``whoami`` with the container login user."""
-
-    def __init__(self) -> None:
-        self._command: str | None = None
-
-    def exec_requested(self, command: str) -> bool:
-        self._command = command
-        return True
-
-    def session_started(self) -> None:
-        # Write the answer, then close the channel with exit status 0.
-        assert self._chan is not None
-        self._chan.write(_answer(self._command))
-        self._chan.exit(0)
-
-    def shell_requested(self) -> bool:
-        return False
+def _container_process(process) -> None:
+    """Answer exec requests with the fake container login user output."""
+    process.stdout.write(_answer(process.command))
+    process.exit(0)
 
 
 class _ContainerServer(asyncssh.SSHServer):
@@ -115,9 +101,6 @@ class _ContainerServer(asyncssh.SSHServer):
 
     async def validate_public_key(self, username, key) -> bool:
         return username == self.allowed_user
-
-    def session_requested(self):
-        return _ContainerSession()
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +159,7 @@ async def container_sshd(tmp_path):
         server_host_keys=[host_path],
         server_factory=lambda: _ContainerServer("agent", client_key, sftp_root),
         encoding=None,
-        session_factory=lambda: _ContainerSession(),
+        process_factory=_container_process,
         sftp_factory=_ContainerSFTPFactory(sftp_root),
     )
     port = server.get_port()
@@ -306,7 +289,7 @@ async def test_gateway_exec_and_files_200(
         evidence_path.write_text(json.dumps(evidence, indent=2))
         await client.close()
         await gw.stop()
-        return evidence
+    return evidence
 
 
 # ---------------------------------------------------------------------------
