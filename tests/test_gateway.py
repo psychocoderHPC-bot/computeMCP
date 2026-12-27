@@ -4288,6 +4288,66 @@ async def test_approve_failure_restores_noncanonical_token_file(
     assert pending.request_id not in gw.enrollments._claimed
 
 
+def test_remove_appended_client_preserves_explicit_empty_clients_header(tmp_path):
+    import tomllib
+
+    from compute_mcp.gateway import _remove_appended_client
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'config-version = 2\n'
+        'include = ["clients.toml"]\n'
+        "[clients]\n"
+        "[targets.rosi]\n"
+        'transport = "direct"\n'
+        "[clients.denyci]\n"
+        'access = { "rosi" = {} }\n',
+        encoding="utf-8",
+    )
+    assert _remove_appended_client(path, "denyci") is True
+    updated = path.read_text(encoding="utf-8")
+    assert "denyci" not in updated
+    assert "[clients]" in updated
+    parsed = tomllib.loads(updated)
+    assert parsed["clients"] == {}
+    assert parsed["targets"]["rosi"]["transport"] == "direct"
+
+
+@pytest.mark.parametrize(
+    "token_text, expected",
+    [
+        (
+            'tokens.denyci = "sha256:' + "a" * 64 + '"\n',
+            {},
+        ),
+        (
+            "# operator token store\n"
+            'tokens.denyci = "sha256:' + "a" * 64 + '"\n',
+            {},
+        ),
+        (
+            'tokens.other = "sha256:' + "b" * 64 + '"\n'
+            'tokens.denyci = "sha256:' + "a" * 64 + '"\n',
+            {"tokens": {"other": "sha256:" + "b" * 64}},
+        ),
+    ],
+    ids=["last-dotted-key", "commented-dotted-key", "sibling-dotted-key"],
+)
+def test_remove_token_entry_handles_dotted_key_layout(
+    tmp_path, token_text, expected
+):
+    import tomllib
+
+    from compute_mcp.gateway import _remove_token_entry
+
+    path = tmp_path / "tokens.toml"
+    path.write_text(token_text, encoding="utf-8")
+    assert _remove_token_entry(path, "denyci") is True
+    updated = path.read_text(encoding="utf-8")
+    assert "denyci" not in updated
+    assert tomllib.loads(updated) == expected
+
+
 async def test_two_concurrent_enroll_approvals_rollback_preserves_first(
     tmp_path, monkeypatch
 ):
