@@ -345,14 +345,17 @@ async def test_unknown_target_and_drifted_files_are_refused(api, gateway, entry)
     assert gateway.config.targets["builder"].enabled
 
 
-async def test_admin_role_is_checked_again_after_the_wait(api, gateway, entry):
+@pytest.mark.parametrize(
+    "change", [("admin = true", "admin = false"), ("clients.admin]", "clients.former]")]
+)
+async def test_admin_role_is_checked_again_after_the_wait(api, gateway, entry, change):
     async with asyncio.timeout(5):
         async with gateway._lock("builder"):
             pending = asyncio.create_task(api.post(f"{TARGET}/disable", headers=ADMIN))
             while not gateway._enrollment_lock.locked():
                 await asyncio.sleep(0)
             second = '[clients.second]\ntoken = "second"\nadmin = true\naccess = {}\n'
-            entry.write_text(CONFIG.replace("admin = true", "admin = false") + second)
+            entry.write_text(CONFIG.replace(*change) + second)
             await gateway.reload()
         assert (await pending).status == 403
     assert load_config(entry).targets["builder"].enabled
