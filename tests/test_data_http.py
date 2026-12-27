@@ -570,6 +570,100 @@ async def test_data_routes_auth_validation_and_lifecycle(tmp_path):
         await close_gateway(gw, client)
 
 
+async def test_repeat_approval_with_symlink_path_override_is_idempotent(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        transport.probe_responses["/project/input"] = {
+            **transport.default_probe("/project/real"),
+            "is_symlink": True,
+            "canonical_path": "/project/real",
+        }
+
+        async def pending(path: str, reason: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": "ro",
+                    "reason": reason,
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        request_id = await pending("/project/input", "symlink repeat")
+        # First approval uses the explicit symlink override; the route probe
+        # persists the canonical source path.
+        first = await client.post(
+            f"/v1/data/requests/{request_id}/approve",
+            headers=auth("tok-admin"),
+            json={"path": "/project/input"},
+        )
+        assert first.status == 200, await first.text()
+        body = await first.json()
+        assert body["requested_path"] == "/project/input"
+        assert body["approved_path"] == "/project/real"
+        assert body["approved_mount_path"] == "/project/real"
+
+        # Identical explicit repeat resolves the same symlink override and is
+        # idempotent instead of comparing raw and canonical paths lexically.
+        repeat = await client.post(
+            f"/v1/data/requests/{request_id}/approve",
+            headers=auth("tok-admin"),
+            json={"path": "/project/input"},
+        )
+        assert repeat.status == 200, await repeat.text()
+        assert (await repeat.json())["grant_id"] == body["grant_id"]
+
+        # A different path, including a symlink to another directory, conflicts.
+        transport.probe_responses["/project/other-link"] = {
+            **transport.default_probe("/project/other"),
+            "is_symlink": True,
+            "canonical_path": "/project/other",
+        }
+        for different in ("/project/other", "/project/other-link"):
+            conflict = await client.post(
+                f"/v1/data/requests/{request_id}/approve",
+                headers=auth("tok-admin"),
+                json={"path": different},
+            )
+            assert conflict.status == 409, (different, await conflict.text())
+            assert (await conflict.json())["code"] == "request_state_conflict"
+
+        # Empty-body repeat stays idempotent without probing again.
+        probes_before = len(transport.probe_calls)
+        bare_repeat = await client.post(
+            f"/v1/data/requests/{request_id}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert bare_repeat.status == 200, await bare_repeat.text()
+        assert (await bare_repeat.json())["grant_id"] == body["grant_id"]
+        assert len(transport.probe_calls) == probes_before
+
+        # A retry using the original requested path must not match an approval
+        # that intentionally overrode the source to a different directory.
+        overridden_id = await pending("/project/input", "override then requested")
+        overridden = await client.post(
+            f"/v1/data/requests/{overridden_id}/approve",
+            headers=auth("tok-admin"),
+            json={"path": "/project/corrected"},
+        )
+        assert overridden.status == 200, await overridden.text()
+        assert (await overridden.json())["approved_path"] == "/project/corrected"
+        conflict = await client.post(
+            f"/v1/data/requests/{overridden_id}/approve",
+            headers=auth("tok-admin"),
+            json={"path": "/project/input"},
+        )
+        assert conflict.status == 409, await conflict.text()
+        assert (await conflict.json())["code"] == "request_state_conflict"
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_route_required_probe_validation_and_destination_rules(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:

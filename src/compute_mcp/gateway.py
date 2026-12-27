@@ -15208,11 +15208,23 @@ class Gateway:
             )
         gd.require_data_capable_target(self, target)
         if record.state != "pending":
+            retry_path = parsed.path
+            if (
+                record.state == "approved"
+                and retry_path is not None
+                and retry_path != record.approved_path
+            ):
+                # Resolve an explicit retry override over the route exactly
+                # like a pending approval so a symlink alias of the approved
+                # directory compares equal while a different target conflicts.
+                retry_path, _ = await gd.probe_source_directory(
+                    self, target_name, retry_path
+                )
             approved = service.approve_request(
                 record.request_id,
                 actor=client.client_id,
                 access=parsed.access,
-                path=parsed.path,
+                path=retry_path,
                 mount_at=parsed.mount_at,
                 label=parsed.label,
                 reason=parsed.reason,
