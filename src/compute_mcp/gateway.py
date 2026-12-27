@@ -9468,6 +9468,7 @@ class Gateway:
                 target,
                 profile,
                 environment,
+                root_mode=getattr(record, "root_mode", None),
                 data_handles=tuple(
                     getattr(record, "data_handles", ()) or ()
                 ),
