@@ -5982,8 +5982,11 @@ def _stub_test_probe_fields(
         gpus=test_policy.max_gpus_per_node,
         memory_mib=test_policy.max_mem_mib_per_node,
     )
+    # cpu-proportional pins the maxima when no per-node override is given (all
+    # capacities become defaults), while permitting valid below-maximum
+    # overrides that full/exclusive mode would reject as partial shapes.
     allocation = AllocationConfig(
-        single_node="full",
+        single_node="cpu-proportional",
         multi_node="full",
         max_nodes=test_policy.max_nodes,
     )

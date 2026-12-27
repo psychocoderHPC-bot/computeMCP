@@ -1589,6 +1589,32 @@ def test_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit():
         with pytest.raises(ConfigError):
             dataclasses.replace(_next_test_policy(), **changes)
 
+    # Below-maximum per-node overrides are accepted by the stub test probe;
+    # test-policy maxima remain enforced as upper bounds.
+    scaled = _plan(
+        snapshot,
+        queue="next",
+        mode="test",
+        overrides={"cpus-per-node": 8},
+    )
+    assert scaled.rendered.mode == "test_only"
+    assert _per_node(scaled) == (1, 1, 8, 32000)
+    verify_rendered_plan(scaled, scaled.rendered)
+    with pytest.raises(PlanInvalid):
+        _plan(
+            snapshot,
+            queue="next",
+            mode="test",
+            overrides={"cpus-per-node": 17},
+        )
+    with pytest.raises(PlanInvalid):
+        _plan(
+            snapshot,
+            queue="next",
+            mode="test",
+            overrides={"mem-per-node": "64001M"},
+        )
+
     # Hidden association: own-associations requires both field and client flag.
     policy_no_assoc = _complete_policy(
         inspect_fields=frozenset({"partition-limits"})
