@@ -4473,6 +4473,86 @@ def test_short_protected_scheduler_id_does_not_overmark_other_rows(
     assert result["code"] == "parser_error"
 
 
+def test_heterogeneous_plus_job_id_rows_fail_closed_for_protected_id(
+    scheduler,
+):
+    module = _load_helper_module()
+    # Malformed heterogeneous squeue row for the protected id must fail closed
+    # through the line-mention check instead of being skipped as unrelated.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "42+0\x1fPENDING\x1fgpu-debug\x1fjob-y\x1f{user}\x1fbad\x1f1\x1f"
+            "0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"scheduler_id": "42"})
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+    # A well-formed heterogeneous target row is rejected by the row filter
+    # instead of being silently dropped from the result set.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "42+0\x1fRUNNING\x1fgpu-debug\x1fjob-y\x1f{user}\x1f4\x1f1\x1f"
+            "0:04\x1fNone\x1fnode1\x1f2026-12-17T12:42:00\x1f\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"scheduler_id": "42"})
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+    # Accounting treats a protected-id heterogeneous row as managed and fails
+    # closed rather than skipping it.
+    sacct_row = (
+        "12345+0|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+        "2026-12-17T11:59:00|unrelated-name|tok-abc123|testcluster"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=sacct_row + "\n", exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    with pytest.raises(module.ParserError):
+        module.parse_sacct_rows(
+            sacct_row,
+            managed_job_id="job-1",
+            protected_scheduler_id="12345",
+        )
+
+    # Binding recovery reports parser_error when a skipped malformed row uses
+    # the '+' heterogeneous component for the known target id.
+    scheduler.set_behavior(
+        "squeue",
+        stdout="42+0\x1fPENDING\x1fgpu-debug\x1fjob-x\x1f{user}\x1fEXTRA\n"
+        .format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        lifecycle_request(
+            "OBSERVE",
+            managed_job_id="job-1",
+            scheduler_id="42",
+            partition="gpu-debug",
+        )
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
+
+
 def test_slm1_binding_skips_unrelated_bad_row_but_protects_managed_row(
     scheduler,
 ):
