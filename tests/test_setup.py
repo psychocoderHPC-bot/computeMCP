@@ -160,9 +160,10 @@ def _full_target():
     )
 
 
-def test_wizard_agent_only_bundle_round_trip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_public_key", [True, False])
+def test_wizard_agent_only_bundle_round_trip(tmp_path, monkeypatch, with_public_key):
     monkeypatch.setattr("compute_mcp.setup.probe_ssh_alias", lambda alias: None)
-    public = str(tmp_path / "container.pub")
+    public = str(tmp_path / "container.pub") if with_public_key else ""
     answers = collect_target(_wizard([
         "login", "tunnel", "login", "tester", "-", public, "",
         "", "n", "n",  # fingerprint, interactive auth, auto-connect
@@ -173,7 +174,7 @@ def test_wizard_agent_only_bundle_round_trip(tmp_path, monkeypatch):
     config, _ = _write_and_load(tmp_path, answers)
     target = config.targets["login"]
     assert target.agent_path == "SSH_AUTH_SOCK"
-    assert target.client_public_key == public
+    assert target.client_public_key == (public or None)
     assert target.client_key is None
     assert target.bundle is not None
 

@@ -1032,7 +1032,8 @@ target with only `provision_command` receives no `COMPUTEMCP_*` exports. The
 container description variables mirror the `[targets.X.container]` block,
 with empty values when the block is absent. `COMPUTEMCP_SSH_USER` is the
 resolved container login account (emitted whenever a `container` or `bundle`
-block is present). `COMPUTEMCP_SSH_PUBLIC_KEY` is derived from `client_key`
+block is present). `COMPUTEMCP_SSH_PUBLIC_KEY` is derived from `client_key`,
+or is the key that the login of an agent-only target accepted,
 and emitted only for a `[bundle]` target, so no manual `authorized_keys`
 placement is needed. `COMPUTEMCP_PROVISION_ENV` carries the bundle's
 `provision-env` lines and is emitted only for a `[bundle]` target.

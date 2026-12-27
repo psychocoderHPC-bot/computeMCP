@@ -28,9 +28,10 @@ import signal
 import socket
 import stat as stat_module
 from dataclasses import dataclass, field
-from typing import Awaitable, Mapping, Protocol
+from typing import Awaitable, Callable, Mapping, Protocol
 
 import asyncssh
+from asyncssh.public_key import decode_ssh_public_key
 
 from . import mux as mux_module
 from .config import SESSION_CWD_MAX_BYTES, TargetConfig, container_login_user
@@ -38,7 +39,7 @@ from .session_markers import (
     SessionMarkerParser,
     build_bash_wrapper_script,
 )
-from .ssh_auth import AgentError, authentication_keys
+from .ssh_auth import AgentError, AgentOffer, authentication_keys
 from .tar_stream import close_process
 
 log = logging.getLogger("compute_mcp.ssh")
@@ -152,6 +153,17 @@ def _channel_open_message(prefix: str, exc: BaseException) -> str:
     )
 
 
+def _offering_client(
+    client_factory: Callable[[], InteractiveSSHClient], offer: AgentOffer
+) -> Callable[[], InteractiveSSHClient]:
+    def create() -> InteractiveSSHClient:
+        client = client_factory()
+        client.agent_offer = offer
+        return client
+
+    return create
+
+
 async def connect_ssh(
     host: str,
     *,
@@ -159,6 +171,8 @@ async def connect_ssh(
     name: str,
     client_keys: list[str] | tuple[str, ...] | None = None,
     agent_path: str | None = None,
+    agent_only: bool = False,
+    client_key_sha256: str | None = None,
     identities_only: bool = False,
     passphrase: str | None = None,
     interactive: bool = False,
@@ -173,21 +187,35 @@ async def connect_ssh(
     from forwarding it, also when ``agent_path`` is not set.  ``identities_only``
     likewise disables the ambient agent so configured identities are not
     preceded by unrelated agent keys.
+
+    ``agent_only`` offers the identities of ``agent_path`` and nothing else, or
+    just the one of ``client_key_sha256``.  A login that no agent key
+    authenticated is refused; otherwise the accepted key is the connection's
+    ``agent_public_key`` extra info.
     """
     try:
         async with authentication_keys(
-            client_keys or (),
+            () if agent_only else client_keys or (),
             agent_path=agent_path,
-            identities_only=identities_only,
+            identities_only=identities_only and not agent_only,
             passphrase=passphrase,
             timeout=connect_timeout,
-            interactive=interactive,
+            interactive=interactive and not agent_only,
             ambient_agent=ambient_agent,
         ) as keys:
             if agent_path is not None or not ambient_agent or identities_only:
                 kwargs.setdefault("agent_forwarding", False)
                 kwargs["agent_path"] = None
-            return await asyncssh.connect(
+            offer = None
+            if agent_only:
+                offer = AgentOffer(keys, client_key_sha256)
+                kwargs["client_factory"] = _offering_client(kwargs["client_factory"], offer)
+                keys = None  # AsyncSSH then takes identities from the client only.
+                # A ProxyJump or ProxyCommand of ssh_config would log in to its
+                # jump host with the default identities.
+                kwargs.setdefault("tunnel", None)
+                kwargs["proxy_command"] = None
+            conn = await asyncssh.connect(
                 host,
                 port=port,
                 client_keys=keys,
@@ -195,6 +223,16 @@ async def connect_ssh(
                 connect_timeout=connect_timeout,
                 **kwargs,
             )
+            if offer is not None:
+                if offer.accepted is None:
+                    conn.abort()
+                    raise AgentError(
+                        f"target {name!r} accepted the login without an agent key"
+                    )
+                conn.set_extra_info(
+                    agent_public_key=decode_ssh_public_key(offer.accepted.public_data)
+                )
+            return conn
     except AgentError as exc:
         raise SSHError(str(exc)) from exc
     except (OSError, asyncssh.ChannelOpenError) as exc:
@@ -1182,6 +1220,10 @@ class InteractiveSSHClient(asyncssh.SSHClient):
         # set for that case.
         self._accept_any = accept_any
         self._prompter = prompter
+        self.agent_offer: AgentOffer | None = None
+
+    def public_key_auth_requested(self) -> asyncssh.SSHKeyPair | None:
+        return self.agent_offer.next_key() if self.agent_offer else None
 
     def validate_host_public_key(self, host, addr, port, key) -> bool:
         if self._accept_any:
@@ -1304,6 +1346,8 @@ async def dial_route(
     keepalive_interval: int = 30,
     keepalive_count_max: int = 3,
     agent_path: str | None = None,
+    agent_only: bool = False,
+    client_key_sha256: str | None = None,
     identities_only: bool = False,
     tunnel: asyncssh.SSHClientConnection | None = None,
 ) -> asyncssh.SSHClientConnection:
@@ -1348,6 +1392,8 @@ async def dial_route(
             username=username,
             client_keys=client_keys,
             agent_path=agent_path,
+            agent_only=agent_only,
+            client_key_sha256=client_key_sha256,
             identities_only=identities_only,
             passphrase=passphrase,
             interactive=prompter is not None,
@@ -1421,6 +1467,7 @@ def _target_dial_signature(target: TargetConfig) -> tuple:
         target.client_key,
         target.client_public_key,
         target.agent_path,
+        target.client_key_sha256,
         target.known_hosts,
         target.host_key_sha256,
         target.route_host_key_sha256,
@@ -2349,6 +2396,8 @@ class SSHBackend:
                 username=username,
                 client_keys=client_keys,
                 agent_path=target.agent_path,
+                agent_only=target.agent_only,
+                client_key_sha256=target.client_key_sha256,
                 # The container sshd is untrusted: never forward the agent to it,
                 # and never let asyncssh add the ambient agent beside the
                 # container key.  Otherwise every agent key is offered before

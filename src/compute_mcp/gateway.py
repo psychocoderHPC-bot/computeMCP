@@ -213,6 +213,7 @@ from .tunnel import (
     TunnelError,
     TunnelManager,
     answers_ssh,
+    route_agent_key,
 )
 
 log = logging.getLogger("compute_mcp.gateway")
@@ -4005,6 +4006,15 @@ class Gateway:
                 kind=record.kind,
             )
         )
+        if target.agent_only:
+            tunnel = self.runtimes[record.target].tunnel
+            try:
+                key = route_agent_key(target, tunnel and tunnel.connection)
+            except TunnelError as exc:
+                raise PolicyError("route_closed", str(exc)) from exc
+            settings["COMPUTEMCP_SSH_PUBLIC_KEY"] = (
+                key.export_public_key().decode().strip()
+            )
         workspace_dir = getattr(plan, "workspace_dir", None)
         workspace_mode = getattr(plan, "workspace_mode", None)
         if workspace_dir is None and record.kind == "shared":
@@ -6423,6 +6433,28 @@ class Gateway:
             return True
         return record.cluster != route_cluster.strip()
 
+    @staticmethod
+    def _select_frozen_agent_key(
+        record: "jobcore.JobRecord", target: TargetConfig
+    ) -> TargetConfig:
+        """Select the agent key that the job's container authorizes.
+
+        The current login can have accepted another key than the one at
+        submission.  A configured fingerprint that excludes the job's key fails
+        closed.
+        """
+        if not target.agent_only:
+            return target
+        try:
+            fingerprint = asyncssh.import_public_key(
+                record.settings["COMPUTEMCP_SSH_PUBLIC_KEY"]
+            ).get_fingerprint()
+        except (KeyError, asyncssh.KeyImportError):
+            raise JobNotReady(record.job_id, "identity_mismatch") from None
+        if target.client_key_sha256 not in (None, fingerprint):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        return dataclasses.replace(target, client_key_sha256=fingerprint)
+
     async def _job_dial_target(self, record: "jobcore.JobRecord") -> TargetConfig:
         """Build the per-job container dial target from the frozen identity.
 
@@ -6443,7 +6475,7 @@ class Gateway:
         if not self._is_canonical_v2_target(record.target):
             if self._route_cluster_mismatch(record, base):
                 raise JobNotReady(record.job_id, "cluster_mismatch")
-            return base
+            return self._select_frozen_agent_key(record, base)
         if not self._managed_record_complete(record):
             raise JobNotReady(record.job_id, "incomplete_binding")
         identity = record.deployment_identity
@@ -6453,6 +6485,7 @@ class Gateway:
             raise JobNotReady(record.job_id, "cluster_mismatch")
         if self._frozen_identity_mismatch(record, identity):
             raise JobNotReady(record.job_id, "identity_mismatch")
+        base = self._select_frozen_agent_key(record, base)
         container_user = identity.get("container_user")
         if (
             not isinstance(container_user, str)
@@ -9843,6 +9876,13 @@ class Gateway:
             connect_kwargs["provision_env"] = self._target_provision_env(target)
 
         async def attempt(dial_target, host: str, port: int):
+            if dial_target.bundle is not None and dial_target.agent_only:
+                # The container authorizes only the key its login accepted.
+                tunnel = self.runtimes[name].tunnel
+                key = route_agent_key(dial_target, tunnel and tunnel.connection)
+                dial_target = dataclasses.replace(
+                    dial_target, client_key_sha256=key.get_fingerprint()
+                )
             if dedicated:
                 return await self.backend.open_connection(
                     dial_target, host, port
@@ -10423,6 +10463,7 @@ class Gateway:
             target.client_key,
             target.client_public_key,
             target.agent_path,
+            target.client_key_sha256,
             target.known_hosts,
             target.host_key_sha256,
             target.route_host_key_sha256,
@@ -10459,6 +10500,7 @@ class Gateway:
             target.client_key,
             target.client_public_key,
             target.agent_path,
+            target.client_key_sha256,
             target.known_hosts,
             target.host_key_sha256,
             target.route_host_key_sha256,

@@ -545,6 +545,18 @@ max-jobs = 1
 # [clients.alpaka.access.containerHost]
 # max-jobs = 1
 #
+# Non-Slurm bundle whose SSH agent supplies the login and container identity:
+# [targets.agentHost]
+# ssh_targets = ["worker@builder.example.org"]
+# agent_path = "/run/user/1000/ssh-agent.sock"
+# client_key_sha256 = "SHA256:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA"  # optional; the only agent key to use
+# [targets.agentHost.container]
+# runtime = "docker"
+# storage-root = "/srv/computemcp"
+# image = "docker.io/library/ubuntu:24.04"
+# [targets.agentHost.bundle]
+# source = "computemcp-container"
+#
 # Optional global draft defaults (comments only):
 # [drafts]
 # lifetime-minutes = 30  # draft lifetime minutes

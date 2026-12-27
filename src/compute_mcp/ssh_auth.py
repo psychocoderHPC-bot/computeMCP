@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import os
 import re
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -47,6 +49,39 @@ def public_identity(path: str) -> asyncssh.SSHKey | None:
         except (OSError, asyncssh.KeyImportError):
             continue
     return None
+
+
+class AgentOffer:
+    """Offer agent identities one at a time and remember the accepted one.
+
+    AsyncSSH asks for the next key only after the server rejected the previous
+    one, so after a login ``accepted`` is the key offered last.  It is None when
+    every key was rejected and another method completed the login.
+    """
+
+    def __init__(self, keys, fingerprint: str | None = None) -> None:
+        # The container authorizes a plain public key, never a certificate.
+        keys = [key for key in keys or () if not key.has_cert]
+        if fingerprint is not None:
+            keys = [key for key in keys if _fingerprint(key.public_data) == fingerprint]
+        if not keys:
+            wanted = f" matching client_key_sha256 {fingerprint}" if fingerprint else ""
+            raise AgentError(
+                f"SSH agent has no public key identity{wanted}; "
+                "load or unlock the required key in this agent"
+            )
+        self._keys = iter(keys)
+        self.accepted: asyncssh.SSHKeyPair | None = None
+
+    def next_key(self) -> asyncssh.SSHKeyPair | None:
+        self.accepted = next(self._keys, None)
+        return self.accepted
+
+
+def _fingerprint(public_data: bytes) -> str:
+    """OpenSSH SHA256 fingerprint of a public key blob."""
+    digest = base64.b64encode(hashlib.sha256(public_data).digest())
+    return "SHA256:" + digest.decode().rstrip("=")
 
 
 def _is_public_only_key(path: str) -> bool:
