@@ -125,6 +125,7 @@ GATEWAY_ERROR_CODES: frozenset[str] = frozenset(
         "rate_state_unavailable",
         "invalid_resources",
         "route_closed",
+        "route_not_connected",
         "unresolved_artifact",
         "digest_mismatch",
         "stale_revision",
