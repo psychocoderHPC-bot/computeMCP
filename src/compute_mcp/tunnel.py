@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import functools
 import glob
 import inspect
 import logging
@@ -803,6 +804,15 @@ async def _close_connection(conn: asyncssh.SSHClientConnection | None) -> None:
         await conn.wait_closed()
 
 
+# Host key types to ask for when a pinned route offers another key.  AsyncSSH
+# preferred RSA before 2.25 and prefers Ed25519 since.
+_HOST_KEY_TYPES = (
+    ("rsa-sha2-512", "rsa-sha2-256"),
+    ("ssh-ed25519",),
+    ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"),
+)
+
+
 async def _dial_hop(
     info: dict,
     *,
@@ -855,7 +865,8 @@ async def _dial_hop(
             if agent_path is not None
             else None
         )
-    return await dial_route(
+    dial = functools.partial(
+        dial_route,
         name=name,
         host=host,
         port=port,
@@ -869,12 +880,26 @@ async def _dial_hop(
         prompter=prompter,
         host_key_sha256=pin,
         known_hosts=None,
-        host_key_algorithms=(),
         tunnel=tunnel,
         connect_timeout=ssh_timeout,
         keepalive_interval=ssh.server_alive_interval,
         keepalive_count_max=ssh.server_alive_count_max,
     )
+    # The library's preferred key type differs between versions, but a pin names
+    # one key of any type.  Host keys are checked before a login, so a further
+    # attempt does not use up a second factor.
+    errors: list[SSHError] = []
+    for algorithms in ((), *(_HOST_KEY_TYPES if pin else ())):
+        try:
+            return await dial(host_key_algorithms=algorithms)
+        except SSHError as exc:
+            if not isinstance(
+                exc.__cause__,
+                (asyncssh.HostKeyNotVerifiable, asyncssh.KeyExchangeFailed),
+            ):
+                raise
+            errors.append(exc)
+    raise errors[0]
 
 
 def _probe_once(host: str, port: int) -> bool:
