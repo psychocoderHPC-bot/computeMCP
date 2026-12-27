@@ -3508,6 +3508,73 @@ async def test_preview_preset_quota_counts_schema6_data_job(tmp_path):
         await close_gateway(gw, client)
 
 
+async def test_activation_skips_stopping_jobs_and_preserves_markers(tmp_path):
+    import dataclasses
+
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/stopping", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "stopping-1",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "stopping-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        gw.job_store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=lambda current: dataclasses.replace(
+                current, state="stopping"
+            ),
+            now=time.time(),
+        )
+        # A STOPPING job is not selected and receives no activation decision.
+        assert await gw.process_data_activations_once() == []
+        assert not transport.activate_calls
+        service = gw._data_access()
+        assert service.stored_activation_decision(job_id) is None
+        assert gw.job_store.load_record(job_id).data_activated_at is None
+
+        # Direct mutators also refuse to write or clear markers on STOPPING.
+        gw.job_store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=lambda current: dataclasses.replace(
+                current, state="stopping", data_activated_at=10.0
+            ),
+            now=time.time(),
+        )
+        stopping = gw.job_store.load_record(job_id)
+        coordinator = gw._data_activation
+        coordinator._mark_activated(stopping, 20.0)
+        assert gw.job_store.load_record(job_id).data_activated_at == 10.0
+        coordinator._clear_activation_for_new_attempt(
+            stopping, "fresh-nonce", None
+        )
+        assert gw.job_store.load_record(job_id).data_activated_at == 10.0
+    finally:
+        await close_gateway(gw, client)
+
+
 async def test_activation_foreign_job_id_does_not_poison_other_job(tmp_path):
     gw, transport, client = await make_gateway(tmp_path)
     try:
