@@ -990,6 +990,29 @@ def test_headless_script_paths_skip_interactive_container_and_preserve_signal_rc
     assert "/usr/local/bin/computemcp-headless-exec" in entrypoint
     assert "runuser -u" in entrypoint
     assert "setpriv" in entrypoint
+    # Shared root setup must precede the headless early return; sshd and
+    # authorized_keys setup stay in the non-headless path.
+    headless_start = entrypoint.index(
+        'if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" = 1 ]; then'
+    )
+    headless_end = entrypoint.index("\nfi\n", headless_start)
+    sudoers = (
+        r"printf '%s ALL=(ALL) NOPASSWD:ALL\n' "
+        r'"$SSH_USER" > /etc/sudoers.d/computemcp'
+    )
+    assert entrypoint.index(sudoers) < headless_start
+    assert entrypoint.index("chmod 440 /etc/sudoers.d/computemcp") < headless_start
+    assert entrypoint.index("visudo -c") < headless_start
+    assert entrypoint.count("ldconfig") == 1
+    assert entrypoint.index("ldconfig") < headless_start
+    assert (
+        entrypoint.index('test -s "$CONTAINER_HOME/.ssh/authorized_keys"')
+        > headless_end
+    )
+    assert entrypoint.index("/usr/sbin/sshd -t") > headless_end
+    headless_block = entrypoint[headless_start:headless_end]
+    assert 'run_as_user "$@"' in headless_block
+    assert "exit $?" in headless_block
     assert "headless-wrapper" in docker_run
     assert "docker_headless_wrapper_content" in container
     wrapper_marker = "cat <<'WRAPPER'\n"
