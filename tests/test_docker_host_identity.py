@@ -15,8 +15,10 @@ import importlib.util
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -128,6 +130,47 @@ def _fingerprint(key_pub: Path) -> str:
     return result.stdout.split()[1]
 
 
+def _start_banner_listener():
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    listener.settimeout(0.1)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.sendall(b"SSH-2.0-test\r\n")
+                conn.settimeout(0.2)
+                while conn.recv(4096):
+                    pass
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def close():
+        stop.set()
+        try:
+            listener.close()
+        except OSError:
+            pass
+        thread.join(timeout=2)
+
+    return port, close
+
+
 def _testable_function_block(text: str, name: str) -> str:
     begin = f"# BEGIN computemcp-testable-functions: {name}\n"
     end = f"# END computemcp-testable-functions: {name}\n"
@@ -221,6 +264,131 @@ def _hide_ssh_keygen_env(tmp_path: Path, env: dict[str, str]) -> None:
         encoding="utf-8",
     )
     env["BASH_ENV"] = str(bash_env)
+
+
+STATEFUL_DOCKER_STUB = r'''#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${DOCKER_STUB_STATE:?}"
+LOG="${DOCKER_STUB_LOG:?}"
+mkdir -p "$STATE_DIR"
+printf 'docker %s\n' "$*" >> "$LOG"
+CMD="${1:-}"
+shift || true
+ctr_dir() { printf '%s/ctr-%s' "$STATE_DIR" "$1"; }
+case "$CMD" in
+    info|image|cp|logs|update) exit 0 ;;
+    rm)
+        NAME=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -f|--force) shift ;;
+                *) NAME="$1"; shift ;;
+            esac
+        done
+        rm -rf "$(ctr_dir "$NAME")"
+        exit 0
+        ;;
+    stop)
+        NAME="${1:-}"
+        rm -f "$(ctr_dir "$NAME")/running"
+        exit 0
+        ;;
+    create)
+        NAME=""
+        MOUNTS=""
+        ENVS=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --name)
+                    NAME="$2"
+                    shift 2
+                    ;;
+                --mount)
+                    M="$2"
+                    shift 2
+                    SRC=""
+                    DST=""
+                    RW="true"
+                    IFS=',' read -r -a PARTS <<< "$M"
+                    for P in "${PARTS[@]}"; do
+                        case "$P" in
+                            src=*) SRC="${P#src=}" ;;
+                            dst=*) DST="${P#dst=}" ;;
+                            readonly) RW="false" ;;
+                        esac
+                    done
+                    MOUNTS+="${DST}=${SRC}=${RW};"
+                    ;;
+                --env)
+                    ENVS+="$2"$'\n'
+                    shift 2
+                    ;;
+                --label|--publish|--memory|--cpus|--device|--security-opt|--group-add|--restart)
+                    shift 2
+                    ;;
+                *) shift ;;
+            esac
+        done
+        DIR="$(ctr_dir "$NAME")"
+        mkdir -p "$DIR"
+        id -u > "$DIR/owner"
+        printf '%s\n' "${COMPUTEMCP_SYSTEM:-computemcp}" > "$DIR/system"
+        printf '%s' "$MOUNTS" > "$DIR/mounts"
+        printf '%s' "$ENVS" > "$DIR/envs"
+        printf 'false\n' > "$DIR/running"
+        exit 0
+        ;;
+    container)
+        SUB="${1:-}"
+        shift || true
+        case "$SUB" in
+            inspect)
+                FORMAT=""
+                NAME=""
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --format)
+                            FORMAT="$2"
+                            shift 2
+                            ;;
+                        *)
+                            NAME="$1"
+                            shift
+                            ;;
+                    esac
+                done
+                DIR="$(ctr_dir "$NAME")"
+                [ -d "$DIR" ] || exit 1
+                [ -n "$FORMAT" ] || exit 0
+                case "$FORMAT" in
+                    *owner-uid*) cat "$DIR/owner" ;;
+                    *org.computemcp.system*) cat "$DIR/system" ;;
+                    *HostConfig.NanoCpus*) echo "0 0" ;;
+                    *State.Running*) cat "$DIR/running" ;;
+                    *Mounts*) cat "$DIR/mounts" ;;
+                    *Config.Env*) cat "$DIR/envs" ;;
+                    *) echo "$NAME" ;;
+                esac
+                exit 0
+                ;;
+            port)
+                NAME="$1"
+                DIR="$(ctr_dir "$NAME")"
+                [ "$(cat "$DIR/running" 2>/dev/null || true)" = true ] || exit 1
+                printf '127.0.0.1:%s\n' "${DOCKER_STUB_ENDPOINT_PORT:?}"
+                exit 0
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    start)
+        NAME="$1"
+        printf 'true\n' > "$(ctr_dir "$NAME")/running"
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
+'''
 
 
 LEGACY_DOCKER_STUB = r'''#!/usr/bin/env bash
@@ -407,6 +575,105 @@ def test_docker_container_build_persists_host_identity_and_wires_mount(tmp_path)
         in entrypoint
     )
     assert "HostKey $HOST_KEY" in entrypoint
+
+
+@pytest.mark.parametrize(
+    ("has_mount", "has_env", "expected_recreate"),
+    [
+        (True, True, False),
+        (False, True, True),
+        (True, False, True),
+        (False, False, True),
+    ],
+)
+def test_docker_ensure_started_recreates_v2_container_missing_host_identity(
+    tmp_path, has_mount, has_env, expected_recreate
+):
+    env, layout, _log, _state = _docker_build_env(tmp_path)
+    bindir = Path(env["PATH"].split(os.pathsep)[0])
+    docker = bindir / "docker"
+    docker.write_text(STATEFUL_DOCKER_STUB, encoding="utf-8")
+    docker.chmod(0o755)
+
+    name = "computemcp-docker-identity-reuse"
+    workdir = tmp_path / "ensure-started"
+    workdir.mkdir()
+    state_dir = workdir / "dockerstate"
+    log = workdir / "docker.log"
+    port, close = _start_banner_listener()
+    try:
+        existing = state_dir / f"ctr-{name}"
+        existing.mkdir(parents=True)
+        (existing / "owner").write_text(f"{os.getuid()}\n", encoding="utf-8")
+        (existing / "system").write_text(
+            env["COMPUTEMCP_SYSTEM"] + "\n", encoding="utf-8"
+        )
+        identity_dir = Path(layout.image_dir) / "identity"
+        mounts = "/home/ubuntu=/tmp/home=true;"
+        if has_mount:
+            mounts += f"/run/computemcp-identity={identity_dir}=false;"
+        (existing / "mounts").write_text(mounts, encoding="utf-8")
+        envs = ["SSH_USER=ubuntu"]
+        if has_env:
+            envs.append(
+                "COMPUTEMCP_DOCKER_HOST_KEY="
+                "/run/computemcp-identity/ssh_host_ed25519_key"
+            )
+        (existing / "envs").write_text("\n".join(envs) + "\n", encoding="utf-8")
+        (existing / "running").write_text("true\n", encoding="utf-8")
+
+        run_env = dict(env)
+        run_env.pop("COMPUTEMCP_WORKSPACE_DIR", None)
+        run_env.pop("COMPUTEMCP_WORKSPACE_MODE", None)
+        run_env.update(
+            {
+                "COMPUTEMCP_CONTAINER_NAME": name,
+                "COMPUTEMCP_CONTAINER_PORT": str(port),
+                "COMPUTEMCP_SSH_WAIT_SECONDS": "5",
+                "DOCKER_STUB_LOG": str(log),
+                "DOCKER_STUB_STATE": str(state_dir),
+                "DOCKER_STUB_ENDPOINT_PORT": str(port),
+            }
+        )
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "start"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=run_env,
+            cwd=workdir,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        create_lines = [
+            line for line in lines if line.startswith("docker create ")
+        ]
+        rm_lines = [line for line in lines if line.startswith("docker rm ")]
+        if not expected_recreate:
+            assert not rm_lines, lines
+            assert not create_lines, lines
+            return
+        assert rm_lines, lines
+        assert len(create_lines) == 1, lines
+        argv = shlex.split(create_lines[0])
+        mounts_arg = [
+            argv[i + 1] for i, token in enumerate(argv) if token == "--mount"
+        ]
+        envs_arg = [
+            argv[i + 1] for i, token in enumerate(argv) if token == "--env"
+        ]
+        assert (
+            f"type=bind,src={identity_dir},"
+            "dst=/run/computemcp-identity,readonly"
+        ) in mounts_arg
+        assert (
+            "COMPUTEMCP_DOCKER_HOST_KEY="
+            "/run/computemcp-identity/ssh_host_ed25519_key"
+        ) in envs_arg
+        assert (identity_dir / "ssh_host_ed25519_key").is_file()
+        assert (identity_dir / "ssh_host_ed25519_key.pub").is_file()
+    finally:
+        close()
 
 
 def test_docker_container_host_identity_refuses_unsafe_modes_symlinks_and_overlap(

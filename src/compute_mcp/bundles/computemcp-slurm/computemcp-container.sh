@@ -6192,14 +6192,38 @@ docker_data_mounts_current() {
     return 0
 }
 
+docker_identity_current() {
+    [ "$V2_ENV" = 1 ] || return 0
+    local MOUNTS ENVS ENTRY FOUND=0
+    MOUNTS="$("${DOCKER_CMD[@]}" container inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}}={{.RW}};{{end}}' "$NAME" 2>/dev/null)" || return 1
+    case "$MOUNTS" in
+        *"/run/computemcp-identity=$IMAGE_DIR/identity=false;"*) ;;
+        *) return 1 ;;
+    esac
+    ENVS="$("${DOCKER_CMD[@]}" container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" 2>/dev/null)" || return 1
+    while IFS= read -r ENTRY; do
+        if [ "$ENTRY" = "COMPUTEMCP_DOCKER_HOST_KEY=/run/computemcp-identity/ssh_host_ed25519_key" ]; then
+            FOUND=1
+            break
+        fi
+    done <<< "$ENVS"
+    [ "$FOUND" = 1 ]
+}
+
 docker_ensure_started() {
     if [ "$V2_ENV" = 1 ]; then v2_validate_docker_manifest; fi
     load_data_mounts
-    local EXISTED=false STARTED_NOW=false
+    local EXISTED=false STARTED_NOW=false RECREATE=false
     if docker_exists; then
         docker_check_owner
         if ! docker_workspace_mount_current || ! docker_data_mounts_current; then
             echo "Existing container $NAME has different mounts; recreating it." >&2
+            RECREATE=true
+        elif ! docker_identity_current; then
+            echo "Existing container $NAME is missing the config v2 protected host identity mount/env; recreating it." >&2
+            RECREATE=true
+        fi
+        if [ "$RECREATE" = true ]; then
             "${DOCKER_CMD[@]}" rm -f "$NAME" >&2 || return 1
         else
             docker_update_limits
