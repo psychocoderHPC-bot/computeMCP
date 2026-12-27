@@ -1168,7 +1168,10 @@ were removed). Config v2 is required for gateway-managed targets, and the only
 accepted bundle source is `computemcp-container`.
 
 Useful variables when running by hand: `COMPUTEMCP_CONTAINER_PORT` (container
-SSH port, default 2222), `COMPUTEMCP_FORWARD_PORT` (optional explicit
+SSH port; for Slurm jobs `0` or unset makes the compute node choose a free
+ephemeral port, published in the job state directory as `container.port`; for
+non-Slurm direct targets and Docker containers the default is 2222),
+`COMPUTEMCP_FORWARD_PORT` (optional explicit
 login-node relay port; by default the port is chosen dynamically, see below),
 `COMPUTEMCP_WAIT_SECONDS` (job wait, default 900), and
 `COMPUTEMCP_SSH_WAIT_SECONDS` (banner wait, default 120).
