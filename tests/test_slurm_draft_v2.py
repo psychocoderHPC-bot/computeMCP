@@ -814,6 +814,117 @@ async def test_tunnel_draft_preserves_custom_remote_host_and_port(tmp_path):
     assert transport.remote_port == 2223
 
 
+@pytest.mark.parametrize(
+    ("ntasks_per_node", "expect_default_cpus"),
+    [(1, True), (2, False)],
+)
+async def test_v2_draft_default_cpus_mapping_follows_task_layout(
+    tmp_path, ntasks_per_node, expect_default_cpus
+):
+    raw = raw_without_hooks()
+    # The sbatch stage exercises the canonical environment default plan, which
+    # requires a compatible CPU layout; multi-task coverage applies to srun.
+    stages = ("sbatch", "srun") if expect_default_cpus else ("srun",)
+    for stage_name in stages:
+        stage = raw["targets"]["rosi"]["slurm"][stage_name]
+        stage["ntasks-per-node"] = ntasks_per_node
+        stage["mapping"].pop("cpus-per-node", None)
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    target = parsed["targets"]["rosi-v100"]
+    for stage_name in stages:
+        stage = target["slurm"][stage_name]
+        assert stage["ntasks-per-node"] == ntasks_per_node
+        if expect_default_cpus:
+            assert stage["mapping"]["cpus-per-node"] == "cpus-per-task"
+        else:
+            assert "cpus-per-node" not in stage["mapping"]
+    if not expect_default_cpus:
+        # User-provided mappings are preserved unchanged.
+        assert target["slurm"]["sbatch"]["mapping"]["cpus-per-node"] == (
+            "cpus-per-task"
+        )
+
+    cfg = validate_merged_artifact(
+        tmp_path,
+        raw,
+        draft.artifacts.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-v100",
+    )
+    assert "rosi-v100" in cfg.targets
+    validation = await env.service.validate_offline(
+        draft, principal="alpaka", snapshot=env.snapshot, now=env.clock.now()
+    )
+    assert validation["syntax_ok"] is True
+    assert validation["plan_valid"] is True
+
+
+@pytest.mark.parametrize(
+    ("ntasks", "max_nodes", "expect_default_cpus"),
+    [(1, 1, True), (1, 2, False), (2, 2, False)],
+)
+async def test_v2_draft_default_cpus_mapping_follows_total_ntasks_layout(
+    tmp_path, ntasks, max_nodes, expect_default_cpus
+):
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["test"]["max-nodes"] = max_nodes
+    srun = raw["targets"]["rosi"]["slurm"]["srun"]
+    srun.pop("ntasks-per-node", None)
+    srun["ntasks"] = ntasks
+    srun["mapping"].pop("cpus-per-node", None)
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    srun_stage = parsed["targets"]["rosi-v100"]["slurm"]["srun"]
+    assert srun_stage["ntasks"] == ntasks
+    if expect_default_cpus:
+        assert srun_stage["mapping"]["cpus-per-node"] == "cpus-per-task"
+    else:
+        assert "cpus-per-node" not in srun_stage["mapping"]
+
+    cfg = validate_merged_artifact(
+        tmp_path,
+        raw,
+        draft.artifacts.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-v100",
+    )
+    assert "rosi-v100" in cfg.targets
+    validation = await env.service.validate_offline(
+        draft, principal="alpaka", snapshot=env.snapshot, now=env.clock.now()
+    )
+    assert validation["syntax_ok"] is True
+    assert validation["plan_valid"] is True
+
+
+def test_draft_cpus_default_omits_stripped_manual_nodes_total_ntasks():
+    cleaned = draft_module._clean_stage_options({"ntasks": 2, "nodes": 2})
+    assert cleaned == {"ntasks": 2}
+    assert not draft_module._default_cpus_mapping_allowed(
+        cleaned, planned_node_counts=(1,)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Empty stubs and environment selection
 # ---------------------------------------------------------------------------
