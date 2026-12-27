@@ -141,6 +141,7 @@ def test_runtime_lifecycle(runtime_env, tmp_path, gpu):
     assert f"AGENT_UID={os.getuid()}" in create
     assert f"AGENT_GID={os.getgid()}" in create
     podman = runtime == "podman"
+    assert _value(create, "--restart") == ("on-failure:3" if podman else "unless-stopped")
     assert ("relabel=private" in _value(create, "--mount")) == podman
     assert (NVIDIA_DEVICE in create) == (podman and gpu)
     assert ("label=disable" in create) == (podman and gpu)

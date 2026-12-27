@@ -781,6 +781,8 @@ if ! { [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] && [ "$SSH_USER" != root ]; }; t
 fi
 DOCKER_IMAGE="${NAME,,}:latest"
 DOCKER_RESTART="unless-stopped"
+# Podman 4.9 hangs in every command while a container crashes in a loop.
+[ "$RUNTIME" != podman ] || DOCKER_RESTART="on-failure:3"
 BUILD_LOCATION="${COMPUTEMCP_BUILD_LOCATION:-login}"
 case "$BUILD_LOCATION" in
     login|compute) ;;
