@@ -3437,30 +3437,15 @@ def _verify_test_only_argv(options, constraints):
     nodes = _require_option_int(options, "nodes")
     if nodes != constraints["nodes"]:
         raise RequestRejected("constraint_mismatch")
-    if "cpus-per-task" not in options:
-        raise RequestRejected("constraint_mismatch")
-    cpus = _require_option_int(options, "cpus-per-task")
-    if cpus != constraints["cpus_per_node"]:
-        raise RequestRejected("constraint_mismatch")
-    if "mem" not in options:
-        raise RequestRejected("constraint_mismatch")
-    try:
-        memory = parse_memory_mib(options["mem"])
-    except ParserError:
-        raise RequestRejected("constraint_mismatch")
-    if memory != fractions.Fraction(constraints["mem_mib_per_node"], 1):
-        raise RequestRejected("constraint_mismatch")
-    gpu_names = [name for name in GPU_SBATCH_OPTIONS if name in options]
-    expected_gpus = constraints["gpus_per_node"]
-    if expected_gpus == 0:
-        if gpu_names:
-            raise RequestRejected("constraint_mismatch")
-    else:
-        if len(gpu_names) != 1:
-            raise RequestRejected("constraint_mismatch")
-        count = _gpu_option_count(gpu_names[0], options[gpu_names[0]])
-        if count != expected_gpus:
-            raise RequestRejected("constraint_mismatch")
+    resource_settings = {
+        "COMPUTEMCP_NODES": str(constraints["nodes"]),
+        "COMPUTEMCP_CPUS_PER_NODE": str(constraints["cpus_per_node"]),
+        "COMPUTEMCP_GPUS_PER_NODE": str(constraints["gpus_per_node"]),
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB": str(constraints["mem_mib_per_node"]),
+    }
+    _validate_submit_settings_match(
+        options, resource_settings, {}, require_max_nodes=False
+    )
 
 
 def _validate_submit_argv(options, request):
