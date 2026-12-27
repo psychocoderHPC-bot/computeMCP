@@ -1419,7 +1419,7 @@ limit and the fair-share principal limit; a request whose cost exceeds either
 limit is denied immediately without waiting or reserving capacity. Dynamic
 lower limits prune waiters that can no longer be served. Servable waiting
 entries persist across window boundaries with 3-window/180 s TTL, at most 128
-per pool per bucket with oldest-tier protection and removal when served; older
+per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal) and removal when served; older
 waiters retain priority and simultaneous denials share the oldest tier. The
 operator bucket is reserved separately. Rate decisions (including both draft TEST_ONLY consume paths) bind
 the explicit locked policy snapshot. Operator cancellation, reconciliation and audited

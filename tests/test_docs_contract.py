@@ -1985,6 +1985,32 @@ def test_ssh_targets_docs_describe_opaque_aliases_without_port_syntax():
     assert "for a non-standard port" not in row
 
 
+def test_rate_limiter_waiting_eviction_docs_match_implementation():
+    expected = (
+        "overflow evicts the oldest excess waiting principals first and "
+        "retains the current newest principal"
+    )
+    docs = (
+        REPO / "docs" / "slurm-managed-queues.md",
+        REPO / "docs" / "architecture.md",
+        REPO / "docs" / "operations.md",
+        REPO / "docs" / "config-v2.md",
+        REPO / "docs" / "troubleshooting.md",
+        REPO / "README.md",
+        REPO / "skills" / "computeMCP" / "SKILL.md",
+    )
+    for path in docs:
+        text = _normalized_lower(path)
+        assert expected in text, f"{path.relative_to(REPO)} omits eviction order"
+        assert "drops the current or newer entries first" not in text, (
+            f"{path.relative_to(REPO)} states the inverted eviction order"
+        )
+    managed = _normalized_lower(REPO / "docs" / "slurm-managed-queues.md")
+    assert managed.count(expected) >= 2, (
+        "slurm-managed-queues.md must document eviction order in prose and table"
+    )
+
+
 def test_isc_license_metadata_is_consistent():
     license_text = (REPO / "LICENSE").read_text(encoding="utf-8")
     assert license_text.startswith("ISC License\n")

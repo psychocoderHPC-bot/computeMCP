@@ -416,7 +416,7 @@ computeMCP_job_test(target="rosi", queue="short", walltime="00:10:00",
   pool and fair-share principal limits, oversized requests are denied without
   waiting or reserving capacity, dynamic lower limits prune unservable waiters,
   and servable entries persist across window boundaries (3-window/180 s TTL,
-  bounded 128 per pool per bucket, oldest-tier protection, served removal;
+  bounded 128 per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal), served removal;
   simultaneous denials share the oldest tier; a lone principal uses the full
   limit when nobody else is active/waiting). Draft TEST_ONLY consumes bind the
   explicit policy snapshot. A failed test is never retried as a real submission. After a

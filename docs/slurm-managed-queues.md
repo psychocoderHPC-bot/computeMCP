@@ -2786,8 +2786,9 @@ Pool charging and recovery:
   dynamic lower limits prune waiters that can no longer be served. Servable
   waiting entries persist across rolling window boundaries with a TTL of 3
   windows (180 s at the 60 s default), bounded to 128 waiting principals per
-  pool per bucket with oldest-tier protection (excess eviction drops the
-  current or newer entries first); served principals are removed. Older waiting
+  pool per bucket; overflow evicts the oldest excess waiting principals first
+  and retains the current newest principal; served principals are removed.
+  Older waiting
   principals keep priority over newer ones, newer waiters cannot jump the
   oldest waiting tier, and simultaneous denials share the oldest tier. The operator bucket is reserved at 120 operations per
   minute per pool, separate from agent buckets. Corrupt pool rate state fails
@@ -3124,7 +3125,7 @@ IDs without data contents, credentials or full sensitive environments.
 | Transport lifecycle / inspect / test-only concurrency | Bounded semaphores: lifecycle 4, inspect 4, TEST_ONLY 1 per transport session/multiplexer |
 | Helper request / response / script bounds | 65536 / 256 KiB / 65536 bytes; the helper returns a typed `truncated`/`output_truncated` result when JSON-expanded INSPECT records would exceed the response bound; parsed inspection records separately up to 8 MiB and 50000 records |
 | Process kill grace | Default 2 s; `process-kill-grace-seconds = 0` is honored exactly |
-| Rolling rate window | 60 s; future-dated events clamped to current clock after wall-clock step-back; dynamic per-principal fair share across active and waiting principals with aggregate cap (lone principal uses full limit when nobody else is active/waiting); waiting entries store their request cost and are recorded/refreshed only when it fits effective pool and fair-share principal limits; oversized requests denied without waiting or reserving capacity; dynamic lower limits prune unservable waiters; servable entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection and served removal (simultaneous denials share the oldest tier) |
+| Rolling rate window | 60 s; future-dated events clamped to current clock after wall-clock step-back; dynamic per-principal fair share across active and waiting principals with aggregate cap (lone principal uses full limit when nobody else is active/waiting); waiting entries store their request cost and are recorded/refreshed only when it fits effective pool and fair-share principal limits; oversized requests denied without waiting or reserving capacity; dynamic lower limits prune unservable waiters; servable entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal) and served removal (simultaneous denials share the oldest tier) |
 | Operator reserved rate capacity | 120 operations/min/pool |
 | Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
