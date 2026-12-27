@@ -16699,6 +16699,30 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
     if not client_ids:
         raise ConfigError("no [clients.*] configured; nothing to generate")
 
+    # Inline token/token_hash take precedence over the tokens file, so a
+    # generated entry for such a client would never authenticate.  Skip them
+    # instead of minting and printing an unusable plaintext token.
+    inline_clients: list[str] = []
+    generate_clients: list[str] = []
+    for client_id in client_ids:
+        raw = (
+            raw_clients.get(client_id)
+            if isinstance(raw_clients, Mapping)
+            else None
+        )
+        if isinstance(raw, Mapping) and (
+            raw.get("token_hash") is not None or raw.get("token") is not None
+        ):
+            inline_clients.append(client_id)
+        else:
+            generate_clients.append(client_id)
+    if not generate_clients:
+        joined = ", ".join(inline_clients)
+        raise ConfigError(
+            "all configured clients use inline token/token_hash "
+            f"({joined}); nothing to generate"
+        )
+
     token_path = Path(out_path)
     token_path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -16708,7 +16732,7 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
         "[tokens]",
     ]
     printed = []
-    for client_id in client_ids:
+    for client_id in generate_clients:
         token = new_token()
         lines.append(f'"{client_id}" = "{hash_token(token)}"')
         printed.append((client_id, token))
@@ -16719,6 +16743,15 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
             mode = 0o600
         _atomic_write(token_path, "\n".join(lines) + "\n", mode=mode)
     print(f"Wrote hashed tokens for {len(printed)} client(s) to {token_path}")
+    if inline_clients:
+        print(
+            f"Skipped {len(inline_clients)} client(s) with inline "
+            "token/token_hash (inline credentials take precedence over the "
+            "tokens file):"
+        )
+        for client_id in inline_clients:
+            print(f"  {client_id}")
+        print()
     print("Inject these plaintext tokens into the matching Terok projects:")
     for client_id, token in printed:
         print(f"  {client_id}: {token}")
