@@ -6392,6 +6392,11 @@ def test_submit_clears_stale_runtime_state(tmp_path, stubs, fake_slurm_env):
         "container.endpoint": "127.0.0.1:23456\n",
         "cancelled": "cancelled\n",
         "ready.ABC123": "dead-node\n",
+        "data-plan.json": '{"plan_digest":"old"}\n',
+        "data-plan.json.tmp.1234": '{"plan_digest":"partial"}\n',
+        "result.json": '{"state":"failed","exit_code":2}\n',
+        "result.json.tmp.5678": '{"state":"partial"}\n',
+        "unrelated-keep.txt": "keep\n",
     }
     for name, value in stale.items():
         (jobdir / name).write_text(value, encoding="utf-8")
@@ -6399,7 +6404,10 @@ def test_submit_clears_stale_runtime_state(tmp_path, stubs, fake_slurm_env):
     result = _run_provision(env, workdir, "submit", "stale")
     assert result.returncode == 0, (result.returncode, result.stderr)
     for name in stale:
-        assert not (jobdir / name).exists(), name
+        if name == "unrelated-keep.txt":
+            assert (jobdir / name).read_text(encoding="utf-8") == "keep\n"
+        else:
+            assert not (jobdir / name).exists(), name
 
 
 def test_direct_submit_reexports_selected_host_home(tmp_path, stubs):

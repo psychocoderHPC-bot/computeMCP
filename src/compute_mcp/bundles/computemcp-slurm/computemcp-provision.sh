@@ -1816,6 +1816,11 @@ job_container_port() {
 # sbatch fails or the helper dies before persisting its answer, ensure_jobid
 # must run job-name recovery for the new attempt instead of accepting the old
 # id as current.
+# The previous allocation's data plan and headless result are per-attempt
+# state as well: a stale plan would make a data-less resubmit enter the data
+# gate, and a stale result would report the old allocation until the new one
+# finishes.  A data-enabled submission rewrites its plan after prepare and a
+# headless job writes its result at exit, so dropping them here is safe.
 clear_stale_runtime_state() {
     local MARKER SUPERSEDED_FILE
     stop_relay
@@ -1830,11 +1835,13 @@ clear_stale_runtime_state() {
     rm -f -- "$STATE/ready" "$STATE/container.port" \
         "$STATE/container.endpoint" "$STATE/cancelled" \
         "$STATE/relay.pid" "$STATE/relay.ready" "$STATE/relay.port" \
-        "$STATE/tunnel-job" "$STATE/jobid" "$STATE/cluster"
+        "$STATE/tunnel-job" "$STATE/jobid" "$STATE/cluster" \
+        "$STATE/data-plan.json" "$STATE/result.json"
     JOBID=""
     CLUSTER=""
     for MARKER in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
-        "$STATE"/container.endpoint.tmp.*; do
+        "$STATE"/container.endpoint.tmp.* "$STATE"/data-plan.json.tmp.* \
+        "$STATE"/result.json.tmp.*; do
         [ -e "$MARKER" ] || continue
         rm -f -- "$MARKER"
     done
