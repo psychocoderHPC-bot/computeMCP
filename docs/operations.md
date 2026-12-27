@@ -211,7 +211,7 @@ Two equivalent triggers re-read the full graph (config, tokens, `systems/`):
 computeMCP-gatewayctl reload
 
 # under systemd, equivalent and cleaner:
-systemctl --user reload computeMCP-gateway     # sends SIGHUP
+systemctl --user reload compute-mcp-gateway.service     # sends SIGHUP
 ```
 
 A reload replaces the policy snapshot atomically for new work. Per-target
