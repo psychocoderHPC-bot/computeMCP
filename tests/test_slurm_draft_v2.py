@@ -782,6 +782,38 @@ async def test_stub_draft_canonical_local_config_pending_trust_no_install_or_gra
     assert "alpaka" not in env.cfg.targets.get("rosi-next", {})
 
 
+async def test_tunnel_draft_preserves_custom_remote_host_and_port(tmp_path):
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["remote_host"] = "10.0.0.9"
+    raw["targets"]["rosi"]["remote_port"] = 2223
+    raw["targets"]["rosi"]["proxy_jump"] = "jump"
+    env = make_v2_env(tmp_path, raw=raw)
+
+    draft = await env.service.create(
+        env.snapshot, "alpaka", "rosi", "next", "rosi-tunnel", now=env.clock.now()
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    target = parsed["targets"]["rosi-tunnel"]
+    assert target["ssh_targets"] == ["rosi"]
+    assert target["proxy_jump"] == "jump"
+    assert target["remote_host"] == "10.0.0.9"
+    assert target["remote_port"] == 2223
+
+    cfg = validate_merged_artifact(
+        tmp_path,
+        env.raw,
+        draft.artifacts.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-tunnel",
+    )
+    transport = cfg.targets["rosi-tunnel"].transport
+    assert transport.kind == "tunnel"
+    assert transport.ssh_targets == ("rosi",)
+    assert transport.proxy_jump == "jump"
+    assert transport.remote_host == "10.0.0.9"
+    assert transport.remote_port == 2223
+
+
 # ---------------------------------------------------------------------------
 # Empty stubs and environment selection
 # ---------------------------------------------------------------------------

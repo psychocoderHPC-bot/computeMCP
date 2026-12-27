@@ -3189,12 +3189,12 @@ def _v2_candidate_render_context(
         items: list[tuple[str, object]] = []
         if transport.kind == "direct":
             items.append(("transport", "direct"))
-            items.append(("remote_host", transport.remote_host))
-            items.append(("remote_port", transport.remote_port))
         else:
             items.append(("ssh_targets", list(transport.ssh_targets)))
             if transport.proxy_jump:
                 items.append(("proxy_jump", transport.proxy_jump))
+        items.append(("remote_host", transport.remote_host))
+        items.append(("remote_port", transport.remote_port))
         items.append(("user", source_target_config.user))
         if source_target_config.container_user is not None:
             items.append(("container_user", source_target_config.container_user))
