@@ -4022,6 +4022,37 @@ class JobStore:
         _atomic_write_json(self._file(record.job_id, "job.json"), record.to_dict())
         return record
 
+    def save_new_job(
+        self,
+        record: JobRecord,
+        *,
+        settings: Mapping[str, Any] | None = None,
+        submission: Mapping[str, Any] | None = None,
+    ) -> JobRecord:
+        """Stage a new job directory and publish it atomically.
+
+        Nothing becomes visible under ``jobs/<job_id>/`` until ``job.json``
+        is complete; a failure removes the ignored staging directory.
+        """
+        job_id = record.job_id
+        destination = self.job_dir(job_id)
+        tmp_dir = self.jobs_dir / f".tmp-{job_id}-{uuid.uuid4().hex}"
+        self._ensure_dir(tmp_dir)
+        try:
+            if settings:
+                _atomic_write_bytes(
+                    tmp_dir / "settings.env", self._settings_bytes(settings)
+                )
+            if submission is not None:
+                _atomic_write_json(tmp_dir / "submission.json", dict(submission))
+            _atomic_write_json(tmp_dir / "job.json", record.to_dict())
+            os.rename(tmp_dir, destination)
+            _fsync_dir(self.jobs_dir)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        return record
+
     def load_record(self, job_id: str) -> JobRecord:
         path = self._file(job_id, "job.json")
         payload = _read_json(path)
@@ -8378,12 +8409,11 @@ class JobManager:
             if _record_signature(existing) != _request_signature_of(request):
                 raise RequestIdConflict(request.request_id)
             raise _ExistingRequest(existing)
-        if request.settings:
-            self.store.write_settings(record.job_id, request.settings)
-        self.store.save_submission(
-            record.job_id, self._submission_payload(record, "intent")
+        self.store.save_new_job(
+            record,
+            settings=request.settings if request.settings else None,
+            submission=self._submission_payload(record, "intent"),
         )
-        self.store.save_record(record)
 
     def _submission_payload(
         self, record: JobRecord, status: str
