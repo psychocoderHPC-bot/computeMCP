@@ -1221,6 +1221,13 @@ if [ "$RUNTIME" = apptainer ]; then
     unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH
     case "$ACTION" in
         build|configure|update|start|run) check_apptainer_prerequisites ;;
+        prepare-run)
+            # Deferred login prepare only verifies the immutable template; the
+            # compute node probes Apptainer before mutating the writable sandbox.
+            if [ "${COMPUTEMCP_DEFER_APPTAINER_WRITABLE:-0}" != 1 ]; then
+                check_apptainer_prerequisites
+            fi
+            ;;
     esac
 fi
 # ``0`` means "pick a free ephemeral port on this node"; a fixed value must be
