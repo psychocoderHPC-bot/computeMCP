@@ -4811,8 +4811,11 @@ def collect_target(
         )
         vendors = wizard.ask(
             "GPU vendors",
-            description="comma list, any of nvidia, amd, intel; blank for "
-            "CPU-only",
+            description=(
+                "nvidia; blank for CPU-only"
+                if answers.container_runtime == "podman"
+                else "comma list, any of nvidia, amd, intel; blank for CPU-only"
+            ),
             default="",
             required=False,
             validator=(

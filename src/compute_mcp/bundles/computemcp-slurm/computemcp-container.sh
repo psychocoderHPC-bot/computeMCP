@@ -5778,10 +5778,13 @@ if [ "${COMPUTEMCP_RUN_HEADLESS:-0}" = 1 ]; then
 fi
 
 # The root of a rootless container is a foreign account for a network file
-# system, which keeps it out of the private home.  Act as the owner there.
-in_home() {
-    if [ -s "$CONTAINER_HOME/.ssh/authorized_keys" ]; then "$@"; else run_as_user "$@"; fi
+# system, which keeps it out of private files.  Act as the login account where
+# root cannot read FILE.
+with_access_to() {
+    local FILE="$1"; shift
+    if [ -r "$FILE" ]; then "$@"; else run_as_user "$@"; fi
 }
+in_home() { with_access_to "$CONTAINER_HOME/.ssh/authorized_keys" "$@"; }
 in_home test -s "$CONTAINER_HOME/.ssh/authorized_keys"
 in_home chmod 700 "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh"
 in_home chmod 600 "$CONTAINER_HOME/.ssh/authorized_keys"
@@ -5790,10 +5793,11 @@ in_home chown "$AGENT_UID:$AGENT_GID" "$CONTAINER_HOME" "$CONTAINER_HOME/.ssh" \
     "$CONTAINER_HOME/.ssh/authorized_keys"
 mkdir -p /run/sshd
 HOST_KEY=/etc/ssh/ssh_host_ed25519_key
-if [ -n "${COMPUTEMCP_DOCKER_HOST_KEY:-}" ] && run_as_user test -s "$COMPUTEMCP_DOCKER_HOST_KEY"; then
+if [ -n "${COMPUTEMCP_DOCKER_HOST_KEY:-}" ] &&
+    with_access_to "$COMPUTEMCP_DOCKER_HOST_KEY" test -s "$COMPUTEMCP_DOCKER_HOST_KEY"; then
     # Stage a root-owned 0600 copy for sshd; the mounted host identity stays
-    # read-only and is owned by the outer target account, which reads it.
-    run_as_user cat "$COMPUTEMCP_DOCKER_HOST_KEY" |
+    # read-only and is owned by the outer target account.
+    with_access_to "$COMPUTEMCP_DOCKER_HOST_KEY" cat "$COMPUTEMCP_DOCKER_HOST_KEY" |
         install -m 600 -o root -g root /dev/stdin "$HOST_KEY"
 else
     ssh-keygen -A
@@ -8084,7 +8088,12 @@ case "$RUNTIME" in
             fingerprint)
                 docker_ensure_started
                 if [ "$V2_ENV" = 1 ]; then
-                    exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /run/computemcp-identity/ssh_host_ed25519_key.pub
+                    # A network file system shows the identity only to its
+                    # owner, in rootless Podman the login account, not root.
+                    IDENTITY_READER=root
+                    [ "$RUNTIME" != podman ] || IDENTITY_READER="$SSH_USER"
+                    exec "${DOCKER_CMD[@]}" exec --user "$IDENTITY_READER" "$NAME" \
+                        ssh-keygen -lf /run/computemcp-identity/ssh_host_ed25519_key.pub
                 fi
                 exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
                 ;;

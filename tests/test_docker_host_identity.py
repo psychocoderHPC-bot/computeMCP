@@ -79,7 +79,7 @@ def _load_prebuild_module():
     return module
 
 
-def _docker_build_env(tmp_path: Path):
+def _docker_build_env(tmp_path: Path, runtime: str = "docker"):
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
     tools = _make_tools(tmp_path)
@@ -87,8 +87,8 @@ def _docker_build_env(tmp_path: Path):
         target, plan, tmp_path, tools, job_id="docker-host"
     )
     settings = dict(settings)
-    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
-    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    settings["COMPUTEMCP_CONTAINER_RUNTIME"] = runtime
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = runtime
     layout, _payload = _write_manifest_for_settings(
         tmp_path, target, plan, settings, client="alpaka", kind="private"
     )
@@ -674,6 +674,79 @@ def test_docker_ensure_started_recreates_v2_container_missing_host_identity(
         assert (identity_dir / "ssh_host_ed25519_key.pub").is_file()
     finally:
         close()
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_fingerprint_reads_the_identity_as_the_host_account(tmp_path, runtime):
+    """On a network file system the root of rootless Podman cannot read it."""
+    env, _layout, log, _state = _docker_build_env(tmp_path, runtime)
+    executable = Path(env["PATH"].split(os.pathsep)[0]) / runtime
+    executable.write_text(STATEFUL_DOCKER_STUB, encoding="utf-8")
+    executable.chmod(0o755)
+    port, close = _start_banner_listener()
+    env.update(
+        COMPUTEMCP_CONTAINER_PORT=str(port),
+        COMPUTEMCP_SSH_WAIT_SECONDS="5",
+        DOCKER_STUB_STATE=str(tmp_path / "dockerstate"),
+        DOCKER_STUB_ENDPOINT_PORT=str(port),
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "fingerprint"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=tmp_path,
+        )
+    finally:
+        close()
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    (call,) = [
+        shlex.split(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if "ssh-keygen -lf" in line
+    ]
+    reader = env["COMPUTEMCP_SSH_USER"] if runtime == "podman" else "root"
+    assert call[1:4] == ["exec", "--user", reader]
+    assert call[-1] == "/run/computemcp-identity/ssh_host_ed25519_key.pub"
+
+
+@pytest.mark.parametrize("root_reads", [True, False])
+def test_entrypoint_stages_the_host_key_with_whichever_account_can_read_it(
+    tmp_path, root_reads
+):
+    """A new host key would break the configured pin of the client."""
+    text = CONTAINER.read_text(encoding="utf-8")
+    start = text.index("with_access_to() {")
+    staging = text[start:text.index("cat > /etc/ssh/sshd_config_computemcp", start)]
+    key, staged = tmp_path / "identity", tmp_path / "staged"
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "authorized_keys").write_text("key\n")
+    key.write_text("the pinned key\n")
+    key.chmod(0o600 if root_reads else 0)
+    script = f"""
+set -euo pipefail
+# The login account reads the key only if root does not, and the other way round.
+run_as_user() {{
+    [ {int(root_reads)} = 0 ] || return 1
+    chmod 600 "$COMPUTEMCP_DOCKER_HOST_KEY"; "$@"; chmod 0 "$COMPUTEMCP_DOCKER_HOST_KEY"
+}}
+install() {{ cat > "${{@: -1}}"; }}
+chown() {{ :; }}
+ssh-keygen() {{ echo generated > "$HOST_KEY"; }}
+{staging.replace("/etc/ssh/ssh_host_ed25519_key", str(staged)).replace("/run/sshd", str(tmp_path / "run"))}
+"""
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            "CONTAINER_HOME": str(home),
+            "COMPUTEMCP_DOCKER_HOST_KEY": str(key),
+            "AGENT_UID": "0",
+            "AGENT_GID": "0",
+        },
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert staged.read_text() == "the pinned key\n"
 
 
 def test_docker_container_host_identity_refuses_unsafe_modes_symlinks_and_overlap(
