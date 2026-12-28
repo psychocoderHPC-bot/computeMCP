@@ -94,21 +94,23 @@ preceding answer excludes them:
    (Enter for the current user, `-` to leave unset), `Private key path`
    (`~/.ssh/computemcp_container`); entering `-` instead asks `Container public
    key path` and `SSH agent socket`. For `direct`, it asks `Remote host`,
-   `Remote port`, and `Remote user` and uses `~/.ssh/computemcp_container` as
-   the key.
+   `Remote port`, and `Endpoint login user` and uses
+   `~/.ssh/computemcp_container` as the key.
 4. **Trust**: `Container host-key fingerprint` (`accept-new` to trust and save
    the first key, a verified `SHA256:...` pin, or blank to disable
    verification); a supplied pin asks `Host-key algorithms`. Then `Does the
    login node require a second factor?` and, if no, `Automatically connect
    this target on gateway start?`.
-5. **Container**: `Configure the development container?` (**Yes**). Accept
+5. **Route control**: `Route control` (default `client`, choices `client`,
+   `operator`) selects who may start, reopen, refresh or stop the route.
+6. **Container**: `Configure the development container?` (**Yes**). Accept
    defaults or edit: `Container runtime` (`apptainer`), `Storage root`
    (`/scratch/USER/computemcp`; canonical absolute path; direct/non-Slurm
    targets also accept a `$HOME`/`~` prefix, while canonical Slurm targets
    require concrete absolute paths), `Base image` (`docker://ubuntu:24.04`
    for Apptainer, `ubuntu:24.04` for Docker), `GPU vendors` (blank for
    CPU-only).
-6. **Bundle**: `Should the gateway build and start this container?` (**Yes**
+7. **Bundle**: `Should the gateway build and start this container?` (**Yes**
    when tunnel transport and a public identity are available). The bundle
    deploy directory prompt is skipped when the storage root is set; otherwise
    it asks `Bundle deploy directory` (`$HOME/computemcp/bundle`; accepts
@@ -120,7 +122,7 @@ preceding answer excludes them:
    with shell separators such as `;` stays one shell line and runs through
    bash; a JSON array of strings is accepted in noninteractive answers. Empty
    is a no-op and the wizard reports the stored line count.
-7. **Slurm** (only for a bundle target): `Is this target behind a Slurm
+8. **Slurm** (only for a bundle target): `Is this target behind a Slurm
    scheduler?`. If yes, `Job transport` (default `direct`; choose `mux` when
    the login node allows one channel per connection, such as Frontier), then
    optionally `Configure the Slurm node capacities and allocation policy?`
@@ -139,6 +141,9 @@ preceding answer excludes them:
    target bundle `provision-env` lines per stage; an empty stage list falls back
    to the target bundle hooks, so wizard pre-provision lines apply on both login
    and compute nodes.
+9. **Additional targets**: `Add another target?` (default **No**). Answering
+   yes repeats the target questions from `Target name` through the Slurm
+   section; server questions are asked only once.
 
 ### Minimal inspection-only target (`--minimal`)
 
@@ -154,8 +159,8 @@ computeMCP-gatewayctl --config config.toml target-add --minimal
 local: it needs no running gateway and no token. It asks for target name, SSH
 alias (tunnel route), remote user, endpoint/bundle key path, optional
 `SHA256:...` route host-key pin (blank uses local `~/.ssh/known_hosts`; never
-`accept-new` or verification off), 2FA, route control (`client` or `operator`,
-default `client`), bundle deploy directory, one or more
+`accept-new` or verification off), 2FA, `Route control` (default `client`,
+choices `client`, `operator`), bundle deploy directory, one or more
 discovery stubs (`ALIAS=PARTITION` or `PARTITION`, comma-separated), and a
 resource pool only when the config has more than one existing pool. With no
 existing pool it synthesizes `<target>-pool`. Deterministic answers use the
