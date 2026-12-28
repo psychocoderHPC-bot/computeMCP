@@ -338,7 +338,8 @@ async def _collect_log_stream(
         assert body.get("available") is True, body
         if expected_exit is not None:
             assert (body.get("result") or {}).get("exit_code") == expected_exit, body
-        assert not any(key.startswith("stderr") for key in body), body
+        other_stream = "stderr" if stream == "stdout" else "stdout"
+        assert not any(key.startswith(other_stream) for key in body), body
         present = body.get(f"{stream}_present")
         assert present is True, body
         assert body.get(f"{stream}_offset") == offset, body
