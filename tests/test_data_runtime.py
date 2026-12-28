@@ -3064,6 +3064,7 @@ def test_readme_documents_data_mounts_and_activation():
     flat = " ".join(text.split())
     for needle in (
         "data_mounts_v1",
+        "data_source_create_v1",
         "data-plan.json",
         "data-activation-request.json",
         "data-activation-decision.json",

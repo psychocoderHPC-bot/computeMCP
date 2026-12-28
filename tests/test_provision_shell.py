@@ -6833,6 +6833,7 @@ def test_slurm_ops_helper_is_python38_compatible_and_fixed_interface():
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     ]
     assert "EXEC" not in payload["operations"]
 

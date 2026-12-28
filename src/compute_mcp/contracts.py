@@ -115,6 +115,7 @@ class TransportCapabilityFlags(TypedDict):
     headless_jobs_v1: bool
     target_workspace_v1: bool
     job_artifacts_v1: bool
+    data_source_create_v1: bool
 
 
 @runtime_checkable  # smoke checks only; conformance is proved statically below

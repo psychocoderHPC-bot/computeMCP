@@ -19,15 +19,18 @@ import pytest
 from compute_mcp import bundle as bundle_module
 from compute_mcp.bundle import (
     DATA_MOUNTS_CAPABILITY,
+    DATA_SOURCE_CREATE_CAPABILITY,
     TYPED_HELPER_OPERATIONS,
     BundleError,
     CapabilitySet,
     DataActivateRequest,
+    DataCreateSourceRequest,
     DataProbeRequest,
     LifecycleRequest,
     SlurmOpsTransport,
     TestConstraints,
     _build_data_activate_payload,
+    _build_data_create_source_payload,
     _build_data_probe_payload,
     _build_lifecycle_payload,
     _validate_data_mounts_bundle,
@@ -221,9 +224,13 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.data_mounts_v1 is True
     assert manifest.job_artifacts_v1 is True
+    assert manifest.data_source_create_v1 is True
     assert set(manifest.operations) == set(TYPED_HELPER_OPERATIONS)
-    assert {"DATA_PROBE", "DATA_ACTIVATE"} <= set(manifest.operations)
-    assert manifest.bundle_revision == 3
+    assert {"DATA_PROBE", "DATA_CREATE_SOURCE", "DATA_ACTIVATE"} <= set(
+        manifest.operations
+    )
+    assert manifest.bundle_revision == 4
+    assert manifest.remote_costs["DATA_CREATE_SOURCE"] == 0
 
     caps = CapabilitySet(
         target="site",
@@ -246,10 +253,22 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
     assert CapabilitySet(target="site").job_artifacts_v1 is False
     assert CapabilitySet(target="site").to_dict()["job_artifacts_v1"] is False
 
+    caps_source = CapabilitySet(
+        target="site",
+        operations=frozenset(manifest.operations),
+        data_source_create_v1=True,
+    )
+    assert caps_source.data_source_create_v1 is True
+    assert caps_source.to_dict()[DATA_SOURCE_CREATE_CAPABILITY] is True
+    old_source = CapabilitySet(target="site")
+    assert old_source.data_source_create_v1 is False
+    assert old_source.to_dict()[DATA_SOURCE_CREATE_CAPABILITY] is False
+
     helper_caps = _helper().capabilities_payload()
     assert helper_caps["operations"] == list(manifest.operations)
     assert helper_caps["data_mounts_v1"] is True
     assert helper_caps["job_artifacts_v1"] is True
+    assert helper_caps["data_source_create_v1"] is True
 
     raw = json.loads((BUNDLE_DIR / "bundle-manifest.json").read_text())
     old_raw = dict(raw)
@@ -1620,6 +1639,325 @@ def test_data_activate_transport_builder_validates_and_dispatches(tmp_path):
     assert probe_payload["target_path"] == "/project/in"
 
 
+def test_data_source_create_manifest_legacy_deployed_and_packaged_strictness():
+    manifest = load_bundle_manifest("computemcp-container")
+    assert manifest.bundle_revision == 4
+    assert manifest.data_source_create_v1 is True
+    assert "DATA_CREATE_SOURCE" in manifest.operations
+    assert manifest.remote_costs["DATA_CREATE_SOURCE"] == 0
+
+    raw = json.loads((BUNDLE_DIR / "bundle-manifest.json").read_text())
+    legacy = dict(raw)
+    legacy["bundle_revision"] = 3
+    legacy.pop("data_source_create_v1")
+    legacy["operations"] = [
+        op for op in raw["operations"] if op != "DATA_CREATE_SOURCE"
+    ]
+    legacy["remote_costs"] = {
+        key: value
+        for key, value in raw["remote_costs"].items()
+        if key != "DATA_CREATE_SOURCE"
+    }
+    deployed = bundle_module._parse_deployed_manifest(
+        "deployed", json.dumps(legacy).encode("utf-8")
+    )
+    assert deployed.bundle_revision == 3
+    assert deployed.data_source_create_v1 is False
+    assert deployed.data_mounts_v1 is True
+    assert "DATA_CREATE_SOURCE" not in deployed.operations
+
+    unknown = dict(raw)
+    unknown["operations"] = list(raw["operations"]) + ["DATA_EXEC"]
+    with pytest.raises(BundleError):
+        bundle_module._parse_deployed_manifest(
+            "deployed", json.dumps(unknown).encode("utf-8")
+        )
+
+    names, data = bundle_module._read_bundle_files("computemcp-container")
+    missing_flag = dict(raw)
+    missing_flag.pop("data_source_create_v1")
+    missing_op = dict(raw)
+    missing_op["operations"] = [
+        op for op in raw["operations"] if op != "DATA_CREATE_SOURCE"
+    ]
+    for mutated in (missing_flag, missing_op):
+        mutated_data = dict(data)
+        mutated_data["bundle-manifest.json"] = json.dumps(mutated).encode(
+            "utf-8"
+        )
+        with pytest.raises(BundleError):
+            bundle_module._parse_manifest(
+                "computemcp-container", names, mutated_data
+            )
+
+
+def test_data_create_source_payload_builder_and_transport_dispatch():
+    manifest = load_bundle_manifest("computemcp-container")
+    payload = _build_data_create_source_payload(
+        DataCreateSourceRequest(
+            request_id="create-transport",
+            target_path="/project/new/",
+            expected_parent="/project/",
+        ),
+        manifest,
+    )
+    assert payload == {
+        "protocol_version": 1,
+        "request_id": "create-transport",
+        "op": "DATA_CREATE_SOURCE",
+        "target_path": "/project/new",
+        "expected_parent": "/project",
+    }
+    root_payload = _build_data_create_source_payload(
+        DataCreateSourceRequest(
+            request_id="create-root",
+            target_path="/project/new",
+            expected_parent="/",
+        ),
+        manifest,
+    )
+    assert root_payload["expected_parent"] == "/"
+
+    invalid_cases = [
+        DataCreateSourceRequest(
+            request_id="bad-target",
+            target_path="relative/path",
+            expected_parent="/project",
+        ),
+        DataCreateSourceRequest(
+            request_id="bad-target-root",
+            target_path="/",
+            expected_parent="/project",
+        ),
+        DataCreateSourceRequest(
+            request_id="bad-parent",
+            target_path="/project/new",
+            expected_parent="relative/path",
+        ),
+        DataCreateSourceRequest(
+            request_id="bad-parent-dotdot",
+            target_path="/project/new",
+            expected_parent="/a/../b",
+        ),
+    ]
+    for request in invalid_cases:
+        with pytest.raises(bundle_module._RequestRejected) as excinfo:
+            _build_data_create_source_payload(request, manifest)
+        assert excinfo.value.code == "invalid_target_path"
+
+    old_manifest = bundle_module.BundleManifest(
+        **{**manifest.__dict__, "data_source_create_v1": False}
+    )
+    with pytest.raises(bundle_module._RequestRejected) as excinfo:
+        _build_data_create_source_payload(
+            DataCreateSourceRequest(
+                request_id="create-old-manifest",
+                target_path="/project/new",
+                expected_parent="/project",
+            ),
+            old_manifest,
+        )
+    assert excinfo.value.code == "data_capability_missing"
+    assert excinfo.value.status == "unsupported"
+
+    calls = []
+
+    class NewHelperSession:
+        negotiated_protocol = 3
+        capabilities = frozenset(TYPED_HELPER_OPERATIONS)
+
+        async def request(self, op, payload, *, request_id, timeout=None):
+            calls.append((op, payload, request_id))
+            return {
+                "status": "ok",
+                "code": "ok",
+                "records": [{"created": True, "code": None}],
+                "observed_at": None,
+                "parser_version": "p",
+                "remote_cost": 0,
+            }
+
+    transport = SlurmOpsTransport("site", session=NewHelperSession())
+    assert transport.capabilities("site").data_source_create_v1 is True
+    result = asyncio.run(
+        transport.data_create_source(
+            "site",
+            {
+                "request_id": "create-mapping",
+                "target_path": "/project/new",
+                "expected_parent": "/project",
+            },
+        )
+    )
+    assert result.status == "ok"
+    assert calls == [
+        (
+            "DATA_CREATE_SOURCE",
+            {
+                "protocol_version": 1,
+                "request_id": "create-mapping",
+                "op": "DATA_CREATE_SOURCE",
+                "target_path": "/project/new",
+                "expected_parent": "/project",
+            },
+            "create-mapping",
+        )
+    ]
+
+    unknown = asyncio.run(
+        transport.data_create_source(
+            "site",
+            {
+                "request_id": "create-extra",
+                "target_path": "/project/new",
+                "expected_parent": "/project",
+                "extra": 1,
+            },
+        )
+    )
+    assert unknown.status == "rejected"
+    assert unknown.code == "unknown_field"
+
+    invalid_mapping_cases = [
+        (
+            {
+                "request_id": "bad id",
+                "target_path": "/project/new",
+                "expected_parent": "/project",
+            },
+            "invalid_request_id",
+        ),
+        (
+            {
+                "request_id": "bad-target",
+                "target_path": 123,
+                "expected_parent": "/project",
+            },
+            "invalid_target_path",
+        ),
+        (
+            {
+                "request_id": "bad-target-relative",
+                "target_path": "relative/path",
+                "expected_parent": "/project",
+            },
+            "invalid_target_path",
+        ),
+        (
+            {
+                "request_id": "bad-parent",
+                "target_path": "/project/new",
+                "expected_parent": 123,
+            },
+            "invalid_target_path",
+        ),
+        (
+            {
+                "request_id": "bad-parent-relative",
+                "target_path": "/project/new",
+                "expected_parent": "relative/path",
+            },
+            "invalid_target_path",
+        ),
+    ]
+    for mapping, expected_code in invalid_mapping_cases:
+        result = asyncio.run(transport.data_create_source("site", mapping))
+        assert result.status == "rejected", mapping
+        assert result.code == expected_code
+
+    unsupported_op = asyncio.run(
+        transport.data_create_source(
+            "site",
+            {
+                "request_id": "create-op",
+                "op": "DATA_PROBE",
+                "target_path": "/project/new",
+                "expected_parent": "/project",
+            },
+        )
+    )
+    assert unsupported_op.status == "unsupported"
+    assert unsupported_op.code == "unsupported_operation"
+
+    class OldCreateSession:
+        negotiated_protocol = 3
+        capabilities = frozenset(TYPED_HELPER_OPERATIONS) - {
+            "DATA_CREATE_SOURCE"
+        }
+
+        async def request(self, *args, **kwargs):
+            raise AssertionError("old helper must not receive create payload")
+
+    old_transport = SlurmOpsTransport("site", session=OldCreateSession())
+    assert old_transport.capabilities("site").data_source_create_v1 is False
+    old_result = asyncio.run(
+        old_transport.data_create_source(
+            "site",
+            DataCreateSourceRequest(
+                request_id="create-old-session",
+                target_path="/project/new",
+                expected_parent="/project",
+            ),
+        )
+    )
+    assert old_result.status == "unsupported"
+    assert old_result.code == "data_capability_missing"
+
+
+def test_data_source_create_capability_flag_requires_flag_op_and_negotiated_caps():
+    manifest = load_bundle_manifest("computemcp-container")
+    full_caps = frozenset(TYPED_HELPER_OPERATIONS)
+
+    class Session:
+        negotiated_protocol = 3
+
+        def __init__(self, caps):
+            self.capabilities = frozenset(caps)
+
+    full = SlurmOpsTransport("site", session=Session(full_caps))
+    full_view = full.capabilities("site")
+    assert full_view.data_source_create_v1 is True
+    assert "DATA_CREATE_SOURCE" in full_view.operations
+
+    without_negotiated = SlurmOpsTransport(
+        "site",
+        session=Session(full_caps - {"DATA_CREATE_SOURCE"}),
+    )
+    negotiated_view = without_negotiated.capabilities("site")
+    assert negotiated_view.data_source_create_v1 is False
+    assert negotiated_view.data_mounts_v1 is True
+    assert "DATA_CREATE_SOURCE" not in negotiated_view.operations
+
+    flag_off_manifest = bundle_module.BundleManifest(
+        **{**manifest.__dict__, "data_source_create_v1": False}
+    )
+    flag_off = SlurmOpsTransport(
+        "site",
+        session=Session(full_caps),
+        manifest=flag_off_manifest,
+    )
+    assert flag_off.capabilities("site").data_source_create_v1 is False
+
+    op_missing_manifest = bundle_module.BundleManifest(
+        **{
+            **manifest.__dict__,
+            "operations": tuple(
+                op
+                for op in manifest.operations
+                if op != "DATA_CREATE_SOURCE"
+            ),
+        }
+    )
+    op_missing = SlurmOpsTransport(
+        "site",
+        session=Session(full_caps),
+        manifest=op_missing_manifest,
+    )
+    op_missing_view = op_missing.capabilities("site")
+    assert op_missing_view.data_source_create_v1 is False
+    assert "DATA_CREATE_SOURCE" not in op_missing_view.operations
+
+
 # ---------------------------------------------------------------------------
 # Mux allowlist and cross-helper compatibility
 # ---------------------------------------------------------------------------
@@ -1635,7 +1973,7 @@ def test_mux_helpers_advertise_data_operations_and_reject_unknown():
     assert spec is not None and spec.loader is not None
     mux_helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mux_helper)
-    expected = {"DATA_PROBE", "DATA_ACTIVATE"}
+    expected = {"DATA_PROBE", "DATA_CREATE_SOURCE", "DATA_ACTIVATE"}
     assert expected <= mux.TYPED_OPERATIONS
     assert mux.TYPED_OPERATIONS == mux_helper.TYPED_OPERATIONS
     assert expected <= set(load_bundle_manifest("computemcp-container").operations)

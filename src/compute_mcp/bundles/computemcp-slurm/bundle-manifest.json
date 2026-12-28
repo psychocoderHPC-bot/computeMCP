@@ -1,6 +1,6 @@
 {
   "bundle": "computemcp-container",
-  "bundle_revision": 3,
+  "bundle_revision": 4,
   "helper": "computemcp-slurm-ops.py",
   "helper_protocol": 1,
   "min_helper_protocol": 1,
@@ -15,7 +15,8 @@
     "ATTACH",
     "DETACH",
     "DATA_PROBE",
-    "DATA_ACTIVATE"
+    "DATA_ACTIVATE",
+    "DATA_CREATE_SOURCE"
   ],
   "inspect_kinds": [
     "partitions",
@@ -39,7 +40,8 @@
     "ATTACH": 1,
     "DETACH": 1,
     "DATA_PROBE": 0,
-    "DATA_ACTIVATE": 0
+    "DATA_ACTIVATE": 0,
+    "DATA_CREATE_SOURCE": 0
   },
   "fixed_tools": [
     "sbatch",
@@ -77,5 +79,6 @@
     "sbatch": "sbatch-delimited-v1"
   },
   "data_mounts_v1": true,
-  "job_artifacts_v1": true
+  "job_artifacts_v1": true,
+  "data_source_create_v1": true
 }

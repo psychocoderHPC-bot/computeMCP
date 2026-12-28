@@ -17,12 +17,17 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import jobs as jobcore
-from .bundle import DataProbeRequest, DeploymentLayoutError, resolve_deploy_dir
+from .bundle import (
+    DataCreateSourceRequest,
+    DataProbeRequest,
+    DeploymentLayoutError,
+    resolve_deploy_dir,
+)
 from .config import ConfigError, container_login_user
 from .data_access import DataAccessError, DataAccessService
 from .data_paths import (
@@ -804,6 +809,153 @@ async def _outcome_value(value: Any) -> Any:
     return value
 
 
+async def _create_missing_source_directory(
+    gw: Any,
+    target: Any,
+    target_name: str,
+    requested: str,
+    *,
+    timeout: float,
+    access: str | None,
+    record: Mapping[str, Any],
+    pre_create: Callable[[str, str | None], None] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Create one missing source directory on the live route, then re-probe."""
+    transport = gw._slurm_transport()
+    create_op = getattr(transport, "data_create_source", None)
+    helper = await gw._transport_capability_dict(target)
+    if not (
+        gw._helper_supports(helper, "data_source_create_v1")
+        and "DATA_CREATE_SOURCE" in (helper.get("operations") or ())
+        and callable(create_op)
+    ):
+        raise DataAccessError(
+            "data_capability_missing",
+            "target helper does not support data source directory creation; "
+            "update the installed helper first",
+            409,
+        )
+    parent_canonical = record.get("parent_canonical_path")
+    if (
+        record.get("parent_exists") is not True
+        or not isinstance(parent_canonical, str)
+        or not parent_canonical
+    ):
+        raise DataAccessError(
+            "data_source_missing",
+            "source parent directory does not exist",
+            422,
+        )
+    if record.get("parent_is_directory") is not True:
+        raise DataAccessError(
+            "data_source_not_directory",
+            "source parent path is not a directory",
+            422,
+        )
+    if record.get("parent_writable") is not True:
+        raise DataAccessError(
+            "data_source_unavailable",
+            "source parent directory is not writable by the remote account",
+            422,
+        )
+    basename = requested.rsplit("/", 1)[-1]
+    try:
+        candidate = normalize_native_path(
+            parent_canonical.rstrip("/") + "/" + basename,
+            allow_root=False,
+            bind_safe=True,
+        )
+    except DataPathError as exc:
+        raise DataAccessError(exc.code, exc.message, 422) from None
+    route_account_home = _remember_account_home(
+        gw, target, record.get("account_home")
+    )
+    candidate = validate_protected_source(
+        gw,
+        target,
+        candidate,
+        original=requested,
+        account_home=route_account_home,
+    )
+    if pre_create is not None:
+        pre_create(candidate, route_account_home)
+    request = DataCreateSourceRequest(
+        request_id="create-" + uuid.uuid4().hex,
+        target_path=requested,
+        expected_parent=parent_canonical,
+    )
+    try:
+        outcome = await _outcome_value(
+            create_op(target, request, timeout=timeout)
+        )
+    except Exception as exc:  # noqa: BLE001 - never leak raw transport text
+        raise DataAccessError(
+            "data_source_unavailable",
+            f"source directory creation failed ({type(exc).__name__})",
+            422,
+            transient=True,
+        ) from None
+    status = str(getattr(outcome, "status", "") or "")
+    code = str(getattr(outcome, "code", "") or "")
+    if status != "ok":
+        if code == "data_capability_missing" or (
+            status in ("unsupported",)
+            and code in ("unsupported_capability", "unsupported_operation")
+        ):
+            raise DataAccessError(
+                "data_capability_missing",
+                "target helper does not support data source directory creation",
+                409,
+            )
+        raise DataAccessError(
+            "data_source_unavailable",
+            "source directory could not be created on the route node",
+            422,
+            transient=True,
+        )
+    created_record: Mapping[str, Any] | None = None
+    records = getattr(outcome, "records", ()) or ()
+    if records and isinstance(records[0], Mapping):
+        created_record = records[0]
+    record_code = (
+        created_record.get("code") if created_record is not None else None
+    )
+    failure_messages = {
+        "data_source_missing": "source parent directory does not exist",
+        "data_source_not_directory": "source path is not a directory",
+        "data_source_changed": "source path changed during directory creation",
+        "data_source_unavailable": (
+            "source directory could not be created on the route node"
+        ),
+        "data_source_protected": (
+            "source path overlaps a protected credential or control path"
+        ),
+    }
+    if isinstance(record_code, str) and record_code in failure_messages:
+        raise DataAccessError(record_code, failure_messages[record_code], 422)
+    if created_record is None or created_record.get("created") is not True:
+        raise DataAccessError(
+            "data_source_changed",
+            "source directory creation returned no confirmation",
+            422,
+        )
+    reprobed_canonical, metadata = await probe_source_directory(
+        gw,
+        target_name,
+        requested,
+        timeout=timeout,
+        access=access,
+        create_missing=False,
+    )
+    if reprobed_canonical != candidate:
+        raise DataAccessError(
+            "data_source_changed",
+            "source directory path changed during creation",
+            422,
+        )
+    return reprobed_canonical, metadata
+
+
 async def probe_source_directory(
     gw: Any,
     target_name: str,
@@ -811,12 +963,16 @@ async def probe_source_directory(
     *,
     timeout: float = 15.0,
     access: str | None = None,
+    create_missing: bool = False,
+    pre_create: Callable[[str, str | None], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Verify a directory via the typed DATA_PROBE helper op on the live route.
 
     When ``access`` is ``"rw"`` the final source directory must report actual
     write access; ``"ro"`` and unspecified callers keep the readable/search
-    requirement only.
+    requirement only.  With ``create_missing=True`` a missing final path is
+    created through the typed DATA_CREATE_SOURCE helper op after parent and
+    protected-path validation, then verified again with a non-creating probe.
     """
     target = gw.config.targets.get(target_name)
     if target is None:
@@ -900,6 +1056,22 @@ async def probe_source_directory(
     record = records[0]
     record_code = record.get("code")
     if record_code in ("data_source_missing", "data_source_not_directory"):
+        if (
+            record_code == "data_source_missing"
+            and create_missing
+            and record.get("exists") is not True
+            and record.get("is_symlink") is not True
+        ):
+            return await _create_missing_source_directory(
+                gw,
+                target,
+                target_name,
+                requested,
+                timeout=timeout,
+                access=access,
+                record=record,
+                pre_create=pre_create,
+            )
         message = (
             "source directory does not exist"
             if record_code == "data_source_missing"

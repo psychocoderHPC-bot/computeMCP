@@ -2719,6 +2719,8 @@ class Gateway:
         self._job_poll_wake = asyncio.Event()
         self._job_monitor_task: asyncio.Task | None = None
         self._shared_locks: dict[str, asyncio.Lock] = {}
+        # Per-request serialization for data request state decisions.
+        self._data_request_decision_locks: dict[str, list[Any]] = {}
         self._detached_jobs: dict[str, int] = {}
         # Durable directory-grant service and startup activation coordinator.
         self._data_service: DataAccessService | None = None
@@ -6606,6 +6608,24 @@ class Gateway:
 
     def _shared_lock(self, name: str) -> asyncio.Lock:
         return self._shared_locks.setdefault(name, asyncio.Lock())
+
+    @contextlib.asynccontextmanager
+    async def _data_request_decision_lock(self, request_id: str):
+        entry = self._data_request_decision_locks.get(request_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._data_request_decision_locks[request_id] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if (
+                entry[1] == 0
+                and self._data_request_decision_locks.get(request_id) is entry
+            ):
+                del self._data_request_decision_locks[request_id]
 
     def _job_is_detached(self, record: "jobcore.JobRecord") -> bool:
         generation = self._detached_jobs.get(record.job_id)
@@ -13567,6 +13587,7 @@ class Gateway:
             "target_workspace_v1": False,
             "data_mounts_v1": False,
             "job_artifacts_v1": False,
+            "data_source_create_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -13634,6 +13655,10 @@ class Gateway:
                 is True,
                 "job_artifacts_v1": getattr(caps, "job_artifacts_v1", False)
                 is True,
+                "data_source_create_v1": getattr(
+                    caps, "data_source_create_v1", False
+                )
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -13668,6 +13693,7 @@ class Gateway:
             "target_workspace_v1",
             "data_mounts_v1",
             "job_artifacts_v1",
+            "data_source_create_v1",
         ):
             if capability_key not in raw:
                 raw[capability_key] = (
@@ -14041,6 +14067,9 @@ class Gateway:
             "target_workspace_v1": bool(helper.get("target_workspace_v1")),
             "data_mounts_v1": bool(helper.get("data_mounts_v1")),
             "job_artifacts_v1": bool(helper.get("job_artifacts_v1")),
+            "data_source_create_v1": bool(
+                helper.get("data_source_create_v1")
+            ),
         }
         payload["data"] = {
             "supported": bool(
@@ -17107,12 +17136,13 @@ class Gateway:
             DataDenyRequest, body, "data.request.cancel"
         )
         service = self._data_access()
-        record = service.cancel_request(
-            request_id,
-            caller=client.client_id,
-            admin=client.is_admin,
-            reason=parsed.reason,
-        )
+        async with self._data_request_decision_lock(request_id):
+            record = service.cancel_request(
+                request_id,
+                caller=client.client_id,
+                admin=client.is_admin,
+                reason=parsed.reason,
+            )
         projection = service.request_projection(record)
         projection = gd.project_request_view(
             self, client, projection, record, admin=client.is_admin
@@ -17138,120 +17168,149 @@ class Gateway:
             DataApproveRequest, body, "data.request.approve"
         )
         service = self._data_access()
-        record = service.get_request(
-            request_id, caller=client.client_id, admin=True
-        )
-        target_name = record.target
-        _set_audit_context(request, target=target_name)
-        target = self.config.targets.get(target_name)
-        if target is None:
-            raise DataAccessError(
-                "data_capability_missing",
-                "target is no longer configured",
-                409,
+        async with self._data_request_decision_lock(request_id):
+            record = service.get_request(
+                request_id, caller=client.client_id, admin=True
             )
-        gd.require_data_capable_target(self, target)
-        if record.state != "pending":
-            retry_path = parsed.path
-            if (
-                record.state == "approved"
-                and retry_path is not None
-                and retry_path != record.approved_path
-            ):
-                # Resolve an explicit retry override over the route exactly
-                # like a pending approval so a symlink alias of the approved
-                # directory compares equal while a different target conflicts.
-                retry_path, _ = await gd.probe_source_directory(
-                    self, target_name, retry_path
+            target_name = record.target
+            _set_audit_context(request, target=target_name)
+            target = self.config.targets.get(target_name)
+            if target is None:
+                raise DataAccessError(
+                    "data_capability_missing",
+                    "target is no longer configured",
+                    409,
                 )
-            approved = service.approve_request(
-                record.request_id,
-                actor=client.client_id,
-                access=parsed.access,
-                path=retry_path,
-                mount_at=parsed.mount_at,
-                label=parsed.label,
-                reason=parsed.reason,
+            gd.require_data_capable_target(self, target)
+            if record.state != "pending":
+                retry_path = parsed.path
+                if (
+                    record.state == "approved"
+                    and retry_path is not None
+                    and retry_path != record.approved_path
+                ):
+                    # Resolve an explicit retry override over the route exactly
+                    # like a pending approval so a symlink alias of the approved
+                    # directory compares equal while a different target conflicts.
+                    retry_path, _ = await gd.probe_source_directory(
+                        self, target_name, retry_path
+                    )
+                approved = service.approve_request(
+                    record.request_id,
+                    actor=client.client_id,
+                    access=parsed.access,
+                    path=retry_path,
+                    mount_at=parsed.mount_at,
+                    label=parsed.label,
+                    reason=parsed.reason,
+                )
+                projection = service.request_projection(approved)
+                projection = gd.project_request_view(
+                    self, client, projection, approved, admin=True
+                )
+                self._audit_success(request)
+                return _bounded_json_response(
+                    projection, correlation_id=request.get("correlation_id")
+                )
+            raw_source = (
+                parsed.path if parsed.path is not None else record.requested_path
             )
+            effective_access = (
+                parsed.access
+                if parsed.access is not None
+                else record.requested_access
+            )
+
+            def _pre_create(candidate: str, account_home: str | None) -> None:
+                destination_candidate = (
+                    parsed.mount_at if parsed.mount_at is not None else candidate
+                )
+                gd.validate_destination_for_target(
+                    self, target, destination_candidate, source=candidate
+                )
+                service.preflight_approve_request(
+                    record.request_id,
+                    access=parsed.access,
+                    path=candidate,
+                    mount_at=parsed.mount_at,
+                    label=parsed.label,
+                    reason=parsed.reason,
+                    protected_paths=gd.target_protected_source_paths(
+                        self, target
+                    ),
+                    other_binds=gd.other_binds_for_target_approval(
+                        self, target, account_home=account_home
+                    ),
+                )
+
+            canonical, metadata = await gd.probe_source_directory(
+                self,
+                target_name,
+                raw_source,
+                access=effective_access,
+                create_missing=True,
+                pre_create=_pre_create,
+            )
+            destination_candidate = (
+                parsed.mount_at if parsed.mount_at is not None else canonical
+            )
+            gd.validate_destination_for_target(
+                self, target, destination_candidate, source=canonical
+            )
+            try:
+                approved = service.approve_request(
+                    record.request_id,
+                    actor=client.client_id,
+                    access=parsed.access,
+                    path=canonical,
+                    mount_at=parsed.mount_at,
+                    label=parsed.label,
+                    reason=parsed.reason,
+                    source_metadata=metadata,
+                    protected_paths=gd.target_protected_source_paths(
+                        self, target
+                    ),
+                    other_binds=gd.other_binds_for_target_approval(
+                        self,
+                        target,
+                        account_home=metadata.get("route_account_home"),
+                    ),
+                )
+            except DataAccessError as exc:
+                raise gd.suggest_mount_conflict(exc, destination_candidate) from None
             projection = service.request_projection(approved)
             projection = gd.project_request_view(
                 self, client, projection, approved, admin=True
             )
-            self._audit_success(request)
+            elevated = (
+                approved.requested_access == "ro"
+                and approved.approved_access == "rw"
+            )
+            _set_audit_context(
+                request,
+                request_id=approved.request_id,
+                handle=approved.resource_id,
+                grant_id=approved.grant_id,
+                requested_access=approved.requested_access,
+                approved_access=approved.approved_access,
+                decision=approved.state,
+                reason=parsed.reason,
+            )
+            if elevated:
+                _set_audit_context(request, elevation=True)
+            self._audit_success(
+                request,
+                request_id=approved.request_id,
+                grant_id=approved.grant_id,
+                resource_id=approved.resource_id,
+                requested_access=approved.requested_access,
+                approved_access=approved.approved_access,
+                decision="approved",
+                elevation=elevated,
+            )
             return _bounded_json_response(
                 projection, correlation_id=request.get("correlation_id")
             )
-        raw_source = (
-            parsed.path if parsed.path is not None else record.requested_path
-        )
-        effective_access = (
-            parsed.access
-            if parsed.access is not None
-            else record.requested_access
-        )
-        canonical, metadata = await gd.probe_source_directory(
-            self, target_name, raw_source, access=effective_access
-        )
-        destination_candidate = (
-            parsed.mount_at if parsed.mount_at is not None else canonical
-        )
-        gd.validate_destination_for_target(
-            self, target, destination_candidate, source=canonical
-        )
-        try:
-            approved = service.approve_request(
-                record.request_id,
-                actor=client.client_id,
-                access=parsed.access,
-                path=canonical,
-                mount_at=parsed.mount_at,
-                label=parsed.label,
-                reason=parsed.reason,
-                source_metadata=metadata,
-                protected_paths=gd.target_protected_source_paths(
-                    self, target
-                ),
-                other_binds=gd.other_binds_for_target_approval(
-                    self,
-                    target,
-                    account_home=metadata.get("route_account_home"),
-                ),
-            )
-        except DataAccessError as exc:
-            raise gd.suggest_mount_conflict(exc, destination_candidate) from None
-        projection = service.request_projection(approved)
-        projection = gd.project_request_view(
-            self, client, projection, approved, admin=True
-        )
-        elevated = (
-            approved.requested_access == "ro"
-            and approved.approved_access == "rw"
-        )
-        _set_audit_context(
-            request,
-            request_id=approved.request_id,
-            handle=approved.resource_id,
-            grant_id=approved.grant_id,
-            requested_access=approved.requested_access,
-            approved_access=approved.approved_access,
-            decision=approved.state,
-            reason=parsed.reason,
-        )
-        if elevated:
-            _set_audit_context(request, elevation=True)
-        self._audit_success(
-            request,
-            request_id=approved.request_id,
-            grant_id=approved.grant_id,
-            resource_id=approved.resource_id,
-            requested_access=approved.requested_access,
-            approved_access=approved.approved_access,
-            decision="approved",
-            elevation=elevated,
-        )
-        return _bounded_json_response(
-            projection, correlation_id=request.get("correlation_id")
-        )
 
     async def h_data_request_deny(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -17261,13 +17320,14 @@ class Gateway:
         body = await _read_closed_json(request)
         parsed = _parse_gateway_body(DataDenyRequest, body, "data.request.deny")
         service = self._data_access()
-        record = service.deny_request(
-            request_id,
-            actor=client.client_id,
-            reason=parsed.reason,
-            caller=client.client_id,
-            admin=client.is_admin,
-        )
+        async with self._data_request_decision_lock(request_id):
+            record = service.deny_request(
+                request_id,
+                actor=client.client_id,
+                reason=parsed.reason,
+                caller=client.client_id,
+                admin=client.is_admin,
+            )
         projection = service.request_projection(record)
         projection = gd.project_request_view(
             self, client, projection, record, admin=True

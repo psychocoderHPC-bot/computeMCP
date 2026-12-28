@@ -1096,6 +1096,152 @@ class DataAccessService:
             and grant.state == "active"
         ]
 
+    def _validate_pending_approval_locked(
+        self,
+        record: DataRequestRecord,
+        *,
+        access: DataAccessMode | None,
+        path: str | None,
+        mount_at: str | None,
+        label: str | None,
+        protected_paths: Sequence[str],
+        managed_homes: Sequence[str],
+        other_binds: Sequence[tuple[str, str]],
+    ) -> tuple[
+        DataAccessMode,
+        str,
+        str,
+        str | None,
+        DataResourceRecord | None,
+        DataGrantRecord | None,
+    ]:
+        """Validate one pending approval without mutating durable state."""
+        identities = self._load_identities_locked()
+        generation = self._active_generation_locked(identities, record.client)
+        if generation is None or generation != record.client_generation:
+            raise DataAccessError(
+                "data_access_denied",
+                "requesting client identity is no longer active",
+                403,
+            )
+        effective_access = access if access is not None else record.requested_access
+        if effective_access not in ("ro", "rw"):
+            raise DataAccessError("data_source_invalid", "invalid access mode", 422)
+        raw_source = path if path is not None else record.requested_path
+        try:
+            effective_source = validate_grant_source(
+                raw_source, protected_paths=protected_paths
+            )
+        except DataPathError as exc:
+            raise _path_error(exc) from None
+        if mount_at is not None:
+            raw_mount = mount_at
+        elif path is not None:
+            raw_mount = effective_source
+        else:
+            raw_mount = record.requested_path
+        try:
+            effective_mount = validate_destination(
+                raw_mount,
+                protected_paths=protected_paths,
+                managed_homes=managed_homes,
+            )
+            validate_mount_selection(
+                [(effective_source, effective_mount, effective_access)],
+                other_binds=other_binds,
+            )
+        except DataPathError as exc:
+            raise _path_error(exc) from None
+        effective_label = label if label is not None else record.label
+        resource = self._find_resource_locked(
+            record.target, effective_source, effective_mount
+        )
+        if (
+            resource is not None
+            and effective_label is not None
+            and resource.label != effective_label
+        ):
+            raise DataAccessError(
+                "request_state_conflict",
+                "resource already has a different label",
+                409,
+            )
+        grants = self._scan_records_locked("grant")
+        assert all(isinstance(g, DataGrantRecord) for g in grants)
+        grant_list = [g for g in grants if isinstance(g, DataGrantRecord)]
+        existing_grant: DataGrantRecord | None = None
+        if resource is not None:
+            active_for_resource = self._active_grant_for_resource_locked(
+                grant_list,
+                client=record.client,
+                client_generation=record.client_generation,
+                resource_id=resource.resource_id,
+            )
+            if active_for_resource:
+                if len(active_for_resource) > 1:
+                    raise DataAccessError(
+                        "data_access_denied",
+                        "client has ambiguous active grants for this resource",
+                        403,
+                    )
+                existing_grant = active_for_resource[0]
+                if existing_grant.access != effective_access:
+                    raise DataAccessError(
+                        "request_state_conflict",
+                        "client already has an active grant with a different mode for this resource",
+                        409,
+                    )
+        return (
+            effective_access,
+            effective_source,
+            effective_mount,
+            effective_label,
+            resource,
+            existing_grant,
+        )
+
+    def preflight_approve_request(
+        self,
+        request_id: str,
+        *,
+        access: DataAccessMode | None = None,
+        path: str | None = None,
+        mount_at: str | None = None,
+        label: str | None = None,
+        reason: str | None = None,
+        protected_paths: Sequence[str] = (),
+        managed_homes: Sequence[str] = (),
+        other_binds: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        """Validate a pending approval decision without mutating state."""
+        if access is not None and access not in ("ro", "rw"):
+            raise DataAccessError("data_source_invalid", "invalid access mode", 422)
+        if reason is not None and (
+            not isinstance(reason, str) or not reason or len(reason) > 2000
+        ):
+            raise DataAccessError("data_source_invalid", "reason is invalid", 422)
+        if label is not None and (
+            not isinstance(label, str) or not label or len(label) > 128
+        ):
+            raise DataAccessError("data_source_invalid", "label is invalid", 422)
+        with self._locked():
+            record = self._load_request_checked_locked(request_id)
+            if record.state != "pending":
+                raise DataAccessError(
+                    "request_state_conflict", "request is no longer pending", 409
+                )
+            self._validate_pending_approval_locked(
+                record,
+                access=access,
+                path=path,
+                mount_at=mount_at,
+                label=label,
+                protected_paths=protected_paths,
+                managed_homes=managed_homes,
+                other_binds=other_binds,
+            )
+        return None
+
     def approve_request(
         self,
         request_id: str,
@@ -1197,46 +1343,25 @@ class DataAccessService:
                 raise DataAccessError(
                     "request_state_conflict", "request is no longer pending", 409
                 )
-            identities = self._load_identities_locked()
-            generation = self._active_generation_locked(identities, record.client)
-            if generation is None or generation != record.client_generation:
-                raise DataAccessError(
-                    "data_access_denied",
-                    "requesting client identity is no longer active",
-                    403,
-                )
-            effective_access = access if access is not None else record.requested_access
-            raw_source = path if path is not None else record.requested_path
-            try:
-                effective_source = validate_grant_source(
-                    raw_source, protected_paths=protected_paths
-                )
-            except DataPathError as exc:
-                raise _path_error(exc) from None
-            if mount_at is not None:
-                raw_mount = mount_at
-            elif path is not None:
-                raw_mount = effective_source
-            else:
-                raw_mount = record.requested_path
-            try:
-                effective_mount = validate_destination(
-                    raw_mount,
-                    protected_paths=protected_paths,
-                    managed_homes=managed_homes,
-                )
-                validate_mount_selection(
-                    [(effective_source, effective_mount, effective_access)],
-                    other_binds=other_binds,
-                )
-            except DataPathError as exc:
-                raise _path_error(exc) from None
-            effective_label = label if label is not None else record.label
+            (
+                effective_access,
+                effective_source,
+                effective_mount,
+                effective_label,
+                resource,
+                grant,
+            ) = self._validate_pending_approval_locked(
+                record,
+                access=access,
+                path=path,
+                mount_at=mount_at,
+                label=label,
+                protected_paths=protected_paths,
+                managed_homes=managed_homes,
+                other_binds=other_binds,
+            )
             now = self._now()
             entries: list[_TxEntry] = []
-            resource = self._find_resource_locked(
-                record.target, effective_source, effective_mount
-            )
             if resource is None:
                 resource = DataResourceRecord(
                     schema_version=1,
@@ -1251,41 +1376,6 @@ class DataAccessService:
                     source_metadata=dict(source_metadata or {}),
                 )
                 entries.append(_TxEntry(kind="resource", data=resource.to_dict()))
-            else:
-                if (
-                    effective_label is not None
-                    and resource.label != effective_label
-                ):
-                    raise DataAccessError(
-                        "request_state_conflict",
-                        "resource already has a different label",
-                        409,
-                    )
-            grants = self._scan_records_locked("grant")
-            assert all(isinstance(g, DataGrantRecord) for g in grants)
-            grant_list = [g for g in grants if isinstance(g, DataGrantRecord)]
-            active_for_resource = self._active_grant_for_resource_locked(
-                grant_list,
-                client=record.client,
-                client_generation=record.client_generation,
-                resource_id=resource.resource_id,
-            )
-            grant: DataGrantRecord | None = None
-            if active_for_resource:
-                if len(active_for_resource) > 1:
-                    raise DataAccessError(
-                        "data_access_denied",
-                        "client has ambiguous active grants for this resource",
-                        403,
-                    )
-                existing_grant = active_for_resource[0]
-                if existing_grant.access != effective_access:
-                    raise DataAccessError(
-                        "request_state_conflict",
-                        "client already has an active grant with a different mode for this resource",
-                        409,
-                    )
-                grant = existing_grant
             if grant is None:
                 grant = DataGrantRecord(
                     schema_version=1,

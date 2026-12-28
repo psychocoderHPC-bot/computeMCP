@@ -46,20 +46,35 @@ class FakeTunnel:
 class DataFakeTransport:
     """Offline typed transport double for data grants, preview and activation."""
 
-    def __init__(self, *, data_mounts_v1: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        data_mounts_v1: bool = True,
+        data_source_create_v1: bool = True,
+        create_source_operation: bool = True,
+    ) -> None:
         self.data_mounts_v1 = data_mounts_v1
+        self.data_source_create_v1 = data_source_create_v1
+        self.create_source_operation = create_source_operation
+        self.deployed_source_create_v1: bool | None = None
         self.submit_calls: list[dict] = []
         self.submits: list[tuple] = []
         self.probe_calls: list[object] = []
         self.activate_calls: list[object] = []
+        self.create_calls: list[object] = []
         self.observe_calls: list[dict] = []
         self.probe_responses: dict[str, dict] = {}
+        self.create_post_probe_responses: dict[str, dict] = {}
         self.pending_activation: dict | None = None
         self.pending_activation_by_job: dict[str, dict] = {}
         self.capability_calls = 0
         self.capabilities_unavailable = False
         self.activate_fail: str | None = None
         self.probe_fail: str | None = None
+        self.create_fail: str | None = None
+        self.create_status: str = "ok"
+        self.create_code: str | None = "ok"
+        self.create_records: tuple | list | None = None
         self.default_nested_mounts = False
         self.default_parent_trusted = True
         self._seq = 9000
@@ -85,21 +100,25 @@ class DataFakeTransport:
                 "target_workspace_v1": False,
                 "data_mounts_v1": False,
                 "job_artifacts_v1": False,
+                "data_source_create_v1": False,
                 "parser_versions": {},
             }
+        operations = [
+            "INSPECT",
+            "TEST_ONLY",
+            "SUBMIT",
+            "ATTACH",
+            "DETACH",
+            "OBSERVE",
+            "CANCEL",
+            "DATA_PROBE",
+            "DATA_ACTIVATE",
+        ]
+        if self.create_source_operation:
+            operations.append("DATA_CREATE_SOURCE")
         return {
             "available": True,
-            "operations": [
-                "INSPECT",
-                "TEST_ONLY",
-                "SUBMIT",
-                "ATTACH",
-                "DETACH",
-                "OBSERVE",
-                "CANCEL",
-                "DATA_PROBE",
-                "DATA_ACTIVATE",
-            ],
+            "operations": operations,
             "inspect_kinds": ["partitions", "jobs"],
             "protocol": 1,
             "helper_protocol": 1,
@@ -114,10 +133,24 @@ class DataFakeTransport:
             "target_workspace_v1": True,
             "data_mounts_v1": self.data_mounts_v1,
             "job_artifacts_v1": True,
+            "data_source_create_v1": self.data_source_create_v1,
             "parser_versions": {"squeue_binding": "squeue-binding-v4"},
         }
 
+    async def deployed_capabilities(self, target=None) -> dict[str, object]:
+        caps = self.capabilities(target)
+        if self.deployed_source_create_v1 is not None:
+            caps["data_source_create_v1"] = self.deployed_source_create_v1
+            if not self.deployed_source_create_v1:
+                caps["operations"] = [
+                    op
+                    for op in caps["operations"]
+                    if op != "DATA_CREATE_SOURCE"
+                ]
+        return caps
+
     def default_probe(self, path: str) -> dict:
+        parent = path.rsplit("/", 1)[0] or "/"
         return {
             "exists": True,
             "is_directory": True,
@@ -128,6 +161,10 @@ class DataFakeTransport:
             "writable": True,
             "parent_chain_trusted": self.default_parent_trusted,
             "nested_mounts": self.default_nested_mounts,
+            "parent_canonical_path": parent,
+            "parent_exists": True,
+            "parent_is_directory": True,
+            "parent_writable": True,
             "uid": 1000,
             "gid": 1000,
             "mode": "0755",
@@ -216,6 +253,49 @@ class DataFakeTransport:
             code="ok",
             records=({"ok": True},),
             parser_version="computemcp-data-activation-v1",
+            remote_cost=0,
+        )
+
+    async def data_create_source(self, target, request, **kwargs):
+        self.create_calls.append(request)
+        if self.create_fail == "timeout":
+            raise asyncio.TimeoutError()
+        if self.create_fail == "transport":
+            raise ConnectionError("route transport reset")
+        if self.create_fail == "status":
+            return SimpleNamespace(
+                status="unavailable",
+                code="route_unavailable",
+                records=(),
+            )
+        if self.create_records is not None or self.create_status != "ok":
+            records = (
+                tuple(copy.deepcopy(self.create_records))
+                if self.create_records is not None
+                else ()
+            )
+            return SimpleNamespace(
+                status=self.create_status,
+                code=self.create_code,
+                records=records,
+            )
+        path = request.target_path
+        basename = path.rsplit("/", 1)[-1]
+        record = {
+            "path": path,
+            "basename": basename,
+            "created": True,
+            "code": None,
+        }
+        post_probe = self.create_post_probe_responses.get(path)
+        self.probe_responses[path] = copy.deepcopy(
+            post_probe if post_probe is not None else self.default_probe(path)
+        )
+        return SimpleNamespace(
+            status="ok",
+            code="ok",
+            records=(record,),
+            parser_version="computemcp-data-create-source-v1",
             remote_cost=0,
         )
 
@@ -322,6 +402,23 @@ async def close_gateway(gw, client):
         await client.close()
     finally:
         await gw.stop()
+
+
+async def wait_for_request_decision_waiter(
+    gw, request_id: str, *, timeout: float = 5.0
+) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        entry = gw._data_request_decision_locks.get(request_id)
+        if entry is not None:
+            waiters = getattr(entry[0], "_waiters", None)
+            if waiters and len(waiters) >= 1:
+                return
+        await asyncio.sleep(0.01)
+    raise AssertionError(
+        "same-request data decision did not wait on the decision lock"
+    )
 
 
 async def admin_grant(
@@ -729,9 +826,31 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
         assert resp.status == 422
         assert (await resp.json())["code"] == "data_source_protected"
         assert len(transport.probe_calls) == probes_before
+        assert transport.create_calls == []
+
+        # Pending approval of a missing path with a valid writable parent now
+        # creates the single directory over the route and approves normally.
+        missing_created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json=req("/project/missing"),
+        )
+        missing_id = (await missing_created.json())["request_id"]
+        missing_approved = await client.post(
+            f"/v1/data/requests/{missing_id}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert missing_approved.status == 200, await missing_approved.text()
+        missing_body = await missing_approved.json()
+        assert missing_body["state"] == "approved"
+        assert missing_body["approved_path"] == "/project/missing"
+        assert missing_body["grant_state"] == "active"
+        assert len(transport.create_calls) == 1
+        assert transport.create_calls[0].target_path == "/project/missing"
+        assert transport.create_calls[0].expected_parent == "/project"
 
         for path, code in (
-            ("/project/missing", "data_source_missing"),
             ("/project/file", "data_source_not_directory"),
             ("/project/nested", "data_source_unavailable"),
             ("/project/untrusted", "data_source_unavailable"),
@@ -750,6 +869,7 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
             )
             assert denied.status == 422, (path, await denied.text())
             assert (await denied.json())["code"] == code
+        assert len(transport.create_calls) == 1
 
         # Credential/control components inside an otherwise allowed home path.
         cred = await client.post(
@@ -842,6 +962,779 @@ async def test_route_required_probe_validation_and_destination_rules(tmp_path):
         )
         assert elevated_grant["grant_id"] == grant["grant_id"]
         assert elevated_grant["revision"] == 2
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_approval_creates_directory_and_is_idempotent(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing_probe(path: str) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": path.rsplit("/", 1)[0],
+                "parent_exists": True,
+                "parent_is_directory": True,
+                "parent_writable": True,
+            }
+
+        async def pending(path: str, access: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": access,
+                    "reason": "create missing source",
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        transport.probe_responses["/project/new-ro"] = missing_probe(
+            "/project/new-ro"
+        )
+        rid = await pending("/project/new-ro", "ro")
+        probes_before = len(transport.probe_calls)
+        approved = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert approved.status == 200, await approved.text()
+        body = await approved.json()
+        assert body["state"] == "approved"
+        assert body["requested_path"] == "/project/new-ro"
+        assert body["approved_path"] == "/project/new-ro"
+        assert body["approved_access"] == "ro"
+        assert body["grant_state"] == "active"
+        assert body["handle"].startswith("data_")
+        assert body["grant_id"].startswith("dgrant_")
+        assert len(transport.create_calls) == 1
+        create_request = transport.create_calls[0]
+        assert create_request.op == "DATA_CREATE_SOURCE"
+        assert create_request.request_id.startswith("create-")
+        assert create_request.target_path == "/project/new-ro"
+        assert create_request.expected_parent == "/project"
+        # Missing probe followed by the non-creating confirmation probe.
+        assert len(transport.probe_calls) == probes_before + 2
+        assert transport.probe_responses["/project/new-ro"]["exists"] is True
+
+        resources = await client.get(
+            "/v1/data/resources?target=site&path=/project/new-ro",
+            headers=auth("tok-alice"),
+        )
+        assert resources.status == 200, await resources.text()
+        items = (await resources.json())["items"]
+        assert len(items) == 1
+        assert items[0]["native_path"] == "/project/new-ro"
+        assert items[0]["availability"] == "verified_on_route"
+        assert items[0]["verified_at"] is not None
+
+        # Identical repeat approval is idempotent and never probes or creates.
+        probes_after = len(transport.probe_calls)
+        repeat = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert repeat.status == 200, await repeat.text()
+        assert (await repeat.json())["grant_id"] == body["grant_id"]
+        assert len(transport.create_calls) == 1
+        assert len(transport.probe_calls) == probes_after
+
+        # rw approval also creates the single missing directory and grants rw.
+        transport.probe_responses["/project/new-rw"] = missing_probe(
+            "/project/new-rw"
+        )
+        rw_id = await pending("/project/new-rw", "rw")
+        rw = await client.post(
+            f"/v1/data/requests/{rw_id}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert rw.status == 200, await rw.text()
+        rw_body = await rw.json()
+        assert rw_body["approved_path"] == "/project/new-rw"
+        assert rw_body["approved_access"] == "rw"
+        assert rw_body["grant"]["access"] == "rw"
+        assert len(transport.create_calls) == 2
+        assert transport.create_calls[-1].target_path == "/project/new-rw"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_approval_fails_closed_before_create(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing(path: str, **overrides) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": path.rsplit("/", 1)[0],
+                "parent_exists": True,
+                "parent_is_directory": True,
+                "parent_writable": True,
+                **overrides,
+            }
+
+        cases = (
+            (
+                "/project/no-parent/item",
+                missing(
+                    "/project/no-parent/item",
+                    parent_canonical_path=None,
+                    parent_exists=False,
+                    parent_is_directory=False,
+                    parent_writable=False,
+                ),
+                "data_source_missing",
+            ),
+            (
+                "/project/file-parent/item",
+                missing(
+                    "/project/file-parent/item",
+                    parent_canonical_path="/project/file-parent",
+                    parent_is_directory=False,
+                    parent_writable=False,
+                ),
+                "data_source_not_directory",
+            ),
+            (
+                "/project/ro-parent/item",
+                missing(
+                    "/project/ro-parent/item",
+                    parent_canonical_path="/project/ro-parent",
+                    parent_writable=False,
+                ),
+                "data_source_unavailable",
+            ),
+            (
+                "/project/dangling-link",
+                missing(
+                    "/project/dangling-link",
+                    exists=True,
+                    is_symlink=True,
+                ),
+                "data_source_missing",
+            ),
+            (
+                "/project/existing-file",
+                {
+                    **transport.default_probe("/project/existing-file"),
+                    "is_directory": False,
+                    "code": "data_source_not_directory",
+                },
+                "data_source_not_directory",
+            ),
+        )
+        for path, probe, code in cases:
+            transport.probe_responses[path] = probe
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": "ro",
+                    "reason": "fail closed",
+                },
+            )
+            assert created.status == 200, await created.text()
+            rid = (await created.json())["request_id"]
+            denied = await client.post(
+                f"/v1/data/requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert denied.status == 422, (path, await denied.text())
+            assert (await denied.json())["code"] == code
+            assert transport.create_calls == []
+            detail = await client.get(
+                f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+            )
+            assert (await detail.json())["state"] == "pending"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_create_protected_candidate_and_canonical_mismatch(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing(path: str, parent: str) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": parent,
+                "parent_exists": True,
+                "parent_is_directory": True,
+                "parent_writable": True,
+            }
+
+        async def pending(path: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": "ro",
+                    "reason": "candidate checks",
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        # The canonical parent-derived candidate is protected even though the
+        # requested spelling itself passed static validation.
+        transport.probe_responses["/project/protected-candidate"] = missing(
+            "/project/protected-candidate", "/home/alice/.ssh"
+        )
+        rid = await pending("/project/protected-candidate")
+        probes_before = len(transport.probe_calls)
+        protected = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert protected.status == 422, await protected.text()
+        assert (await protected.json())["code"] == "data_source_protected"
+        assert transport.create_calls == []
+        assert len(transport.probe_calls) == probes_before + 1
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+
+        # A canonical path differing after creation fails closed as changed.
+        transport.probe_responses["/project/mismatch"] = missing(
+            "/project/mismatch", "/project"
+        )
+        transport.create_post_probe_responses["/project/mismatch"] = (
+            transport.default_probe("/project/elsewhere")
+        )
+        rid = await pending("/project/mismatch")
+        mismatch = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert mismatch.status == 422, await mismatch.text()
+        assert (await mismatch.json())["code"] == "data_source_changed"
+        assert len(transport.create_calls) == 1
+        assert transport.create_calls[0].target_path == "/project/mismatch"
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_pre_create_preflight_rejections_leave_target_and_request(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing(path: str) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": "/project",
+                "parent_exists": True,
+                "parent_is_directory": True,
+                "parent_writable": True,
+            }
+
+        async def pending(path: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": "ro",
+                    "reason": "pre-create preflight",
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        # Protected mount_at is rejected by pre_create before creating source.
+        protected_path = "/project/precreate-mount"
+        transport.probe_responses[protected_path] = missing(protected_path)
+        rid = await pending(protected_path)
+        probes_before = len(transport.probe_calls)
+        protected = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"mount_at": "/etc"},
+        )
+        assert protected.status == 409, await protected.text()
+        protected_body = await protected.json()
+        assert protected_body["code"] == "mount_path_conflict"
+        assert "such as" in protected_body["message"]
+        assert transport.create_calls == []
+        assert len(transport.probe_calls) == probes_before + 1
+        assert transport.probe_responses[protected_path]["exists"] is False
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+
+        # Existing resource label conflict fails preflight before creation.
+        label_path = "/project/precreate-label"
+        await admin_grant(
+            transport,
+            client,
+            for_client="bob",
+            path=label_path,
+            access="ro",
+            label="existing-label",
+        )
+        transport.probe_responses[label_path] = missing(label_path)
+        rid = await pending(label_path)
+        probes_before = len(transport.probe_calls)
+        conflict = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={"label": "different-label"},
+        )
+        assert conflict.status == 409, await conflict.text()
+        conflict_body = await conflict.json()
+        assert conflict_body["code"] == "request_state_conflict"
+        assert transport.create_calls == []
+        assert len(transport.probe_calls) == probes_before + 1
+        assert transport.probe_responses[label_path]["exists"] is False
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_create_helper_failures_and_capability_gate(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing(path: str) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": "/project",
+                "parent_exists": True,
+                "parent_is_directory": True,
+                "parent_writable": True,
+            }
+
+        async def pending(path: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": "ro",
+                    "reason": "helper failure",
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        transport.probe_responses["/project/helper-fail"] = missing(
+            "/project/helper-fail"
+        )
+        rid = await pending("/project/helper-fail")
+        for code in (
+            "data_source_missing",
+            "data_source_not_directory",
+            "data_source_changed",
+            "data_source_unavailable",
+            "data_source_protected",
+        ):
+            transport.create_records = (
+                {
+                    "path": "/project/helper-fail",
+                    "basename": "helper-fail",
+                    "created": False,
+                    "code": code,
+                },
+            )
+            denied = await client.post(
+                f"/v1/data/requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert denied.status == 422, (code, await denied.text())
+            assert (await denied.json())["code"] == code
+            detail = await client.get(
+                f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+            )
+            assert (await detail.json())["state"] == "pending"
+        assert len(transport.create_calls) == 5
+
+        transport.create_records = None
+        transport.create_status = "unsupported"
+        transport.create_code = "data_capability_missing"
+        missing_capability = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert missing_capability.status == 409, await missing_capability.text()
+        assert (await missing_capability.json())["code"] == (
+            "data_capability_missing"
+        )
+        assert len(transport.create_calls) == 6
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+
+        # A transport without the create method also fails closed at 409.
+        transport.create_status = "ok"
+        transport.create_code = "ok"
+        transport.probe_responses["/project/no-create-op"] = missing(
+            "/project/no-create-op"
+        )
+        no_op_id = await pending("/project/no-create-op")
+        transport.data_create_source = None
+        no_method = await client.post(
+            f"/v1/data/requests/{no_op_id}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert no_method.status == 409, await no_method.text()
+        assert (await no_method.json())["code"] == "data_capability_missing"
+        assert len(transport.create_calls) == 6
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_capability_gate_precedes_parent_metadata_checks(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing_without_parent(path: str) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": None,
+                "parent_exists": False,
+                "parent_is_directory": False,
+                "parent_writable": False,
+            }
+
+        async def pending(path: str) -> str:
+            created = await client.post(
+                "/v1/data/requests",
+                headers=auth("tok-alice"),
+                json={
+                    "target": "site",
+                    "path": path,
+                    "access": "ro",
+                    "reason": "capability gate precedence",
+                },
+            )
+            assert created.status == 200, await created.text()
+            return (await created.json())["request_id"]
+
+        async def expect_missing_capability(path: str) -> None:
+            transport.probe_responses[path] = missing_without_parent(path)
+            rid = await pending(path)
+            response = await client.post(
+                f"/v1/data/requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert response.status == 409, await response.text()
+            assert (await response.json())["code"] == "data_capability_missing"
+            assert transport.create_calls == []
+            assert transport.probe_responses[path]["exists"] is False
+            detail = await client.get(
+                f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+            )
+            assert (await detail.json())["state"] == "pending"
+
+        # Deployed capability flag false rejects before parent metadata checks.
+        transport.data_source_create_v1 = False
+        await expect_missing_capability("/project/no-cap-flag")
+        transport.data_source_create_v1 = True
+
+        # Missing DATA_CREATE_SOURCE operation also rejects before parent checks.
+        transport.create_source_operation = False
+        await expect_missing_capability("/project/no-cap-op")
+        transport.create_source_operation = True
+
+        # A deployed manifest without the capability overrides the local view.
+        transport.deployed_source_create_v1 = False
+        await expect_missing_capability("/project/no-deployed-cap")
+        transport.deployed_source_create_v1 = None
+
+        # Missing callable transport method rejects before parent checks too.
+        original_create = transport.data_create_source
+        transport.data_create_source = None
+        try:
+            await expect_missing_capability("/project/no-cap-method")
+        finally:
+            transport.data_create_source = original_create
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_create_transport_exception_maps_unavailable(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        path = "/project/transport-fail"
+        transport.probe_responses[path] = {
+            **transport.default_probe(path),
+            "exists": False,
+            "is_directory": False,
+            "canonical_path": None,
+            "code": "data_source_missing",
+            "parent_canonical_path": "/project",
+            "parent_exists": True,
+            "parent_is_directory": True,
+            "parent_writable": True,
+        }
+        created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": path,
+                "access": "ro",
+                "reason": "transport exception",
+            },
+        )
+        rid = (await created.json())["request_id"]
+        transport.create_fail = "transport"
+        failed = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert failed.status == 422, await failed.text()
+        assert (await failed.json())["code"] == "data_source_unavailable"
+        assert len(transport.create_calls) == 1
+
+        transport.create_fail = "timeout"
+        timeout = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert timeout.status == 422, await timeout.text()
+        assert (await timeout.json())["code"] == "data_source_unavailable"
+        assert len(transport.create_calls) == 2
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+    finally:
+        await close_gateway(gw, client)
+
+
+@pytest.mark.parametrize("action", ["deny", "cancel"])
+async def test_same_request_decision_lock_serializes_approve_with_deny_or_cancel(
+    tmp_path, action
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        path = f"/project/decision-{action}"
+        transport.probe_responses[path] = {
+            **transport.default_probe(path),
+            "exists": False,
+            "is_directory": False,
+            "canonical_path": None,
+            "code": "data_source_missing",
+            "parent_canonical_path": "/project",
+            "parent_exists": True,
+            "parent_is_directory": True,
+            "parent_writable": True,
+        }
+        created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": path,
+                "access": "ro",
+                "reason": "serialize decision",
+            },
+        )
+        assert created.status == 200, await created.text()
+        rid = (await created.json())["request_id"]
+
+        original_create = transport.data_create_source
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_create(target, request, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original_create(target, request, **kwargs)
+
+        transport.data_create_source = gated_create
+        approve_task = None
+        action_task = None
+        try:
+            approve_task = asyncio.create_task(
+                client.post(
+                    f"/v1/data/requests/{rid}/approve",
+                    headers=auth("tok-admin"),
+                    json={},
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            if action == "deny":
+                action_task = asyncio.create_task(
+                    client.post(
+                        f"/v1/data/requests/{rid}/deny",
+                        headers=auth("tok-admin"),
+                        json={"reason": "race"},
+                    )
+                )
+            else:
+                action_task = asyncio.create_task(
+                    client.post(
+                        f"/v1/data/requests/{rid}/cancel",
+                        headers=auth("tok-alice"),
+                        json={"reason": "race"},
+                    )
+                )
+            await wait_for_request_decision_waiter(gw, rid)
+            assert not action_task.done()
+            release.set()
+            approve_response = await asyncio.wait_for(approve_task, timeout=5.0)
+            action_response = await asyncio.wait_for(action_task, timeout=5.0)
+        finally:
+            release.set()
+            for task in (approve_task, action_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            for task in (approve_task, action_task):
+                if task is not None:
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
+            transport.data_create_source = original_create
+
+        assert approve_response.status == 200, await approve_response.text()
+        assert action_response.status == 409, await action_response.text()
+        assert (await action_response.json())["code"] == "request_state_conflict"
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "approved"
+        assert len(transport.create_calls) == 1
+        assert transport.create_calls[0].target_path == path
+        assert transport.probe_responses[path]["exists"] is True
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_grant_and_activation_never_create_missing_source(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        def missing(path: str) -> dict:
+            return {
+                **transport.default_probe(path),
+                "exists": False,
+                "is_directory": False,
+                "canonical_path": None,
+                "code": "data_source_missing",
+                "parent_canonical_path": "/project",
+                "parent_exists": True,
+                "parent_is_directory": True,
+                "parent_writable": True,
+            }
+
+        transport.probe_responses["/project/grant-missing"] = missing(
+            "/project/grant-missing"
+        )
+        grant = await client.post(
+            "/v1/data/grants",
+            headers=auth("tok-admin"),
+            json={
+                "target": "site",
+                "for_client": "alice",
+                "path": "/project/grant-missing",
+                "access": "ro",
+            },
+        )
+        assert grant.status == 422, await grant.text()
+        assert (await grant.json())["code"] == "data_source_missing"
+        assert transport.create_calls == []
+
+        grant = await admin_grant(
+            transport,
+            client,
+            path="/project/activation-missing",
+            access="ro",
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "activation-no-create",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "activation-no-create-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.probe_responses["/project/activation-missing"] = missing(
+            "/project/activation-missing"
+        )
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert denied[0]["reason_code"] == "data_source_missing"
+        assert transport.create_calls == []
     finally:
         await close_gateway(gw, client)
 
@@ -983,6 +1876,21 @@ async def test_data_capability_status_and_alias_hiding(tmp_path):
             caps_body["helper_protocol_capabilities"]["data_mounts_v1"]
             is True
         )
+        assert (
+            caps_body["helper_protocol_capabilities"]["data_source_create_v1"]
+            is True
+        )
+        transport.data_source_create_v1 = False
+        caps_no_create = await client.get(
+            "/v1/targets/site/slurm-capabilities", headers=auth("tok-admin")
+        )
+        assert (
+            (await caps_no_create.json())["helper_protocol_capabilities"][
+                "data_source_create_v1"
+            ]
+            is False
+        )
+        transport.data_source_create_v1 = True
         transport.data_mounts_v1 = False
         caps_old = await client.get(
             "/v1/targets/site/slurm-capabilities", headers=auth("tok-admin")
@@ -2410,6 +3318,7 @@ async def test_activation_source_failure_and_shared_audience_denial(tmp_path):
         assert transport.activate_calls[-1].allowed is False
         assert transport.activate_calls[-1].reason_code == "data_source_missing"
         assert gw.job_store.load_record(job_id).data_activated_at is None
+        assert transport.create_calls == []
     finally:
         await close_gateway(gw, client)
 

@@ -647,6 +647,7 @@ def test_mux_constants_require_current_v3_protocol():
             "ATTACH",
             "DETACH",
             "DATA_PROBE",
+            "DATA_CREATE_SOURCE",
             "DATA_ACTIVATE",
         }
     )

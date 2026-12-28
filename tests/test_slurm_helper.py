@@ -690,6 +690,7 @@ def test_helper_version_capabilities_and_help():
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     ]
     assert payload["renderer_revision"] == RENDERER_REVISION
     assert payload["job_name_binding_v1"] is True
@@ -697,6 +698,7 @@ def test_helper_version_capabilities_and_help():
     assert payload["stdout_stderr_separated"] is True
     assert payload["test_only_estimate"] is True
     assert payload["job_artifacts_v1"] is True
+    assert payload["data_source_create_v1"] is True
     assert payload["parser_version"] == "computemcp-slurm-ops-parser-v5"
     assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
     assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v4"
@@ -720,6 +722,7 @@ def test_helper_version_capabilities_and_help():
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     ):
         assert name in helped.stdout
 
@@ -4575,6 +4578,7 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     ]
     actual_files = {
         path.name for path in BUNDLE_DIR.iterdir() if path.is_file()
@@ -4596,13 +4600,16 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
     assert payload["parser_version"] == manifest["parser_version"]
     assert payload["parser_versions"] == manifest["parser_versions"]
-    assert manifest["bundle_revision"] == 3
+    assert manifest["bundle_revision"] == 4
     assert manifest["job_artifacts_v1"] is True
+    assert manifest["data_source_create_v1"] is True
     assert manifest["remote_costs"]["OBSERVE"] == 1
+    assert manifest["remote_costs"]["DATA_CREATE_SOURCE"] == 0
     assert payload["job_name_binding_v1"] == manifest["job_name_binding_v1"]
     assert payload["stdout_stderr_separated"] == manifest["stdout_stderr_separated"]
     assert payload["test_only_estimate"] == manifest["test_only_estimate"]
     assert payload["job_artifacts_v1"] == manifest["job_artifacts_v1"]
+    assert payload["data_source_create_v1"] == manifest["data_source_create_v1"]
 
 
 def test_bundle_loader_includes_helper_and_manifest_with_required_files():
@@ -5979,6 +5986,346 @@ def test_data_probe_directory_requires_read_and_search_permission(tmp_path):
     assert record["code"] == "data_source_missing"
 
 
+def _run_data_helper(module, request):
+    return module.run_request(json.dumps(request).encode("utf-8"))
+
+
+def _data_create_source_request(target_path, expected_parent, request_id="create-1"):
+    return {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "op": "DATA_CREATE_SOURCE",
+        "target_path": str(target_path),
+        "expected_parent": str(expected_parent),
+    }
+
+
+def test_data_probe_reports_parent_canonical_metadata(tmp_path):
+    helper = _load_helper_module()
+
+    def probe(path):
+        result = _run_data_helper(
+            helper,
+            {
+                "protocol_version": 1,
+                "request_id": "probe-parent",
+                "op": "DATA_PROBE",
+                "target_path": str(path),
+            },
+        )
+        assert result["status"] == "ok", result
+        return result["records"][0]
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    missing = parent / "missing"
+    record = probe(missing)
+    assert record["exists"] is False
+    assert record["code"] == "data_source_missing"
+    assert record["parent_canonical_path"] == str(parent.resolve())
+    assert record["parent_exists"] is True
+    assert record["parent_is_directory"] is True
+    assert record["parent_writable"] is True
+    assert not missing.exists()
+
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(parent, target_is_directory=True)
+    record = probe(link_parent / "missing")
+    assert record["parent_canonical_path"] == str(parent.resolve())
+    assert record["parent_exists"] is True
+    assert record["parent_is_directory"] is True
+    assert not (parent / "missing").exists()
+
+    missing_parent = tmp_path / "missing-parent"
+    record = probe(missing_parent / "child")
+    assert record["code"] == "data_source_missing"
+    assert record["parent_canonical_path"] is None
+    assert record["parent_exists"] is False
+    assert record["parent_is_directory"] is False
+    assert record["parent_writable"] is False
+    assert not missing_parent.exists()
+
+    file_parent = tmp_path / "file-parent"
+    file_parent.write_text("data", encoding="utf-8")
+    record = probe(file_parent / "child")
+    assert record["code"] == "data_source_not_directory"
+    assert record["parent_canonical_path"] is None
+    assert record["parent_exists"] is True
+    assert record["parent_is_directory"] is False
+    assert record["parent_writable"] is False
+
+
+def test_data_create_source_creates_single_level_directory_and_symlink_parent(
+    tmp_path,
+):
+    helper = _load_helper_module()
+    parent = tmp_path / "source-root"
+    parent.mkdir()
+    target = parent / "dataset"
+    result = _run_data_helper(
+        helper, _data_create_source_request(target, parent)
+    )
+    assert result["status"] == "ok", result
+    assert result["code"] == "ok"
+    assert result["parser_version"] == "computemcp-data-probe-v1"
+    assert result["remote_cost"] == 0
+    record = result["records"][0]
+    assert record["created"] is True
+    assert record["code"] is None
+    assert record["path"] == str(target)
+    assert record["basename"] == "dataset"
+    assert record["exists"] is True
+    assert record["is_directory"] is True
+    assert record["is_symlink"] is False
+    assert record["mode"] == "0755"
+    assert record["canonical_path"] == str(target.resolve())
+    assert record["parent_canonical_path"] == str(parent.resolve())
+    assert record["parent_exists"] is True
+    assert record["parent_is_directory"] is True
+    assert record["parent_writable"] is True
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+    result = _run_data_helper(
+        helper, _data_create_source_request(target, parent, request_id="create-2")
+    )
+    assert result["status"] == "ok"
+    assert result["records"] == [
+        {
+            "path": str(target),
+            "basename": "dataset",
+            "created": False,
+            "code": "data_source_changed",
+        }
+    ]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    linked_target = link_parent / "via-link"
+    result = _run_data_helper(
+        helper,
+        _data_create_source_request(linked_target, real_parent, request_id="create-link"),
+    )
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["created"] is True
+    assert record["code"] is None
+    assert record["path"] == str(linked_target)
+    assert record["basename"] == "via-link"
+    assert record["parent_canonical_path"] == str(real_parent.resolve())
+    assert (real_parent / "via-link").is_dir()
+
+
+def test_data_create_source_refuses_existing_targets_unchanged(tmp_path):
+    helper = _load_helper_module()
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    existing_dir = parent / "existing-dir"
+    existing_dir.mkdir(mode=0o700)
+    existing_file = parent / "existing-file"
+    existing_file.write_text("data", encoding="utf-8")
+    link_target = parent / "link-target"
+    link_target.mkdir()
+    existing_link = parent / "existing-link"
+    existing_link.symlink_to(link_target, target_is_directory=True)
+    dangling_link = parent / "dangling-link"
+    dangling_link.symlink_to(parent / "absent")
+
+    for index, target in enumerate(
+        (existing_dir, existing_file, existing_link, dangling_link)
+    ):
+        result = _run_data_helper(
+            helper,
+            _data_create_source_request(
+                target, parent, request_id=f"refuse-{index}"
+            ),
+        )
+        assert result["status"] == "ok", result
+        assert result["records"] == [
+            {
+                "path": str(target),
+                "basename": target.name,
+                "created": False,
+                "code": "data_source_changed",
+            }
+        ]
+
+    assert existing_dir.is_dir()
+    assert list(existing_dir.iterdir()) == []
+    assert existing_file.read_text(encoding="utf-8") == "data"
+    assert existing_link.is_symlink()
+    assert existing_link.resolve() == link_target.resolve()
+    assert dangling_link.is_symlink()
+    assert dangling_link.readlink() == parent / "absent"
+
+
+def test_data_create_source_validates_parent_state_and_never_creates_grandparents(
+    tmp_path,
+):
+    helper = _load_helper_module()
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+
+    mismatch_target = parent / "mismatch"
+    result = _run_data_helper(
+        helper,
+        _data_create_source_request(mismatch_target, other, request_id="mismatch"),
+    )
+    assert result["status"] == "ok"
+    assert result["records"] == [
+        {
+            "path": str(mismatch_target),
+            "basename": "mismatch",
+            "created": False,
+            "code": "data_source_changed",
+        }
+    ]
+    assert not mismatch_target.exists()
+
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(parent, target_is_directory=True)
+    noncanonical = link_parent / "noncanonical"
+    result = _run_data_helper(
+        helper,
+        _data_create_source_request(
+            noncanonical, link_parent, request_id="noncanonical"
+        ),
+    )
+    assert result["records"][0]["created"] is False
+    assert result["records"][0]["code"] == "data_source_changed"
+    assert not (parent / "noncanonical").exists()
+
+    missing_parent = tmp_path / "missing-parent"
+    missing_target = missing_parent / "child"
+    result = _run_data_helper(
+        helper,
+        _data_create_source_request(
+            missing_target, missing_parent, request_id="missing-parent"
+        ),
+    )
+    assert result["status"] == "ok"
+    assert result["records"] == [
+        {
+            "path": str(missing_target),
+            "basename": "child",
+            "created": False,
+            "code": "data_source_missing",
+        }
+    ]
+    assert not missing_parent.exists()
+
+    file_parent = tmp_path / "file-parent"
+    file_parent.write_text("data", encoding="utf-8")
+    file_target = file_parent / "child"
+    result = _run_data_helper(
+        helper,
+        _data_create_source_request(
+            file_target, file_parent, request_id="file-parent"
+        ),
+    )
+    assert result["status"] == "ok"
+    assert result["records"] == [
+        {
+            "path": str(file_target),
+            "basename": "child",
+            "created": False,
+            "code": "data_source_not_directory",
+        }
+    ]
+    assert not file_target.exists()
+
+
+def test_data_create_source_rejects_unwritable_parent(tmp_path):
+    helper = _load_helper_module()
+    parent = tmp_path / "readonly-parent"
+    parent.mkdir()
+    parent.chmod(0o555)
+    try:
+        if os.access(parent, os.W_OK | os.X_OK):
+            pytest.skip("filesystem permissions do not deny parent writes")
+        target = parent / "child"
+        result = _run_data_helper(
+            helper,
+            _data_create_source_request(target, parent, request_id="readonly"),
+        )
+        assert result["status"] == "ok"
+        assert result["records"] == [
+            {
+                "path": str(target),
+                "basename": "child",
+                "created": False,
+                "code": "data_source_unavailable",
+            }
+        ]
+        assert not target.exists()
+    finally:
+        parent.chmod(0o755)
+
+
+def test_data_create_source_accepts_root_expected_parent_and_rejects_invalid_requests(
+    tmp_path,
+):
+    helper = _load_helper_module()
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    target = parent / "child"
+
+    root_target = f"/compute-mcp-t4-create-source-{os.getpid()}"
+    if os.access("/", os.W_OK | os.X_OK):
+        pytest.skip("root directory is writable in this environment")
+    assert not os.path.lexists(root_target)
+    root_result = _run_data_helper(
+        helper,
+        _data_create_source_request(root_target, "/", request_id="root-parent"),
+    )
+    assert root_result["status"] == "ok"
+    assert root_result["records"] == [
+        {
+            "path": root_target,
+            "basename": root_target.rsplit("/", 1)[-1],
+            "created": False,
+            "code": "data_source_unavailable",
+        }
+    ]
+    assert not os.path.lexists(root_target)
+
+    base = _data_create_source_request(target, parent, request_id="valid")
+    unknown = {**base, "extra": 1}
+    result = _run_data_helper(helper, unknown)
+    assert result["status"] == "rejected"
+    assert result["code"] == "unknown_field"
+
+    missing = dict(base)
+    missing.pop("expected_parent")
+    result = _run_data_helper(helper, missing)
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_field"
+
+    for bad_id in ("", "bad id", "bad/id"):
+        result = _run_data_helper(helper, {**base, "request_id": bad_id})
+        assert result["status"] == "rejected"
+        assert result["code"] == "invalid_request_id"
+
+    for bad_target in ("relative/path", "/", "/a/../b", "//x", "/a\x00b"):
+        result = _run_data_helper(helper, {**base, "target_path": bad_target})
+        assert result["status"] == "rejected", bad_target
+        assert result["code"] == "invalid_target_path"
+
+    for bad_parent in (str(parent) + "/", "", "relative/path", "/a/../b"):
+        result = _run_data_helper(
+            helper,
+            {**base, "target_path": str(parent / "child"), "expected_parent": bad_parent},
+        )
+        assert result["status"] == "rejected", bad_parent
+        assert result["code"] == "invalid_target_path"
+
+    assert not target.exists()
+
+
 def test_lifecycle_rejects_old_token_field_and_token_setting():
     import importlib.util as _ilu
     import json as _json
@@ -6436,6 +6783,7 @@ def test_job_artifacts_manifest_and_capabilities_contract():
     module = _load_helper_module()
     caps = module.capabilities_payload()
     assert caps["job_artifacts_v1"] is True
+    assert caps["data_source_create_v1"] is True
     assert caps["operations"] == [
         "INSPECT",
         "TEST_ONLY",
@@ -6446,11 +6794,13 @@ def test_job_artifacts_manifest_and_capabilities_contract():
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     ]
     assert caps["parser_version"] == "computemcp-slurm-ops-parser-v5"
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["bundle_revision"] == 3
+    assert manifest["bundle_revision"] == 4
     assert manifest["job_artifacts_v1"] is True
+    assert manifest["data_source_create_v1"] is True
     assert manifest["operations"] == caps["operations"]
     assert manifest["remote_costs"]["OBSERVE"] == 1
     assert manifest["parser_versions"] == caps["parser_versions"]

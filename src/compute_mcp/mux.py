@@ -85,6 +85,7 @@ TYPED_OPERATIONS = frozenset(
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     }
 )
 #: Stream kind for the current loopback job relay data plane.

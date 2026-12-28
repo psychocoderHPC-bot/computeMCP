@@ -95,9 +95,14 @@ def test_bundle_helpers_exist_and_are_packaged():
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
     assert manifest["helper_protocol"] == 1
-    assert {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"} <= set(
-        manifest["operations"]
-    )
+    assert {
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "DATA_CREATE_SOURCE",
+    } <= set(manifest["operations"])
 
 
 def test_docs_describe_every_cli_command():
@@ -1782,10 +1787,11 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     )
 
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["bundle_revision"] == 3
+    assert manifest["bundle_revision"] == 4
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
     assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v5"
+    assert "DATA_CREATE_SOURCE" in manifest["operations"]
     for capability in (
         "environment_support",
         "job_name_binding_v1",
@@ -1796,6 +1802,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "target_workspace_v1",
         "data_mounts_v1",
         "job_artifacts_v1",
+        "data_source_create_v1",
     ):
         assert manifest[capability] is True, capability
     assert manifest["parser_versions"] == {
@@ -1814,6 +1821,8 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "test_only_estimate",
         "build_manifest_v2",
         "job_artifacts_v1",
+        "data_source_create_v1",
+        "DATA_CREATE_SOURCE",
         '"TZ": "UTC"',
         "computemcp-slurm-ops-parser-v5",
     ):

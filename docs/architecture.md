@@ -100,8 +100,21 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   directories may be owned by another user and reached through permissive or
   symlinked ancestors, with mutable shared-storage path replacement accepted
   as a residual risk; `rw` approval requires actual final-directory write
-  access while `ro` accepts readable non-writable directories; protected
-  container destinations include `/computemcp-runtime` and `/libx32` alongside
+  access while `ro` accepts readable non-writable directories; only admin
+  approval of a pending data request whose source is missing creates that
+  single-level directory (canonical parent-derived candidate pre-validated
+  against protected paths, parent must exist and be writable/searchable,
+  `DATA_CREATE_SOURCE`, mode `0755` masked by umask, no recursive parents;
+  only paths reported missing by `DATA_PROBE` are created, an existing
+  directory follows existing-source approval, an existing file returns
+  `data_source_not_directory`, a dangling symlink returns `data_source_missing`,
+  and `DATA_CREATE_SOURCE` itself refuses any existing target with
+  `data_source_changed`; approval validates destination/mount selection and
+  request state before creating so deterministic rejection leaves the target
+  filesystem unchanged; same-request decisions are serialized in the gateway),
+  while proactive grants, `DATA_PROBE`,
+  activation and runtime startup never create or repair missing sources;
+  protected container destinations include `/computemcp-runtime` and `/libx32` alongside
   the standard system/workspace/home roots; `ro` is enforced by the runtime
   bind (Docker `readonly`, Apptainer `:ro`), not only API checks; no implicit
   mounts or raw mount flags exist. Previews are offline and shared preview
@@ -271,7 +284,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/schemas/data.py` | Strict Pydantic record/request/plan/activation models, handle normalization and plan digest for data-directory grants |
 | `src/compute_mcp/data_paths.py` | Pure canonical path/destination/mount-selection validation and protected-path rules (no I/O) |
 | `src/compute_mcp/data_access.py` | Durable `<state-root>/data/` request/resource/grant store, client generations, filtering/pagination, grant selection/recheck and activation records |
-| `src/compute_mcp/gateway_data.py` | Gateway data selector/alias projection, protected source/destination checks, typed `DATA_PROBE` verification over the route, shared-job access guards, revocation classification/session closure and audit helpers |
+| `src/compute_mcp/gateway_data.py` | Gateway data selector/alias projection, protected source/destination checks, typed `DATA_PROBE` verification and pending-request `DATA_CREATE_SOURCE` creation over the route, shared-job access guards, revocation classification/session closure and audit helpers |
 | `src/compute_mcp/data_activation.py` | Background restart-safe activation coordinator: observe compute-node requests, recheck grants/audience atomically, send one-use decisions, mark jobs activated |
 | `src/compute_mcp/slurm_policy.py` | Frozen policy snapshot, queue/profile resolution, caps, preset locks, plan digests, rendering and verification |
 | `src/compute_mcp/slurm_inspect.py` | Scoped inspection, inventory, diagnostics, cache, pagination and rate-limit enforcement |
@@ -505,23 +518,29 @@ A protocol-incompatible helper is rejected; the gateway never opens a second
 login, never falls back to a live submission or numeric cancellation, and never
 downgrades `TEST_ONLY` into `SUBMIT`. The bundle
 manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v2`,
-bundle revision 3, parser version `computemcp-slurm-ops-parser-v5` with
+bundle revision 4, parser version `computemcp-slurm-ops-parser-v5` with
 `parser_versions`, `inspect_kinds`, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`; helper
-artifact list/read records use `computemcp-slurm-artifact-list-v1` and
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+`data_source_create_v1`; the manifest operation list includes `DATA_CREATE_SOURCE`
+at remote cost 0 for pending-request approval of a missing single-level source.
+Helper artifact list/read records use
+`computemcp-slurm-artifact-list-v1` and
 `computemcp-slurm-artifact-read-v1`, and paged logs keep
 `computemcp-slurm-logs-v1`. The gateway verifies these values,
 `renderer_revision`, `inspect_kinds` and parser versions from the deployed
 `bundle-manifest.json` (enforcing response `parser_version` where expected) and
 treats helper `--capabilities` as an operator diagnostic; all bundle files,
 including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
-the bundle content digest. Deploy the gateway before the bundle revision 3:
-an old gateway rejects the unknown `job_artifacts_v1` manifest key fail-closed,
-while a new gateway reading an old deployed manifest treats the capability as
-false and rejects artifacts and paged logs with `unsupported_capability`
-without affecting legacy logs, `OBSERVE` or `SUBMIT`. The gateway-side direct helper decoder tolerates leading
+the bundle content digest. Deploy the gateway before the bundle revision 4:
+an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
+operation fail-closed, while a new gateway reading an old deployed manifest
+treats `job_artifacts_v1` and `data_source_create_v1` as false, rejects
+artifacts and paged logs with `unsupported_capability`, and fails approval of a
+missing source closed with `data_capability_missing`/unsupported capability
+without affecting legacy logs, `OBSERVE`, `SUBMIT` or existing-source
+approvals. The gateway-side direct helper decoder tolerates leading
 shell startup lines before one complete trailing JSON object, but rejects
 trailing content, control characters, duplicate JSON keys and non-finite
 numbers. Helper response/record projection rejects C1 controls, bidi
@@ -816,8 +835,29 @@ Data-directory access is a separate explicit flow from job/queue policy:
    (`active`/`revoked`) and are shared across clients via the resource handle
    without exposing other grants. Approval uses the fixed typed helper
    `DATA_PROBE` over an already-open authorized route (no shell interpolation,
-   no silent 2FA, no source creation/chmod/chown) and publishes
+   no silent 2FA, no chmod/chown) and publishes
    resource/grant/request atomically via a recoverable transaction journal.
+   `DATA_PROBE` remains read-only and its missing-directory records include
+   `parent_canonical_path`, `parent_exists`, `parent_is_directory` and
+   `parent_writable` on the route. When the approved source directory is
+   missing, approval validates destination/mount selection and request state
+   before calling `DATA_CREATE_SOURCE`, so deterministic approval rejection
+   (for example protected mount-at or label/identity/bind conflict) leaves the
+   target filesystem unchanged; same-request decisions are serialized in the
+   gateway. Approval pre-validates the canonical parent-derived candidate
+   against protected paths, creates that single-level directory over the same
+   route as the route account through typed `DATA_CREATE_SOURCE` (canonical
+   `expected_parent`, parent must exist and be writable/searchable, mode `0755`
+   masked by umask, no recursive parents), then re-probes and approves
+   normally. Only a path reported missing by `DATA_PROBE` is created: an
+   existing directory (including a symlink resolving to one) follows normal
+   existing-source approval, an existing file or other non-directory returns
+   `data_source_not_directory`, and a dangling symlink is never created
+   (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any existing
+   target (file, directory or symlink) with `data_source_changed`. Only
+   pending-request approval creates; proactive `data-grant`, repeat approvals,
+   `DATA_PROBE`, activation and runtime startup never create or repair missing
+   sources.
 2. `slurm_policy`/`jobs` authorize explicit per-job `data_handles` (max 32,
    sorted unique; omitted/empty = none) before scheduler work/reservation,
    build an immutable mount plan (`data_mounts`, revisions, effective modes,
@@ -853,7 +893,10 @@ Data-directory access is a separate explicit flow from job/queue policy:
    and sources are revalidated immediately before runtime argv construction.
    Both helpers/operations are gated by capability `data_mounts_v1` in the
    manifest, helper capabilities and mux negotiation; old helpers fail closed.
-   Headless artifact/log retrieval over a data handle requires a valid
+   `DATA_CREATE_SOURCE` is gated by `data_source_create_v1`, and missing-source
+   approval fails closed with `data_capability_missing`/unsupported capability
+   on old manifests, helpers or mux peers; deploy the gateway before bundle
+   revision 4. Headless artifact/log retrieval over a data handle requires a valid
    recorded `data_plan_digest`, rechecks current grants before and after the
    helper result and binds the persisted plan digest; a shared workspace
    rechecks current shared-use before and after, and retrieval never
@@ -884,7 +927,9 @@ runs the restart-safe decision loop over the same route/mux transport and
 records activation evidence under `<state-root>/data/activation/`.
 `gateway_data.py` projects permitted selector/alias views without leaking
 hidden physical targets, verifies sources through typed `DATA_PROBE` over an
-open route, and enforces shared-job access checks on exec, sessions, files,
+open route, creates a missing pending-request source through typed
+`DATA_CREATE_SOURCE` after protected-path pre-validation, and enforces
+shared-job access checks on exec, sessions, files,
 explicit job IDs, reattach and jobless operations so private creator grants
 cannot leak to other shared-use clients. It also classifies revocation effects
 and closes affected shared gateway sessions.
@@ -1097,14 +1142,15 @@ semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
 stdout/stderr separation and build manifest v2/protected host identity.
 Headless retrieval suites cover owner-only artifact list/download and log
-paging over workspace and data handles, `job_artifacts_v1`/bundle revision 3
+paging over workspace and data handles, `job_artifacts_v1` and bundle revision 4
 compatibility, current-bytes mutation detection, bounded ANSI CSI/UTF-8 log
 paging, traversal/symlink rejection, grant and shared-workspace rechecks,
 route-closed/expired unavailable codes and absence of extra job allocation.
 Data access suites cover strict path/selection validation, durable request/resource/
 grant state and transactions, identity generations/tombstones, activation
-gate/helper capability `data_mounts_v1`, actual Docker/Apptainer argv arrays and
-read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
+gate/helper capability `data_mounts_v1`, `data_source_create_v1`
+pending-request missing-source creation, actual Docker/Apptainer argv arrays
+and read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
 hermetic offline suite uses fake executables, synthetic keys and temporary
 state; in that suite site-dependent checks are fake-tested only. The
 GitHub-hosted live-stack workflow adds real single-host Slurm,
