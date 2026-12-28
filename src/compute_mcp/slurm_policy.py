@@ -4566,6 +4566,11 @@ def build_helper_revision() -> str:
     return _build_helper_revision_cached()
 
 
+def _effective_build_location(root_mode: str, configured: str) -> str:
+    """Only fakeroot builds may use compute nodes; other modes build on login."""
+    return configured if root_mode == "fakeroot" else "login"
+
+
 def build_manifest_inputs_for(
     target_config: TargetConfig,
     profile: QueueProfile | StubQueue,
@@ -4603,9 +4608,10 @@ def build_manifest_inputs_for(
         if bundle_cfg is not None
         else ()
     )
+    build_location = _effective_build_location(eff_root, env.build_location)
     setup_digest = build_setup_digest_for(
         profile,
-        build_location=env.build_location,
+        build_location=build_location,
         bundle_provision_env=bundle_hooks,
     )
     source_identity = source_identity_for(
@@ -4622,7 +4628,7 @@ def build_manifest_inputs_for(
         "image": env.image,
         "gpus": list(env.gpus),
         "sandbox": env.sandbox,
-        "build_location": env.build_location,
+        "build_location": build_location,
         "architecture": env.architecture,
         "clean_image": env.clean_image,
         "image_digest": env.image_digest,
@@ -4706,6 +4712,7 @@ def deployment_identity_for(
     runtime = container.runtime if container is not None else None
     storage_root = container.storage_root if container is not None else None
     host_home = container.host_home if container is not None else None
+    build_location = _effective_build_location(eff_root, env.build_location)
     identity = {
         "target": target_config.name,
         "queue": profile.name,
@@ -4718,7 +4725,7 @@ def deployment_identity_for(
         "image": env.image,
         "gpus": list(env.gpus),
         "sandbox": env.sandbox,
-        "build_location": env.build_location,
+        "build_location": build_location,
         "container_user": eff_user,
         "root_mode": eff_root,
         "clean_image": env.clean_image,

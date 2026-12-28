@@ -2431,6 +2431,62 @@ def test_compute_build_depends_on_compute_setup_login_edit_does_not():
     ) != manifest["build_setup_digest"]
 
 
+def test_clean_manifest_and_identity_force_login_build_location():
+    policy = _complete_policy()
+    target = _make_target(policy)
+    profile = policy.queues["gpu-v100"]
+    compute_container = dataclasses.replace(CONTAINER, build_location="compute")
+    clean_env = resolve_queue_environment(
+        "benchmark",
+        container=compute_container,
+        recipe=None,
+        local={
+            "architecture": "x86_64",
+            "container_user": "runner",
+            "root_mode": "clean",
+            "clean-image": CLEAN_IMAGE,
+            "image-digest": IMAGE_DIGEST,
+            "host_key_sha256": PIN_B,
+            "gpus-per-node": 4,
+            "walltime": "06:00:00",
+        },
+    )
+    assert clean_env.root_mode == "clean"
+    assert clean_env.build_location == "compute"
+    assert clean_env.defaults_origin["build_location"] == "container"
+    compute_profile = dataclasses.replace(
+        profile,
+        environments=MappingProxyType(
+            {**dict(profile.environments), "benchmark": clean_env}
+        ),
+    )
+    manifest = build_manifest_inputs_for(target, compute_profile, "benchmark")
+    assert manifest["build_location"] == "login"
+    assert manifest["build_setup_digest"] == build_setup_digest_for(
+        compute_profile, build_location="login"
+    )
+    identity = deployment_identity_for(target, compute_profile, "benchmark")
+    assert identity["root_mode"] == "clean"
+    assert identity["build_location"] == "login"
+
+    login_env = dataclasses.replace(clean_env, build_location="login")
+    login_profile = dataclasses.replace(
+        profile,
+        environments=MappingProxyType(
+            {**dict(profile.environments), "benchmark": login_env}
+        ),
+    )
+    assert manifest == build_manifest_inputs_for(
+        target, login_profile, "benchmark"
+    )
+    assert recipe_build_revision_for(
+        target, compute_profile, "benchmark"
+    ) == recipe_build_revision_for(target, login_profile, "benchmark")
+    assert identity == deployment_identity_for(
+        target, login_profile, "benchmark"
+    )
+
+
 def test_build_revision_rotates_mutable_tag_and_digest_pin_is_verified():
     _cfg, _snapshot, target = _fixture()
     policy = _complete_policy()
