@@ -1256,6 +1256,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("connect_command_timeout", 120.0, "connect_command timeout seconds"),
     ("connect_command_mode", "on_failure", "on_failure or always"),
     ("auto_connect", False, "connect at gateway start and reload"),
+    ("enabled", True, "false suspends the target; target-disable and target-enable write it"),
     (
         "route_control",
         "client",

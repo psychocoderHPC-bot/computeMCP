@@ -114,6 +114,7 @@ def test_parser_accepts_all_commands():
         ["sessions", "--client", "alpaka"], ["reload"],
         ["client", "alpaka"],
         ["target-connect", "hal"], ["target-refresh", "hal"], ["target-stop", "hal"],
+        ["target-disable", "hal"], ["target-enable", "hal"],
         ["client-connect", "alpaka"], ["client-refresh", "alpaka"],
         ["client-stop", "alpaka"], ["client-kill", "alpaka"],
     ):
@@ -249,6 +250,43 @@ async def test_status_separates_long_columns(monkeypatch, capsys, console):
     header, short, long = capsys.readouterr().out.splitlines()
     assert short.index("disconnected") == header.index("STATE")
     assert long.split()[:4] == [name, "connected", route, "-"]
+
+
+@pytest.mark.parametrize("console", [False, True], ids=["gatewayctl", "console"])
+async def test_status_shows_a_suspended_target(monkeypatch, capsys, console):
+    from compute_mcp.gateway import Gateway
+
+    gateway = Gateway(
+        make_config(
+            targets={
+                "builder": {"native_access": True, "enabled": False},
+                "tester": {"native_access": True},
+            }
+        )
+    )
+    rows = [gateway.public_status(name) for name in gateway.config.targets]
+    if console:
+        await gateway._console_command("status")
+    else:
+        await _run_control(monkeypatch, ["status"], {"targets": rows})
+    _header, builder, tester = capsys.readouterr().out.splitlines()
+    assert builder.split()[:2] == ["builder", "suspended"]
+    assert tester.split()[:2] == ["tester", "disconnected"]
+
+
+@pytest.mark.parametrize(
+    "action,enabled,state", [("enable", True, "enabled"), ("disable", False, "suspended")]
+)
+async def test_target_switch_posts_one_request(
+    monkeypatch, capsys, action, enabled, state
+):
+    status = {"name": "hal", "enabled": enabled, "state": "disconnected"}
+    argv = [f"target-{action}", "--", "hal"]
+    calls, _ = await _run_control(monkeypatch, ["--json", *argv], status)
+    assert calls == [("POST", f"/v1/targets/hal/{action}", None)]
+    assert json.loads(capsys.readouterr().out) == status
+    await _run_control(monkeypatch, argv, status)
+    assert capsys.readouterr().out.strip() == f"hal -> {state}"
 
 
 async def test_status_diagnoses_configured_targets_hidden_by_acl(
@@ -3472,6 +3510,7 @@ async def test_control_rejects_alias_on_unsupported_surfaces_before_http(
         ["target-connect", "rosi-short", "--dry-run"],
         ["target-refresh", "rosi-short", "--dry-run"],
         ["target-stop", "rosi-short"],
+        ["target-disable", "rosi-short"],
         ["target-open", "rosi-short", "--dry-run"],
         ["target-shared", "rosi-short"],
         ["target-shared", "rosi-short", "--dry-run"],
