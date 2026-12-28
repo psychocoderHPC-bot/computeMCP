@@ -290,6 +290,12 @@ root-mode coverage where the provisioned environment supports it):
 | Restart | Restart the real gateway with approved grants and queued/running jobs; discover the same handles, preserve the same frozen selection with no duplicate `sbatch`; reattach the existing container without adding mounts. |
 | CLI/MCP parity | Invoke actual `computeMCP-gatewayctl` repeatable `--data-handle` flags and MCP stdio tools; compare preview/start metadata and observed filesystem behavior; exercise both private/shared start kinds, both dry-run paths and preset-alias private start. |
 
+Approval-time creation of one missing source directory (`DATA_CREATE_SOURCE`,
+`data_source_create_v1`) is covered by the offline helper and gateway HTTP
+tests (`tests/test_slurm_helper.py`, `tests/test_data_http.py`), not by a live
+stack scenario. The live data suite covers the separate runtime missing-source
+startup failure path where activation must not recreate an absent directory.
+
 Headless artifact/log retrieval live coverage (`tests_live/test_headless_artifacts.py`)
 runs on the provisioned `live` target in each Docker/Podman/Apptainer × host-key
 `off`/`secured` stack cell and checks recorded workspace and data-handle exact

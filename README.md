@@ -688,7 +688,7 @@ same 404. Data-mount retrieval requires a valid recorded plan digest and
 rechecks current grants before and after the helper call; a shared workspace
 rechecks current shared-use before and after; private workspace requires the
 recorded workspace selection. Retrieval requires a live target route and the
-deployed `job_artifacts_v1` capability (bundle revision 3), allocates no
+deployed `job_artifacts_v1` capability (bundle revision 4), allocates no
 second job, changes no scheduler id, opens no endpoint/container and mutates no
 job state or files. Legacy log tails keep their existing output and codes and
 do not require `job_artifacts_v1`. Upgrade the gateway before deploying the
@@ -928,8 +928,13 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `estimate_status`. Helper manifest
   capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`; the bundle
-  manifest `bundle_revision` is 3. The manifest also pins
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+  `data_source_create_v1`; the bundle manifest `bundle_revision` is 4.
+  Deploy the gateway before bundle revision 4: an old gateway rejects the
+  unknown manifest key or operation fail-closed, while a new gateway treats
+  `data_source_create_v1` as false on an old deployed manifest and fails
+  approval of a missing source closed with `data_capability_missing` or an
+  unsupported capability error. The manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed, with
   parser version
   `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
@@ -1067,7 +1072,28 @@ Pending lists print a shell-quoted suggested `data-approve ID` command. No
 mode flag on approval inherits the request; `--read-only`/`--read-write` are
 mutually exclusive and an explicit `ro` to `rw` elevation is displayed and
 audited. `--path` without `--mount-at` moves the destination to the corrected
-source. `data-request-cancel`, `data-deny` and `data-revoke` require exact IDs
+source. When approval targets a source directory that does not exist, approval
+validates destination/mount selection and request state before calling
+`DATA_CREATE_SOURCE`, so deterministic approval rejection (for example a
+protected `--mount-at` or a label, identity or bind conflict) leaves the target
+filesystem unchanged; same-request decisions are serialized in the gateway.
+Only a path reported missing by `DATA_PROBE` is created: approval pre-validates
+the canonical parent-derived candidate against protected paths, creates that
+single-level directory on the target over the already-open route as the route
+account, then re-probes and approves normally. The parent must already exist
+and be writable/searchable; creation uses `mkdir` mode `0755` masked by the
+route account umask with no recursive parent creation. An existing directory,
+including a symlink resolving to one, follows normal existing-source approval;
+an existing file or other non-directory returns `data_source_not_directory`; a
+dangling symlink is never created (`data_source_missing`). The
+`DATA_CREATE_SOURCE` operation itself refuses any existing target (file,
+directory or symlink) with `data_source_changed`. Only pending request
+approval may create a missing source, and it requires
+helper capability `data_source_create_v1` (older helpers fail closed with
+`data_capability_missing` or an unsupported capability error and require
+redeploy). Proactive `data-grant`, repeat-approval retries, `DATA_PROBE`,
+activation and job startup never create or repair missing sources.
+`data-request-cancel`, `data-deny` and `data-revoke` require exact IDs
 (no regex or bulk mutation); cancelling an approved request returns
 `request_state_conflict`. Lists default to `pending` for requests and `active`
 for grants and accept `--status all`, exact or regex client/path filters
@@ -1138,8 +1164,12 @@ Validation and runtime enforcement:
 - Sources must be existing absolute canonical directories that are readable
   and searchable (`R_OK`/`X_OK`) by the actual remote account; `rw` approval and
   grants additionally require actual final-directory write access (`W_OK`/`X_OK`),
-  while `ro` accepts readable non-writable directories; missing sources
-  are never auto-created and permissions the account lacks are never granted.
+  while `ro` accepts readable non-writable directories; runtime activation and
+  job startup never create or repair missing sources (only pending-request
+  approval may create the single missing directory as described above), and
+  permissions the account lacks are never granted. `DATA_PROBE` stays
+  read-only; missing-directory records include `parent_canonical_path`,
+  `parent_exists`, `parent_is_directory` and `parent_writable` on the route.
   Intermediate ancestors may be owned by other users, have any permissions and
   be symlinks (permissive/foreign-owned/symlinked ancestors accepted; mutable
   shared-storage path replacement risk is accepted), and a final directory

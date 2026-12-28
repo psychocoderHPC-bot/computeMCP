@@ -544,6 +544,7 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "ro` does not guarantee external writers cannot change the same",
             "every eligible non-admin shared-use client",
             "shared_profile_conflict",
+            "data_source_create_v1",
         ),
         DOCS / "slurm-managed-queues.md": (
             "no implicit mounts",
@@ -555,6 +556,8 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "not full hostile-user sandboxing",
             "first allocated node only",
             "data_mounts_v1",
+            "data_source_create_v1",
+            "data_create_source",
             "data_activation_timeout",
             "request_state_conflict",
         ),
@@ -567,9 +570,13 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "admin sees all",
             "--for-client",
             "no implicit",
+            "data_source_create_v1",
+            "data_create_source",
         ),
         DOCS / "config-v2.md": (
             "data_mounts_v1",
+            "data_source_create_v1",
+            "data_create_source",
             "data_probe",
             "data_activate",
             "no implicit mounts",
@@ -581,6 +588,8 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "already-running private container",
             "shared revocation",
             "mutable",
+            "data_source_create_v1",
+            "data_create_source",
         ),
         SKILL: (
             "no implicit mounts",
@@ -591,6 +600,8 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "ro` prevents writes through that mount rather than preventing external writers",
             "neither deletes the underlying directory",
             "data_handles",
+            "data_source_create_v1",
+            "data_create_source",
         ),
     }
     for path, phrases in checks.items():
@@ -707,6 +718,69 @@ def test_data_docs_cover_review_contract_points() -> None:
             "client-independent mount facts",
             "missing, malformed, tampered or digest-mismatched",
             "research subdirectories under a home are valid",
+        ),
+    }
+    for path, phrases in expected.items():
+        text = re.sub(
+            r"\s+",
+            " ",
+            path.read_text(encoding="utf-8").lower(),
+        )
+        for phrase in phrases:
+            assert phrase in text, f"{path.relative_to(REPO)} omits {phrase!r}"
+
+
+def test_data_docs_cover_pending_approval_source_creation() -> None:
+    expected = {
+        README: (
+            "only pending request approval may create a missing source",
+            "data_source_create_v1",
+            "no recursive parent",
+            "bundle revision 4",
+        ),
+        DOCS / "slurm-managed-queues.md": (
+            "admin approval of a pending data request is the only path that creates a missing source",
+            "creates that single-level directory",
+            "data_source_create_v1",
+            "data_create_source",
+            "bundle revision 4",
+        ),
+        DOCS / "operations.md": (
+            "when the approved source directory is missing",
+            "creates that single-level directory",
+            "data_source_create_v1",
+            "data_create_source",
+            "bundle revision 4",
+        ),
+        DOCS / "configuration.md": (
+            "pending-request approval creates that single-level directory",
+            "data_source_create_v1",
+            "data_create_source",
+            "bundle revision 4",
+        ),
+        DOCS / "config-v2.md": (
+            "only admin approval of a pending data request whose source directory is missing creates that single-level directory",
+            "data_source_create_v1",
+            "data_create_source",
+            "bundle revision 4",
+        ),
+        DOCS / "architecture.md": (
+            "only pending-request approval creates",
+            "data_source_create_v1",
+            "data_create_source",
+            "bundle revision 4",
+        ),
+        DOCS / "troubleshooting.md": (
+            "pending request approval may create a missing single-level source directory",
+            "data_source_create_v1",
+            "data_create_source",
+            "bundle revision 4",
+        ),
+        SKILL: (
+            "pending-request approval of a missing source directory creates that single-level directory",
+            "data_source_create_v1",
+            "data_create_source",
+            "revision is 4",
         ),
     }
     for path, phrases in expected.items():

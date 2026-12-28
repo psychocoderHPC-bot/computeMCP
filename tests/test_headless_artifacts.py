@@ -408,6 +408,7 @@ def _rejection_code(result: dict) -> str:
 def test_helper_capabilities_advertise_job_artifacts():
     caps = _helper().capabilities_payload()
     assert caps["job_artifacts_v1"] is True
+    assert caps["data_source_create_v1"] is True
     assert set(caps["operations"]) == {
         "INSPECT",
         "TEST_ONLY",
@@ -417,6 +418,7 @@ def test_helper_capabilities_advertise_job_artifacts():
         "ATTACH",
         "DETACH",
         "DATA_PROBE",
+        "DATA_CREATE_SOURCE",
         "DATA_ACTIVATE",
     }
 
@@ -1222,6 +1224,7 @@ class ArtifactTransport(FakeTransport):
         self.available = True
         self.job_artifacts_v1 = True
         self.data_mounts_v1 = True
+        self.data_source_create_v1 = True
         self.lifecycle_requests: list[object] = []
         self.artifact_handler = None
         self.logs_handler = None
@@ -1242,6 +1245,7 @@ class ArtifactTransport(FakeTransport):
                 "available": self.available,
                 "job_artifacts_v1": self.job_artifacts_v1,
                 "data_mounts_v1": self.data_mounts_v1,
+                "data_source_create_v1": self.data_source_create_v1,
             }
         )
         return caps

@@ -67,6 +67,39 @@ semantic versioning.
 
 ### Added
 
+- Admin approval of a pending data request whose source directory is missing
+  now creates that single-level directory on the target over the already-open
+  route as the route account after pre-validating the canonical parent-derived
+  candidate against protected paths, then re-probes and approves normally.
+  Approval validates destination/mount selection and request state before
+  calling `DATA_CREATE_SOURCE`, so deterministic approval rejection (for
+  example protected mount-at or label/identity/bind conflict) leaves the target
+  filesystem unchanged, and same-request decisions are serialized in the
+  gateway. Only a path reported missing by `DATA_PROBE` is created: an existing
+  directory (including a symlink resolving to one) follows normal
+  existing-source approval, an existing file or other non-directory returns
+  `data_source_not_directory`, and a dangling symlink is never created
+  (`data_source_missing`). The new typed helper operation `DATA_CREATE_SOURCE`
+  (`target_path`, `expected_parent`) requires the parent to already exist and
+  be writable/searchable, creates with mode `0755` masked by the route account
+  umask under the canonical `expected_parent`, never creates parents
+  recursively, and itself refuses any existing target (file, directory or
+  symlink) with `data_source_changed`; missing/non-directory/unwritable
+  parents, canonical-parent mismatch, protected candidates
+  (`data_source_protected`), mkdir failures and missing capabilities fail
+  closed with existing data error codes. `DATA_PROBE` remains read-only and its missing-directory records add
+  `parent_canonical_path`, `parent_exists`, `parent_is_directory` and
+  `parent_writable`. The bundle adds capability `data_source_create_v1` and
+  manifest operation `DATA_CREATE_SOURCE` at remote cost 0, and bumps
+  `bundle_revision` to 4. Old deployed helpers/manifests/mux peers stay
+  parseable but missing-source approval fails closed with
+  `data_capability_missing`/unsupported capability and requires a redeploy;
+  deploy the gateway before bundle revision 4 because an old gateway rejects
+  the unknown manifest key or operation fail-closed. Scope is pending data
+  request approval only: proactive `data-grant`, repeat-approval retries,
+  `DATA_PROBE`, `DATA_ACTIVATE`, compute-node and container job startup and the
+  data gate never create or repair missing source directories, and runtime
+  activation/startup still fails closed on a missing source.
 - An administrator can suspend a target with `target-disable` and resume it with
   `target-enable`, or with the new target key `enabled`. A suspended target is
   not dialed and refuses every operation with `target_suspended` (409); client

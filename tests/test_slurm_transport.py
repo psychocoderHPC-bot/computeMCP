@@ -1173,6 +1173,7 @@ async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
             "ATTACH",
             "DETACH",
             "DATA_PROBE",
+            "DATA_CREATE_SOURCE",
             "DATA_ACTIVATE",
         }
     )

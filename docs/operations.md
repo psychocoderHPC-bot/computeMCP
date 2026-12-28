@@ -502,8 +502,28 @@ Command rules:
   an explicit elevation displayed in output and audited. A source override
   without `--mount-at` defaults the destination to the corrected source path.
   Approval expects the source to be verified over an already-open authorized
-  route (or returns `route_required`); it does not acquire 2FA or create
-  missing directories/chmod/chown.
+  route (or returns `route_required`) and never acquires 2FA. When the approved
+  source directory is missing, approval validates destination/mount selection
+  and request state before calling `DATA_CREATE_SOURCE`, so deterministic
+  approval rejection (for example protected `--mount-at` or label/identity/bind
+  conflict) leaves the target filesystem unchanged; same-request decisions are
+  serialized in the gateway. Only a path reported missing by `DATA_PROBE` is
+  created; approval pre-validates the canonical parent-derived candidate
+  against protected paths, creates that single-level directory on the target
+  over the same route as the route account through typed `DATA_CREATE_SOURCE`,
+  then re-probes and approves normally. The parent must already exist and be
+  writable/searchable; an existing directory (including a symlink resolving to
+  one) follows normal existing-source approval, an existing file or other
+  non-directory returns `data_source_not_directory`, and a dangling symlink is
+  never created (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses
+  any existing target (file, directory or symlink) with `data_source_changed`;
+  creation is `mkdir` mode `0755` masked by the route account umask with no
+  recursive parents. This requires helper capability `data_source_create_v1`;
+  older helpers fail closed
+  with `data_capability_missing` or an unsupported capability error and require
+  redeploy. Proactive `data-grant`, repeat-approval retries, probe, activation
+  and runtime startup never create or repair missing sources, and approval
+  never chmods or chowns sources.
 - `data-grant TARGET` requires `--for-client`, `--path` and exactly one of
   `--read-only`/`--read-write` (no request exists to inherit), plus optional
   `--mount-at`, `--label`, `--reason`. `TARGET` is a physical target; the
@@ -545,10 +565,13 @@ Revocation and release behavior:
   log-paging retrieval rechecks current grants before and after the helper
   result and requires the recorded `data_plan_digest`; shared workspace
   retrieval also rechecks current shared-use before and after. Upgrade the
-  gateway before deploying bundle revision 3 with `job_artifacts_v1`; an old
-  gateway rejects the unknown manifest key fail-closed, while a new gateway
-  reading an old deployed manifest returns 409 `unsupported_capability` for
-  artifacts and paged logs and keeps legacy logs working.
+  gateway before deploying bundle revision 4 with `job_artifacts_v1` and
+  `data_source_create_v1`; an old gateway rejects the unknown manifest key or
+  `DATA_CREATE_SOURCE` operation fail-closed, while a new gateway reading an
+  old deployed manifest returns 409 `unsupported_capability` for artifacts and
+  paged logs, fails approval of a missing source closed with
+  `data_capability_missing`/unsupported capability, and keeps legacy logs and
+  existing-source approvals working.
 
 Approval validates source and destination against protected roots and managed
 homes: `/`, credential/control/state/bundle/image/writable/identity storage,
@@ -569,7 +592,11 @@ caller's grant IDs. Private plan digests include grant identity/revision;
 shared plan digests use client-independent mount facts plus frozen audience,
 with per-client grants in `audience_grants` evidence; the helper validates the
 plan digest and fails a nonempty data job closed when `data-plan.json` is
-missing, malformed or mismatched.
+missing, malformed or mismatched. `DATA_PROBE` remains read-only and its
+missing-directory records include `parent_canonical_path`, `parent_exists`,
+`parent_is_directory` and `parent_writable` on the route; runtime activation
+and startup still fail closed on a missing source and never create or repair
+it.
 
 For job selection, `target-sbatch TARGET` and `target-shared TARGET` accept
 repeatable `--data-handle HANDLE` (including with `--dry-run`). Handles are
@@ -1625,7 +1652,7 @@ plaintext token in the tokens file).
 | `client-revoke --fingerprint <token fp> <name>` | Undo the approval of a client: remove its grant and token hash, close its sessions (admin); see [Revoke a client](#revoke-a-client) |
 | `data-requests` | List data access requests (admin sees all; default `pending`); filters `--status all`, `--target`, `--for-client`/`--client-regex`, `--path`/`--path-regex`, `--approved-by`, `--cursor`, `--limit` (1..200). Pending output prints suggested `data-approve ID` commands |
 | `data-request <request-id>` | Inspect one data request: requested versus effective path/mode, destination, decision and linked grant status (caller or admin) |
-| `data-approve <request-id>` | Approve a request (admin); mode inheritance by default or mutually exclusive `--read-only`/`--read-write`, optional `--path`, `--mount-at`, `--label`, `--reason`; explicit `ro`->`rw` elevation is displayed and audited |
+| `data-approve <request-id>` | Approve a request (admin); mode inheritance by default or mutually exclusive `--read-only`/`--read-write`, optional `--path`, `--mount-at`, `--label`, `--reason`; explicit `ro`->`rw` elevation is displayed and audited; when the approved source is missing, validates destination/mount selection and request state before calling `DATA_CREATE_SOURCE`, then creates that single-level directory on the target over the open route if the parent exists and is writable and the canonical candidate passes protected-path validation (requires helper `data_source_create_v1`; no recursive parents, no chmod/chown; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` itself refuses any existing target with `data_source_changed`; deterministic approval rejection leaves the target filesystem unchanged and same-request decisions are serialized in the gateway) |
 | `data-request-cancel <request-id>` | Cancel one pending request with optional `--reason` (caller or admin); approved requests conflict and require revocation |
 | `data-deny <request-id>` | Deny a pending request with optional `--reason` (admin) |
 | `data-revoke <grant-id>` | Revoke a grant with optional `--reason` (admin or grant owner relinquishing); reports affected queued, in-flight and running job IDs, running-job notice and closed shared-session count; idempotent |

@@ -900,12 +900,15 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
 
 async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.bundle_revision == 3
+    assert manifest.bundle_revision == 4
     assert manifest.helper_protocol == 1
     assert "ATTACH" in manifest.operations
     assert "DETACH" in manifest.operations
+    assert "DATA_CREATE_SOURCE" in manifest.operations
+    assert manifest.data_source_create_v1 is True
     assert manifest.remote_costs.get("ATTACH") == 1
     assert manifest.remote_costs.get("DETACH") == 1
+    assert manifest.remote_costs.get("DATA_CREATE_SOURCE") == 0
     env = await H.open_managed(tmp_path)
     try:
         async with H.running_client(env.gw) as client:

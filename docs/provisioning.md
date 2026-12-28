@@ -260,16 +260,20 @@ tools or deploy layout report `operator_action_required`. The manifest pins help
 protocol 1, renderer revision `computemcp-slurm-renderer-v2`, parser version
 `computemcp-slurm-ops-parser-v5` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-`sinfo-delimited-v2`), `inspect_kinds`, bundle revision 3, and additive capabilities
+`sinfo-delimited-v2`), `inspect_kinds`, bundle revision 4, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`; it participates
-in the bundle content digest so an upgraded bundle is redeployed on the next
-connect. Deploy the gateway before deploying this bundle revision: an old
-gateway rejects the unknown `job_artifacts_v1` manifest key fail-closed, while
-a new gateway treats the capability as false on an old deployed manifest and
-returns 409 `unsupported_capability` for artifact/log-paging retrieval while
-legacy logs, `OBSERVE` and `SUBMIT` remain functional. Parser
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+`data_source_create_v1`; its operation list adds `DATA_CREATE_SOURCE` at
+remote cost 0 for pending-request approval of a missing single-level source. It
+participates in the bundle content digest so an upgraded bundle is redeployed
+on the next connect. Deploy the gateway before deploying this bundle revision:
+an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
+operation fail-closed, while a new gateway treats missing capabilities as false
+on an old deployed manifest, returns 409 `unsupported_capability` for
+artifact/log-paging retrieval, and fails approval of a missing source closed
+with `data_capability_missing`/unsupported capability while legacy logs,
+`OBSERVE`, `SUBMIT` and existing-source approvals remain functional. Parser
 v5 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
 job names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed identities fail closed, accepts bounded
@@ -288,7 +292,9 @@ known-ID observe/cancel, `stdout_stderr_separated` for typed
 inspection/TEST_ONLY/managed results, `test_only_estimate` for TEST_ONLY,
 `build_manifest_v2` for new builds, `data_mounts_v1` for data-mount plans,
 probes, activation decisions and `COMPUTEMCP_DEPLOYMENT_GENERATION`/
-`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` settings, `job_artifacts_v1` for artifact
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` settings, `data_source_create_v1` for
+pending-request `DATA_CREATE_SOURCE` creation of a missing single-level source,
+`job_artifacts_v1` for artifact
 list/download and log paging over the additive `OBSERVE` fields,
 `renderer_revision` and `inspect_kinds` equality, and manifest
 `parser_version`/`parser_versions`; artifact list/read responses must carry
@@ -302,7 +308,15 @@ relative `O_NOFOLLOW` traversal, pre/post identity tokens and no job/endpoint/
 mutation; log paging uses raw byte offsets with bounded UTF-8/ANSI CSI safe
 cuts (`limit + 1024` maximum raw page only for a CSI sequence starting at the
 page offset). The helper exposes typed `DATA_PROBE` (pure-Python route-node
-directory observation without shell interpolation) and `DATA_ACTIVATE`
+directory observation without shell interpolation; read-only, with parent
+metadata on missing-directory records), `DATA_CREATE_SOURCE` (single-level
+`mkdir` under canonical `expected_parent` as the route account for
+pending-request approval of a missing source, mode `0755` masked by umask,
+no recursive parents; only paths reported missing by `DATA_PROBE` are created,
+existing directory follows existing-source approval, existing file returns
+`data_source_not_directory`, dangling symlink returns `data_source_missing`,
+and `DATA_CREATE_SOURCE` itself refuses any existing target (file, directory
+or symlink) with `data_source_changed`) and `DATA_ACTIVATE`
 (atomic mode-0600 one-use activation decision write); `SUBMIT` carries an
 additive `data_mounts` plan only when nonempty and supported, the provisioning
 helper validates the plan and writes protected `<job_state_dir>/data-plan.json`
@@ -318,8 +332,8 @@ explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
 widens it. A helper without parser v5 or `job_name_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
 the typed streams `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`,
-`DATA_PROBE`, `DATA_ACTIVATE`, `ATTACH` and `DETACH` on the existing single
-channel; protocol 2 peers and
+`DATA_PROBE`, `DATA_CREATE_SOURCE`, `DATA_ACTIVATE`, `ATTACH` and `DETACH` on
+the existing single channel; protocol 2 peers and
 legacy mux aliases/actions are rejected. The helper drains stdout/stderr
 concurrently under one byte/time budget, parses machine records only from
 stdout and sanitizes stderr into bounded diagnostics. The gateway's state root
@@ -1170,10 +1184,14 @@ D/writable/<generation>/shared/sandbox/                shared job root
   build images, start containers or submit jobs. If the deployed manifest lacks
   `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
   `build_manifest_v2`, `job_name_binding_v1`, `job_artifacts_v1`,
-  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`, a matching
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
+  `data_source_create_v1`, a matching
   `renderer_revision`, an exact `inspect_kinds` set or matching parser v5
   contracts as required by the operation, canonical actions fail closed with
-  `unsupported` / `unsupported_capability` and no numeric fallback. Artifact
+  `unsupported` / `unsupported_capability` and no numeric fallback.
+  Missing-source approval also requires `data_source_create_v1` and fails
+  closed with `data_capability_missing`/unsupported capability on an old
+  deployed manifest, while existing-source approvals keep working. Artifact
   and log-paging retrieval also require a live target route: a closed route
   returns 503 `job_unavailable` before helper dispatch, while legacy log
   tails keep their existing behavior.

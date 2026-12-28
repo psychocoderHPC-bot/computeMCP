@@ -99,12 +99,16 @@ TYPED_HELPER_OPERATIONS = (
     "DETACH",
     "DATA_PROBE",
     "DATA_ACTIVATE",
+    "DATA_CREATE_SOURCE",
 )
 #: Additive manifest/helper capability flag for structured data-directory mounts.
 DATA_MOUNTS_CAPABILITY = "data_mounts_v1"
 #: Additive manifest/helper capability flag for read-only headless job
 #: artifact retrieval and log paging over OBSERVE.
 JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
+#: Additive manifest/helper capability flag for single-level source directory
+#: creation on an approved pending data request.
+DATA_SOURCE_CREATE_CAPABILITY = "data_source_create_v1"
 ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
 _ARTIFACT_PATH_MAX_BYTES = 1024
 _ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
@@ -1498,6 +1502,7 @@ class BundleManifest:
     target_workspace_v1: bool = False
     data_mounts_v1: bool = False
     job_artifacts_v1: bool = False
+    data_source_create_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1641,13 +1646,18 @@ def _parse_manifest_mapping(
     renderer_revision = _string("renderer_revision")
     parser_version = _string("parser_version")
     operations = _string_tuple("operations")
-    if frozenset(operations) != frozenset(TYPED_HELPER_OPERATIONS):
-        raise BundleError(
-            f"bundle {source!r} manifest operations do not match the typed helper"
-        )
     if len(set(operations)) != len(operations):
         raise BundleError(
             f"bundle {source!r} manifest operations contain duplicates"
+        )
+    if names is not None:
+        if frozenset(operations) != frozenset(TYPED_HELPER_OPERATIONS):
+            raise BundleError(
+                f"bundle {source!r} manifest operations do not match the typed helper"
+            )
+    elif not frozenset(operations) <= frozenset(TYPED_HELPER_OPERATIONS):
+        raise BundleError(
+            f"bundle {source!r} manifest operations contain unsupported entries"
         )
     inspect_kinds = _string_tuple("inspect_kinds")
     if len(set(inspect_kinds)) != len(inspect_kinds):
@@ -1726,6 +1736,9 @@ def _parse_manifest_mapping(
     target_workspace_v1 = _optional_deployed_bool("target_workspace_v1")
     data_mounts_v1 = _optional_deployed_bool(DATA_MOUNTS_CAPABILITY)
     job_artifacts_v1 = _optional_deployed_bool(JOB_ARTIFACTS_CAPABILITY)
+    data_source_create_v1 = _optional_deployed_bool(
+        DATA_SOURCE_CREATE_CAPABILITY
+    )
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1769,6 +1782,7 @@ def _parse_manifest_mapping(
         "target_workspace_v1",
         DATA_MOUNTS_CAPABILITY,
         JOB_ARTIFACTS_CAPABILITY,
+        DATA_SOURCE_CREATE_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1799,6 +1813,7 @@ def _parse_manifest_mapping(
         target_workspace_v1=target_workspace_v1,
         data_mounts_v1=data_mounts_v1,
         job_artifacts_v1=job_artifacts_v1,
+        data_source_create_v1=data_source_create_v1,
         parser_versions=parser_versions,
     )
 
@@ -2810,6 +2825,16 @@ class DataProbeRequest:
 
 
 @dataclass(frozen=True)
+class DataCreateSourceRequest:
+    """Typed DATA_CREATE_SOURCE request (single-level source directory)."""
+
+    request_id: str
+    target_path: str = ""
+    expected_parent: str = ""
+    op: str = "DATA_CREATE_SOURCE"
+
+
+@dataclass(frozen=True)
 class DataActivateRequest:
     """Typed DATA_ACTIVATE request (one-use startup activation decision)."""
 
@@ -2877,6 +2902,7 @@ class CapabilitySet:
     target_workspace_v1: bool = False
     data_mounts_v1: bool = False
     job_artifacts_v1: bool = False
+    data_source_create_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -2916,6 +2942,7 @@ class CapabilitySet:
             "target_workspace_v1": self.target_workspace_v1,
             "data_mounts_v1": self.data_mounts_v1,
             "job_artifacts_v1": self.job_artifacts_v1,
+            "data_source_create_v1": self.data_source_create_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -3651,6 +3678,37 @@ def _build_data_probe_payload(
         "request_id": request.request_id,
         "op": "DATA_PROBE",
         "target_path": target_path,
+    }
+
+
+def _build_data_create_source_payload(
+    request: DataCreateSourceRequest, manifest: BundleManifest
+) -> dict[str, object]:
+    if not isinstance(request.request_id, str) or not _REQUEST_ID_RE.match(
+        request.request_id
+    ):
+        raise _RequestRejected("invalid_request_id")
+    if request.op != "DATA_CREATE_SOURCE":
+        raise _RequestRejected("unsupported_operation", status="unsupported")
+    if (
+        not manifest.data_source_create_v1
+        or "DATA_CREATE_SOURCE" not in manifest.operations
+    ):
+        raise _RequestRejected("data_capability_missing", status="unsupported")
+    target_path = _validate_data_path_bundle(
+        request.target_path, "invalid_target_path"
+    )
+    expected_parent = request.expected_parent
+    if expected_parent != "/":
+        expected_parent = _validate_data_path_bundle(
+            expected_parent, "invalid_target_path"
+        )
+    return {
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "request_id": request.request_id,
+        "op": "DATA_CREATE_SOURCE",
+        "target_path": target_path,
+        "expected_parent": expected_parent,
     }
 
 
@@ -4670,6 +4728,10 @@ class TransportClient:
         *,
         digest: str | None,
     ) -> CapabilitySet:
+        manifest_source_create = (
+            manifest.data_source_create_v1
+            and "DATA_CREATE_SOURCE" in manifest.operations
+        )
         base = dict(
             target=name,
             inspect_kinds=frozenset(manifest.inspect_kinds),
@@ -4689,14 +4751,21 @@ class TransportClient:
             target_workspace_v1=manifest.target_workspace_v1,
             data_mounts_v1=manifest.data_mounts_v1,
             job_artifacts_v1=manifest.job_artifacts_v1,
+            data_source_create_v1=manifest_source_create,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
         if session is not None:
             negotiated, caps, refusal = _session_capability_state(session)
+            data_source_create_supported = manifest_source_create and (
+                caps is None or "DATA_CREATE_SOURCE" in caps
+            )
             if refusal is not None:
                 return CapabilitySet(
-                    **base,
+                    **{
+                        **base,
+                        "data_source_create_v1": data_source_create_supported,
+                    },
                     operations=frozenset(),
                     available=False,
                     reason=refusal,
@@ -4713,7 +4782,11 @@ class TransportClient:
             )
             if not operations:
                 return CapabilitySet(
-                    **{**base, "data_mounts_v1": data_mounts_supported},
+                    **{
+                        **base,
+                        "data_mounts_v1": data_mounts_supported,
+                        "data_source_create_v1": data_source_create_supported,
+                    },
                     operations=frozenset(),
                     available=False,
                     reason="unsupported_capability",
@@ -4721,7 +4794,11 @@ class TransportClient:
                     mux_protocol=negotiated,
                 )
             return CapabilitySet(
-                **{**base, "data_mounts_v1": data_mounts_supported},
+                **{
+                    **base,
+                    "data_mounts_v1": data_mounts_supported,
+                    "data_source_create_v1": data_source_create_supported,
+                },
                 operations=operations,
                 available=True,
                 protocol=negotiated or manifest.helper_protocol,
@@ -4747,7 +4824,7 @@ class TransportClient:
                 )
             if negotiated < 3:
                 return CapabilitySet(
-                    **base,
+                    **{**base, "data_source_create_v1": False},
                     operations=frozenset(),
                     available=False,
                     reason="unsupported_protocol",
@@ -4765,9 +4842,17 @@ class TransportClient:
                 manifest.data_mounts_v1
                 and {"DATA_PROBE", "DATA_ACTIVATE"} <= negotiated_caps_set
             )
+            data_source_create_supported = (
+                manifest_source_create
+                and "DATA_CREATE_SOURCE" in negotiated_caps_set
+            )
             if not operations:
                 return CapabilitySet(
-                    **{**base, "data_mounts_v1": data_mounts_supported},
+                    **{
+                        **base,
+                        "data_mounts_v1": data_mounts_supported,
+                        "data_source_create_v1": data_source_create_supported,
+                    },
                     operations=frozenset(),
                     available=False,
                     reason="unsupported_capability",
@@ -4775,7 +4860,11 @@ class TransportClient:
                     mux_protocol=negotiated,
                 )
             return CapabilitySet(
-                **{**base, "data_mounts_v1": data_mounts_supported},
+                **{
+                    **base,
+                    "data_mounts_v1": data_mounts_supported,
+                    "data_source_create_v1": data_source_create_supported,
+                },
                 operations=operations,
                 available=True,
                 protocol=negotiated,
@@ -5059,6 +5148,7 @@ class TransportClient:
                 target_workspace_v1=view.target_workspace_v1,
                 data_mounts_v1=view.data_mounts_v1,
                 job_artifacts_v1=view.job_artifacts_v1,
+                data_source_create_v1=view.data_source_create_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view
@@ -5157,14 +5247,19 @@ class TransportClient:
     def _data_capability_available(
         self, target, manifest: BundleManifest, op: str | None = None
     ) -> bool:
-        """Return whether the helper advertises the data-mounts contract."""
-        if not manifest.data_mounts_v1:
-            return False
-        required = (
-            {op}
-            if op is not None
-            else {"DATA_PROBE", "DATA_ACTIVATE"}
-        )
+        """Return whether the helper advertises the requested data contract."""
+        if op == "DATA_CREATE_SOURCE":
+            if not manifest.data_source_create_v1:
+                return False
+            required = {op}
+        else:
+            if not manifest.data_mounts_v1:
+                return False
+            required = (
+                {op}
+                if op is not None
+                else {"DATA_PROBE", "DATA_ACTIVATE"}
+            )
         if not required <= set(manifest.operations):
             return False
         session = self._resolve_session(target)
@@ -5240,6 +5335,76 @@ class TransportClient:
         return await self._dispatch(
             target,
             "DATA_PROBE",
+            request.request_id,
+            payload,
+            timeout=self._data_timeout(timeout),
+            bucket="lifecycle",
+        )
+
+    async def data_create_source(
+        self,
+        target,
+        request: DataCreateSourceRequest | Mapping[str, object] | None = None,
+        *,
+        timeout=None,
+        request_id: str | None = None,
+        target_path: str | None = None,
+        expected_parent: str | None = None,
+    ):
+        target = self._resolve_target(target)
+        if request is None:
+            request = DataCreateSourceRequest(
+                request_id=str(request_id or ""),
+                target_path="" if target_path is None else str(target_path),
+                expected_parent=(
+                    "" if expected_parent is None else str(expected_parent)
+                ),
+            )
+        elif isinstance(request, Mapping):
+            allowed = {
+                "request_id",
+                "op",
+                "target_path",
+                "expected_parent",
+            }
+            if set(request) - allowed:
+                return _reject("unknown_field")
+            raw_id = request.get("request_id")
+            raw_path = request.get("target_path")
+            raw_parent = request.get("expected_parent")
+            raw_op = request.get("op")
+            request = DataCreateSourceRequest(
+                request_id=raw_id if isinstance(raw_id, str) else "",
+                target_path=raw_path if isinstance(raw_path, str) else "",
+                expected_parent=(
+                    raw_parent if isinstance(raw_parent, str) else ""
+                ),
+                op=(
+                    raw_op
+                    if isinstance(raw_op, str)
+                    else "DATA_CREATE_SOURCE"
+                ),
+            )
+        if not isinstance(request, DataCreateSourceRequest):
+            raise TypeError(
+                "data_create_source() requires a DataCreateSourceRequest"
+            )
+        try:
+            manifest = self._get_manifest(target)
+            if not self._data_capability_available(
+                target, manifest, "DATA_CREATE_SOURCE"
+            ):
+                raise _RequestRejected(
+                    "data_capability_missing", status="unsupported"
+                )
+            payload = _build_data_create_source_payload(request, manifest)
+        except BundleError:
+            return _reject("operator_action_required", status="unavailable")
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self._dispatch(
+            target,
+            "DATA_CREATE_SOURCE",
             request.request_id,
             payload,
             timeout=self._data_timeout(timeout),
@@ -6307,6 +6472,16 @@ async def data_probe(
     target, request: DataProbeRequest | Mapping[str, object], **client_kwargs
 ) -> RemoteResult:
     return await TransportClient(target, **client_kwargs).data_probe(
+        target, request
+    )
+
+
+async def data_create_source(
+    target,
+    request: DataCreateSourceRequest | Mapping[str, object],
+    **client_kwargs,
+) -> RemoteResult:
+    return await TransportClient(target, **client_kwargs).data_create_source(
         target, request
     )
 

@@ -37,6 +37,8 @@ Supported operations:
                    target-default stage)
 * ``DETACH``     - fixed relay stop; never cancels the scheduler job
 * ``DATA_PROBE`` - pure-Python source-directory observation on the route node
+* ``DATA_CREATE_SOURCE`` - single-level approved source-directory creation on
+                   the route node; never creates parent directories
 * ``DATA_ACTIVATE`` - bounded one-use data-activation decision file write
 
 ``--version`` prints the helper protocol version, ``--capabilities`` prints a
@@ -84,6 +86,7 @@ OPERATIONS = (
     "DETACH",
     "DATA_PROBE",
     "DATA_ACTIVATE",
+    "DATA_CREATE_SOURCE",
 )
 INSPECT_KINDS = (
     "partitions",
@@ -7275,11 +7278,34 @@ def _has_nested_mounts(root):
     return False
 
 
-def handle_data_probe(obj):
-    allowed = {"protocol_version", "request_id", "op", "target_path"}
-    _require_keys(obj, allowed, required=("request_id", "target_path"))
-    _validate_request_id(obj)
-    target_path = _validate_data_path(obj.get("target_path"))
+def _data_probe_parent_fields(target_path):
+    parent = os.path.dirname(target_path)
+    parent_exists = False
+    parent_is_directory = False
+    try:
+        parent_stat = os.stat(parent)
+    except OSError:
+        parent_stat = None
+    if parent_stat is not None:
+        parent_exists = True
+        parent_is_directory = stat.S_ISDIR(parent_stat.st_mode)
+    parent_canonical_path = None
+    parent_writable = False
+    if parent_exists and parent_is_directory:
+        try:
+            parent_canonical_path = os.path.realpath(parent)
+        except OSError:
+            parent_canonical_path = None
+        parent_writable = os.access(parent, os.W_OK | os.X_OK)
+    return {
+        "parent_canonical_path": parent_canonical_path,
+        "parent_exists": parent_exists,
+        "parent_is_directory": parent_is_directory,
+        "parent_writable": parent_writable,
+    }
+
+
+def _data_probe_record(target_path):
     record = {
         "exists": False,
         "is_directory": False,
@@ -7295,30 +7321,21 @@ def handle_data_probe(obj):
         "mode": None,
         "code": None,
     }
+    record.update(_data_probe_parent_fields(target_path))
     try:
         lst = os.lstat(target_path)
     except FileNotFoundError:
         record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
         record["code"] = "data_source_missing"
-        return make_result(
-            "ok",
-            "ok",
-            records=[record],
-            observed_at=utc_now(),
-            parser_version="computemcp-data-probe-v1",
-            remote_cost=0,
-        )
+        return record
+    except NotADirectoryError:
+        record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
+        record["code"] = "data_source_not_directory"
+        return record
     except OSError:
         record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
         record["code"] = "data_source_unavailable"
-        return make_result(
-            "ok",
-            "ok",
-            records=[record],
-            observed_at=utc_now(),
-            parser_version="computemcp-data-probe-v1",
-            remote_cost=0,
-        )
+        return record
     record["exists"] = True
     record["is_symlink"] = stat.S_ISLNK(lst.st_mode)
     try:
@@ -7326,25 +7343,15 @@ def handle_data_probe(obj):
     except FileNotFoundError:
         record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
         record["code"] = "data_source_missing"
-        return make_result(
-            "ok",
-            "ok",
-            records=[record],
-            observed_at=utc_now(),
-            parser_version="computemcp-data-probe-v1",
-            remote_cost=0,
-        )
+        return record
+    except NotADirectoryError:
+        record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
+        record["code"] = "data_source_not_directory"
+        return record
     except OSError:
         record["parent_chain_trusted"] = _parent_chain_trusted(target_path)
         record["code"] = "data_source_unavailable"
-        return make_result(
-            "ok",
-            "ok",
-            records=[record],
-            observed_at=utc_now(),
-            parser_version="computemcp-data-probe-v1",
-            remote_cost=0,
-        )
+        return record
     record["is_directory"] = stat.S_ISDIR(st.st_mode)
     canonical = os.path.realpath(target_path)
     record["canonical_path"] = canonical
@@ -7369,6 +7376,10 @@ def handle_data_probe(obj):
         record["nested_mounts"] = _has_nested_mounts(canonical)
     else:
         record["code"] = "data_source_not_directory"
+    return record
+
+
+def _data_probe_result(record):
     return make_result(
         "ok",
         "ok",
@@ -7377,6 +7388,116 @@ def handle_data_probe(obj):
         parser_version="computemcp-data-probe-v1",
         remote_cost=0,
     )
+
+
+def handle_data_probe(obj):
+    allowed = {"protocol_version", "request_id", "op", "target_path"}
+    _require_keys(obj, allowed, required=("request_id", "target_path"))
+    _validate_request_id(obj)
+    target_path = _validate_data_path(obj.get("target_path"))
+    return _data_probe_result(_data_probe_record(target_path))
+
+
+def _validate_data_parent_path(value, code="invalid_target_path"):
+    if value == "/":
+        return "/"
+    if isinstance(value, str) and value.endswith("/"):
+        raise RequestRejected(code)
+    return _validate_data_path(value, code=code)
+
+
+def _data_create_source_record(target_path, basename, created, code):
+    return {
+        "path": target_path,
+        "basename": basename,
+        "created": created,
+        "code": code,
+    }
+
+
+def handle_data_create_source(obj):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "target_path",
+        "expected_parent",
+    }
+    _require_keys(
+        obj,
+        allowed,
+        required=("request_id", "target_path", "expected_parent"),
+    )
+    _validate_request_id(obj)
+    target_path = _validate_data_path(obj.get("target_path"))
+    expected_parent = _validate_data_parent_path(obj.get("expected_parent"))
+    request_parent = os.path.dirname(target_path)
+    basename = os.path.basename(target_path)
+
+    def _fail(code):
+        record = _data_create_source_record(
+            target_path, basename, False, code
+        )
+        return _data_probe_result(record)
+
+    try:
+        os.lstat(target_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno != errno.ENOTDIR:
+            return _fail("data_source_unavailable")
+    else:
+        return _fail("data_source_changed")
+
+    try:
+        resolved_parent = os.path.realpath(request_parent)
+    except OSError:
+        return _fail("data_source_unavailable")
+    if resolved_parent != expected_parent:
+        return _fail("data_source_changed")
+
+    try:
+        parent_stat = os.stat(expected_parent)
+    except FileNotFoundError:
+        return _fail("data_source_missing")
+    except OSError:
+        return _fail("data_source_unavailable")
+    if not stat.S_ISDIR(parent_stat.st_mode):
+        return _fail("data_source_not_directory")
+    if not os.access(expected_parent, os.W_OK | os.X_OK):
+        return _fail("data_source_unavailable")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        dir_fd = os.open(expected_parent, flags)
+    except FileNotFoundError:
+        return _fail("data_source_missing")
+    except NotADirectoryError:
+        return _fail("data_source_not_directory")
+    except OSError:
+        return _fail("data_source_unavailable")
+    try:
+        try:
+            os.mkdir(basename, 0o755, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                return _fail("data_source_changed")
+            if exc.errno == errno.ENOENT:
+                return _fail("data_source_missing")
+            return _fail("data_source_unavailable")
+    finally:
+        os.close(dir_fd)
+
+    record = _data_probe_record(target_path)
+    record["path"] = target_path
+    record["basename"] = basename
+    record["created"] = True
+    return _data_probe_result(record)
 
 
 def _unquote_bash_printf_q(encoded):
@@ -9283,6 +9404,7 @@ def capabilities_payload():
         "headless_jobs_v1": True,
         "target_workspace_v1": True,
         "data_mounts_v1": True,
+        "data_source_create_v1": True,
         "job_artifacts_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
@@ -9312,6 +9434,8 @@ def run_request(raw):
             return handle_test_only(obj)
         if op == "DATA_PROBE":
             return handle_data_probe(obj)
+        if op == "DATA_CREATE_SOURCE":
+            return handle_data_create_source(obj)
         if op == "DATA_ACTIVATE":
             return handle_data_activate(obj)
         return handle_lifecycle(obj)
@@ -9332,7 +9456,7 @@ def main(argv=None):
         ),
         epilog=(
             "Operations: INSPECT, TEST_ONLY, SUBMIT, OBSERVE, CANCEL, ATTACH, "
-            "DETACH, DATA_PROBE, DATA_ACTIVATE. "
+            "DETACH, DATA_PROBE, DATA_CREATE_SOURCE, DATA_ACTIVATE. "
             "No generic EXEC and no arbitrary scheduler argv."
         ),
     )

@@ -1932,28 +1932,35 @@ Safe code and status contract:
 Capability compatibility and deploy order:
 
 - Retrieval is an additive capability flag `job_artifacts_v1` on the shipped
-  bundle manifest (helper protocol 1, mux protocol 3, typed operations
-  unchanged; the existing `OBSERVE` operation accepts additive request fields
-  and returns new artifact list/read and log-paging records). The manifest
-  `bundle_revision` is 3; the helper advertises `job_artifacts_v1` in
-  `--capabilities`. Artifact list/read responses use
+  bundle manifest (helper protocol 1, mux protocol 3; the existing `OBSERVE`
+  operation accepts additive request fields and returns new artifact
+  list/read and log-paging records). The manifest `bundle_revision` is 4; the
+  helper advertises `job_artifacts_v1` in `--capabilities`. Artifact list/read
+  responses use
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
   `computemcp-slurm-logs-v1`. These response parser checks are separate from
   the manifest `parser_versions` mapping.
 - Upgrade the gateway first, then deploy the bundle. An old gateway rejects
   the unknown `job_artifacts_v1` manifest key fail-closed and reports the
-  helper unavailable; never rely on it ignoring the key. A new gateway reading
+  helper unavailable; never rely on it ignoring the key. Bundle revision 4
+  also adds capability `data_source_create_v1` and typed operation
+  `DATA_CREATE_SOURCE` (remote cost 0) for pending-request approval of a
+  missing source; an old gateway rejects the unknown manifest key or operation
+  fail-closed, while a new gateway reading an old deployed manifest treats
+  `data_source_create_v1` as false and fails approval of a missing path closed
+  with `data_capability_missing` or an unsupported capability error without
+  affecting existing probe, grant or runtime behavior. A new gateway reading
   an old deployed manifest treats `job_artifacts_v1` as false and rejects
   artifacts and paged logs with 409 `unsupported_capability` while legacy logs,
   `OBSERVE` and `SUBMIT` remain functional. An old helper that receives the
   additive fields rejects them with `unknown_field`; the gateway maps that to
   409 `unsupported_capability` for artifacts and paged logs (HTTP 200 envelope
   `code="unsupported_capability"` for paged logs post-dispatch). There is no
-  silent fallback, no new typed operation and no auto-redeploy bypass; the
-  bundle content digest triggers redeploy of the changed bundle on the next
-  connect. Deployed revision 2 remains readable: `bundle_revision` 3 signals
-  the capability addition and has no functional equality gate.
+  silent fallback and no auto-redeploy bypass; the bundle content digest
+  triggers redeploy of the changed bundle on the next connect. Deployed
+  revision 2 remains readable: `bundle_revision` 4 signals the capability
+  additions and has no functional equality gate.
 
 Retrieval response and helper bounds stay below the existing limits: helper
 request 65536 bytes and response 256 KiB; gateway response 262144 bytes with
@@ -2308,11 +2315,47 @@ success says nothing about data mounts. Request body examples:
 Sources must be absolute canonical directories (not files) readable and
 searchable (`R_OK`/`X_OK`) by the actual remote account, verified through the
 fixed typed `DATA_PROBE` helper operation over an existing authenticated route
-without shell interpolation.
-ComputeMCP never creates a missing source, chmods/chowns it or grants UNIX
-permissions the account lacks. The final source directory may be owned by
-another user and accessed through group/other permissions or ACLs
-(workspace owner-only restrictions do not apply). Intermediate ancestors may
+without shell interpolation. `DATA_PROBE` is read-only; missing-directory
+records include `parent_canonical_path`, `parent_exists`,
+`parent_is_directory` and `parent_writable` on the route.
+ComputeMCP never chmods/chowns a source or grants UNIX permissions the account
+lacks. Runtime paths never create or repair a missing source: proactive
+`data-grant`, repeat-approval retries, `DATA_PROBE`, `DATA_ACTIVATE`,
+compute-node and container job startup and the data activation gate fail closed
+on a missing directory. Admin approval of a pending data request is the only
+path that creates a missing source directory. When the source path being
+approved does not exist, approval validates destination/mount selection and
+request state before calling `DATA_CREATE_SOURCE`, so deterministic approval
+rejection (for example protected mount-at or label/identity/bind conflict)
+leaves the target filesystem unchanged; same-request decisions are serialized
+in the gateway. Only a path reported missing by `DATA_PROBE` is created:
+approval derives the canonical candidate from the existing canonical parent,
+pre-validates that candidate against protected paths, creates that single-level
+directory on the target over the already-open route as the route account
+through typed `DATA_CREATE_SOURCE` with `target_path` and `expected_parent`,
+then re-probes and approves normally. An existing directory, including a
+symlink resolving to one, follows normal existing-source approval; an existing
+file or other non-directory returns `data_source_not_directory`; a dangling
+symlink is never created (`data_source_missing`). The helper validates the
+request strictly, requires the parent to already exist and be
+writable/searchable by the route account, creates the directory under
+`expected_parent` using a directory file descriptor, uses `mkdir` mode `0755`
+masked by the route account umask, never creates parents recursively, and
+itself refuses any existing target (file, directory or symlink) with
+`data_source_changed`. Missing, non-directory or unwritable parents,
+canonical-parent mismatch, a protected canonical candidate
+(`data_source_protected`), mkdir failure and missing capabilities fail closed
+with the existing data-source error codes (`data_source_missing`,
+`data_source_not_directory`, `data_source_changed`, `data_source_unavailable`,
+`data_source_protected`, `data_capability_missing`, `route_required`). This
+creation path requires helper/manifest capability `data_source_create_v1` and
+operation `DATA_CREATE_SOURCE`; old deployed helpers, manifests and mux peers
+remain parseable but approval of a missing path fails closed with
+`data_capability_missing` or an unsupported capability error and requires
+redeploy. Deploy the gateway before bundle revision 4 because an old gateway
+rejects the unknown manifest key or operation fail-closed. The final source
+directory may be owned by another user and accessed through group/other
+permissions or ACLs (workspace owner-only restrictions do not apply). Intermediate ancestors may
 be owned by other users, have any permissions (including non-setgid
 group-writable or world-writable modes) and may be symlinks; approval
 canonicalizes symlinked roots and ancestors before storing the plan. Only the
@@ -2501,7 +2544,8 @@ private jobs may retain their original mounts until they end or an operator
 explicitly cancels them, and access to an existing mount is not a new grant.
 No automatic remount, chmod, data deletion or container restart happens; a
 source that disappears or changes identity causes a clear startup failure and
-is never auto-created. Mount selections cannot be changed in a running container;
+is never auto-created or repaired by runtime activation or startup. Mount
+selections cannot be changed in a running container;
 request a new job/container only with the intended authorization rather than
 stopping a running simulation to add a mount. Detach/reattach to the same
 running container preserves frozen mounts; recreating a container is a new
@@ -2880,9 +2924,9 @@ Error mapping for new interfaces:
 | Submission rate state is unavailable/corrupt, or inspection/draft rate state is unavailable | 503 `rate_state_unavailable` (submission admission) or 503 `rate_limit_unavailable` (inspection/draft/test); fail closed without partial state; repair the pool rate state before retrying. |
 | Scheduler submit outcome is lost/ambiguous | 503 with audit code `submission_uncertain` and record `uncertainty_code = submit_uncertain`; charge retained for reconciliation, never automatically retried; use `target-open` to reconcile or admin `job-release` only when confirmed absent. |
 | Alias on a denied surface or job route without matching explicit job id | 403 `operation_denied` for an authorized alias; 404 `not_found` for unknown/ungranted aliases; never falls back to direct target access. |
-| Data directory source/destination or shared selection conflict | 422 `data_source_protected`/`data_source_invalid`/`data_source_missing`/`data_source_not_directory`/`data_source_changed`/`data_source_unavailable`/`rate_limited` (pending cap); 409 `mount_path_conflict`/`shared_data_access_conflict`/`data_grant_revoked`/`request_state_conflict`/`route_required`; 403 `data_access_denied`; 404 `data_not_found` (identical for foreign/unknown); 400 `invalid_regex`/`invalid_cursor`; 504 `data_activation_timeout`; 409 `data_capability_missing`; 503 `state_corrupt`. No path/grant existence leakage; never fall back to raw mounts or implicit selection. |
+| Data directory source/destination, approval missing-source creation or shared selection conflict | 422 `data_source_protected`/`data_source_invalid`/`data_source_missing`/`data_source_not_directory`/`data_source_changed`/`data_source_unavailable`/`rate_limited` (pending cap); 409 `mount_path_conflict`/`shared_data_access_conflict`/`data_grant_revoked`/`request_state_conflict`/`route_required`; 403 `data_access_denied`; 404 `data_not_found` (identical for foreign/unknown); 400 `invalid_regex`/`invalid_cursor`; 504 `data_activation_timeout`; 409 `data_capability_missing`; 503 `state_corrupt`. Approval of a missing source creates one directory via `DATA_CREATE_SOURCE` only when the parent exists and is writable/searchable and the canonical candidate passes protected-path validation; only paths reported missing by `DATA_PROBE` are created, an existing directory follows existing-source approval, an existing file returns `data_source_not_directory`, a dangling symlink returns `data_source_missing`, and `DATA_CREATE_SOURCE` itself refuses any existing target with `data_source_changed`; invalid parents, canonical-parent mismatch, mkdir failure, protected candidates and missing `data_source_create_v1` fail closed with these existing codes. Approval validates destination/mount selection and request state before calling `DATA_CREATE_SOURCE`, so deterministic approval rejection leaves the target filesystem unchanged; same-request decisions are serialized in the gateway. No path/grant existence leakage; never fall back to raw mounts or implicit selection. |
 | Headless artifact/log retrieval conditions | 404 `not_found` (unknown/foreign/admin non-owner headless), 400 `invalid_request` (non-headless/shared/non-private, traversal/absolute/control/wrong type), 409 `incomplete_binding`, 409 `job_not_started` (artifact non-terminal or paged/slurm-pending logs envelope), 409 `job_expired` (terminal owned record missing cluster state/settings/plan; paging logs envelope), 503 `job_unavailable` (route closed, helper unavailable/timeout/malformed/transport, unreadable/unsafe/corrupt helper state/settings/plan/mount root) or 503 `state_corrupt` (corrupt persisted data plan in record), 409 `unsupported_capability` (missing deployed `job_artifacts_v1` or old helper `unknown_field`/`unsupported_operation`; paging logs envelope post-dispatch), 409 `mount_not_selected`, 403 `data_access_denied` (shared workspace shared-use absent/revoked or data denied), `data_grant_revoked`/`data_not_found`/`data_source_changed`/`shared_data_access_conflict`, 400 `symlink_rejected`, 404 `artifact_not_found`, 409 `artifact_changed`, 400 `invalid_cursor`. Legacy log tail keeps its existing codes and requires no `job_artifacts_v1`. List scan/depth caps and offset >= size are HTTP 200 success envelopes with `truncated=true`/empty EOF page. |
-| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans; helpers without `data_mounts_v1` fail closed on nonempty data selections with `data_capability_missing`/unsupported capability. Helpers without `job_artifacts_v1` reject artifact and log-paging requests with `unsupported_capability` (legacy logs stay functional). |
+| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans; helpers without `data_mounts_v1` fail closed on nonempty data selections with `data_capability_missing`/unsupported capability. Helpers without `data_source_create_v1` reject `DATA_CREATE_SOURCE` and fail approval of a missing source closed with `data_capability_missing`/unsupported capability (existing-source approvals and runtime paths keep working). Helpers without `job_artifacts_v1` reject artifact and log-paging requests with `unsupported_capability` (legacy logs stay functional). |
 
 ### 7.4 `computeMCP-slurm` read-only shim
 
@@ -3194,7 +3238,7 @@ a denied managed request.
   rejected; TEST_ONLY is never downgraded to submit. The remote mux helper
   executes only the fixed sibling operations helper, never a shell or generic
   exec.
-- The bundle ships and validates `bundle-manifest.json` (bundle revision 3,
+- The bundle ships and validates `bundle-manifest.json` (bundle revision 4,
   helper protocol 1, renderer `computemcp-slurm-renderer-v2`, parser version
   `computemcp-slurm-ops-parser-v5`, `parser_versions` for
   `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
@@ -3202,7 +3246,10 @@ a denied managed request.
   `sbatch-delimited-v1`, declared file list, and additive capability booleans
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`). Helper
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+  `data_source_create_v1`). The manifest operation list includes
+  `DATA_CREATE_SOURCE` at remote cost 0 for pending-request approval of a
+  missing single-level source. Helper
   artifact list/read records use parser versions
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
@@ -3361,8 +3408,13 @@ data transfers, snapshots or UNIX permission grants. The gateway and typed
 helper reject `/`, protected credential/control paths, computeMCP
 state/bundle/image/writable/identity storage, protected container destinations
 and managed homes/workspaces; approval uses `DATA_PROBE` over an existing
-authenticated route without shell interpolation, never creates or chmods
-sources and requires an already-open route (no silent 2FA acquisition). The
+authenticated route without shell interpolation and requires an already-open
+route (no silent 2FA acquisition). Only admin approval of a pending data
+request whose source is missing creates that single-level directory through
+typed `DATA_CREATE_SOURCE` after canonical-parent and protected-path
+validation; probe, proactive `data-grant`, repeat-approval retries, activation,
+startup and runtime gates never create or repair missing sources, and
+computeMCP never chmods or chowns sources. The
 compute-node gate revalidates source directories and canonical plan paths,
 writes a bounded one-use activation request and starts no container or user
 command until the gateway answers through typed `DATA_ACTIVATE` with a decision bound to job ID,
@@ -3489,13 +3541,16 @@ Rollout sequence:
 8. Deployment identities include `container.host_home` and target
    `clean_home`; rotating either requires replacing an active shared job, and
    prior frozen identities without those fields fail closed for shared reuse.
-9. For headless artifact and full-log retrieval, upgrade the gateway first and
-   then deploy bundle revision 3 with `job_artifacts_v1`; an old gateway
-   rejects the unknown manifest key fail-closed and reports the helper
-   unavailable, while a new gateway against an old deployed manifest returns
-   409 `unsupported_capability` for artifacts and paged logs and keeps legacy
-   logs, `OBSERVE` and `SUBMIT` working. The changed bundle content digest
-   triggers redeploy on the next connect.
+9. For headless artifact and full-log retrieval, or pending-request approval of
+   a missing source, upgrade the gateway first and then deploy bundle revision
+   4 with `job_artifacts_v1` and `data_source_create_v1`; an old gateway
+   rejects the unknown manifest key or `DATA_CREATE_SOURCE` operation
+   fail-closed and reports the helper unavailable, while a new gateway against
+   an old deployed manifest returns 409 `unsupported_capability` for artifacts
+   and paged logs, fails missing-source approval closed with
+   `data_capability_missing`/unsupported capability, and keeps legacy logs,
+   `OBSERVE`, `SUBMIT` and existing-source approvals working. The changed
+   bundle content digest triggers redeploy on the next connect.
 
 Rejected and unsupported forms:
 
@@ -3527,12 +3582,14 @@ Rejected and unsupported forms:
   `source_identity`/`source_identity_verified`, `build_setup_digest`,
   `build_helper_revision` and `build-revision`; mixed/partial build settings
   fail closed; helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2`, bundle revision 3 and capability
-  `job_artifacts_v1` are current. A deployed revision-2 manifest with
-  `job_artifacts_v1` absent remains accepted, but artifact and log-paging
-  retrieval fail closed with 409 `unsupported_capability`; legacy logs,
-  `OBSERVE` and `SUBMIT` remain functional. A new bundle on an old gateway
-  fails closed on the unknown manifest key; deploy gateway-first.
+  `computemcp-slurm-renderer-v2`, bundle revision 4 and capabilities
+  `job_artifacts_v1` and `data_source_create_v1` are current. An older deployed
+  manifest remains accepted for existing operations, but artifact and
+  log-paging retrieval without `job_artifacts_v1` and missing-source approval
+  without `data_source_create_v1` fail closed with 409 `unsupported_capability`
+  or `data_capability_missing`; legacy logs, `OBSERVE`, `SUBMIT` and
+  existing-source approvals remain functional. A new bundle on an old gateway
+  fails closed on the unknown manifest key or operation; deploy gateway-first.
 - Target-level `idle_stop` is inherited by environment targets only. The
   declaring target keeps its default container out of the idle watcher.
 - Managed-stage validation applies to all queue stages: prohibited options,
@@ -3551,8 +3608,12 @@ frozen `data_handles`/`data_mounts`/`data_audience`/`data_plan_digest`/
 `data_attached_clients`/`data_activated_at`; schema 3/4/5 records remain
 readable with empty data. Older gateway readers reject schema-6 records fail
 closed, and helpers without `data_mounts_v1` reject nonempty mount payloads
-and unknown `DATA_PROBE`/`DATA_ACTIVATE` operations; the gateway sends data
-fields only after manifest/capability negotiation. Upgrading requires deploying
+and unknown `DATA_PROBE`/`DATA_ACTIVATE` operations, while helpers without
+`data_source_create_v1` reject unknown `DATA_CREATE_SOURCE`; the gateway sends
+data fields and operations only after manifest/capability negotiation and
+approval of a missing source fails closed with
+`data_capability_missing`/unsupported capability without that capability.
+Upgrading requires deploying
 a data-capable helper before submitting nonempty selections; drain schema-6
 jobs before downgrading, and keep `<state-root>/data/` intact across
 restart/reload. Persisted grants survive restart but client removal tombstones
@@ -3623,9 +3684,10 @@ Operator-only site checklist, separate from automated tests:
   interactive PTY traffic alongside inspect, test, submit, observe, attach/
   detach and cancel under `MaxSessions=1`, and confirm slow lifecycle operations
   complete under a propagated typed-operation `timeout_s` instead of the fixed
-  15 s non-INSPECT cutoff. Confirm `DATA_PROBE` and `DATA_ACTIVATE` dispatch
-  over both direct and mux transports and that old helpers fail closed on
-  `data_mounts_v1` payloads.
+  15 s non-INSPECT cutoff. Confirm `DATA_PROBE`, `DATA_CREATE_SOURCE` and
+  `DATA_ACTIVATE` dispatch over both direct and mux transports and that old
+  helpers fail closed on `data_mounts_v1` payloads and missing-source approval
+  without `data_source_create_v1`.
 - Verify data-directory mounts on real site storage: source paths canonical,
   readable and searchable (`rw` additionally writable, `ro` accepting readable
   non-writable directories); final directories owned by other users/groups and
@@ -3638,7 +3700,9 @@ Operator-only site checklist, separate from automated tests:
   home/cwd/hostfs/bind environment mounts. Confirm the compute-node gate
   blocks startup after revocation/pre-activation, times out within
   `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` without creating user markers, consumes
-  decisions once, and never auto-creates a missing source. Confirm shared
+  decisions once, and never auto-creates or repairs a missing source (only
+  pending-request approval may create the single missing directory through
+  `DATA_CREATE_SOURCE`). Confirm shared
   audience/selection/reuse/jobless attach checks and revocation session
   closure/affected job reports match the documented semantics, and document
   the mutable-storage threat boundary (`ro` is mount-level only; no dataset
@@ -3750,8 +3814,8 @@ Operator-only site checklist, separate from automated tests:
   transport; unset route cluster or null record cluster allowed), deployed
   `bundle-manifest.json` `environment_support`, `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
-  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1` and
-  `job_artifacts_v1`, `renderer_revision`/`inspect_kinds` equality and parser-version matching
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
+  `job_artifacts_v1` and `data_source_create_v1`, `renderer_revision`/`inspect_kinds` equality and parser-version matching
   (plus helper `--capabilities` as an operator diagnostic) with parser
   v5/`0x1F` and capability checks, accounting `--clusters`/`--local` and
   `Cluster` field checks, manifest v2 verification, mutable-tag
@@ -3832,8 +3896,9 @@ Failure modes and unsupported cases:
   contain `|` cannot use the affected accounting queries.
 - Missing route, missing helper, protocol-incompatible helper, missing
   capability (`environment_support`, `job_name_binding_v1`,
-  `build_manifest_v2`, `job_artifacts_v1`, `data_mounts_v1`),
-  unsupported site feature or renderer mismatch: explicit
+  `build_manifest_v2`, `job_artifacts_v1`, `data_mounts_v1`,
+  `data_source_create_v1`), unsupported site feature or renderer mismatch:
+  explicit
   unavailable or unsupported result; operator action required; never fall back
   to alternate submission, numeric cancellation, an old attach stage or a second
   login. Helpers without `job_name_binding_v1` refuse managed known-ID

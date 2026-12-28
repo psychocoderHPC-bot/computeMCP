@@ -60,6 +60,7 @@ TYPED_OPERATIONS = frozenset(
         "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
+        "DATA_CREATE_SOURCE",
     )
 )
 RELAY_STREAM_KIND = "relay"

@@ -345,9 +345,10 @@ build-stage setup digest, the build helper revision and `build-revision`.
   closed. Manifests require version 2. The helper and bundle advertise the
   additive capability
   `build_manifest_v2: true` while keeping helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2` and current `bundle_revision = 3` (revision 3
-  adds the additive `job_artifacts_v1` retrieval capability; deployed revision
-  2 manifests remain accepted).
+  `computemcp-slurm-renderer-v2` and current `bundle_revision = 4` (revision 3
+  added the additive `job_artifacts_v1` retrieval capability and revision 4
+  adds `data_source_create_v1`; older deployed revision 2/3 manifests remain
+  accepted, with missing capabilities failing closed for their operations).
 - **Publication and retention:** fakeroot and clean artifacts stage under a
   hidden same-filesystem directory
   `<environment-dir>/images/.staging-<generation>.XXXXXX`, fsync key files,
@@ -852,10 +853,13 @@ examples.
   ignoring locks. Older job readers reject schema 4 records; drain or finish
   affected records before downgrade. Preset support requires no helper, mux or
   bundle protocol change: helper protocol 1, mux version 3 with minimum
-  protocol 3, bundle revision 3 and renderer
-  `computemcp-slurm-renderer-v2` remain current. Revision 3 adds only the
-  additive `job_artifacts_v1` capability for headless artifact/log-paging
-  retrieval.
+  protocol 3, bundle revision 4 and renderer
+  `computemcp-slurm-renderer-v2` remain current. Revision 3 added the additive
+  `job_artifacts_v1` capability for headless artifact/log-paging retrieval and
+  revision 4 adds `data_source_create_v1` and `DATA_CREATE_SOURCE` for
+  pending-request approval of a missing single-level source; deploy the gateway
+  before bundle revision 4 because an old gateway rejects the unknown manifest
+  key or operation fail-closed.
 
 ## 4. Discovery stubs and scheduler test policy
 
@@ -1520,8 +1524,8 @@ change the allocation charge.
   `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4` and
   `sbatch-delimited-v1`, plus the additive capabilities `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
-  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1` and
-  `job_artifacts_v1`. Artifact list/read records use parser versions
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
+  `job_artifacts_v1` and `data_source_create_v1`. Artifact list/read records use parser versions
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
   `computemcp-slurm-logs-v1`.
@@ -2066,16 +2070,40 @@ under `<state-root>/data/` and job selection is always an explicit per-job
 `data_mounts_v1` (also in helper `--capabilities` and manifest/gateway
 negotiation) and the typed helper operations `DATA_PROBE` (route-node
 directory observation without shell interpolation) and `DATA_ACTIVATE`
-(one-use activation decision file write). Older helpers without the
-capability reject data payloads/operations and fail closed; the gateway sends
-data fields only after capability negotiation. Headless artifact/log-paging
+(one-use activation decision file write). `DATA_PROBE` remains read-only and
+its missing-directory records include `parent_canonical_path`, `parent_exists`,
+`parent_is_directory` and `parent_writable` on the route. Bundle revision 4
+adds capability `data_source_create_v1` and typed operation
+`DATA_CREATE_SOURCE` (remote cost 0): only admin approval of a pending data
+request whose source directory is missing creates that single-level directory
+on the target over the already-open route as the route account, after
+pre-validating the canonical parent-derived candidate against protected paths,
+then re-probes and approves normally. Approval validates destination/mount
+selection and request state before calling `DATA_CREATE_SOURCE`, so
+deterministic approval rejection (for example protected mount-at or
+label/identity/bind conflict) leaves the target filesystem unchanged, and
+same-request decisions are serialized in the gateway. The parent must already
+exist and be writable/searchable; creation is `mkdir` mode `0755` masked by
+umask with no recursive parents. Only a path reported missing by `DATA_PROBE`
+is created: an existing directory (including a symlink resolving to one)
+follows normal existing-source approval, an existing file or other
+non-directory returns `data_source_not_directory`, and a dangling symlink is
+never created (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any
+existing target (file, directory or symlink) with `data_source_changed`.
+Proactive `data-grant`, repeat-approval retries, probe,
+activation, compute-node/container startup and the data gate never create or
+repair missing sources. Older helpers without the capabilities reject data
+payloads/operations and fail closed; the gateway sends data fields and
+operations only after capability negotiation, and approval of a missing source
+fails closed with `data_capability_missing`/unsupported capability without
+`data_source_create_v1`. Bundle revision 4 advertises `job_artifacts_v1` and
+`data_source_create_v1` in addition to `data_mounts_v1`; deploy the gateway
+first because an old gateway rejects the unknown manifest key or operation
+fail-closed. Headless artifact/log-paging
 retrieval of a data handle reuses the recorded plan: the gateway requires a
 valid recorded `data_plan_digest`, sends it to the helper, rechecks current
 grants before and after the helper result and discards output on revocation or
 source change; a shared workspace rechecks current shared-use before and after.
-Bundle revision 3 advertises `job_artifacts_v1` in addition to
-`data_mounts_v1`; deploy the gateway first so an old gateway does not reject
-the unknown manifest key.
 
 The gatewayctl additions are the eight `data-*` commands (`data-requests`,
 `data-request`, `data-approve`, `data-request-cancel`, `data-deny`,
@@ -2223,14 +2251,18 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   record cluster; known-ID accounting uses exact `-j` user/cluster with no
   lookback. Build generation requires `build_manifest_v2`; mixed/partial build
   settings fail closed, and helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2`, bundle revision 3 and additive capability
-  `job_artifacts_v1` are current. Headless artifact/log-paging retrieval
-  requires `job_artifacts_v1` (plus headless/workspace and data-mount
-  capabilities as applicable), a live target route and a terminal private
-  headless record; an old deployed manifest returns `unsupported_capability`
-  while legacy logs work, and a new bundle deployed to an old gateway fails
-  closed on the unknown manifest key (deploy gateway first). Legacy log tails
-  keep their 32 KiB output/codes and require no `job_artifacts_v1`.
+  `computemcp-slurm-renderer-v2`, bundle revision 4 and additive capabilities
+  `job_artifacts_v1` and `data_source_create_v1` are current. Headless
+  artifact/log-paging retrieval requires `job_artifacts_v1` (plus
+  headless/workspace and data-mount capabilities as applicable), a live target
+  route and a terminal private headless record; an old deployed manifest
+  returns `unsupported_capability` while legacy logs work, and a new bundle
+  deployed to an old gateway fails closed on the unknown manifest key or
+  operation (deploy gateway first). Legacy log tails keep their 32 KiB
+  output/codes and require no `job_artifacts_v1`. Missing-source approval
+  requires `data_source_create_v1` and fails closed with
+  `data_capability_missing`/unsupported capability on an old deployed manifest
+  while existing-source approvals keep working.
 - Target-level `idle_stop` is inherited by environment targets only; the
   declaring target keeps its default container out of the idle watcher.
 - Managed-stage validation (prohibited stage options such as `export` or
@@ -2370,7 +2402,23 @@ another user and accessed through group/other permissions or ACLs; intermediate
 ancestors may have any ownership, permissions and symlinks, with mutable
 shared-storage path replacement accepted as a residual risk. An `rw`
 approval additionally requires actual write access on the final source
-directory, while `ro` accepts readable non-writable directories. Protected container
+directory, while `ro` accepts readable non-writable directories. Pending-request
+approval is the only path that may create a missing single-level source
+directory: it validates destination/mount selection and request state before
+calling `DATA_CREATE_SOURCE`, pre-validates the canonical parent-derived
+candidate against protected paths, requires the parent to exist and be
+writable/searchable, then creates the directory via `DATA_CREATE_SOURCE` under
+the canonical expected parent as the route account (mode `0755` masked by
+umask, no recursive parents). Only a path reported missing by `DATA_PROBE` is
+created: an existing directory (including a symlink resolving to one) follows
+normal existing-source approval, an existing file or other non-directory
+returns `data_source_not_directory`, and a dangling symlink is never created
+(`data_source_missing`); `DATA_CREATE_SOURCE` itself refuses any existing
+target (file, directory or symlink) with `data_source_changed`. Deterministic
+approval rejection leaves the target filesystem unchanged and same-request
+decisions are serialized in the gateway. Proactive grants, repeat
+approvals, `DATA_PROBE`, activation and runtime startup never create or repair
+missing sources. Protected container
 destinations include `/computemcp`, `/computemcp/workspace`,
 `/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
 `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,
@@ -2432,8 +2480,8 @@ data contents or credentials.
 | Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v5`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
 | Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields) and schema 6 (explicit data mounts/shared attach ledger); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 3/4/5 records remain readable with empty data, and old readers reject newer schema versions including schema 6 fail closed |
-| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/expired/cross-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capability `data_mounts_v1`; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
-| Headless artifact and log retrieval | Tools `computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and paged `computeMCP_job_logs`; routes `GET /v1/jobs/{job_id}/artifacts`, `/artifacts/read` and extended `/logs`; recorded `workspace` or `data_[A-Za-z0-9_-]{16,64}` mount only; relative POSIX paths <= 1024 UTF-8 bytes, components <= 255 bytes; list limit 1..100 default 50, streaming scan cap 5000 examined entries (including skipped entries), depth cap 8, canonical base64url cursor <= 4096 chars; read page 1..65536 default 65536; log paging offset >= 0 raw bytes, limit 4..32768 default 32768, bounded ANSI CSI 1024 bytes (`limit + 1024` raw page only for a CSI starting at the page offset); page text <= 65536 chars; helper response 256 KiB, gateway 262144 bytes; `sha256`/`artifact_version` 64 lowercase hex; atomic local download temp+replace with symlink/directory refusal and no partial output; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup; owner-only headless logs and artifacts (no admin bypass), non-headless logs unchanged; bundle revision 3 capability `job_artifacts_v1`, gateway-first deploy |
+| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/expired/cross-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capabilities `data_mounts_v1` and `data_source_create_v1`; only pending-request approval creates a missing single-level source via `DATA_CREATE_SOURCE` (parent must exist and be writable, canonical candidate protected-checked, `0755` masked by umask; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` refuses any existing target with `data_source_changed`; approval validates destination/mount selection and request state before creating and same-request decisions are serialized in the gateway); probe, activation and runtime startup never create or repair missing sources; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
+| Headless artifact and log retrieval | Tools `computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and paged `computeMCP_job_logs`; routes `GET /v1/jobs/{job_id}/artifacts`, `/artifacts/read` and extended `/logs`; recorded `workspace` or `data_[A-Za-z0-9_-]{16,64}` mount only; relative POSIX paths <= 1024 UTF-8 bytes, components <= 255 bytes; list limit 1..100 default 50, streaming scan cap 5000 examined entries (including skipped entries), depth cap 8, canonical base64url cursor <= 4096 chars; read page 1..65536 default 65536; log paging offset >= 0 raw bytes, limit 4..32768 default 32768, bounded ANSI CSI 1024 bytes (`limit + 1024` raw page only for a CSI starting at the page offset); page text <= 65536 chars; helper response 256 KiB, gateway 262144 bytes; `sha256`/`artifact_version` 64 lowercase hex; atomic local download temp+replace with symlink/directory refusal and no partial output; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup; owner-only headless logs and artifacts (no admin bypass), non-headless logs unchanged; bundle revision 4 capability `job_artifacts_v1`, gateway-first deploy |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
 
 ## 12. Rollback
@@ -2479,11 +2527,15 @@ back it up with the state root and keep historical requests separate from
 active/revoked grants. Upgrading requires a bundle helper advertising
 `data_mounts_v1`; freeze nonempty data submissions and drain schema-6 data jobs
 before downgrading to a gateway/helper that cannot read schema 6 or accept
-`DATA_PROBE`/`DATA_ACTIVATE` (older helpers fail closed). Headless artifact and
-log-paging retrieval requires bundle revision 3 capability `job_artifacts_v1`;
+`DATA_PROBE`/`DATA_ACTIVATE`/`DATA_CREATE_SOURCE` (older helpers fail closed).
+Freeze missing-source approvals before downgrading to a helper without
+`data_source_create_v1` (they fail closed with `data_capability_missing` or an
+unsupported capability error). Headless artifact and
+log-paging retrieval requires bundle revision 4 capability `job_artifacts_v1`;
 deploy the gateway before the bundle, freeze retrieval before downgrading the
-gateway (an old gateway rejects the new manifest key fail-closed), and keep
-legacy log tails working without the capability. Retrieval reads current live
+gateway (an old gateway rejects the new manifest key or `DATA_CREATE_SOURCE`
+operation fail-closed), and keep legacy log tails and existing-source approvals
+working without the capability. Retrieval reads current live
 bytes with no snapshot/TTL/gateway copy and never deletes workspace, data or
 job state. Revocation/release
 never deletes underlying data and requires explicit operator cancellation when
@@ -2519,12 +2571,16 @@ Operator-only site validation, separate from repository tests:
   roots and non-writable `rw` sources rejected; destination protected paths/managed homes/workspace
   collisions rejected; real Docker/Apptainer read-only enforcement and output
   persistence with spaces in paths; activation gate denial/expiry/revocation
-  before startup and one-use decision consumption; no automatic source
-  creation or remount/restart; shared audience/exact-reuse/jobless attach
-  checks and session closure on revocation; and document the mutable-storage
-  threat boundary and single-node container launch scope. Helper capability
-  `data_mounts_v1` must be advertised by the deployed manifest and both
-  direct and mux transports must dispatch `DATA_PROBE`/`DATA_ACTIVATE`.
+  before startup and one-use decision consumption; no automatic runtime source
+  creation or remount/restart (only pending-request approval creates a missing
+  single-level source via `DATA_CREATE_SOURCE` when the parent exists and is
+  writable and the canonical candidate passes protected validation); shared
+  audience/exact-reuse/jobless attach checks and session closure on revocation;
+  and document the mutable-storage threat boundary and single-node container
+  launch scope. Helper capabilities `data_mounts_v1` and
+  `data_source_create_v1` must be advertised by the deployed manifest and both
+  direct and mux transports must dispatch `DATA_PROBE`, `DATA_CREATE_SOURCE`
+  and `DATA_ACTIVATE`.
 - Verify Apptainer 1.x, fakeroot path, UID/GID mapping, prepared clean SIF
   content and its SHA-256, per-client home ownership/permissions and shared
   home isolation. Confirm `container_user` exists with the expected home,
@@ -2571,8 +2627,8 @@ Operator-only site validation, separate from repository tests:
   (and helper `--capabilities` as an operator diagnostic) for
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`,
-  `bundle_revision` 3, `parser_version`/
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+  `data_source_create_v1`, `bundle_revision` 4, `parser_version`/
   `parser_versions` (v5 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
   protected settings and manifest v2 verification, clean SIF/account
   verification, generation and writable locks, and that a second concurrent

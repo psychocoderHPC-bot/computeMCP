@@ -1353,11 +1353,33 @@ request), optional `--path`, `--mount-at`, `--label`, `--reason`;
 `--read-only`/`--read-write`; `data-request-cancel`/`data-deny`/`data-revoke`
 accept an exact ID and optional `--reason` (no regex or bulk mutation).
 `--path` without `--mount-at` on approval makes the corrected source path the
-destination; approval never creates missing sources or changes host
-permissions. Pending listings print a suggested `data-approve ID` command.
-There are no new TOML keys for data grants: grants and requests live in the
-gateway state root under `<state-root>/data/`, and helper capability
-`data_mounts_v1` gates application.
+destination. When the approved source directory is missing, approval validates
+destination/mount selection and request state before calling
+`DATA_CREATE_SOURCE`, so deterministic approval rejection (for example
+protected mount-at or label/identity/bind conflict) leaves the target
+filesystem unchanged; same-request decisions are serialized in the gateway.
+Pending-request approval creates that single-level directory on the target over
+the already-open route as the route account through `DATA_CREATE_SOURCE` only
+for a path reported missing by `DATA_PROBE`, after pre-validating the canonical
+parent-derived candidate against protected paths, then re-probes and approves
+normally; the parent must already exist and be writable/searchable, creation is
+`mkdir` mode `0755` masked by umask with no recursive parents, an existing
+directory (including a symlink resolving to one) follows normal existing-source
+approval, an existing file or other non-directory returns
+`data_source_not_directory`, and a dangling symlink is never created
+(`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any existing
+target (file, directory or symlink) with `data_source_changed`.
+Approval never changes host permissions and never creates for proactive
+`data-grant`, repeat-approval retries, probe, activation or runtime startup.
+Missing-source approval requires helper capability `data_source_create_v1`;
+old helpers fail closed with `data_capability_missing` or an unsupported
+capability error and require redeploy. Pending listings print a suggested
+`data-approve ID` command. There are no new TOML keys for data grants: grants
+and requests live in the gateway state root under `<state-root>/data/`, and
+helper capabilities `data_mounts_v1` and `data_source_create_v1` gate
+application. Deploy the gateway before bundle revision 4 because an old
+gateway rejects the unknown `data_source_create_v1` manifest key or
+`DATA_CREATE_SOURCE` operation fail-closed.
 
 `target-connect` and `target-open` accept:
 
@@ -1636,9 +1658,26 @@ operator environment variables: when the deployed helper advertises capability
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, range 1..3600 s) in the
 job settings; the helper validates and rejects invalid values. The typed
 helper operation `DATA_PROBE` observes a directory on the route node without
-shell interpolation, and `DATA_ACTIVATE` writes the one-use activation decision
-file (`data-activation-decision.json`, mode 0600) into the protected job state
-directory. Typed `OBSERVE` with `include_data_activation=true` returns the well-formed
+shell interpolation and remains read-only; its missing-directory records add
+`parent_canonical_path`, `parent_exists`, `parent_is_directory` and
+`parent_writable` on the route. `DATA_CREATE_SOURCE` creates one missing
+single-level source directory for pending data-request approval under the
+canonical `expected_parent` as the route account and only after the gateway
+pre-validates the canonical candidate against protected paths. Only a path
+reported missing by `DATA_PROBE` is created; an existing directory (including a
+symlink resolving to one) follows normal existing-source approval, an existing
+file or other non-directory returns `data_source_not_directory`, and a dangling
+symlink is never created (`data_source_missing`). The operation itself refuses
+any existing target (file, directory or symlink) with `data_source_changed`; it
+fails closed on missing/non-directory/unwritable parents, canonical-parent
+mismatch, protected candidates, mkdir failure or missing
+`data_source_create_v1`. Approval validates destination/mount selection and
+request state before calling `DATA_CREATE_SOURCE`, so deterministic approval
+rejection (for example protected mount-at or label/identity/bind conflict)
+leaves the target filesystem unchanged; same-request decisions are serialized
+in the gateway. `DATA_ACTIVATE` writes the one-use activation
+decision file (`data-activation-decision.json`, mode 0600) into the protected
+job state directory. Typed `OBSERVE` with `include_data_activation=true` returns the well-formed
 compute-node `data_activation_request` object when present and omits/flags a
 malformed request fail closed. The compute-node batch script exports the
 validated plan path as `COMPUTEMCP_DATA_PLAN_FILE` to the runtime dispatcher. Older helpers reject
@@ -1946,8 +1985,11 @@ Managed helper consolidation adds parser version
 `squeue-delimited-v4`, `sacct-delimited-v3` and `sinfo-delimited-v2`), and
 capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1` (alongside
-`environment_support`); bundle revision is 3. Headless artifact list/read
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+`data_source_create_v1` (alongside `environment_support`); bundle revision is
+4. Deploy the gateway before bundle revision 4 because an old gateway rejects
+the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed.
+Headless artifact list/read
 records use `computemcp-slurm-artifact-list-v1` and
 `computemcp-slurm-artifact-read-v1`, and paged logs keep
 `computemcp-slurm-logs-v1`. Headless retrieval reads current live bytes with

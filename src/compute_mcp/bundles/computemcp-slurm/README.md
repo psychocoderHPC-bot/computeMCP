@@ -267,10 +267,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   keep the 15 s default.  The additive manifest/`--capabilities` fields
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1` advertise
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
+  `data_source_create_v1` advertise
   optional helper behavior, and `inspect_kinds` lists the exact advertised
   inspection kinds;
-  `bundle_revision` is `3`, while `helper_protocol` and
+  `bundle_revision` is `4`, while `helper_protocol` and
   `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
@@ -280,7 +281,12 @@ without running any scheduler command. `--version`, `--capabilities` and
   or mismatched instead of falling back; an explicit `inspect_kinds` list is
   authoritative (generic `INSPECT` never widens it and an empty list fails
   closed); `--capabilities` is an operator diagnostic, not a gateway runtime
-  probe.  Test-policy association selection uses the explicit `@site-default`
+  probe.  Deploy the gateway before bundle revision 4 because an old gateway
+  rejects the unknown manifest key or `DATA_CREATE_SOURCE` operation
+  fail-closed; a new gateway reading an old deployed manifest treats
+  `data_source_create_v1` as false and fails missing-source approval closed
+  with `data_capability_missing`/unsupported capability while existing-source
+  approvals keep working.  Test-policy association selection uses the explicit `@site-default`
   sentinel only for a site-default dimension (concrete names never widen;
   sentinels are skipped in draft candidate expansion); drafts label
   client-proposed associations provisional and block export/install until an
@@ -366,9 +372,26 @@ selected data root with the bounds and path safety described above.
 
 ## Data-directory mounts and activation gate
 
-The bundle advertises the `data_mounts_v1` capability. A managed Slurm job
+The bundle advertises the `data_mounts_v1` and `data_source_create_v1`
+capabilities. A managed Slurm job
 submitted with a nonempty `data_handles` selection carries a validated mount
-plan in the `SUBMIT` `data_mounts` field. The provisioning helper writes
+plan in the `SUBMIT` `data_mounts` field. `DATA_PROBE` remains read-only and
+missing-directory records include `parent_canonical_path`, `parent_exists`,
+`parent_is_directory` and `parent_writable` on the route. The typed
+`DATA_CREATE_SOURCE` operation (manifest operation list remote cost 0) accepts
+`target_path` and `expected_parent` with strict validation and creates one
+missing single-level source directory under the canonical `expected_parent`
+for pending-request approval only; it requires the parent to already exist and
+be writable/searchable, never creates parents recursively, and itself refuses
+any existing target (file, directory or symlink) with `data_source_changed`.
+Approval creates only a path reported missing by `DATA_PROBE`; an existing
+directory (including a symlink resolving to one) follows normal
+existing-source approval, an existing file or other non-directory returns
+`data_source_not_directory`, and a dangling symlink is never created
+(`data_source_missing`). Approval validates destination/mount selection and
+request state before calling `DATA_CREATE_SOURCE`, so deterministic approval
+rejection leaves the target filesystem unchanged; same-request decisions are
+serialized in the gateway. The provisioning helper writes
 `<job_state_dir>/data-plan.json` atomically at mode 0600 before `sbatch`;
 requests with no data selection have no plan file and keep the baseline
 startup path. For a data-enabled Docker interactive job with
@@ -430,7 +453,9 @@ before any container runtime or user command. An accepted decision is consumed
 atomically (rename + inode check + unlink) before continuing; the source
 directories are validated again immediately before the runtime starts. The
 gateway observes the request through `OBSERVE` and answers through the typed
-`DATA_ACTIVATE` helper operation.
+`DATA_ACTIVATE` helper operation. Pending-request approval of a missing source
+uses the typed `DATA_CREATE_SOURCE` helper operation over the same route when
+`data_source_create_v1` is advertised.
 
 **Source checks on the compute node.** After gateway approval canonicalizes
 a target root symlink and stores the canonical path, every source must exist,
@@ -444,8 +469,21 @@ non-writable directories. Intermediate ancestors may be owned by other users, ha
 permissions (including non-setgid group-writable or world-writable modes) and
 may be symlinks. The final source directory may be owned by another user and
 accessed through group/other permissions or ACLs; workspace owner-only
-restrictions do not apply to data sources. The helper never creates a missing
-source directory. This is a point-in-time check of mutable shared HPC storage:
+restrictions do not apply to data sources. Probe, activation and compute-node
+startup never create a missing source directory. Only explicit operator
+approval of a pending data request creates a missing single-level source
+directory through `DATA_CREATE_SOURCE` when the parent exists and is
+writable/searchable and the canonical parent-derived candidate passes
+protected-path validation; the helper itself refuses any existing target (file,
+directory or symlink) with `data_source_changed`, creates under the canonical
+`expected_parent` with mode `0755` masked by the route account umask and never
+creates parents recursively. Only a path reported missing by `DATA_PROBE` is
+created: an existing directory follows normal existing-source approval, an
+existing file returns `data_source_not_directory`, and a dangling symlink is
+never created (`data_source_missing`). This creation path requires capability
+`data_source_create_v1`; old helpers and manifests remain parseable but fail
+missing-source approval closed with `data_capability_missing`/unsupported
+capability. This is a point-in-time check of mutable shared HPC storage:
 path-component replacement or permission changes after validation are accepted
 residual risks, and paths remain mutable live directories, not snapshots.
 

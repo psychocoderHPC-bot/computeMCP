@@ -413,13 +413,17 @@ Headless private jobs and workspaces:
   workspace and data storage.
 - Capability reporting must include `headless_jobs_v1`,
   `target_workspace_v1`, `job_artifacts_v1` and (for data mounts)
-  `data_mounts_v1`; missing `job_artifacts_v1` fails artifact and log-paging
-  retrieval closed with 409 `unsupported_capability` while legacy logs work.
-  Bundle revision is 3; deploy the gateway before the bundle (an old gateway
-  rejects the unknown manifest key fail-closed). Old deployed manifests report
-  `job_artifacts_v1=false`; old helpers reject new fields with `unknown_field`,
-  mapped to `unsupported_capability` (HTTP 200 envelope for paged logs
-  post-dispatch). No silent fallback.
+  `data_mounts_v1` and `data_source_create_v1`; missing `job_artifacts_v1`
+  fails artifact and log-paging retrieval closed with 409
+  `unsupported_capability` while legacy logs work. Bundle revision is 4;
+  deploy the gateway before the bundle (an old gateway rejects the unknown
+  manifest key or `DATA_CREATE_SOURCE` operation fail-closed). Old deployed
+  manifests report `job_artifacts_v1=false` and `data_source_create_v1=false`;
+  old helpers reject new fields with `unknown_field`, mapped to
+  `unsupported_capability` (HTTP 200 envelope for paged logs post-dispatch),
+  and missing-source approval fails closed with
+  `data_capability_missing`/unsupported capability while existing-source
+  approvals work. No silent fallback.
 
 Offline target discovery and draft:
 
@@ -965,7 +969,11 @@ grant. `data_list` and `data_resolve` are lexical and never read the target
 filesystem, and `data_request` never probes it either. An unknown or ungranted
 path therefore returns `no_match`, which does not prove the directory is
 missing; a missing, non-directory or unreadable source is detected when the
-approval/proactive-grant probe or the job activation gate checks it. If the
+approval/proactive-grant probe or the job activation gate checks it. Pending
+request approval may create a missing single-level source directory through
+`DATA_CREATE_SOURCE` when its parent exists and is writable/searchable and the
+canonical candidate passes protected-path validation, while runtime startup
+still fails closed on a missing source. If the
 path is inside the job home or an available workspace mount, no data grant is
 needed.
 
@@ -1019,12 +1027,32 @@ go before the subcommand):
   (active by default; `--status all` includes revoked; filters as above).
 
 Approval and proactive `data-grant` require a managed Slurm container target
-and probe the source over an already-open authorized route. They fail closed
+and probe the source over an already-open authorized route. Pending-request
+approval of a missing source directory creates that single-level directory on
+the target over the same route as the route account through `DATA_CREATE_SOURCE`
+only for a path reported missing by `DATA_PROBE`, when the parent already
+exists and is writable/searchable and the canonical parent-derived candidate
+passes protected-path validation; creation is `mkdir` mode `0755` masked by
+umask with no recursive parents. An existing directory (including a symlink
+resolving to one) follows normal existing-source approval, an existing file or
+other non-directory returns `data_source_not_directory`, and a dangling symlink
+is never created (`data_source_missing`). The `DATA_CREATE_SOURCE` operation
+itself refuses any existing target (file, directory or symlink) with
+`data_source_changed`. Approval validates destination/mount selection and
+request state before calling `DATA_CREATE_SOURCE`, so deterministic approval
+rejection (for example protected mount-at or label/identity/bind conflict)
+leaves the target filesystem unchanged; same-request decisions are serialized
+in the gateway. Helper capability `data_source_create_v1` is required (old
+helpers fail closed with `data_capability_missing`/unsupported capability and
+need redeploy). Proactive
+`data-grant`, repeat-approval retries, `DATA_PROBE`, activation and runtime
+startup never create or repair missing sources. These flows fail closed
 with `route_required` when no route is open, `data_capability_missing` when
 the target or helper lacks data support, `data_source_protected` or
 `data_source_invalid` for rejected paths, `data_source_missing` or
-`data_source_not_directory` for a missing or non-directory source,
-`data_source_unavailable` for an unreadable or non-writable (for `rw`), or
+`data_source_not_directory` for a missing or non-directory source that cannot
+be created, `data_source_unavailable` for an unreadable or non-writable (for
+`rw`), or
 nested-mount source,
 and `mount_path_conflict` for a protected or conflicting destination. If
 approval is denied or fails, report the error to the user and do not submit the
@@ -1093,9 +1121,19 @@ mutable live directories, not snapshots. Preview is offline: it opens no
 route, contacts no helper and probes no filesystem, reports availability
 `unchecked`, and does not prove a directory exists on the allocated node.
 Approval and proactive `data-grant` probe the source once over an already-open
-authorized route and reject a missing or non-directory source with
-`data_source_missing` or `data_source_not_directory`; a queued job also fails
-closed at the activation gate if the source vanished after approval.
+authorized route. Pending-request approval may create a missing single-level
+source directory through `DATA_CREATE_SOURCE` only for a path reported missing
+by `DATA_PROBE`, when its parent exists and is writable/searchable and the
+canonical candidate passes protected-path validation; an existing file or
+other non-directory returns `data_source_not_directory`, a dangling symlink is
+never created (`data_source_missing`), and `DATA_CREATE_SOURCE` itself refuses
+any existing target with `data_source_changed`. Approval validates
+destination/mount selection and request state before calling the operation, so
+deterministic rejection leaves the target filesystem unchanged; otherwise
+approval and proactive `data-grant` reject a missing or non-directory source
+with `data_source_missing` or `data_source_not_directory`.
+A queued job also fails closed at the activation gate if the source vanished
+after approval.
 Submission validates helper capability and the mount plan; preview is offline,
 so it cannot prove the source still exists or is usable. Startup runs a
 compute-node activation gate that rechecks current grants, shared audience and
@@ -1107,8 +1145,10 @@ not writable for `rw` (`W_OK`/`X_OK`) or contains nested mountpoints
 (`data_source_unavailable`) fails startup closed;
 revoked or changed grants
 fail with `data_grant_revoked`, `data_access_denied`,
-`shared_data_access_conflict` or `data_not_found`. ComputeMCP never creates a
-missing source directory or changes its permissions. The gate waits up to
+`shared_data_access_conflict` or `data_not_found`. Runtime activation and
+startup never create or repair a missing source directory, and computeMCP
+never changes source permissions; only explicit pending-request approval may
+create the single missing directory via `DATA_CREATE_SOURCE`. The gate waits up to
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s)
 for the gateway decision; denial, expiry, mismatch or timeout fails closed
 before any container or user command, and sources are revalidated immediately
